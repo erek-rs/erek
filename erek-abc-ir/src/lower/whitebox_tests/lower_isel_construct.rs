@@ -12,9 +12,9 @@
 //!   `newTarget`, `interpreter-inl.cpp:4205`). A plain call leaves `NewTarget`
 //!   `undefined`.
 
-use crate::lower_suite::common;
+use super::common;
+use crate::lower::lower_function;
 use erek_abc::isa::{Bytecode, Reg};
-use erek_abc_ir::lower::lower_function;
 use erek_ir::{CallKind, FunctionKind, Module, Op, verify_module};
 
 use common::{Halt, Machine, V2Builder};

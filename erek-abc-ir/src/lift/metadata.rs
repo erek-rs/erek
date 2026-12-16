@@ -1,7 +1,7 @@
 //! Metadata conversion: classes, fields, annotations, signatures,
 //! types, debug info, and module records.
 //!
-//! Contracts implemented here (design/ir.md §6–§7):
+//! Contracts implemented here:
 //!
 //! - **Annotations**: the four file buckets merge into ONE list per
 //!   attach site, in the documented order `compile_time`, `runtime`,
@@ -172,7 +172,7 @@ impl LegacyModuleSlotIndex {
 /// most once in `O(E + I + R)` across sequential and parallel lifting while
 /// incurring zero allocation on modern `.abc` files with no legacy module-var
 /// opcodes).
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "borrows disjoint Module and SharedLiftState slices directly across sequential and parallel lifting"
 )]
@@ -306,8 +306,7 @@ pub(crate) fn func_role(file: &erek_abc::File, method: &Method) -> FuncRole {
 /// Translate method-level [`Modifiers`], combining `access_flags`
 /// (`ACC_NATIVE | ACC_FAST_NATIVE | ACC_CRITICAL_NATIVE` ->
 /// [`Modifiers::NATIVE`] on `Dialect::Static` containers where bits `8..15` are
-/// not overloaded as a dynamic `FunctionKind` per `design/static-core.md`
-/// §2.2 #3), `method.function_kind`
+/// not overloaded as a dynamic `FunctionKind`), `method.function_kind`
 /// ([`erek_abc::FunctionKind::ConcurrentFunction`] -> [`Modifiers::CONCURRENT`],
 /// [`erek_abc::FunctionKind::SendableFunction`] -> [`Modifiers::SENDABLE`]),
 /// and `O(1)` `file.strings` annotation checks (`L_ESConcurrentModuleRequestsAnnotation;`

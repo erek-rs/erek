@@ -1,5 +1,5 @@
 //! Panda `.abc` register allocation wrapper around [`erek_ir::regalloc`]
-//! (`design/ir.md` §5, `design/decisions.md` `ADR-03`, `ADR-04`, `D7 = B`).
+//! (`ADR-03`, `ADR-04`, `D7 = B`).
 //!
 //! Core exception-augmented `[u64]` bitset liveness, Boissinot CSSA `N21`
 //! catch-handler phi pinning, Hack–Grund–Goos iterative `DomTree` preorder
@@ -33,7 +33,7 @@ use crate::lower::fusion::Suppression;
 
 /// The result of register allocation for a function.
 #[derive(Debug, Default)]
-pub struct RegAlloc {
+pub(crate) struct RegAlloc {
     /// Value → allocated register home. Every value lives in a register;
     /// the accumulator is a physical emission-time resource tracked by
     /// isel (acc-as-cache, B4), never a coloring class.
@@ -73,17 +73,25 @@ pub const LOW_SCRATCH_COUNT: u16 = LOW_OPERAND_SCRATCHES + 1;
 
 /// Register allocation failure modes.
 #[derive(Debug, thiserror::Error)]
-pub enum RegAllocError {
+pub(crate) enum RegAllocError {
     /// The function requires more registers than the frame can hold.
     #[error("function requires more than 65535 registers")]
     RegisterOverflow,
     /// The range-call window cannot start low enough.
+    #[expect(
+        dead_code,
+        reason = "exhaustively matched in lower_function_with_occurrences to map internal regalloc faults"
+    )]
     #[error(
         "range-call argument window needs a start register <= 255 (u8 in every vendored \
          callrange form, narrow and wide), but the parameter/scratch area already extends past it"
     )]
     WindowBaseOverflow,
     /// A same-slot result/incoming handler-phi pair interferes.
+    #[expect(
+        dead_code,
+        reason = "exhaustively matched in lower_function_with_occurrences to map internal regalloc faults"
+    )]
     #[error(
         "a catch-handler phi has a same-slot result/incoming pair that interferes — SSA \
          coloring never assigns one slot to an interfering pair, so this is inconsistent \
@@ -91,6 +99,10 @@ pub enum RegAllocError {
     )]
     HandlerPhiSlotConflict,
     /// A handler-phi result or incoming value was never colored.
+    #[expect(
+        dead_code,
+        reason = "exhaustively matched in lower_function_with_occurrences to map internal regalloc faults"
+    )]
     #[error("a catch-handler phi result or one of its incoming values was never colored")]
     HandlerPhiUncoalesced,
 }
@@ -168,7 +180,8 @@ impl RegAllocHooks for SuppressionHooks<'_> {
 
 /// Allocate registers for a function using Hack–Grund–Goos dominance-tree SSA
 /// coloring and Boissinot CSSA isolation via [`erek_ir::regalloc`].
-pub fn allocate(
+#[cfg(test)]
+pub(crate) fn allocate(
     module: &Module,
     func_id: FuncId,
     suppression: &Suppression,

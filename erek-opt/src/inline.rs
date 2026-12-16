@@ -1,36 +1,66 @@
-//! Conservative intra-module function inlining over [`erek_ir::Module`]
-//! (`design/ir.md`, `design/decisions.md` `D2`/`N44`, `#93`). **Opt-in only**:
-//! nothing here is wired into [`crate::optimize_module`], preserving function
-//! boundaries for decompilation and corpus gates. Callers opt in via
-//! [`inline_module`].
+//! Conservative intra-module function inlining over [`erek_ir::Module`] (`D2`,
+//! `D6`, `N44`, `N82`, `R3-H10`, `#93`, `#100`, `#103`, `#107`, `#148`).
+//! **Opt-in only**: nothing in this module runs inside
+//! [`crate::optimize_func`] or [`crate::optimize_module`], preserving source
+//! function boundaries for decompilation (`erek-decompile`) and corpus gates.
+//! Callers opt in explicitly via [`inline_module`].
 //!
-//! ## Structural & semantic soundness (`N44`, `N82`, `#93`)
+//! ## Structural & Semantic Soundness (`N44`, `N82`, `#93`, `#100`)
 //!
-//! - **Disjoint arena ownership**: cloned blocks, instructions, result values,
-//!   and constant materializations (`Op::LoadConst`) receive fresh caller-owned
-//!   IDs — `ValueDef::Const` `frame_init_consts` `ValueId`s are never shared
-//!   across functions (`VerifyErrorKind::DuplicateValueDef`).
+//! - **Pre-validation before caller CFG mutation (`N82`, [`SkipReason`])**:
+//!   call sites are validated completely before mutating caller arenas —
+//!   rejecting block-terminal calls ([`SkipReason::BlockTerminalCall`]),
+//!   unsupported call kinds, self-recursion, bodyless/external callees,
+//!   non-[`erek_ir::Dialect::DynamicEcma`] functions,
+//!   [`erek_ir::Modifiers::CONCURRENT`] / [`erek_ir::Modifiers::SENDABLE`]
+//!   callees into plain callers ([`SkipReason::CalleeKind`]), callees with
+//!   [`erek_ir::TryRegion`]s or entry predecessors, cross-class /
+//!   cross-[`erek_ir::ModuleRecord`] module operations
+//!   ([`SkipReason::CalleeForeignValue`]), `super` calls/accesses
+//!   ([`SkipReason::CalleeUsesSuper`]), `arguments`, lexical-environment,
+//!   private-name, and suspension operations, and call blocks that also serve
+//!   as their own `TryRegion` catch handler
+//!   ([`SkipReason::CallBlockIsHandler`]).
+//! - **Disjoint arena ownership**: cloned blocks, instructions (including
+//!   multi-way [`erek_ir::Op::Switch`] terminators), result values, and
+//!   constant materializations ([`erek_ir::Op::LoadConst`]) receive fresh
+//!   caller-owned IDs — [`erek_ir::ValueDef::Const`] `frame_init_consts`
+//!   [`erek_ir::ValueId`]s are never shared across functions
+//!   ([`erek_ir::VerifyErrorKind::DuplicateValueDef`]).
 //! - **Canonical [`erek_ir::FrameAbi`] / [`erek_ir::FrameSlots`] parameter
-//!   binding**: leading implicit frame slots `[func][new.target][this]` +
-//!   left-aligned `undefined`-padded formals derive directly from
-//!   [`erek_ir::FunctionData::frame_abi`] (zero container-annotation string
-//!   inspection, `#107`).
+//!   binding (`D6`, `#107`)**: leading implicit frame slots
+//!   `[func][new.target][this]` plus left-aligned `undefined`-padded formals
+//!   derive directly from [`erek_ir::FunctionData::frame_abi`] (zero
+//!   container-annotation string inspection), rewriting callee
+//!   [`erek_ir::Op::LoadFunction`] and [`erek_ir::Op::LoadNewTarget`] in place.
+//! - **Pre-call handler-phi snapshots & `TryRegion` protection (`N44`,
+//!   `R3-H10`, `#100`)**: snapshots pre-call incoming [`erek_ir::Op::Phi`]
+//!   values on `Edge { from: call_block, kind: EdgeKind::Exceptional }` across
+//!   every enclosing caller catch handler *prior* to return-value substitution
+//!   (substituting `undefined` on pre-call / cloned-callee exception edges when
+//!   a handler phi previously referenced the call result or a post-call value
+//!   moved to the continuation block), then extends enclosing caller
+//!   [`erek_ir::TryRegion::protected`] lists to cover cloned callee blocks and
+//!   the continuation block while wiring [`erek_ir::EdgeKind::Exceptional`]
+//!   edges strictly from blocks that satisfy [`erek_ir::block_may_throw`].
 //! - **Complete transitive closure / lexical-environment scan**: nested
-//!   functions referenced via `Op::for_each_func_id`, `Op::AllocClosure`,
-//!   `Op::DefineMethod`, and transitive `ConstPool` literal shapes
-//!   (`ArrayLiteral` / `TypedArrayLiteral` / `ObjectLiteral` →
-//!   `Const::MethodRef`) are inspected iteratively with
-//!   cycle guards so no lexical-environment capture is missed.
+//!   functions referenced via `Op::for_each_func_id`,
+//!   [`erek_ir::Op::AllocClosure`], [`erek_ir::Op::DefineMethod`], and
+//!   transitive [`erek_ir::ConstPool`] literal shapes (`ArrayLiteral` /
+//!   `TypedArrayLiteral` / `ObjectLiteral` → `Const::MethodRef`) are inspected
+//!   iteratively on explicit heap workstacks with cycle guards so no captured
+//!   lexical-environment read or write is missed.
 //! - **Inline-cache (`ic8` / `u16`) & instruction budgets**: callers stay
-//!   within valid 8-bit (`< 0xFF` `IC_SLOT_INVALID`) and 16-bit (`<= 0xFFFE`)
-//!   inline-cache capacities as well as [`InlinePolicy`] instruction caps.
+//!   within valid 8-bit (`<= 254`, reserving `0xFF = IC_SLOT_INVALID` with a
+//!   2-slot straddle margin) and 16-bit (`<= 0xFFFE`) inline-cache capacities
+//!   as well as [`InlinePolicy`] instruction caps.
 //! - **Linear call-site pre-indexing & batched substitution**: candidate sites
 //!   and caller IC counts are collected in a single pre-pass per caller, callee
 //!   summaries and `ConstPool` `MethodRef` DAGs
 //!   ([`erek_ir::consts::ConstMethodIndex`]) are memoized across the module
 //!   (evicting modified callers on splice, `#103`, `#148`), and call-result
-//!   replacements + `DebugData` pruning apply in one linear pass per modified
-//!   caller.
+//!   replacements + [`erek_ir::DebugData`] pruning apply in one linear pass per
+//!   modified caller.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 

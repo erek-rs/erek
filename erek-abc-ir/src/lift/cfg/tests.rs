@@ -1889,6 +1889,7 @@ fn try_block_partition_point_matches_linear_overlap_across_straddling_and_nested
         &crate::lift::LiftOptions {
             retain_tail_capacity: false,
             parallel: false,
+            ..crate::lift::LiftOptions::default()
         },
     )
     .expect("sequential lift succeeds");

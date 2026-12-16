@@ -386,6 +386,93 @@ impl StaticEntityRef {
 // Compact sorted MethodEntities & Dual-mode MethodCode (`#49`)
 // ---------------------------------------------------------------------------
 
+/// Original wire instruction byte offsets and code byte length recorded during `.abc` decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireCodeOffsets<'a> {
+    /// Method-relative starting byte offset of each instruction (`len == insn_count`).
+    pub inst_offsets: &'a [u32],
+    /// Total byte length of the method's instruction stream (`CodeItem::code_size`).
+    pub code_byte_len: u32,
+}
+
+struct Fnv1aHasher(u64);
+
+impl Fnv1aHasher {
+    #[inline]
+    const fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl std::hash::Hasher for Fnv1aHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+fn fnv1a_hash_slice<T: std::hash::Hash>(items: &[T]) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = Fnv1aHasher::new();
+    hasher.write(&(items.len() as u64).to_le_bytes());
+    T::hash_slice(items, &mut hasher);
+    hasher.finish()
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DecodedWireOffsets {
+    pub(crate) inst_offsets: Box<[u32]>,
+    pub(crate) code_byte_len: u32,
+    pub(crate) code_fp: u64,
+}
+
+impl DecodedWireOffsets {
+    pub(crate) fn from_dynamic(
+        bcs: &[Bytecode],
+        inst_offsets: Box<[u32]>,
+        code_byte_len: u32,
+    ) -> Self {
+        debug_assert_eq!(bcs.len(), inst_offsets.len());
+        Self {
+            inst_offsets,
+            code_byte_len,
+            code_fp: fnv1a_hash_slice(bcs),
+        }
+    }
+
+    pub(crate) fn from_static(
+        bcs: &[StaticBytecode],
+        inst_offsets: Box<[u32]>,
+        code_byte_len: u32,
+    ) -> Self {
+        debug_assert_eq!(bcs.len(), inst_offsets.len());
+        Self {
+            inst_offsets,
+            code_byte_len,
+            code_fp: fnv1a_hash_slice(bcs),
+        }
+    }
+
+    fn as_wire_offsets_for<T: std::hash::Hash>(&self, bcs: &[T]) -> Option<WireCodeOffsets<'_>> {
+        (self.inst_offsets.len() == bcs.len() && fnv1a_hash_slice(bcs) == self.code_fp).then_some(
+            WireCodeOffsets {
+                inst_offsets: &self.inst_offsets,
+                code_byte_len: self.code_byte_len,
+            },
+        )
+    }
+}
+
 #[inline]
 const fn entity_key_rank(key: &(crate::isa::EntityKind, u32)) -> (u8, u32) {
     (key.0 as u8, key.1)
@@ -404,10 +491,20 @@ fn entity_key_cmp(
 ///
 /// Replaces per-method `HashMap` bucket overhead with a dense `Vec` sorted
 /// strictly by `(kind as u8, raw_id)` and queried via binary search.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct MethodEntities {
     entries: Vec<((crate::isa::EntityKind, u32), EntityRef)>,
+    wire_offsets: Option<DecodedWireOffsets>,
 }
+
+impl PartialEq for MethodEntities {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Eq for MethodEntities {}
 
 impl MethodEntities {
     /// Construct an empty entity table.
@@ -416,6 +513,7 @@ impl MethodEntities {
     pub const fn new() -> Self {
         Self {
             entries: Vec::new(),
+            wire_offsets: None,
         }
     }
 
@@ -425,7 +523,44 @@ impl MethodEntities {
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             entries: Vec::with_capacity(cap),
+            wire_offsets: None,
         }
+    }
+
+    #[inline]
+    pub(crate) const fn with_wire_offsets(wire_offsets: DecodedWireOffsets) -> Self {
+        Self {
+            entries: Vec::new(),
+            wire_offsets: Some(wire_offsets),
+        }
+    }
+
+    pub(crate) fn replace_entries_from_iter<
+        T: IntoIterator<Item = ((crate::isa::EntityKind, u32), EntityRef)>,
+    >(
+        &mut self,
+        iter: T,
+    ) {
+        let wire_offsets = self.wire_offsets.take();
+        *self = Self::from_iter(iter);
+        self.wire_offsets = wire_offsets;
+    }
+
+    pub(crate) fn extend_entries<
+        T: IntoIterator<Item = ((crate::isa::EntityKind, u32), EntityRef)>,
+    >(
+        &mut self,
+        iter: T,
+    ) {
+        let wire_offsets = self.wire_offsets.take();
+        let prev = std::mem::take(&mut self.entries);
+        let extra = iter.into_iter();
+        let (lo, _) = extra.size_hint();
+        let mut all = Vec::with_capacity(prev.len() + lo);
+        all.extend(prev);
+        all.extend(extra);
+        *self = Self::from_iter(all);
+        self.wire_offsets = wire_offsets;
     }
 
     /// Number of stored `(EntityKind, raw_id)` mappings.
@@ -574,7 +709,10 @@ impl FromIterator<((crate::isa::EntityKind, u32), EntityRef)> for MethodEntities
                 entries.push((k, v));
             }
         }
-        Self { entries }
+        Self {
+            entries,
+            wire_offsets: None,
+        }
     }
 }
 
@@ -585,7 +723,10 @@ impl From<HashMap<(crate::isa::EntityKind, u32), EntityRef>> for MethodEntities 
         // `HashMap` bucket iteration order.
         let mut entries: Vec<_> = map.into_iter().collect();
         entries.sort_by(|(ka, _), (kb, _)| entity_key_cmp(ka, kb));
-        Self { entries }
+        Self {
+            entries,
+            wire_offsets: None,
+        }
     }
 }
 
@@ -638,7 +779,14 @@ impl MethodSpan {
         self.backing.get(start..end).unwrap_or(&[])
     }
 
-    fn decode_bytecodes(&self) -> Vec<Bytecode> {
+    /// Decode the dynamic instruction stream together with each instruction's
+    /// method-relative starting wire byte offset (`(Bytecode, byte_offset)`).
+    ///
+    /// Dispatches to [`crate::isa::decode_legacy`] when [`Self::legacy`] is
+    /// `true` and [`crate::isa::decode`] otherwise, returning an empty `Vec`
+    /// when [`Self::bytes`] is empty or malformed.
+    #[must_use]
+    pub fn decode_with_offsets(&self) -> Vec<(Bytecode, u32)> {
         let raw = self.bytes();
         if raw.is_empty() {
             return Vec::new();
@@ -648,10 +796,14 @@ impl MethodSpan {
         } else {
             crate::isa::decode(raw)
         };
-        match res {
-            Ok(pairs) => pairs.into_iter().map(|(bc, _)| bc).collect(),
-            Err(_) => Vec::new(),
-        }
+        res.unwrap_or_default()
+    }
+
+    fn decode_bytecodes(&self) -> Vec<Bytecode> {
+        self.decode_with_offsets()
+            .into_iter()
+            .map(|(bc, _)| bc)
+            .collect()
     }
 }
 
@@ -689,15 +841,25 @@ impl StaticMethodSpan {
         self.backing.get(start..end).unwrap_or(&[])
     }
 
-    fn decode_static_bytecodes(&self) -> Vec<StaticBytecode> {
+    /// Decode the static instruction stream together with each instruction's
+    /// method-relative starting wire byte offset (`(StaticBytecode, byte_offset)`).
+    ///
+    /// Uses [`crate::isa::decode_static`], returning an empty `Vec` when
+    /// [`Self::bytes`] is empty or malformed.
+    #[must_use]
+    pub fn decode_with_offsets(&self) -> Vec<(StaticBytecode, u32)> {
         let raw = self.bytes();
         if raw.is_empty() {
             return Vec::new();
         }
-        match crate::isa::decode_static(raw) {
-            Ok(pairs) => pairs.into_iter().map(|(bc, _)| bc).collect(),
-            Err(_) => Vec::new(),
-        }
+        crate::isa::decode_static(raw).unwrap_or_default()
+    }
+
+    fn decode_static_bytecodes(&self) -> Vec<StaticBytecode> {
+        self.decode_with_offsets()
+            .into_iter()
+            .map(|(bc, _)| bc)
+            .collect()
     }
 }
 
@@ -721,10 +883,20 @@ fn static_entity_key_cmp(lhs: &(StaticEntityKind, u32), rhs: &(StaticEntityKind,
 
 /// Compact sorted `(StaticEntityKind, raw_operand_id) -> StaticEntityRef`
 /// table on [`StaticMethodCode`] (`#63`, `N20` deterministic binary search).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct StaticMethodEntities {
     entries: Vec<((StaticEntityKind, u32), StaticEntityRef)>,
+    wire_offsets: Option<DecodedWireOffsets>,
 }
+
+impl PartialEq for StaticMethodEntities {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Eq for StaticMethodEntities {}
 
 impl StaticMethodEntities {
     /// Construct an empty static entity table.
@@ -733,6 +905,7 @@ impl StaticMethodEntities {
     pub const fn new() -> Self {
         Self {
             entries: Vec::new(),
+            wire_offsets: None,
         }
     }
 
@@ -742,7 +915,27 @@ impl StaticMethodEntities {
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             entries: Vec::with_capacity(cap),
+            wire_offsets: None,
         }
+    }
+
+    #[inline]
+    pub(crate) const fn with_wire_offsets(wire_offsets: DecodedWireOffsets) -> Self {
+        Self {
+            entries: Vec::new(),
+            wire_offsets: Some(wire_offsets),
+        }
+    }
+
+    pub(crate) fn replace_entries_from_iter<
+        T: IntoIterator<Item = ((StaticEntityKind, u32), StaticEntityRef)>,
+    >(
+        &mut self,
+        iter: T,
+    ) {
+        let wire_offsets = self.wire_offsets.take();
+        *self = Self::from_iter(iter);
+        self.wire_offsets = wire_offsets;
     }
 
     /// Number of stored `(StaticEntityKind, raw_id)` mappings.
@@ -891,7 +1084,10 @@ impl FromIterator<((StaticEntityKind, u32), StaticEntityRef)> for StaticMethodEn
                 entries.push((k, v));
             }
         }
-        Self { entries }
+        Self {
+            entries,
+            wire_offsets: None,
+        }
     }
 }
 
@@ -899,7 +1095,10 @@ impl From<HashMap<(StaticEntityKind, u32), StaticEntityRef>> for StaticMethodEnt
     fn from(map: HashMap<(StaticEntityKind, u32), StaticEntityRef>) -> Self {
         let mut entries: Vec<_> = map.into_iter().collect();
         entries.sort_by(|(ka, _), (kb, _)| static_entity_key_cmp(ka, kb));
-        Self { entries }
+        Self {
+            entries,
+            wire_offsets: None,
+        }
     }
 }
 
@@ -1405,6 +1604,62 @@ impl MethodBody {
     pub fn insn_count(&self) -> usize {
         self.code.insn_count()
     }
+
+    /// Original `.abc` wire instruction byte offsets and total code byte length
+    /// recorded during eager container decoding ([`crate::decode`],
+    /// [`crate::decode_arc`], or [`crate::decode_with_options`] with
+    /// `lazy_code: false`).
+    ///
+    /// - For eager dynamic ([`MethodCode::Decoded`]) and static
+    ///   ([`MethodCode::Static`] with [`StaticCodeStorage::Decoded`]) bodies,
+    ///   returns `Some(WireCodeOffsets)` when the instruction slice still
+    ///   matches the decoded wire stream, or `None` on hand-built / `.pa`-parsed
+    ///   bodies or when the instruction vector has been mutated in place after
+    ///   decoding.
+    /// - For lazy [`MethodCode::Span`] and [`StaticCodeStorage::Span`] bodies,
+    ///   returns `None`: callers decoding lazy spans obtain instructions and
+    ///   wire byte offsets together in a single pass via
+    ///   [`MethodSpan::decode_with_offsets`] + [`MethodSpan::len`] (or
+    ///   [`StaticMethodSpan::decode_with_offsets`] + [`StaticMethodSpan::len`]).
+    #[must_use]
+    pub fn wire_offsets(&self) -> Option<WireCodeOffsets<'_>> {
+        match &self.code {
+            MethodCode::Decoded(bcs) => self
+                .entities
+                .wire_offsets
+                .as_ref()
+                .and_then(|w| w.as_wire_offsets_for(bcs)),
+            MethodCode::Static(s) => match &s.storage {
+                StaticCodeStorage::Decoded(bcs) => s
+                    .entities
+                    .wire_offsets
+                    .as_ref()
+                    .and_then(|w| w.as_wire_offsets_for(bcs)),
+                StaticCodeStorage::Span(_) => None,
+            },
+            MethodCode::Span(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn recorded_wire_inst_offsets(&self) -> Option<&[u32]> {
+        match &self.code {
+            MethodCode::Decoded(_) => self
+                .entities
+                .wire_offsets
+                .as_ref()
+                .map(|w| w.inst_offsets.as_ref()),
+            MethodCode::Static(s) => match &s.storage {
+                StaticCodeStorage::Decoded(_) => s
+                    .entities
+                    .wire_offsets
+                    .as_ref()
+                    .map(|w| w.inst_offsets.as_ref()),
+                StaticCodeStorage::Span(_) => None,
+            },
+            MethodCode::Span(_) => None,
+        }
+    }
 }
 
 /// Four kinds of annotations grouped by retention policy.
@@ -1877,5 +2132,336 @@ mod tests {
         assert!(file.strings.static_container_meta().is_some());
         assert_eq!(file.static_known_external_classes(), None);
         assert_eq!(file.static_region_only_classes(), orig_region.as_slice());
+    }
+
+    #[test]
+    fn eager_dynamic_wire_offsets_preserve_non_canonical_jmp32_and_entities() {
+        use crate::builder::{Builder, CodeEntity};
+        use crate::isa::{EntityId, Imm, Label};
+        use crate::{adler32_abc, decode_lazy};
+
+        let mut b = Builder::new();
+        let cls = b.add_global_class();
+        let proto = b.create_proto(Type::Tagged, &[]);
+
+        // Method 1: raw 5-byte `jmp.32 +5` (`0x98, 0x05, 0x00, 0x00, 0x00`) -> `returnundefined` (`0x65`).
+        let m_jmp = b.class_add_method(
+            cls,
+            "raw_jmp32",
+            proto,
+            AccessFlags::PUBLIC,
+            &[0x98, 0x05, 0x00, 0x00, 0x00, 0x65],
+            1,
+            0,
+        );
+        b.method_set_source_lang(m_jmp, SourceLang::EcmaScript);
+
+        // Method 2: raw 5-byte `jmp.32 +5` followed by a string operand and two literal-array
+        // operands (`slice.len() > 1` in `decode` Pass 4) to ensure both `replace_entries_from_iter`
+        // and `extend_entries` preserve `wire_offsets`.
+        let s_hi = b.add_string("hello-wire");
+        let la0 = b.add_literal_array("la0");
+        b.literal_array_add_integer(la0, 10);
+        let la1 = b.add_literal_array("la1");
+        b.literal_array_add_integer(la1, 20);
+
+        let tail = crate::isa::encode(&[
+            Bytecode::LdaStr(EntityId(0)),
+            Bytecode::Createarraywithbuffer(Imm(0), EntityId(0)),
+            Bytecode::Createarraywithbuffer(Imm(1), EntityId(0)),
+            Bytecode::Returnundefined,
+        ])
+        .expect("encode tail");
+        let mut raw_multi = vec![0x98, 0x05, 0x00, 0x00, 0x00];
+        raw_multi.extend_from_slice(&tail.code);
+        let m_multi = b.class_add_method(
+            cls,
+            "raw_jmp32_with_multi_entities",
+            proto,
+            AccessFlags::PUBLIC,
+            &raw_multi,
+            2,
+            0,
+        );
+        b.method_set_source_lang(m_multi, SourceLang::EcmaScript);
+        b.relocate_code_id(
+            m_multi,
+            5 + tail.inst_offsets[0],
+            0,
+            CodeEntity::String(s_hi),
+        )
+        .expect("reloc str");
+        b.relocate_code_id(
+            m_multi,
+            5 + tail.inst_offsets[1],
+            0,
+            CodeEntity::LiteralArray(la0),
+        )
+        .expect("reloc la0");
+        b.relocate_code_id(
+            m_multi,
+            5 + tail.inst_offsets[2],
+            0,
+            CodeEntity::LiteralArray(la1),
+        )
+        .expect("reloc la1");
+
+        let abc = b.finalize().expect("finalize");
+        assert_eq!(
+            u32::from_le_bytes(abc[8..12].try_into().expect("crc")),
+            adler32_abc(&abc[12..])
+        );
+
+        let eager = decode(&abc).expect("eager decode");
+        let lazy = decode_lazy(Arc::from(abc.as_slice())).expect("lazy decode");
+
+        for ((_, m_e), (_, m_l)) in eager.all_methods().zip(lazy.all_methods()) {
+            let name = eager.strings.resolve(m_e.name).expect("name");
+            let body_e = m_e.body.as_ref().expect("eager body");
+            let body_l = m_l.body.as_ref().expect("lazy body");
+            assert_eq!(body_l.wire_offsets(), None);
+
+            let MethodCode::Span(span) = &body_l.code else {
+                panic!("expected MethodCode::Span on lazy decode");
+            };
+            let span_pairs = span.decode_with_offsets();
+            let expected_offsets: Vec<u32> = span_pairs.iter().map(|&(_, off)| off).collect();
+            let expected_bcs: Vec<Bytecode> = span_pairs.into_iter().map(|(bc, _)| bc).collect();
+            assert_eq!(body_e.bytecodes().as_ref(), expected_bcs.as_slice());
+
+            let wire = body_e.wire_offsets().expect("eager wire_offsets");
+            assert_eq!(wire.inst_offsets, expected_offsets.as_slice());
+            assert_eq!(wire.code_byte_len, span.len);
+
+            if name == "raw_jmp32" {
+                assert_eq!(
+                    wire,
+                    WireCodeOffsets {
+                        inst_offsets: &[0, 5],
+                        code_byte_len: 6,
+                    }
+                );
+                assert_eq!(
+                    body_e.bytecodes().as_ref(),
+                    &[Bytecode::Jmp(Label(1)), Bytecode::Returnundefined]
+                );
+                // Entity-table equality must ignore the private `wire_offsets` sidecar.
+                assert_eq!(body_e.entities, MethodEntities::new());
+            } else {
+                assert_eq!(wire.inst_offsets[0], 0);
+                assert_eq!(wire.inst_offsets[1], 5);
+                assert_eq!(body_e.entities.len(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn eager_legacy_0_0_0_2_wire_offsets_preserve_two_byte_ecma_widths() {
+        use crate::builder::Builder;
+        use crate::{adler32_abc, decode_lazy};
+
+        let mut b = Builder::new();
+        let cls = b.add_global_class();
+        let proto = b.create_proto(Type::Tagged, &[]);
+        // Legacy `0.0.0.2`: `ecma.ldtrue` (`0xFF, 0x07`, 2B) + `ecma.returnundefined` (`0xFF, 0x11`, 2B).
+        let m = b.class_add_method(
+            cls,
+            "legacy_bool_ret",
+            proto,
+            AccessFlags::PUBLIC,
+            &[0xFF, 0x07, 0xFF, 0x11],
+            1,
+            0,
+        );
+        b.method_set_source_lang(m, SourceLang::EcmaScript);
+        let mut abc = b.finalize().expect("finalize");
+        abc[12..16].copy_from_slice(&[0, 0, 0, 2]);
+        let crc = adler32_abc(&abc[12..]);
+        abc[8..12].copy_from_slice(&crc.to_le_bytes());
+
+        let eager = decode(&abc).expect("eager legacy decode");
+        let lazy = decode_lazy(Arc::from(abc.as_slice())).expect("lazy legacy decode");
+
+        let body_e = eager
+            .all_methods()
+            .next()
+            .expect("method")
+            .1
+            .body
+            .as_ref()
+            .expect("eager body");
+        let body_l = lazy
+            .all_methods()
+            .next()
+            .expect("method")
+            .1
+            .body
+            .as_ref()
+            .expect("lazy body");
+        assert_eq!(body_l.wire_offsets(), None);
+
+        let MethodCode::Span(span) = &body_l.code else {
+            panic!("expected legacy MethodCode::Span");
+        };
+        assert!(span.legacy);
+        assert_eq!(
+            span.decode_with_offsets(),
+            vec![(Bytecode::Ldtrue, 0), (Bytecode::Returnundefined, 2)]
+        );
+        assert_eq!(span.len, 4);
+        assert_eq!(
+            body_e.wire_offsets(),
+            Some(WireCodeOffsets {
+                inst_offsets: &[0, 2],
+                code_byte_len: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn eager_static_0_1_0_7_wire_offsets_preserve_non_canonical_jmp32() {
+        use crate::decode_lazy;
+        use crate::isa::{Label, STATIC_JMP_IMM32_OPCODE};
+
+        let mut b = StaticAbcBuilder::with_version(Version::new(0, 1, 0, 7));
+        let cls = b.add_class("Lapp/ETSGLOBAL;", AccessFlags::PUBLIC);
+        let proto = b.add_proto(StaticType::Void, &[]);
+        let m = b.add_method(
+            cls,
+            "rawStaticJmp32",
+            proto,
+            AccessFlags::PUBLIC | AccessFlags::STATIC,
+        );
+        // Raw 5-byte static `jmp.32 +5` (`0x24, 0x05, 0, 0, 0`) + 1-byte `return.void` (`0x92`).
+        b.method_set_raw_body(
+            m,
+            0,
+            0,
+            vec![STATIC_JMP_IMM32_OPCODE, 0x05, 0x00, 0x00, 0x00, 0x92],
+        );
+
+        let abc = b.finalize().expect("finalize static");
+        let eager = decode(&abc).expect("eager static decode");
+        let lazy = decode_lazy(Arc::from(abc.as_slice())).expect("lazy static decode");
+
+        let mut body_e = eager
+            .all_methods()
+            .next()
+            .expect("method")
+            .1
+            .body
+            .clone()
+            .expect("eager body");
+        let body_l = lazy
+            .all_methods()
+            .next()
+            .expect("method")
+            .1
+            .body
+            .as_ref()
+            .expect("lazy body");
+        assert_eq!(body_l.wire_offsets(), None);
+
+        let MethodCode::Static(static_lazy) = &body_l.code else {
+            panic!("expected static lazy body");
+        };
+        let StaticCodeStorage::Span(span) = &static_lazy.storage else {
+            panic!("expected StaticCodeStorage::Span");
+        };
+        assert_eq!(
+            span.decode_with_offsets(),
+            vec![
+                (StaticBytecode::Jmp(Label(1)), 0),
+                (StaticBytecode::ReturnVoid, 5)
+            ]
+        );
+        assert_eq!(span.len, 6);
+
+        assert_eq!(
+            body_e.wire_offsets(),
+            Some(WireCodeOffsets {
+                inst_offsets: &[0, 5],
+                code_byte_len: 6,
+            })
+        );
+        assert_eq!(body_e.static_entities(), Some(&StaticMethodEntities::new()));
+
+        // Mutating the static decoded instruction vector in-place invalidates `wire_offsets()`.
+        let MethodCode::Static(static_eager) = &mut body_e.code else {
+            panic!("expected static eager body");
+        };
+        let StaticCodeStorage::Decoded(bcs) = &mut static_eager.storage else {
+            panic!("expected StaticCodeStorage::Decoded");
+        };
+        bcs[0] = StaticBytecode::Nop;
+        assert_eq!(body_e.wire_offsets(), None);
+    }
+
+    #[test]
+    fn hand_built_and_in_place_mutated_method_bodies_return_no_wire_offsets() {
+        use crate::builder::Builder;
+
+        let hand_built = MethodBody {
+            num_vregs: 1,
+            num_args: 0,
+            code: MethodCode::Decoded(vec![Bytecode::Ldtrue, Bytecode::Returnundefined]),
+            entities: MethodEntities::new(),
+            try_blocks: Vec::new(),
+            ic_size: None,
+        };
+        assert_eq!(hand_built.wire_offsets(), None);
+
+        let hand_built_static = MethodBody {
+            num_vregs: 0,
+            num_args: 0,
+            code: MethodCode::Static(StaticMethodCode {
+                storage: StaticCodeStorage::Decoded(vec![StaticBytecode::ReturnVoid]),
+                entities: StaticMethodEntities::new(),
+            }),
+            entities: MethodEntities::new(),
+            try_blocks: Vec::new(),
+            ic_size: None,
+        };
+        assert_eq!(hand_built_static.wire_offsets(), None);
+
+        let mut b = Builder::new();
+        let cls = b.add_global_class();
+        let proto = b.create_proto(Type::Tagged, &[]);
+        let m = b.class_add_method(
+            cls,
+            "mut_target",
+            proto,
+            AccessFlags::PUBLIC,
+            &[0x98, 0x05, 0x00, 0x00, 0x00, 0x65],
+            1,
+            0,
+        );
+        b.method_set_source_lang(m, SourceLang::EcmaScript);
+        let abc = b.finalize().expect("finalize");
+
+        let mut decoded = decode(&abc).expect("decode");
+        let cls_entry = decoded.classes.values_mut().next().expect("class");
+        let body = cls_entry.methods[0].body.as_mut().expect("body");
+        assert_eq!(
+            body.wire_offsets(),
+            Some(WireCodeOffsets {
+                inst_offsets: &[0, 5],
+                code_byte_len: 6,
+            })
+        );
+
+        // Same-length in-place replacement changes `code_fp` and invalidates `wire_offsets()` to `None`.
+        let MethodCode::Decoded(bcs) = &mut body.code else {
+            panic!("expected MethodCode::Decoded");
+        };
+        bcs[0] = Bytecode::Ldtrue;
+        assert_eq!(body.wire_offsets(), None);
+
+        // Length change also returns `None`.
+        let MethodCode::Decoded(bcs) = &mut body.code else {
+            panic!("expected MethodCode::Decoded");
+        };
+        bcs.push(Bytecode::Returnundefined);
+        assert_eq!(body.wire_offsets(), None);
     }
 }

@@ -1776,6 +1776,7 @@ fn large_multi_class_parallel_vs_sequential_n20_structural_identity() {
         &LiftOptions {
             retain_tail_capacity: false,
             parallel: false,
+            ..LiftOptions::default()
         },
     )
     .unwrap();
@@ -1784,6 +1785,7 @@ fn large_multi_class_parallel_vs_sequential_n20_structural_identity() {
         &LiftOptions {
             retain_tail_capacity: false,
             parallel: true,
+            ..LiftOptions::default()
         },
     )
     .unwrap();
@@ -1792,6 +1794,7 @@ fn large_multi_class_parallel_vs_sequential_n20_structural_identity() {
         &LiftOptions {
             retain_tail_capacity: true,
             parallel: true,
+            ..LiftOptions::default()
         },
     )
     .unwrap();
@@ -2265,6 +2268,7 @@ fn deep_2200_chained_branch_blocks_lift_and_verify_on_256_kib_stack() {
                 &LiftOptions {
                     retain_tail_capacity: false,
                     parallel: false,
+                    ..LiftOptions::default()
                 },
             )
             .expect("2,200-block static CFG must lift on 256 KiB stack");
@@ -2377,6 +2381,7 @@ fn heterogeneous_signature_param_tys_align_1_to_1_with_params_across_static_and_
         &LiftOptions {
             retain_tail_capacity: false,
             parallel: false,
+            ..LiftOptions::default()
         },
     )
     .unwrap();
@@ -2809,6 +2814,7 @@ fn malformed_literal_arrays_return_identical_lift_errors_under_sequential_and_pa
             &LiftOptions {
                 retain_tail_capacity: false,
                 parallel: false,
+                ..LiftOptions::default()
             },
         )
         .expect_err("sequential lift must reject malformed literal array");
@@ -2817,6 +2823,7 @@ fn malformed_literal_arrays_return_identical_lift_errors_under_sequential_and_pa
             &LiftOptions {
                 retain_tail_capacity: false,
                 parallel: true,
+                ..LiftOptions::default()
             },
         )
         .expect_err("parallel lift must reject malformed literal array");

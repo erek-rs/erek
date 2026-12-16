@@ -7,9 +7,9 @@
 //! (record-and-stop), so the test asserts exactly which value sits in which
 //! slot at that point.
 
-use crate::lower_suite::common;
+use super::common;
+use crate::lower::lower_function;
 use erek_abc::isa::Bytecode;
-use erek_abc_ir::lower::lower_function;
 use erek_ir::{FunctionKind, Module, Op, verify_module};
 
 use common::{Halt, Machine, V2Builder};

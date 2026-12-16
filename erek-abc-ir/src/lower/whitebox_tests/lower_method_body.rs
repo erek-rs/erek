@@ -1,12 +1,15 @@
 //! Roundtrip tests for the lower-to-encode entity relocation and per-method
-//! `u16` compaction channel (`design/ir.md` §5, `design/decisions.md` `ADR-10`,
-//! `#50` `R3-D2`, `#57` `R3-H9`):
+//! `u16` compaction channel (`ADR-10`, `#50` `R3-D2`, `#57` `R3-H9`):
 //! decode → lift → lower → `to_method_body` → `erek_abc::encode` → decode,
 //! asserting entity operands resolve to the same typed [`EntityRef`] targets
 //! after relocation (`MethodBody.entities`), plus hard errors for untraceable
 //! entity operands and tag-exact literal-array matching.
 
-use crate::lower_suite::common;
+use super::common;
+use crate::lift::lift_file;
+use crate::lower::layout::LayoutResult;
+use crate::lower::method_body::to_method_body;
+use crate::lower::{LowerError, lower_function};
 use erek_abc::builder::CodeEntity;
 use erek_abc::isa::{
     Bytecode, EncodedCode, EntityId, EntityKind, Imm, Reg, encode as encode_bytecodes,
@@ -15,8 +18,6 @@ use erek_abc::{
     AccessFlags, Builder, EntityRef, File, LiteralArray, LiteralArrayIdx, LiteralValue, MethodIdx,
     StringId, Type,
 };
-use erek_abc_ir::lift::lift_file;
-use erek_abc_ir::lower::{LayoutResult, LowerError, lower_function, to_method_body};
 use erek_ir::{
     Const, ConstId, FuncId, FunctionKind, LitMethodKind, Module, Op, TypedArrayTag, verify_module,
 };
@@ -914,8 +915,8 @@ fn literal_dedup_rejects_non_array_trees_and_oob_nested_indices() {
 
 #[test]
 fn symbols_above_65536_compact_and_roundtrip_across_all_body_builders() {
+    use crate::lower::{LowerOptions, lower_module, rewrite_file};
     use erek_abc::{SourceLang, Version};
-    use erek_abc_ir::lower::{LowerOptions, lower_module, rewrite_file};
     use erek_ir::Modifiers;
 
     const TARGET_STR: &str = "high_sym_str_65590";
@@ -1061,7 +1062,7 @@ fn symbols_above_65536_compact_and_roundtrip_across_all_body_builders() {
     let rewritten = rewrite_file(&module, &base_file, LowerOptions::default())
         .expect("rewrite_file must compact Sym >= 65536");
     let rewritten_owned =
-        erek_abc_ir::lower::rewrite_file_owned(&module, base_file.clone(), LowerOptions::default())
+        crate::lower::rewrite_file_owned(&module, base_file.clone(), LowerOptions::default())
             .expect("rewrite_file_owned must compact Sym >= 65536");
     let rw_body = method_by_name(&rewritten, "high_sym_fn")
         .body

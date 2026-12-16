@@ -55,6 +55,12 @@ use crate::lower::module_lower::intern_sym;
 pub struct LiftedAbc {
     /// Canonical lifted SSA IR module (`100%` identical to [`crate::lift_file_with_options`]).
     pub module: Module,
+    /// Method-relative `[start_pc, end_pc)` byte-offset provenance side table
+    /// when [`crate::LiftOptions::capture_bytecode_spans`] is `true` (`None` otherwise).
+    pub bytecode_spans: Option<erek_ir::BytecodeProvenance>,
+    /// Forensic method-repair diagnostics ordered deterministically by
+    /// ascending [`FuncId`] (empty when [`crate::LiftOptions::forensic`] is `false`).
+    pub diagnostics: Vec<crate::lift::LiftDiagnostic>,
     pub(crate) fidelity: AbcFidelity,
 }
 
@@ -1943,6 +1949,7 @@ pub(crate) struct FidelityMethodTemplate {
     pub(crate) lifted_kind: IrFunctionKind,
     pub(crate) source_lang: FileSourceLang,
     pub(crate) is_external: bool,
+    pub(crate) lifted_is_external: bool,
     pub(crate) had_body: bool,
     pub(crate) return_type: Option<FidelityType>,
     pub(crate) arg_types: Vec<FidelityType>,
@@ -2925,6 +2932,7 @@ impl AbcFidelity {
                     lifted_kind: fdata.kind,
                     source_lang: file_method.source_lang,
                     is_external: file_method.is_external,
+                    lifted_is_external: fdata.is_external,
                     had_body: file_method.body.is_some(),
                     return_type,
                     arg_types,

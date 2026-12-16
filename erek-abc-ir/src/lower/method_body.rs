@@ -2,7 +2,7 @@
 //!
 //! [`lower_function`](crate::lower::lower_function) emits entity operands whose
 //! raw values are module-scoped IR identities (never source-file offsets —
-//! `design/ir.md` §1, `design/decisions.md` `ADR-01`, `#50` `R3-D2`):
+//! `ADR-01`, `#50` `R3-D2`):
 //!
 //! - `StringId` operands carry the raw [`Sym`] arena index;
 //! - `MethodId` operands carry the module function-table index
@@ -84,7 +84,8 @@ use crate::lower::{LowerError, LowerOptions, lower_function_with_options};
 /// `AsyncMethod`) or per-instruction duplicate literal-array slots should lift
 /// via [`crate::lift_lossless`] and lower via [`crate::lower_lossless`],
 /// [`crate::rewrite_lossless`], or [`crate::rewrite_lossless_owned`].
-pub fn to_method_body(
+#[cfg(test)]
+pub(crate) fn to_method_body(
     module: &Module,
     func_id: FuncId,
     result: &LayoutResult,
@@ -94,19 +95,19 @@ pub fn to_method_body(
 }
 
 /// Lower every function in `module` in parallel and relocate its entity
-/// operands in-place through a single shared [`EntityResolver`] (#29, `#84`).
+/// operands in-place through a shared internal entity resolver (`#29`, `#84`).
 ///
 /// Bodyless functions (`blocks.is_empty()`) yield `None`; errors are
 /// deterministic (the lowest [`FuncId`]'s error wins, matching sequential
 /// `0..module.functions.len()` lowering).
 ///
-/// Like [`to_method_body`], canonical entity relocation matches `file`'s
-/// literal arrays by strict tag-exactness on canonical [`erek_ir::Const`]
-/// shapes. Callers requiring exact preservation of non-canonical wire literal
-/// tags (`Integer8`, `BuiltinTypeIndex`, `EtsImplements`, `LiteralBufferIndex`,
-/// `AsyncMethod`) or per-occurrence literal-array indices should use
-/// [`crate::lift_lossless`] together with [`crate::lower_lossless`],
-/// [`crate::rewrite_lossless`], or [`crate::rewrite_lossless_owned`].
+/// Canonical entity relocation matches `file`'s literal arrays by strict
+/// tag-exactness on canonical [`erek_ir::Const`] shapes. Callers requiring
+/// exact preservation of non-canonical wire literal tags (`Integer8`,
+/// `BuiltinTypeIndex`, `EtsImplements`, `LiteralBufferIndex`, `AsyncMethod`) or
+/// per-occurrence literal-array indices should use [`crate::lift_lossless`]
+/// together with [`crate::lower_lossless`], [`crate::rewrite_lossless`], or
+/// [`crate::rewrite_lossless_owned`].
 pub fn lower_module_bodies(
     module: &Module,
     file: &File,
@@ -431,14 +432,14 @@ impl BaseEntityIndex {
 }
 
 /// Module-scoped reverse entity resolver: IR identities → [`EntityRef`]
-/// handles (`design/ir.md` §5, `ADR-10`, `#50` `R3-D2`, `#72`, `#103`).
+/// handles (`ADR-10`, `#50` `R3-D2`, `#72`, `#103`).
 ///
 /// Built once per `(Module, File)` pair and safe to share across threads
 /// (`Sync`). Lookups run in `O(1)` amortized time for strings (with zero
 /// per-string heap allocations for borrowed MUTF-8 entries) and `O(1)`
 /// worst-case array indexing for methods and pre-memoized `ConstId` literal
 /// shapes.
-pub struct EntityResolver<'a> {
+pub(crate) struct EntityResolver<'a> {
     module: &'a Module,
     file: &'a File,
     index: BaseEntityIndex,
@@ -458,7 +459,8 @@ impl<'a> EntityResolver<'a> {
 
     /// Relocate a lowered function's borrowed [`LayoutResult`] into an
     /// encodable [`MethodBody`].
-    pub fn to_method_body(
+    #[cfg(test)]
+    pub(crate) fn to_method_body(
         &self,
         func_id: FuncId,
         result: &LayoutResult,
@@ -498,7 +500,11 @@ impl<'a> EntityResolver<'a> {
     /// Relocate an owned [`LayoutResult`] in-place into an encodable
     /// [`MethodBody`], moving `result.bytecodes` directly into
     /// [`MethodCode::Decoded`] without cloning (`#84`).
-    pub fn into_method_body(
+    #[expect(
+        clippy::wrong_self_convention,
+        reason = "borrows shared Sync EntityResolver across parallel workers while consuming LayoutResult"
+    )]
+    pub(crate) fn into_method_body(
         &self,
         func_id: FuncId,
         mut result: LayoutResult,
@@ -1361,6 +1367,7 @@ pub(crate) fn relocate_and_compact_entities_in_place(
 
 /// Clone `bytecodes` and relocate/compact its entity operands via
 /// [`relocate_and_compact_entities_in_place`].
+#[cfg(test)]
 pub(crate) fn relocate_and_compact_entities(
     func_id: FuncId,
     bytecodes: &[Bytecode],

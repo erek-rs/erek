@@ -1,6 +1,6 @@
 //! RPO basic-block layout, width-typed edge-copy trampoline emission, jump
 //! target resolution, and try/catch instruction-range reconstruction for
-//! `Dialect::StaticArkTS` (`design/static-core.md` §7.4).
+//! `Dialect::StaticArkTS` (`#137`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 

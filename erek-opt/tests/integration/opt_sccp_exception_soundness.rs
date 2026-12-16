@@ -1,4 +1,4 @@
-//! N38+N41+N47 regression (`design/decisions.md`): SCCP exception soundness ×3,
+//! N38+N41+N47 regression (`erek_opt::sccp`, `erek_opt::peephole`): SCCP exception soundness ×3,
 //! the N47 exception-edge fallthrough, plus the peephole `null → 0.0`
 //! coercion ban.
 //!

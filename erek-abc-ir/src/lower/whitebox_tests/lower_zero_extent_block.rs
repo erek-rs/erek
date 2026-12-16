@@ -11,8 +11,8 @@
 //! swallow the following block into this one's try/handler range —
 //! silent exception misdispatch at runtime.
 
-use crate::lower_suite::common;
-use erek_abc_ir::lower::{LowerError, lower_function};
+use super::common;
+use crate::lower::{LowerError, lower_function};
 use erek_ir::{FunctionKind, Module, Op};
 
 use common::V2Builder;

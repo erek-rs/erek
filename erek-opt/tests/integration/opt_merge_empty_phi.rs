@@ -1,4 +1,4 @@
-//! N27/N23 regression (`design/decisions.md`): the
+//! N27/N23 regression (`erek_opt::dce`, `erek_opt::sccp`): the
 //! optimizer must never leave an EMPTY phi (`Phi { entries: [] }`) on a
 //! reachable block whose result feeds a use.
 //!
@@ -33,7 +33,7 @@ use crate::common;
 use erek_abc::isa::{Bytecode, EncodedCode, Label, Reg, encode as encode_bytecodes};
 use erek_abc::{AccessFlags, Builder, File, Type};
 use erek_abc_ir::lift::lift_file;
-use erek_abc_ir::lower::lower_function;
+use erek_abc_ir::lower::{LowerOptions, lower_module_bodies};
 use erek_ir::verify_module;
 use erek_ir::{
     BlockId, CallKind, Const, Edge, EdgeKind, FuncId, FunctionKind, Module, Op, PhiInput, ValueId,
@@ -256,12 +256,15 @@ fn optimized_namespace_shape_returns_created_object() {
         report.errors
     );
 
-    let result = lower_function(&module, func).expect("optimized function must lower");
-    let halt = Machine::new().run(&result.bytecodes);
+    let bodies = lower_module_bodies(&module, &file, LowerOptions::default())
+        .expect("optimized function must lower");
+    let body = bodies[func.index()].as_ref().expect("lowered body");
+    let bytecodes = body.bytecodes();
+    let halt = Machine::new().run(&bytecodes);
     assert_eq!(
         halt,
         Halt::Return(EMPTY_OBJECT),
         "the only live path returns the created object (N27; bytecodes: {:?})",
-        result.bytecodes
+        bytecodes
     );
 }

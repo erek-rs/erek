@@ -1,73 +1,77 @@
 //! # `erek_abc_ir::lift` — lift converter: `erek_abc::File` → `erek_ir::Module`
 //!
-//! Format-aware lifting layer (`design/ir.md` §3, `design/decisions.md`)
+//! Format-aware lifting layer (`ADR-23`, `ADR-24`, `ADR-26`, `#66`, `#84`, `#148`)
 //! that translates decoded `.abc` containers ([`erek_abc::File`]) into the
 //! format-independent SSA IR ([`erek_ir::Module`]). Alongside [`crate::lower`],
-//! this module is the boundary between the `.abc`/ISA container layer and the
+//! this module forms the boundary between the `.abc`/ISA container layer and the
 //! semantic IR:
 //!
-//! - **Dialect, frame ABI & class metadata (`D3`, `#107`)** —
-//!   [`erek_abc::Dialect`] maps onto [`erek_ir::Module::dialect`] and
-//!   per-function [`erek_ir::FunctionData::dialect`]; [`erek_ir::FrameAbi`],
-//!   [`erek_ir::FuncRole`], and semantic [`erek_ir::Modifiers`] (`NATIVE`,
-//!   `CONCURRENT`, `SENDABLE`) populate per function; and every
-//!   [`erek_ir::ClassData`] header (including [`erek_ir::ClassRole`],
-//!   `module_record`, `scope_names`, `annotations`, and `fields`) plus
-//!   standalone [`erek_ir::Module::module_records`] are published before
-//!   lifting method bodies.
-//! - **Entity resolution → [`erek_ir::SymbolTable`] + [`FuncId`]** — strings
-//!   intern losslessly as content-keyed [`Sym`]s (UTF-8 or raw MUTF-8 bytes);
-//!   method references resolve via dense [`erek_abc::MethodIdx`] slots into
-//!   [`FuncId`] indices (never name-keyed, never raw offsets).
-//! - **Literal arrays → [`erek_ir::ConstPool`] vs. [`crate::LiftedAbc`]** —
-//!   [`crate::lift_file`] projects `.abc` literal arrays into canonical typed
-//!   [`Const`] trees in [`erek_ir::ConstPool`] (including nested arrays,
-//!   literal-buffer refs, inline typed primitive/string arrays, and
-//!   [`Const::MethodRef`]), normalizing wire-level scalar tags (`Integer8` vs.
-//!   `Integer`, `BuiltinTypeIndex`, `EtsImplements`, `AsyncMethod`, etc.) to
-//!   canonical IR shapes; [`crate::lift_lossless`] additionally captures
-//!   per-instruction literal occurrences and exact wire-tag templates inside
-//!   [`crate::LiftedAbc`] for [`crate::lower_lossless`] and
-//!   [`crate::rewrite_lossless`].
-//! - **Module records → [`erek_ir::ModuleRecord`] / [`erek_ir::EsModule`]** —
-//!   standalone `_ESModuleRecord` and `--merge-abc` `moduleRecordIdx`
-//!   field blobs (`FieldValue::ModuleData`) parse into declarations with
-//!   `module_request_idx` resolved to specifier [`Sym`]s (`--merge-abc` records
-//!   register in [`erek_ir::Module::module_records`] with `owner_class` and
-//!   `entry_func` linked to `func_main_0`);
-//!   `moduleRequestPhaseIdx` blobs pair per-record into
-//!   [`erek_ir::ModuleRequest`]`{specifier, lazy}`;
-//!   `_ESScopeNamesRecord` and `--merge-abc` `scopeNames` fields populate
-//!   [`erek_ir::ClassData::scope_names`] and
-//!   [`DebugData::scope_names`](erek_ir::DebugData).
-//! - **Annotations** — the four container retention buckets merge into one
-//!   ordered list per attach site (`compile_time`, `runtime`,
-//!   `compile_time_type`, `runtime_type`).
-//! - **Debug** — line/column tables attach to lifted [`InstId`]s (and
-//!   `Inst.loc`), local variable names carry instruction-extent scopes, and
-//!   parameter names and source text lift into [`DebugData`](erek_ir::DebugData).
-//! - **CFG + Braun SSA (`ADR-26` §2, `#110`, `#125`, via [`erek_ir::ssa_build`])** —
-//!   `u32`→`u16` checked parameter counts, entry parameter seeding, explicit
-//!   frame-initial constants recorded on [`FunctionData::frame_init_consts`]
-//!   ([`Const::Undefined`](erek_ir::Const) for uninitialized vregs,
-//!   [`Const::Hole`](erek_ir::Const) for accumulator-read-before-write),
-//!   catch-handler [`ExceptionParam`](erek_ir::ValueDef) values, and shared
-//!   frontend-neutral leader-partition CFG + iterative Braun SSA construction
-//!   with union-find + user-cascade trivial-phi elimination.
-//! - **Try regions** — structured [`TryRegion`]s preserving full lexical
-//!   [`TryRegion::protected`] and [`Catch`] handler coverage
-//!   whenever any protected block is reachable (`ADR-24` `X5`) while
-//!   materializing [`EdgeKind::Exceptional`](erek_ir::EdgeKind) edges in
-//!   `Block.preds` strictly for throwing `(protected block → handler)` pairs
-//!   (`#100`), followed by dead-island pruning of unreachable blocks and
-//!   completely unreachable try regions (`N18`).
-//! - **Opcode coverage** — every modern (`9.0.0.0`..`24.0.0.0`) and legacy
-//!   (`0.0.0.2`) bytecode opcode maps into the 125-op IR taxonomy (normalizing
-//!   Panda `vreg OP acc` to canonical `lhs OP rhs` and attaching
-//!   [`erek_ir::EnvBase::Current`] to lexical-scope ops; see `translate.rs`).
+//! 1. **Two-Pass Entity Reservation & Bit-Identical Parallel Lifting (`#84`, `ADR-23`)** —
+//!    Pass 1 pre-reserves [`ClassId`] and [`FuncId`] (`== MethodIdx`) slots and
+//!    maps file-global [`erek_abc::FieldIdx`] handles to class-local
+//!    `(`[`ClassId`]`, `[`FieldId`]`)` pairs in deterministic container declaration
+//!    order while building a dense `StringId → Sym` memo (`#72`). Pass 2a publishes
+//!    every [`erek_ir::ClassData`] header (`role`, `module_record`, `scope_names`,
+//!    `annotations`, `fields`, and `methods`) plus standalone
+//!    [`erek_ir::Module::module_records`] (`D3`, `#107`) — and on
+//!    `Dialect::Static` (`0.0.0.6`–`0.1.0.7`) pre-registers external/array/primitive
+//!    stub classes, validates acyclic `super_class` + `interfaces` hierarchies via
+//!    an iterative 3-color workstack (`LiftError::CyclicClassHierarchy`), and
+//!    preserves `Op::CallStatic` / `Op::CallVirt` CHA metadata, `Modifiers::NATIVE`
+//!    ANI declarations, and `Lstd/interop/ESValue;` / `JSRuntime` interop carriers
+//!    (`#66`, `#67`). Pass 2b translates method bodies across Rayon workers
+//!    ([`LiftOptions::parallel`]), and Pass 2c replays per-method symbol, class,
+//!    constant, and literal-array events sequentially via [`erek_ir::IdRemapper`]
+//!    to produce a `100%` [`erek_ir::remap::modules_structurally_eq`] [`Module`].
+//! 2. **CFG, Exact Try Boundaries & Handler-Liveness Pre-Write Splitting (`R2-C1`, `R2-D1`)** —
+//!    Splits decoded [`erek_abc::isa::Bytecode`] and
+//!    [`erek_abc::isa::StaticBytecode`] streams at jump/fallthrough leaders, exact
+//!    `[try_start, try_end)` boundaries, catch-handler entries, and before any
+//!    register write (`sta*` / `mov*`) following a throwing instruction inside a
+//!    protected `try` range when that register is live into an enclosing catch
+//!    handler. Whenever bytecode offset `0` has incoming jump or
+//!    catch edges, method lifting synthesizes a pure zero-predecessor `pre_entry`
+//!    trampoline so `blocks[0]` satisfies the entry invariant without perturbing
+//!    standard functions.
+//! 3. **Braun SSA & Throwing-Only Exceptional Seeding (`ADR-24`, [`erek_ir::ssa_build`])** —
+//!    - Preserves full lexical `[try_start, try_end)` [`TryRegion::protected`] and
+//!      [`Catch`] coverage whenever any protected block is reachable (`X5`) while
+//!      wiring [`EdgeKind::Exceptional`] predecessor edges strictly from protected
+//!      blocks containing throwing instructions (`#100`), followed by post-translation
+//!      pruning of blocks that emitted zero throwing IR ops.
+//!    - Seeds catch-handler `acc` with [`ValueDef::ExceptionParam`] (`N13`), entry
+//!      parameters `v[num_vregs + i]` with [`ValueDef::Param`] (honoring
+//!      [`erek_ir::FrameAbi`] across dynamic `[func][new.target][this]` and static
+//!      `H = 0/1` conventions), and [`FunctionData::frame_init_consts`] with
+//!      [`Const::Undefined`] / [`Const::Hole`] (dynamic) or [`Const::Null`] (static).
+//!    - Constructs minimal SSA via iterative Braun on-the-fly block sealing
+//!      (sealing remaining cyclic blocks in deterministic raw-block order, `N20`),
+//!      sweeps unreachable dead islands (`N18`), runs iterative union-find +
+//!      user-cascade trivial-phi elimination, and attaches LNP line, column,
+//!      parameter-name, source-text, and local-variable scope metadata.
+//! 4. **Literal Arrays, Module Records, Forensic Repair & Bytecode Provenance (`#148`)** —
+//!    - [`lift_file`] / [`lift_file_report`] project literal arrays into canonical
+//!      [`Const`] trees in [`erek_ir::ConstPool`], parse standalone `_ESModuleRecord`
+//!      and `--merge-abc` `moduleRecordIdx` / `moduleRequestPhaseIdx` / `scopeNames`
+//!      records into [`erek_ir::ModuleRecord`]s, and merge all four annotation
+//!      retention buckets in canonical order (`compile_time`, `runtime`,
+//!      `compile_time_type`, `runtime_type`).
+//!    - [`LiftOptions::forensic`] repairs anomalous declaration bodies, missing or
+//!      empty concrete bodies, and out-of-bounds, empty-try, or handler-less
+//!      `TryBlock` / `CatchBlock` entries non-mutatingly on `&File`, emitting
+//!      deterministic [`LiftDiagnostic`]s sorted by ascending [`FuncId`].
+//!    - [`LiftOptions::capture_bytecode_spans`] captures an external
+//!      [`erek_ir::BytecodeProvenance`] side table mapping surviving bytecode-originated
+//!      [`InstId`]s to genuine method-relative `[start_pc, end_pc)` wire byte offsets,
+//!      decoding lazy `MethodSpan` / `StaticMethodSpan` bodies once during body
+//!      translation and reading recorded `MethodBody::wire_offsets` on eager
+//!      `Decoded` bodies.
+//!    - [`lift_lossless`] additionally captures private per-occurrence wire-tag and
+//!      container templates inside [`LiftedAbc`] for [`crate::lower_lossless`] and
+//!      [`crate::rewrite_lossless`].
 //!
-//! Library rule: no panics on data; every malformed or unsupported input
-//! returns a typed [`LiftError`].
+//! Library rule: zero recursion and zero panics on untrusted data; every malformed
+//! or unrepresentable input returns a typed [`LiftError`].
 
 mod cfg;
 mod metadata;
@@ -92,22 +96,27 @@ use erek_ir::{
 use self::cfg::{RawCfg, build_cfg};
 
 pub use self::static_lift::{lift_static_file, lift_static_file_with_options};
-pub use self::translate::{SuperKeyForm, super_key};
 pub use crate::fidelity::LiftedAbc;
 
 const PARALLEL_MIN_METHODS: usize = 32;
 const PARALLEL_MIN_BYTECODES: usize = 1_024;
 
-/// Configuration options for [`lift_file_with_options`].
+/// Configuration options for `.abc` → [`erek_ir::Module`] lifting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiftOptions {
-    /// Retain arena tail capacity instead of calling `shrink_to_fit()` at the
-    /// end of lifting (`true` avoids `~600 MiB` arena reallocation when the
-    /// caller immediately appends an OpenHarmony lifecycle harness, `#71`).
+    /// Retain arena tail capacity instead of calling `shrink_to_fit()`.
     pub retain_tail_capacity: bool,
-    /// Lift method bodies in parallel across Rayon workers while merging into
-    /// a 100% structurally identical [`Module`] (`#84`).
+    /// Lift method bodies in parallel across Rayon workers (`N20` deterministic).
     pub parallel: bool,
+    /// Forensic recovery mode: non-mutatingly strip anomalous bodies on
+    /// external/abstract/native declarations, degrade missing or empty
+    /// concrete method bodies to external stubs, and filter out-of-bounds,
+    /// empty-try, or handler-less `TryBlock` / `CatchBlock` entries with
+    /// structured [`LiftDiagnostic`]s.
+    pub forensic: bool,
+    /// Capture an external [`erek_ir::BytecodeProvenance`] side table mapping
+    /// live lifted [`erek_ir::InstId`]s to method-relative `[start_pc, end_pc)` byte spans.
+    pub capture_bytecode_spans: bool,
 }
 
 impl Default for LiftOptions {
@@ -115,13 +124,112 @@ impl Default for LiftOptions {
         Self {
             retain_tail_capacity: false,
             parallel: true,
+            forensic: false,
+            capture_bytecode_spans: false,
         }
     }
 }
 
+/// Kind of non-mutating forensic recovery performed during `.abc` lifting.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LiftDiagnosticKind {
+    /// An unexpected bytecode body on an external, abstract, or native
+    /// declaration was ignored and lifted as a bodyless declaration.
+    DeclarationBodyStripped,
+    /// An empty (`0`-instruction) concrete method body was degraded to an
+    /// external bodyless stub.
+    EmptyBodyStubbed,
+    /// A missing concrete method body (`body: None`) was degraded to an
+    /// external bodyless stub.
+    MissingBodyStubbed,
+    /// Out-of-bounds, empty-try (`len == 0`), or handler-less (`catches.is_empty()`)
+    /// `TryBlock` / `CatchBlock` entries were filtered during forensic CFG
+    /// construction without mutating `File` (valid zero-length catch extents
+    /// `cb.len == 0` with `cb.handler < bytecodes.len()` are preserved).
+    InvalidExceptionHandlersFiltered {
+        /// Number of invalid `TryBlock` or `CatchBlock` entries dropped.
+        dropped_count: u32,
+    },
+}
+
+impl LiftDiagnosticKind {
+    /// Machine-readable diagnostic category (`"method_body"` or `"exception_handler"`).
+    #[inline]
+    #[must_use]
+    pub const fn category(&self) -> &'static str {
+        match self {
+            Self::DeclarationBodyStripped | Self::EmptyBodyStubbed | Self::MissingBodyStubbed => {
+                "method_body"
+            }
+            Self::InvalidExceptionHandlersFiltered { .. } => "exception_handler",
+        }
+    }
+}
+
+impl std::fmt::Display for LiftDiagnosticKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DeclarationBodyStripped => f.write_str(
+                "unexpected bytecode body on external/abstract/native declaration stripped",
+            ),
+            Self::EmptyBodyStubbed => f.write_str("empty bytecode body degraded to external stub"),
+            Self::MissingBodyStubbed => {
+                f.write_str("missing bytecode body degraded to external stub")
+            }
+            Self::InvalidExceptionHandlersFiltered { dropped_count } => write!(
+                f,
+                "ignored {dropped_count} out-of-bounds, empty-try, or handler-less try/catch entry(ies)"
+            ),
+        }
+    }
+}
+
+/// Structured diagnostic recorded when [`LiftOptions::forensic`] repairs an
+/// anomalous method body or filters invalid exception-handler entries without
+/// mutating [`erek_abc::File`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LiftDiagnostic {
+    /// Lifted function in [`erek_ir::Module::functions`].
+    pub func: FuncId,
+    /// Byte offset of the repaired method record inside the `.abc` container (`Method::offset`).
+    pub method_offset: u32,
+    /// Specific forensic repair applied to the method.
+    pub kind: LiftDiagnosticKind,
+}
+
+impl LiftDiagnostic {
+    /// Machine-readable diagnostic category (`"method_body"` or `"exception_handler"`).
+    #[inline]
+    #[must_use]
+    pub const fn category(&self) -> &'static str {
+        self.kind.category()
+    }
+}
+
+impl std::fmt::Display for LiftDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.kind, f)
+    }
+}
+
+/// Complete output of [`lift_file_report`], pairing the lifted [`Module`] with
+/// optional [`erek_ir::BytecodeProvenance`] and deterministic [`LiftDiagnostic`]s.
+#[derive(Clone, Debug)]
+pub struct LiftOutput {
+    /// Canonical lifted SSA IR module.
+    pub module: Module,
+    /// Method-relative `[start_pc, end_pc)` byte-offset provenance side table
+    /// when [`LiftOptions::capture_bytecode_spans`] is `true` (`None` otherwise).
+    pub bytecode_spans: Option<erek_ir::BytecodeProvenance>,
+    /// Forensic method-repair diagnostics ordered deterministically by
+    /// ascending [`FuncId`] (empty when [`LiftOptions::forensic`] is `false`).
+    pub diagnostics: Vec<LiftDiagnostic>,
+}
+
 /// Errors that can occur during lifting (no panics on untrusted data;
 /// `Unsupported*` variants are restricted to constructs with zero upstream VM
-/// semantics per `design/decisions.md` ADR-07).
+/// semantics per `ADR-07`).
 #[derive(Debug, thiserror::Error)]
 pub enum LiftError {
     /// An entity operand could not be resolved through the owning
@@ -299,6 +407,9 @@ pub enum LiftError {
     /// Constant pool or child-arena capacity overflow (`#148`).
     #[error("constant pool capacity overflow: {0}")]
     ConstPoolOverflow(#[from] erek_ir::consts::ConstPoolOverflow),
+    /// Bytecode provenance side-table capacity overflow (`#148`).
+    #[error("bytecode provenance table capacity overflow: {0}")]
+    ProvenanceOverflow(#[from] erek_ir::provenance::ProvenanceOverflow),
 }
 
 /// Shared interface over sequential [`Lifter`] and worker-local
@@ -395,6 +506,10 @@ pub(crate) struct Lifter<'f> {
     /// Deferred constant-pool capacity overflow encountered during scalar/shape
     /// interning (`#148`).
     pub(crate) const_overflow: Option<erek_ir::consts::ConstPoolOverflow>,
+    /// Forensic method-repair diagnostics ordered deterministically by ascending [`FuncId`].
+    pub(crate) diagnostics: Vec<LiftDiagnostic>,
+    /// Opt-in method-relative `[start_pc, end_pc)` byte-offset provenance side table.
+    pub(crate) bytecode_spans: Option<erek_ir::BytecodeProvenance>,
 }
 
 impl<'f> Lifter<'f> {
@@ -428,6 +543,8 @@ impl<'f> Lifter<'f> {
             class_module_slots: Vec::new(),
             standalone_module_slots: OnceLock::new(),
             const_overflow: None,
+            diagnostics: Vec::new(),
+            bytecode_spans: None,
         }
     }
 
@@ -694,16 +811,24 @@ pub fn lift_file(file: &File) -> Result<Module, LiftError> {
 
 /// Lift an entire ABC file into an [`erek_ir::Module`] with explicit [`LiftOptions`].
 pub fn lift_file_with_options(file: &File, options: &LiftOptions) -> Result<Module, LiftError> {
-    lift_file_impl(file, options, false)
+    lift_file_report(file, options).map(|o| o.module)
+}
+
+/// Lift an entire ABC file (dynamic `FileType::Dynamic` or static `Dialect::Static`)
+/// into a [`LiftOutput`] carrying the lifted [`Module`], optional
+/// [`erek_ir::BytecodeProvenance`], and deterministic [`LiftDiagnostic`]s (`#148`).
+pub fn lift_file_report(file: &File, options: &LiftOptions) -> Result<LiftOutput, LiftError> {
+    lift_file_report_impl(file, options, false)
 }
 
 /// Lift an entire ABC file (dynamic `FileType::Dynamic` or static
 /// `Dialect::Static`) into a [`LiftedAbc`] pairing the canonical
-/// [`erek_ir::Module`] with `.abc` wire-fidelity provenance (`#148`).
+/// [`erek_ir::Module`] with `.abc` wire-fidelity provenance, optional
+/// [`erek_ir::BytecodeProvenance`], and deterministic [`LiftDiagnostic`]s (`#148`).
 ///
 /// The returned `LiftedAbc::module` is `100%` bit-for-bit identical to
 /// [`lift_file_with_options`], and `options.parallel = true` vs `false` produces
-/// identical `module` and fidelity provenance.
+/// identical `module`, `bytecode_spans`, `diagnostics`, and fidelity provenance.
 pub fn lift_lossless(file: &File, options: &LiftOptions) -> Result<LiftedAbc, LiftError> {
     lift_lossless_impl(file, options, false)
 }
@@ -719,9 +844,18 @@ pub(crate) fn lift_lossless_forced_parallel(
         &LiftOptions {
             retain_tail_capacity,
             parallel: true,
+            ..LiftOptions::default()
         },
         true,
     )
+}
+
+#[cfg(test)]
+pub(crate) fn lift_lossless_with_options_forced_parallel(
+    file: &File,
+    options: &LiftOptions,
+) -> Result<LiftedAbc, LiftError> {
+    lift_lossless_impl(file, options, true)
 }
 
 fn lift_lossless_impl(
@@ -743,6 +877,8 @@ fn lift_lossless_impl(
     );
     Ok(LiftedAbc {
         module: lf.module,
+        bytecode_spans: lf.bytecode_spans,
+        diagnostics: lf.diagnostics,
         fidelity,
     })
 }
@@ -753,25 +889,40 @@ pub(crate) fn lift_file_forced_parallel(
     file: &File,
     retain_tail_capacity: bool,
 ) -> Result<Module, LiftError> {
-    lift_file_impl(
+    lift_file_report_impl(
         file,
         &LiftOptions {
             retain_tail_capacity,
             parallel: true,
+            ..LiftOptions::default()
         },
         true,
     )
+    .map(|o| o.module)
 }
 
-fn lift_file_impl(
+#[cfg(test)]
+pub(crate) fn lift_file_report_forced_parallel(
+    file: &File,
+    options: &LiftOptions,
+) -> Result<LiftOutput, LiftError> {
+    lift_file_report_impl(file, options, true)
+}
+
+fn lift_file_report_impl(
     file: &File,
     options: &LiftOptions,
     force_parallel: bool,
-) -> Result<Module, LiftError> {
+) -> Result<LiftOutput, LiftError> {
     if file.dialect() == Some(erek_abc::Dialect::Static) {
-        return static_lift::lift_static_file_impl(file, options, force_parallel);
+        return static_lift::lift_static_report_impl(file, options, force_parallel);
     }
-    lift_dynamic_core(file, options, force_parallel, false).map(|lf| lf.module)
+    let lf = lift_dynamic_core(file, options, force_parallel, false)?;
+    Ok(LiftOutput {
+        module: lf.module,
+        bytecode_spans: lf.bytecode_spans,
+        diagnostics: lf.diagnostics,
+    })
 }
 
 fn lift_dynamic_core<'f>(
@@ -781,10 +932,11 @@ fn lift_dynamic_core<'f>(
     record_fidelity: bool,
 ) -> Result<Lifter<'f>, LiftError> {
     if file.all_methods().any(|(_, m)| {
-        matches!(
-            m.body.as_ref().map(|b| &b.code),
-            Some(erek_abc::MethodCode::Static(_))
-        )
+        (!options.forensic || !m.is_external)
+            && matches!(
+                m.body.as_ref().map(|b| &b.code),
+                Some(erek_abc::MethodCode::Static(_))
+            )
     }) {
         return Err(LiftError::StaticFileRequiresStaticLifter);
     }
@@ -894,26 +1046,49 @@ fn lift_dynamic_core<'f>(
     // Pass 2b — lift method bodies either in parallel (with deterministic
     // Pass-2c event-stream replay, `#84`) or sequentially.
     if use_parallel {
-        let res = parallel::lift_methods_parallel(
-            &mut lf,
-            &class_schedule,
-            total_methods,
-            options.retain_tail_capacity,
-        );
+        let res = parallel::lift_methods_parallel(&mut lf, &class_schedule, total_methods, options);
         lf.check_const_overflow(res)?;
     } else {
+        let mut seq_spans: Vec<(InstId, erek_ir::BytecodeSpan)> = if options.capture_bytecode_spans
+        {
+            Vec::with_capacity(total_bytecodes)
+        } else {
+            Vec::new()
+        };
         for (class_id, class, base) in class_schedule {
             for (mi, method) in class.methods.iter().enumerate() {
                 let func_id = FuncId::new(base + mi as u32);
-                let res = lift_method_with(&mut lf, class_id, method, func_id);
-                let fd = lf.check_const_overflow(res)?;
-                lf.module.functions[func_id.index()] = fd;
+                let res = lift_method_with(
+                    &mut lf,
+                    class_id,
+                    method,
+                    func_id,
+                    options.forensic,
+                    options.capture_bytecode_spans,
+                );
+                let lifted = lf.check_const_overflow(res)?;
+                if let Some(diag) = lifted.diagnostic {
+                    lf.diagnostics.push(diag);
+                }
+                if options.capture_bytecode_spans {
+                    seq_spans.extend(lifted.inst_spans);
+                }
+                lf.module.functions[func_id.index()] = lifted.fd;
             }
+        }
+        if options.capture_bytecode_spans {
+            lf.bytecode_spans = Some(build_bytecode_provenance(
+                lf.module.insts.len(),
+                seq_spans,
+                &lf.module,
+                options.retain_tail_capacity,
+            )?);
         }
     }
     lf.check_const_overflow(Ok(()))?;
 
     if !options.retain_tail_capacity {
+        lf.diagnostics.shrink_to_fit();
         for cls in &mut lf.module.classes {
             cls.interfaces.shrink_to_fit();
             cls.fields.shrink_to_fit();
@@ -941,14 +1116,106 @@ fn lift_dynamic_core<'f>(
     Ok(lf)
 }
 
+/// Fallibly construct, populate, and prune a [`erek_ir::BytecodeProvenance`]
+/// side table across sequential and parallel `.abc` lifting paths (`#148`).
+pub(crate) fn build_bytecode_provenance(
+    inst_capacity: usize,
+    spans: impl IntoIterator<Item = (InstId, erek_ir::BytecodeSpan)>,
+    module: &Module,
+    retain_tail_capacity: bool,
+) -> Result<erek_ir::BytecodeProvenance, LiftError> {
+    let mut prov = erek_ir::BytecodeProvenance::try_with_inst_capacity(inst_capacity)?;
+    for (iid, span) in spans {
+        prov.try_set(iid, span)?;
+    }
+    prov.retain_live_in_module(module);
+    if !retain_tail_capacity {
+        prov.shrink_to_fit();
+    }
+    Ok(prov)
+}
+
+pub(crate) struct LiftedDynamicMethod {
+    pub(crate) fd: FunctionData,
+    pub(crate) diagnostic: Option<LiftDiagnostic>,
+    pub(crate) inst_spans: Vec<(InstId, erek_ir::BytecodeSpan)>,
+}
+
+#[inline]
+pub(crate) fn is_valid_forensic_try_range(tb: &erek_abc::TryBlock, bytecode_len: usize) -> bool {
+    tb.len > 0
+        && (tb.start as usize)
+            .checked_add(tb.len as usize)
+            .is_some_and(|end| end <= bytecode_len)
+}
+
+#[inline]
+pub(crate) fn is_valid_forensic_catch_range(
+    cb: &erek_abc::CatchBlock,
+    bytecode_len: usize,
+) -> bool {
+    (cb.handler as usize) < bytecode_len
+        && (cb.handler as usize)
+            .checked_add(cb.len as usize)
+            .is_some_and(|end| end <= bytecode_len)
+}
+
+/// Non-mutatingly filter out-of-bounds, empty-try (`len == 0`), or handler-less
+/// (`catches.is_empty()`) `TryBlock` and `CatchBlock` entries against
+/// `bytecode_len` in forensic recovery mode, returning the surviving `TryBlock`
+/// slice and the number of dropped invalid `TryBlock` / `CatchBlock` entries.
+pub(crate) fn filter_forensic_try_blocks(
+    try_blocks: &[erek_abc::TryBlock],
+    bytecode_len: usize,
+) -> (std::borrow::Cow<'_, [erek_abc::TryBlock]>, u32) {
+    if try_blocks.iter().all(|tb| {
+        is_valid_forensic_try_range(tb, bytecode_len)
+            && !tb.catches.is_empty()
+            && tb
+                .catches
+                .iter()
+                .all(|cb| is_valid_forensic_catch_range(cb, bytecode_len))
+    }) {
+        return (std::borrow::Cow::Borrowed(try_blocks), 0);
+    }
+
+    let mut dropped_count = 0u32;
+    let mut filtered = Vec::with_capacity(try_blocks.len());
+    for tb in try_blocks {
+        if !is_valid_forensic_try_range(tb, bytecode_len) || tb.catches.is_empty() {
+            dropped_count = dropped_count.saturating_add(1);
+            continue;
+        }
+        let mut catches = Vec::with_capacity(tb.catches.len());
+        for cb in &tb.catches {
+            if is_valid_forensic_catch_range(cb, bytecode_len) {
+                catches.push(*cb);
+            } else {
+                dropped_count = dropped_count.saturating_add(1);
+            }
+        }
+        if !catches.is_empty() {
+            filtered.push(erek_abc::TryBlock {
+                start: tb.start,
+                len: tb.len,
+                catches,
+            });
+        }
+    }
+    (std::borrow::Cow::Owned(filtered), dropped_count)
+}
+
 /// Lift a single method body against `lf` (sequential [`Lifter`] or worker-local
-/// [`parallel::MethodLiftCtx`]), returning the completed [`FunctionData`].
+/// [`parallel::MethodLiftCtx`]), returning the completed [`FunctionData`],
+/// optional forensic [`LiftDiagnostic`], and opt-in bytecode spans.
 pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
     lf: &mut B,
     class_id: ClassId,
     method: &'f Method,
     func_id: FuncId,
-) -> Result<FunctionData, LiftError> {
+    forensic: bool,
+    capture_bytecode_spans: bool,
+) -> Result<LiftedDynamicMethod, LiftError> {
     let dialect = lf.backend_dialect();
     let name = lf
         .backend_sym_of_file_sid(method.name)
@@ -962,20 +1229,57 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
     fd.is_external = method.is_external;
     fd.annotations = metadata::lift_annotations(lf, &method.annotations)?;
 
+    if method.is_external && method.body.is_some() {
+        if !forensic {
+            return Err(LiftError::BodylessMethodHasBody);
+        }
+        fd.is_external = true;
+        fd.params = metadata::external_params(lf, method);
+        fd.params.shrink_to_fit();
+        fd.annotations.shrink_to_fit();
+        return Ok(LiftedDynamicMethod {
+            fd,
+            diagnostic: Some(LiftDiagnostic {
+                func: func_id,
+                method_offset: method.offset,
+                kind: LiftDiagnosticKind::DeclarationBodyStripped,
+            }),
+            inst_spans: Vec::new(),
+        });
+    }
+
     let Some(body) = method.body.as_ref() else {
         // v0.1 hard-errors on any body-less method. v0.2 keeps the hard
-        // error for NON-external methods (parity) but lifts external
-        // (native/foreign) declarations into bodyless external
-        // functions — the verifier's MissingBody rule allows exactly
-        // that shape (documented divergence: strictly more permissive,
-        // zero corpus impact).
+        // error for NON-external methods (parity) in strict mode, lifts
+        // external (native/foreign) declarations into bodyless external
+        // functions, and in forensic mode degrades missing concrete bodies
+        // to external stubs with `MissingBodyStubbed`.
         if !method.is_external {
-            return Err(LiftError::NoBody);
+            if !forensic {
+                return Err(LiftError::NoBody);
+            }
+            fd.is_external = true;
+            fd.params = metadata::external_params(lf, method);
+            fd.params.shrink_to_fit();
+            fd.annotations.shrink_to_fit();
+            return Ok(LiftedDynamicMethod {
+                fd,
+                diagnostic: Some(LiftDiagnostic {
+                    func: func_id,
+                    method_offset: method.offset,
+                    kind: LiftDiagnosticKind::MissingBodyStubbed,
+                }),
+                inst_spans: Vec::new(),
+            });
         }
         fd.params = metadata::external_params(lf, method);
         fd.params.shrink_to_fit();
         fd.annotations.shrink_to_fit();
-        return Ok(fd);
+        return Ok(LiftedDynamicMethod {
+            fd,
+            diagnostic: None,
+            inst_spans: Vec::new(),
+        });
     };
 
     match &body.code {
@@ -986,10 +1290,42 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
     }
 
     // Borrow `Decoded` in O(1) or transiently decode `MethodSpan` ONCE for this
-    // method (`#49`), dropping any temporary `Vec<Bytecode>` when returning.
-    let bytecodes_cow = body.bytecodes();
+    // method (`#49`, capturing wire byte offsets in the same single decode pass
+    // when `capture_bytecode_spans` is enabled).
+    let mut span_wire_offsets: Option<(Vec<u32>, u32)> = None;
+    let bytecodes_cow: std::borrow::Cow<'_, [erek_abc::isa::Bytecode]> =
+        match (capture_bytecode_spans, &body.code) {
+            (true, erek_abc::MethodCode::Span(span)) => {
+                let pairs = span.decode_with_offsets();
+                let mut bcs = Vec::with_capacity(pairs.len());
+                let mut offs = Vec::with_capacity(pairs.len());
+                for (bc, off) in pairs {
+                    bcs.push(bc);
+                    offs.push(off);
+                }
+                let byte_len = u32::try_from(span.bytes().len()).unwrap_or(u32::MAX);
+                span_wire_offsets = Some((offs, byte_len));
+                std::borrow::Cow::Owned(bcs)
+            }
+            _ => body.bytecodes(),
+        };
     let bytecodes: &[erek_abc::isa::Bytecode] = &bytecodes_cow;
     if bytecodes.is_empty() {
+        if forensic && !method.is_external {
+            fd.is_external = true;
+            fd.params = metadata::external_params(lf, method);
+            fd.params.shrink_to_fit();
+            fd.annotations.shrink_to_fit();
+            return Ok(LiftedDynamicMethod {
+                fd,
+                diagnostic: Some(LiftDiagnostic {
+                    func: func_id,
+                    method_offset: method.offset,
+                    kind: LiftDiagnosticKind::EmptyBodyStubbed,
+                }),
+                inst_spans: Vec::new(),
+            });
+        }
         return Err(LiftError::EmptyBytecode);
     }
 
@@ -1009,7 +1345,21 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
             num_args: body.num_args,
         })?;
 
-    let raw_cfg = build_cfg(bytecodes, &body.try_blocks)?;
+    let (try_blocks_cow, dropped_handlers) = if forensic {
+        filter_forensic_try_blocks(&body.try_blocks, bytecodes.len())
+    } else {
+        (std::borrow::Cow::Borrowed(body.try_blocks.as_slice()), 0)
+    };
+    let try_blocks: &[erek_abc::TryBlock] = &try_blocks_cow;
+    let diagnostic = (dropped_handlers > 0).then_some(LiftDiagnostic {
+        func: func_id,
+        method_offset: method.offset,
+        kind: LiftDiagnosticKind::InvalidExceptionHandlersFiltered {
+            dropped_count: dropped_handlers,
+        },
+    });
+
+    let raw_cfg = build_cfg(bytecodes, try_blocks)?;
 
     // #32: If raw block 0 (bytecode offset 0) has any incoming edge — a
     // loop back-edge (`jmp 0` / `jnez 0`), a single-block self-loop at 0,
@@ -1022,8 +1372,7 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
         .blocks
         .iter()
         .any(|rb| rb.succs.contains(&0) || rb.catch_succs.contains(&0))
-        || body
-            .try_blocks
+        || try_blocks
             .iter()
             .flat_map(|tb| &tb.catches)
             .any(|c| c.handler == 0);
@@ -1104,9 +1453,9 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
         }
     }
 
-    // Try regions (protected ranges + handler blocks) from the original
-    // try_blocks.
-    fd.try_regions = build_try_regions(lf, body, &raw_cfg, &block_map)?;
+    // Try regions (protected ranges + handler blocks) from the active
+    // `try_blocks` slice.
+    fd.try_regions = build_try_regions(lf, try_blocks, &raw_cfg, &block_map)?;
 
     // SSA construction context.
     let mut fx = translate::FnLift::new(
@@ -1286,23 +1635,54 @@ pub(crate) fn lift_method_with<'f, B: LiftBackend<'f>>(
     // locals with scope extents, param names, source file/code).
     metadata::finish_debug(&mut fx, &mut fd);
 
+    let mut inst_spans = Vec::new();
+    if capture_bytecode_spans {
+        let wire_offsets = match &span_wire_offsets {
+            Some((offs, byte_len)) => Some((offs.as_slice(), *byte_len)),
+            None => body
+                .wire_offsets()
+                .map(|w| (w.inst_offsets, w.code_byte_len)),
+        };
+        if let Some((offs, code_byte_len)) = wire_offsets {
+            let blocks_arena = fx.lf.arenas().blocks();
+            for &bb in &fd.blocks {
+                for &iid in &blocks_arena[bb.index()].insts {
+                    if let Some(&pc_idx) = fx.inst_pc.get(&iid)
+                        && let Some(&start_pc) = offs.get(pc_idx as usize)
+                    {
+                        let end_pc = offs
+                            .get((pc_idx as usize).saturating_add(1))
+                            .copied()
+                            .unwrap_or(code_byte_len);
+                        inst_spans
+                            .push((iid, erek_ir::BytecodeSpan::new(func_id, start_pc, end_pc)));
+                    }
+                }
+            }
+        }
+    }
+
     shrink_function_data(&mut fd, fx.lf.arenas_mut());
 
-    Ok(fd)
+    Ok(LiftedDynamicMethod {
+        fd,
+        diagnostic,
+        inst_spans,
+    })
 }
 
-/// Build structured try regions from the original bytecode `try_blocks`.
+/// Build structured try regions from the active `try_blocks` slice.
 /// Catch exception values start as a placeholder and are filled by the
 /// N13 handler seeding in [`lift_method_with`].
 fn build_try_regions<'f, B: LiftBackend<'f>>(
     lf: &mut B,
-    body: &MethodBody,
+    try_blocks: &[erek_abc::TryBlock],
     raw_cfg: &RawCfg,
     block_map: &[BlockId],
 ) -> Result<Vec<TryRegion>, LiftError> {
-    let mut regions = Vec::with_capacity(body.try_blocks.len());
+    let mut regions = Vec::with_capacity(try_blocks.len());
 
-    for try_block in &body.try_blocks {
+    for try_block in try_blocks {
         let try_start = try_block.start as usize;
         let try_end = try_start.saturating_add(try_block.len as usize);
 

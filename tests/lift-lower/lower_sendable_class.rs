@@ -35,7 +35,7 @@ use std::path::PathBuf;
 use erek_abc::File;
 use erek_abc::isa::Bytecode;
 use erek_abc_ir::lift::lift_file;
-use erek_abc_ir::lower::{lower_function, to_method_body};
+use erek_abc_ir::lower::{LowerOptions, lower_module_bodies};
 use erek_ir::{FuncId, Module, Op, verify_module};
 
 fn corpus_root() -> PathBuf {
@@ -149,27 +149,21 @@ fn sendable_class_opcode_identity_roundtrips_v2() {
     let report = verify_module(&module);
     assert!(report.errors.is_empty(), "verify: {:?}", report.errors);
 
-    // (2) Lower every function; the lowered stream must re-emit the
-    // SENDABLE opcode (never the contemporary defineclasswithbuffer).
-    let mut bodies = Vec::new();
-    let mut lowered_sendable = 0usize;
-    for index in 0..module.functions.len() {
-        let func_id = FuncId::new(index as u32);
-        let func = module.func(func_id).expect("function-table index");
-        if func.blocks.is_empty() {
-            bodies.push(None);
-            continue;
-        }
-        let lowered = lower_function(&module, func_id).expect("lower");
-        lowered_sendable += lowered
-            .bytecodes
-            .iter()
-            .filter(|bc| matches!(bc, Bytecode::CallruntimeDefinesendableclass(..)))
-            .count();
-        bodies.push(Some(
-            to_method_body(&module, func_id, &lowered, &file).expect("to_method_body"),
-        ));
-    }
+    // (2) Lower every function via `lower_module_bodies`; the lowered stream
+    // must re-emit the SENDABLE opcode (never the contemporary
+    // defineclasswithbuffer).
+    let bodies =
+        lower_module_bodies(&module, &file, LowerOptions::default()).expect("lower_module_bodies");
+    let lowered_sendable: usize = bodies
+        .iter()
+        .flatten()
+        .map(|body| {
+            body.bytecodes()
+                .iter()
+                .filter(|bc| matches!(bc, Bytecode::CallruntimeDefinesendableclass(..)))
+                .count()
+        })
+        .sum();
     assert_eq!(
         lowered_sendable, source_count,
         "isel must re-emit callruntime.definesendableclass (NOT the \

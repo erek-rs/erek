@@ -1,4 +1,4 @@
-//! N44 red-first evidence (`design/decisions.md` `D2`/`N44`): a naive inline
+//! N44 red-first evidence (`D2`/`N44`, `erek_opt::inline`): a naive inline
 //! splice produces module-INVALID IR when callee parameters are left unmapped,
 //! call-site predecessors are not rebuilt, or try regions are lost. This test
 //! demonstrates that a naive inliner with those three defect shapes triggers

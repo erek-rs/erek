@@ -5,9 +5,9 @@
 //! entries from `func.frame_init_consts`, so lowering skips unused seed loads
 //! automatically without any `LowerOptions` flag (`v2opt` parity).
 
-use crate::lower_suite::common;
+use super::common;
+use crate::lower::lower_function;
 use erek_abc::isa::Bytecode;
-use erek_abc_ir::lower::lower_function;
 use erek_ir::verify_module;
 use erek_ir::{Const, Module, Op};
 

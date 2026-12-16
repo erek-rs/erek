@@ -14,7 +14,7 @@ use crate::lift::backend::HbcLiftBackend;
 use crate::lift::cfg::ReifiedEnvOp;
 use crate::lift::error::LiftError;
 
-use super::{DeferredSlotOp, FnLiftCtx};
+use super::{DeferredSlotOp, FnLiftCtx, require_invariant};
 
 /// Tracked key recorded on a `NewObjectWithParent(null)` excluded-keys set.
 #[derive(Clone, Copy, Debug)]
@@ -631,11 +631,10 @@ pub(super) fn translate_prop_env<B: HbcLiftBackend>(
             ctx.invalidate_tracked_obj(val_v);
             ctx.invalidate_tracked_obj(recv_v);
             if is_strict != 0 {
-                let fid = ctx
-                    .prescan
-                    .helpers
-                    .put_with_receiver
-                    .expect("put_with_receiver helper reserved in prescan");
+                let fid = require_invariant(
+                    ctx.prescan.helpers.put_with_receiver,
+                    "put_with_receiver helper reserved in prescan",
+                )?;
                 let _ = ctx.emit_helper_call(fid, 4, vec![obj_v, key_v, val_v, recv_v]);
             } else {
                 let refl = ctx.emit_val(Op::TryGetGlobal {
@@ -693,9 +692,10 @@ pub(super) fn translate_prop_env<B: HbcLiftBackend>(
         // ── Lexical Environments (`ADR-26` §3) & Closures ───────────────────
         HbcOp::GetEnvironment { dst, depth }
         | HbcOp::GetParentEnvironment { dst, level: depth } => {
-            let entry_env = ctx
-                .entry_env
-                .expect("entry_env allocated when has_env_ops is true");
+            let entry_env = require_invariant(
+                ctx.entry_env,
+                "entry_env allocated when has_env_ops is true",
+            )?;
             let v = if depth == 0 {
                 entry_env
             } else {
@@ -735,11 +735,11 @@ pub(super) fn translate_prop_env<B: HbcLiftBackend>(
             let decl_slots = u16::try_from(ctx.func.environment_size)
                 .unwrap_or(u16::MAX)
                 .max(ctx.facts.min_env_slots);
-            emit_outer_func_env(ctx, dst, decl_slots);
+            emit_outer_func_env(ctx, dst, decl_slots)?;
         }
         HbcOp::CreateFunctionEnvironment { dst, size } => {
             let decl_slots = u16::from(size).max(ctx.facts.min_env_slots);
-            emit_outer_func_env(ctx, dst, decl_slots);
+            emit_outer_func_env(ctx, dst, decl_slots)?;
         }
         HbcOp::CreateTopLevelEnvironment { dst, size } => {
             let v = if ctx.facts.reified_env_op[ctx.cur_pc] == ReifiedEnvOp::Alloc {
@@ -910,10 +910,15 @@ fn intern_object_literal_shape<B: HbcLiftBackend>(
     Ok(ctx.backend.intern_const(Const::ObjectLiteral(entries)))
 }
 
-fn emit_outer_func_env<B: HbcLiftBackend>(ctx: &mut FnLiftCtx<'_, B>, dst: Reg, decl_slots: u16) {
-    let entry_env = ctx
-        .entry_env
-        .expect("entry_env allocated when has_env_ops is true");
+fn emit_outer_func_env<B: HbcLiftBackend>(
+    ctx: &mut FnLiftCtx<'_, B>,
+    dst: Reg,
+    decl_slots: u16,
+) -> Result<(), LiftError> {
+    let entry_env = require_invariant(
+        ctx.entry_env,
+        "entry_env allocated when has_env_ops is true",
+    )?;
     let v = if let Some((num_vars, scope_names)) = ctx
         .dbg_ctx
         .intern_outer_scope_names(decl_slots, ctx.backend)
@@ -932,6 +937,7 @@ fn emit_outer_func_env<B: HbcLiftBackend>(ctx: &mut FnLiftCtx<'_, B>, dst: Reg, 
         })
     };
     ctx.write_reg(dst, v);
+    Ok(())
 }
 
 fn emit_own_by_index<B: HbcLiftBackend>(
@@ -1032,8 +1038,8 @@ fn emit_put_own_by_slot_idx<B: HbcLiftBackend>(
     val: ValueId,
     slot_idx: u32,
 ) -> Result<(), LiftError> {
-    let (shape_opt, saw_unsealed) = ctx.resolve_obj_shape(object);
-    if let Some(sid) = shape_opt
+    let resolved = ctx.resolve_obj_shape(object);
+    if let Some(sid) = resolved.shape_id
         && let Some(key_sld) = ctx.shape_keys(sid)?.get(slot_idx as usize).copied()
     {
         match key_sld {
@@ -1080,7 +1086,7 @@ fn emit_put_own_by_slot_idx<B: HbcLiftBackend>(
         value: val,
         kind: OwnStoreKind::OwnProp,
     });
-    if shape_opt.is_none() && saw_unsealed {
+    if resolved.shape_id.is_none() && resolved.saw_unsealed_phi {
         ctx.deferred_slot_ops.push(DeferredSlotOp {
             inst_id,
             obj_val: object,
@@ -1096,8 +1102,8 @@ fn emit_get_own_by_slot_idx<B: HbcLiftBackend>(
     object: ValueId,
     slot_idx: u32,
 ) -> Result<ValueId, LiftError> {
-    let (shape_opt, saw_unsealed) = ctx.resolve_obj_shape(object);
-    if let Some(sid) = shape_opt
+    let resolved = ctx.resolve_obj_shape(object);
+    if let Some(sid) = resolved.shape_id
         && let Some(key_sld) = ctx.shape_keys(sid)?.get(slot_idx as usize).copied()
     {
         match key_sld {
@@ -1120,13 +1126,11 @@ fn emit_get_own_by_slot_idx<B: HbcLiftBackend>(
     }
 
     let fb_sym = ctx.backend.intern_str(&format!("__erek_slot_{slot_idx}"));
-    let (inst_id, Some(res)) = ctx.emit(Op::LoadProp {
+    let (inst_id, res) = ctx.emit_with_val(Op::LoadProp {
         object,
         name: fb_sym,
-    }) else {
-        unreachable!("LoadProp produces a ValueId");
-    };
-    if shape_opt.is_none() && saw_unsealed {
+    });
+    if resolved.shape_id.is_none() && resolved.saw_unsealed_phi {
         ctx.deferred_slot_ops.push(DeferredSlotOp {
             inst_id,
             obj_val: object,

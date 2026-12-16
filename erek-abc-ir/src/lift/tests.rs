@@ -639,6 +639,7 @@ fn forced_parallel_lifting_matches_sequential_across_thread_counts_on_256k_stack
         &LiftOptions {
             retain_tail_capacity: false,
             parallel: false,
+            ..LiftOptions::default()
         },
     )
     .expect("sequential lift succeeds");
@@ -727,6 +728,7 @@ fn forced_parallel_lifting_returns_lowest_method_error_deterministically() {
         &LiftOptions {
             retain_tail_capacity: false,
             parallel: false,
+            ..LiftOptions::default()
         },
     )
     .expect_err("sequential must fail on method 1");
@@ -799,6 +801,7 @@ fn decode_lazy_method_spans_lift_identically_to_eager_decode() {
         &LiftOptions {
             retain_tail_capacity: false,
             parallel: false,
+            ..LiftOptions::default()
         },
     )
     .unwrap();
@@ -1216,6 +1219,7 @@ fn legacy_module_slots_scope_names_and_local_vars_seq_vs_parallel_parity() {
         &LiftOptions {
             retain_tail_capacity: false,
             parallel: false,
+            ..LiftOptions::default()
         },
     )
     .expect("sequential lift succeeds");
@@ -1530,6 +1534,7 @@ fn stage0_roles_modifiers_frame_abi_module_records_and_lhs_rhs_parallel_parity()
         &LiftOptions {
             retain_tail_capacity: false,
             parallel: false,
+            ..LiftOptions::default()
         },
     )
     .expect("sequential lift succeeds");
@@ -1655,6 +1660,7 @@ fn function_kind_concurrent_and_sendable_set_modifiers_without_annotations_seq_a
         &LiftOptions {
             retain_tail_capacity: false,
             parallel: false,
+            ..LiftOptions::default()
         },
     )
     .expect("sequential lift succeeds");
@@ -1769,6 +1775,7 @@ fn static_forced_parallel_on_256k_rayon_stacks_matches_sequential_bit_for_bit() 
         &LiftOptions {
             retain_tail_capacity: false,
             parallel: false,
+            ..LiftOptions::default()
         },
     )
     .unwrap();
@@ -1880,6 +1887,7 @@ fn forensic_dynamic_function_kind_none_strips_0xff00_native_and_abstract_bits() 
         &LiftOptions {
             retain_tail_capacity: false,
             parallel: false,
+            ..LiftOptions::default()
         },
     )
     .expect("sequential dynamic lift succeeds");
@@ -2065,6 +2073,7 @@ fn static_malformed_literal_arrays_match_sequential_and_forced_parallel_errors()
             &LiftOptions {
                 retain_tail_capacity: false,
                 parallel: false,
+                ..LiftOptions::default()
             },
         )
         .expect_err(label);
@@ -2554,6 +2563,7 @@ fn lift_lossless_forced_parallel_matches_sequential_module_and_fidelity_bit_for_
     let seq_opts = LiftOptions {
         retain_tail_capacity: false,
         parallel: false,
+        ..LiftOptions::default()
     };
     let plain_dyn = lift_file_with_options(&dyn_file, &seq_opts).expect("plain dynamic lift");
     let seq_dyn = lift_lossless(&dyn_file, &seq_opts).expect("sequential dynamic lift_lossless");
@@ -2619,4 +2629,348 @@ fn lift_lossless_forced_parallel_matches_sequential_module_and_fidelity_bit_for_
         Ok(())
     );
     assert_eq!(seq_st.fidelity, par_st.fidelity);
+}
+
+#[test]
+fn super_by_index_is_a_hard_error() {
+    use super::translate::{SuperKeyForm, super_key};
+
+    assert!(matches!(
+        super_key(SuperKeyForm::Index(3)),
+        Err(LiftError::UnsupportedSuperByIndex)
+    ));
+    let name = erek_ir::Sym::new(0);
+    assert!(super_key(SuperKeyForm::Name(name)).is_ok());
+    assert!(super_key(SuperKeyForm::Dynamic(erek_ir::ValueId::new(0))).is_ok());
+}
+
+#[test]
+fn literal_value_bigint_and_async_method_lift_and_do_not_alias_in_base_entity_index() {
+    use crate::lower::LowerError;
+    use crate::lower::lower_function;
+    use crate::lower::method_body::to_method_body;
+    use erek_abc::isa::{Bytecode, EntityId, EntityKind, Imm};
+    use erek_abc::{
+        AccessFlags, Class, EntityRef, File, FileType, FunctionKind as FileFunctionKind,
+        LiteralArray, LiteralArrayIdx, LiteralValue, Method, MethodBody, MethodCode, MethodIdx,
+        SourceLang as FileSourceLang, StringPool, Version,
+    };
+    use erek_ir::{Const, ConstId, FuncId, LitMethodKind, Module, Op, verify_module};
+
+    let literal_consumer_file =
+        |bytecodes: Vec<Bytecode>, arrays: Vec<Vec<LiteralValue>>| -> File {
+            let mut strings = StringPool::default();
+            let desc = strings.get_or_intern("LK;");
+            let f_name = strings.get_or_intern("f");
+            let method = Method {
+                name: f_name,
+                offset: 0,
+                access_flags: AccessFlags::PUBLIC,
+                function_kind: FileFunctionKind::None,
+                source_lang: FileSourceLang::EcmaScript,
+                is_external: false,
+                return_type: None,
+                arg_types: Vec::new(),
+                body: Some(MethodBody {
+                    num_vregs: 1,
+                    num_args: 0,
+                    code: MethodCode::Decoded(bytecodes),
+                    entities: HashMap::new().into(),
+                    try_blocks: Vec::new(),
+                    ic_size: None,
+                }),
+                annotations: Default::default(),
+                param_annotations: Default::default(),
+                debug: None,
+            };
+            let class = Class {
+                descriptor: desc,
+                name: desc,
+                access_flags: AccessFlags::PUBLIC,
+                source_lang: FileSourceLang::EcmaScript,
+                source_file: None,
+                is_external: false,
+                super_class: None,
+                interfaces: Vec::new(),
+                methods: vec![method],
+                fields: Vec::new(),
+                annotations: Default::default(),
+            };
+            File {
+                version: Version::new(12, 0, 6, 0),
+                checksum: 0,
+                size: 0,
+                file_type: FileType::Dynamic,
+                strings,
+                classes: [(desc, class)].into_iter().collect(),
+                literal_arrays: arrays.into_iter().map(LiteralArray::new).collect(),
+                literal_array_header_offsets: Vec::new(),
+            }
+        };
+
+    let lifted_array_shape = |file: &File| -> (Module, ConstId) {
+        let m = lift_file(file).expect("lift");
+        assert!(verify_module(&m).errors.is_empty());
+        let alloc = m
+            .insts
+            .iter()
+            .find(|i| matches!(i.op, Op::AllocArray { shape: Some(_) }))
+            .expect("AllocArray emitted");
+        let Op::AllocArray { shape: Some(shape) } = alloc.op else {
+            unreachable!()
+        };
+        (m, shape)
+    };
+
+    // 1. `LiteralValue::BigInt` lifts to `Const::Int64` and resolves back to its
+    //    pre-existing `LiteralArrayIdx` through `BaseEntityIndex`.
+    let mut bigint_file = literal_consumer_file(
+        vec![
+            Bytecode::Createarraywithbuffer(Imm(0), EntityId(0)),
+            Bytecode::Return,
+        ],
+        vec![vec![
+            LiteralValue::BigInt(i64::MIN),
+            LiteralValue::BigInt(-42),
+            LiteralValue::BigInt(i64::MAX),
+        ]],
+    );
+    bigint_file.classes.values_mut().next().unwrap().methods[0]
+        .body
+        .as_mut()
+        .unwrap()
+        .entities
+        .insert(
+            (EntityKind::LiteralarrayId, 0),
+            EntityRef::LiteralArray(LiteralArrayIdx(0)),
+        );
+
+    let (mut m_bi, shape_bi) = lifted_array_shape(&bigint_file);
+    let c_min = m_bi.consts.intern(Const::Int64(i64::MIN));
+    let c_neg = m_bi.consts.intern(Const::Int64(-42));
+    let c_max = m_bi.consts.intern(Const::Int64(i64::MAX));
+    assert_eq!(
+        m_bi.consts.get(shape_bi),
+        Some(erek_ir::ConstView::ArrayLiteral(&[c_min, c_neg, c_max])),
+    );
+
+    let lowered_bi = lower_function(&m_bi, FuncId::new(0))
+        .expect("lower function referencing pre-existing BigInt literal array");
+    let body_bi = to_method_body(&m_bi, FuncId::new(0), &lowered_bi, &bigint_file)
+        .expect("relocate pre-existing BigInt literal array");
+    assert_eq!(
+        body_bi.entities.get(&(EntityKind::LiteralarrayId, 0)),
+        Some(&EntityRef::LiteralArray(LiteralArrayIdx(0))),
+    );
+
+    // 2. `BaseEntityIndex` keeps `LiteralValue::AsyncMethod` strictly distinct from
+    //    `LiteralValue::Method`.
+    let mut non_alias_file = literal_consumer_file(
+        vec![
+            Bytecode::Createarraywithbuffer(Imm(0), EntityId(0)),
+            Bytecode::Return,
+        ],
+        vec![
+            vec![LiteralValue::AsyncMethod(MethodIdx(0))],
+            vec![LiteralValue::Method(MethodIdx(0))],
+        ],
+    );
+    non_alias_file.classes.values_mut().next().unwrap().methods[0]
+        .body
+        .as_mut()
+        .unwrap()
+        .entities
+        .insert(
+            (EntityKind::LiteralarrayId, 0),
+            EntityRef::LiteralArray(LiteralArrayIdx(1)),
+        );
+
+    let (mut m_method, shape_method) = lifted_array_shape(&non_alias_file);
+    let c_mref = m_method.consts.intern(Const::method_ref_with_kind(
+        FuncId::new(0),
+        LitMethodKind::Method,
+    ));
+    assert_eq!(
+        m_method.consts.get(shape_method),
+        Some(erek_ir::ConstView::ArrayLiteral(&[c_mref])),
+    );
+    let lowered_m = lower_function(&m_method, FuncId::new(0)).expect("lower plain Method array");
+    let body_m = to_method_body(&m_method, FuncId::new(0), &lowered_m, &non_alias_file)
+        .expect("resolve plain Method array past leading AsyncMethod slot");
+    assert_eq!(
+        body_m.entities.get(&(EntityKind::LiteralarrayId, 0)),
+        Some(&EntityRef::LiteralArray(LiteralArrayIdx(1))),
+        "BaseEntityIndex must select slot 1 (Method) and never alias slot 0 (AsyncMethod)"
+    );
+
+    // And when a file contains ONLY `[AsyncMethod(0)]`, `to_method_body` rejects
+    // a plain `LitMethodKind::Method` array as `UntraceableEntity(LiteralarrayId)`.
+    let mut async_only_file = non_alias_file;
+    async_only_file.literal_arrays.truncate(1);
+    let alias_err = to_method_body(&m_method, FuncId::new(0), &lowered_m, &async_only_file)
+        .expect_err("plain Method shape must not alias AsyncMethod-only literal array");
+    assert!(matches!(
+        alias_err,
+        LowerError::UntraceableEntity {
+            kind: EntityKind::LiteralarrayId,
+            ..
+        }
+    ));
+
+    // 3. Out-of-range `AsyncMethod(MethodIdx)` fails cleanly with `LiftError::UnresolvedEntity`.
+    let bad_file = literal_consumer_file(
+        vec![
+            Bytecode::DeprecatedCreatearraywithbuffer(Imm(0)),
+            Bytecode::Returnundefined,
+        ],
+        vec![vec![LiteralValue::AsyncMethod(MethodIdx(99))]],
+    );
+    let err = lift_file(&bad_file).expect_err("out-of-range AsyncMethod index");
+    assert!(
+        matches!(err, LiftError::UnresolvedEntity(99)),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn forced_parallel_report_and_lossless_match_sequential_with_forensic_and_spans() {
+    use super::{
+        LiftDiagnosticKind, LiftOptions, lift_file_report, lift_file_report_forced_parallel,
+        lift_lossless, lift_lossless_with_options_forced_parallel,
+    };
+    use erek_abc::isa::{Bytecode, Imm, Reg, StaticBytecode, encode as encode_dyn};
+    use erek_abc::static_builder::{StaticAbcBuilder, StaticType};
+    use erek_abc::{AccessFlags, Builder, Type, decode};
+
+    let opts = LiftOptions {
+        retain_tail_capacity: false,
+        parallel: false,
+        forensic: true,
+        capture_bytecode_spans: true,
+    };
+    let par_opts = LiftOptions {
+        parallel: true,
+        ..opts
+    };
+
+    // 1. Small dynamic fixture with forced parallel.
+    let mut b = Builder::new();
+    b.set_api(12, "");
+    let cls = b.add_global_class();
+    let proto = b.create_proto(Type::Void, &[]);
+    let code = encode_dyn(&[
+        Bytecode::Ldai(Imm(9)),
+        Bytecode::Sta(Reg(0)),
+        Bytecode::Return,
+    ])
+    .unwrap()
+    .code;
+    b.class_add_method(cls, "m0", proto, AccessFlags::STATIC, &code, 1, 3);
+    b.class_add_method(cls, "m1", proto, AccessFlags::STATIC, &code, 1, 3);
+    let mut dyn_file = decode(&b.finalize().unwrap()).unwrap();
+    dyn_file.classes.values_mut().next().unwrap().methods[1].body = None;
+
+    let seq_rep = lift_file_report(&dyn_file, &opts).unwrap();
+    let par_rep = lift_file_report_forced_parallel(&dyn_file, &par_opts).unwrap();
+    assert_eq!(
+        modules_structurally_eq(&seq_rep.module, &par_rep.module),
+        Ok(())
+    );
+    assert_eq!(seq_rep.diagnostics, par_rep.diagnostics);
+    assert_eq!(seq_rep.diagnostics.len(), 1);
+    assert_eq!(
+        seq_rep.diagnostics[0].kind,
+        LiftDiagnosticKind::MissingBodyStubbed
+    );
+    assert_eq!(seq_rep.bytecode_spans, par_rep.bytecode_spans);
+
+    let seq_ll = lift_lossless(&dyn_file, &opts).unwrap();
+    let par_ll = lift_lossless_with_options_forced_parallel(&dyn_file, &par_opts).unwrap();
+    assert_eq!(seq_ll.diagnostics, par_ll.diagnostics);
+    assert_eq!(seq_ll.bytecode_spans, par_ll.bytecode_spans);
+    assert_eq!(seq_ll.fidelity, par_ll.fidelity);
+
+    // 2. Small static fixture with forced parallel.
+    let mut sb = StaticAbcBuilder::new();
+    let scls = sb.add_class("Lpkg/Small;", AccessFlags::PUBLIC | AccessFlags::ABSTRACT);
+    let sp = sb.add_proto(StaticType::Void, &[]);
+    let sm0 = sb.add_method(
+        scls,
+        "a_abs",
+        sp,
+        AccessFlags::PUBLIC | AccessFlags::ABSTRACT,
+    );
+    sb.method_set_body(sm0, 0, 1, &[StaticBytecode::ReturnVoid])
+        .unwrap();
+    let sm1 = sb.add_method(scls, "b_ok", sp, AccessFlags::PUBLIC | AccessFlags::STATIC);
+    sb.method_set_body(sm1, 0, 0, &[StaticBytecode::ReturnVoid])
+        .unwrap();
+    let st_file = decode(&sb.finalize().unwrap()).unwrap();
+
+    let st_seq_rep = lift_file_report(&st_file, &opts).unwrap();
+    let st_par_rep = lift_file_report_forced_parallel(&st_file, &par_opts).unwrap();
+    assert_eq!(
+        modules_structurally_eq(&st_seq_rep.module, &st_par_rep.module),
+        Ok(())
+    );
+    assert_eq!(st_seq_rep.diagnostics, st_par_rep.diagnostics);
+    assert_eq!(
+        st_seq_rep.diagnostics[0].kind,
+        LiftDiagnosticKind::DeclarationBodyStripped
+    );
+    assert_eq!(st_seq_rep.bytecode_spans, st_par_rep.bytecode_spans);
+
+    let st_seq_ll = lift_lossless(&st_file, &opts).unwrap();
+    let st_par_ll = lift_lossless_with_options_forced_parallel(&st_file, &par_opts).unwrap();
+    assert_eq!(st_seq_ll.diagnostics, st_par_ll.diagnostics);
+    assert_eq!(st_seq_ll.bytecode_spans, st_par_ll.bytecode_spans);
+    assert_eq!(st_seq_ll.fidelity, st_par_ll.fidelity);
+}
+
+#[test]
+fn build_bytecode_provenance_propagates_capacity_and_id_overflows_with_typed_source() {
+    use erek_ir::{FuncId, InstId, Module};
+    use std::error::Error as _;
+
+    let module = Module::new();
+    let max_slots = (i32::MAX as usize) / 12;
+
+    // 1. Pre-allocation beyond portable `MAX_PROVENANCE_SLOTS` (`(i32::MAX / 12) + 1`)
+    //    must reject immediately without allocating.
+    let cap_err =
+        super::build_bytecode_provenance(max_slots + 1, std::iter::empty(), &module, false)
+            .expect_err("inst_capacity > MAX_PROVENANCE_SLOTS must return ProvenanceOverflow");
+    assert!(matches!(
+        cap_err,
+        LiftError::ProvenanceOverflow(erek_ir::provenance::ProvenanceOverflow)
+    ));
+    assert!(
+        cap_err
+            .source()
+            .and_then(|s| s.downcast_ref::<erek_ir::provenance::ProvenanceOverflow>())
+            .is_some(),
+        "LiftError::ProvenanceOverflow must preserve typed #[source] ProvenanceOverflow"
+    );
+
+    // 2. `InstId` at slot `max_slots` (`min_len = max_slots + 1`), `InstId(u32::MAX)`,
+    //    and `FuncId(u32::MAX)` must all return `Err(LiftError::ProvenanceOverflow)` via `try_set`.
+    let boundary_iid = InstId::new((i32::MAX as u32) / 12);
+    let valid_fid = FuncId::new(0);
+    for (iid, fid) in [
+        (boundary_iid, valid_fid),
+        (InstId::new(u32::MAX), valid_fid),
+        (InstId::new(0), FuncId::new(u32::MAX)),
+    ] {
+        let err = super::build_bytecode_provenance(
+            0,
+            [(iid, erek_ir::BytecodeSpan::new(fid, 0, 1))],
+            &module,
+            false,
+        )
+        .expect_err("out-of-budget or sentinel IDs must return ProvenanceOverflow");
+        assert!(matches!(
+            err,
+            LiftError::ProvenanceOverflow(erek_ir::provenance::ProvenanceOverflow)
+        ));
+    }
 }

@@ -6,10 +6,10 @@
 //! reverses the REACHABLE post-order first (entry lands at index 0), then
 //! appends the never-visited blocks in stable `func.blocks` order.
 
-use crate::lower_suite::common;
+use super::common;
+use crate::lower::lower_function;
+use crate::lower::regalloc::compute_rpo;
 use erek_abc::isa::{Bytecode, Imm};
-use erek_abc_ir::lower::lower_function;
-use erek_abc_ir::lower::regalloc::compute_rpo;
 use erek_ir::{Catch, FunctionKind, Module, Op, PhiInput, TryRegion, ValueDef};
 
 use common::{Halt, Machine, V2Builder};

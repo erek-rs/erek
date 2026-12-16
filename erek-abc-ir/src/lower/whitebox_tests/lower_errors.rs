@@ -8,12 +8,12 @@
 //! `isel::select` directly with a hand-built [`Suppression`]
 //! (the `lower_cmp_branch_fusion.rs` pattern).
 
-use crate::lower_suite::common;
+use super::common;
 use std::collections::HashMap;
 
+use crate::lower::regalloc::{RegAlloc, RegSlot};
+use crate::lower::{LowerError, fusion, isel, lower_function};
 use erek_abc::isa::{Bytecode, Imm};
-use erek_abc_ir::lower::regalloc::{RegAlloc, RegSlot};
-use erek_abc_ir::lower::{LowerError, fusion, isel, lower_function};
 use erek_ir::{
     BinOp, CallKind, Capture, Const, ConstId, DefineClassData, FuncId, FunctionKind, InstId,
     Module, Op, PropKey, Ty, Value, ValueDef, ValueId,
@@ -151,7 +151,7 @@ fn load_const_of_a_literal_shape_or_methodref_is_rejected() {
     let mut cls = erek_ir::ClassData::new(cls_sym, cls_sym);
     cls.methods.push(func);
     module.classes.push(cls);
-    let err = erek_abc_ir::lower_module(&module, erek_abc::Version::new(12, 0, 6, 0))
+    let err = crate::lower_module(&module, erek_abc::Version::new(12, 0, 6, 0))
         .expect_err("ObjectLiteral with out-of-range child ConstId must fail cleanly");
     assert!(
         matches!(err, LowerError::UntraceableEntity { .. }),
@@ -1053,12 +1053,11 @@ fn explicit_lex_env_value_and_require_module_surface_typed_lower_errors() {
 
 #[test]
 fn static_arkts_dialect_and_all_28_static_ops_return_unsupported_instruction() {
+    use crate::lower::method_body::to_method_body;
+    use crate::lower::{LowerOptions, lower_module, lower_module_bodies, rewrite_file_owned};
     use erek_abc::isa::{StaticBytecode, Version};
     use erek_abc::static_builder::{StaticAbcBuilder, StaticType};
     use erek_abc::{AccessFlags, Builder, Type, decode};
-    use erek_abc_ir::lower::{
-        LowerOptions, lower_module, lower_module_bodies, rewrite_file_owned, to_method_body,
-    };
     use erek_ir::{
         Block, BlockId, ClassData, ClassId, Dialect, EtsAsyncKind, FieldId, FunctionData, Inst,
         Modifiers, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy, StaticScalarTy, StaticUnOp,

@@ -1,24 +1,35 @@
 //! Peephole optimization: local constant folding and conditional-branch /
-//! switch folding backed by [`crate::const_eval`] (`design/ir.md`,
-//! `design/static-core.md` §7, `design/decisions.md` `N23`, `N37`–`N42`, `#107`, `#137`).
+//! [`erek_ir::Op::Switch`] folding backed by [`crate::const_eval`] (`N23`,
+//! `N27`, `N37`–`N42`, `#60`, `#107`, `#137`).
 //!
-//! Key design invariants:
+//! Key invariants:
 //!
-//! - Dynamic ECMAScript (`Op::BinaryOp`, `Op::Compare`, `Op::UnaryOp`, strictly
-//!   guarded by `!has_static_ty`) and fixed-width static ArkTS 1.2
-//!   (`Op::StaticUnary`, `Op::StaticBinary`, `Op::StaticCompare`, `Op::StaticCast`,
-//!   `Op::EtsIsNullValue`) folds delegate to [`crate::const_eval`] using
-//!   left-to-right `lhs OP rhs` operand order.
-//! - Folded value instructions become [`Op::LoadConst`] of a freshly interned
-//!   [`Const`] (append-only pool; the instruction keeps its result
-//!   [`erek_ir::ValueId`], so no use rewrites are needed).
-//! - Block-ending [`Op::CondBranch`] and [`Op::Switch`] instructions fold to
-//!   [`Op::Branch`] when all normal arms share one unique target
-//!   (`normal_succs(&op).len() == 1`), when `cond`'s static integer or ECMA-262
-//!   `ToBoolean` truthiness is statically known, or when `discriminant` is a
-//!   local constant resolved by ECMA-262 `===`, pruning any dropped normal
-//!   predecessor edges and matching [`Op::Phi`] incoming entries (`N23`) while
-//!   leaving producer instructions intact if they have observable effects.
+//! - Dynamic ECMAScript ([`erek_ir::Op::BinaryOp`], [`erek_ir::Op::Compare`],
+//!   [`erek_ir::Op::UnaryOp`], strictly guarded by
+//!   `!`[`crate::const_eval::has_static_ty`]) and fixed-width static ArkTS 1.2
+//!   ([`erek_ir::Op::StaticUnary`], [`erek_ir::Op::StaticBinary`],
+//!   [`erek_ir::Op::StaticCompare`], [`erek_ir::Op::StaticCast`],
+//!   [`erek_ir::Op::EtsIsNullValue`]) folds delegate to [`crate::const_eval`]
+//!   in canonical left-to-right `lhs OP rhs` operand order (`#107`, `#137`),
+//!   preserving zero-divisor static `ArithmeticError` throws, `-0.0` bits
+//!   (`N37`), canonical `f32`/`f64` `NaN` bit patterns (`#60`), FDLIBM
+//!   [`crate::const_eval::ecma_pow`], nullish loose-equality non-coercion
+//!   (`N38`/`N41`), IEEE-754 `===` (`N40`), and modular `ToInt32`/`ToUint32`
+//!   (`N42`).
+//! - Folded value instructions rewrite in place to [`erek_ir::Op::LoadConst`]
+//!   of an interned [`erek_ir::Const`] (append-only [`erek_ir::ConstPool`];
+//!   the instruction retains its result [`erek_ir::ValueId`], so no consumer
+//!   use rewrites are needed).
+//! - Block-ending [`erek_ir::Op::CondBranch`] and [`erek_ir::Op::Switch`]
+//!   terminators fold to [`erek_ir::Op::Branch`] when all normal arms share a
+//!   single unique target (`erek_ir::normal_succs(&op).len() == 1`), when
+//!   `cond`'s static integer (`!= 0`) or ECMA-262 `ToBoolean` truthiness is
+//!   locally known, or when `discriminant` is a local constant resolved in case
+//!   declaration order under IEEE-754 `===`
+//!   ([`crate::const_eval::eval_strict_eq`]), pruning dropped
+//!   [`erek_ir::EdgeKind::Normal`] predecessor edges and matching leading
+//!   [`erek_ir::Op::Phi`] inputs (`N23`, `N27`) while leaving any effectful
+//!   producer instruction intact ahead of the jump.
 
 use erek_ir::{BlockId, Const, FuncId, InstId, Module, Op, normal_succs};
 

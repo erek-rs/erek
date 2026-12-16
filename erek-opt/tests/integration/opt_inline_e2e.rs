@@ -1,6 +1,6 @@
-//! Function inlining end-to-end tests (`design/ir.md`): real bytecode files →
+//! Function inlining end-to-end tests (`erek_opt::inline`): real bytecode files →
 //! `erek_abc_ir::lift::lift_file` → `erek_opt::inline::inline_module` →
-//! `erek_ir::verify_module` → `erek_abc_ir::lower::lower_function` → the
+//! `erek_ir::verify_module` → `erek_abc_ir::lower::lower_module_bodies` → the
 //! deterministic simulator, with the inline-OFF run as the behavioral
 //! oracle (inlining must not change observable behavior).
 
@@ -9,7 +9,7 @@ use erek_abc::builder::{CatchBlockDef, CodeEntity};
 use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm, Label, Reg, encode as encode_bytecodes};
 use erek_abc::{AccessFlags, Builder, File, Type};
 use erek_abc_ir::lift::lift_file;
-use erek_abc_ir::lower::lower_function;
+use erek_abc_ir::lower::{LowerOptions, lower_module_bodies};
 use erek_ir::verify_module;
 use erek_ir::{FuncId, Module};
 use erek_opt::inline::{InlinePolicy, inline_module};
@@ -84,10 +84,14 @@ fn lift_inline_verify_lower_simulate_preserves_behavior() {
     let module = lift_file(&file).expect("lifts");
     let f = func_by_name(&module, "f");
     let g = func_by_name(&module, "g");
-    let f_oracle = lower_function(&module, f).expect("oracle f lowers");
-    let g_oracle = lower_function(&module, g).expect("oracle g lowers");
+    let oracle_bodies =
+        lower_module_bodies(&module, &file, LowerOptions::default()).expect("oracle lowers");
+    let f_oracle = oracle_bodies[f.index()].as_ref().expect("lowered body");
+    let g_oracle = oracle_bodies[g.index()].as_ref().expect("lowered body");
+    let f_oracle_bcs = f_oracle.bytecodes();
+    let g_oracle_bcs = g_oracle.bytecodes();
     let mut machine = Machine::new();
-    let call = machine.run(&f_oracle.bytecodes);
+    let call = machine.run(&f_oracle_bcs);
     let Halt::CallRange { argc: 1, start } = call else {
         panic!("inline-off f must halt at its call record: {call:?}")
     };
@@ -95,9 +99,9 @@ fn lift_inline_verify_lower_simulate_preserves_behavior() {
     assert_eq!(arg, 41, "the call argument is 41");
     // The ABI: arguments live ABOVE the declared frame (v[num_regs +
     // arg_index]); g's sole formal is a3 (three implicit slots lead).
-    let arg_slot = g_oracle.num_regs + 3;
+    let arg_slot = (g_oracle.num_vregs as u16) + 3;
     let mut callee_machine = Machine::new().with_reg(arg_slot, arg);
-    let oracle_result = callee_machine.run(&g_oracle.bytecodes);
+    let oracle_result = callee_machine.run(&g_oracle_bcs);
     assert_eq!(oracle_result, Halt::Return(42), "g(41) = 42");
 
     // Inline ON.
@@ -114,28 +118,29 @@ fn lift_inline_verify_lower_simulate_preserves_behavior() {
     );
 
     let f = func_by_name(&module, "f");
-    let inlined = lower_function(&module, f).expect("inlined lowers");
+    let inlined_bodies =
+        lower_module_bodies(&module, &file, LowerOptions::default()).expect("inlined lowers");
+    let inlined = inlined_bodies[f.index()].as_ref().expect("lowered body");
+    let inlined_bcs = inlined.bytecodes();
     let mut machine = Machine::new();
-    let halt = machine.run(&inlined.bytecodes);
+    let halt = machine.run(&inlined_bcs);
     assert_eq!(halt, oracle_result, "behavior is preserved");
 
     // The pass fired end to end: no call instruction remains in f's
     // lowered stream, and the callee's add2 is present inline.
     assert!(
-        !inlined
-            .bytecodes
+        !inlined_bcs
             .iter()
             .any(|bc| matches!(bc, Bytecode::Callarg1(..) | Bytecode::Callrange(..))),
         "the call is gone after inlining: {:?}",
-        inlined.bytecodes
+        inlined_bcs
     );
     assert!(
-        inlined
-            .bytecodes
+        inlined_bcs
             .iter()
             .any(|bc| matches!(bc, Bytecode::Add2(..))),
         "the callee body is spliced in: {:?}",
-        inlined.bytecodes
+        inlined_bcs
     );
 }
 
@@ -209,17 +214,19 @@ fn inline_inside_try_keeps_exception_dispatch() {
     );
 
     let f = func_by_name(&module, "f");
-    let lowered = lower_function(&module, f).expect("inlined try function lowers");
+    let lowered_bodies = lower_module_bodies(&module, &file, LowerOptions::default())
+        .expect("inlined try function lowers");
+    let lowered = lowered_bodies[f.index()].as_ref().expect("lowered body");
+    let lowered_bcs = lowered.bytecodes();
 
     // Normal path: f() = g() = 42.
     let mut machine = Machine::new();
-    let halt = machine.run(&lowered.bytecodes);
+    let halt = machine.run(&lowered_bcs);
     assert_eq!(halt, Halt::Return(42), "normal path preserved");
 
     // The inlined `ldai 42` lies inside the reconstructed try range —
     // exactly the VM's PC-range containment test (FindCatchBlock).
-    let inlined_ldai = lowered
-        .bytecodes
+    let inlined_ldai = lowered_bcs
         .iter()
         .position(|bc| matches!(bc, Bytecode::Ldai(Imm(v)) if *v == 42))
         .expect("the callee body is inlined");
@@ -235,8 +242,8 @@ fn inline_inside_try_keeps_exception_dispatch() {
     // handler, which returns 777.
     let handler_pc = lowered.try_blocks[0].catches[0].handler as usize;
     let mut machine = Machine::new();
-    let stopped = machine.run_until(&lowered.bytecodes, 0, inlined_ldai);
+    let stopped = machine.run_until(&lowered_bcs, 0, inlined_ldai);
     assert_eq!(stopped, Halt::Stopped);
-    let halted = machine.run_at(&lowered.bytecodes, handler_pc);
+    let halted = machine.run_at(&lowered_bcs, handler_pc);
     assert_eq!(halted, Halt::Return(777), "exception dispatch preserved");
 }

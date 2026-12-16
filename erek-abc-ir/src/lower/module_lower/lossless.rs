@@ -358,10 +358,10 @@ fn build_lossless_dynamic_method_shell(
         } else {
             function_kind_to_file(func_data.kind, func_data.modifiers)
         };
-        let is_external = if func_data.is_external == tpl.is_external
+        let is_external = if func_data.is_external == tpl.lifted_is_external
             && func_data.modifiers == tpl.lifted_modifiers
         {
-            tpl.is_external
+            tpl.lifted_is_external
         } else {
             func_data.is_external || func_data.modifiers.contains(Modifiers::EXTERNAL)
         };
@@ -2444,11 +2444,17 @@ fn rewrite_dynamic_lossless_owned(
                         .classes
                         .get(func_data.class_id.index())
                         .is_some_and(|cd| cd.source_lang != mtpl.lifted_owner_source_lang);
+                let wire_ext_mismatch = out
+                    .classes
+                    .get(&desc_sid)
+                    .and_then(|c| c.methods.get(mi))
+                    .is_some_and(|m| m.is_external != func_data.is_external);
                 let header_mutated = func_data.name != mtpl.lifted_name
                     || !fidelity.sym_unchanged(&module.sym, func_data.name)
                     || func_data.modifiers != mtpl.lifted_modifiers
                     || func_data.kind != mtpl.lifted_kind
-                    || func_data.is_external != mtpl.is_external
+                    || func_data.is_external != mtpl.lifted_is_external
+                    || wire_ext_mismatch
                     || func_data.sig != mtpl.lifted_sig
                     || (!func_data.is_external
                         && func_data.params.len() != mtpl.param_annotations.lifted_param_len)

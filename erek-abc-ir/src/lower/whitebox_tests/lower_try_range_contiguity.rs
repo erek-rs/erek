@@ -6,9 +6,9 @@
 //! `catches` with `handler` / `exception` / `type_class`), and the catch-all
 //! sentinel is `type_class: None`.
 
-use crate::lower_suite::common;
+use super::common;
+use crate::lower::lower_function;
 use erek_abc::isa::{Bytecode, Imm};
-use erek_abc_ir::lower::lower_function;
 use erek_ir::{Catch, FunctionKind, Module, Op, TryRegion, UnOp};
 
 use common::{Halt, Machine, V2Builder};
@@ -31,7 +31,7 @@ fn find_ldai(bytecodes: &[Bytecode], v: i64) -> usize {
 /// True when instruction index `pc` lies inside any emitted try range —
 /// exactly the containment test the VM's `FindCatchBlock` performs
 /// (`start_pc <= pc && start_pc + length > pc`, method.cpp:99).
-fn dispatches(try_blocks: &[erek_abc_ir::lower::LoweredTryBlock], pc: usize) -> bool {
+fn dispatches(try_blocks: &[crate::lower::layout::LoweredTryBlock], pc: usize) -> bool {
     try_blocks
         .iter()
         .any(|tb| (tb.start as usize) <= pc && pc < (tb.start + tb.len) as usize)

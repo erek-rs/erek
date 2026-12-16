@@ -23,16 +23,16 @@
 //!   encode and re-lift cleanly through `erek_abc_ir::lift::lift_file` +
 //!   `erek_ir::verify_module`.
 
-use crate::lower_suite::common;
+use super::common;
 use std::collections::HashMap;
 
+use crate::lower::method_body::EntityResolver;
+use crate::lower::regalloc::{self, RegAlloc, RegSlot};
+use crate::lower::{
+    LowerError, LowerOptions, fusion, isel, layout, lower_function, lower_module, rewrite_file,
+};
 use erek_abc::isa::Bytecode;
 use erek_abc::{AccessFlags, Builder, SourceLang, Type, Version};
-use erek_abc_ir::lower::regalloc::{self, RegAlloc, RegSlot};
-use erek_abc_ir::lower::{
-    EntityResolver, LowerError, LowerOptions, fusion, isel, layout, lower_function, lower_module,
-    rewrite_file,
-};
 use erek_ir::{
     BinOp, Catch, CmpOp, Const, FunctionKind, InstId, Modifiers, Module, Op, TryRegion, Ty, UnOp,
     Value, ValueDef, ValueId, verify_module,
@@ -74,7 +74,7 @@ fn is_dead_fused_compare_branch(bc: &Bytecode) -> bool {
 fn assert_no_dead_fused_branch(bytecodes: &[Bytecode]) {
     assert!(
         !bytecodes.iter().any(is_dead_fused_compare_branch),
-        "erek_abc_ir::lower must never emit dead fused compare-and-branch opcodes \
+        "crate::lower must never emit dead fused compare-and-branch opcodes \
          (ruling 2026-10-04): {bytecodes:?}"
     );
 }
@@ -100,7 +100,7 @@ fn assert_roundtrips_lift_and_verify(module: &Module) {
         }
     }
     let relifted =
-        erek_abc_ir::lift::lift_file(&decoded).expect("re-lifting lowered .abc must succeed (#32)");
+        crate::lift::lift_file(&decoded).expect("re-lifting lowered .abc must succeed (#32)");
     let verify_relifted = verify_module(&relifted);
     assert!(
         verify_relifted.is_ok(),
@@ -380,7 +380,7 @@ fn photos_hap_live_operands_compare_branch_rewrites_and_relifts_cleanly() {
 
     for (op, t_a, t_b, expected_taken, f_a, f_b, expected_false) in cases {
         for wrap_mode in [Some(UnOp::IsTrue), Some(UnOp::IsFalse), None] {
-            let mut module = erek_abc_ir::lift::lift_file(&base_file).expect("lift base file");
+            let mut module = crate::lift::lift_file(&base_file).expect("lift base file");
             let func = erek_ir::FuncId::new(0);
             let a = module.functions[0].params[0];
             let b = module.functions[0].params[1];
@@ -458,7 +458,7 @@ fn photos_hap_live_operands_compare_branch_rewrites_and_relifts_cleanly() {
                 .expect("rewrite_file must succeed");
             let encoded = erek_abc::encode(&rewritten).expect("encode rewritten file");
             let decoded = erek_abc::decode(&encoded).expect("decode rewritten file");
-            let relifted = erek_abc_ir::lift::lift_file(&decoded)
+            let relifted = crate::lift::lift_file(&decoded)
                 .expect("re-lifting rewritten file must never hit UnsupportedFusedCompareBranch");
             let vrep = verify_module(&relifted);
             assert!(vrep.is_ok(), "re-lifted verify failed: {:?}", vrep.errors);

@@ -1,6 +1,6 @@
 //! Module-level `Dialect::StaticArkTS` body lowering, container-preserving
 //! static `.abc` rewriting, and standalone `FileType::Static` (`0.0.0.6`–`0.1.0.7`)
-//! module lowering (`design/static-core.md` §7.4).
+//! module lowering (`#137`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -175,7 +175,7 @@ pub(crate) fn lower_static_module_bodies(
 }
 
 /// Container-preserving `Dialect::StaticArkTS` rewrite of an owned `Dialect::Static`
-/// `base_file` (`design/static-core.md` §7.4).
+/// `base_file` (`#137`).
 ///
 /// Mutates `base_file.strings` in-place so all static container metadata
 /// (`static_quickened_flag`, `static_exported_classes`, `static_export_metadata`,
@@ -1266,11 +1266,11 @@ fn build_lossless_static_method_shell(
         } else {
             FileFunctionKind::None
         };
-        let is_external = if func_data.is_external == tpl.is_external
+        let is_external = if func_data.is_external == tpl.lifted_is_external
             && func_data.modifiers == tpl.lifted_modifiers
             && (!cls_is_external || tpl.is_external)
         {
-            tpl.is_external
+            tpl.lifted_is_external
         } else {
             cls_is_external
                 || func_data.is_external
@@ -2407,11 +2407,18 @@ pub(crate) fn rewrite_static_lossless_owned(
                     .zip(module.classes.get(func_data.class_id.index()))
                     .is_some_and(|(ct, cd)| cd.modifiers != ct.lifted_modifiers);
                 let owner_ext_changed = cls_is_ext && !mtpl.is_external;
+                let wire_ext_mismatch = !cls_is_ext
+                    && out
+                        .classes
+                        .get(&desc_sid)
+                        .and_then(|c| c.methods.get(mi))
+                        .is_some_and(|m| m.is_external != func_data.is_external);
                 let header_mutated = func_data.name != mtpl.lifted_name
                     || !fidelity.sym_unchanged(&module.sym, func_data.name)
                     || func_data.modifiers != mtpl.lifted_modifiers
                     || func_data.kind != mtpl.lifted_kind
-                    || func_data.is_external != mtpl.is_external
+                    || func_data.is_external != mtpl.lifted_is_external
+                    || wire_ext_mismatch
                     || func_data.sig != mtpl.lifted_sig
                     || (!func_data.is_external
                         && func_data.params.len() != mtpl.param_annotations.lifted_param_len)

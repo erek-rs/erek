@@ -1270,7 +1270,7 @@ fn decode_core(
                 if body_corrupt {
                     method.body = None;
                 } else if let Some(ents) = body.code.static_entities_mut() {
-                    *ents = StaticMethodEntities::from_iter(static_pairs);
+                    ents.replace_entries_from_iter(static_pairs);
                 }
                 continue;
             }
@@ -1432,7 +1432,7 @@ fn decode_core(
             }
 
             if !body_corrupt {
-                body.entities = MethodEntities::from_iter(entity_pairs);
+                body.entities.replace_entries_from_iter(entity_pairs);
             }
 
             if !body_corrupt && legacy {
@@ -1542,17 +1542,15 @@ fn decode_core(
                         EntityRef::LiteralArray(LiteralArrayIdx(table_idx)),
                     );
                 } else {
-                    let prev = std::mem::take(&mut body.entities);
-                    let mut all = Vec::with_capacity(prev.len() + slice.len());
-                    all.extend(prev);
-                    for &(_, raw_id, off) in slice {
-                        let table_idx = literal_array_offsets.get(&off).copied().unwrap_or(ABSENT);
-                        all.push((
-                            (crate::isa::EntityKind::LiteralarrayId, raw_id),
-                            EntityRef::LiteralArray(LiteralArrayIdx(table_idx)),
-                        ));
-                    }
-                    body.entities = MethodEntities::from_iter(all);
+                    body.entities
+                        .extend_entries(slice.iter().map(|&(_, raw_id, off)| {
+                            let table_idx =
+                                literal_array_offsets.get(&off).copied().unwrap_or(ABSENT);
+                            (
+                                (crate::isa::EntityKind::LiteralarrayId, raw_id),
+                                EntityRef::LiteralArray(LiteralArrayIdx(table_idx)),
+                            )
+                        }));
                 }
             }
             cursor = group_end;

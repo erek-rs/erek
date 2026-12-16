@@ -6,12 +6,12 @@
 //! dream gate, where local/property-ops deleted the wrong property)
 //! can catch it.
 
-use crate::lower_suite::common;
+use super::common;
 use std::collections::HashMap;
 
+use crate::lower::regalloc::{self, RegAlloc, RegSlot};
+use crate::lower::{fusion, isel};
 use erek_abc::isa::{Bytecode, Reg};
-use erek_abc_ir::lower::regalloc::{self, RegAlloc, RegSlot};
-use erek_abc_ir::lower::{fusion, isel};
 use erek_ir::{FunctionKind, Module, Op};
 
 use common::V2Builder;

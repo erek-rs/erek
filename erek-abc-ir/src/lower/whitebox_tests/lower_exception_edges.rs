@@ -11,15 +11,15 @@
 //! edge; handler phis lower to pinned write-through stores, and any
 //! residual different-slot handler-edge copy is a hard `LowerError`.
 
-use crate::lower_suite::common;
+use super::common;
 use std::collections::HashMap;
 
+use crate::lift::lift_file;
+use crate::lower::regalloc::{self, RegAlloc, RegSlot};
+use crate::lower::{fusion, isel, layout, lower_function};
 use erek_abc::builder::{CatchBlockDef, CodeEntity};
 use erek_abc::isa::{Bytecode, EncodedCode, EntityId, Imm, Label, Reg, encode as encode_bytecodes};
 use erek_abc::{AccessFlags, Builder, File, Type};
-use erek_abc_ir::lift::lift_file;
-use erek_abc_ir::lower::regalloc::{self, RegAlloc, RegSlot};
-use erek_abc_ir::lower::{fusion, isel, layout, lower_function};
 use erek_ir::{
     BinOp, BlockId, Catch, EdgeKind, FuncId, FunctionKind, Module, Op, PhiInput, TryRegion,
     ValueDef, ValueId, verify_module,

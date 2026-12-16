@@ -1,4 +1,4 @@
-//! Emission-fusion pre-pass (`design/ir.md` §5): identifies single-use IR
+//! Emission-fusion pre-pass: identifies single-use IR
 //! expansion instructions whose emission folds directly into an adjacent
 //! consumer bytecode.
 //!

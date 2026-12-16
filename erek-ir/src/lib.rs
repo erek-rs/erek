@@ -21,7 +21,11 @@
 //!
 //! - Zero `.abc` or `.hbc` header versions, raw 32-bit byte offsets, entity
 //!   pool indices, ULEB128 widths, literal-array table offsets, or
-//!   register-width opcode variants (`ADR-01`).
+//!   register-width opcode variants (`ADR-01`). When lift/CLI consumers
+//!   optionally correlate lifted [`InstId`]s back to originating
+//!   method-relative `[start_pc, end_pc)` byte ranges, those spans live
+//!   exclusively in an external [`BytecodeProvenance`] ([`BytecodeSpan`]) side
+//!   table rather than inside [`Module`] or [`Inst`].
 //! - Arena-indexed `u32` newtypes ([`FuncId`], [`BlockId`], [`InstId`],
 //!   [`ValueId`], [`ConstId`], [`ClassId`], [`FieldId`], [`ModuleRecordId`],
 //!   [`Sym`]) backed by contiguous append-only `Vec` tables on [`Module`],
@@ -300,6 +304,7 @@ pub mod id;
 pub mod module;
 pub mod op;
 pub mod parallel_copy;
+pub mod provenance;
 pub mod query;
 pub mod regalloc;
 pub mod remap;
@@ -332,6 +337,7 @@ pub use op::{
     StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy, StaticScalarTy, StaticUnOp, SuperCheck,
     SuperKey, SwitchCase, SwitchData, UnOp,
 };
+pub use provenance::{BytecodeProvenance, BytecodeSpan};
 pub use query::peel_movs;
 pub use remap::{IdRemapper, modules_structurally_eq};
 pub use scc::tarjan_scc;

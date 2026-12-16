@@ -1,38 +1,80 @@
 //! # `erek_abc_ir::lower` — lower converter: `erek_ir::Module` → `erek_abc::File` / `MethodBody`
 //!
-//! Format-aware lowering layer (`design/ir.md` §5, `design/static-core.md` §7.4,
-//! `design/decisions.md`) that compiles both dynamic ECMAScript
-//! ([`erek_ir::Dialect::DynamicEcma`]) and static ArkTS 1.2
-//! ([`erek_ir::Dialect::StaticArkTS`]) SSA IR ([`erek_ir::Module`]) back to
-//! `.abc` bytecodes and container structures: Hack–Grund–Goos dominance-tree SSA
-//! register allocation with Boissinot CSSA isolation and biased coalescing,
-//! width-typed (`mov` / `mov.64` / `mov.obj` / `mov.dyn`) parallel-copy cycle
-//! breaking, accumulator-as-cache instruction selection, basic-block layout with
-//! edge trampolines, try-range reconstruction, entity relocation and per-method
-//! `u16` compaction, in-place / owned container-preserving file rewriting
-//! ([`rewrite_file`], [`rewrite_file_owned`]), and standalone whole-module
-//! lowering ([`lower_module`], [`lower_module_with_options`]).
+//! Format-aware lowering and container-preserving binary rewriting layer
+//! (`ADR-03`, `ADR-04`, `ADR-10`, `ADR-18`, `ADR-19`, `ADR-22`, `ADR-27`, `#137`,
+//! `#148`) supporting both dynamic ECMAScript / ArkTS 1.1
+//! ([`erek_ir::Dialect::DynamicEcma`]: `9.0.0.0`–`24.0.0.0`) and width-typed
+//! static ArkTS 1.2 ([`erek_ir::Dialect::StaticArkTS`]: `0.0.0.6`–`0.1.0.7`)
+//! across container-preserving rewriting ([`rewrite_file`], [`rewrite_file_owned`],
+//! [`rewrite_lossless`], [`rewrite_lossless_owned`]), standalone synthesis
+//! ([`lower_module`], [`lower_module_with_options`], [`lower_lossless`]), and
+//! parallel body lowering ([`lower_module_bodies`]):
+//!
+//! 1. **Pre-Allocation Emission Fusion** —
+//!    - *Dynamic (`Dialect::DynamicEcma`)*: suppresses single-use expansion
+//!      intermediates (`DefineFunc → AllocClosure → DefineMethod`, integral
+//!      `0..=u32::MAX` by-index `LoadConst` operands, `undefined` `TryGetGlobal`
+//!      defaults, and `JumpEqz`/`JumpNez + CondBranch`) before register coloring so
+//!      fused values consume zero virtual registers.
+//!    - *Static (`Dialect::StaticArkTS`)*: fuses single-use
+//!      [`erek_ir::Op::StaticCompare`] + [`erek_ir::Op::CondBranch`] into
+//!      `jeq*`/`jne*`/`jlt*`/`jle*`/`jgt*`/`jge*` (including zero/null
+//!      `jeqz*`/`jnez*` forms, with standalone `u1` boolean materialization
+//!      fallback), immediate `I32`/`U32`/`F64` arithmetic operands, and
+//!      handler-safe adjacent [`erek_ir::Op::NewObject`] +
+//!      [`erek_ir::Op::CallStatic`] (`<ctor>`) pairs into `initobj.short` /
+//!      `initobj` / `initobj.range`.
+//! 2. **Dominance-Tree SSA Coloring & CSSA Out-of-SSA ([`erek_ir::regalloc`], [`erek_ir::parallel_copy`])** —
+//!    - Isolates `Phi` webs and entry parameters into Conventional SSA (Boissinot
+//!      et al., *CGO* 2009) and computes backward liveness over `[u64]` bitsets
+//!      with [`erek_ir::cfg::ExceptionHandlerMap`] (including
+//!      [`erek_ir::ValueDef::ExceptionParam`] in handler kills).
+//!    - Colors live ranges in iterative `DomTree` preorder (Hack–Grund–Goos,
+//!      *CC* 2006) with zero materialized $O(V^2)$ interference graph, biased
+//!      coalescing, incoming parameters pinned at
+//!      `v[num_vregs .. num_vregs + num_args]`, reserved low scratch slots
+//!      (`v0..v255` on dynamic frames; `u4` `<= 15` / `u8` `<= 255` `v0..vK`
+//!      scratches on static frames for `newarr` / `starr*` and `>= 256`
+//!      `lda*`/`sta*` routing), and contiguous `<= 255` `*range` / `.range`
+//!      call argument windows (promoted on static calls whenever `total_args > 4`
+//!      or any argument register `>= 16`).
+//!    - Sequentializes slot-space parallel phi copies via Kahn peeling +
+//!      cycle-breaking temporaries on `Normal` edges (splitting critical edges
+//!      through deduplicated trampolines) using width-exact moves (`mov` on
+//!      dynamic; `mov`, `mov.64`, `mov.obj`, and `mov.dyn` across the four static
+//!      storage banks), while enforcing **zero copies on exception edges** (`N21`)
+//!      via pinned write-through CSSA stores (`HandlerStorePlan`).
+//! 3. **Instruction Selection, RPO Layout, Debug Replay & `u16` Entity Compaction** —
+//!    - Emits narrow and `wide.*` instructions with physical accumulator caching
+//!      (`AccContent` / `AccState`), canonical `lhs OP rhs` → Panda `vreg OP acc`
+//!      operand ordering (`N36`, vs. `acc OP vreg` and NaN-exact `fcmpg*`/`fcmpl*`
+//!      on `static_core`), unfused dynamic `cmp + jnez`/`jeqz` branches (`ADR-07`),
+//!      and fallthrough `jmp` elision to the immediately following RPO block
+//!      (`ADR-19`).
+//!    - Orders 8-bit IC-slot instructions ahead of 16-bit IC-slot instructions
+//!      (`N71`), records `MethodBody::ic_size` so `erek-abc::encode` synchronizes
+//!      `_ESSlotNumberAnnotation` (`N73`), reconstructs `MethodDebugInfo`
+//!      line/column tables from post-layout instruction PCs (`ADR-18`), and
+//!      compacts module-wide `u32` [`Sym`] / [`FuncId`] / [`erek_ir::ConstId`]
+//!      identities into per-method `u16` [`erek_abc::EntityRef`] and
+//!      [`erek_abc::StaticEntityRef`] tables (`ADR-10`, `#137`).
 
-pub mod copy_resolve;
-pub mod fusion;
-pub mod isel;
-pub mod layout;
-pub mod method_body;
-pub mod module_lower;
-pub mod regalloc;
-pub mod static_lower;
+pub(crate) mod copy_resolve;
+pub(crate) mod fusion;
+pub(crate) mod isel;
+pub(crate) mod layout;
+pub(crate) mod method_body;
+pub(crate) mod module_lower;
+pub(crate) mod regalloc;
+pub(crate) mod static_lower;
 
 use erek_ir::{BlockId, ClassId, Dialect, FuncId, Module, ModuleRecordId, Sym, ValueId};
 
-pub use self::layout::{LayoutResult, LoweredCatchBlock, LoweredTryBlock};
-pub use self::method_body::{EntityResolver, lower_module_bodies, to_method_body};
+use self::layout::LayoutResult;
+pub use self::method_body::lower_module_bodies;
 pub use self::module_lower::{
-    lower_lossless, lower_module, lower_module_with_options, rebuild_method_debug, rewrite_file,
-    rewrite_file_owned, rewrite_lossless, rewrite_lossless_owned,
-};
-pub use self::regalloc::RegAlloc;
-pub use self::static_lower::{
-    StaticLayoutResult, lower_static_function, lower_static_function_with_options,
+    lower_lossless, lower_module, lower_module_with_options, rewrite_file, rewrite_file_owned,
+    rewrite_lossless, rewrite_lossless_owned,
 };
 
 /// Lowering options.
@@ -376,12 +418,13 @@ pub(crate) fn reject_static_dialect_module(module: &Module) -> Result<(), LowerE
 }
 
 /// Lower a single IR function back to bytecodes with default [`LowerOptions`].
-pub fn lower_function(module: &Module, func_id: FuncId) -> Result<LayoutResult, LowerError> {
+#[cfg(test)]
+pub(crate) fn lower_function(module: &Module, func_id: FuncId) -> Result<LayoutResult, LowerError> {
     lower_function_with_options(module, func_id, LowerOptions::default())
 }
 
 /// Lower a single IR function back to bytecodes with explicit options.
-pub fn lower_function_with_options(
+pub(crate) fn lower_function_with_options(
     module: &Module,
     func_id: FuncId,
     options: LowerOptions,
@@ -513,3 +556,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod whitebox_tests;

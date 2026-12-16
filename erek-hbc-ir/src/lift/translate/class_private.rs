@@ -12,8 +12,8 @@ use crate::lift::backend::HbcLiftBackend;
 use crate::lift::diamond::PendingDiamond;
 use crate::lift::error::LiftError;
 
-use super::FnLiftCtx;
 use super::calls_builtins::{build_dense_array, invalidate_call_args, read_frame_call_args};
+use super::{FnLiftCtx, require_invariant};
 
 pub(super) fn translate_class_private<B: HbcLiftBackend>(
     ctx: &mut FnLiftCtx<'_, B>,
@@ -98,11 +98,10 @@ pub(super) fn translate_class_private<B: HbcLiftBackend>(
             let home = ctx.emit_val(Op::AllocObject {
                 shape: common.empty_obj_shape,
             });
-            let init_fid = ctx
-                .prescan
-                .helpers
-                .init_derived_class
-                .expect("init_derived_class helper reserved in prescan");
+            let init_fid = require_invariant(
+                ctx.prescan.helpers.init_derived_class,
+                "init_derived_class helper reserved in prescan",
+            )?;
             let _ = ctx.emit_helper_call(init_fid, 3, vec![cls, home, super_v]);
             ctx.write_reg(dst_home_obj, home);
             ctx.write_reg(dst_closure, cls);
@@ -123,6 +122,7 @@ pub(super) fn translate_class_private<B: HbcLiftBackend>(
                     marker_dst,
                     proto: proto_v,
                     loc: ctx.cur_loc,
+                    span: ctx.cur_span,
                 });
                 marker_v
             };
@@ -199,11 +199,10 @@ pub(super) fn translate_class_private<B: HbcLiftBackend>(
         HbcOp::ThrowIfThisInitialized { checked_this } => {
             let val = ctx.read_reg(checked_this);
             if !ctx.facts.folded_empty_this_check[ctx.cur_pc] {
-                let fid = ctx
-                    .prescan
-                    .helpers
-                    .check_this_uninit
-                    .expect("check_this_uninit helper reserved in prescan");
+                let fid = require_invariant(
+                    ctx.prescan.helpers.check_this_uninit,
+                    "check_this_uninit helper reserved in prescan",
+                )?;
                 let _ = ctx.emit_helper_call(fid, 1, vec![val]);
             }
         }
@@ -226,11 +225,10 @@ pub(super) fn translate_class_private<B: HbcLiftBackend>(
         HbcOp::PrivateIsIn { dst, sym, obj, .. } => {
             let sym_v = ctx.read_reg(sym);
             let obj_v = ctx.read_reg(obj);
-            let fid = ctx
-                .prescan
-                .helpers
-                .private_in
-                .expect("private_in helper reserved in prescan");
+            let fid = require_invariant(
+                ctx.prescan.helpers.private_in,
+                "private_in helper reserved in prescan",
+            )?;
             let res = ctx.emit_helper_call(fid, 2, vec![sym_v, obj_v]);
             ctx.write_reg(dst, res);
         }
@@ -253,11 +251,10 @@ pub(super) fn translate_class_private<B: HbcLiftBackend>(
         HbcOp::GetOwnPrivateBySym { dst, obj, sym, .. } => {
             let obj_v = ctx.read_reg(obj);
             let sym_v = ctx.read_reg(sym);
-            let fid = ctx
-                .prescan
-                .helpers
-                .get_private
-                .expect("get_private helper reserved in prescan");
+            let fid = require_invariant(
+                ctx.prescan.helpers.get_private,
+                "get_private helper reserved in prescan",
+            )?;
             let res = ctx.emit_helper_call(fid, 2, vec![sym_v, obj_v]);
             ctx.write_reg(dst, res);
         }
@@ -268,11 +265,10 @@ pub(super) fn translate_class_private<B: HbcLiftBackend>(
             let val_v = ctx.read_reg(value);
             let sym_v = ctx.read_reg(sym);
             ctx.invalidate_tracked_obj(val_v);
-            let fid = ctx
-                .prescan
-                .helpers
-                .put_private
-                .expect("put_private helper reserved in prescan");
+            let fid = require_invariant(
+                ctx.prescan.helpers.put_private,
+                "put_private helper reserved in prescan",
+            )?;
             let _ = ctx.emit_helper_call(fid, 3, vec![sym_v, obj_v, val_v]);
         }
 

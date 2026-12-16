@@ -619,6 +619,7 @@ fn exported_corpus_parallel_lift_matches_sequential_structurally() {
             &erek_abc_ir::lift::LiftOptions {
                 retain_tail_capacity: false,
                 parallel: false,
+                ..erek_abc_ir::lift::LiftOptions::default()
             },
         );
         let par = erek_abc_ir::lift::lift_file_with_options(
@@ -626,6 +627,7 @@ fn exported_corpus_parallel_lift_matches_sequential_structurally() {
             &erek_abc_ir::lift::LiftOptions {
                 retain_tail_capacity: false,
                 parallel: true,
+                ..erek_abc_ir::lift::LiftOptions::default()
             },
         );
         match (seq, par) {
@@ -808,6 +810,7 @@ fn modules_abc_parallel_lift_matches_sequential_structurally() {
         &erek_abc_ir::lift::LiftOptions {
             retain_tail_capacity: false,
             parallel: false,
+            ..erek_abc_ir::lift::LiftOptions::default()
         },
     )
     .expect("sequential lift modules.abc");
@@ -816,6 +819,7 @@ fn modules_abc_parallel_lift_matches_sequential_structurally() {
         &erek_abc_ir::lift::LiftOptions {
             retain_tail_capacity: true,
             parallel: true,
+            ..erek_abc_ir::lift::LiftOptions::default()
         },
     )
     .expect("parallel lift modules.abc");

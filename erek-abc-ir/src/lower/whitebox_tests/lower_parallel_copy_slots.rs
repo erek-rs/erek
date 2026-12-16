@@ -15,13 +15,13 @@
 //! `layout::layout` is executed on a tiny deterministic interpreter and
 //! the simulated semantic results are asserted.
 
-use crate::lower_suite::common;
+use super::common;
 use std::collections::HashMap;
 
+use crate::lower::isel::IselResult;
+use crate::lower::layout;
+use crate::lower::regalloc::{self, RegAlloc, RegSlot};
 use erek_abc::isa::{Bytecode, Imm, Label, Reg};
-use erek_abc_ir::lower::isel::IselResult;
-use erek_abc_ir::lower::layout;
-use erek_abc_ir::lower::regalloc::{self, RegAlloc, RegSlot};
 use erek_ir::{FunctionKind, Module, Op, ValueId};
 
 use common::{Halt, Machine, V2Builder};

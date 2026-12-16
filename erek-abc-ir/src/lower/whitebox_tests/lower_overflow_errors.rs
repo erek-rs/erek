@@ -13,12 +13,12 @@
 //! overflow checks fire before any operand is resolved, so the ids are
 //! never dereferenced, and coloring never sees them.
 
-use crate::lower_suite::common;
+use super::common;
 
-use erek_abc_ir::lower::LowerError;
-use erek_abc_ir::lower::fusion::Suppression;
-use erek_abc_ir::lower::isel;
-use erek_abc_ir::lower::regalloc::{self, RegAlloc, RegAllocError, RegSlot};
+use crate::lower::LowerError;
+use crate::lower::fusion::Suppression;
+use crate::lower::isel;
+use crate::lower::regalloc::{self, RegAlloc, RegAllocError, RegSlot};
 use erek_ir::{CallKind, FuncId, FunctionKind, Module, Op, ValueId};
 
 use common::V2Builder;

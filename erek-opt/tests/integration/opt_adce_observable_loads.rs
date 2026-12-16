@@ -1,4 +1,4 @@
-//! N48/N50 regression (`design/decisions.md`):
+//! N48/N50 regression (`erek_opt::dce`):
 //! ADCE must keep OBSERVABLE loads even when their result is dead.
 //! Deleting a dead-result `o.p` drops a user getter call (and the
 //! nullish-receiver TypeError); deleting a dead `o.#x`/`#x in o` drops
@@ -9,8 +9,8 @@
 //! entirely.
 //!
 //! Essentiality is not a hand-maintained list in the pass — it is
-//! DERIVED from the `T3` effects table (`Op::effects`,
-//! `design/ir.md`): write / may-throw / may-call effects make an
+//! DERIVED from the `T3` effects table (`erek_ir::Op::effects_in`,
+//! `erek_ir::Effects::is_removable_if_unused`): write / may-throw / may-call effects make an
 //! op essential. These tests pin the end-to-end behavior (dead-result
 //! observable loads survive ADCE); the table-level coverage pin lives in
 //! `erek-ir`'s effects tests.

@@ -1,4 +1,4 @@
-//! Unit tests for `erek_opt::inline` (`design/ir.md`, `design/decisions.md` `D2`/`N44`),
+//! Unit tests for `erek_opt::inline` (`D2`, `N44`, `N82`),
 //! one per `N44` defect shape plus the eligibility matrix. Every green
 //! test runs `erek_ir::verify_module` after inlining: zero errors is
 //! the hard gate. The red counterparts (naive inliner producing

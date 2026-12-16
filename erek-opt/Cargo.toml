@@ -1,6 +1,6 @@
 [package]
 name = "erek-opt"
-description = "Optimization passes for the SSA IR (erek_ir::Module): peephole, SCCP, ADCE + CFG simplify, copyprop, inline (design/ir.md)"
+description = "Format-independent SSA optimization passes (erek_ir::Module): peephole, SCCP, ADCE + CFG simplify, copyprop, and opt-in inline"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -11,8 +11,8 @@ readme = "README.md"
 [lib]
 doctest = false
 
-# DELIBERATE INVARIANT (design/ir.md, design/decisions.md,
-# same enforcement mechanism as erek-ir): layering is lift = decode→IR,
+# DELIBERATE INVARIANT (enforced structurally by tests/dependency_ring_gate.rs,
+# matching erek-ir): layering is lift = decode→IR,
 # opt = IR→IR, lower = IR→file. The passes are FORMAT-INDEPENDENT — they
 # see `erek_ir::Module` and nothing else. This crate's [dependencies]
 # must ONLY ever list `erek-ir` (the IR) and pure-Rust zero-dep `libm`

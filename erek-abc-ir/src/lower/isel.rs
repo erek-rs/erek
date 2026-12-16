@@ -1,5 +1,5 @@
 //! Instruction selection: IR instructions → ArkCompiler bytecodes
-//! (`design/ir.md` §5, `design/decisions.md` `ADR-03`, `ADR-06`, `ADR-07`).
+//! (`ADR-03`, `ADR-06`, `ADR-07`).
 //!
 //! Takes an IR function with register allocation results and produces
 //! a sequence of ArkCompiler bytecodes per basic block:
@@ -62,10 +62,14 @@ pub struct IselResult {
 /// Whether an emitted entity operand value is traceable to a source-file
 /// entity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EntityTrace {
+pub(crate) enum EntityTrace {
     /// The operand value traces to an IR entity.
     Traced,
     /// At least one use of this operand value could not be traced.
+    #[expect(
+        dead_code,
+        reason = "retained for entity-trace completeness alongside Traced"
+    )]
     Untraced,
 }
 
@@ -470,7 +474,8 @@ fn meet_acc_content<'a>(
 }
 
 /// Select instructions for a function.
-pub fn select(
+#[cfg(test)]
+pub(crate) fn select(
     module: &Module,
     func_id: FuncId,
     alloc: &RegAlloc,
@@ -488,7 +493,8 @@ pub fn select(
 }
 
 /// [`select`] with explicit [`crate::lower::LowerOptions`].
-pub fn select_with_options(
+#[cfg(test)]
+pub(crate) fn select_with_options(
     module: &Module,
     func_id: FuncId,
     alloc: &RegAlloc,

@@ -12,12 +12,12 @@
 //!   starting at the encoded start register; regalloc never guaranteed
 //!   that.
 
-use crate::lower_suite::common;
+use super::common;
 use std::collections::HashMap;
 
+use crate::lower::regalloc::{self, RegAlloc, RegSlot};
+use crate::lower::{fusion, isel, lower_function};
 use erek_abc::isa::{Bytecode, Reg};
-use erek_abc_ir::lower::regalloc::{self, RegAlloc, RegSlot};
-use erek_abc_ir::lower::{fusion, isel, lower_function};
 use erek_ir::{BinOp, CallKind, FunctionKind, Module, Op};
 
 use common::{Halt, Machine, V2Builder};

@@ -6,6 +6,7 @@ mod lift_async_acc_value;
 mod lift_class_member_attrs;
 mod lift_deprecated_arms;
 mod lift_deprecated_defineclasswithbuffer;
+mod lift_forensic_and_provenance;
 mod lift_ldthis;
 mod lift_metadata_synth;
 mod lift_offset_zero_preds;

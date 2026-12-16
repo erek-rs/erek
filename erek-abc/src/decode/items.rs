@@ -296,7 +296,13 @@ pub(super) fn decode_method_item(
                 lnp_budget,
                 &mut sink,
             ) {
-                Ok(()) => Some(sink.into_debug_info(&byte_offsets)),
+                Ok(()) => {
+                    let offsets_ref = body
+                        .as_ref()
+                        .and_then(MethodBody::recorded_wire_inst_offsets)
+                        .unwrap_or(&byte_offsets);
+                    Some(sink.into_debug_info(offsets_ref))
+                }
                 Err(err) => {
                     if forensic {
                         diagnostics.push(DecodeDiagnostic {
@@ -513,25 +519,41 @@ fn decode_static_code_item(
         str_cache,
     )?;
 
-    let storage = match (lazy_backing, static_bcs_opt) {
-        (Some(arc), _) => StaticCodeStorage::Span(StaticMethodSpan {
-            backing: Arc::clone(arc),
-            offset: raw_code.insns_off,
-            len: raw_code.code_size,
-            insn_count,
-        }),
-        (None, Some(bcs)) => StaticCodeStorage::Decoded(bcs),
-        (None, None) => StaticCodeStorage::Decoded(Vec::new()),
+    let (storage, entities, transient_offsets) = match (lazy_backing, static_bcs_opt) {
+        (Some(arc), _) => (
+            StaticCodeStorage::Span(StaticMethodSpan {
+                backing: Arc::clone(arc),
+                offset: raw_code.insns_off,
+                len: raw_code.code_size,
+                insn_count,
+            }),
+            StaticMethodEntities::new(),
+            byte_offsets,
+        ),
+        (None, Some(bcs)) => {
+            let wire = DecodedWireOffsets::from_static(
+                &bcs,
+                byte_offsets.into_boxed_slice(),
+                code_byte_len,
+            );
+            (
+                StaticCodeStorage::Decoded(bcs),
+                StaticMethodEntities::with_wire_offsets(wire),
+                Vec::new(),
+            )
+        }
+        (None, None) => (
+            StaticCodeStorage::Decoded(Vec::new()),
+            StaticMethodEntities::new(),
+            Vec::new(),
+        ),
     };
 
     Ok((
         MethodBody {
             num_vregs: raw_code.num_vregs,
             num_args: raw_code.num_args,
-            code: MethodCode::Static(StaticMethodCode {
-                storage,
-                entities: StaticMethodEntities::new(),
-            }),
+            code: MethodCode::Static(StaticMethodCode { storage, entities }),
             entities: MethodEntities::new(),
             try_blocks,
             ic_size: None,
@@ -542,7 +564,7 @@ fn decode_static_code_item(
             static_entity_ops,
             legacy_buf_ops: Vec::new(),
         },
-        byte_offsets,
+        transient_offsets,
         code_byte_len,
     ))
 }
@@ -648,16 +670,35 @@ fn decode_code_item(
         str_cache,
     )?;
 
-    let code = match (lazy_backing, bytecodes_opt) {
-        (Some(arc), _) => MethodCode::Span(MethodSpan {
-            backing: Arc::clone(arc),
-            offset: raw_code.insns_off,
-            len: raw_code.code_size,
-            insn_count,
-            legacy,
-        }),
-        (None, Some(bcs)) => MethodCode::Decoded(bcs),
-        (None, None) => MethodCode::Decoded(Vec::new()),
+    let (code, entities, transient_offsets) = match (lazy_backing, bytecodes_opt) {
+        (Some(arc), _) => (
+            MethodCode::Span(MethodSpan {
+                backing: Arc::clone(arc),
+                offset: raw_code.insns_off,
+                len: raw_code.code_size,
+                insn_count,
+                legacy,
+            }),
+            MethodEntities::new(),
+            byte_offsets,
+        ),
+        (None, Some(bcs)) => {
+            let wire = DecodedWireOffsets::from_dynamic(
+                &bcs,
+                byte_offsets.into_boxed_slice(),
+                code_byte_len,
+            );
+            (
+                MethodCode::Decoded(bcs),
+                MethodEntities::with_wire_offsets(wire),
+                Vec::new(),
+            )
+        }
+        (None, None) => (
+            MethodCode::Decoded(Vec::new()),
+            MethodEntities::new(),
+            Vec::new(),
+        ),
     };
 
     Ok((
@@ -665,7 +706,7 @@ fn decode_code_item(
             num_vregs: raw_code.num_vregs,
             num_args: raw_code.num_args,
             code,
-            entities: MethodEntities::new(),
+            entities,
             try_blocks,
             ic_size: None,
         },
@@ -675,7 +716,7 @@ fn decode_code_item(
             static_entity_ops: Vec::new(),
             legacy_buf_ops,
         },
-        byte_offsets,
+        transient_offsets,
         code_byte_len,
     ))
 }

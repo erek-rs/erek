@@ -23,14 +23,18 @@ pub(crate) struct FuncDebugCtx<'a> {
 
 impl<'a> FuncDebugCtx<'a> {
     /// Construct a per-function debug lookup context from `file.debug_info`,
-    /// `cjs_filename`, and `func_source`.
+    /// `cjs_filename`, and `func_source`. When `ignore_debug_offsets` is `true`
+    /// (forensic empty/unlinked function stubs), `func.debug_offsets` is ignored.
     pub fn new(
         file: &'a HbcFile,
         func: &'a HbcFunction,
         fallback_cjs_filename: Option<StringId>,
         source_code: Option<Arc<str>>,
+        ignore_debug_offsets: bool,
     ) -> Self {
-        let dbg = file.debug_info.as_ref();
+        let dbg = (!ignore_debug_offsets)
+            .then_some(file.debug_info.as_ref())
+            .flatten();
         let src_locs = dbg.and_then(|d| {
             let src_off = func.debug_offsets?.source_locations?;
             d.locations_at_offset(src_off)
