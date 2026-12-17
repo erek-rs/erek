@@ -1,6 +1,6 @@
 [package]
 name = "erek-cli"
-description = "Command-line interface for the erek ArkCompiler (.abc) and Meta Hermes / React Native (.hbc) bytecode toolkit (extract / info / dis / asm / decompile / rewrite / analyze / taint)"
+description = "Command-line interface for the erek ArkCompiler (.abc) and Meta Hermes / React Native (.hbc) bytecode toolkit (extract / info / dis / asm / decompile / rewrite / analyze / taint / mcp)"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
@@ -23,6 +23,7 @@ mimalloc = ["dep:mimalloc"]
 [dependencies]
 erek.workspace = true
 clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 # Final-binary global allocator (ADR-12, #148):

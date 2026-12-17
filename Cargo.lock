@@ -218,6 +218,7 @@ dependencies = [
  "clap",
  "erek",
  "mimalloc",
+ "serde",
  "serde_json",
 ]
 

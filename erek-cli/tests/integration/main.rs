@@ -11,6 +11,7 @@ mod hbc_and_rnoh_e2e;
 mod hbc_cli;
 mod info;
 mod input_container;
+mod mcp;
 mod rewrite;
 mod run_dispatch;
 mod static_arkts_e2e;

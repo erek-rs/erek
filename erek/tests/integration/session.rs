@@ -781,3 +781,285 @@ fn pool_config_install_is_inherited_by_byte_helpers_and_job_cap_validates() {
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::InvalidArgument);
 }
+
+#[test]
+fn gui_selection_and_taint_trace_to_editor_anchor_contract_across_split_and_overlay() {
+    // End-to-end GUI contract test (`#148` Wave 5B):
+    // 1. Open an obfuscated `.abc` module, attach a display `NameCache` (`epoch == 1`),
+    //    and navigate `module_trees` -> `SplitEntry` (`pages/LoginPage.js`) + `decompile_function`.
+    // 2. Run a taint scan, fetch `finding_trace`, and jump from `sink_site` (`StepOrigin::ModuleInst`)
+    //    directly into the `SplitEntry` and single-function `RenderedDocument`s via BOTH
+    //    `SelectionQuery::Instruction` and `SelectionQuery::BytecodePc`.
+    // 3. Click the resolved `(line, utf16_col)` in the editor (`SelectionQuery::Utf16LineCol`)
+    //    and verify bidirectional round-trip back to the exact `SINK_ABC` call statement and
+    //    active `overlay_epoch == 1`.
+    let abc = build_abc_two_sink_prop_a("L&com.example.app/entry/ets/a/b&;");
+    let nc = Arc::new(
+        NameCache::from_json_str(
+            r##"{
+                "entryPackageInfo": "entry|1.0.0",
+                "PropertyCache": {
+                    "secretToken": "a"
+                },
+                "entry/src/main/ets/pages/LoginPage.ets": {
+                    "obfName": "entry/src/main/ets/a/b.ets",
+                    "IdentifierCache": {
+                        "#sendCredentials:10:25": "g1"
+                    },
+                    "MemberMethodCache": {}
+                }
+            }"##,
+        )
+        .unwrap(),
+    );
+
+    let session =
+        Session::with_config(SessionConfig::new().with_pool(PoolConfig::new().with_jobs(Some(2))));
+    let opened = session
+        .open_bytes(
+            &abc,
+            "modules.abc",
+            OpenOptions {
+                display_name_cache: Some(Arc::clone(&nc)),
+                ..OpenOptions::new()
+            },
+        )
+        .expect("open modules.abc with initial display NameCache");
+    assert_eq!(opened.display_overlay_epoch, 1);
+
+    let trees = session
+        .module_trees(opened.snapshot, Some(ModuleIndex::new(0)))
+        .expect("module_trees");
+    let split_doc_ref = trees[0].split_files[0].document;
+    assert!(
+        trees[0].split_files[0]
+            .rel_path
+            .ends_with("pages/LoginPage.js")
+    );
+
+    let split_doc = session
+        .decompile_document(split_doc_ref, &SessionDecompileOptions::default())
+        .expect("decompile SplitEntry");
+    assert_eq!(split_doc.overlay_epoch, 1);
+    assert!(split_doc.text.contains("sendCredentials"));
+    assert!(split_doc.text.contains("secretToken"));
+
+    // Run taint scan (`SRC` -> `SINK_ABC`) and resolve `sink_site` onto editor lines.
+    let cfg = preset::parse_taint_toml(
+        "[[sources]]\nkind = \"global_load\"\nname = \"SRC\"\n\
+         [[sinks]]\nkind = \"call\"\nname = \"SINK_ABC\"\n",
+    )
+    .unwrap();
+    let scan = session
+        .run_taint_scan(TaintScanRequest::new(opened.snapshot, cfg))
+        .expect("run_taint_scan");
+    assert_eq!(scan.finding_count, 2);
+    assert_eq!(scan.overlay_epoch, 1);
+
+    let findings = session
+        .scan_findings(scan.scan, 0, 10)
+        .expect("scan_findings");
+    assert_eq!(findings.len(), 2);
+    assert!(findings[0].fact.ends_with(".secretToken"));
+    assert!(findings[0].seed.function_name.contains("LoginPage.ets"));
+
+    let trace = session
+        .finding_trace(findings[0].finding)
+        .expect("finding_trace");
+    let (sink_inst, sink_bspan) = match trace.sink_site.origin {
+        StepOrigin::ModuleInst {
+            inst,
+            bytecode_span: Some(bs),
+        } => (inst, bs),
+        other => panic!("expected ModuleInst with BytecodeSpan on sink_site, got {other:?}"),
+    };
+
+    // Jump from taint finding `sink_inst` & `sink_bspan.start_pc` to `SplitEntry` editor span.
+    let by_inst = split_doc.resolve_selection(SelectionQuery::Instruction { inst: sink_inst });
+    assert_eq!(by_inst.overlay_epoch, 1);
+    let inst_anchor = by_inst
+        .primary_anchor
+        .expect("SplitEntry must anchor taint sink instruction");
+    let sink_slice =
+        &split_doc.text[inst_anchor.utf8_start as usize..inst_anchor.utf8_end as usize];
+    assert!(
+        sink_slice.contains("SINK_ABC"),
+        "expected anchor span to highlight SINK_ABC call, got {sink_slice:?}"
+    );
+
+    let by_pc = split_doc.resolve_selection(SelectionQuery::BytecodePc {
+        func: sink_inst.func,
+        pc: sink_bspan.start_pc,
+    });
+    assert!(
+        by_pc
+            .matching_anchors
+            .iter()
+            .any(|a| a.utf8_start == inst_anchor.utf8_start && a.utf8_end == inst_anchor.utf8_end),
+        "BytecodePc selection must recover identical sink statement span"
+    );
+
+    // Reverse click in GUI editor at `(by_inst.line, by_inst.utf16_col)` lands on the same statement
+    // and recovers `sink_inst` (inside `sink_inst.func`) as the innermost anchor.
+    let by_cursor = split_doc.resolve_selection(SelectionQuery::Utf16LineCol {
+        line: by_inst.line.expect("line"),
+        utf16_col: by_inst.utf16_col.expect("utf16_col"),
+    });
+    assert_eq!(by_cursor.utf8_offset, Some(inst_anchor.utf8_start));
+    assert!(
+        by_cursor.matching_anchors.iter().any(|a| {
+            matches!(a.target, ScopedAnchorTarget::Instruction { inst } if inst == sink_inst)
+        }),
+        "containing anchor stack must include sink instruction {:?}: {:?}",
+        sink_inst,
+        by_cursor.matching_anchors
+    );
+    assert!(
+        matches!(
+            by_cursor.primary_anchor.map(|a| a.target),
+            Some(ScopedAnchorTarget::Instruction { inst }) if inst.func == sink_inst.func
+        ),
+        "innermost primary_anchor at sink line must belong to {:?}: {:?}",
+        sink_inst.func,
+        by_cursor.primary_anchor
+    );
+
+    // Selecting `SelectionQuery::Function { func: sink_inst.func }` on `SplitEntry` jumps to the
+    // `FunctionHeader` anchor (`sendCredentials`), and clicking that header line round-trips back
+    // to `ScopedAnchorTarget::Function { func: sink_inst.func }`.
+    let by_fn = split_doc.resolve_selection(SelectionQuery::Function {
+        func: sink_inst.func,
+    });
+    let fn_hdr_anchor = by_fn
+        .primary_anchor
+        .expect("SplitEntry must anchor FunctionHeader for sink_inst.func");
+    assert_eq!(
+        fn_hdr_anchor.target,
+        ScopedAnchorTarget::Function {
+            func: sink_inst.func
+        }
+    );
+    let hdr_slice =
+        &split_doc.text[fn_hdr_anchor.utf8_start as usize..fn_hdr_anchor.utf8_end as usize];
+    assert!(
+        hdr_slice.contains("sendCredentials"),
+        "expected FunctionHeader span to contain restored name `sendCredentials`, got {hdr_slice:?}"
+    );
+    let by_hdr_cursor = split_doc.resolve_selection(SelectionQuery::Utf16LineCol {
+        line: by_fn.line.expect("fn header line"),
+        utf16_col: by_fn.utf16_col.expect("fn header utf16_col"),
+    });
+    assert!(
+        by_hdr_cursor.matching_anchors.iter().any(|a| {
+            matches!(a.target, ScopedAnchorTarget::Function { func } if func == sink_inst.func)
+        }),
+        "clicking FunctionHeader line must recover ScopedAnchorTarget::Function {:?}: {:?}",
+        sink_inst.func,
+        by_hdr_cursor.matching_anchors
+    );
+
+    // Single-function view (`decompile_function(sink_inst.func)`) also resolves `sink_inst` cleanly,
+    // and `decompile_document_arc` / `decompile_function_arc` reuse cached `Arc<RenderedDocument>`s
+    // across paginated reads until display overlay epoch changes or snapshot closes.
+    let split_arc_1 = session
+        .decompile_document_arc(split_doc_ref, &SessionDecompileOptions::default())
+        .expect("decompile_document_arc 1");
+    let split_arc_2 = session
+        .decompile_document_arc(split_doc_ref, &SessionDecompileOptions::default())
+        .expect("decompile_document_arc 2");
+    assert!(
+        Arc::ptr_eq(&split_arc_1, &split_arc_2),
+        "repeated decompile_document_arc at unchanged overlay epoch must hit per-snapshot cache"
+    );
+
+    let fn_arc_1 = session
+        .decompile_function_arc(sink_inst.func, &SessionDecompileOptions::default())
+        .expect("decompile_function_arc 1");
+    let fn_arc_2 = session
+        .decompile_function_arc(sink_inst.func, &SessionDecompileOptions::default())
+        .expect("decompile_function_arc 2");
+    assert!(
+        Arc::ptr_eq(&fn_arc_1, &fn_arc_2),
+        "repeated decompile_function_arc at unchanged overlay epoch must hit per-snapshot cache"
+    );
+    assert_eq!(fn_arc_1.function, Some(sink_inst.func));
+    let fn_sel = fn_arc_1.resolve_selection(SelectionQuery::Instruction { inst: sink_inst });
+    let fn_anchor = fn_sel
+        .primary_anchor
+        .expect("single-function view must anchor sink_inst");
+    assert!(
+        fn_arc_1.text[fn_anchor.utf8_start as usize..fn_anchor.utf8_end as usize]
+            .contains("SINK_ABC")
+    );
+
+    // Clearing the display overlay invalidates overlay-dependent cached renders, and bounded
+    // `wait_job_timeout` + `evict_scan` + `close_snapshot` return reserved_bytes to 0.
+    let cleared = session
+        .set_display_name_cache(opened.snapshot, None)
+        .expect("clear display overlay");
+    assert_eq!(cleared.display_overlay_epoch, 2);
+    let split_arc_after = session
+        .decompile_document_arc(split_doc_ref, &SessionDecompileOptions::default())
+        .expect("decompile_document_arc after overlay clear");
+    assert!(!Arc::ptr_eq(&split_arc_1, &split_arc_after));
+    assert_eq!(split_arc_after.overlay_epoch, 2);
+    // Exercise 4-entry LRU eviction: rendering 5 distinct option sets evicts the oldest entry
+    // while keeping total reserved memory strictly accounted.
+    let mut first_lru: Option<Arc<erek::session::RenderedDocument>> = None;
+    for idx in 0..5usize {
+        let opts = SessionDecompileOptions {
+            ts: (idx & 1) != 0,
+            line_anchors: (idx & 2) != 0,
+            call_entry: (idx & 4) != 0,
+            ..SessionDecompileOptions::default()
+        };
+        let rendered = session
+            .decompile_document_arc(split_doc_ref, &opts)
+            .expect("LRU fill render");
+        if idx == 0 {
+            first_lru = Some(rendered);
+        }
+    }
+    let first_reloaded = session
+        .decompile_document_arc(split_doc_ref, &SessionDecompileOptions::default())
+        .expect("reload after 4-entry LRU eviction");
+    assert!(
+        !Arc::ptr_eq(first_lru.as_ref().unwrap(), &first_reloaded),
+        "5th distinct render must evict oldest entry from 4-slot per-snapshot LRU cache"
+    );
+    drop((
+        split_arc_1,
+        split_arc_2,
+        fn_arc_1,
+        fn_arc_2,
+        split_arc_after,
+        first_lru,
+        first_reloaded,
+    ));
+
+    let cfg2 = preset::parse_taint_toml(
+        "[[sources]]\nkind = \"global_load\"\nname = \"SRC\"\n\
+         [[sinks]]\nkind = \"call\"\nname = \"SINK_ABC\"\n",
+    )
+    .unwrap();
+    let job = session
+        .start_taint_job(TaintScanRequest::new(opened.snapshot, cfg2))
+        .expect("start_taint_job");
+    let _zero_poll = session
+        .wait_job_timeout(job, std::time::Duration::ZERO)
+        .expect("wait_job_timeout zero");
+    let waited = session
+        .wait_job_timeout(job, std::time::Duration::from_secs(30))
+        .expect("wait_job_timeout");
+    let job_scan = match waited {
+        erek::session::JobStatus::Completed { summary, .. } => summary.scan,
+        other => panic!("expected Completed from wait_job_timeout, got {other:?}"),
+    };
+    session.evict_job(job).expect("evict_job");
+    session.evict_scan(job_scan).expect("evict job_scan");
+    session.evict_scan(scan.scan).expect("evict sync scan");
+    session
+        .close_snapshot(opened.snapshot)
+        .expect("close snapshot");
+    assert_eq!(session.status().memory.reserved_bytes, 0);
+}
