@@ -2,7 +2,7 @@
 
 ## 1. Purpose & Layering Contract
 
-`abc-cpp-oracle` is the differential verification harness inside the excluded `oracles/abc-cpp/` nested workspace (`ADR-25`, `#108`). It drives the vendored C++17 `erek-abc-isa-sys` and `erek-abc-file-sys` FFI bridges side-by-side against the 100% pure Safe Rust `erek-abc-isa` and `erek-abc-file` crates without introducing any C/C++ compiler dependency into the default root workspace.
+`abc-cpp-oracle` is the differential verification harness inside the excluded `oracles/abc-cpp/` nested workspace (`ADR-25`, `#108`). It drives the vendored C++17 `erek-abc-isa-sys` and `erek-abc-file-sys` FFI bridges side-by-side against the 100% pure Safe Rust [`erek-abc`](../../../erek-abc/README.md) crate without introducing any C/C++ compiler dependency into the default root workspace.
 
 ## 2. Architecture / Module Map
 
@@ -13,7 +13,7 @@
 
 ## 3. Key Invariants
 
-- Zero runtime impact on root workspace crates (`exclude = ["bindings/erek-py", "oracles/abc-cpp"]` in root `Cargo.toml`; [`design/decisions.md`](../../../design/decisions.md) `ADR-25`).
+- Zero runtime impact on root workspace crates (`exclude = ["bindings/erek-py", "oracles/abc-cpp"]` in root `Cargo.toml`; [`erek/src/lib.rs`](../../../erek/src/lib.rs) `ADR-25` & [`AGENTS.md`](../../../AGENTS.md) §2).
 - Serializes C++ `AbcBuilder` invocations via a test mutex (`ItemContainer::api_` is process-global in upstream C++) while pure-Rust `Builder` runs lock-free.
 - Scanned by `tests/zero_recursion_gate.rs` for zero direct, mutual, or derived-trait recursion.
 

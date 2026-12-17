@@ -1090,7 +1090,7 @@ with open(sys.argv[1], encoding="utf-8") as manifest:
 // es2abc recompile channel, all `SyntaxError: await is only valid in
 // async functions` (minimal repro `OpenHarmony-3.2-Release/
 // CallUI.hap#ets/modules.abc` → emitted js:318 inside the plain
-// `addSubscriber()` class method; `N79` in `design/decisions.md`).
+// `addSubscriber()` class method; `N79` in `erek` crate rustdoc).
 //
 // The fix derives the decompilation kind from the definitive BODY
 // evidence: es2abc emits `AsyncFunctionEnter` only for async

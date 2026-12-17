@@ -11,7 +11,7 @@
 //!
 //! Unlike the project corpus there is exactly ONE variant (v2lift): the
 //! gate verifies that the lift→lower pipeline preserves whatever upstream
-//! `es2abc` + `ark_js_vm` recorded (`design/ci.md` — behavior preservation,
+//! `es2abc` + `ark_js_vm` recorded (behavior preservation across `abc-vm`,
 //! never claiming test262 conformance).
 //!
 //! ## Comparison policy for test262 rows (empirically established)

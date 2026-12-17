@@ -1808,3 +1808,180 @@ fn scanner_handles_review_edge_cases_accurately() {
         ]
     );
 }
+
+#[test]
+fn docs_rs_first_architecture_bans_standalone_design_tree_and_legacy_ledgers() {
+    let root = workspace_root();
+    let design_dir_name = concat!("des", "ign");
+
+    assert!(
+        !root.join(design_dir_name).exists(),
+        "`{design_dir_name}/` standalone Markdown tree is retired (`#148` docs.rs-first architecture); \
+         subsystem specifications, invariants, and ADRs belong inside crate `//!` / `///` rustdoc \
+         and `AGENTS.md`."
+    );
+    for spec in CRATE_SPECS {
+        let nested = root.join(spec.name).join(design_dir_name);
+        assert!(
+            !nested.exists(),
+            "nested `{}/{design_dir_name}/` standalone design tree is banned (`#148`)",
+            spec.name
+        );
+    }
+
+    assert!(
+        LEGACY_MISSING_DOCS_ALLOWLIST.is_empty(),
+        "LEGACY_MISSING_DOCS_ALLOWLIST must remain permanently empty after #148"
+    );
+    assert!(
+        LEGACY_ROOT_GLOB_ALLOWLIST.is_empty(),
+        "LEGACY_ROOT_GLOB_ALLOWLIST must remain permanently empty after #148"
+    );
+    assert!(
+        LEGACY_NEUTRAL_ROOT_MODEL_REEXPORTS.is_empty(),
+        "LEGACY_NEUTRAL_ROOT_MODEL_REEXPORTS must remain permanently empty after #148"
+    );
+    assert!(
+        LEGACY_TUPLE_RETURN_LEDGER.is_empty(),
+        "LEGACY_TUPLE_RETURN_LEDGER must remain permanently empty after #148"
+    );
+
+    // Collect tracked source/doc/config/script files via `git ls-files -z` when running inside
+    // a Git checkout (ignoring untracked `.claude/`, `.pytest_cache/`, or local scratch files),
+    // with a symlink-safe, dotfile-skipping iterative fallback for packaged archive trees.
+    let candidate_files: Vec<PathBuf> = if root.join(".git").exists()
+        && let Ok(out) = Command::new("git")
+            .args(["ls-files", "-z"])
+            .current_dir(&root)
+            .output()
+        && out.status.success()
+    {
+        let mut tracked = Vec::new();
+        for raw in out.stdout.split(|&b| b == 0) {
+            if raw.is_empty() {
+                continue;
+            }
+            if let Ok(rel_str) = std::str::from_utf8(raw) {
+                let p = root.join(rel_str);
+                if p.is_file() {
+                    tracked.push(p);
+                }
+            }
+        }
+        tracked.sort();
+        tracked
+    } else {
+        let mut found = Vec::new();
+        let mut stack = vec![root.clone()];
+        let mut visited = BTreeSet::new();
+        while let Some(dir) = stack.pop() {
+            if let Ok(canon) = fs::canonicalize(&dir)
+                && !visited.insert(canon)
+            {
+                continue;
+            }
+            let entries = fs::read_dir(&dir).unwrap_or_else(|e| {
+                panic!("failed reading directory {}: {e}", dir.display());
+            });
+            let mut children = Vec::new();
+            for entry_res in entries {
+                let entry = entry_res.unwrap_or_else(|e| {
+                    panic!("failed reading entry in {}: {e}", dir.display());
+                });
+                children.push(entry.path());
+            }
+            children.sort();
+            for path in children {
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.')
+                    || matches!(
+                        name,
+                        "target" | "exports" | "vendor" | "node_modules" | "__pycache__"
+                    )
+                {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    stack.push(path);
+                } else if ft.is_file() {
+                    found.push(path);
+                }
+            }
+        }
+        found.sort();
+        found
+    };
+
+    let retired_design_prefix = concat!("des", "ign/");
+    let retired_cli_plan = concat!("cli-", "plan.md");
+    let retired_analysis_strategy = concat!("analysis-", "strategy.md");
+    let mut violations = Vec::new();
+
+    for path in candidate_files {
+        let rel = path.strip_prefix(&root).unwrap_or(&path);
+        if rel.starts_with("vendor") {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !matches!(
+            ext,
+            "md" | "rs" | "py" | "sh" | "yml" | "yaml" | "toml" | "json"
+        ) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for (line_idx, line) in text.lines().enumerate() {
+            let mut matched =
+                line.contains(retired_cli_plan) || line.contains(retired_analysis_strategy);
+            if !matched {
+                let mut search_from = 0usize;
+                while let Some(rel_idx) = line[search_from..].find(retired_design_prefix) {
+                    let hit = search_from + rel_idx;
+                    let prev_char = line[..hit].chars().next_back();
+                    let word_joined = prev_char
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+                    let token_start = line[..hit]
+                        .rfind(|c: char| {
+                            c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\'' | '`')
+                        })
+                        .map_or(0, |idx| idx + 1);
+                    let token_prefix = &line[token_start..hit];
+                    let is_external_url =
+                        token_prefix.starts_with("http://") || token_prefix.starts_with("https://");
+                    if !word_joined && !is_external_url {
+                        matched = true;
+                        break;
+                    }
+                    search_from = hit + retired_design_prefix.len();
+                }
+            }
+            if matched {
+                violations.push(format!(
+                    "{}:{}: {}",
+                    rel.display(),
+                    line_idx + 1,
+                    line.trim()
+                ));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "tracked repository files must not reference retired `{retired_design_prefix}` or legacy design docs:\n{}",
+        violations.join("\n")
+    );
+}

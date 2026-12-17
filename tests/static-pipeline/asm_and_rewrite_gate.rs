@@ -1,5 +1,5 @@
 //! Live `ark_verifier` + `ark` VM Static `.pa` Assembly & Bytecode Rewriting
-//! Oracle Gates (`#137`, `design/static-core.md` §6 Check 5 & Check 6).
+//! Oracle Gates (`#137`, `erek_abc` / `erek_abc_ir` crate rustdoc & `AGENTS.md` §5).
 //!
 //! 1. [`static_asm_gate`]: Disassembles every hydrated `0.1.0.7` static `.abc`
 //!    fixture to `.pa` via `erek::pipeline::dis`, re-assembles via

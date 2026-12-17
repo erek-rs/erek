@@ -1,4 +1,4 @@
-//! Opt-in corpus gate for Stage B + emission (`design/decompile.md`):
+//! Opt-in corpus gate for Stage B + emission (`erek_decompile` crate rustdoc):
 //! decompile every function of every NON-test262 corpus fixture (3902 rows;
 //! `dream_gate_t262` gates the 3533 test262 rows separately) to JS
 //! text.

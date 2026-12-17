@@ -1,5 +1,5 @@
-//! The 5-family precision probe suite (analysis-strategy.md §5.5 — the
-//! ladder-trigger baseline). Each family is a hand-crafted mini-module
+//! The 5-family precision probe suite (`erek_analysis` / `erek_taint` crate
+//! rustdoc — the ladder-trigger baseline). Each family is a hand-crafted mini-module
 //! with known ground truth and expected FP/FN annotations; the suite
 //! prints `PROBE <family> tp=.. fp=.. fn=..` lines and asserts them.
 //!
@@ -388,8 +388,8 @@ fn probe_exception_only_path() {
 }
 
 // ────────────────────────────────────────────────────────────────────
-// The COMPILED probe suite (t-P1; analysis-strategy.md §5.5 — the
-// ladder-trigger instrument). The hand-written JS sources with known
+// The COMPILED probe suite (t-P1; `erek_analysis` / `erek_taint` crate
+// rustdoc — the ladder-trigger instrument). The hand-written JS sources with known
 // ground truth live in the arkcompiler-test image repo's
 // `cases/probes/` and arrive PRECOMPILED in the corpus export
 // (`24.0.0.0/local/probes/<family>/<id>/baseline/input.abc`, es2abc

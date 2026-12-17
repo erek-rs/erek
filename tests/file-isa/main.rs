@@ -150,7 +150,7 @@ fn assert_summary_matches_decoded(bytes: &[u8], file: &erek_abc::File, ctx: &str
 }
 
 /// The whole production file decodes with the vendored 24.0.0.0 opcode
-/// table (see `design/isa-compat.md`: 12.0.6.0 is a strict subset of 24).
+/// table (see `erek_abc` crate rustdoc: 12.0.6.0 is a strict subset of 24).
 #[test]
 #[ignore = "requires local-only modules.abc (gitignored)"]
 fn modules_abc_decodes_fully_with_v24_table() {

@@ -125,7 +125,7 @@
 //! | `S1` / `N2` | Method identity is container entity handle -> [`ir::FuncId`], never raw method-name string matching |
 //! | `S2` / `B4` | Dynamic `.abc` lowering reserves low-register (`v0..v255`) range/scratch windows (`S2`) and treats `acc` purely as an `isel` cache (`B4`, never a register color) |
 //! | `N10` / `N11` / `N13` / `N18` / `N21` / `X1`–`X5` | RPO places catch handlers after entry and DCE/reachability traverse the exception-augmented CFG (`N10`, `N18`); lexical `TryRegion.protected` coverage (`N11`, `X5`) vs throwing-only `EdgeKind::Exceptional` `Block.preds` (`X1`–`X4`); catch entry seeds `ExceptionParam` (`N13`) with **zero copies on exception edges (`N21`)** |
-//! | `N15` / `N53` / `N57`–`N61` / `N65` | Distinct runtime semantics stay distinct in IR: `DefineSendableClass` vs `DefineClass`, `CallKind::{Apply, NewSpread, SuperArrow, SuperSpread, SuperForwardAllArgs, ClassInit}`, `AllocArray`, `StoreOwnProp*`, `TryStoreGlobal` vs `StoreGlobal`, `DeleteProp` (`obj`, `key`) |
+//! | `N15` / `N53` / `N57`–`N61` / `N65` | Class `.length` (`count`) preserved (`N15`), and distinct runtime semantics stay distinct in IR: `DefineSendableClass` vs `DefineClass` (`N53`), `CallKind::{Apply, NewSpread, SuperArrow, SuperSpread, SuperForwardAllArgs, ClassInit}`, `AllocArray`, `StoreOwnProp*`, `TryStoreGlobal` vs `StoreGlobal`, `DeleteProp` (`obj`, `key`) |
 //! | `N20` | Bit-exact byte and text determinism across hash seeds, thread counts, OSes, and architectures (runtime session handle nonces and pointer-width `approx_heap_bytes` telemetry are outside `N20`) |
 //! | `N23` / `N27` / `N45` / `N64` | Branch folding prunes dead phi inputs (`N23`); zero-predecessor reachable phis (`N27`) fail `verify_module`; SSA dominance holds over the augmented reachable CFG (`N45`, `N64`) |
 //! | `N36`–`N42` | Canonical left-to-right IR `lhs OP rhs` (`N36`, Panda `vreg OP acc` confined to `erek-abc-ir`), `-0.0` bit fidelity (`N37`), handler-phi `Bottom` & nullish `==` (`N38`/`N41`), bitwise `~` (`N39`), IEEE-754 `===` & canonical `NaN` (`N40`), ECMA-262 `ToInt32`/`ToUint32` shifts (`N42`) |
@@ -133,7 +133,7 @@
 //! | `N48` / `N50` | Single-point `Op::effects()` / `Op::effects_in(module)` semantics (`TryGetGlobal` may trap/throw; static `NewObject`/`LoadStaticField`/`StoreStaticField` preserve `<cctor>` first-use barriers) |
 //! | `N55` / `N56` / `N62` / `N71` / `N73` | Loud `DebugInfoExtraction` on corrupt LNP (`N55`); `moduleRequestPhaseIdx` relocation (`N56`); content-keyed `LiteralArray` dedup (`N62`); 8-bit-first IC slots & `_ESSlotNumberAnnotation` sync (`N71`, `N73`) |
 //! | `N66` / `N67` | Per-function `FrameAbi` (`[func][new.target][this]` dynamic `H <= 3`, Hermes `[this]` `H = 1`, static ArkTS `H = 0` static / `H = 1` instance) |
-//! | `N68`–`N70` / `N74` / `N76`–`N80` | Coroutine `acc` modeling, generator/`async`/`for await..of` folds, `late_decl_fold`, tower de-absorption, and loop-cut `try` structuring |
+//! | `N68`–`N70` / `N74` / `N76`–`N80` | Coroutine `acc` modeling, generator/`async`/`for await..of` folds, `late_decl_fold`, tower de-absorption, loop-cut `try` structuring, and `effective_kind` body-evidence `async` detection (`N79`) |
 //! | `N72` / `N75` / `N84` | Dual-bucket MUTF-8 lone-surrogate preservation (`N72`), `\uXXXX` decompiler escaping (`N75`), and `ark_disasm`-exact `%g` float formatting (`N84`) |
 //! | `N81`–`N83` | C99 oracle FFI prefix+span string bounds (`N81`), payload-clamped element counts (`N83`), and block-terminal inliner pre-validation (`N82`) |
 //! | `N8` / `N51` / `N54` *(repealed)* | Historical early hard-error workarounds retired once structural `typeSummaryOffset` (`N8`), `this_param_index` `ldthisby*`/`stthisby*` (`N51`), and `deprecated.defineclasswithbuffer` (`N54`) landed |
@@ -170,7 +170,7 @@
 //! | `ADR-26` | Single closed frontend-neutral `erek-ir`, width-erased `erek-hbc` ISA + `v99`-pinned HBC lowering (including coroutine-to-state-machine lowering), and `erek-analysis::builtins` |
 //! | `ADR-27` | 14-crate standalone-usable ring, self-contained `erek-ir` kernel, dynamic `ChannelDomain` + generic `BridgeSurface` + `CompositePlatform` (zero `model-*` cross-deps), and zero-feature `erek` SDK facade |
 //!
-//! *(Retired early workarounds: `NestedLiteralArrayInAnnotation` `#32`, `Error::TypeSummaryOffset` `N8` `#38`, `UnsupportedDeprecatedDefineClassWithBuffer` `N54` `#38`, `UnsupportedAnnotationArrayType` `#38`, `UnsupportedThisByAccess` `N51` `#93`, and `std::cerr` C++ shim logging `#38`.)*
+//! *(Retired early workarounds: `NestedLiteralArrayInAnnotation` `#32`, `Error::TypeSummaryOffset` `N8` `#38`, `UnsupportedDeprecatedDefineClassWithBuffer` `N54` `#38`, `UnsupportedAnnotationArrayType` `#38`, `UnsupportedThisByAccess` `N51` `#93`, raw `std::cerr` C++ shim logging `#38`, and `scripts/remote-test.sh` `#38`.)*
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

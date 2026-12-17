@@ -1,4 +1,4 @@
-//! Opt-in corpus gate for Stage A expression recovery (`design/decompile.md`):
+//! Opt-in corpus gate for Stage A expression recovery (`erek_decompile` crate rustdoc):
 //! run [`erek_decompile::recover_func`] + the debug dump over every function
 //! of every NON-test262 corpus fixture (2832 rows).
 //!
