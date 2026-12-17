@@ -13,6 +13,7 @@ const ALL: AnalyzeOptions = AnalyzeOptions {
     dominators: true,
     alias_rung: 0,
     pta_budget: None,
+    name_cache: None,
 };
 
 const NONE: AnalyzeOptions = AnalyzeOptions {
@@ -20,6 +21,7 @@ const NONE: AnalyzeOptions = AnalyzeOptions {
     dominators: false,
     alias_rung: 0,
     pta_budget: None,
+    name_cache: None,
 };
 
 /// Two methods: `helper() { return undefined; }` and
@@ -583,6 +585,7 @@ fn alias_rungs_progressively_refine_call_graph_and_report_pta_telemetry() {
             dominators: false,
             alias_rung: 0,
             pta_budget: None,
+            name_cache: None,
         },
     );
     assert_eq!(r0.pta, None);
@@ -605,6 +608,7 @@ fn alias_rungs_progressively_refine_call_graph_and_report_pta_telemetry() {
             dominators: false,
             alias_rung: 1,
             pta_budget: None,
+            name_cache: None,
         },
     );
     assert_eq!(r1.pta, None);
@@ -623,6 +627,7 @@ fn alias_rungs_progressively_refine_call_graph_and_report_pta_telemetry() {
             dominators: false,
             alias_rung: 2,
             pta_budget: None,
+            name_cache: None,
         },
     );
     let pta = r2.pta.expect("rung 2 emits PtaReport");
@@ -658,6 +663,7 @@ fn pta_budget_cap_degrades_alias_rung_used_to_one() {
             dominators: false,
             alias_rung: 1,
             pta_budget: None,
+            name_cache: None,
         },
     );
     assert_eq!(r1.summary.resolution.resolved_internal, 3);
@@ -670,6 +676,7 @@ fn pta_budget_cap_degrades_alias_rung_used_to_one() {
             dominators: false,
             alias_rung: 2,
             pta_budget: Some(1),
+            name_cache: None,
         },
     );
     let pta = capped.pta.expect("capped rung 2 still emits PtaReport");
@@ -698,6 +705,7 @@ fn invalid_alias_rung_in_analyze_options_is_a_user_error() {
             dominators: false,
             alias_rung: 3,
             pta_budget: None,
+            name_cache: None,
         },
     )
     .unwrap_err();
@@ -780,6 +788,7 @@ fn pta_report_surfaces_root_sliced_true_in_text_and_json() {
             dominators: false,
             alias_rung: 2,
             pta_budget: None,
+            name_cache: None,
         },
     );
     rep.pta.as_mut().expect("pta report").root_sliced = true;
@@ -850,6 +859,7 @@ fn pta_report_serializes_collapsed_0cfa_funcs_on_high_fan_in_callee() {
             dominators: false,
             alias_rung: 2,
             pta_budget: None,
+            name_cache: None,
         },
     );
     let pta = rep.pta.expect("rung 2 emits PtaReport");
@@ -1054,6 +1064,7 @@ fn ohmurl_cross_module_callgraph_and_pta_resolve_via_ohos_model() {
             dominators: false,
             alias_rung: 0,
             pta_budget: None,
+            name_cache: None,
         },
     );
     assert_eq!(r0.summary.call_sites, 3);
@@ -1071,6 +1082,7 @@ fn ohmurl_cross_module_callgraph_and_pta_resolve_via_ohos_model() {
             dominators: false,
             alias_rung: 2,
             pta_budget: None,
+            name_cache: None,
         },
     );
     assert_eq!(r2.summary.call_sites, 3);
@@ -1262,6 +1274,7 @@ fn ohmurl_rung1_and_pta_budget_fallback_preserve_ohos_specifier_links() {
                 dominators: false,
                 alias_rung: 0,
                 pta_budget: None,
+                name_cache: None,
             },
         );
         assert_eq!(r0.summary.call_sites, 2, "{label}: {r0:?}");
@@ -1280,6 +1293,7 @@ fn ohmurl_rung1_and_pta_budget_fallback_preserve_ohos_specifier_links() {
                 dominators: false,
                 alias_rung: 1,
                 pta_budget: None,
+                name_cache: None,
             },
         );
         assert_eq!(r1.pta, None, "{label}: {r1:?}");
@@ -1315,6 +1329,7 @@ fn ohmurl_rung1_and_pta_budget_fallback_preserve_ohos_specifier_links() {
                 dominators: false,
                 alias_rung: 2,
                 pta_budget: Some(1),
+                name_cache: None,
             },
         );
         let pta = capped.pta.expect("capped rung 2 emits PtaReport");
@@ -1363,7 +1378,7 @@ fn cli_analyze_name_cache_symbolicates_callgraph_and_validates_inputs() {
     std::fs::write(&nc_path, common::OBFUSCATED_NAME_CACHE_JSON).unwrap();
     std::fs::write(&bad_nc_path, "[]").unwrap();
 
-    // Library wrapper check (`report_with_name_cache`).
+    // Library wrapper check (`AnalyzeOptions::with_name_cache`).
     let nc = erek_cli::input::load_name_cache(&nc_path).expect("load_name_cache");
     let mods = input::load_bytes(
         &common::obfuscated_abc(),
@@ -1371,8 +1386,8 @@ fn cli_analyze_name_cache_symbolicates_callgraph_and_validates_inputs() {
         ModuleSelection::Single,
     )
     .unwrap();
-    let rep =
-        analyze::report_with_name_cache(&mods[0], ALL, Some(&nc)).expect("report_with_name_cache");
+    let rep = analyze::report(&mods[0], ALL.with_name_cache(Some(std::sync::Arc::new(nc))))
+        .expect("report with name_cache");
     assert!(
         rep.callgraph
             .as_ref()

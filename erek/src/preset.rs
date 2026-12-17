@@ -1,18 +1,19 @@
 //! Built-in taint security presets (`ohos`, `rn`, `rnoh`), shared cross-VM
 //! [`CompositePlatform`] wiring, and `taint.toml` configuration parser
-//! (`ADR-27`, `#125`).
+//! (`ADR-27`, `#125`, `#148`).
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use erek_taint::platform::{CompositePlatform, TaintPlatformModel, apply_taint_config};
 use erek_taint::{ArityMatch, Endpoint, SinkSpec, SourceSpec, Summary, SummaryRule, TaintConfig};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::error::{ErekError, Result};
+use crate::error::{ErekError, ErrorCode, ErrorStage, Result};
 
 /// Built-in platform taint preset identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TaintPreset {
     /// OpenHarmony / HarmonyOS NEXT (`@ohos.*` / `@kit.*` / ArkUI).
     Ohos,
@@ -29,9 +30,11 @@ impl TaintPreset {
             "ohos" => Ok(Self::Ohos),
             "rn" => Ok(Self::Rn),
             "rnoh" => Ok(Self::Rnoh),
-            other => Err(ErekError::user(format!(
-                "unknown taint preset {other:?} (expected \"ohos\", \"rn\", or \"rnoh\")"
-            ))),
+            other => Err(ErekError::new(
+                ErrorStage::Config,
+                ErrorCode::InvalidConfig,
+                format!("unknown taint preset {other:?} (expected \"ohos\", \"rn\", or \"rnoh\")"),
+            )),
         }
     }
 
@@ -91,18 +94,33 @@ pub fn apply_preset(config: &mut TaintConfig, preset: TaintPreset) {
 }
 
 /// Apply a named preset (`"ohos"`, `"rn"`, or `"rnoh"`) onto `config`, rejecting
-/// unknown preset names with [`ErekError::User`].
+/// unknown preset names with [`ErrorCode::InvalidConfig`].
 pub fn apply_preset_by_name(config: &mut TaintConfig, preset: &str) -> Result<()> {
     let parsed = TaintPreset::parse_name(preset)?;
     apply_preset(config, parsed);
     Ok(())
 }
 
-/// Read and parse a `taint.toml` file from `path` into a [`TaintConfig`].
+/// Read and parse a `taint.toml` file from `path` into a [`TaintConfig`],
+/// preserving typed [`std::io::Error`] / [`toml::de::Error`] causes.
 pub fn load_taint_toml(path: &Path) -> Result<TaintConfig> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| ErekError::user(format!("cannot read {}: {e}", path.display())))?;
-    parse_taint_toml(&text).map_err(|e| ErekError::user(format!("{}: {e}", path.display())))
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        ErekError::new(
+            ErrorStage::Input,
+            ErrorCode::InputIo,
+            format!("cannot read {}: {e}", path.display()),
+        )
+        .with_source(e)
+    })?;
+    parse_taint_toml(&text).map_err(|e| {
+        let msg = format!("{}: {}", path.display(), e.message());
+        match std::error::Error::source(&e) {
+            Some(_) => {
+                ErekError::new(ErrorStage::Config, ErrorCode::InvalidConfig, msg).with_source(e)
+            }
+            None => ErekError::new(ErrorStage::Config, ErrorCode::InvalidConfig, msg),
+        }
+    })
 }
 
 /// Build an effective [`TaintConfig`] from optional `config_path` TOML and/or `preset`.
@@ -211,10 +229,14 @@ struct FlowToml {
 }
 
 fn endpoint(text: &str) -> Result<Endpoint> {
-    Endpoint::parse(text).map_err(|_| {
-        ErekError::user(format!(
-            "invalid summary endpoint {text:?} (expected \"param:N\", \"any_param_from:N\", \"base\", or \"return\")"
-        ))
+    Endpoint::parse(text).map_err(|e| {
+        ErekError::new(
+            ErrorStage::Config,
+            ErrorCode::InvalidConfig,
+            format!(
+                "invalid summary endpoint {text:?}: {e} (expected \"param:N\", \"any_param_from:N\", \"base\", or \"return\")"
+            ),
+        )
     })
 }
 
@@ -223,10 +245,14 @@ impl FlowToml {
         let from = endpoint(&self.from)?;
         let to = endpoint(&self.to)?;
         if !from.is_valid_flow_source() {
-            return Err(ErekError::user(format!(
-                "invalid flow {:?} -> {:?}: \"return\" is never a flow source",
-                self.from, self.to
-            )));
+            return Err(ErekError::new(
+                ErrorStage::Config,
+                ErrorCode::InvalidConfig,
+                format!(
+                    "invalid flow {:?} -> {:?}: \"return\" is never a flow source",
+                    self.from, self.to
+                ),
+            ));
         }
         Ok((from, to))
     }
@@ -261,20 +287,30 @@ impl SummaryToml {
 }
 
 /// Parse a TOML taint configuration text into [`TaintConfig`], rejecting unknown
-/// keys, out-of-range rungs, and invalid summary endpoints with [`ErekError::User`].
+/// keys, out-of-range rungs, and invalid summary endpoints with [`ErrorCode::InvalidConfig`].
 pub fn parse_taint_toml(text: &str) -> Result<TaintConfig> {
-    let raw: TaintToml =
-        toml::from_str(text).map_err(|e| ErekError::user(format!("invalid taint config: {e}")))?;
+    let raw: TaintToml = toml::from_str(text).map_err(|e| {
+        ErekError::new(
+            ErrorStage::Config,
+            ErrorCode::InvalidConfig,
+            format!("invalid taint config: {e}"),
+        )
+        .with_source(e)
+    })?;
     raw.into_config()
 }
 
 impl TaintToml {
     fn into_config(self) -> Result<TaintConfig> {
         if self.alias_rung > 2 {
-            return Err(ErekError::user(format!(
-                "invalid alias_rung {} (expected 0, 1, or 2)",
-                self.alias_rung
-            )));
+            return Err(ErekError::new(
+                ErrorStage::Config,
+                ErrorCode::InvalidConfig,
+                format!(
+                    "invalid alias_rung {} (expected 0, 1, or 2)",
+                    self.alias_rung
+                ),
+            ));
         }
         let sources = self
             .sources
@@ -334,11 +370,13 @@ impl TaintToml {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error as _;
+
     use super::*;
     use crate::error::ErrorKind;
 
     #[test]
-    fn preset_and_toml_roundtrip() {
+    fn preset_and_toml_roundtrip_and_typed_source() {
         let cfg = parse_taint_toml("").unwrap();
         assert!(cfg.sources.is_empty() && cfg.sinks.is_empty());
         assert_eq!(cfg.alias_rung, 2);
@@ -355,5 +393,14 @@ mod tests {
 
         let bad = parse_taint_toml("preset = \"bogus\"").unwrap_err();
         assert_eq!(bad.kind(), ErrorKind::User);
+
+        let bad_toml = parse_taint_toml("not = [valid").unwrap_err();
+        assert_eq!(bad_toml.code(), ErrorCode::InvalidConfig);
+        assert!(
+            bad_toml
+                .source()
+                .and_then(|s| s.downcast_ref::<toml::de::Error>())
+                .is_some()
+        );
     }
 }

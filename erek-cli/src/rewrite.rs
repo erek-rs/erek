@@ -1,9 +1,10 @@
 //! `erek rewrite` — rewrite `.abc` or `.hbc` (`v84`–`v99` → `v99`) through the
 //! full IR pipeline (`decode → lift → [opt] → lower → encode`), delegating to
-//! [`erek::pipeline::rewrite`] (`design/cli.md` §2, `ADR-27`, `#125`).
+//! [`erek::pipeline::rewrite`] (`ADR-27`, `#125`, `#148`).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+pub use erek::pipeline::WrittenArtifact;
 pub use erek::pipeline::rewrite::{RewriteOptions, RewriteStats, RewrittenModule};
 
 use crate::input::InputModule;
@@ -32,7 +33,7 @@ pub fn write_all(
     modules: &[InputModule],
     out_dir: &Path,
     opts: RewriteOptions,
-) -> Result<Vec<(String, PathBuf, usize)>, CliError> {
+) -> Result<Vec<WrittenArtifact>, CliError> {
     Ok(erek::pipeline::rewrite::write_all(modules, out_dir, opts)?)
 }
 
@@ -42,7 +43,7 @@ pub fn write_all_owned(
     out_dir: &Path,
     opts: RewriteOptions,
     timings: bool,
-) -> Result<Vec<(String, PathBuf, usize)>, CliError> {
+) -> Result<Vec<WrittenArtifact>, CliError> {
     let mut obs = StderrObserver { timings };
     Ok(erek::pipeline::rewrite::write_all_owned(
         modules, out_dir, opts, &mut obs,

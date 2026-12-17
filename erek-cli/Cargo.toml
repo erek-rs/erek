@@ -25,7 +25,7 @@ erek.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 
-# Final-binary global allocator (design/cli.md §4, design/decisions.md ADR-12):
+# Final-binary global allocator (ADR-12, #148):
 # mimalloc across all target platforms (enabled by default; optional so
 # `--no-default-features` builds with the system allocator and zero C/C++
 # toolchain dependencies). Libraries never set a global allocator; only this

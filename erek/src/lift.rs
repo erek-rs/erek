@@ -1,15 +1,162 @@
 //! Terminal-free `.abc` and `.hbc` (`v84`–`v99`) decoding, forensic stubbing,
-//! and SSA IR lifting (`ADR-27`, `#125`).
+//! and SSA IR lifting (`ADR-27`, `#125`, `#148`).
 //!
 //! Emits structured [`ForensicWarning`]s and optional [`PhaseTiming`]s through
-//! [`PipelineObserver`] with zero writes to `stdout` or `stderr`.
+//! [`PipelineObserver`] with zero writes to `stdout` or `stderr`, preserving
+//! typed [`erek_abc::Error`], [`erek_hbc::Error`], [`erek_abc_ir::LiftError`],
+//! and [`erek_hbc_ir::LiftError`] causes on [`ErekError`].
 
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::error::{ErekError, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ErekError, ErrorCode, ErrorStage, Result};
 use crate::input::InputModule;
 use crate::observer::{ExecOptions, ForensicWarning, PhaseTiming, PipelineObserver};
+
+/// Arena tail-capacity retention policy applied when lifting an [`erek_ir::Module`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityPolicy {
+    /// Shrink lifted IR arenas to fit (`shrink_to_fit`) for compact read-only snapshots.
+    #[default]
+    Compact,
+    /// Retain spare `Vec` tail capacity on lifted IR arenas when an immediate
+    /// follow-up pass (`recover_metro_modules`, `NameCache::apply_to_module`,
+    /// lifecycle harness synthesis, or multi-module merge) will append entries.
+    RetainTailCapacity,
+}
+
+impl CapacityPolicy {
+    /// Return `true` when [`CapacityPolicy::RetainTailCapacity`] is selected.
+    #[must_use]
+    #[inline]
+    pub const fn retain_tail_capacity(self) -> bool {
+        matches!(self, Self::RetainTailCapacity)
+    }
+}
+
+/// Container and method-body error recovery policy during decode & lift.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryPolicy {
+    /// Fail immediately with [`ErrorCode::Decode`] / [`ErrorCode::Lift`] on any
+    /// malformed container table, checksum/footer mismatch, or corrupt method body.
+    #[default]
+    Strict,
+    /// Best-effort forensic recovery: decode damaged containers in
+    /// `DecodeMode::Forensic`, stub unliftable method bodies, and report
+    /// [`ForensicWarning`]s through [`PipelineObserver`].
+    Forensic,
+}
+
+impl RecoveryPolicy {
+    /// Construct a [`RecoveryPolicy`] from a boolean forensic toggle.
+    #[must_use]
+    #[inline]
+    pub const fn from_forensic(forensic: bool) -> Self {
+        if forensic {
+            Self::Forensic
+        } else {
+            Self::Strict
+        }
+    }
+
+    /// Return `true` when [`RecoveryPolicy::Forensic`] is selected.
+    #[must_use]
+    #[inline]
+    pub const fn is_forensic(self) -> bool {
+        matches!(self, Self::Forensic)
+    }
+}
+
+/// Unified, intention-revealing request configuring [`lift_module`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiftRequest {
+    /// Arena tail-capacity retention policy after lifting.
+    pub capacity: CapacityPolicy,
+    /// Container and bytecode recovery policy (`Strict` vs `Forensic`).
+    pub recovery: RecoveryPolicy,
+    /// Run [`erek_model_rn::recover_metro_modules`] automatically on `.hbc` bundles.
+    pub recover_metro: bool,
+    /// Capture [`erek_ir::BytecodeProvenance`] (`InstId -> BytecodeSpan`) during lift.
+    pub capture_bytecode_spans: bool,
+    /// Translate method/function bodies in parallel across Rayon workers (`true` by default).
+    pub parallel: bool,
+}
+
+impl Default for LiftRequest {
+    fn default() -> Self {
+        Self {
+            capacity: CapacityPolicy::Compact,
+            recovery: RecoveryPolicy::Strict,
+            recover_metro: false,
+            capture_bytecode_spans: false,
+            parallel: true,
+        }
+    }
+}
+
+impl LiftRequest {
+    /// Construct the default [`LiftRequest`] (`Compact`, `Strict`, `parallel = true`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            capacity: CapacityPolicy::Compact,
+            recovery: RecoveryPolicy::Strict,
+            recover_metro: false,
+            capture_bytecode_spans: false,
+            parallel: true,
+        }
+    }
+
+    /// Set the [`CapacityPolicy`].
+    #[must_use]
+    pub const fn with_capacity(mut self, capacity: CapacityPolicy) -> Self {
+        self.capacity = capacity;
+        self
+    }
+
+    /// Set the [`RecoveryPolicy`].
+    #[must_use]
+    pub const fn with_recovery(mut self, recovery: RecoveryPolicy) -> Self {
+        self.recovery = recovery;
+        self
+    }
+
+    /// Enable or disable automatic Metro `__d` / `__r` module recovery on `.hbc` inputs.
+    #[must_use]
+    pub const fn with_recover_metro(mut self, recover_metro: bool) -> Self {
+        self.recover_metro = recover_metro;
+        self
+    }
+
+    /// Enable or disable [`erek_ir::BytecodeProvenance`] span capture during lift.
+    #[must_use]
+    pub const fn with_bytecode_spans(mut self, capture_bytecode_spans: bool) -> Self {
+        self.capture_bytecode_spans = capture_bytecode_spans;
+        self
+    }
+}
+
+/// Output of [`lift_module`] after eager release of raw bytecode bytes and
+/// decoded `.abc` / `.hbc` container intermediates.
+#[derive(Clone, Debug)]
+pub struct LiftedModuleOutput {
+    /// Sanitized module name.
+    pub name: String,
+    /// Original bytecode container kind (`Abc` or `Hbc`).
+    pub kind: erek_pkg::BytecodeKind,
+    /// Container/file provenance chain.
+    pub provenance: String,
+    /// Optional raw `module.json` / `config.json` manifest bytes from the outer package.
+    pub module_json: Option<Vec<u8>>,
+    /// Lifted semantic SSA IR [`erek_ir::Module`].
+    pub module: erek_ir::Module,
+    /// Opt-in instruction-to-bytecode PC provenance table, when requested.
+    pub bytecode_spans: Option<erek_ir::BytecodeProvenance>,
+}
 
 /// Format a 20-byte SHA-1 digest as a 40-character lowercase hexadecimal string.
 #[must_use]
@@ -156,13 +303,25 @@ pub fn decode_abc_arc(
             lazy_code: true,
         };
         let (file, diagnostics) = erek_abc::decode_with_options(abc, &opts).map_err(|e| {
-            ErekError::processing(format!("failed to decode {name} ({provenance}): {e}"))
+            ErekError::new(
+                ErrorStage::Decode,
+                ErrorCode::Decode,
+                format!("failed to decode {name} ({provenance}): {e}"),
+            )
+            .with_module(name, provenance)
+            .with_source(e)
         })?;
         emit_abc_forensic_diagnostics(name, provenance, &diagnostics, observer);
         file
     } else {
         erek_abc::decode_lazy(abc).map_err(|e| {
-            ErekError::processing(format!("failed to decode {name} ({provenance}): {e}"))
+            ErekError::new(
+                ErrorStage::Decode,
+                ErrorCode::Decode,
+                format!("failed to decode {name} ({provenance}): {e}"),
+            )
+            .with_module(name, provenance)
+            .with_source(e)
         })?
     };
     if let Some(start) = t0 {
@@ -193,8 +352,15 @@ pub fn lift_abc_report_arc(
     let mut opts = *lift_opts;
     opts.forensic = exec.forensic;
     let t_lift = observer.wants_timings().then(Instant::now);
-    let report = erek_abc_ir::lift::lift_file_report(&file, &opts)
-        .map_err(|e| ErekError::processing(format!("failed to lift {name} ({provenance}): {e}")))?;
+    let report = erek_abc_ir::lift::lift_file_report(&file, &opts).map_err(|e| {
+        ErekError::new(
+            ErrorStage::Lift,
+            ErrorCode::Lift,
+            format!("failed to lift {name} ({provenance}): {e}"),
+        )
+        .with_module(name, provenance)
+        .with_source(e)
+    })?;
     if opts.forensic {
         for d in &report.diagnostics {
             observer.on_forensic_warning(ForensicWarning {
@@ -242,9 +408,14 @@ pub fn decode_hbc_arc(
     observer: &mut dyn PipelineObserver,
 ) -> Result<erek_hbc::HbcFile> {
     if erek_pkg::detect_bytecode_kind(&bytes) == Some(erek_pkg::BytecodeKind::HbcDelta) {
-        return Err(ErekError::processing(format!(
-            "failed to decode {name} ({provenance}): delta-form Hermes bytecode (~HBC_MAGIC) requires base bundle reconstruction"
-        )));
+        return Err(ErekError::new(
+            ErrorStage::Decode,
+            ErrorCode::Decode,
+            format!(
+                "failed to decode {name} ({provenance}): delta-form Hermes bytecode (~HBC_MAGIC) requires base bundle reconstruction"
+            ),
+        )
+        .with_module(name, provenance));
     }
     let t0 = observer.wants_timings().then(Instant::now);
     let file = if exec.forensic {
@@ -253,13 +424,25 @@ pub fn decode_hbc_arc(
             ..erek_hbc::DecodeOptions::default()
         };
         let file = erek_hbc::HbcFile::decode_with_options(&bytes, opts).map_err(|e| {
-            ErekError::processing(format!("failed to decode {name} ({provenance}): {e}"))
+            ErekError::new(
+                ErrorStage::Decode,
+                ErrorCode::Decode,
+                format!("failed to decode {name} ({provenance}): {e}"),
+            )
+            .with_module(name, provenance)
+            .with_source(e)
         })?;
         emit_hbc_forensic_diagnostics(name, provenance, &file.diagnostics, observer);
         file
     } else {
         erek_hbc::HbcFile::decode(&bytes).map_err(|e| {
-            ErekError::processing(format!("failed to decode {name} ({provenance}): {e}"))
+            ErekError::new(
+                ErrorStage::Decode,
+                ErrorCode::Decode,
+                format!("failed to decode {name} ({provenance}): {e}"),
+            )
+            .with_module(name, provenance)
+            .with_source(e)
         })?
     };
     drop(bytes);
@@ -291,8 +474,15 @@ pub fn lift_hbc_report_arc(
     let mut opts = *lift_opts;
     opts.forensic = exec.forensic;
     let t_lift = observer.wants_timings().then(Instant::now);
-    let report = erek_hbc_ir::lift::lift_hbc_report(&file, opts)
-        .map_err(|e| ErekError::processing(format!("failed to lift {name} ({provenance}): {e}")))?;
+    let report = erek_hbc_ir::lift::lift_hbc_report(&file, opts).map_err(|e| {
+        ErekError::new(
+            ErrorStage::Lift,
+            ErrorCode::Lift,
+            format!("failed to lift {name} ({provenance}): {e}"),
+        )
+        .with_module(name, provenance)
+        .with_source(e)
+    })?;
     if opts.forensic {
         for d in &report.diagnostics {
             observer.on_forensic_warning(ForensicWarning {
@@ -329,6 +519,98 @@ pub fn lift_hbc_arc(
     lift_hbc_report_arc(bytes, name, provenance, &lift_opts, exec, observer).map(|out| out.module)
 }
 
+/// Decode and lift an owned [`InputModule`] according to `request`, immediately
+/// releasing both `input.abc` (`Arc<[u8]>`) and the decoded `.abc` / `.hbc`
+/// container before returning [`LiftedModuleOutput`].
+pub fn lift_module(
+    input: InputModule,
+    request: LiftRequest,
+    observer: &mut dyn PipelineObserver,
+) -> Result<LiftedModuleOutput> {
+    let InputModule {
+        name,
+        kind,
+        abc,
+        module_json,
+        provenance,
+    } = input;
+    let forensic = request.recovery.is_forensic();
+    let exec = ExecOptions { forensic };
+    let retain_tail_capacity = request.capacity.retain_tail_capacity();
+
+    match kind {
+        erek_pkg::BytecodeKind::Abc => {
+            let opts = erek_abc_ir::lift::LiftOptions {
+                retain_tail_capacity,
+                parallel: request.parallel,
+                forensic,
+                capture_bytecode_spans: request.capture_bytecode_spans,
+            };
+            let report = lift_abc_report_arc(abc, &name, &provenance, &opts, exec, observer)?;
+            Ok(LiftedModuleOutput {
+                name,
+                kind,
+                provenance,
+                module_json,
+                module: report.module,
+                bytecode_spans: report.bytecode_spans,
+            })
+        }
+        erek_pkg::BytecodeKind::Hbc | erek_pkg::BytecodeKind::HbcDelta => {
+            let opts = erek_hbc_ir::lift::LiftOptions {
+                retain_tail_capacity: retain_tail_capacity || request.recover_metro,
+                parallel: request.parallel,
+                max_sld_elements: erek_hbc_ir::lift::DEFAULT_MAX_SLD_ELEMENTS,
+                forensic,
+                capture_bytecode_spans: request.capture_bytecode_spans,
+            };
+            let report = lift_hbc_report_arc(abc, &name, &provenance, &opts, exec, observer)?;
+            let mut module = report.module;
+            if request.recover_metro {
+                erek_model_rn::recover_metro_modules(&mut module);
+                if !retain_tail_capacity {
+                    shrink_module_to_fit(&mut module);
+                }
+            }
+            Ok(LiftedModuleOutput {
+                name,
+                kind,
+                provenance,
+                module_json,
+                module,
+                bytecode_spans: report.bytecode_spans,
+            })
+        }
+    }
+}
+
+/// Compact excess `Vec` tail capacity on an [`erek_ir::Module`] intended for
+/// long-lived read-only retention.
+pub(crate) fn shrink_module_to_fit(module: &mut erek_ir::Module) {
+    for cls in &mut module.classes {
+        cls.interfaces.shrink_to_fit();
+        cls.fields.shrink_to_fit();
+        cls.methods.shrink_to_fit();
+        cls.annotations.shrink_to_fit();
+    }
+    for rec in &mut module.module_records {
+        if let Some(esm) = rec.as_esm_mut() {
+            esm.imports.shrink_to_fit();
+            esm.exports.shrink_to_fit();
+            esm.module_requests.shrink_to_fit();
+        }
+    }
+    module.classes.shrink_to_fit();
+    module.module_records.shrink_to_fit();
+    module.functions.shrink_to_fit();
+    module.blocks.shrink_to_fit();
+    module.insts.shrink_to_fit();
+    module.values.shrink_to_fit();
+    module.imports.shrink_to_fit();
+    module.exports.shrink_to_fit();
+    module.module_requests.shrink_to_fit();
+}
+
 /// Unified `.abc` / `.hbc` decode + SSA lift helper over raw module parts,
 /// optionally running [`erek_model_rn::recover_metro_modules`] on `.hbc` inputs.
 #[allow(
@@ -345,29 +627,25 @@ pub fn lift_module_parts(
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<erek_ir::Module> {
-    match kind {
-        erek_pkg::BytecodeKind::Abc => {
-            let opts = erek_abc_ir::lift::LiftOptions {
-                retain_tail_capacity,
-                parallel: true,
-                forensic: exec.forensic,
-                ..erek_abc_ir::lift::LiftOptions::default()
-            };
-            lift_abc_arc(bytes, name, provenance, &opts, exec, observer)
-        }
-        erek_pkg::BytecodeKind::Hbc | erek_pkg::BytecodeKind::HbcDelta => {
-            let opts = erek_hbc_ir::lift::LiftOptions {
-                retain_tail_capacity: retain_tail_capacity || recover_metro,
-                parallel: true,
-                ..erek_hbc_ir::lift::LiftOptions::default()
-            };
-            let mut ir = lift_hbc_arc(bytes, name, provenance, opts, exec, observer)?;
-            if recover_metro {
-                erek_model_rn::recover_metro_modules(&mut ir);
-            }
-            Ok(ir)
-        }
-    }
+    let req = LiftRequest {
+        capacity: if retain_tail_capacity {
+            CapacityPolicy::RetainTailCapacity
+        } else {
+            CapacityPolicy::Compact
+        },
+        recovery: RecoveryPolicy::from_forensic(exec.forensic),
+        recover_metro,
+        capture_bytecode_spans: false,
+        parallel: true,
+    };
+    let input = InputModule {
+        name: name.to_string(),
+        kind,
+        abc: bytes,
+        module_json: None,
+        provenance: provenance.to_string(),
+    };
+    lift_module(input, req, observer).map(|out| out.module)
 }
 
 /// Unified owned [`InputModule`] -> [`erek_ir::Module`] lift helper.
@@ -378,32 +656,29 @@ pub fn lift_module_owned(
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<erek_ir::Module> {
-    let InputModule {
-        name,
-        kind,
-        abc,
-        provenance,
-        ..
-    } = module;
-    lift_module_parts(
-        kind,
-        abc,
-        &name,
-        &provenance,
-        retain_tail_capacity,
+    let req = LiftRequest {
+        capacity: if retain_tail_capacity {
+            CapacityPolicy::RetainTailCapacity
+        } else {
+            CapacityPolicy::Compact
+        },
+        recovery: RecoveryPolicy::from_forensic(exec.forensic),
         recover_metro,
-        exec,
-        observer,
-    )
+        capture_bytecode_spans: false,
+        parallel: true,
+    };
+    lift_module(module, req, observer).map(|out| out.module)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error as _;
+
     use super::*;
     use crate::observer::NoopObserver;
 
     #[test]
-    fn lift_abc_arc_drops_raw_abc_backing_immediately_before_downstream_stages() {
+    fn lift_module_drops_raw_abc_backing_and_captures_optional_spans() {
         use erek_abc::isa::Bytecode;
         use erek_abc::{AccessFlags, Builder, Type};
 
@@ -420,22 +695,50 @@ mod tests {
         let weak = Arc::downgrade(&abc);
         assert_eq!(weak.strong_count(), 1);
 
-        let ir = lift_abc_arc(
+        let input = InputModule {
+            name: "drop_probe".to_string(),
+            kind: erek_pkg::BytecodeKind::Abc,
             abc,
-            "drop_probe",
-            "drop_probe.abc",
-            &erek_abc_ir::lift::LiftOptions::default(),
-            ExecOptions::default(),
+            module_json: None,
+            provenance: "drop_probe.abc".to_string(),
+        };
+        let out = lift_module(
+            input,
+            LiftRequest::new().with_bytecode_spans(true),
             &mut NoopObserver,
         )
-        .expect("lift_abc_arc must succeed");
+        .expect("lift_module must succeed");
 
         assert_eq!(
             weak.strong_count(),
             0,
-            "raw .abc Arc<[u8]> must reach strong_count == 0 immediately upon lift_abc_arc return"
+            "raw .abc Arc<[u8]> must reach strong_count == 0 immediately upon lift_module return"
         );
-        assert_eq!(ir.functions.len(), 1);
+        assert_eq!(out.module.functions.len(), 1);
+        assert!(
+            out.bytecode_spans
+                .as_ref()
+                .is_some_and(|sp| sp.span_count() >= 1)
+        );
+    }
+
+    #[test]
+    fn decode_and_lift_errors_preserve_typed_codec_and_bridge_sources() {
+        let bad_abc = InputModule {
+            name: "bad".to_string(),
+            kind: erek_pkg::BytecodeKind::Abc,
+            abc: Arc::from(&b"notpanda"[..]),
+            module_json: None,
+            provenance: "bad.abc".to_string(),
+        };
+        let err = lift_module(bad_abc, LiftRequest::new(), &mut NoopObserver).unwrap_err();
+        assert_eq!(err.stage(), ErrorStage::Decode);
+        assert_eq!(err.code(), ErrorCode::Decode);
+        assert!(
+            err.source()
+                .and_then(|s| s.downcast_ref::<erek_abc::Error>())
+                .is_some()
+        );
     }
 
     #[test]
@@ -482,6 +785,12 @@ mod tests {
             strict_err.to_string().contains("bodyless")
                 && strict_err.to_string().contains("must not carry a body"),
             "unexpected strict error: {strict_err}"
+        );
+        assert!(
+            strict_err
+                .source()
+                .and_then(|s| s.downcast_ref::<erek_abc_ir::LiftError>())
+                .is_some()
         );
 
         let mut obs = CollectedDiagnostics::new();
@@ -533,8 +842,6 @@ mod tests {
         });
         hb.add_function(f0);
         let mut raw_hbc = hb.build().expect("build hbc");
-        // Also corrupt the SHA-1 footer byte and verify setting `lift_opts.forensic: true`
-        // alone enables forensic decode + lift recovery (`ExecOptions::default()`).
         let last = raw_hbc.len() - 1;
         raw_hbc[last] ^= 0xff;
 

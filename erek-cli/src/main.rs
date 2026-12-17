@@ -1,9 +1,9 @@
 //! `erek` binary entry point: parse, dispatch, map errors to exit codes.
 //!
-//! Exit codes (design/cli.md §3): 0 ok, 1 user error (bad args,
-//! unreadable input, ambiguous module selection), 2 tool error (decode
-//! failure, write failure). Clap's own parse errors — which would exit 2
-//! by default — are remapped to 1 to fit that contract.
+//! Exit codes (see [`erek_cli`] crate-level rustdoc): `0` ok, `1` user error
+//! (bad args, unreadable input, ambiguous module selection), `2` tool error
+//! (decode failure, write failure). Clap's own parse errors — which would exit
+//! `2` by default — are remapped to `1` to fit that contract.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used)]
@@ -16,7 +16,7 @@ use clap::Parser;
 // mimalloc is enabled by default across all target platforms (Linux, macOS,
 // Windows MSVC) and gated behind the `mimalloc` feature so
 // `--no-default-features` builds with the system allocator and zero C/C++
-// toolchain dependencies; see design/cli.md §4 and design/decisions.md (ADR-12).
+// toolchain dependencies (`ADR-12`, `#148`).
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

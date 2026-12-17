@@ -4413,3 +4413,432 @@ fn builtin_summaries_false_keeps_platform_and_three_tier_precedence_in_driver() 
         "user extra_summaries must beat platform lookup_framework_summary"
     );
 }
+
+#[test]
+fn composite_platform_try_link_bridge_modules_preserves_origins_and_honors_cancel() {
+    use std::ops::Range;
+    use std::sync::atomic::AtomicUsize;
+
+    use erek_analysis::bridge::{
+        BridgeClassOrigin, BridgeFuncOrigin, BridgeInstOrigin, BridgeModuleExport,
+        BridgeModuleImportSite, BridgeSide, BridgeSurface,
+    };
+    use erek_analysis::module_link::ModuleLinkTable;
+    use erek_analysis::{CancelToken, ExecutionError};
+
+    use super::CompositePlatform;
+
+    #[derive(Debug)]
+    struct OriginBridgeModel {
+        append_prep_synth: bool,
+        export_mod: Option<&'static str>,
+        import_mod: Option<&'static str>,
+    }
+
+    impl AnalysisPlatform for OriginBridgeModel {
+        fn needs_prepare_module(&self, _module: &Module) -> bool {
+            self.append_prep_synth
+        }
+
+        fn prepare_module(&self, module: &mut Module) {
+            if !self.append_prep_synth {
+                return;
+            }
+            let d = module.sym.intern("L__prep_synth__;");
+            let mut cls = ClassData::new(d, d);
+            cls.role = ClassRole::Normal;
+            let cid = ClassId::new(module.classes.len() as u32);
+            module.classes.push(cls);
+
+            let fname = module.sym.intern("__prep_synth_fn__");
+            let fid = FuncId::new(module.functions.len() as u32);
+            let mut fd = FunctionData::new(cid, fname, FunctionKind::Function);
+            fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+            let bid = BlockId::new(module.blocks.len() as u32);
+            module.blocks.push(Block::default());
+            fd.blocks.push(bid);
+            module.functions.push(fd);
+            module.classes[cid.index()].methods.push(fid);
+
+            let iid = InstId::new(module.insts.len() as u32);
+            module.insts.push(Inst {
+                op: Op::Return { value: None },
+                result: None,
+                block: bid,
+                loc: None,
+            });
+            module.blocks[bid.index()].insts.push(iid);
+        }
+
+        fn extract_bridge_surface_in_range(
+            &self,
+            module: &Module,
+            _links: &ModuleLinkTable,
+            func_range: Range<usize>,
+        ) -> BridgeSurface {
+            let mut surf = BridgeSurface::default();
+            if let Some(exp_name) = self.export_mod {
+                for fi in func_range.clone() {
+                    let fid = FuncId::new(fi as u32);
+                    if module.func(fid).and_then(|fd| module.sym.resolve(fd.name))
+                        == Some("hostExportFn")
+                    {
+                        let mut methods = BTreeMap::new();
+                        methods.insert("ping".to_owned(), vec![fid]);
+                        surf.module_exports.push(BridgeModuleExport {
+                            class_name: format!("{exp_name}Impl"),
+                            registered_names: vec![exp_name.to_owned()],
+                            ctor: None,
+                            methods,
+                            host_context: None,
+                        });
+                    }
+                }
+            }
+            if let Some(imp_name) = self.import_mod {
+                for fi in func_range {
+                    let fid = FuncId::new(fi as u32);
+                    let Some(fd) = module.func(fid) else {
+                        continue;
+                    };
+                    for &b in &fd.blocks {
+                        let Some(bb) = module.block(b) else { continue };
+                        for &iid in &bb.insts {
+                            if matches!(
+                                module.inst(iid).map(|i| &i.op),
+                                Some(Op::TryGetGlobal { .. })
+                            ) && module.inst(iid).and_then(|i| i.result).is_some()
+                            {
+                                surf.module_imports.push(BridgeModuleImportSite {
+                                    func: fid,
+                                    block: b,
+                                    inst: iid,
+                                    module_name: imp_name.to_owned(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            surf
+        }
+    }
+
+    impl TaintPlatformModel for OriginBridgeModel {}
+
+    let make_host_mod = || {
+        let mut hm = Module::new();
+        let d = hm.sym.intern("Lhost;");
+        let mut c = ClassData::new(d, d);
+        c.role = ClassRole::Normal;
+        hm.classes.push(c);
+        let s_fn = hm.sym.intern("hostExportFn");
+        let mut fd = FunctionData::new(ClassId::new(0), s_fn, FunctionKind::Function);
+        fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+        let b = BlockId::new(0);
+        hm.blocks.push(Block::default());
+        fd.blocks.push(b);
+        hm.functions.push(fd);
+        hm.classes[0].methods.push(FuncId::new(0));
+        let iid = InstId::new(0);
+        hm.insts.push(Inst {
+            op: Op::Return { value: None },
+            result: None,
+            block: b,
+            loc: None,
+        });
+        hm.blocks[0].insts.push(iid);
+        hm
+    };
+    let make_guest_mod = || {
+        let mut gm = Module::new();
+        let d = gm.sym.intern("Lguest;");
+        let mut c = ClassData::new(d, d);
+        c.role = ClassRole::Normal;
+        gm.classes.push(c);
+        let s_fn = gm.sym.intern("guestEntry");
+        let s_imp = gm.sym.intern("rawBridgeImport");
+        let mut fd = FunctionData::new(ClassId::new(0), s_fn, FunctionKind::Function);
+        fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+        let b = BlockId::new(0);
+        gm.blocks.push(Block::default());
+        fd.blocks.push(b);
+        gm.functions.push(fd);
+        gm.classes[0].methods.push(FuncId::new(0));
+        let iid0 = InstId::new(0);
+        let v0 = ValueId::new(0);
+        gm.values.push(Value {
+            def: ValueDef::Inst(iid0),
+            ty: Ty::Any,
+        });
+        gm.insts.push(Inst {
+            op: Op::TryGetGlobal {
+                name: s_imp,
+                default: None,
+            },
+            result: Some(v0),
+            block: b,
+            loc: None,
+        });
+        let iid1 = InstId::new(1);
+        gm.insts.push(Inst {
+            op: Op::Return { value: Some(v0) },
+            result: None,
+            block: b,
+            loc: None,
+        });
+        gm.blocks[0].insts.extend([iid0, iid1]);
+        gm
+    };
+
+    // 1. Empty `[]` CompositePlatform still populates exact `origins` and `inputs`.
+    let empty_comp = CompositePlatform::new(Vec::new());
+    let empty_linked = empty_comp
+        .try_link_bridge_modules(
+            [("host_a", make_host_mod())],
+            [("guest_a", make_guest_mod())],
+            None,
+        )
+        .expect("empty composite try_link_bridge_modules");
+    assert_eq!(empty_linked.inputs.len(), 2);
+    assert_eq!(empty_linked.report.host_module_count, 1);
+    assert_eq!(empty_linked.report.guest_module_count, 1);
+    assert_eq!(
+        empty_linked.resolve_class_origin(
+            empty_linked
+                .merged_class_id(BridgeSide::Host, 0, ClassId::new(0))
+                .expect("host class")
+        ),
+        BridgeClassOrigin::Input {
+            side: BridgeSide::Host,
+            side_index: 0,
+            class_id: ClassId::new(0),
+        }
+    );
+    assert_eq!(
+        empty_linked.resolve_func_origin(
+            empty_linked
+                .merged_func_id(BridgeSide::Guest, 0, FuncId::new(0))
+                .expect("guest func")
+        ),
+        BridgeFuncOrigin::Input {
+            side: BridgeSide::Guest,
+            side_index: 0,
+            func_id: FuncId::new(0),
+        }
+    );
+    assert_eq!(
+        empty_linked.resolve_inst_origin(
+            empty_linked
+                .merged_inst_id(BridgeSide::Guest, 0, InstId::new(1))
+                .expect("guest inst 1")
+        ),
+        BridgeInstOrigin::Input {
+            side: BridgeSide::Guest,
+            side_index: 0,
+            inst_id: InstId::new(1),
+        }
+    );
+
+    // 2. Single-child `[only]` and multi-child `[host, guest]` preserve Input,
+    //    PreparedSynthetic, and BridgeSynthetic origins end-to-end.
+    let solo_comp = CompositePlatform::new(vec![Arc::new(OriginBridgeModel {
+        append_prep_synth: false,
+        export_mod: Some("BridgePay"),
+        import_mod: Some("BridgePay"),
+    })]);
+    let solo_linked = solo_comp
+        .try_link_bridge_modules(
+            [("host", make_host_mod())],
+            [("guest", make_guest_mod())],
+            None,
+        )
+        .expect("solo composite try_link_bridge_modules");
+    assert_eq!(solo_linked.report.linked_bridge_modules, vec!["BridgePay"]);
+    assert_eq!(
+        solo_linked.resolve_func_origin(
+            solo_linked
+                .merged_func_id(BridgeSide::Host, 0, FuncId::new(0))
+                .expect("solo host func")
+        ),
+        BridgeFuncOrigin::Input {
+            side: BridgeSide::Host,
+            side_index: 0,
+            func_id: FuncId::new(0),
+        }
+    );
+
+    let pair_comp = CompositePlatform::new(vec![
+        Arc::new(OriginBridgeModel {
+            append_prep_synth: true,
+            export_mod: Some("BridgePay"),
+            import_mod: None,
+        }),
+        Arc::new(OriginBridgeModel {
+            append_prep_synth: false,
+            export_mod: None,
+            import_mod: Some("BridgePay"),
+        }),
+    ]);
+    let linked = pair_comp
+        .try_link_bridge_modules(
+            [("host", make_host_mod())],
+            [("guest", make_guest_mod())],
+            None,
+        )
+        .expect("pair composite try_link_bridge_modules");
+    assert_eq!(linked.report.linked_bridge_modules, vec!["BridgePay"]);
+    assert_eq!(linked.report.rewritten_import_sites, 1);
+
+    let host_cid = linked
+        .merged_class_id(BridgeSide::Host, 0, ClassId::new(0))
+        .expect("merged host class");
+    let host_fid = linked
+        .merged_func_id(BridgeSide::Host, 0, FuncId::new(0))
+        .expect("merged host func");
+    let host_iid = linked
+        .merged_inst_id(BridgeSide::Host, 0, InstId::new(0))
+        .expect("merged host inst");
+    assert_eq!(
+        linked.resolve_class_origin(host_cid),
+        BridgeClassOrigin::Input {
+            side: BridgeSide::Host,
+            side_index: 0,
+            class_id: ClassId::new(0),
+        }
+    );
+    assert_eq!(
+        linked.resolve_func_origin(host_fid),
+        BridgeFuncOrigin::Input {
+            side: BridgeSide::Host,
+            side_index: 0,
+            func_id: FuncId::new(0),
+        }
+    );
+    assert_eq!(
+        linked.resolve_inst_origin(host_iid),
+        BridgeInstOrigin::Input {
+            side: BridgeSide::Host,
+            side_index: 0,
+            inst_id: InstId::new(0),
+        }
+    );
+
+    let prep_cid = linked
+        .origins
+        .merged_class_id(0, ClassId::new(1))
+        .expect("host prepared synthetic class");
+    let prep_fid = linked
+        .origins
+        .merged_func_id(0, FuncId::new(1))
+        .expect("host prepared synthetic func");
+    let prep_iid = linked
+        .origins
+        .merged_inst_id(0, InstId::new(1))
+        .expect("host prepared synthetic inst");
+    assert_eq!(
+        linked.resolve_class_origin(prep_cid),
+        BridgeClassOrigin::PreparedSynthetic {
+            side: BridgeSide::Host,
+            side_index: 0,
+        }
+    );
+    assert_eq!(
+        linked.resolve_func_origin(prep_fid),
+        BridgeFuncOrigin::PreparedSynthetic {
+            side: BridgeSide::Host,
+            side_index: 0,
+        }
+    );
+    assert_eq!(
+        linked.resolve_inst_origin(prep_iid),
+        BridgeInstOrigin::PreparedSynthetic {
+            side: BridgeSide::Host,
+            side_index: 0,
+        }
+    );
+
+    let guest_cid = linked
+        .merged_class_id(BridgeSide::Guest, 0, ClassId::new(0))
+        .expect("merged guest class");
+    let guest_fid = linked
+        .merged_func_id(BridgeSide::Guest, 0, FuncId::new(0))
+        .expect("merged guest func");
+    let guest_imp_iid = linked
+        .merged_inst_id(BridgeSide::Guest, 0, InstId::new(0))
+        .expect("merged guest rewritten import inst");
+    assert_eq!(
+        linked.resolve_class_origin(guest_cid),
+        BridgeClassOrigin::Input {
+            side: BridgeSide::Guest,
+            side_index: 0,
+            class_id: ClassId::new(0),
+        }
+    );
+    assert_eq!(
+        linked.resolve_func_origin(guest_fid),
+        BridgeFuncOrigin::Input {
+            side: BridgeSide::Guest,
+            side_index: 0,
+            func_id: FuncId::new(0),
+        }
+    );
+    assert_eq!(
+        linked.resolve_inst_origin(guest_imp_iid),
+        BridgeInstOrigin::Input {
+            side: BridgeSide::Guest,
+            side_index: 0,
+            inst_id: InstId::new(0),
+        }
+    );
+
+    let synth_init_fid = linked
+        .report
+        .synthesized_init_func
+        .expect("synthesized __erek_bridge_init__");
+    let synth_init_fd = linked.module.func(synth_init_fid).expect("synth init data");
+    let synth_init_iid = linked.module.blocks[synth_init_fd.blocks[0].index()].insts[0];
+    assert_eq!(
+        linked.resolve_class_origin(synth_init_fd.class_id),
+        BridgeClassOrigin::BridgeSynthetic
+    );
+    assert_eq!(
+        linked.resolve_func_origin(synth_init_fid),
+        BridgeFuncOrigin::BridgeSynthetic
+    );
+    assert_eq!(
+        linked.resolve_inst_origin(synth_init_iid),
+        BridgeInstOrigin::BridgeSynthetic
+    );
+
+    // 3. Cooperative `CancelToken` cancellation (pre-cancelled and mid-stream).
+    let pre_cancelled = CancelToken::new();
+    pre_cancelled.cancel();
+    let pulled = AtomicUsize::new(0);
+    let pre_res = pair_comp.try_link_bridge_modules(
+        std::iter::from_fn(|| {
+            pulled.fetch_add(1, Ordering::SeqCst);
+            Some(("host", make_host_mod()))
+        }),
+        std::iter::empty::<(&str, Module)>(),
+        Some(&pre_cancelled),
+    );
+    assert!(matches!(pre_res, Err(ExecutionError::Cancelled)));
+    assert_eq!(pulled.load(Ordering::SeqCst), 0);
+
+    let mid_cancel = CancelToken::new();
+    let guest_pulled = AtomicUsize::new(0);
+    let mid_res = pair_comp.try_link_bridge_modules(
+        std::iter::once_with(|| {
+            mid_cancel.cancel();
+            ("host", make_host_mod())
+        }),
+        std::iter::from_fn(|| {
+            guest_pulled.fetch_add(1, Ordering::SeqCst);
+            Some(("guest", make_guest_mod()))
+        }),
+        Some(&mid_cancel),
+    );
+    assert!(matches!(mid_res, Err(ExecutionError::Cancelled)));
+    assert_eq!(guest_pulled.load(Ordering::SeqCst), 0);
+}

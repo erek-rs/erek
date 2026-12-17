@@ -342,6 +342,89 @@ impl DecompileIndex {
             .copied()
             .flatten()
     }
+
+    pub(crate) fn index_approx_heap_bytes(&self) -> u64 {
+        use crate::emit::prepared::{
+            arc_slice_heap_bytes, btreemap_heap_bytes, btreeset_heap_bytes, hashmap_heap_bytes,
+            hashset_plain_heap_bytes, string_heap_bytes, vec_heap_bytes, vec_plain_heap_bytes,
+        };
+
+        let mut seed_bytes = vec_plain_heap_bytes(&self.seed_chains);
+        let mut seen_seed_arcs: HashSet<usize> = HashSet::new();
+        for chain in self.seed_chains.iter().flatten() {
+            let ptr = Arc::as_ptr(chain) as *const () as usize;
+            if seen_seed_arcs.insert(ptr) {
+                seed_bytes =
+                    seed_bytes.saturating_add(arc_slice_heap_bytes::<EnvFrame>(chain.len()));
+                for frame in chain.iter() {
+                    seed_bytes = seed_bytes
+                        .saturating_add(vec_heap_bytes(&frame.slots, |opt| {
+                            opt.as_ref().map_or(0, string_heap_bytes)
+                        }))
+                        .saturating_add(vec_heap_bytes(&frame.priv_names, |opt| {
+                            opt.as_ref().map_or(0, string_heap_bytes)
+                        }));
+                }
+            }
+        }
+
+        let per_class_bytes = self.per_class_env.as_ref().map_or(0, |envs| {
+            hashmap_heap_bytes(
+                envs,
+                |_| 0,
+                |env| {
+                    vec_heap_bytes(&env.import_locals, string_heap_bytes)
+                        .saturating_add(btreemap_heap_bytes(
+                            &env.external_slots,
+                            |_| 0,
+                            string_heap_bytes,
+                        ))
+                        .saturating_add(btreemap_heap_bytes(
+                            &env.local_slots,
+                            |_| 0,
+                            string_heap_bytes,
+                        ))
+                        .saturating_add(btreemap_heap_bytes(
+                            &env.namespace_slots,
+                            |_| 0,
+                            string_heap_bytes,
+                        ))
+                },
+            )
+        });
+
+        let split_entries_bytes = self
+            .split_record_entries
+            .as_ref()
+            .map_or(0, |s| btreeset_heap_bytes(s, |_| 0));
+
+        vec_plain_heap_bytes(&self.parents)
+            .saturating_add(seed_bytes)
+            .saturating_add(btreemap_heap_bytes(
+                &self.slot_names,
+                |_| 0,
+                string_heap_bytes,
+            ))
+            .saturating_add(per_class_bytes)
+            .saturating_add(split_entries_bytes)
+            .saturating_add(hashset_plain_heap_bytes(&self.class_ctors))
+            .saturating_add(hashmap_heap_bytes(
+                &self.lex_closure_stores,
+                |_| 0,
+                |set| btreeset_heap_bytes(set, |_| 0),
+            ))
+            .saturating_add(self.const_method_refs.const_method_refs_approx_heap_bytes())
+            .saturating_add(vec_heap_bytes(&self.descendant_bare_globals, |set| {
+                btreeset_heap_bytes(set, string_heap_bytes)
+            }))
+            .saturating_add(vec_heap_bytes(&self.sendable_class_chains, |chain| {
+                vec_heap_bytes(chain, string_heap_bytes)
+            }))
+            .saturating_add(vec_plain_heap_bytes(&self.func_expected_lengths))
+            .saturating_add(hashset_plain_heap_bytes(&self.concise_method_funcs))
+            .saturating_add(hashset_plain_heap_bytes(&self.private_method_funcs))
+            .saturating_add(self.static_lambdas.static_lambdas_approx_heap_bytes())
+    }
 }
 
 fn record_expected_len(slots: &mut [Option<Option<u16>>], fid: FuncId, len: u16) {

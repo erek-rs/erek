@@ -1,14 +1,87 @@
-//! erek-cli — thin terminal/clap/mimalloc binary shell over the unified `erek`
-//! SDK facade (`design/cli.md`, `ADR-27`, `#125`).
+//! Command-line interface (`erek-cli`) providing the unified `erek` binary as a
+//! thin terminal shell whose **sole** workspace dependency is the zero-feature
+//! [`erek`] SDK facade (`ADR-27`, `#125`, `#148`), pairing `clap` argument
+//! parsing, `stdout`/`stderr` text & `--json` rendering, and optional `mimalloc`
+//! with [`erek`]'s terminal-free container ingestion and pipeline orchestration.
 //!
-//! Subcommands: `extract` (container → `.abc`/`.hbc` files), `info` (file summary,
-//! `--verify`, `--json`), `dis` (`.abc` → pandasm `.pa`, `.hbc` → Hermes `.hasm`),
-//! `asm` (pandasm `.pa` → `.abc`), `decompile` (`.abc`/`.hbc` → `.js`/`.ts`/`.ets`),
-//! `rewrite` (`lift → [opt] → lower`), `analyze` (call-graph, PTA, and dominator
-//! reports), and `taint` (preset / TOML-configured IFDS taint analysis).
+//! # 1. Shared Input & Container Layer
 //!
-//! Output conventions (`design/cli.md` §3): results on `stdout`, diagnostics on
-//! `stderr`, exit codes `0` ok / `1` user error / `2` tool error, no panics on data.
+//! Every bytecode-consuming subcommand (`info`, `dis`, `decompile`, `rewrite`,
+//! `analyze`, `taint`) delegates to [`erek::input`] and [`erek::lift`]
+//! ([`input`] + `StderrObserver`):
+//!
+//! 1. **Magic-Byte Sniffing & Zero-Copy `Arc<[u8]>` Handoff (`#49`, `#78`, `#110`)**:
+//!    - `PANDA\0\0\0` → wrapped once as `Arc<[u8]>` and decoded lazily via
+//!      [`erek::abc::decode_lazy`] (`MethodCode::Span`).
+//!    - `\xC6\x1F\xBC\x03\xC1\x03\x19\x1F` (`Hermes` `.hbc` `v84`–`v99`) → decoded
+//!      via [`erek::hbc::HbcFile::decode_with_options`].
+//!    - `PK\x03\x04` / `PK\x05\x06` → unpacked in memory via [`erek::pkg::pkg_modules`]
+//!      (magic-byte sniffing across OpenHarmony `.hap`/`.hsp`/`.app`/`.hqf`
+//!      including static ArkTS 1.2 `ets/modules_static.abc` and hybrid 1.1+1.2
+//!      `.hap`s, Android `.apk`/`.aab` `assets/*.bundle`, iOS `.ipa`
+//!      `Payload/*.app/*.jsbundle`, and hybrid RNOH `resources/rawfile/*.hbc`)
+//!      and handed off via [`erek::pkg::EntryData::into_arc`] (`O(1)` zero copy
+//!      on inflated payloads), dropping the backing `Arc<[u8]>` immediately once
+//!      IR lifting finishes.
+//! 2. **Global Execution Flags (`#49`, `#84`)**:
+//!    - `-j` / `--jobs <N>` configures a host-owned `rayon::ThreadPool` (`8 MiB`
+//!      worker stacks via [`erek::PoolConfig`]); `--timings` emits phase
+//!      wall-clock durations strictly to `stderr`; `--forensic` enables
+//!      best-effort `DecodeMode::Forensic` recovery on read-only inspection
+//!      subcommands (`dis`, `decompile`, `analyze`, `taint`), surfacing decode
+//!      diagnostics on `stderr`.
+//! 3. **Multi-Module Disambiguation**:
+//!    - Single-module `.hap`/`.hsp`/`.hqf`/`.apk`/`.aab`/`.ipa` inputs run
+//!      directly without extra flags.
+//!    - Multi-module containers (`.app` bundles, per-ability `.hap`s, hybrid
+//!      ArkTS 1.1+1.2 `.hap`s, or hybrid RNOH `.hap`s carrying both `.abc` and
+//!      `.hbc` payloads) **never** pick an arbitrary module silently: the user
+//!      must pass either `--module <NAME>` or `--all`.
+//!
+//! # 2. Subcommand Surface
+//!
+//! | Subcommand | Pipeline | Key Options |
+//! | :--- | :--- | :--- |
+//! | `erek extract` | `erek_pkg::unpack` ([`erek::input::extract_path`]) | `-o <dir>`, `--force` (safe Zip-Slip sanitized extraction of `.abc`/`.hbc` + manifests) |
+//! | `erek info` | `erek-{abc,hbc}` header / full `decode` | `--verify` (full decode + Adler-32/SHA-1 check), `--json`, `--module` / `--all` |
+//! | `erek dis` | `.abc` → `pandasm::emit_file` (`.pa`); `.hbc` → `disassemble_hbc` (`.hasm`) | `-o <path>`, `--forensic`, `--module` / `--all` |
+//! | `erek asm` | `pandasm::parse_file_with_version` → `encode` (`.abc`) | `-o <out.abc>`, `--version <M.m.p.b>`, `--check` (readback verification) |
+//! | `erek decompile` | `decode` → `lift_{file,hbc}` → `[recover_metro_modules]` → `erek-decompile` | `-o <path>`, `--split-modules` (`OHOS_SPLIT_POLICY` / `RN_SPLIT_POLICY`), `--arkui` (`@Component struct` sugar), `--ts`, `--line-anchors`, `--call-entry`, `--guard-comments`, `--name-cache <path>`, `--forensic`, `--module` / `--all` |
+//! | `erek rewrite` | `.abc` → `rewrite_lossless_owned` → `encode`; `.hbc` (`v84`–`v99`) → `lower_to_hbc_v99` (`v99` `.hbc`) | `-o <path>`, `--opt`, `--check`, `--module` / `--all` |
+//! | `erek analyze` | `decode` → `lift_{file,hbc}` → `[recover_metro_modules]` → `erek-analysis` | `--callgraph`, `--dominators`, `--pta` (Rung 2, exposes `root_sliced`), `--alias-rung`, `--pta-budget`, `--name-cache <path>`, `--forensic`, `--json`, `--module` / `--all` |
+//! | `erek taint` | `decode` → `lift_{file,hbc}` → `[merge_ir_modules / CompositePlatform::try_link_bridge_modules + PreparedModule]` → `try_run_taint_prepared` | `--preset {ohos\|rn\|rnoh}` or `--config <taint.toml>` (`any_param_from:N`), `--link-modules`, `--alias-rung`, `--pta-budget`, `--ifds-budget`, `--name-cache <path>`, `--forensic`, `--json`, `--module` / `--all` |
+//!
+//! # 3. Exit Codes, Path Containment & Stream Discipline
+//!
+//! - **`0` — Success**: Primary output (`.pa`, `.hasm`, `.js`/`.ts`/`.ets`, JSON
+//!   report, info summary) is written to `stdout` (or `-o <path>`). Closed
+//!   downstream pipes (`BrokenPipe`, e.g. `| head`) terminate cleanly with `0`
+//!   rather than panicking. Zero diagnostic chatter is written to `stdout`.
+//! - **`1` — User / Invocation Error**: Invalid or contradictory CLI arguments
+//!   (`clap` parse errors remapped from `2` to `1`, `analyze --pta` with
+//!   `--alias-rung < 2`, `asm --version 0.0.0.2`), missing or unreadable input
+//!   paths, un-disambiguated multi-module container without `--module`/`--all`,
+//!   or malformed `taint.toml` (`serde` `deny_unknown_fields`) /
+//!   `nameCache.json`; human-readable error printed to `stderr`.
+//! - **`2` — Input / Processing Error**: Corrupt `.abc`/`.hbc`/ZIP input, empty
+//!   container (`PK\x05\x06` with zero bytecode entries), unsafe or
+//!   Windows-reserved output paths (`CON`, `NUL`, `COM0..9`, `LPT0..9`, trailing
+//!   dots/spaces), decode/lift/verify/lower/encode error, or `--verify`/`--check`
+//!   failure; diagnostic printed to `stderr`.
+//! - **Case-Folded Output Disambiguation**: Multi-module container extraction and
+//!   `--split-modules` source emission deduplicate collision keys
+//!   case-insensitively (`to_ascii_lowercase()`) while preserving display casing,
+//!   preventing silent overwrites on APFS and NTFS.
+//!
+//! # 4. Global Allocator Policy
+//!
+//! `erek-cli` (`src/main.rs`) is the **sole** crate in the workspace that
+//! installs `#[global_allocator]` (`mimalloc::MiMalloc`, gated behind the
+//! default-enabled `mimalloc` Cargo feature so `--no-default-features` builds
+//! with the system allocator and zero C/C++ toolchain dependencies), providing
+//! fast multi-threaded allocation across Linux (glibc & musl), macOS, and Windows
+//! MSVC while keeping all library crates allocator-neutral for downstream Rust
+//! embedders.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
@@ -27,6 +100,7 @@ pub mod taint;
 pub mod taint_config;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use cli::{
@@ -34,7 +108,6 @@ use cli::{
 };
 use decompile::DecompileOptions;
 use input::ModuleSelection;
-pub use input::load_name_cache;
 
 /// Execution toggles shared across subcommand handlers (`--forensic`, `--timings`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -66,7 +139,7 @@ pub enum CliError {
 }
 
 impl CliError {
-    /// Process exit code per design/cli.md §3.
+    /// Process exit code (`1` for user/invocation errors, `2` for tool/processing errors).
     pub fn exit_code(&self) -> u8 {
         match self {
             CliError::User(_) => 1,
@@ -78,7 +151,7 @@ impl CliError {
 impl From<erek::ErekError> for CliError {
     fn from(err: erek::ErekError) -> Self {
         let kind = err.kind();
-        let (erek::ErekError::User(msg) | erek::ErekError::Processing(msg)) = err;
+        let msg = err.into_message();
         match kind {
             erek::ErrorKind::User => CliError::User(msg),
             erek::ErrorKind::Processing => CliError::Tool(msg),
@@ -279,9 +352,15 @@ fn run_rewrite(args: &RewriteArgs, ctx: ExecContext) -> Result<(), CliError> {
         };
         let written = rewrite::write_all_owned(modules, &out_dir, opts, ctx.timings)?;
         let mut summary = String::new();
-        for (name, path, size) in &written {
+        for item in &written {
             use std::fmt::Write as _;
-            let _ = writeln!(summary, "{name}: {size} bytes -> {}", path.display());
+            let _ = writeln!(
+                summary,
+                "{}: {} bytes -> {}",
+                item.module,
+                item.bytes,
+                item.path.display()
+            );
         }
         write_stdout_bytes(summary.as_bytes())?;
         return Ok(());
@@ -337,20 +416,22 @@ fn validate_analyze_args(args: &AnalyzeArgs) -> Result<u8, CliError> {
 
 fn run_analyze(args: &AnalyzeArgs, ctx: ExecContext) -> Result<(), CliError> {
     let alias_rung = validate_analyze_args(args)?;
+    let name_cache = args
+        .name_cache
+        .as_deref()
+        .map(input::load_name_cache)
+        .transpose()?
+        .map(Arc::new);
     let opts = analyze::AnalyzeOptions {
         callgraph: args.callgraph,
         dominators: args.dominators,
         alias_rung,
         pta_budget: args.pta_budget,
+        name_cache,
     };
-    let name_cache = args
-        .name_cache
-        .as_deref()
-        .map(erek::load_name_cache)
-        .transpose()?;
     let selection = selection_of(&args.select.module, args.select.all);
     let modules = input::load(&args.input, selection)?;
-    if !modules.is_empty() && modules.iter().all(|m| m.kind.is_hbc()) && name_cache.is_some() {
+    if !modules.is_empty() && modules.iter().all(|m| m.kind.is_hbc()) && opts.name_cache.is_some() {
         return Err(CliError::User(
             "--name-cache is only supported on OpenHarmony .abc inputs".to_string(),
         ));
@@ -358,8 +439,12 @@ fn run_analyze(args: &AnalyzeArgs, ctx: ExecContext) -> Result<(), CliError> {
     let reports: Vec<analyze::AnalyzeReport> = modules
         .into_iter()
         .map(|m| {
-            let m_nc = (!m.kind.is_hbc()).then_some(name_cache.as_ref()).flatten();
-            analyze::report_owned_with_name_cache(m, opts, m_nc, ctx)
+            let m_opts = if m.kind.is_hbc() {
+                opts.without_name_cache()
+            } else {
+                opts.clone()
+            };
+            analyze::report_owned(m, m_opts, ctx)
         })
         .collect::<Result<_, _>>()?;
     write_stdout_line(&analyze::render(&reports, args.json)?)
@@ -385,8 +470,9 @@ fn run_taint(args: &TaintArgs, ctx: ExecContext) -> Result<(), CliError> {
     let name_cache = args
         .name_cache
         .as_deref()
-        .map(erek::load_name_cache)
-        .transpose()?;
+        .map(input::load_name_cache)
+        .transpose()?
+        .map(Arc::new);
     let selection = selection_of(&args.select.module, args.select.all);
     let modules = input::load(&args.input, selection)?;
     let has_abc = modules
@@ -397,21 +483,18 @@ fn run_taint(args: &TaintArgs, ctx: ExecContext) -> Result<(), CliError> {
             "--name-cache is only supported on OpenHarmony .abc inputs".to_string(),
         ));
     }
+    let opts = taint::TaintOptions::new(cfg).with_name_cache(name_cache);
     let has_hbc = modules.iter().any(|m| m.kind.is_hbc());
     let is_hybrid_rnoh = has_abc && has_hbc;
     let reports: Vec<taint::TaintCliReport> = if args.link_modules || is_hybrid_rnoh {
-        vec![taint::report_linked_owned_with_name_cache(
-            modules,
-            &cfg,
-            name_cache.as_ref(),
-            ctx,
-        )?]
+        vec![taint::report_linked_owned(modules, &opts, ctx)?]
     } else {
+        let hbc_opts = opts.without_name_cache();
         modules
             .into_iter()
             .map(|m| {
-                let m_nc = (!m.kind.is_hbc()).then_some(name_cache.as_ref()).flatten();
-                taint::report_owned_with_name_cache(m, &cfg, m_nc, ctx)
+                let m_opts = if m.kind.is_hbc() { &hbc_opts } else { &opts };
+                taint::report_owned(m, m_opts, ctx)
             })
             .collect::<Result<_, _>>()?
     };
@@ -433,9 +516,15 @@ fn run_dis(args: &DisArgs, ctx: ExecContext) -> Result<(), CliError> {
         };
         let written = dis::write_all_owned(modules, &out_dir, ctx)?;
         let mut summary = String::new();
-        for (name, path, size) in &written {
+        for item in &written {
             use std::fmt::Write as _;
-            let _ = writeln!(summary, "{name}: {size} bytes -> {}", path.display());
+            let _ = writeln!(
+                summary,
+                "{}: {} bytes -> {}",
+                item.module,
+                item.bytes,
+                item.path.display()
+            );
         }
         write_stdout_bytes(summary.as_bytes())?;
         return Ok(());
@@ -539,21 +628,25 @@ fn run_info(args: &InfoArgs, ctx: ExecContext) -> Result<(), CliError> {
 }
 
 fn run_decompile(args: &DecompileArgs, ctx: ExecContext) -> Result<(), CliError> {
+    let name_cache = args
+        .name_cache
+        .as_deref()
+        .map(input::load_name_cache)
+        .transpose()?
+        .map(Arc::new);
     let opts = DecompileOptions {
         ts: args.ts,
         line_anchors: args.line_anchors,
         call_entry: args.call_entry,
         arkui: args.arkui,
         guard_comments: args.guard_comments,
-    };
-    let name_cache = args
-        .name_cache
-        .as_deref()
-        .map(erek::load_name_cache)
-        .transpose()?;
+        ..DecompileOptions::default()
+    }
+    .with_name_cache(name_cache);
     let selection = selection_of(&args.select.module, args.select.all);
     let modules = input::load(&args.input, selection)?;
-    if !modules.is_empty() && modules.iter().all(|m| m.kind.is_hbc()) && name_cache.is_some() {
+    if !modules.is_empty() && modules.iter().all(|m| m.kind.is_hbc()) && !opts.restoration.is_none()
+    {
         return Err(CliError::User(
             "--name-cache is only supported on OpenHarmony .abc inputs".to_string(),
         ));
@@ -573,13 +666,18 @@ fn run_decompile(args: &DecompileArgs, ctx: ExecContext) -> Result<(), CliError>
             for m in modules {
                 let mod_name = m.name.clone();
                 let sub = out_dir.join(&mod_name);
-                let m_nc = (!m.kind.is_hbc()).then_some(name_cache.as_ref()).flatten();
-                let (files, bytes) =
-                    decompile::write_split_owned_with_name_cache(m, &sub, opts, m_nc, ctx)?;
+                let m_opts = if m.kind.is_hbc() {
+                    opts.without_restoration()
+                } else {
+                    opts.clone()
+                };
+                let stats = decompile::write_split_owned(m, &sub, m_opts, ctx)?;
                 use std::fmt::Write as _;
                 let _ = writeln!(
                     summary,
-                    "{mod_name}: {files} files ({bytes} bytes) -> {}",
+                    "{mod_name}: {} files ({} bytes) -> {}",
+                    stats.files,
+                    stats.bytes,
                     sub.display()
                 );
             }
@@ -590,13 +688,16 @@ fn run_decompile(args: &DecompileArgs, ctx: ExecContext) -> Result<(), CliError>
                 .next()
                 .ok_or_else(|| CliError::Tool("no module loaded".to_string()))?;
             let mod_name = module.name.clone();
-            let m_nc = (!module.kind.is_hbc())
-                .then_some(name_cache.as_ref())
-                .flatten();
-            let (files, bytes) =
-                decompile::write_split_owned_with_name_cache(module, &out_dir, opts, m_nc, ctx)?;
+            let m_opts = if module.kind.is_hbc() {
+                opts.without_restoration()
+            } else {
+                opts
+            };
+            let stats = decompile::write_split_owned(module, &out_dir, m_opts, ctx)?;
             write_stdout_fmt_line(format_args!(
-                "{mod_name}: {files} files ({bytes} bytes) -> {}",
+                "{mod_name}: {} files ({} bytes) -> {}",
+                stats.files,
+                stats.bytes,
                 out_dir.display()
             ))?;
         }
@@ -612,17 +713,17 @@ fn run_decompile(args: &DecompileArgs, ctx: ExecContext) -> Result<(), CliError>
                 ));
             }
         };
-        let written = decompile::write_all_owned_with_name_cache(
-            modules,
-            &out_dir,
-            opts,
-            name_cache.as_ref(),
-            ctx,
-        )?;
+        let written = decompile::write_all_owned(modules, &out_dir, opts, ctx)?;
         let mut summary = String::new();
-        for (name, path, size) in &written {
+        for item in &written {
             use std::fmt::Write as _;
-            let _ = writeln!(summary, "{name}: {size} bytes -> {}", path.display());
+            let _ = writeln!(
+                summary,
+                "{}: {} bytes -> {}",
+                item.module,
+                item.bytes,
+                item.path.display()
+            );
         }
         write_stdout_bytes(summary.as_bytes())?;
         return Ok(());
@@ -632,14 +733,15 @@ fn run_decompile(args: &DecompileArgs, ctx: ExecContext) -> Result<(), CliError>
         .into_iter()
         .next()
         .ok_or_else(|| CliError::Tool("no module loaded".to_string()))?;
-    let m_nc = (!module.kind.is_hbc())
-        .then_some(name_cache.as_ref())
-        .flatten();
+    let m_opts = if module.kind.is_hbc() {
+        opts.without_restoration()
+    } else {
+        opts
+    };
     match &args.output {
         Some(path) => {
             let mod_name = module.name.clone();
-            let size =
-                decompile::decompile_owned_to_path_with_name_cache(module, opts, m_nc, path, ctx)?;
+            let size = decompile::decompile_owned_to_path(module, m_opts, path, ctx)?;
             write_stdout_fmt_line(format_args!(
                 "{mod_name}: {size} bytes -> {}",
                 path.display()
@@ -647,13 +749,7 @@ fn run_decompile(args: &DecompileArgs, ctx: ExecContext) -> Result<(), CliError>
         }
         None => {
             let stdout = std::io::stdout();
-            decompile::decompile_owned_to_writer_with_name_cache(
-                module,
-                opts,
-                m_nc,
-                stdout.lock(),
-                ctx,
-            )?;
+            decompile::decompile_owned_to_writer(module, m_opts, stdout.lock(), ctx)?;
         }
     }
     Ok(())

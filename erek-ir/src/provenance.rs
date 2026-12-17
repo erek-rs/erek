@@ -402,6 +402,16 @@ impl BytecodeProvenance {
         self.slots.shrink_to_fit();
     }
 
+    /// Approximate heap memory footprint of this provenance table in bytes.
+    ///
+    /// Accounts for the allocated capacity of the underlying `12`-byte-per-slot
+    /// dense span vector using 32-bit-safe saturating `u64` arithmetic.
+    #[inline]
+    #[must_use]
+    pub fn approx_heap_bytes(&self) -> u64 {
+        (self.slots.capacity() as u64).saturating_mul(core::mem::size_of::<PackedSpan>() as u64)
+    }
+
     #[inline]
     fn trim_trailing_empty(&mut self) {
         while self.slots.last().is_some_and(|s| !s.is_present()) {
@@ -751,5 +761,32 @@ mod tests {
                 (InstId::new(9), BytecodeSpan::new(f1, 30, 34)),
             ],
         );
+    }
+
+    #[test]
+    fn approx_heap_bytes_grows_monotonically_and_shrinks_on_fit() {
+        let mut prov = BytecodeProvenance::new();
+        let p0 = prov.approx_heap_bytes();
+        assert_eq!(p0, 0);
+
+        let f0 = FuncId::new(0);
+        assert!(prov.set(InstId::new(0), BytecodeSpan::new(f0, 0, 2)));
+        let p1 = prov.approx_heap_bytes();
+        assert!(p1 >= 12);
+
+        assert!(prov.set(InstId::new(32), BytecodeSpan::new(f0, 2, 6)));
+        let p2 = prov.approx_heap_bytes();
+        assert!(p2 > p1);
+
+        assert!(prov.set(InstId::new(128), BytecodeSpan::new(f0, 6, 10)));
+        let p3 = prov.approx_heap_bytes();
+        assert!(p3 > p2);
+
+        prov.clear(InstId::new(128));
+        prov.clear(InstId::new(32));
+        prov.shrink_to_fit();
+        let p_shrunk = prov.approx_heap_bytes();
+        assert!(p_shrunk < p3);
+        assert!(p_shrunk >= 12);
     }
 }

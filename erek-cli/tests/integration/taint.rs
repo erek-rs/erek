@@ -91,7 +91,7 @@ name = "print"
 pub(crate) fn run(abc: &[u8], config: &str) -> taint::TaintCliReport {
     let cfg = taint_config::parse(config).unwrap();
     let modules = input::load_bytes(abc, "probe.abc", ModuleSelection::Single).unwrap();
-    taint::report(&modules[0], &cfg).unwrap()
+    taint::report(&modules[0], &taint::TaintOptions::new(cfg)).unwrap()
 }
 
 // ---- hits ----
@@ -289,7 +289,7 @@ fn corrupt_abc_is_a_tool_error() {
     let mut bad = common::tiny_abc();
     bad.truncate(16);
     let modules = input::load_bytes(&bad, "bad.abc", ModuleSelection::Single).unwrap();
-    let err = taint::report(&modules[0], &cfg).unwrap_err();
+    let err = taint::report(&modules[0], &taint::TaintOptions::new(cfg)).unwrap_err();
     assert_eq!(err.exit_code(), 2, "decode failure is a tool error");
 }
 
@@ -302,7 +302,7 @@ fn lift_failure_is_a_tool_error() {
         ModuleSelection::Single,
     )
     .unwrap();
-    let err = taint::report(&modules[0], &cfg).unwrap_err();
+    let err = taint::report(&modules[0], &taint::TaintOptions::new(cfg)).unwrap_err();
     assert_eq!(err.exit_code(), 2, "lift failure is a tool error");
     let msg = err.to_string();
     assert!(msg.contains("failed to lift"), "{msg}");
@@ -849,7 +849,7 @@ fn report_linked_connects_cross_module_exports_to_ohos_sink() {
         provenance: "app.app::entry.hap".to_string(),
     };
     let cfg = taint::resolve_config(None, Some("ohos")).unwrap();
-    let rep = taint::report_linked(&[m1, m2], &cfg).unwrap();
+    let rep = taint::report_linked(&[m1, m2], &taint::TaintOptions::new(cfg)).unwrap();
     assert_eq!(rep.hits.len(), 1, "{rep:?}");
     assert_eq!(rep.hits[0].sink, "@ohos.hilog.info");
 }
@@ -883,7 +883,7 @@ fn cli_taint_name_cache_symbolicates_seed_functions_and_properties_and_validates
         "expected obfuscated hit before name_cache: {raw_rep:?}"
     );
 
-    // Library wrappers (`report_with_name_cache` & `report_linked_with_name_cache`).
+    // Library wrappers (`TaintOptions::with_name_cache` via `taint::report`).
     let nc = erek_cli::input::load_name_cache(&nc_path).expect("load_name_cache");
     let parsed_cfg = taint_config::parse(TAINT_TO_PRINT).unwrap();
     let mods = input::load_bytes(
@@ -892,8 +892,9 @@ fn cli_taint_name_cache_symbolicates_seed_functions_and_properties_and_validates
         ModuleSelection::Single,
     )
     .unwrap();
-    let sym_rep = taint::report_with_name_cache(&mods[0], &parsed_cfg, Some(&nc))
-        .expect("report_with_name_cache");
+    let sym_opts =
+        taint::TaintOptions::new(parsed_cfg).with_name_cache(Some(std::sync::Arc::new(nc)));
+    let sym_rep = taint::report(&mods[0], &sym_opts).expect("report with name_cache");
     assert!(
         sym_rep.hits.iter().any(|h| {
             h.seed

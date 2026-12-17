@@ -1,5 +1,5 @@
 //! `erek asm` — assemble pandasm `.pa` text into an `.abc` file via
-//! [`erek::pipeline::asm`] (`design/cli.md` §2, `ADR-11`, `ADR-27`, `#125`).
+//! [`erek::pipeline::asm`] (`ADR-11`, `ADR-27`, `#125`, `#148`).
 
 use std::path::{Path, PathBuf};
 

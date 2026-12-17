@@ -1,5 +1,5 @@
 //! Terminal-free diagnostic & phase-timing observers and caller-owned Rayon
-//! thread-pool configuration (`ADR-27`, `#125`).
+//! thread-pool configuration (`ADR-27`, `#125`, `#148`).
 //!
 //! `erek` never writes to `stdout` or `stderr` and never installs a global
 //! Rayon pool. Callers that want forensic recovery diagnostics or phase wall-clock
@@ -10,15 +10,15 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::error::{ErekError, Result};
+use crate::error::{ErekError, ErrorCode, ErrorStage, Result};
 
 /// Default worker thread stack size (`8 MiB`) for caller-built Rayon pools.
 pub const DEFAULT_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Structured warning emitted during `DecodeMode::Forensic` container/method recovery.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForensicWarning {
     /// Logical module name.
     pub module: String,
@@ -188,7 +188,7 @@ impl PoolConfig {
         }
     }
 
-    /// Override the worker thread count (`0` will return [`ErekError::User`] when built).
+    /// Override the worker thread count (`0` will return [`ErrorCode::InvalidArgument`] when built).
     #[must_use]
     pub const fn with_jobs(mut self, jobs: Option<usize>) -> Self {
         self.jobs = jobs;
@@ -205,14 +205,23 @@ impl PoolConfig {
     /// Materialize a dedicated [`rayon::ThreadPool`] from this configuration.
     pub fn build_pool(self) -> Result<rayon::ThreadPool> {
         if self.jobs == Some(0) {
-            return Err(ErekError::user("jobs must be at least 1"));
+            return Err(ErekError::new(
+                ErrorStage::Config,
+                ErrorCode::InvalidArgument,
+                "jobs must be at least 1",
+            ));
         }
         let mut builder = rayon::ThreadPoolBuilder::new().stack_size(self.stack_size_bytes);
         if let Some(jobs) = self.jobs {
             builder = builder.num_threads(jobs);
         }
         builder.build().map_err(|e| {
-            ErekError::processing(format!("failed to initialize worker thread pool: {e}"))
+            ErekError::new(
+                ErrorStage::Io,
+                ErrorCode::Internal,
+                format!("failed to initialize worker thread pool: {e}"),
+            )
+            .with_source(e)
         })
     }
 
@@ -223,8 +232,14 @@ impl PoolConfig {
     }
 
     /// Execute `op` inside an isolated `jobs`-sized `8 MiB`-stack pool when
-    /// `jobs` is `Some(n)`, or inside `erek`'s lazily initialized `8 MiB`-stack
-    /// shared pool when `jobs` is `None` (never touching Rayon's global pool).
+    /// `jobs` is `Some(n)`. When `jobs` is `None`, runs `op` directly inside the
+    /// caller's active Rayon pool if already executing inside one (such as a
+    /// [`PoolConfig::install`] scope), or installs into `erek`'s lazily
+    /// initialized `8 MiB`-stack shared fallback pool otherwise (never touching
+    /// Rayon's global pool).
+    ///
+    /// Callers waiting on asynchronous `erek::session::Session` background jobs
+    /// must not call `Session::wait_job` from inside `SHARED_POOL`.
     pub fn run_with_jobs<R: Send>(
         jobs: Option<usize>,
         op: impl FnOnce() -> Result<R> + Send,
@@ -232,12 +247,15 @@ impl PoolConfig {
         if jobs.is_some() {
             return Self::new().with_jobs(jobs).install(op);
         }
+        if rayon::current_thread_index().is_some() {
+            return op();
+        }
         static SHARED_POOL: OnceLock<std::result::Result<rayon::ThreadPool, String>> =
             OnceLock::new();
         let pool = SHARED_POOL
             .get_or_init(|| Self::new().build_pool().map_err(|e| e.to_string()))
             .as_ref()
-            .map_err(|msg| ErekError::processing(msg.clone()))?;
+            .map_err(|msg| ErekError::new(ErrorStage::Io, ErrorCode::Internal, msg.clone()))?;
         pool.install(op)
     }
 }

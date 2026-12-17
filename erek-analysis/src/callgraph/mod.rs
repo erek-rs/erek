@@ -332,6 +332,37 @@ impl CallGraph {
         self.sites.len()
     }
 
+    /// Approximate heap memory footprint of this [`CallGraph`] in bytes.
+    ///
+    /// Computes a 32-bit-safe `u64` saturating estimate across both `BTreeMap`
+    /// indices (`sites` and `callers`) and all inner target/caller `Vec`
+    /// capacities (`0` when empty).
+    #[must_use]
+    pub fn approx_heap_bytes(&self) -> u64 {
+        let node_overhead = (2 * std::mem::size_of::<usize>()) as u64;
+        let site_entry_bytes =
+            (std::mem::size_of::<(InstId, CallEdge)>() as u64).saturating_add(node_overhead);
+        let caller_entry_bytes =
+            (std::mem::size_of::<(FuncId, Vec<InstId>)>() as u64).saturating_add(node_overhead);
+        let func_id_bytes = std::mem::size_of::<FuncId>() as u64;
+        let inst_id_bytes = std::mem::size_of::<InstId>() as u64;
+
+        let mut total = (self.sites.len() as u64).saturating_mul(site_entry_bytes);
+        for edge in self.sites.values() {
+            if let CallTargets::Resolved(targets) = &edge.targets {
+                total =
+                    total.saturating_add((targets.capacity() as u64).saturating_mul(func_id_bytes));
+            }
+        }
+        total =
+            total.saturating_add((self.callers.len() as u64).saturating_mul(caller_entry_bytes));
+        for caller_sites in self.callers.values() {
+            total = total
+                .saturating_add((caller_sites.capacity() as u64).saturating_mul(inst_id_bytes));
+        }
+        total
+    }
+
     /// The resolution-rate histogram, with the external/internal split
     /// resolved against the module.
     pub fn histogram(&self, module: &Module) -> ResolutionHistogram {

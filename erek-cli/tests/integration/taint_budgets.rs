@@ -750,7 +750,8 @@ fn custom_config_without_preset_attaches_ohos_model_and_links_ohmurl_modules() {
         module_json: None,
         provenance: "shared.abc".to_string(),
     };
-    let single_rep = taint::report(&shared_mod, &custom_cfg).unwrap();
+    let single_rep =
+        taint::report(&shared_mod, &taint::TaintOptions::new(custom_cfg.clone())).unwrap();
     assert_eq!(single_rep.hits.len(), 1, "{single_rep:?}");
     assert_eq!(single_rep.hits[0].sink, "print");
     assert!(single_rep.config.ohos_lifecycle);
@@ -762,7 +763,11 @@ fn custom_config_without_preset_attaches_ohos_model_and_links_ohmurl_modules() {
         module_json: None,
         provenance: "entry.abc".to_string(),
     };
-    let linked_rep = taint::report_linked(&[shared_mod, entry_mod], &custom_cfg).unwrap();
+    let linked_rep = taint::report_linked(
+        &[shared_mod, entry_mod],
+        &taint::TaintOptions::new(custom_cfg),
+    )
+    .unwrap();
     assert_eq!(
         linked_rep.hits.len(),
         2,

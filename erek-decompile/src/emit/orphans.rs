@@ -77,6 +77,14 @@ impl OrphanScopeTable {
         }
     }
 
+    pub(crate) fn orphan_scope_approx_heap_bytes(&self) -> u64 {
+        use super::prepared::{btreeset_heap_bytes, vec_plain_heap_bytes};
+
+        vec_plain_heap_bytes(&self.owned_entry_frames)
+            .saturating_add(btreeset_heap_bytes(&self.consumed, |_| 0))
+            .saturating_add(btreeset_heap_bytes(&self.split_record_entries, |_| 0))
+    }
+
     pub(crate) fn top_emitted_ancestor(
         &self,
         module: &Module,

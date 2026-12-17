@@ -1,15 +1,15 @@
-//! Terminal-free pandasm `.pa` -> `.abc` assembly pipeline (`ADR-27`, `#125`).
+//! Terminal-free pandasm `.pa` -> `.abc` assembly pipeline (`ADR-27`, `#125`, `#148`).
 
 use std::path::Path;
 use std::time::Instant;
 
-use crate::error::{ErekError, Result};
+use crate::error::{ErekError, ErrorCode, ErrorKind, ErrorStage, Result};
 use crate::observer::{NoopObserver, PhaseTiming, PipelineObserver};
 
 /// Assemble pandasm `.pa` text bytes into an `.abc` container.
 ///
 /// When `check` is `true`, re-decodes the emitted `.abc` bytes before returning
-/// so any encoder/parser inconsistency surfaces as [`ErekError::Processing`].
+/// so any encoder/parser inconsistency surfaces as [`ErrorKind::Processing`].
 pub fn assemble(
     pa: &[u8],
     source_name: &str,
@@ -33,18 +33,37 @@ pub fn assemble_with_observer(
         Some(v) => erek_abc::pandasm::parse_file_with_version(pa, v),
         None => erek_abc::pandasm::parse_file(pa),
     }
-    .map_err(|e| ErekError::user(format!("{source_name}: parse failed: {e}")))?;
+    .map_err(|e| {
+        ErekError::new(
+            ErrorStage::Assemble,
+            ErrorCode::Assemble,
+            format!("{source_name}: parse failed: {e}"),
+        )
+        .with_source(e)
+    })?;
     let abc = erek_abc::encode(&file).map_err(|e| match e {
-        erek_abc::Error::UnsupportedOutputVersion(_) => {
-            ErekError::user(format!("{source_name}: encode failed: {e}"))
-        }
-        other => ErekError::processing(format!("{source_name}: encode failed: {other}")),
+        erek_abc::Error::UnsupportedOutputVersion(_) => ErekError::with_kind(
+            ErrorKind::User,
+            ErrorStage::Encode,
+            ErrorCode::InvalidArgument,
+            format!("{source_name}: encode failed: {e}"),
+        )
+        .with_source(e),
+        other => ErekError::new(
+            ErrorStage::Encode,
+            ErrorCode::Encode,
+            format!("{source_name}: encode failed: {other}"),
+        )
+        .with_source(other),
     })?;
     if check {
         erek_abc::decode(&abc).map_err(|e| {
-            ErekError::processing(format!(
-                "{source_name}: --check failed: emitted bytes do not re-decode: {e}"
-            ))
+            ErekError::new(
+                ErrorStage::Verify,
+                ErrorCode::Verify,
+                format!("{source_name}: --check failed: emitted bytes do not re-decode: {e}"),
+            )
+            .with_source(e)
         })?;
     }
     if let Some(start) = t0 {
@@ -64,7 +83,13 @@ pub fn assemble_path(
     check: bool,
     observer: &mut dyn PipelineObserver,
 ) -> Result<Vec<u8>> {
-    let pa = std::fs::read(input)
-        .map_err(|e| ErekError::user(format!("cannot read {}: {e}", input.display())))?;
+    let pa = std::fs::read(input).map_err(|e| {
+        ErekError::new(
+            ErrorStage::Input,
+            ErrorCode::InputIo,
+            format!("cannot read {}: {e}", input.display()),
+        )
+        .with_source(e)
+    })?;
     assemble_with_observer(&pa, &input.display().to_string(), version, check, observer)
 }

@@ -114,7 +114,9 @@
 //!   paired with total `O(N)` UTF-8 ↔ UTF-16 [`LineColIndex`] conversions.
 //! - **Snapshot-Reusable On-Demand Rendering ([`PreparedDecompile`])**:
 //!   [`PreparedDecompile::new`] builds the `Send + Sync` module-wide index and
-//!   [`PlannedSplitFile`] plan once with zero resident ASTs, serving
+//!   [`PlannedSplitFile`] plan once with zero resident ASTs, deriving overlay
+//!   split views without duplicating the index via
+//!   [`PreparedDecompile::replan_split`] and serving
 //!   [`PreparedDecompile::decompile_function`] and
 //!   [`PreparedDecompile::decompile_split_entry`] on demand across threads.
 //!

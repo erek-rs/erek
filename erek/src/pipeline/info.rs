@@ -1,12 +1,12 @@
 //! Terminal-free header summary & bytecode verification pipeline (`erek info`)
-//! over `.abc` and `.hbc` (`v84`–`v99`) modules (`ADR-27`, `#125`).
+//! over `.abc` and `.hbc` (`v84`–`v99`) modules (`ADR-27`, `#125`, `#148`).
 
 use std::time::Instant;
 
 use erek_abc::{FileSummary, FileType, VerifySummary};
 use serde::Serialize;
 
-use crate::error::{ErekError, Result};
+use crate::error::{ErekError, ErrorCode, ErrorStage, Result};
 use crate::input::InputModule;
 use crate::lift::hex_lower_20;
 use crate::observer::{NoopObserver, PhaseTiming, PipelineObserver};
@@ -99,7 +99,7 @@ pub struct VerifyReport {
 /// Inspect one [`InputModule`] and build its [`InfoReport`].
 ///
 /// When `verify` is `true`, full streaming bytecode, checksum/SHA-1 footer, and
-/// debug-info verification runs and any failure returns [`ErekError::Processing`].
+/// debug-info verification runs and any failure returns [`crate::ErrorKind::Processing`].
 pub fn report(module: &InputModule, verify: bool) -> Result<InfoReport> {
     report_with_observer(module, verify, &mut NoopObserver)
 }
@@ -112,14 +112,30 @@ pub fn report_with_observer(
     observer: &mut dyn PipelineObserver,
 ) -> Result<InfoReport> {
     let t0 = observer.wants_timings().then(Instant::now);
+    let stage = if verify {
+        ErrorStage::Verify
+    } else {
+        ErrorStage::Decode
+    };
+    let code = if verify {
+        ErrorCode::Verify
+    } else {
+        ErrorCode::Decode
+    };
     let rep = match module.kind {
         erek_pkg::BytecodeKind::Abc => {
             let summary: FileSummary =
                 erek_abc::inspect_summary(&module.abc, verify).map_err(|e| {
-                    ErekError::processing(format!(
-                        "failed to decode {} ({}): {e}",
-                        module.name, module.provenance
-                    ))
+                    ErekError::new(
+                        stage,
+                        code,
+                        format!(
+                            "failed to decode {} ({}): {e}",
+                            module.name, module.provenance
+                        ),
+                    )
+                    .with_module(&module.name, &module.provenance)
+                    .with_source(e)
                 })?;
             build_report(&module.name, &module.provenance, module.abc.len(), summary)
         }
@@ -140,16 +156,33 @@ pub fn report_with_observer(
 /// Inspect a Meta Hermes `.hbc` byte buffer (`v84`–`v99`) and build its [`InfoReport`].
 pub fn report_hbc(name: &str, provenance: &str, bytes: &[u8], verify: bool) -> Result<InfoReport> {
     if erek_pkg::detect_bytecode_kind(bytes) == Some(erek_pkg::BytecodeKind::HbcDelta) {
-        return Err(ErekError::processing(format!(
-            "failed to decode {name} ({provenance}): delta-form Hermes bytecode (~HBC_MAGIC) requires base bundle reconstruction"
-        )));
+        return Err(ErekError::new(
+            ErrorStage::Decode,
+            ErrorCode::Decode,
+            format!(
+                "failed to decode {name} ({provenance}): delta-form Hermes bytecode (~HBC_MAGIC) requires base bundle reconstruction"
+            ),
+        )
+        .with_module(name, provenance));
     }
     let summary = erek_hbc::inspect_summary(bytes).map_err(|e| {
-        ErekError::processing(format!("failed to decode {name} ({provenance}): {e}"))
+        ErekError::new(
+            ErrorStage::Decode,
+            ErrorCode::Decode,
+            format!("failed to decode {name} ({provenance}): {e}"),
+        )
+        .with_module(name, provenance)
+        .with_source(e)
     })?;
     let verify_report = if verify {
         let file = erek_hbc::HbcFile::decode(bytes).map_err(|e| {
-            ErekError::processing(format!("failed to decode {name} ({provenance}): {e}"))
+            ErekError::new(
+                ErrorStage::Verify,
+                ErrorCode::Verify,
+                format!("failed to decode {name} ({provenance}): {e}"),
+            )
+            .with_module(name, provenance)
+            .with_source(e)
         })?;
         let methods_checked = file.functions.len();
         let instructions_decoded = file.functions.iter().map(|f| f.instructions.len()).sum();
@@ -210,9 +243,25 @@ pub fn report_zeropadded(
     padded_abc: &[u8],
     verify: bool,
 ) -> Result<InfoReport> {
+    let stage = if verify {
+        ErrorStage::Verify
+    } else {
+        ErrorStage::Decode
+    };
+    let code = if verify {
+        ErrorCode::Verify
+    } else {
+        ErrorCode::Decode
+    };
     let summary: FileSummary =
         erek_abc::inspect_summary_zeropadded(padded_abc, verify).map_err(|e| {
-            ErekError::processing(format!("failed to decode {name} ({provenance}): {e}"))
+            ErekError::new(
+                stage,
+                code,
+                format!("failed to decode {name} ({provenance}): {e}"),
+            )
+            .with_module(name, provenance)
+            .with_source(e)
         })?;
     Ok(build_report(
         name,

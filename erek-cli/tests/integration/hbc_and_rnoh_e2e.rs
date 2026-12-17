@@ -363,7 +363,8 @@ fn taint_preset_rnoh_links_hybrid_hap_across_turbomodule_bridge() {
     let mods =
         input::load_bytes(&hap_pos_bytes, "rnoh_pos.hap", ModuleSelection::All).expect("load all");
     let cfg = taint::resolve_config(None, Some("rnoh")).expect("resolve rnoh preset");
-    let lib_rep = taint::report_linked(&mods, &cfg).expect("report_linked");
+    let lib_rep =
+        taint::report_linked(&mods, &taint::TaintOptions::new(cfg)).expect("report_linked");
     assert_eq!(lib_rep.hits.len(), hits.len());
 
     let hbc_neg = synth_rnoh_rn_hbc("UnregisteredBridge", HbcVersion::V99);
@@ -645,7 +646,8 @@ fn assert_hybrid_preset_rn_and_rnoh(hap_path: &std::path::Path, hap_bytes: &[u8]
     let mods =
         input::load_bytes(hap_bytes, "hybrid_rn.hap", ModuleSelection::All).expect("load all");
     let rn_cfg = taint::resolve_config(None, Some("rn")).expect("resolve rn preset");
-    let rn_lib = taint::report_linked(&mods, &rn_cfg).expect("report_linked --preset rn");
+    let rn_lib = taint::report_linked(&mods, &taint::TaintOptions::new(rn_cfg))
+        .expect("report_linked --preset rn");
     assert_eq!(rn_lib.hits.len(), rn_hits.len());
 
     let rnoh_out = run_erek_ok(&[
@@ -669,7 +671,8 @@ fn assert_hybrid_preset_rn_and_rnoh(hap_path: &std::path::Path, hap_bytes: &[u8]
     // Default auto (`platform_model == None`) on a hybrid container also routes through RNOH linking.
     let mut auto_cfg = taint::resolve_config(None, Some("rnoh")).expect("resolve base rules");
     auto_cfg.platform_model = None;
-    let auto_lib = taint::report_linked(&mods, &auto_cfg).expect("report_linked auto");
+    let auto_lib = taint::report_linked(&mods, &taint::TaintOptions::new(auto_cfg))
+        .expect("report_linked auto");
     assert!(
         auto_lib
             .hits

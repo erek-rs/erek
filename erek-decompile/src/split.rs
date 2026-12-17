@@ -573,9 +573,68 @@ pub(crate) struct DynamicSplitPlan {
     pub(crate) has_fallback_slot: bool,
 }
 
+impl DynamicSplitPlan {
+    pub(crate) fn dynamic_split_plan_approx_heap_bytes(&self) -> u64 {
+        use crate::emit::prepared::{
+            btreemap_heap_bytes, btreeset_heap_bytes, hashmap_heap_bytes, string_heap_bytes,
+            vec_heap_bytes, vec_plain_heap_bytes,
+        };
+
+        let path_map_bytes = self.path_map.as_ref().map_or(0, |pm| {
+            btreemap_heap_bytes(&pm.exact_paths, string_heap_bytes, string_heap_bytes)
+                .saturating_add(btreemap_heap_bytes(
+                    &pm.segment_fallbacks,
+                    string_heap_bytes,
+                    string_heap_bytes,
+                ))
+        });
+
+        (std::mem::size_of::<Self>() as u64)
+            .saturating_add(vec_heap_bytes(&self.planned_public, |p| {
+                string_heap_bytes(&p.rel_path)
+            }))
+            .saturating_add(vec_heap_bytes(&self.planned, |p| {
+                string_heap_bytes(&p.rel_path)
+                    .saturating_add(string_heap_bytes(&p.orig_rel_path))
+                    .saturating_add(string_heap_bytes(&p.record_name))
+            }))
+            .saturating_add(hashmap_heap_bytes(
+                &self.spec_to_idx,
+                string_heap_bytes,
+                |_| 0,
+            ))
+            .saturating_add(btreemap_heap_bytes(&self.id_to_planned_idx, |_| 0, |_| 0))
+            .saturating_add(path_map_bytes)
+            .saturating_add(btreeset_heap_bytes(&self.record_entries, |_| 0))
+            .saturating_add(btreeset_heap_bytes(&self.consumed, |_| 0))
+            .saturating_add(hashmap_heap_bytes(
+                &self.class_all_funcs,
+                |_| 0,
+                vec_plain_heap_bytes,
+            ))
+            .saturating_add(hashmap_heap_bytes(
+                &self.class_funcs,
+                |_| 0,
+                vec_plain_heap_bytes,
+            ))
+            .saturating_add(btreeset_heap_bytes(&self.unwrapped_inits, |_| 0))
+            .saturating_add(self.orphan_scope_table.orphan_scope_approx_heap_bytes())
+            .saturating_add(string_heap_bytes(&self.active_ext))
+    }
+}
+
 pub(crate) fn build_dynamic_split_plan(
     module: &Module,
     index: &DecompileIndex,
+    opts: &EmitOptions,
+) -> DynamicSplitPlan {
+    build_dynamic_split_plan_with_consumed(module, index, None, opts)
+}
+
+pub(crate) fn build_dynamic_split_plan_with_consumed(
+    module: &Module,
+    index: &DecompileIndex,
+    prebuilt_consumed: Option<&BTreeSet<FuncId>>,
     opts: &EmitOptions,
 ) -> DynamicSplitPlan {
     let policy = opts
@@ -592,7 +651,10 @@ pub(crate) fn build_dynamic_split_plan(
         .split_record_entries
         .clone()
         .unwrap_or_else(|| collect_module_record_entries(module));
-    let mut consumed = consumed_functions_cached(module, &index.const_method_refs);
+    let mut consumed = match prebuilt_consumed {
+        Some(base) => base.clone(),
+        None => consumed_functions_cached(module, &index.const_method_refs),
+    };
     for fid in &record_entries {
         consumed.remove(fid);
     }

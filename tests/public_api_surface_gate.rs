@@ -213,8 +213,10 @@ const CRATE_SPECS: &[CrateSurfaceSpec] = &[
         name: "erek",
         publishable_lib: true,
         neutral_root: true,
-        approved_pub_mods: &["error", "input", "lift", "observer", "pipeline", "preset"],
-        exact_root_exports: 49,
+        approved_pub_mods: &[
+            "error", "input", "lift", "observer", "pipeline", "preset", "session",
+        ],
+        exact_root_exports: 41,
     },
     CrateSurfaceSpec {
         name: "erek-cli",
@@ -234,7 +236,7 @@ const CRATE_SPECS: &[CrateSurfaceSpec] = &[
             "taint",
             "taint_config",
         ],
-        exact_root_exports: 11,
+        exact_root_exports: 10,
     },
 ];
 
@@ -247,42 +249,12 @@ const LEGACY_ROOT_GLOB_ALLOWLIST: &[(&str, &str)] = &[];
 
 /// Self-cleaning Wave 5A target: expanded platform-model symbol paths re-exported
 /// directly into a neutral crate's root namespace.
-const LEGACY_NEUTRAL_ROOT_MODEL_REEXPORTS: &[(&str, &str)] = &[
-    ("erek", "model_ohos::NameCache"),
-    ("erek", "model_ohos::NameCacheApplyStats"),
-    ("erek", "model_ohos::NameCacheError"),
-];
+const LEGACY_NEUTRAL_ROOT_MODEL_REEXPORTS: &[(&str, &str)] = &[];
 
 /// Self-cleaning Waves 1–5 ledger of existing handwritten `pub fn`s returning a
 /// `>= 3`-element tuple or a `bool`-carrying tuple `(..., bool ...)`, keyed by
 /// `(relative_file_path, scope_qualified_fn_name)` (`#148`).
-const LEGACY_TUPLE_RETURN_LEDGER: &[(&str, &str)] = &[
-    ("erek-cli/src/decompile.rs", "write_all"),
-    ("erek-cli/src/decompile.rs", "write_all_owned"),
-    (
-        "erek-cli/src/decompile.rs",
-        "write_all_owned_with_name_cache",
-    ),
-    ("erek-cli/src/decompile.rs", "write_all_with_name_cache"),
-    ("erek-cli/src/dis.rs", "write_all"),
-    ("erek-cli/src/dis.rs", "write_all_owned"),
-    ("erek-cli/src/rewrite.rs", "write_all"),
-    ("erek-cli/src/rewrite.rs", "write_all_owned"),
-    ("erek/src/pipeline/decompile.rs", "write_all"),
-    ("erek/src/pipeline/decompile.rs", "write_all_owned"),
-    (
-        "erek/src/pipeline/decompile.rs",
-        "write_all_owned_with_name_cache",
-    ),
-    (
-        "erek/src/pipeline/decompile.rs",
-        "write_all_with_name_cache",
-    ),
-    ("erek/src/pipeline/dis.rs", "write_all"),
-    ("erek/src/pipeline/dis.rs", "write_all_owned"),
-    ("erek/src/pipeline/rewrite.rs", "write_all"),
-    ("erek/src/pipeline/rewrite.rs", "write_all_owned"),
-];
+const LEGACY_TUPLE_RETURN_LEDGER: &[(&str, &str)] = &[];
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()

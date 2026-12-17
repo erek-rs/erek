@@ -4,21 +4,26 @@
 //! custom worker pools, `CollectedDiagnostics` forensic warning capture without
 //! terminal writes, and hybrid RNOH `.hap` cross-VM taint pairing.
 
+mod session;
+
+use std::sync::Arc;
+
 use erek::abc::{AccessFlags, Builder as AbcBuilder, SourceLang, Type};
 use erek::abc_isa::{Bytecode, EncodedCode, EntityId, Imm, Reg as AbcReg};
 use erek::hbc::{FunctionSpec, HbcBuilder};
 use erek::hbc_isa::{HbcOp, HbcVersion, Reg as HbcReg};
+use erek::model_ohos::NameCache;
 use erek::pipeline::analyze::AnalyzeOptions;
 use erek::pipeline::decompile::DecompileOptions;
 use erek::pipeline::rewrite::RewriteOptions;
+use erek::pipeline::taint::TaintOptions;
 use erek::{
-    CollectedDiagnostics, ErrorKind, ExecOptions, ModuleSelection, NameCache, PayloadFormat,
-    PoolConfig, analyze_bytes, analyze_bytes_with_name_cache, classify_payload, decompile_bytes,
-    decompile_bytes_with_name_cache, decompile_split_bytes_with_name_cache, disassemble_bytes,
-    info_bytes, preset, rewrite_bytes, taint_bytes, taint_bytes_with_name_cache,
+    CollectedDiagnostics, ErrorKind, ExecOptions, ModuleSelection, PayloadFormat, PoolConfig,
+    analyze_bytes, classify_payload, decompile_bytes, decompile_split_bytes, disassemble_bytes,
+    info_bytes, preset, rewrite_bytes, taint_bytes,
 };
 
-fn build_foldable_abc() -> Vec<u8> {
+pub(crate) fn build_foldable_abc() -> Vec<u8> {
     let mut b = AbcBuilder::new();
     b.set_api(12, "");
     let cls = b.add_global_class();
@@ -38,7 +43,7 @@ fn build_foldable_abc() -> Vec<u8> {
     b.finalize().expect("finalize abc")
 }
 
-fn build_simple_hbc() -> Vec<u8> {
+pub(crate) fn build_simple_hbc() -> Vec<u8> {
     let mut b = HbcBuilder::new(HbcVersion::V96);
     let global = b.add_string("global");
     let msg = b.add_string("hello-sdk");
@@ -82,6 +87,7 @@ fn sdk_facade_reexports_all_12_crates_and_runs_abc_and_hbc_pipelines() {
             dominators: true,
             alias_rung: 2,
             pta_budget: None,
+            name_cache: None,
         },
     )
     .expect("analyze abc");
@@ -235,7 +241,8 @@ fn taint_bytes_supports_custom_toml_and_hybrid_container_linking() {
         "#,
     )
     .expect("parse taint toml");
-    let rep = taint_bytes(&abc, "flow.abc", &cfg).expect("taint_bytes abc");
+    let rep =
+        taint_bytes(&abc, "flow.abc", &TaintOptions::new(cfg.clone())).expect("taint_bytes abc");
     assert_eq!(rep.hits.len(), 1);
     assert_eq!(rep.hits[0].sink, "SINK");
 
@@ -256,7 +263,8 @@ fn taint_bytes_supports_custom_toml_and_hybrid_container_linking() {
     let mut hybrid_cfg = preset::rnoh_preset();
     hybrid_cfg.sources.extend(cfg.sources);
     hybrid_cfg.sinks.extend(cfg.sinks);
-    let hybrid_rep = taint_bytes(&hap, "hybrid.hap", &hybrid_cfg).expect("taint_bytes hybrid hap");
+    let hybrid_rep = taint_bytes(&hap, "hybrid.hap", &TaintOptions::new(hybrid_cfg))
+        .expect("taint_bytes hybrid hap");
     assert!(
         hybrid_rep.module.contains('+'),
         "expected linked module name, got {}",
@@ -285,6 +293,7 @@ fn pandasm_fixtures_mirroring_erek_py_roundtrip_all_pipelines() {
             dominators: true,
             alias_rung: 2,
             pta_budget: None,
+            name_cache: None,
         },
     )
     .expect("analyze fold_abc");
@@ -313,7 +322,7 @@ fn pandasm_fixtures_mirroring_erek_py_roundtrip_all_pipelines() {
         "[[sources]]\nkind = \"global_load\"\nname = \"SRC\"\n[[sinks]]\nkind = \"call\"\nname = \"SINK\"\n",
     )
     .unwrap();
-    let rep = taint_bytes(&flow_abc, "flow.abc", &cfg).expect("taint flow_abc");
+    let rep = taint_bytes(&flow_abc, "flow.abc", &TaintOptions::new(cfg)).expect("taint flow_abc");
     assert_eq!(rep.hits.len(), 1);
     assert_eq!(rep.hits[0].sink, "SINK");
 }
@@ -405,8 +414,9 @@ fn name_cache_sdk_facade_restores_abc_and_rejects_hbc() {
     b.deduplicate();
     let abc = b.finalize().unwrap();
 
-    let nc = NameCache::from_json_str(
-        r##"{
+    let nc = Arc::new(
+        NameCache::from_json_str(
+            r##"{
             "entryPackageInfo": "entry|1.0.0",
             "PropertyCache": {
                 "secretToken": "a"
@@ -419,24 +429,36 @@ fn name_cache_sdk_facade_restores_abc_and_rejects_hbc() {
                 "MemberMethodCache": {}
             }
         }"##,
-    )
-    .expect("parse NameCache");
+        )
+        .expect("parse NameCache"),
+    );
 
-    let dec = decompile_bytes_with_name_cache(
+    let dec = decompile_bytes(
         &abc,
         "modules.abc",
-        DecompileOptions::default(),
-        Some(&nc),
+        DecompileOptions::default().with_name_cache(Some(Arc::clone(&nc))),
     )
-    .expect("decompile with name_cache");
+    .expect("decompile with semantic name_cache");
     assert!(dec.text.contains("sendCredentials"), "{}", dec.text);
     assert!(dec.text.contains("secretToken"), "{}", dec.text);
 
-    let split = decompile_split_bytes_with_name_cache(
+    let dec_disp = decompile_bytes(
         &abc,
         "modules.abc",
-        DecompileOptions::default(),
-        Some(&nc),
+        DecompileOptions::default().with_display_name_cache(Some(Arc::clone(&nc))),
+    )
+    .expect("decompile with display name_cache");
+    assert!(
+        dec_disp.text.contains("sendCredentials"),
+        "{}",
+        dec_disp.text
+    );
+    assert!(dec_disp.text.contains("secretToken"), "{}", dec_disp.text);
+
+    let split = decompile_split_bytes(
+        &abc,
+        "modules.abc",
+        DecompileOptions::default().with_name_cache(Some(Arc::clone(&nc))),
     )
     .expect("split decompile with name_cache");
     assert_eq!(split.files.len(), 1);
@@ -446,7 +468,7 @@ fn name_cache_sdk_facade_restores_abc_and_rejects_hbc() {
         split.files[0].rel_path
     );
 
-    let an = analyze_bytes_with_name_cache(
+    let an = analyze_bytes(
         &abc,
         "modules.abc",
         AnalyzeOptions {
@@ -454,8 +476,8 @@ fn name_cache_sdk_facade_restores_abc_and_rejects_hbc() {
             dominators: true,
             alias_rung: 1,
             pta_budget: None,
+            name_cache: Some(Arc::clone(&nc)),
         },
-        Some(&nc),
     )
     .expect("analyze with name_cache");
     assert!(
@@ -473,8 +495,8 @@ fn name_cache_sdk_facade_restores_abc_and_rejects_hbc() {
         "[[sources]]\nkind = \"global_load\"\nname = \"SRC\"\n[[sinks]]\nkind = \"call\"\nname = \"SINK\"\n",
     )
     .unwrap();
-    let taint_rep =
-        taint_bytes_with_name_cache(&abc, "modules.abc", &cfg, Some(&nc)).expect("taint with nc");
+    let taint_opts = TaintOptions::new(cfg).with_name_cache(Some(Arc::clone(&nc)));
+    let taint_rep = taint_bytes(&abc, "modules.abc", &taint_opts).expect("taint with nc");
     assert_eq!(taint_rep.hits.len(), 1);
     assert!(
         taint_rep.hits[0]
@@ -488,36 +510,44 @@ fn name_cache_sdk_facade_restores_abc_and_rejects_hbc() {
     // Reject `.hbc` with `ErrorKind::User`.
     let hbc = build_simple_hbc();
     assert_eq!(
-        decompile_bytes_with_name_cache(
+        decompile_bytes(
             &hbc,
             "index.android.bundle",
-            DecompileOptions::default(),
-            Some(&nc)
+            DecompileOptions::default().with_name_cache(Some(Arc::clone(&nc))),
         )
         .unwrap_err()
         .kind(),
         ErrorKind::User
     );
     assert_eq!(
-        analyze_bytes_with_name_cache(
+        decompile_bytes(
             &hbc,
             "index.android.bundle",
-            AnalyzeOptions::default(),
-            Some(&nc)
+            DecompileOptions::default().with_display_name_cache(Some(Arc::clone(&nc))),
         )
         .unwrap_err()
         .kind(),
         ErrorKind::User
     );
     assert_eq!(
-        taint_bytes_with_name_cache(&hbc, "index.android.bundle", &cfg, Some(&nc))
+        analyze_bytes(
+            &hbc,
+            "index.android.bundle",
+            AnalyzeOptions::default().with_name_cache(Some(Arc::clone(&nc))),
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::User
+    );
+    assert_eq!(
+        taint_bytes(&hbc, "index.android.bundle", &taint_opts)
             .unwrap_err()
             .kind(),
         ErrorKind::User
     );
 }
 
-fn build_abc_two_sink_prop_a(record_desc: &str) -> Vec<u8> {
+pub(crate) fn build_abc_two_sink_prop_a(record_desc: &str) -> Vec<u8> {
     let mut b = AbcBuilder::new();
     b.set_api(12, "");
     let rec = b.add_class(record_desc);
@@ -603,7 +633,7 @@ fn build_abc_two_sink_prop_a(record_desc: &str) -> Vec<u8> {
     b.finalize().unwrap()
 }
 
-fn build_hbc_sink_prop_a() -> Vec<u8> {
+pub(crate) fn build_hbc_sink_prop_a() -> Vec<u8> {
     let mut b = HbcBuilder::new(HbcVersion::V96);
     let global = b.add_string("global");
     let src = b.add_string("SRC");
@@ -666,10 +696,13 @@ fn name_cache_taint_scopes_hybrid_non_composite_preset_and_multi_hit_unmatched_s
     // (`sym_funcs` entries are `None`) restores `.a` -> `.secretToken` without
     // falling back to per-hit whole-module recomputation.
     let prop_only_nc =
-        NameCache::from_json_str(r#"{"PropertyCache":{"secretToken":"a"}}"#).unwrap();
-    let multi_rep =
-        taint_bytes_with_name_cache(&abc, "modules.abc", &base_cfg, Some(&prop_only_nc))
-            .expect("multi-hit taint with prop-only NameCache");
+        Arc::new(NameCache::from_json_str(r#"{"PropertyCache":{"secretToken":"a"}}"#).unwrap());
+    let multi_rep = taint_bytes(
+        &abc,
+        "modules.abc",
+        &TaintOptions::new(base_cfg.clone()).with_name_cache(Some(Arc::clone(&prop_only_nc))),
+    )
+    .expect("multi-hit taint with prop-only NameCache");
     assert_eq!(multi_rep.hits.len(), 2);
     for hit in &multi_rep.hits {
         assert_eq!(hit.seed.function_name, "g1");
@@ -680,8 +713,9 @@ fn name_cache_taint_scopes_hybrid_non_composite_preset_and_multi_hit_unmatched_s
         );
     }
 
-    let full_nc = NameCache::from_json_str(
-        r##"{
+    let full_nc = Arc::new(
+        NameCache::from_json_str(
+            r##"{
             "entryPackageInfo": "entry|1.0.0",
             "PropertyCache": {
                 "secretToken": "a"
@@ -694,14 +728,19 @@ fn name_cache_taint_scopes_hybrid_non_composite_preset_and_multi_hit_unmatched_s
                 "MemberMethodCache": {}
             }
         }"##,
-    )
-    .unwrap();
+        )
+        .unwrap(),
+    );
 
     // P1-3: uncovered `.abc` module (`har1`) does not get its `.a` facts renamed
     // by `entry`'s `PropertyCache`.
     let har_abc = build_abc_two_sink_prop_a("L&com.other.pkg/har1/ets/a/b&;");
-    let har_rep = taint_bytes_with_name_cache(&har_abc, "har1.abc", &base_cfg, Some(&full_nc))
-        .expect("uncovered har1 taint");
+    let har_rep = taint_bytes(
+        &har_abc,
+        "har1.abc",
+        &TaintOptions::new(base_cfg.clone()).with_name_cache(Some(Arc::clone(&full_nc))),
+    )
+    .expect("uncovered har1 taint");
     assert_eq!(har_rep.hits.len(), 2);
     for hit in &har_rep.hits {
         assert_eq!(hit.seed.function_name, "g1");
@@ -727,8 +766,12 @@ fn name_cache_taint_scopes_hybrid_non_composite_preset_and_multi_hit_unmatched_s
     ] {
         let mut cfg = base_cfg.clone();
         preset::apply_preset(&mut cfg, p);
-        let rep = taint_bytes_with_name_cache(&hybrid_zip, "hybrid.zip", &cfg, Some(&full_nc))
-            .expect("hybrid taint with NameCache");
+        let rep = taint_bytes(
+            &hybrid_zip,
+            "hybrid.zip",
+            &TaintOptions::new(cfg).with_name_cache(Some(Arc::clone(&full_nc))),
+        )
+        .expect("hybrid taint with NameCache");
         let abc_hits: Vec<_> = rep.hits.iter().filter(|h| h.sink == "SINK_ABC").collect();
         let hbc_hits: Vec<_> = rep.hits.iter().filter(|h| h.sink == "SINK_HBC").collect();
         assert_eq!(abc_hits.len(), 2, "preset {p:?}");

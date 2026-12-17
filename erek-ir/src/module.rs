@@ -654,6 +654,165 @@ impl Module {
     pub const fn func_dialect(&self, func: &FunctionData) -> Dialect {
         func.dialect
     }
+
+    /// Approximate total in-memory footprint of this module in bytes.
+    ///
+    /// Sums `std::mem::size_of::<Self>()` together with the allocated capacities
+    /// of all owned arenas and nested heap payloads (`sym`, `consts`, `classes`
+    /// and their interfaces/fields/methods/annotations, `module_records`,
+    /// top-level `imports`/`exports`/`module_requests`, `functions` and their
+    /// signatures/params/blocks/try-regions/debug tables/annotations with
+    /// pointer-deduplicated shared `Arc<str>` source text, `blocks`, `insts`
+    /// and heap-owning [`crate::Op`] payloads, and `values` including boxed
+    /// [`Ty::Union`] slices) using iterative traversal and 32-bit-safe
+    /// saturating `u64` arithmetic.
+    #[must_use]
+    pub fn approx_heap_bytes(&self) -> u64 {
+        let mut bytes = (std::mem::size_of::<Self>() as u64)
+            .saturating_add(self.sym.approx_heap_bytes())
+            .saturating_add(self.consts.approx_heap_bytes())
+            .saturating_add(slice_cap_bytes::<ImportDecl>(self.imports.capacity()))
+            .saturating_add(slice_cap_bytes::<ExportDecl>(self.exports.capacity()))
+            .saturating_add(slice_cap_bytes::<ModuleRequest>(
+                self.module_requests.capacity(),
+            ))
+            .saturating_add(slice_cap_bytes::<ClassData>(self.classes.capacity()))
+            .saturating_add(slice_cap_bytes::<ModuleRecord>(
+                self.module_records.capacity(),
+            ))
+            .saturating_add(slice_cap_bytes::<FunctionData>(self.functions.capacity()))
+            .saturating_add(slice_cap_bytes::<Block>(self.blocks.capacity()))
+            .saturating_add(slice_cap_bytes::<Inst>(self.insts.capacity()))
+            .saturating_add(slice_cap_bytes::<Value>(self.values.capacity()));
+
+        for cls in &self.classes {
+            bytes = bytes
+                .saturating_add(slice_cap_bytes::<ClassId>(cls.interfaces.capacity()))
+                .saturating_add(slice_cap_bytes::<FieldData>(cls.fields.capacity()))
+                .saturating_add(slice_cap_bytes::<FuncId>(cls.methods.capacity()))
+                .saturating_add(annotations_heap_bytes(
+                    &cls.annotations,
+                    cls.annotations.capacity(),
+                ));
+            for fld in &cls.fields {
+                bytes = bytes.saturating_add(fld.ty.heap_bytes()).saturating_add(
+                    annotations_heap_bytes(&fld.annotations, fld.annotations.capacity()),
+                );
+            }
+        }
+
+        for rec in &self.module_records {
+            if let ModuleRecordKind::Esm(esm) = &rec.kind {
+                bytes = bytes
+                    .saturating_add(slice_cap_bytes::<ImportDecl>(esm.imports.capacity()))
+                    .saturating_add(slice_cap_bytes::<ExportDecl>(esm.exports.capacity()))
+                    .saturating_add(slice_cap_bytes::<ModuleRequest>(
+                        esm.module_requests.capacity(),
+                    ));
+            }
+        }
+
+        let mut first_source: Option<(usize, usize)> = None;
+        let mut extra_sources: Option<crate::collections::DetHashSet<(usize, usize)>> = None;
+        for fd in &self.functions {
+            if let Some(sig) = &fd.sig {
+                if let Some(ret_ty) = &sig.return_ty {
+                    bytes = bytes.saturating_add(ret_ty.heap_bytes());
+                }
+                bytes = bytes.saturating_add(slice_cap_bytes::<Ty>(sig.param_tys.capacity()));
+                for pty in &sig.param_tys {
+                    bytes = bytes.saturating_add(pty.heap_bytes());
+                }
+            }
+            bytes = bytes
+                .saturating_add(slice_cap_bytes::<ValueId>(fd.params.capacity()))
+                .saturating_add(slice_cap_bytes::<ValueId>(fd.frame_init_consts.capacity()))
+                .saturating_add(slice_cap_bytes::<BlockId>(fd.blocks.capacity()))
+                .saturating_add(slice_cap_bytes::<crate::function::TryRegion>(
+                    fd.try_regions.capacity(),
+                ))
+                .saturating_add(annotations_heap_bytes(
+                    &fd.annotations,
+                    fd.annotations.capacity(),
+                ));
+            for tr in &fd.try_regions {
+                bytes = bytes
+                    .saturating_add(slice_cap_bytes::<BlockId>(tr.protected.capacity()))
+                    .saturating_add(slice_cap_bytes::<crate::function::Catch>(
+                        tr.catches.capacity(),
+                    ));
+            }
+            if let Some(dbg) = &fd.debug {
+                if let Some(sc) = &dbg.source_code {
+                    let key = (sc.as_ptr() as usize, sc.len());
+                    let is_new = if first_source.is_none() {
+                        first_source = Some(key);
+                        true
+                    } else if first_source == Some(key) {
+                        false
+                    } else {
+                        extra_sources
+                            .get_or_insert_with(Default::default)
+                            .insert(key)
+                    };
+                    if is_new {
+                        let arc_str_bytes = (std::mem::size_of::<usize>() as u64)
+                            .saturating_mul(2)
+                            .saturating_add(sc.len() as u64);
+                        bytes = bytes.saturating_add(arc_str_bytes);
+                    }
+                }
+                bytes = bytes
+                    .saturating_add(slice_cap_bytes::<crate::function::LineEntry>(
+                        dbg.line_table.capacity(),
+                    ))
+                    .saturating_add(slice_cap_bytes::<crate::function::ColumnEntry>(
+                        dbg.column_table.capacity(),
+                    ))
+                    .saturating_add(slice_cap_bytes::<crate::function::LocalName>(
+                        dbg.local_names.capacity(),
+                    ))
+                    .saturating_add(slice_cap_bytes::<Sym>(dbg.param_names.capacity()));
+                for ln in &dbg.local_names {
+                    if let Some(ty) = &ln.ty {
+                        bytes = bytes.saturating_add(ty.heap_bytes());
+                    }
+                }
+            }
+        }
+
+        for blk in &self.blocks {
+            bytes = bytes
+                .saturating_add(slice_cap_bytes::<InstId>(blk.insts.capacity()))
+                .saturating_add(slice_cap_bytes::<crate::function::Edge>(
+                    blk.preds.capacity(),
+                ));
+        }
+
+        for inst in &self.insts {
+            bytes = bytes.saturating_add(inst.op.heap_bytes());
+        }
+
+        for val in &self.values {
+            bytes = bytes.saturating_add(val.ty.heap_bytes());
+        }
+
+        bytes
+    }
+}
+
+#[inline]
+const fn slice_cap_bytes<T>(cap: usize) -> u64 {
+    (cap as u64).saturating_mul(std::mem::size_of::<T>() as u64)
+}
+
+#[inline]
+fn annotations_heap_bytes(anns: &[Annotation], cap: usize) -> u64 {
+    let mut bytes = slice_cap_bytes::<Annotation>(cap);
+    for ann in anns {
+        bytes = bytes.saturating_add(slice_cap_bytes::<(Sym, AnnValue)>(ann.elements.capacity()));
+    }
+    bytes
 }
 
 #[cfg(test)]
@@ -853,5 +1012,213 @@ mod tests {
         fld.modifiers |= Modifiers::EXTERNAL | Modifiers::SYNTHETIC;
         assert!(fld.is_external());
         assert!(fld.is_synthetic());
+    }
+
+    #[test]
+    fn approx_heap_bytes_grows_monotonically_and_deduplicates_shared_source_code() {
+        use std::sync::Arc;
+
+        use crate::build::FuncBuilder;
+        use crate::consts::Const;
+        use crate::frame::FrameAbi;
+        use crate::function::{Catch, DebugData, LineEntry, LocalName, TryRegion};
+        use crate::op::{
+            CallKind, Capture, DefineClassData, EnvBase, MemberAttrs, Op, PhiInput, SwitchCase,
+            SwitchData,
+        };
+        use crate::ty::DynPrim;
+
+        let mut module = Module::new();
+        let m0 = module.approx_heap_bytes();
+        assert!(m0 > std::mem::size_of::<Module>() as u64);
+
+        // 1. Symbols & constants.
+        for i in 0..24u32 {
+            let s = module.sym.intern(&format!("sym_{i}"));
+            let _ = module.consts.intern(Const::String(s));
+        }
+        let m_sym_const = module.approx_heap_bytes();
+        assert!(m_sym_const > m0);
+
+        let c_arr = module
+            .consts
+            .push_array([ConstId::new(0), ConstId::new(1), ConstId::new(2)]);
+        let m_arr = module.approx_heap_bytes();
+        assert!(m_arr > m_sym_const);
+
+        // 2. Classes (interfaces, fields with Ty::Union + annotations, methods) & module records.
+        let cls_sym = module.sym.intern("LPkg/Service;");
+        let mut cls = ClassData::new(cls_sym, cls_sym);
+        cls.interfaces.push(ClassId::new(0));
+        cls.annotations.push(Annotation {
+            class: ClassId::new(0),
+            elements: vec![(cls_sym, AnnValue::Const(c_arr))],
+        });
+        cls.fields.push(FieldData {
+            name: cls_sym,
+            ty: Ty::union([Ty::DynPrim(DynPrim::Number), Ty::DynPrim(DynPrim::String)]),
+            modifiers: Modifiers::PUBLIC,
+            initial_value: Some(ConstId::new(0)),
+            annotations: vec![Annotation {
+                class: ClassId::new(0),
+                elements: vec![(cls_sym, AnnValue::Name(cls_sym))],
+            }],
+        });
+        module.classes.push(cls);
+        let m_cls = module.approx_heap_bytes();
+        assert!(m_cls > m_arr);
+
+        let _ = module.add_module_record(ModuleRecord {
+            name: cls_sym,
+            owner_class: Some(ClassId::new(0)),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule {
+                imports: vec![ImportDecl::Namespace {
+                    local_name: cls_sym,
+                    module_request: cls_sym,
+                }],
+                exports: vec![ExportDecl::Star {
+                    module_request: cls_sym,
+                }],
+                module_requests: vec![ModuleRequest {
+                    specifier: cls_sym,
+                    lazy: false,
+                }],
+            }),
+        });
+        let m_rec = module.approx_heap_bytes();
+        assert!(m_rec > m_cls);
+
+        // 3. Functions, blocks, values (with Ty::Union), and heap-owning Op variants.
+        let union_ty = Ty::union([Ty::DynPrim(DynPrim::Bool), Ty::DynPrim(DynPrim::Object)]);
+        let fn_a_name = module.sym.intern("alpha");
+        let mut b = FuncBuilder::new(
+            &mut module,
+            fn_a_name,
+            FunctionKind::Function,
+            Dialect::DynamicEcma,
+            FrameAbi::DYNAMIC_DEFAULT,
+            &[Ty::Any, Ty::Any, Ty::Any, union_ty.clone(), Ty::Any],
+        );
+        let p0 = b.param(3).expect("formal 0");
+        let p1 = b.param(4).expect("formal 1");
+        let arm_a = b.new_block();
+        let arm_b = b.new_block();
+        let join = b.new_block();
+        b.emit_void(Op::Switch(Box::new(SwitchData {
+            discriminant: p0,
+            cases: vec![SwitchCase::new(ConstId::new(0), arm_a)],
+            default_dest: arm_b,
+        })));
+
+        b.switch_to_block(arm_a);
+        let call_res = b.emit_val(
+            Op::Call {
+                callee: p0,
+                this: None,
+                args: vec![p0, p1],
+                kind: CallKind::Dynamic,
+            },
+            union_ty.clone(),
+        );
+        b.emit_void(Op::Branch { dest: join });
+
+        b.switch_to_block(arm_b);
+        let def_fn = b.emit_val(
+            Op::DefineFunc {
+                body: FuncId::new(0),
+                env: EnvBase::Current,
+                captures: vec![Capture::new(fn_a_name, p1)],
+                length: 2,
+            },
+            Ty::Any,
+        );
+        let _def_cls = b.emit_val(
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: FuncId::new(0),
+                heritage: None,
+                members: c_arr,
+                member_attrs: vec![MemberAttrs {
+                    is_static: false,
+                    kind: FunctionKind::Function,
+                }],
+                count: 0,
+            })),
+            Ty::Any,
+        );
+        let _static_call = b.emit_val(
+            Op::CallStatic {
+                callee: FuncId::new(0),
+                args: Box::new([p0, def_fn]),
+            },
+            Ty::Any,
+        );
+        b.emit_void(Op::Branch { dest: join });
+
+        b.switch_to_block(join);
+        let merged = b.emit_val(
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(arm_a, call_res),
+                    PhiInput::normal(arm_b, def_fn),
+                ],
+            },
+            union_ty.clone(),
+        );
+        b.ret(Some(merged));
+        let fid0 = b.finish();
+        let m_fn0 = module.approx_heap_bytes();
+        assert!(m_fn0 > m_rec);
+
+        // 4. Function metadata: Signature, TryRegion, DebugData + shared Arc<str> deduplication.
+        let shared_src: Arc<str> = Arc::from("x".repeat(4096));
+        {
+            let fd0 = module.func_mut(fid0).expect("fid0");
+            fd0.sig = Some(Signature {
+                return_ty: Some(union_ty.clone()),
+                param_tys: vec![union_ty.clone()],
+            });
+            fd0.try_regions.push(TryRegion {
+                protected: vec![arm_a],
+                catches: vec![Catch {
+                    handler: arm_b,
+                    exception: p0,
+                    type_class: None,
+                }],
+            });
+            fd0.debug = Some(DebugData {
+                source_file: Some(fn_a_name),
+                source_code: Some(Arc::clone(&shared_src)),
+                line_table: vec![LineEntry {
+                    inst: InstId::new(0),
+                    line: 1,
+                }],
+                column_table: Vec::new(),
+                local_names: vec![LocalName {
+                    name: fn_a_name,
+                    ty: Some(union_ty),
+                    scope: None,
+                }],
+                param_names: vec![fn_a_name],
+                scope_names: None,
+            });
+        }
+        let m_dbg0 = module.approx_heap_bytes();
+        assert!(m_dbg0 >= m_fn0 + 4096);
+
+        // Second function sharing the exact same `Arc<str>` must not double-count the 4096B text.
+        let fn_b_name = module.sym.intern("beta");
+        let mut fd1 = FunctionData::new(ClassId::new(0), fn_b_name, FunctionKind::Function);
+        fd1.debug = Some(DebugData {
+            source_code: Some(Arc::clone(&shared_src)),
+            ..DebugData::default()
+        });
+        module.functions.push(fd1);
+        let m_dbg1 = module.approx_heap_bytes();
+        assert!(m_dbg1 >= m_dbg0);
+        assert!(
+            m_dbg1 - m_dbg0 < 4096,
+            "shared Arc<str> source_code must be counted once across functions"
+        );
     }
 }

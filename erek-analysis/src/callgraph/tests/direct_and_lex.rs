@@ -419,3 +419,59 @@ fn capped_trace_chain_marks_resolution_incomplete() {
         "budget-cut trace must never report resolution_complete == true"
     );
 }
+
+#[test]
+fn approx_heap_bytes_is_zero_when_empty_and_grows_with_sites_and_callers() {
+    assert_eq!(CallGraph::default().approx_heap_bytes(), 0);
+
+    let mut m = mk_module();
+    let target = add_func_named(&mut m, "target");
+    {
+        let b = entry_of(&m, target);
+        emit_void(&mut m, b, Op::Return { value: None });
+    }
+    let caller = add_func_named(&mut m, "caller");
+    let b_caller = entry_of(&m, caller);
+    let callee = load_method_ref(&mut m, b_caller, target);
+    push_inst(
+        &mut m,
+        b_caller,
+        Op::Call {
+            callee,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::Direct,
+        },
+    );
+    emit_void(&mut m, b_caller, Op::Return { value: None });
+
+    let cg1 = CallGraph::build(&m);
+    let bytes1 = cg1.approx_heap_bytes();
+    assert!(bytes1 > 0);
+
+    let caller2 = add_func_named(&mut m, "caller2");
+    let b_caller2 = entry_of(&m, caller2);
+    let ext_sym = intern(&mut m, "extFn");
+    let unk = emit(
+        &mut m,
+        b_caller2,
+        Op::TryGetGlobal {
+            name: ext_sym,
+            default: None,
+        },
+    );
+    push_inst(
+        &mut m,
+        b_caller2,
+        Op::Call {
+            callee: unk,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, b_caller2, Op::Return { value: None });
+
+    let cg2 = CallGraph::build(&m);
+    assert!(cg2.approx_heap_bytes() > bytes1);
+}

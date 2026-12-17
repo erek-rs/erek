@@ -1,5 +1,5 @@
 //! `erek analyze` — structural & pointer analysis report over lifted SSA IR,
-//! delegating computation to [`erek::pipeline::analyze`] (`ADR-27`, `#125`).
+//! delegating computation to [`erek::pipeline::analyze`] (`ADR-27`, `#125`, `#148`).
 
 pub use erek::pipeline::analyze::{
     AnalyzeOptions, AnalyzeReport, CallSiteReport, CallTarget, CallgraphReport, DomNode,
@@ -11,19 +11,7 @@ use crate::{CliError, ExecContext, StderrObserver};
 
 /// Decode, lift, and analyze one module.
 pub fn report(module: &InputModule, opts: AnalyzeOptions) -> Result<AnalyzeReport, CliError> {
-    report_with_name_cache(module, opts, None)
-}
-
-/// Decode, lift, and analyze one module with optional OpenHarmony `arkguard`
-/// [`erek::NameCache`] function-name symbolication.
-pub fn report_with_name_cache(
-    module: &InputModule,
-    opts: AnalyzeOptions,
-    name_cache: Option<&erek::NameCache>,
-) -> Result<AnalyzeReport, CliError> {
-    Ok(erek::pipeline::analyze::report_with_name_cache(
-        module, opts, name_cache,
-    )?)
+    Ok(erek::pipeline::analyze::report(module, opts)?)
 }
 
 /// Owned twin of [`report`] forwarding forensic warnings and optional phase
@@ -33,24 +21,12 @@ pub fn report_owned(
     opts: AnalyzeOptions,
     ctx: ExecContext,
 ) -> Result<AnalyzeReport, CliError> {
-    report_owned_with_name_cache(module, opts, None, ctx)
-}
-
-/// Owned twin of [`report_with_name_cache`] forwarding forensic warnings and
-/// optional phase timings through [`ExecContext`].
-pub fn report_owned_with_name_cache(
-    module: InputModule,
-    opts: AnalyzeOptions,
-    name_cache: Option<&erek::NameCache>,
-    ctx: ExecContext,
-) -> Result<AnalyzeReport, CliError> {
     let mut obs = StderrObserver {
         timings: ctx.timings,
     };
-    Ok(erek::pipeline::analyze::report_owned_with_name_cache(
+    Ok(erek::pipeline::analyze::report_owned(
         module,
         opts,
-        name_cache,
         ctx.exec_options(),
         &mut obs,
     )?)

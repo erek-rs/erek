@@ -175,6 +175,7 @@ dependencies = [
  "erek-taint",
  "rayon",
  "serde",
+ "serde_json",
  "thiserror",
  "toml",
 ]

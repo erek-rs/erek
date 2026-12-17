@@ -85,9 +85,10 @@ fn static_hybrid_hap_taint_gate() {
             name: rec.sink.clone(),
         });
 
-        let rep1 = taint::report_linked(&modules, &cfg)
+        let taint_opts = taint::TaintOptions::new(cfg);
+        let rep1 = taint::report_linked(&modules, &taint_opts)
             .unwrap_or_else(|e| panic!("{}: report_linked failed: {e}", rec.id));
-        let rep2 = taint::report_linked(&modules, &cfg)
+        let rep2 = taint::report_linked(&modules, &taint_opts)
             .unwrap_or_else(|e| panic!("{}: report_linked (repeat) failed: {e}", rec.id));
         assert_eq!(
             rep1, rep2,

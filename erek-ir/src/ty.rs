@@ -117,6 +117,35 @@ impl Ty {
             _ => Ty::Union(flat.into_boxed_slice()),
         }
     }
+
+    /// Heap bytes owned by boxed [`Ty::Union`] member slices, computed
+    /// iteratively without recursion using 32-bit-safe saturating `u64`
+    /// arithmetic.
+    #[inline]
+    #[must_use]
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        let Ty::Union(root) = self else {
+            return 0;
+        };
+        let mut bytes = (root.len() as u64).saturating_mul(std::mem::size_of::<Ty>() as u64);
+        if !root.iter().any(|t| matches!(t, Ty::Union(_))) {
+            return bytes;
+        }
+        let mut stack: Vec<&[Ty]> = vec![root];
+        while let Some(slice) = stack.pop() {
+            for item in slice {
+                if let Ty::Union(sub) = item {
+                    bytes = bytes.saturating_add(
+                        (sub.len() as u64).saturating_mul(std::mem::size_of::<Ty>() as u64),
+                    );
+                    if !sub.is_empty() {
+                        stack.push(sub);
+                    }
+                }
+            }
+        }
+        bytes
+    }
 }
 
 impl Drop for Ty {
