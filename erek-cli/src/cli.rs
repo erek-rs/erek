@@ -21,12 +21,12 @@ use clap::{Args, Parser, Subcommand};
 #[command(
     name = "erek",
     version,
-    about = "ArkCompiler (.abc) and Meta Hermes / React Native (.hbc) toolkit: extract / info / dis / asm / decompile / rewrite / analyze / taint",
+    about = "ArkCompiler (.abc) and Meta Hermes / React Native (.hbc) toolkit: extract / info / dis / asm / decompile / rewrite / analyze / taint / mcp",
     long_about = "ArkCompiler (.abc) and Meta Hermes / React Native (.hbc) bytecode toolkit.\n\nEvery command that takes bytecode accepts bare .abc/.hbc files (including\n.bundle/.jsbundle/.js Hermes bundles) and multi-platform containers\n(.hap/.hsp/.app/.hqf/.apk/.aab/.ipa); the input kind is sniffed by magic bytes.\nMulti-module containers require --module <name> or --all."
 )]
 pub struct Cli {
     /// Best-effort forensic decode mode for packed or partially corrupted .abc/.hbc
-    /// inputs (supported on read-only commands: dis, decompile, analyze, taint).
+    /// inputs (supported on read-only commands: dis, decompile, analyze, taint, mcp).
     #[arg(long, global = true)]
     pub forensic: bool,
 
@@ -63,6 +63,8 @@ pub enum Command {
     Analyze(AnalyzeArgs),
     /// Taint analysis driven by a built-in preset and/or TOML config file.
     Taint(TaintArgs),
+    /// Start the bounded-memory JSON-RPC 2.0 MCP server over stdio (`erek::session::Session`).
+    Mcp(McpArgs),
 }
 
 /// Module-selection flags shared by commands that consume bytecode.
@@ -297,6 +299,18 @@ pub struct DecompileArgs {
     /// Module selection for multi-module containers.
     #[command(flatten)]
     pub select: SelectArgs,
+}
+
+/// `erek mcp [--soft-memory-budget-bytes <BYTES>] [--max-concurrent-jobs <N>]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Args)]
+pub struct McpArgs {
+    /// Soft resident + scratch memory ceiling in bytes for the interactive session
+    /// (defaults to 22 GiB on 64-bit targets, 1,536 MiB on 32-bit targets).
+    #[arg(long = "soft-memory-budget-bytes", value_name = "BYTES")]
+    pub soft_memory_budget_bytes: Option<u64>,
+    /// Maximum simultaneously running background taint jobs (defaults to 4; must be >= 1).
+    #[arg(long = "max-concurrent-jobs", value_name = "N")]
+    pub max_concurrent_jobs: Option<usize>,
 }
 
 #[cfg(test)]
@@ -824,5 +838,42 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    // ---- mcp ----
+
+    #[test]
+    fn mcp_minimal_and_budget_flags() {
+        let minimal = parse(&["erek", "mcp"]).unwrap();
+        let Command::Mcp(a) = minimal.command else {
+            panic!("expected mcp");
+        };
+        assert_eq!(a.soft_memory_budget_bytes, None);
+        assert_eq!(a.max_concurrent_jobs, None);
+        assert_eq!(minimal.jobs, None);
+        assert!(!minimal.forensic);
+
+        let full = parse(&[
+            "erek",
+            "-j",
+            "2",
+            "--forensic",
+            "mcp",
+            "--soft-memory-budget-bytes",
+            "1073741824",
+            "--max-concurrent-jobs",
+            "3",
+        ])
+        .unwrap();
+        assert_eq!(full.jobs, Some(2));
+        assert!(full.forensic);
+        let Command::Mcp(a) = full.command else {
+            panic!("expected mcp");
+        };
+        assert_eq!(a.soft_memory_budget_bytes, Some(1_073_741_824));
+        assert_eq!(a.max_concurrent_jobs, Some(3));
+
+        assert!(parse(&["erek", "mcp", "--soft-memory-budget-bytes", "bad"]).is_err());
+        assert!(parse(&["erek", "mcp", "--max-concurrent-jobs", "bad"]).is_err());
     }
 }

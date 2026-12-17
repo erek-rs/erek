@@ -45,9 +45,10 @@ mod jobs;
 mod query;
 mod snapshot;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
 use crate::error::{ErekError, ErrorCode, ErrorStage, Result};
 use crate::input::{self, InputModule, ModuleSelection};
@@ -162,11 +163,34 @@ impl OpenOptions {
     }
 }
 
+const MAX_RENDER_CACHE_ENTRIES_PER_SNAPSHOT: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenderCacheTarget {
+    Document(DocumentRef),
+    Function(FuncRef),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RenderCacheKey {
+    target: RenderCacheTarget,
+    effective_overlay_epoch: u64,
+    opts: SessionDecompileOptions,
+}
+
+#[derive(Debug)]
+struct CachedRender {
+    key: RenderCacheKey,
+    doc: Arc<RenderedDocument>,
+    _reservation: MemoryReservation,
+}
+
 #[derive(Debug)]
 struct SnapshotSlot {
     snapshot: Arc<Snapshot>,
     overlay: Arc<DisplayOverlaySet>,
     next_overlay_epoch: u64,
+    render_cache: VecDeque<CachedRender>,
 }
 
 #[derive(Debug)]
@@ -177,6 +201,14 @@ struct SessionRegistry {
     snapshots: BTreeMap<SnapshotId, SnapshotSlot>,
     scans: BTreeMap<ScanId, Arc<ScanRecord>>,
     jobs: BTreeMap<JobId, Arc<JobEntry>>,
+}
+
+enum RenderLookup {
+    Hit(Arc<RenderedDocument>),
+    Miss {
+        snap: Arc<Snapshot>,
+        overlay: Arc<DisplayOverlaySet>,
+    },
 }
 
 #[derive(Debug)]
@@ -241,6 +273,134 @@ impl SessionInner {
             code,
             format!("job handle {id} is {}", handle_code_desc(code)),
         ))
+    }
+
+    fn reclaim_all_render_caches(&self) {
+        if self.admission.snapshot().reserved_bytes == 0 {
+            return;
+        }
+        let evicted = {
+            let mut reg = lock_registry(&self.registry);
+            let mut out = Vec::new();
+            for slot in reg.snapshots.values_mut() {
+                out.extend(slot.render_cache.drain(..));
+            }
+            out
+        };
+        drop(evicted);
+    }
+
+    fn lookup_cached_render(
+        &self,
+        snapshot: SnapshotId,
+        target: RenderCacheTarget,
+        opts: SessionDecompileOptions,
+    ) -> Result<RenderLookup> {
+        let mut reg = lock_registry(&self.registry);
+        let Some(slot) = reg.snapshots.get_mut(&snapshot) else {
+            let code = reg.snapshot_seq.classify_absent(snapshot.raw());
+            return Err(ErekError::new(
+                ErrorStage::Session,
+                code,
+                format!("snapshot handle {snapshot} is {}", handle_code_desc(code)),
+            ));
+        };
+        let snap = Arc::clone(&slot.snapshot);
+        let overlay = Arc::clone(&slot.overlay);
+        let effective_epoch = if opts.use_display_overlay {
+            overlay.epoch
+        } else {
+            0
+        };
+        let key = RenderCacheKey {
+            target,
+            effective_overlay_epoch: effective_epoch,
+            opts,
+        };
+        if let Some(pos) = slot.render_cache.iter().position(|e| e.key == key)
+            && let Some(hit) = slot.render_cache.remove(pos)
+        {
+            let doc = Arc::clone(&hit.doc);
+            slot.render_cache.push_back(hit);
+            return Ok(RenderLookup::Hit(doc));
+        }
+        Ok(RenderLookup::Miss { snap, overlay })
+    }
+
+    fn store_cached_render(
+        &self,
+        snapshot: SnapshotId,
+        key: RenderCacheKey,
+        doc: &Arc<RenderedDocument>,
+    ) {
+        let bytes = doc.approx_heap_bytes().max(1);
+        let max_single_cache = (self.config.soft_memory_budget_bytes / 4).max(1);
+        if bytes > max_single_cache {
+            return;
+        }
+        {
+            let reg = lock_registry(&self.registry);
+            let Some(slot) = reg.snapshots.get(&snapshot) else {
+                return;
+            };
+            if (key.opts.use_display_overlay && slot.overlay.epoch != key.effective_overlay_epoch)
+                || slot.render_cache.iter().any(|e| e.key == key)
+            {
+                return;
+            }
+        }
+
+        let reservation = match self.admission.try_reserve(
+            bytes,
+            ErrorStage::Decompile,
+            "rendered_document_cache",
+        ) {
+            Ok(res) => res,
+            Err(_) => {
+                let evicted_old = {
+                    let mut reg = lock_registry(&self.registry);
+                    reg.snapshots
+                        .get_mut(&snapshot)
+                        .and_then(|slot| slot.render_cache.pop_front())
+                };
+                if evicted_old.is_none() {
+                    return;
+                }
+                drop(evicted_old);
+                let Ok(res) = self.admission.try_reserve(
+                    bytes,
+                    ErrorStage::Decompile,
+                    "rendered_document_cache",
+                ) else {
+                    return;
+                };
+                res
+            }
+        };
+
+        let mut drop_guard = None;
+        {
+            let mut reg = lock_registry(&self.registry);
+            if let Some(slot) = reg.snapshots.get_mut(&snapshot) {
+                let stale_epoch = key.opts.use_display_overlay
+                    && slot.overlay.epoch != key.effective_overlay_epoch;
+                if stale_epoch || slot.render_cache.iter().any(|e| e.key == key) {
+                    drop_guard = Some(reservation);
+                } else {
+                    if slot.render_cache.len() >= MAX_RENDER_CACHE_ENTRIES_PER_SNAPSHOT {
+                        drop_guard = slot.render_cache.pop_front().map(|e| e._reservation);
+                    }
+                    slot.render_cache.push_back(CachedRender {
+                        key,
+                        doc: Arc::clone(doc),
+                        _reservation: reservation,
+                    });
+                }
+            } else {
+                drop_guard = Some(reservation);
+            }
+        }
+        drop(drop_guard);
     }
 }
 
@@ -362,6 +522,7 @@ impl Session {
                 .with_source(e)
             })?
             .len();
+        self.inner.reclaim_all_render_caches();
         let raw_guard = self.inner.admission.try_reserve(
             file_len.max(1),
             ErrorStage::Session,
@@ -392,6 +553,7 @@ impl Session {
                 "jobs must be at least 1",
             ));
         }
+        self.inner.reclaim_all_render_caches();
         let raw_guard = self.inner.admission.try_reserve(
             (bytes.len() as u64).max(1),
             ErrorStage::Session,
@@ -469,6 +631,7 @@ impl Session {
                     snapshot: Arc::clone(&snap),
                     overlay: Arc::clone(&overlay),
                     next_overlay_epoch: next_epoch,
+                    render_cache: VecDeque::new(),
                 },
             );
             snap
@@ -525,13 +688,14 @@ impl Session {
             (Arc::clone(&slot.snapshot), ep)
         };
 
+        self.inner.reclaim_all_render_caches();
         let admission = self.inner.admission.clone();
         let snap_for_build = Arc::clone(&snap);
         let new_overlay = self.inner.install_in_pool(move || {
             DisplayOverlaySet::build(epoch, &snap_for_build.modules, name_cache, &admission)
         })?;
 
-        let old_overlay = {
+        let (old_overlay, stale_renders) = {
             let mut reg = lock_registry(&self.inner.registry);
             let Some(slot) = reg.snapshots.get_mut(&snapshot) else {
                 return Err(ErekError::new(
@@ -541,15 +705,31 @@ impl Session {
                 ));
             };
             if new_overlay.epoch >= slot.overlay.epoch {
-                Some(std::mem::replace(
-                    &mut slot.overlay,
-                    Arc::clone(&new_overlay),
-                ))
+                let mut evicted = Vec::new();
+                let mut idx = 0usize;
+                while idx < slot.render_cache.len() {
+                    let drop_it = slot.render_cache[idx].key.opts.use_display_overlay
+                        && slot.render_cache[idx].key.effective_overlay_epoch != new_overlay.epoch;
+                    if drop_it {
+                        if let Some(removed) = slot.render_cache.remove(idx) {
+                            evicted.push(removed);
+                        }
+                    } else {
+                        idx += 1;
+                    }
+                }
+                (
+                    Some(std::mem::replace(
+                        &mut slot.overlay,
+                        Arc::clone(&new_overlay),
+                    )),
+                    evicted,
+                )
             } else {
-                None
+                (None, Vec::new())
             }
         };
-        drop(old_overlay);
+        drop((old_overlay, stale_renders));
         let (_, current_overlay) = self.inner.lookup_snapshot(snapshot)?;
         Ok(build_snapshot_summary(&snap, &current_overlay))
     }
@@ -575,6 +755,7 @@ impl Session {
                 "--name-cache semantic restoration requires at least one OpenHarmony .abc module",
             ));
         }
+        self.inner.reclaim_all_render_caches();
         let admission = self.inner.admission.clone();
         let base_clone = Arc::clone(&base);
         let (derived_modules, base_overlay) = self.inner.install_in_pool(|| {
@@ -609,6 +790,7 @@ impl Session {
                     snapshot: Arc::clone(&snap),
                     overlay: Arc::clone(&base_overlay),
                     next_overlay_epoch: 1,
+                    render_cache: VecDeque::new(),
                 },
             );
             snap
@@ -646,16 +828,46 @@ impl Session {
     }
 
     /// Decompile a virtual [`DocumentRef`] (whole-module or `--split-modules`
-    /// entry) on demand with 3-way [`ScopedAnchor`]s (`erek_decompile`).
+    /// entry) on demand with 3-way [`ScopedAnchor`]s (`erek_decompile`), using
+    /// an admission-bounded per-snapshot LRU cache so multi-page windowing and
+    /// selection lookups reuse the rendered document in `O(1)`.
     pub fn decompile_document(
         &self,
         document: DocumentRef,
         opts: &SessionDecompileOptions,
     ) -> Result<RenderedDocument> {
-        let (snap, overlay) = self.inner.lookup_snapshot(document.snapshot)?;
+        let arc = self.decompile_document_arc(document, opts)?;
+        Ok(Arc::unwrap_or_clone(arc))
+    }
+
+    /// Shared-ownership [`Arc<RenderedDocument>`] twin of [`Self::decompile_document`],
+    /// avoiding full-document clones across paginated `erek_decompile` windows.
+    pub fn decompile_document_arc(
+        &self,
+        document: DocumentRef,
+        opts: &SessionDecompileOptions,
+    ) -> Result<Arc<RenderedDocument>> {
         let opts_copy = *opts;
-        self.inner
-            .install_in_pool(move || render_document(&snap, document, &overlay, &opts_copy))
+        let target = RenderCacheTarget::Document(document);
+        let (snap, overlay) =
+            match self
+                .inner
+                .lookup_cached_render(document.snapshot, target, opts_copy)?
+            {
+                RenderLookup::Hit(hit) => return Ok(hit),
+                RenderLookup::Miss { snap, overlay } => (snap, overlay),
+            };
+        let rendered = self
+            .inner
+            .install_in_pool(move || render_document(&snap, document, &overlay, &opts_copy))?;
+        let key = RenderCacheKey {
+            target,
+            effective_overlay_epoch: rendered.overlay_epoch,
+            opts: opts_copy,
+        };
+        let arc = Arc::new(rendered);
+        self.inner.store_cached_render(document.snapshot, key, &arc);
+        Ok(arc)
     }
 
     /// Decompile a single [`FuncRef`] (and its transitive inline closures) on
@@ -665,10 +877,38 @@ impl Session {
         func: FuncRef,
         opts: &SessionDecompileOptions,
     ) -> Result<RenderedDocument> {
-        let (snap, overlay) = self.inner.lookup_snapshot(func.snapshot)?;
+        let arc = self.decompile_function_arc(func, opts)?;
+        Ok(Arc::unwrap_or_clone(arc))
+    }
+
+    /// Shared-ownership [`Arc<RenderedDocument>`] twin of [`Self::decompile_function`],
+    /// avoiding full-document clones across paginated `erek_decompile` windows.
+    pub fn decompile_function_arc(
+        &self,
+        func: FuncRef,
+        opts: &SessionDecompileOptions,
+    ) -> Result<Arc<RenderedDocument>> {
         let opts_copy = *opts;
-        self.inner
-            .install_in_pool(move || render_function(&snap, func, &overlay, &opts_copy))
+        let target = RenderCacheTarget::Function(func);
+        let (snap, overlay) =
+            match self
+                .inner
+                .lookup_cached_render(func.snapshot, target, opts_copy)?
+            {
+                RenderLookup::Hit(hit) => return Ok(hit),
+                RenderLookup::Miss { snap, overlay } => (snap, overlay),
+            };
+        let rendered = self
+            .inner
+            .install_in_pool(move || render_function(&snap, func, &overlay, &opts_copy))?;
+        let key = RenderCacheKey {
+            target,
+            effective_overlay_epoch: rendered.overlay_epoch,
+            opts: opts_copy,
+        };
+        let arc = Arc::new(rendered);
+        self.inner.store_cached_render(func.snapshot, key, &arc);
+        Ok(arc)
     }
 
     /// Inspect the structured SSA IR blocks, instructions, source locations,
@@ -691,6 +931,7 @@ impl Session {
     pub fn run_taint_scan(&self, req: TaintScanRequest) -> Result<TaintScanSummary> {
         let (snap, overlay) = self.inner.lookup_snapshot(req.snapshot)?;
         let cancel = req.config.cancel.clone().unwrap_or_default();
+        self.inner.reclaim_all_render_caches();
         let admission = self.inner.admission.clone();
         let pending = self.inner.install_in_pool(move || {
             execute_taint_scan(&snap, &overlay, &req, cancel, &admission)
@@ -754,6 +995,7 @@ impl Session {
                     let overlay = overlay;
                     let req = req;
                     let admission = inner.admission.clone();
+                    inner.reclaim_all_render_caches();
                     inner.install_in_pool(|| {
                         execute_taint_scan(&snap, &overlay, &req, worker_cancel, &admission)
                     })
@@ -823,6 +1065,17 @@ impl Session {
     pub fn wait_job(&self, job: JobId) -> Result<TaintScanSummary> {
         let entry = self.inner.lookup_job(job)?;
         entry.wait()
+    }
+
+    /// Wait up to `timeout` on a [`std::sync::Condvar`] for `job` to reach a
+    /// terminal state, returning its current [`JobStatus`] (`Running` if
+    /// `timeout` elapsed before completion, or `Completed` / `Cancelled` /
+    /// `Failed` once finished).
+    ///
+    /// Callers must invoke `wait_job_timeout` from outside this session's worker pool.
+    pub fn wait_job_timeout(&self, job: JobId, timeout: Duration) -> Result<JobStatus> {
+        let entry = self.inner.lookup_job(job)?;
+        Ok(entry.wait_timeout(timeout))
     }
 
     /// Remove a finished (`Completed`, `Cancelled`, or `Failed`) job entry from

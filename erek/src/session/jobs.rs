@@ -335,7 +335,11 @@ impl JobEntry {
 
     pub(crate) fn status(&self) -> JobStatus {
         let guard = lock_job_state(&self.state);
-        match &*guard {
+        self.project_status(&guard)
+    }
+
+    fn project_status(&self, state: &JobTerminalState) -> JobStatus {
+        match state {
             JobTerminalState::Running => JobStatus::Running {
                 job: self.id,
                 snapshot: self.snapshot,
@@ -386,6 +390,32 @@ impl JobEntry {
                 "job wait exited while still marked Running",
             )),
         }
+    }
+
+    pub(crate) fn wait_timeout(&self, timeout: std::time::Duration) -> JobStatus {
+        let mut guard = lock_job_state(&self.state);
+        if !matches!(*guard, JobTerminalState::Running) || timeout.is_zero() {
+            return self.project_status(&guard);
+        }
+        let start = std::time::Instant::now();
+        while matches!(*guard, JobTerminalState::Running) {
+            let elapsed = start.elapsed();
+            let Some(remaining) = timeout.checked_sub(elapsed) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_guard, wait_res) = self
+                .condvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next_guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        self.project_status(&guard)
     }
 }
 

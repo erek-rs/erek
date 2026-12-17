@@ -701,6 +701,21 @@ impl RenderedDocument {
         &self.line_index
     }
 
+    /// Approximate retained heap byte footprint of this [`RenderedDocument`]
+    /// (`text`, `anchors`, `rel_path`, and [`LineColIndex`] line metadata).
+    #[must_use]
+    pub fn approx_heap_bytes(&self) -> u64 {
+        let text_bytes = self.text.capacity() as u64;
+        let anchor_bytes = (self.anchors.capacity() as u64)
+            .saturating_mul(std::mem::size_of::<ScopedAnchor>() as u64);
+        let rel_bytes = self.rel_path.as_ref().map_or(0, |s| s.capacity() as u64);
+        let line_bytes = (self.line_index.line_count() as u64).saturating_mul(12);
+        text_bytes
+            .saturating_add(anchor_bytes)
+            .saturating_add(rel_bytes)
+            .saturating_add(line_bytes)
+    }
+
     /// Resolve a 5-way [`SelectionQuery`] (`Utf8Offset`, `Utf16LineCol`,
     /// `Function`, `Instruction`, or `BytecodePc`) across UTF-8/UTF-16 source
     /// coordinates, scoped IR handles, and bytecode PC spans.

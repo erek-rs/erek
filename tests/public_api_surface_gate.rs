@@ -232,6 +232,7 @@ const CRATE_SPECS: &[CrateSurfaceSpec] = &[
             "hbc_bridge",
             "info",
             "input",
+            "mcp",
             "rewrite",
             "taint",
             "taint_config",

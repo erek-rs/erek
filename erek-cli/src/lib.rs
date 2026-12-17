@@ -26,10 +26,12 @@
 //! 2. **Global Execution Flags (`#49`, `#84`)**:
 //!    - `-j` / `--jobs <N>` configures a host-owned `rayon::ThreadPool` (`8 MiB`
 //!      worker stacks via [`erek::PoolConfig`]); `--timings` emits phase
-//!      wall-clock durations strictly to `stderr`; `--forensic` enables
-//!      best-effort `DecodeMode::Forensic` recovery on read-only inspection
-//!      subcommands (`dis`, `decompile`, `analyze`, `taint`), surfacing decode
-//!      diagnostics on `stderr`.
+//!      wall-clock durations strictly to `stderr` on one-shot commands (rejected
+//!      on `erek mcp`); `--forensic` enables best-effort `DecodeMode::Forensic`
+//!      recovery on read-only inspection subcommands (`dis`, `decompile`,
+//!      `analyze`, `taint`, `mcp`), surfacing decode diagnostics on `stderr`
+//!      (or silently inside `erek mcp`'s session snapshot summaries so `stdout`
+//!      stays 100% pure JSON-RPC frames).
 //! 3. **Multi-Module Disambiguation**:
 //!    - Single-module `.hap`/`.hsp`/`.hqf`/`.apk`/`.aab`/`.ipa` inputs run
 //!      directly without extra flags.
@@ -50,6 +52,7 @@
 //! | `erek rewrite` | `.abc` → `rewrite_lossless_owned` → `encode`; `.hbc` (`v84`–`v99`) → `lower_to_hbc_v99` (`v99` `.hbc`) | `-o <path>`, `--opt`, `--check`, `--module` / `--all` |
 //! | `erek analyze` | `decode` → `lift_{file,hbc}` → `[recover_metro_modules]` → `erek-analysis` | `--callgraph`, `--dominators`, `--pta` (Rung 2, exposes `root_sliced`), `--alias-rung`, `--pta-budget`, `--name-cache <path>`, `--forensic`, `--json`, `--module` / `--all` |
 //! | `erek taint` | `decode` → `lift_{file,hbc}` → `[merge_ir_modules / CompositePlatform::try_link_bridge_modules + PreparedModule]` → `try_run_taint_prepared` | `--preset {ohos\|rn\|rnoh}` or `--config <taint.toml>` (`any_param_from:N`), `--link-modules`, `--alias-rung`, `--pta-budget`, `--ifds-budget`, `--name-cache <path>`, `--forensic`, `--json`, `--module` / `--all` |
+//! | `erek mcp` | [`erek::session::Session`] over stdio JSON-RPC 2.0 (MCP `2024-11-05` / `2025-03-26` / `2025-06-18`) | `--soft-memory-budget-bytes <bytes>`, `--max-concurrent-jobs <N>`, `-j <N>`, `--forensic` (auto-detected newline-delimited & `Content-Length` dual framing; 10 bounded-item + bounded-byte paginated tools; 100% pure JSON-RPC `stdout`) |
 //!
 //! # 3. Exit Codes, Path Containment & Stream Discipline
 //!
@@ -95,6 +98,7 @@ pub mod extract;
 pub mod hbc_bridge;
 pub mod info;
 pub mod input;
+pub mod mcp;
 pub mod rewrite;
 pub mod taint;
 pub mod taint_config;
@@ -287,17 +291,49 @@ pub fn run(cli: cli::Cli) -> Result<(), CliError> {
     if cli.jobs == Some(0) {
         return Err(CliError::User("--jobs must be at least 1".to_string()));
     }
+    if cli.timings && matches!(cli.command, Command::Mcp(_)) {
+        return Err(CliError::User(
+            "--timings is not supported on `erek mcp`".to_string(),
+        ));
+    }
     if cli.forensic
         && !matches!(
             cli.command,
-            Command::Dis(_) | Command::Decompile(_) | Command::Analyze(_) | Command::Taint(_)
+            Command::Dis(_)
+                | Command::Decompile(_)
+                | Command::Analyze(_)
+                | Command::Taint(_)
+                | Command::Mcp(_)
         )
     {
         return Err(CliError::User(
-            "--forensic is only supported on read-only inspection commands (dis, decompile, analyze, taint)"
+            "--forensic is only supported on read-only inspection commands (dis, decompile, analyze, taint, mcp)"
                 .to_string(),
         ));
     }
+
+    enum OneShotCommand {
+        Extract(ExtractArgs),
+        Info(InfoArgs),
+        Dis(DisArgs),
+        Asm(cli::AsmArgs),
+        Decompile(DecompileArgs),
+        Rewrite(RewriteArgs),
+        Analyze(AnalyzeArgs),
+        Taint(TaintArgs),
+    }
+
+    let command = match cli.command {
+        Command::Mcp(args) => return mcp::run_stdio(&args, cli.jobs, cli.forensic),
+        Command::Extract(args) => OneShotCommand::Extract(args),
+        Command::Info(args) => OneShotCommand::Info(args),
+        Command::Dis(args) => OneShotCommand::Dis(args),
+        Command::Asm(args) => OneShotCommand::Asm(args),
+        Command::Decompile(args) => OneShotCommand::Decompile(args),
+        Command::Rewrite(args) => OneShotCommand::Rewrite(args),
+        Command::Analyze(args) => OneShotCommand::Analyze(args),
+        Command::Taint(args) => OneShotCommand::Taint(args),
+    };
 
     let ctx = ExecContext {
         forensic: cli.forensic,
@@ -305,12 +341,11 @@ pub fn run(cli: cli::Cli) -> Result<(), CliError> {
     };
     let pool = erek::PoolConfig::new().with_jobs(cli.jobs).build_pool()?;
 
-    let command = cli.command;
     pool.install(|| match command {
-        Command::Extract(args) => run_extract(&args, ctx),
-        Command::Info(args) => run_info(&args, ctx),
-        Command::Dis(args) => run_dis(&args, ctx),
-        Command::Asm(args) => {
+        OneShotCommand::Extract(args) => run_extract(&args, ctx),
+        OneShotCommand::Info(args) => run_info(&args, ctx),
+        OneShotCommand::Dis(args) => run_dis(&args, ctx),
+        OneShotCommand::Asm(args) => {
             let t0 = ctx.timings.then(Instant::now);
             let res = asm::run_asm(&args.input, args.output.as_ref(), args.version, args.check);
             if let Some(start) = t0 {
@@ -326,10 +361,10 @@ pub fn run(cli: cli::Cli) -> Result<(), CliError> {
             }
             res
         }
-        Command::Decompile(args) => run_decompile(&args, ctx),
-        Command::Rewrite(args) => run_rewrite(&args, ctx),
-        Command::Analyze(args) => run_analyze(&args, ctx),
-        Command::Taint(args) => run_taint(&args, ctx),
+        OneShotCommand::Decompile(args) => run_decompile(&args, ctx),
+        OneShotCommand::Rewrite(args) => run_rewrite(&args, ctx),
+        OneShotCommand::Analyze(args) => run_analyze(&args, ctx),
+        OneShotCommand::Taint(args) => run_taint(&args, ctx),
     })
 }
 
