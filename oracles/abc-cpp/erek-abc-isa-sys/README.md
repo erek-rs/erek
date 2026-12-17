@@ -1,13 +1,13 @@
 # erek-abc-isa-sys
 
-Low-level C99 FFI oracle bindings for the vendored C++17 ArkCompiler bytecode ISA (`24.0.0.0`), housed inside the excluded [`oracles/abc-cpp/`](../Cargo.toml) nested workspace (`ADR-25`, `#108`). Production workspace crates depend solely on pure-Rust [`erek-abc-isa`](../../../erek-abc-isa/README.md); `erek-abc-isa-sys` is linked exclusively by [`abc-cpp-oracle`](../abc-cpp-oracle/README.md) for C++ differential verification.
+Low-level C99 FFI oracle bindings for the vendored C++17 ArkCompiler bytecode ISA (`24.0.0.0`), housed inside the excluded [`oracles/abc-cpp/`](../Cargo.toml) nested workspace (`ADR-25`, `#108`). Production workspace crates depend solely on pure-Rust [`erek-abc`](../../../erek-abc/README.md); `erek-abc-isa-sys` is linked exclusively by [`abc-cpp-oracle`](../abc-cpp-oracle/README.md) for C++ differential verification.
 
 ## Purpose & Layering Contract
 
 `erek-abc-isa-sys` sits at the bottom of the workspace dependency graph with zero runtime Rust crate dependencies (`cc` at build time only). Its layering contract is strictly mechanical:
 
 - Expose the 34-function C99 `extern "C"` bridge (`isa_*`) over the vendored C++17 `BytecodeInst`, `BytecodeEmitter`, and `file_format_version` implementations.
-- Confine raw pointers and C++ interop to this crate so [`erek-abc-isa`](../erek-abc-isa/README.md) runs in 100% pure Safe Rust (`#![forbid(unsafe_code)]`) with zero C++ toolchain requirement in production builds while remaining exhaustively cross-checked against upstream C++ in `cargo test`.
+- Confine raw pointers and C++ interop to this crate so [`erek-abc`](../../../erek-abc/README.md) runs in 100% pure Safe Rust (`#![forbid(unsafe_code)]`) with zero C++ toolchain requirement in production builds while remaining exhaustively cross-checked against upstream C++ in `cargo test`.
 
 ## Architecture / Module Map
 
@@ -28,7 +28,7 @@ Low-level C99 FFI oracle bindings for the vendored C++17 ArkCompiler bytecode IS
 - **Pre-validated opcodes, null guards, zero FFI abort or unwind**: Under `-DNDEBUG`, upstream `Inst::GetFormat()` reaches `UNREACHABLE()` (`std::abort()`) on unassigned opcodes. Every opcode-derived entry point pre-validates via `isa_opcode_is_valid`, checks nullable pointers before dereference, uses `new (std::nothrow)` for allocation, and wraps C++ execution in `try/catch (...)` to return sentinel codes (`0`, `0xFF`, `ISA_EMIT_*`, `ISA_BUILD_*`) instead of aborting or unwinding across `extern "C"`.
 - **Storage-width checking before emission**: `isa_emitter_emit` range-checks every scalar operand against its encoded signed/unsigned bit width before calling `BytecodeEmitter`, returning `ISA_EMIT_OPERAND_OUT_OF_RANGE` rather than silently truncating.
 
-Design references: [`design/isa.md`](../../../design/isa.md), [`design/isa-compat.md`](../../../design/isa-compat.md), [`design/vendor-sync.md`](../../../design/vendor-sync.md), and [`design/decisions.md`](../../../design/decisions.md).
+Architecture references: [`erek-abc`](../../../erek-abc/README.md), [`AGENTS.md`](../../../AGENTS.md) (§4), and [`erek/src/lib.rs`](../../../erek/src/lib.rs) (`ADR-25`).
 
 ## Quick Start
 

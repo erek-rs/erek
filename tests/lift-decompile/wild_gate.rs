@@ -1,6 +1,6 @@
 //! The wild gate: the core-25 wild-OHOS subset promoted to a per-push CI
 //! gate, plus an offline zero-Docker companion gate (`wild_gate_offline`).
-//! Specification: `design/decompile.md` & `design/ci.md` — enforced invariants:
+//! Specification: `erek_decompile` crate rustdoc & `AGENTS.md` §5 — enforced invariants:
 //!
 //! - **A — recompile acceptance.** Per core-25 package: `erek_pkg`
 //!   container extract → per module `erek_abc::decode` →

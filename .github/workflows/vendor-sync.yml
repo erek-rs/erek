@@ -3,7 +3,7 @@ name: vendor-sync
 # Upstream tag radar. Upstream ArkCompiler sources live in a single curated
 # snapshot (`vendor/arkcompiler_runtime_core/`) pinned by per-file SHA-256 in
 # `vendor/UPSTREAM.toml`, paired with pre-generated C++/Rust bindings (see
-# `design/vendor-sync.md`). This workflow polls upstream release tags and, when
+# `AGENTS.md` §4). This workflow polls upstream release tags and, when
 # the newest OpenHarmony-* tag (by committer date) is not the pinned commit,
 # runs `scripts/vendor-gen.py sync` and opens ONE standing PR per tag — WITH
 # the codegen/build/test outcome recorded.
@@ -218,7 +218,7 @@ jobs:
             echo "tag will open a NEW PR. A red build here is the radar working as"
             echo "designed — it documents the porting cost of this upstream version"
             echo "(shim/bridge/codegen adaptation, never edits under vendor/arkcompiler_runtime_core/)."
-            echo "Do not merge until green. See design/vendor-sync.md."
+            echo "Do not merge until green. See AGENTS.md §4."
             echo
             cat drift-summary.md
             echo

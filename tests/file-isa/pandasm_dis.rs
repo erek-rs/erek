@@ -1,7 +1,7 @@
 //! Group K — whole-file pandasm byte-diff gate against upstream ark_disasm.
 //!
-//! `erek dis` must be BYTE-IDENTICAL to upstream `ark_disasm` (design
-//! cli-plan.md §4.1, maintainer ruling 2026-09-28). This test decodes every
+//! `erek dis` must be BYTE-IDENTICAL to upstream `ark_disasm` (`ADR-11` in
+//! `erek` crate rustdoc, maintainer ruling 2026-09-28). This test decodes every
 //! corpus fixture, renders it with [`erek_abc::pandasm::emit_file`], and
 //! compares against the image-provided `reference.pa` BYTE BY BYTE — the
 //! instruction-level comparison in `main.rs` normalizes both sides; this

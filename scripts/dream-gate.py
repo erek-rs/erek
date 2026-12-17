@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The d-P4 dream gate: es2abc recompile + ark_js_vm behavior comparison.
 
-Pipeline (design/decompile.md §7 d-P4):
+Pipeline (erek_decompile crate rustdoc & AGENTS.md §5):
 
 1. `cargo test -p erek-workspace --test lift-decompile --release -- --ignored`
    has already decompiled every selected corpus fixture to

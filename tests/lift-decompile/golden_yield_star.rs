@@ -1,6 +1,6 @@
 //! Golden YieldStar (`yield*`) delegation fold tests (d-P15 — the
 //! yield-delegation counterpart of d-P11's generator fold and d-P14's
-//! async-generator fold, design/decompile.md §8 R4): the es2abc
+//! async-generator fold, `erek_decompile` crate rustdoc): the es2abc
 //! YieldStar driver loop (`GetIterator`/`GetAsyncIterator` setup +
 //! the resume-mode dispatch (`NEXT`/`THROW`/`RETURN`) + the
 //! `method.call(iter, received)` + the pass-through suspend (the

@@ -27,7 +27,7 @@ A high-performance 100% Safe Rust toolkit for inspecting, disassembling, assembl
 
 | Crate | Description |
 | :--- | :--- |
-| [`erek`](erek/README.md) | Unified zero-feature Safe Rust SDK facade re-exporting all 12 workspace library crates plus terminal-free `info` / `dis` / `asm` / `decompile` / `analyze` / `taint` / `rewrite` pipelines (`PoolConfig`, `PipelineObserver`) |
+| [`erek`](erek/README.md) | Unified zero-feature Safe Rust SDK facade re-exporting all 12 workspace library crates plus terminal-free `info` / `dis` / `asm` / `decompile` / `analyze` / `taint` / `rewrite` pipelines and the bounded-memory interactive `session::Session` engine (`PoolConfig`, `PipelineObserver`) |
 | [`erek-abc`](erek-abc/README.md) | Zero-dependency pure-Rust ArkCompiler `.abc` codec: dynamic & static (`0.0.0.6`–`0.1.0.7`) `isa`, `Strict`/`Forensic` container reader, deterministic `Builder` / `StaticAbcBuilder` / `encode` writers, `StringPool`, and dynamic/static `pandasm` `.pa` layer |
 | [`erek-hbc`](erek-hbc/README.md) | Zero-dependency pure-Rust Meta Hermes `.hbc` (`v84`–`v99`) codec: `isa` (`202`-op `HbcOp`, `CodeSlice` switch codec, Fenwick encoder, `HbcBuiltin`), `Strict`/`Forensic` reader, `ShapeTable`/SLD/RegExp/`DebugInfo`, SHA-1, `v99` `HbcBuilder`, and `.hasm` disassembler |
 | [`erek-pkg`](erek-pkg/README.md) | Pure-Rust magic-byte container unpacker, stored ZIP writer, and module partitioner for `.hap` / `.hsp` / `.app` / `.hqf` / `.apk` / `.aab` / `.ipa` & hybrid RNOH packages |
@@ -40,7 +40,7 @@ A high-performance 100% Safe Rust toolkit for inspecting, disassembling, assembl
 | [`erek-decompile`](erek-decompile/README.md) | Engine-neutral bytecode → JS/TS decompiler (Ramsey labeled-block structuring, `.abc` & Hermes V1 coroutine folds, `SplitPathPolicy`, `ClassRole::ModuleRecord` splitting, `DecompileExtension`) |
 | [`erek-model-ohos`](erek-model-ohos/README.md) | OpenHarmony / HarmonyOS NEXT domain pack (`analysis` / `taint` / `decompile`): `OhmUrl`/OHPM policy, `UIAbility` lifecycle harness, ArkUI V1/V2 reactive model, ArkTS host `BridgeSurface` extraction, `ohos` taint preset, and `--arkui` decompile sugar |
 | [`erek-model-rn`](erek-model-rn/README.md) | React Native / Metro domain pack (`analysis` / `taint` / `decompile`): `__d`/`__r` Metro module recovery, `RN_SPECIFIER_POLICY`, RN lifecycle harness, RN guest `BridgeSurface` extraction, `rn` taint preset, and `RN_SPLIT_POLICY` |
-| [`erek-cli`](erek-cli/README.md) | Thin `erek` command-line binary (`clap`, terminal formatting, `mimalloc`, `[profile.dist]` fat-LTO) backed solely by `erek` |
+| [`erek-cli`](erek-cli/README.md) | Thin `erek` command-line binary & stdio JSON-RPC 2.0 MCP server (`erek mcp`, `clap`, terminal formatting, `mimalloc`, `[profile.dist]` fat-LTO) backed solely by `erek` |
 
 ---
 
@@ -67,6 +67,9 @@ cargo build --release -p erek-cli
 # Optimize and rewrite .abc or .hbc (v84..v99 -> Hermes V1 v99) bytecode with verification
 ./target/release/erek rewrite input.abc --opt --check -o optimized.abc
 ./target/release/erek rewrite index.android.bundle --opt --check -o index.v99.hbc
+
+# Launch the bounded-memory stdio JSON-RPC 2.0 MCP server for AI agents / IDE hosts
+./target/release/erek mcp
 ```
 
 ---
@@ -86,9 +89,8 @@ Local verification runs natively with **zero Docker / OrbStack dependency**:
 
 Cross-OS builds (`6` 64-bit + `3` 32-bit targets), nightly Rust/C++ `ASan+UBSan` and `TSan` sanitizer gates, `llvm-cov` coverage, host-native Hermes CLI & OpenHarmony `static_core` `0.1.0.7` CLI Dream Gates, and Docker-backed `ark_js_vm` / `es2abc` oracle comparisons run across the **`24`-job CI pipeline** (`.github/workflows/ci.yml`) and **`Static Core Oracle`** workflow (`.github/workflows/static-core-oracle.yml`).
 
-- [**Architecture & Design Index (`design/README.md`)**](design/README.md)
-- [**Engineering Standards (`design/standards.md`)**](design/standards.md) & [**Design Decisions (`design/decisions.md`)**](design/decisions.md)
-- [**Contributor & Agent Guide (`AGENTS.md`)**](AGENTS.md)
+- [**API & Architecture Reference (`docs.rs/erek` / `cargo doc --workspace --no-deps`)**](https://docs.rs/erek) — Full subsystem architecture, invariants (`T1`–`T10`, `X1`–`X5`, `N*`), and `ADR-01`–`ADR-27` registry ([`erek/src/lib.rs`](erek/src/lib.rs))
+- [**Contributor & Agent Guide (`AGENTS.md`)**](AGENTS.md) — Dependency ring, mandatory engineering invariants, vendor codegen & FFI firewall, and CI/release pipeline
 
 ## License
 

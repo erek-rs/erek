@@ -1,4 +1,4 @@
-//! The dream gate (d-P4, design/decompile.md §7): decompile → es2abc
+//! The dream gate (`erek_decompile` crate rustdoc): decompile → es2abc
 //! recompile → ark_js_vm behavior comparison.
 //!
 //! THIS test is the generator + determinism assertion: for every
@@ -16,7 +16,7 @@
 //!   residual cross-arm notes, emitted byte count.
 //!
 //! The `es2abc` recompile + VM comparison + triage runs in CI via
-//! `scripts/dream-gate.py` (`design/ci.md`).
+//! `scripts/dream-gate.py` (`AGENTS.md` §5).
 //!
 //! Run:
 //!
@@ -220,7 +220,7 @@ fn generate() -> usize {
 
 /// The full gate: generate, then run `scripts/dream-gate.py`
 /// (es2abc recompile + ark_js_vm behavior compare + triage) and assert
-/// the recorded acceptance floor (executed in GitHub Actions CI; see `design/ci.md`).
+/// the recorded acceptance floor (executed in GitHub Actions CI; see `AGENTS.md` §5).
 ///
 /// The histogram at d-P11 (2026-09-25): pass 1149 / decompile-bug 0 /
 /// `corpus-abc-v2` (1,536 runtime-passed fixtures):
