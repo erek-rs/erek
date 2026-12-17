@@ -4851,6 +4851,161 @@ impl Op {
             _ => {}
         }
     }
+
+    /// Approximate heap bytes owned by this instruction's variable-length or
+    /// boxed [`Op`] payload (`Vec` capacities, `Box<[ValueId]>` slices, and
+    /// boxed [`DefineClassData`] / [`SwitchData`] allocations) using
+    /// 32-bit-safe saturating `u64` arithmetic.
+    ///
+    /// Exhaustive over all 125 [`Op`] variants so any future heap-carrying
+    /// variant is accounted for at compile time.
+    #[inline]
+    #[must_use]
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        use Op::*;
+        match self {
+            CreateObjectWithExcludedKeys { keys, .. } => {
+                (keys.capacity() as u64).saturating_mul(std::mem::size_of::<ValueId>() as u64)
+            }
+            Call { args, .. } => {
+                (args.capacity() as u64).saturating_mul(std::mem::size_of::<ValueId>() as u64)
+            }
+            DefineFunc { captures, .. } => {
+                (captures.capacity() as u64).saturating_mul(std::mem::size_of::<Capture>() as u64)
+            }
+            DefineClass(data) | DefineSendableClass(data) => {
+                (std::mem::size_of::<DefineClassData>() as u64).saturating_add(
+                    (data.member_attrs.capacity() as u64)
+                        .saturating_mul(std::mem::size_of::<MemberAttrs>() as u64),
+                )
+            }
+            CallStatic { args, .. } | CallVirt { args, .. } | EtsCallByName { args, .. } => {
+                (args.len() as u64).saturating_mul(std::mem::size_of::<ValueId>() as u64)
+            }
+            Switch(sw) => (std::mem::size_of::<SwitchData>() as u64).saturating_add(
+                (sw.cases.capacity() as u64)
+                    .saturating_mul(std::mem::size_of::<SwitchCase>() as u64),
+            ),
+            Phi { entries } => {
+                (entries.capacity() as u64).saturating_mul(std::mem::size_of::<PhiInput>() as u64)
+            }
+            BinaryOp { .. }
+            | UnaryOp { .. }
+            | Compare { .. }
+            | Mov { .. }
+            | LoadConst(_)
+            | AllocObject { .. }
+            | AllocArray { .. }
+            | AllocRegExp { .. }
+            | AllocClosure { .. }
+            | LoadProp { .. }
+            | StoreProp { .. }
+            | LoadPropIdx { .. }
+            | StorePropIdx { .. }
+            | LoadPropDyn { .. }
+            | StorePropDyn { .. }
+            | StoreOwnPropName { .. }
+            | StoreOwnPropDyn { .. }
+            | StoreOwnPropIdx { .. }
+            | DefineMethod { .. }
+            | DeleteProp { .. }
+            | TestProp { .. }
+            | CopyDataProps { .. }
+            | SetObjectWithProto { .. }
+            | ArraySpread { .. }
+            | DefineGetterSetterByValue { .. }
+            | GetTemplateObject { .. }
+            | CreateIterResultObj { .. }
+            | GetIterator { .. }
+            | GetAsyncIterator { .. }
+            | IteratorNext { .. }
+            | IteratorReturn { .. }
+            | IteratorThrow { .. }
+            | GetPropIterator { .. }
+            | NextPropName { .. }
+            | NewLexEnv { .. }
+            | NewLexEnvWithName { .. }
+            | PopLexEnv
+            | GetEnv { .. }
+            | GetLexVar { .. }
+            | PutLexVar { .. }
+            | TryGetGlobal { .. }
+            | StoreGlobal { .. }
+            | StoreGlobalRecord { .. }
+            | TryStoreGlobal { .. }
+            | LoadModuleVar { .. }
+            | StoreModuleVar { .. }
+            | GetModuleNamespace { .. }
+            | DynamicImport { .. }
+            | RequireModule { .. }
+            | LoadPrivate { .. }
+            | StorePrivate { .. }
+            | DefinePrivate { .. }
+            | TestPrivate { .. }
+            | CreatePrivateNames { .. }
+            | Throw { .. }
+            | ThrowIfSuperNotCalled { .. }
+            | ThrowUndefinedIfHole { .. }
+            | ThrowUndefinedIfHoleWithName { .. }
+            | ThrowNotExists
+            | ThrowPatternNonCoercible
+            | ThrowDeleteSuperProperty
+            | ThrowConstAssignment { .. }
+            | ThrowIfNotObject { .. }
+            | CreateGenerator { .. }
+            | CreateAsyncGenerator { .. }
+            | SetGeneratorState { .. }
+            | SuspendGenerator { .. }
+            | ResumeGenerator { .. }
+            | GetResumeMode { .. }
+            | Await { .. }
+            | AwaitUncaught { .. }
+            | AsyncFunctionEnter
+            | AsyncResolve { .. }
+            | AsyncReject { .. }
+            | AsyncGeneratorResolve { .. }
+            | AsyncGeneratorReject { .. }
+            | NotifyConcurrentResult { .. }
+            | LoadSymbol
+            | LoadNewTarget
+            | LoadGlobalObject
+            | LoadFunction
+            | GetUnmappedArgs
+            | CopyRestArgs { .. }
+            | LoadSuper { .. }
+            | StoreSuper { .. }
+            | Branch { .. }
+            | CondBranch { .. }
+            | Return { .. }
+            | Unreachable
+            | Debugger
+            | StaticUnary { .. }
+            | StaticBinary { .. }
+            | StaticCompare { .. }
+            | StaticCast { .. }
+            | CheckCast { .. }
+            | StaticInstanceOf { .. }
+            | LoadType { .. }
+            | NewObject { .. }
+            | NewArray { .. }
+            | ArrayLen { .. }
+            | LoadField { .. }
+            | StoreField { .. }
+            | LoadStaticField { .. }
+            | StoreStaticField { .. }
+            | LoadElem { .. }
+            | StoreElem { .. }
+            | EtsLoadByName { .. }
+            | EtsStoreByName { .. }
+            | EtsNullCheck { .. }
+            | EtsEquals { .. }
+            | EtsTypeOf { .. }
+            | EtsIsTrue { .. }
+            | EtsNullValue
+            | EtsIsNullValue { .. }
+            | EtsAsyncOp { .. } => 0,
+        }
+    }
 }
 
 #[cfg(test)]

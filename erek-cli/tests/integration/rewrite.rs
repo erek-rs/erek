@@ -216,13 +216,16 @@ fn write_all_writes_one_abc_per_module() {
     };
     let written = rewrite::write_all(&modules, &dir, opts).expect("write_all");
     assert_eq!(written.len(), 2);
-    let mut names: Vec<&str> = written.iter().map(|(n, _, _)| n.as_str()).collect();
+    let mut names: Vec<&str> = written.iter().map(|w| w.module.as_str()).collect();
     names.sort_unstable();
     assert_eq!(names, ["lite", "phone"]);
-    for (name, path, size) in &written {
-        assert_eq!(path.file_name().unwrap(), format!("{name}.abc").as_str());
-        let bytes = std::fs::read(path).expect("read written abc");
-        assert_eq!(bytes.len(), *size);
+    for item in &written {
+        assert_eq!(
+            item.path.file_name().unwrap(),
+            format!("{}.abc", item.module).as_str()
+        );
+        let bytes = std::fs::read(&item.path).expect("read written abc");
+        assert_eq!(bytes.len(), item.bytes);
         shape(&bytes); // every written file decodes
     }
 }

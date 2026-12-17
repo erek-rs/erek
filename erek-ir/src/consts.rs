@@ -1333,6 +1333,31 @@ impl ConstPool {
         self.storage.properties.len()
     }
 
+    /// Approximate heap memory footprint of this constant pool in bytes.
+    ///
+    /// Sums the allocated byte capacities of the packed constant entry table,
+    /// the flat array/typed-array child arena, the flat object-property child
+    /// arena, and the active `HashTable` deduplication index (when
+    /// [`Self::has_index`] is `true`) using 32-bit-safe saturating `u64`
+    /// arithmetic.
+    #[must_use]
+    pub fn approx_heap_bytes(&self) -> u64 {
+        let entries_bytes = (self.storage.entries.capacity() as u64)
+            .saturating_mul(std::mem::size_of::<PackedConst>() as u64);
+        let lists_bytes = (self.storage.lists.capacity() as u64)
+            .saturating_mul(std::mem::size_of::<ConstId>() as u64);
+        let props_bytes = (self.storage.properties.capacity() as u64)
+            .saturating_mul(std::mem::size_of::<ObjectEntry>() as u64);
+        let index_bytes = self
+            .index
+            .as_ref()
+            .map_or(0, |idx| idx.table.allocation_size() as u64);
+        entries_bytes
+            .saturating_add(lists_bytes)
+            .saturating_add(props_bytes)
+            .saturating_add(index_bytes)
+    }
+
     /// Return `true` iff `id` resolves to a composite constant in this pool
     /// (see [`ConstView::is_composite`]).
     #[must_use]
@@ -2465,5 +2490,49 @@ mod tests {
             })
             .expect("spawn 256k thread");
         handle.join().expect("256k thread must not overflow stack");
+    }
+
+    #[test]
+    fn approx_heap_bytes_grows_monotonically_and_tracks_packed_arenas_and_index() {
+        let mut pool = ConstPool::new();
+        let b0 = pool.approx_heap_bytes();
+        assert_eq!(b0, 0);
+
+        let mut prev = b0;
+        let mut last_id = ConstId::new(0);
+        for i in 0..32u32 {
+            last_id = pool.intern(Const::Int32(i));
+            let cur = pool.approx_heap_bytes();
+            assert!(cur >= prev, "scalar intern must not shrink heap bytes");
+            prev = cur;
+        }
+        let b_scalars = prev;
+        assert!(b_scalars > b0);
+
+        let arr = pool.push_array([ConstId::new(0), last_id]);
+        let b_arr = pool.approx_heap_bytes();
+        assert!(
+            b_arr > b_scalars,
+            "first array literal must grow packed lists arena"
+        );
+
+        let tarr = pool.push_typed_array(TypedArrayTag::I32, [ConstId::new(0), ConstId::new(1)]);
+        let b_tarr = pool.approx_heap_bytes();
+        assert!(b_tarr >= b_arr);
+
+        let _obj = pool.push_object([ObjectEntry::new(arr, tarr)]);
+        let b_obj = pool.approx_heap_bytes();
+        assert!(
+            b_obj > b_tarr,
+            "first object literal must grow packed properties arena"
+        );
+
+        pool.drop_index();
+        let b_dropped = pool.approx_heap_bytes();
+        assert!(
+            b_dropped < b_obj,
+            "dropping dedup index must reduce approx_heap_bytes"
+        );
+        assert!(b_dropped > 0);
     }
 }

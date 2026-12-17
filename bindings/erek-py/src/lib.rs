@@ -6,14 +6,17 @@
 //! `analyze_bytes`, `taint_bytes`, `rewrite_bytes`) backed by the unified
 //! zero-feature `erek` Rust SDK (`ADR-27`, `#125`).
 
+use std::sync::Arc;
+
+use ::erek::model_ohos::NameCache;
 use ::erek::pipeline::analyze::{AnalyzeOptions, AnalyzeReport};
 use ::erek::pipeline::decompile::DecompileOptions;
 use ::erek::pipeline::info::InfoReport;
 use ::erek::pipeline::rewrite::RewriteOptions;
-use ::erek::pipeline::taint::{LocReport, TaintPipelineReport};
+use ::erek::pipeline::taint::{LocReport, TaintOptions, TaintPipelineReport};
 use ::erek::{
-    ErekError, ExecOptions, InputModule, ModuleSelection, NameCache, NoopObserver, PayloadFormat,
-    PoolConfig, abc, abc_isa, classify_payload as rust_classify, hbc_isa, input, pkg, preset,
+    ErekError, ExecOptions, InputModule, ModuleSelection, NoopObserver, PayloadFormat, PoolConfig,
+    abc, abc_isa, classify_payload as rust_classify, hbc_isa, input, pkg, preset,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -50,15 +53,15 @@ fn extract_raw_name_cache(arg: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Raw
     ))
 }
 
-fn parse_raw_name_cache(raw: Option<RawNameCache>) -> ::erek::Result<Option<NameCache>> {
+fn parse_raw_name_cache(raw: Option<RawNameCache>) -> ::erek::Result<Option<Arc<NameCache>>> {
     match raw {
         None => Ok(None),
         Some(RawNameCache::Str(s)) => NameCache::from_json_str(&s)
-            .map(Some)
-            .map_err(|e| ErekError::user(e.to_string())),
+            .map(|nc| Some(Arc::new(nc)))
+            .map_err(|e| ErekError::user(e.to_string()).with_source(e)),
         Some(RawNameCache::Bytes(b)) => NameCache::from_json_slice(&b)
-            .map(Some)
-            .map_err(|e| ErekError::user(e.to_string())),
+            .map(|nc| Some(Arc::new(nc)))
+            .map_err(|e| ErekError::user(e.to_string()).with_source(e)),
     }
 }
 
@@ -71,10 +74,7 @@ fn load_selected_one(
         Some(name) => ModuleSelection::Named(name),
         None => ModuleSelection::Single,
     };
-    input::load_bytes(bytes, source_name, sel)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| ErekError::processing("no module loaded"))
+    input::load_one_bytes(bytes, source_name, sel)
 }
 
 fn parse_abc_version_str(s: &str) -> Result<abc::Version, ErekError> {
@@ -428,6 +428,7 @@ fn decompile_bytes<'py>(
         call_entry,
         arkui,
         guard_comments,
+        ..DecompileOptions::default()
     };
     let raw_nc = extract_raw_name_cache(name_cache)?;
     let source = source_name.to_owned();
@@ -436,12 +437,12 @@ fn decompile_bytes<'py>(
         let split = py
             .allow_threads(move || {
                 let nc = parse_raw_name_cache(raw_nc)?;
+                let opts = opts.with_name_cache(nc);
                 let m = load_selected_one(&data, &source, mod_sel.as_deref())?;
                 PoolConfig::run_with_jobs(jobs, || {
-                    ::erek::pipeline::decompile::decompile_split_owned_with_name_cache(
+                    ::erek::pipeline::decompile::decompile_split_owned(
                         m,
                         opts,
-                        nc.as_ref(),
                         ExecOptions::default(),
                         &mut NoopObserver,
                     )
@@ -457,12 +458,12 @@ fn decompile_bytes<'py>(
         let dec = py
             .allow_threads(move || {
                 let nc = parse_raw_name_cache(raw_nc)?;
+                let opts = opts.with_name_cache(nc);
                 let m = load_selected_one(&data, &source, mod_sel.as_deref())?;
                 PoolConfig::run_with_jobs(jobs, || {
-                    ::erek::pipeline::decompile::decompile_owned_with_name_cache(
+                    ::erek::pipeline::decompile::decompile_owned(
                         m,
                         opts,
-                        nc.as_ref(),
                         ExecOptions::default(),
                         &mut NoopObserver,
                     )
@@ -509,6 +510,7 @@ fn analyze_bytes<'py>(
         dominators,
         alias_rung,
         pta_budget,
+        name_cache: None,
     };
     let raw_nc = extract_raw_name_cache(name_cache)?;
     let source = source_name.to_owned();
@@ -516,12 +518,12 @@ fn analyze_bytes<'py>(
     let rep: AnalyzeReport = py
         .allow_threads(move || {
             let nc = parse_raw_name_cache(raw_nc)?;
+            let opts = opts.with_name_cache(nc);
             let m = load_selected_one(&data, &source, mod_sel.as_deref())?;
             PoolConfig::run_with_jobs(jobs, || {
-                ::erek::pipeline::analyze::report_owned_with_name_cache(
+                ::erek::pipeline::analyze::report_owned(
                     m,
                     opts,
-                    nc.as_ref(),
                     ExecOptions::default(),
                     &mut NoopObserver,
                 )
@@ -705,6 +707,7 @@ fn taint_bytes<'py>(
     let rep: TaintPipelineReport = py
         .allow_threads(move || {
             let nc = parse_raw_name_cache(raw_nc)?;
+            let taint_opts = TaintOptions::new(cfg).with_name_cache(nc);
             let selection = match mod_sel.as_deref() {
                 Some(name) => ModuleSelection::Named(name),
                 None if input::is_container(&data) => ModuleSelection::All,
@@ -712,10 +715,9 @@ fn taint_bytes<'py>(
             };
             let modules = input::load_bytes(&data, &source, selection)?;
             PoolConfig::run_with_jobs(jobs, || {
-                ::erek::pipeline::taint::report_linked_owned_with_name_cache(
+                ::erek::pipeline::taint::report_linked_owned(
                     modules,
-                    &cfg,
-                    nc.as_ref(),
+                    &taint_opts,
                     ExecOptions::default(),
                     &mut NoopObserver,
                 )

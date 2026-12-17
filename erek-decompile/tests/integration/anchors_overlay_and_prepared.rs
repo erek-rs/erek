@@ -2421,3 +2421,533 @@ fn symbol_overlay_class_scoped_record_paths_and_imports_leave_uncovered_record_u
     assert_eq!(stat_split.files[0].rel_path, "pkg_a/services.ets");
     assert_eq!(stat_split.files[1].rel_path, "pkg_b/s1.ets");
 }
+
+#[test]
+fn prepared_decompile_replan_split_dynamic_overlay_stability_and_heap_bytes() {
+    let mut m = Module::new();
+    let rec_entry = add_record_class(&mut m, "Lapp/x1/y1;");
+    let rec_svc = add_record_class(&mut m, "Lapp/x1/y2;");
+    let rec_cfg = add_record_class(&mut m, "Lapp/x1/cfg;");
+
+    // Populate JSON asset field on `rec_cfg`.
+    let jf_sym = m.sym.intern("jsonFileContent");
+    let json_val_sym = m.sym.intern("{\"version\":1}");
+    let json_cid = m.consts.push(Const::String(json_val_sym));
+    m.classes[rec_cfg.index()].fields.push(FieldData {
+        name: jf_sym,
+        ty: Ty::Any,
+        modifiers: Modifiers::PUBLIC | Modifiers::STATIC,
+        initial_value: Some(json_cid),
+        annotations: Vec::new(),
+    });
+
+    // Attach ESM metadata on `rec_entry` importing `./y2` (`rec_svc`).
+    let req_sym = m.sym.intern("./y2");
+    let imp_name = m.sym.intern("callSvc");
+    let mr_entry = ModuleRecordId::new(m.module_records.len() as u32);
+    let entry_rec_name = m.sym.intern("app/x1/y1");
+    m.module_records.push(ModuleRecord {
+        name: entry_rec_name,
+        owner_class: Some(rec_entry),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            imports: vec![ImportDecl::Regular {
+                local_name: imp_name,
+                import_name: imp_name,
+                module_request: req_sym,
+            }],
+            exports: Vec::new(),
+            module_requests: vec![ModuleRequest {
+                specifier: req_sym,
+                lazy: false,
+            }],
+        }),
+    });
+    m.classes[rec_entry.index()].module_record = Some(mr_entry);
+
+    let mr_svc = ModuleRecordId::new(m.module_records.len() as u32);
+    let svc_rec_name = m.sym.intern("app/x1/y2");
+    m.module_records.push(ModuleRecord {
+        name: svc_rec_name,
+        owner_class: Some(rec_svc),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
+                local_name: imp_name,
+                export_name: imp_name,
+            }],
+            module_requests: Vec::new(),
+        }),
+    });
+    m.classes[rec_svc.index()].module_record = Some(mr_svc);
+
+    let (f_helper, b_helper, p_helper) = add_dyn_fn(
+        &mut m,
+        rec_entry,
+        "a0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        true,
+        1,
+    );
+    let two = load_num(&mut m, b_helper, 2.0);
+    let doubled = emit_val(
+        &mut m,
+        b_helper,
+        Op::BinaryOp {
+            op: BinOp::Mul,
+            lhs: p_helper[3],
+            rhs: two,
+        },
+    );
+    let _ = emit_void_with_id(
+        &mut m,
+        b_helper,
+        Op::Return {
+            value: Some(doubled),
+        },
+    );
+
+    let (f_entry, b_entry, _) = add_dyn_fn(
+        &mut m,
+        rec_entry,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        true,
+        0,
+    );
+    m.module_records[mr_entry.index()].entry_func = Some(f_entry);
+    let imported = emit_val(
+        &mut m,
+        b_entry,
+        Op::LoadModuleVar {
+            index: 0,
+            kind: ModuleVarKind::External,
+        },
+    );
+    let sv_res = emit_val(
+        &mut m,
+        b_entry,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: imported,
+            this: None,
+            args: Vec::new(),
+        },
+    );
+    let helper_fn = emit_val(&mut m, b_entry, define_func_op(f_helper, 1));
+    let out_res = emit_val(
+        &mut m,
+        b_entry,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: helper_fn,
+            this: None,
+            args: vec![sv_res],
+        },
+    );
+    let _ = emit_void_with_id(
+        &mut m,
+        b_entry,
+        Op::Return {
+            value: Some(out_res),
+        },
+    );
+
+    let (f_svc, b_svc, _) = add_dyn_fn(
+        &mut m,
+        rec_svc,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        true,
+        0,
+    );
+    m.module_records[mr_svc.index()].entry_func = Some(f_svc);
+    let n21 = load_num(&mut m, b_svc, 21.0);
+    let _ = emit_void_with_id(
+        &mut m,
+        b_svc,
+        Op::StoreModuleVar {
+            index: 0,
+            value: n21,
+        },
+    );
+    let undef = load_undef(&mut m, b_svc);
+    let _ = emit_void_with_id(&mut m, b_svc, Op::Return { value: Some(undef) });
+
+    let snapshot_before = m.clone();
+
+    let base_opts = EmitOptions {
+        capture_anchors: true,
+        ..EmitOptions::default()
+    };
+    let base = PreparedDecompile::new(&m, &base_opts);
+    assert!(base.split_plan_approx_heap_bytes() > 0);
+    assert!(base.split_plan_approx_heap_bytes() < base.approx_heap_bytes());
+    let shared_index_bytes = base.approx_heap_bytes() - base.split_plan_approx_heap_bytes();
+
+    let base_plan_keys: Vec<(ClassId, SplitFileKind)> = base
+        .split_plan()
+        .iter()
+        .map(|p| (p.class_id, p.kind))
+        .collect();
+    assert_eq!(
+        base_plan_keys,
+        vec![
+            (rec_entry, SplitFileKind::Module),
+            (rec_svc, SplitFileKind::Module),
+            (rec_cfg, SplitFileKind::Json),
+        ]
+    );
+    assert_eq!(
+        base.split_plan()
+            .iter()
+            .map(|p| p.rel_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["app/x1/y1.js", "app/x1/y2.js", "app/x1/cfg.json"]
+    );
+
+    // Overlay A: restores entry via exact path and svc/cfg via segment fallbacks.
+    let make_overlay_a = || {
+        let mut functions = vec![FunctionSymbolOverride::default(); m.functions.len()];
+        functions[f_helper.index()] =
+            FunctionSymbolOverride::new(None, Some("doubleResult".to_owned()));
+        Arc::new(SymbolOverlay::from_parts(SymbolOverlayParts {
+            covered_classes: vec![true, true, false],
+            functions,
+            exact_record_paths: BTreeMap::from([(
+                "app/x1/y1".to_owned(),
+                "app/pages/Dashboard.js".to_owned(),
+            )]),
+            record_segment_fallbacks: BTreeMap::from([
+                ("x1".to_owned(), "services".to_owned()),
+                ("y2".to_owned(), "apiClient".to_owned()),
+            ]),
+            ..SymbolOverlayParts::default()
+        }))
+    };
+
+    let overlay_a = make_overlay_a();
+    let opts_a = EmitOptions {
+        capture_anchors: true,
+        symbol_overlay: Some(Arc::clone(&overlay_a)),
+        ..EmitOptions::default()
+    };
+    let replanned_a = base.replan_split(&m, &opts_a);
+    assert!(replanned_a.split_plan_approx_heap_bytes() > 0);
+    assert!(replanned_a.split_plan_approx_heap_bytes() < replanned_a.approx_heap_bytes());
+    assert_eq!(
+        replanned_a.approx_heap_bytes() - replanned_a.split_plan_approx_heap_bytes(),
+        shared_index_bytes
+    );
+
+    // `split_plan().len()`, ordering, `class_id`, and `kind` are strictly invariant:
+    assert_eq!(replanned_a.split_plan().len(), base.split_plan().len());
+    assert_eq!(
+        replanned_a
+            .split_plan()
+            .iter()
+            .map(|p| (p.class_id, p.kind))
+            .collect::<Vec<_>>(),
+        base_plan_keys
+    );
+    assert_eq!(
+        replanned_a
+            .split_plan()
+            .iter()
+            .map(|p| p.rel_path.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "app/pages/Dashboard.js",
+            "app/services/apiClient.js",
+            "app/x1/cfg.json",
+        ]
+    );
+
+    let expected_a = try_decompile_module_split(&m, &opts_a).expect("full split A");
+    let opts_a_distinct_arc = EmitOptions {
+        capture_anchors: true,
+        symbol_overlay: Some(make_overlay_a()),
+        ..EmitOptions::default()
+    };
+    for (idx, expected_file) in expected_a.files.iter().enumerate() {
+        let hit_same_arc = replanned_a
+            .decompile_split_entry(&m, idx, &opts_a)
+            .expect("no overflow")
+            .expect("valid entry");
+        assert_eq!(&hit_same_arc, expected_file);
+        assert_valid_sorted_anchors(&hit_same_arc.text, &hit_same_arc.anchors);
+
+        let hit_distinct_arc = replanned_a
+            .decompile_split_entry(&m, idx, &opts_a_distinct_arc)
+            .expect("no overflow")
+            .expect("valid entry");
+        assert_eq!(&hit_distinct_arc, expected_file);
+    }
+    assert!(
+        expected_a.files[0]
+            .text
+            .contains("from \"../services/apiClient\"")
+            && expected_a.files[0].text.contains("doubleResult")
+    );
+
+    // Overlay B: swap to a second display overlay directly from `replanned_a`.
+    let mut functions_b = vec![FunctionSymbolOverride::default(); m.functions.len()];
+    functions_b[f_helper.index()] =
+        FunctionSymbolOverride::new(None, Some("scaleMetric".to_owned()));
+    let overlay_b = Arc::new(SymbolOverlay::from_parts(SymbolOverlayParts {
+        covered_classes: vec![true, true, true],
+        functions: functions_b,
+        record_segment_fallbacks: BTreeMap::from([
+            ("x1".to_owned(), "net".to_owned()),
+            ("y1".to_owned(), "homeView".to_owned()),
+            ("y2".to_owned(), "transport".to_owned()),
+            ("cfg".to_owned(), "settings".to_owned()),
+        ]),
+        ..SymbolOverlayParts::default()
+    }));
+    let opts_b = EmitOptions {
+        capture_anchors: true,
+        symbol_overlay: Some(overlay_b),
+        ..EmitOptions::default()
+    };
+    let replanned_b = replanned_a.replan_split(&m, &opts_b);
+    assert!(replanned_b.split_plan_approx_heap_bytes() < replanned_b.approx_heap_bytes());
+    assert_eq!(
+        replanned_b.approx_heap_bytes() - replanned_b.split_plan_approx_heap_bytes(),
+        shared_index_bytes
+    );
+    assert_eq!(
+        replanned_b
+            .split_plan()
+            .iter()
+            .map(|p| (p.class_id, p.kind))
+            .collect::<Vec<_>>(),
+        base_plan_keys
+    );
+    assert_eq!(
+        replanned_b
+            .split_plan()
+            .iter()
+            .map(|p| p.rel_path.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "app/net/homeView.js",
+            "app/net/transport.js",
+            "app/net/settings.json",
+        ]
+    );
+
+    let expected_b = try_decompile_module_split(&m, &opts_b).expect("full split B");
+    let full_b = replanned_b
+        .try_decompile_split(&m, &opts_b)
+        .expect("cached full split B");
+    assert_eq!(full_b.files, expected_b.files);
+    assert_eq!(full_b.stats, expected_b.stats);
+    for (idx, expected_file) in expected_b.files.iter().enumerate() {
+        let entry = replanned_b
+            .decompile_split_entry(&m, idx, &opts_b)
+            .expect("no overflow")
+            .expect("valid entry");
+        assert_eq!(&entry, expected_file);
+    }
+
+    assert_eq!(modules_structurally_eq(&snapshot_before, &m), Ok(()));
+}
+
+#[test]
+fn prepared_decompile_replan_split_static_arkts_overlay_stability_and_mismatch_fallback() {
+    let mut m = Module::with_dialect(Dialect::StaticArkTS);
+
+    // Package 1 (`pkg/s1`): class `Helper` with field `f0: int`.
+    let cid_helper = ClassId::new(m.classes.len() as u32);
+    let h_desc = m.sym.intern("Lpkg/s1/Helper;");
+    let h_name = m.sym.intern("Helper");
+    let mut h_cls = ClassData::new(h_desc, h_name);
+    h_cls.role = ClassRole::Normal;
+    h_cls.source_lang = SourceLang::ArkTS;
+    h_cls.modifiers = Modifiers::PUBLIC;
+    let f0_sym = m.sym.intern("f0");
+    h_cls.fields.push(FieldData {
+        name: f0_sym,
+        ty: Ty::Static(StaticTy::I32),
+        modifiers: Modifiers::PUBLIC,
+        initial_value: None,
+        annotations: Vec::new(),
+    });
+    m.classes.push(h_cls);
+
+    // Package 0 (`pkg/s0`): global carrier `ETSGLOBAL` with function `m0(h: Helper): int`
+    // reading `h.f0` (creates a cross-unit import to package 1 + `direct_fields` entry).
+    let cid_glob = ClassId::new(m.classes.len() as u32);
+    let g_desc = m.sym.intern("Lpkg/s0/ETSGLOBAL;");
+    let g_name = m.sym.intern("ETSGLOBAL");
+    let mut g_cls = ClassData::new(g_desc, g_name);
+    g_cls.role = ClassRole::Global;
+    g_cls.source_lang = SourceLang::ArkTS;
+    m.classes.push(g_cls);
+
+    let fid = FuncId::new(m.functions.len() as u32);
+    let m0_sym = m.sym.intern("m0");
+    let mut fd = FunctionData::with_dialect_and_modifiers(
+        cid_glob,
+        m0_sym,
+        FunctionKind::Function,
+        Dialect::StaticArkTS,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+    );
+    fd.frame_abi = FrameAbi::for_static_arkts(true);
+    let helper_ty = Ty::Static(StaticTy::Reference(cid_helper));
+    let i32_ty = Ty::Static(StaticTy::I32);
+    fd.sig = Some(Signature {
+        return_ty: Some(i32_ty.clone()),
+        param_tys: vec![helper_ty.clone()],
+    });
+    fd.debug = Some(DebugData {
+        param_names: vec![m.sym.intern("h")],
+        ..DebugData::default()
+    });
+    let p_h = ValueId::new(m.values.len() as u32);
+    m.values.push(Value {
+        def: ValueDef::Param(0),
+        ty: helper_ty,
+    });
+    fd.params = vec![p_h];
+    let bid = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    fd.blocks.push(bid);
+    m.functions.push(fd);
+    m.classes[cid_glob.index()].methods.push(fid);
+
+    let loaded = emit_val_with_id(
+        &mut m,
+        bid,
+        Op::LoadField {
+            obj: p_h,
+            class: cid_helper,
+            field: FieldId::new(0),
+        },
+        i32_ty,
+    )
+    .1;
+    let _ = emit_void_with_id(
+        &mut m,
+        bid,
+        Op::Return {
+            value: Some(loaded),
+        },
+    );
+
+    let base_opts = EmitOptions {
+        capture_anchors: true,
+        ..EmitOptions::default()
+    };
+    let base = PreparedDecompile::new(&m, &base_opts);
+    assert!(base.split_plan_approx_heap_bytes() > 0);
+    assert!(base.split_plan_approx_heap_bytes() < base.approx_heap_bytes());
+    let shared_bytes = base.approx_heap_bytes() - base.split_plan_approx_heap_bytes();
+    let base_keys: Vec<(ClassId, SplitFileKind)> = base
+        .split_plan()
+        .iter()
+        .map(|p| (p.class_id, p.kind))
+        .collect();
+    assert_eq!(base.split_plan().len(), 2);
+    assert_eq!(
+        base.split_plan()
+            .iter()
+            .map(|p| p.rel_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["pkg/s1.ets", "pkg/s0.ets"]
+    );
+
+    let mut fn_overrides = vec![FunctionSymbolOverride::default(); m.functions.len()];
+    fn_overrides[fid.index()] = FunctionSymbolOverride::new(None, Some("readCount".to_owned()));
+    let overlay = Arc::new(SymbolOverlay::from_parts(SymbolOverlayParts {
+        covered_classes: vec![true, true],
+        functions: fn_overrides,
+        properties: BTreeMap::from([("f0".to_owned(), "count".to_owned())]),
+        exact_record_paths: BTreeMap::from([(
+            "pkg/s0".to_owned(),
+            "pkg/domain/account.ets".to_owned(),
+        )]),
+        record_segment_fallbacks: BTreeMap::from([("s1".to_owned(), "infra".to_owned())]),
+    }));
+    let opts_ov = EmitOptions {
+        capture_anchors: true,
+        symbol_overlay: Some(overlay),
+        ..EmitOptions::default()
+    };
+    let replanned = base.replan_split(&m, &opts_ov);
+    assert!(replanned.split_plan_approx_heap_bytes() < replanned.approx_heap_bytes());
+    assert_eq!(
+        replanned.approx_heap_bytes() - replanned.split_plan_approx_heap_bytes(),
+        shared_bytes
+    );
+    assert_eq!(replanned.split_plan().len(), base.split_plan().len());
+    assert_eq!(
+        replanned
+            .split_plan()
+            .iter()
+            .map(|p| (p.class_id, p.kind))
+            .collect::<Vec<_>>(),
+        base_keys
+    );
+    assert_eq!(
+        replanned
+            .split_plan()
+            .iter()
+            .map(|p| p.rel_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["pkg/infra.ets", "pkg/domain/account.ets"]
+    );
+
+    let expected_ov = try_decompile_module_split(&m, &opts_ov).expect("static overlay split");
+    for (idx, expected_file) in expected_ov.files.iter().enumerate() {
+        let entry = replanned
+            .decompile_split_entry(&m, idx, &opts_ov)
+            .expect("no overflow")
+            .expect("valid static entry");
+        assert_eq!(&entry, expected_file);
+        assert_valid_sorted_anchors(&entry.text, &entry.anchors);
+    }
+    assert!(
+        expected_ov.files[1].text.contains("from \"../infra\"")
+            && expected_ov.files[1].text.contains("readCount(")
+            && expected_ov.files[1].text.contains(".count"),
+        "expected rewritten cross-unit static import and symbolicated names in:\n{}",
+        expected_ov.files[1].text
+    );
+
+    // Mismatched `Module` passed to `replan_split` falls back cleanly to `PreparedDecompile::new`.
+    let mut m_dyn_other = Module::new();
+    let only_rec = add_record_class(&mut m_dyn_other, "Lother/single;");
+    let (_f_only, b_only, p_only) = add_dyn_fn(
+        &mut m_dyn_other,
+        only_rec,
+        "idFn",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        true,
+        1,
+    );
+    let _ = emit_void_with_id(
+        &mut m_dyn_other,
+        b_only,
+        Op::Return {
+            value: Some(p_only[3]),
+        },
+    );
+    let fallback_prep = replanned.replan_split(&m_dyn_other, &base_opts);
+    assert_eq!(fallback_prep.split_plan().len(), 1);
+    assert_eq!(fallback_prep.split_plan()[0].rel_path, "other/single.js");
+    let expected_other =
+        try_decompile_module_split(&m_dyn_other, &base_opts).expect("other module split");
+    let got_other = fallback_prep
+        .decompile_split_entry(&m_dyn_other, 0, &base_opts)
+        .expect("no overflow")
+        .expect("entry 0");
+    assert_eq!(got_other, expected_other.files[0]);
+}

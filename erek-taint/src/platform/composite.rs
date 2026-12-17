@@ -21,10 +21,7 @@ use erek_analysis::lifecycle::{
     EntryPlan, LifecycleArgSpec, LifecycleComponentSpec, LifecycleHarnessConfig, LifecycleHookCall,
     plan_module_init_entries,
 };
-use erek_analysis::module_link::{
-    ModuleLinkTable, SpecifierPolicy, SpecifierPolicyChain,
-    merge_ir_modules_owned_with_policy_chain,
-};
+use erek_analysis::module_link::{ModuleLinkTable, SpecifierPolicy, SpecifierPolicyChain};
 use erek_ir::function::{Inst, ValueDef};
 use erek_ir::id::{ClassId, FuncId, InstId, ValueId};
 use erek_ir::module::{FunctionKind, Module};
@@ -247,6 +244,11 @@ impl PlatformNameRules for CompositeNameRules {
     }
 }
 
+#[derive(Debug)]
+struct NoopAnalysisPlatform;
+
+impl AnalysisPlatform for NoopAnalysisPlatform {}
+
 /// Framework-neutral [`TaintPlatformModel`] dynamically composing an ordered
 /// sequence of child [`TaintPlatformModel`]s with disjoint [`ChannelRegistry`]
 /// domain allocation (`#125`).
@@ -309,36 +311,75 @@ impl CompositePlatform {
         &self.channel_registry
     }
 
+    /// Fallibly stream, prepare, merge, and wire `host_modules` and `guest_modules`
+    /// across the channel-bound child [`AnalysisPlatform`]s of this
+    /// [`CompositePlatform`] into a [`erek_analysis::bridge::LinkedBridgeModules`]
+    /// snapshot with pre-`prepare_module` origin resolution and cooperative
+    /// [`erek_analysis::CancelToken`] cancellation.
+    ///
+    /// - When [`Self::models`] is empty (`[]`), streams through a no-op
+    ///   [`AnalysisPlatform`] so [`erek_analysis::bridge::LinkedBridgeModules`]
+    ///   still populates exact `origins` and `inputs`.
+    /// - When [`Self::models`] has one child (`[only]`), uses `only` for both
+    ///   host and guest sides.
+    /// - When [`Self::models`] has two or more children (`[host, guest, ..]`),
+    ///   uses `host` for `host_modules` and `guest` for `guest_modules`.
+    ///
+    /// # Errors
+    ///
+    /// - [`erek_analysis::ExecutionError::Cancelled`] if `cancel` is triggered
+    ///   before or during module preparation, streaming merge, link-table
+    ///   construction, or bridge wiring.
+    /// - [`erek_analysis::ExecutionError::ResourceLimit`] if any pre-prepare,
+    ///   merged, or bridge-wired arena, symbol table, constant pool, or
+    ///   reservation reaches its `< u32::MAX` sentinel capacity limit.
+    pub fn try_link_bridge_modules<HI, GI, HS, GS>(
+        &self,
+        host_modules: HI,
+        guest_modules: GI,
+        cancel: Option<&erek_analysis::CancelToken>,
+    ) -> Result<erek_analysis::bridge::LinkedBridgeModules, erek_analysis::ExecutionError>
+    where
+        HI: IntoIterator<Item = (HS, Module)>,
+        GI: IntoIterator<Item = (GS, Module)>,
+        HS: AsRef<str>,
+        GS: AsRef<str>,
+    {
+        let (host_platform, guest_platform): (&dyn AnalysisPlatform, &dyn AnalysisPlatform) =
+            match self.models.as_ref() {
+                [] => (&NoopAnalysisPlatform, &NoopAnalysisPlatform),
+                [only] => (&**only, &**only),
+                [host, guest, ..] => (&**host, &**guest),
+            };
+        erek_analysis::bridge::try_link_bridge_modules(
+            host_platform,
+            guest_platform,
+            host_modules,
+            guest_modules,
+            cancel,
+        )
+    }
+
     /// Prepare, merge, and wire `host_modules` and `guest_modules` across the
     /// channel-bound child [`AnalysisPlatform`]s of this [`CompositePlatform`].
+    ///
+    /// Uncancelled convenience wrapper around [`Self::try_link_bridge_modules`].
+    ///
+    /// # Panics
+    ///
+    /// Panics only if [`Self::try_link_bridge_modules`] returns
+    /// [`erek_analysis::ExecutionError::ResourceLimit`]. Fallible or cancellable
+    /// callers should use [`Self::try_link_bridge_modules`].
     #[must_use]
     pub fn link_bridge_modules(
         &self,
         host_modules: Vec<(String, Module)>,
         guest_modules: Vec<(String, Module)>,
     ) -> (Module, BridgeLinkReport) {
-        match self.models.as_ref() {
-            [] => {
-                if host_modules.is_empty() && guest_modules.is_empty() {
-                    return (Module::new(), BridgeLinkReport::default());
-                }
-                let merged = merge_ir_modules_owned_with_policy_chain(
-                    host_modules.into_iter().chain(guest_modules),
-                    SpecifierPolicyChain::STANDARD,
-                );
-                (merged, BridgeLinkReport::default())
-            }
-            [only] => erek_analysis::bridge::link_bridge_modules(
-                &**only,
-                &**only,
-                host_modules,
-                guest_modules,
-            ),
-            [host, guest, ..] => erek_analysis::bridge::link_bridge_modules(
-                &**host,
-                &**guest,
-                host_modules,
-                guest_modules,
+        match self.try_link_bridge_modules(host_modules, guest_modules, None) {
+            Ok(linked) => (linked.module, linked.report),
+            Err(err) => panic!(
+                "CompositePlatform::link_bridge_modules exceeded resource limit (use try_link_bridge_modules to handle): {err}"
             ),
         }
     }

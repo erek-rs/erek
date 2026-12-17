@@ -62,12 +62,18 @@ fn write_all_lays_down_one_js_per_module() {
     let modules = input::load_bytes(&app, "bundle.app", ModuleSelection::All).unwrap();
     let dir = common::tempdir("decompile-all");
     let written = decompile::write_all(&modules, &dir, DecompileOptions::default()).unwrap();
-    let names: Vec<&str> = written.iter().map(|(n, _, _)| n.as_str()).collect();
+    let names: Vec<&str> = written.iter().map(|w| w.module.as_str()).collect();
     assert_eq!(names, ["entry", "phone"]);
-    for name in names {
-        let path = dir.join(format!("{name}.js"));
+    for item in &written {
+        let path = dir.join(format!("{}.js", item.module));
+        assert_eq!(item.path, path);
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("function func_main_0("), "{name}.js:\n{text}");
+        assert_eq!(item.bytes, text.len());
+        assert!(
+            text.contains("function func_main_0("),
+            "{}.js:\n{text}",
+            item.module
+        );
     }
 }
 
@@ -132,14 +138,14 @@ fn write_all_aborts_the_batch_on_an_unliftable_module() {
 fn write_split_emits_js_and_ets_trees() {
     let m = module(&common::tiny_abc(), "modules.abc");
     let js_dir = common::tempdir("decompile-split-js");
-    let (n_js, b_js) =
+    let js_stats =
         decompile::write_split(&m, &js_dir, DecompileOptions::default()).expect("write_split js");
-    assert_eq!(n_js, 1);
-    assert!(b_js > 0);
+    assert_eq!(js_stats.files, 1);
+    assert!(js_stats.bytes > 0);
     assert!(js_dir.join("index.js").exists());
 
     let ets_dir = common::tempdir("decompile-split-ets");
-    let (n_ets, _) = decompile::write_split(
+    let ets_stats = decompile::write_split(
         &m,
         &ets_dir,
         DecompileOptions {
@@ -148,7 +154,7 @@ fn write_split_emits_js_and_ets_trees() {
         },
     )
     .expect("write_split ets");
-    assert_eq!(n_ets, 1);
+    assert_eq!(ets_stats.files, 1);
     assert!(ets_dir.join("index.ets").exists());
 }
 
@@ -159,29 +165,32 @@ fn streaming_decompile_matches_in_memory_and_preserves_target_on_error() {
         call_entry: true,
         ..Default::default()
     };
-    let expected = decompile::decompile(&m, opts).expect("decompile").text;
+    let expected = decompile::decompile(&m, opts.clone())
+        .expect("decompile")
+        .text;
 
     let mut streamed = Vec::new();
-    let n_writer = decompile::decompile_to_writer(&m, opts, &mut streamed).expect("to_writer");
+    let n_writer =
+        decompile::decompile_to_writer(&m, opts.clone(), &mut streamed).expect("to_writer");
     assert_eq!(n_writer, expected.len());
     assert_eq!(streamed, expected.as_bytes());
 
     let dir = common::tempdir("decompile-stream");
     let out_path = dir.join("modules.js");
-    let n_path = decompile::decompile_to_path(&m, opts, &out_path).expect("to_path");
+    let n_path = decompile::decompile_to_path(&m, opts.clone(), &out_path).expect("to_path");
     assert_eq!(n_path, expected.len());
     assert_eq!(std::fs::read_to_string(&out_path).unwrap(), expected);
 
     let bad_decode = module(b"corrupt", "bad.abc");
     let missing = dir.join("never_created.js");
-    assert!(decompile::decompile_to_path(&bad_decode, opts, &missing).is_err());
+    assert!(decompile::decompile_to_path(&bad_decode, opts.clone(), &missing).is_err());
     assert!(
         !missing.exists(),
         "decode failure must not create an empty output file"
     );
 
     let bad_lift = module(&common::lift_fail_abc(), "liftfail.abc");
-    assert!(decompile::decompile_to_path(&bad_lift, opts, &missing).is_err());
+    assert!(decompile::decompile_to_path(&bad_lift, opts.clone(), &missing).is_err());
     assert!(
         !missing.exists(),
         "lift failure must not create an empty output file"
@@ -253,7 +262,7 @@ fn decompile_to_writer_handles_broken_pipe_cleanly_and_reports_other_io_errors()
     let opts = DecompileOptions::default();
 
     assert_eq!(
-        decompile::decompile_to_writer(&m, opts, ErrWriter(std::io::ErrorKind::BrokenPipe))
+        decompile::decompile_to_writer(&m, opts.clone(), ErrWriter(std::io::ErrorKind::BrokenPipe))
             .expect("BrokenPipe must return Ok"),
         0
     );
@@ -279,10 +288,13 @@ fn cli_decompile_name_cache_restores_paths_functions_and_properties() {
     std::fs::write(&abc_path, common::obfuscated_abc()).unwrap();
     std::fs::write(&nc_path, common::OBFUSCATED_NAME_CACHE_JSON).unwrap();
 
-    let nc = erek_cli::load_name_cache(&nc_path).expect("load_name_cache");
+    let nc = erek_cli::input::load_name_cache(&nc_path).expect("load_name_cache");
     let m = module(&common::obfuscated_abc(), "modules.abc");
-    let mem = decompile::decompile_with_name_cache(&m, DecompileOptions::default(), Some(&nc))
-        .expect("decompile_with_name_cache");
+    let mem = decompile::decompile(
+        &m,
+        DecompileOptions::default().with_name_cache(Some(std::sync::Arc::new(nc))),
+    )
+    .expect("decompile with name_cache");
     assert!(
         mem.text.contains("function sendCredentials("),
         "{}",

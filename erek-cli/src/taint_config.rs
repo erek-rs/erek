@@ -1,5 +1,5 @@
 //! TOML configuration and built-in presets for `erek taint`, delegating to
-//! [`erek::preset`] (`design/cli.md` §2, `design/analysis.md` §3, `ADR-27`, `#125`).
+//! [`erek::preset`] (`ADR-27`, `#125`, `#148`).
 
 pub use erek::preset::{rnoh_composite_model, rnoh_composite_platform, rnoh_preset};
 

@@ -1,18 +1,20 @@
 //! Terminal-free `.abc` -> pandasm `.pa` and `.hbc` (`v84`–`v99`) -> Hermes `.hasm`
-//! disassembly pipeline (`ADR-27`, `#125`).
+//! disassembly pipeline (`ADR-27`, `#125`, `#148`).
 //!
 //! `.pa` output is returned as raw `Vec<u8>` (not `String`) because upstream
 //! `ark_disasm` emits MUTF-8 string literal bytes unescaped.
 
 use std::io::{BufWriter, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::error::{ErekError, Result};
+use crate::error::{ErekError, ErrorCode, ErrorStage, Result};
 use crate::input::InputModule;
 use crate::lift::{decode_abc_arc, decode_hbc_arc};
 use crate::observer::{ExecOptions, NoopObserver, PhaseTiming, PipelineObserver};
+
+pub use super::WrittenArtifact;
 
 const IO_BUF_CAPACITY: usize = 256 * 1024;
 
@@ -61,6 +63,10 @@ fn emit_hbc_counted<W: std::io::Write>(file: &erek_hbc::HbcFile, out: W) -> std:
     erek_hbc::disassemble_hbc_to_writer(file, &mut writer)?;
     writer.flush()?;
     Ok(writer.get_ref().bytes)
+}
+
+fn output_io_err(msg: String, err: std::io::Error) -> ErekError {
+    ErekError::new(ErrorStage::Io, ErrorCode::OutputIo, msg).with_source(err)
 }
 
 /// Extract the `# source binary:` basename from `provenance`, matching upstream
@@ -145,7 +151,7 @@ fn disassemble_arc(
 
 /// Stream disassembled `.pa` / `.hasm` text of `module` directly to `out`,
 /// returning the number of emitted bytes (propagating all writer `io::Error`s,
-/// including `BrokenPipe`, as [`ErekError::Processing`]).
+/// including `BrokenPipe`, as [`crate::ErrorKind::Processing`]).
 pub fn disassemble_to_writer<W: std::io::Write>(module: &InputModule, out: W) -> Result<usize> {
     disassemble_arc_to_writer_raw(
         module.kind,
@@ -156,7 +162,7 @@ pub fn disassemble_to_writer<W: std::io::Write>(module: &InputModule, out: W) ->
         ExecOptions::default(),
         &mut NoopObserver,
     )?
-    .map_err(|e| ErekError::processing(format!("failed writing output: {e}")))
+    .map_err(|e| output_io_err(format!("failed writing output: {e}"), e))
 }
 
 /// Owned twin of [`disassemble_to_writer`] accepting `exec` and `observer`.
@@ -167,7 +173,7 @@ pub fn disassemble_owned_to_writer<W: std::io::Write>(
     observer: &mut dyn PipelineObserver,
 ) -> Result<usize> {
     disassemble_owned_to_writer_raw(module, out, exec, observer)?
-        .map_err(|e| ErekError::processing(format!("failed writing output: {e}")))
+        .map_err(|e| output_io_err(format!("failed writing output: {e}"), e))
 }
 
 /// Stream disassembled `.pa` / `.hasm` text of `module` to `out`, returning
@@ -267,10 +273,10 @@ fn disassemble_arc_to_path(
     if kind.is_hbc() {
         let file = decode_hbc_arc(abc, name, provenance, exec, observer)?;
         let out_file = std::fs::File::create(path)
-            .map_err(|e| ErekError::processing(format!("cannot write {}: {e}", path.display())))?;
+            .map_err(|e| output_io_err(format!("cannot write {}: {e}", path.display()), e))?;
         let t_dis = observer.wants_timings().then(Instant::now);
         let size = emit_hbc_counted(&file, out_file)
-            .map_err(|e| ErekError::processing(format!("cannot write {}: {e}", path.display())))?;
+            .map_err(|e| output_io_err(format!("cannot write {}: {e}", path.display()), e))?;
         if let Some(start) = t_dis {
             observer.on_phase_timing(PhaseTiming {
                 label: name.to_string(),
@@ -282,10 +288,10 @@ fn disassemble_arc_to_path(
     }
     let file = decode_abc_arc(abc, name, provenance, exec, observer)?;
     let out_file = std::fs::File::create(path)
-        .map_err(|e| ErekError::processing(format!("cannot write {}: {e}", path.display())))?;
+        .map_err(|e| output_io_err(format!("cannot write {}: {e}", path.display()), e))?;
     let t_dis = observer.wants_timings().then(Instant::now);
     let size = emit_counted(&file, &source_name_of(provenance), out_file)
-        .map_err(|e| ErekError::processing(format!("cannot write {}: {e}", path.display())))?;
+        .map_err(|e| output_io_err(format!("cannot write {}: {e}", path.display()), e))?;
     if let Some(start) = t_dis {
         observer.on_phase_timing(PhaseTiming {
             label: name.to_string(),
@@ -297,19 +303,23 @@ fn disassemble_arc_to_path(
 }
 
 /// Write one `<module>.pa` (`.abc`) or `<module>.hasm` (`.hbc`) per module into `out_dir`.
-pub fn write_all(modules: &[InputModule], out_dir: &Path) -> Result<Vec<(String, PathBuf, usize)>> {
+pub fn write_all(modules: &[InputModule], out_dir: &Path) -> Result<Vec<WrittenArtifact>> {
     std::fs::create_dir_all(out_dir).map_err(|e| {
-        ErekError::processing(format!(
-            "cannot create output directory {}: {e}",
-            out_dir.display()
-        ))
+        output_io_err(
+            format!("cannot create output directory {}: {e}", out_dir.display()),
+            e,
+        )
     })?;
     let mut written = Vec::with_capacity(modules.len());
     for m in modules {
         let ext = if m.kind.is_hbc() { "hasm" } else { "pa" };
         let path = out_dir.join(format!("{}.{ext}", m.name));
-        let size = disassemble_to_path(m, &path)?;
-        written.push((m.name.clone(), path, size));
+        let bytes = disassemble_to_path(m, &path)?;
+        written.push(WrittenArtifact {
+            module: m.name.clone(),
+            path,
+            bytes,
+        });
     }
     Ok(written)
 }
@@ -320,20 +330,24 @@ pub fn write_all_owned(
     out_dir: &Path,
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
-) -> Result<Vec<(String, PathBuf, usize)>> {
+) -> Result<Vec<WrittenArtifact>> {
     std::fs::create_dir_all(out_dir).map_err(|e| {
-        ErekError::processing(format!(
-            "cannot create output directory {}: {e}",
-            out_dir.display()
-        ))
+        output_io_err(
+            format!("cannot create output directory {}: {e}", out_dir.display()),
+            e,
+        )
     })?;
     let mut written = Vec::with_capacity(modules.len());
     for m in modules {
         let mod_name = m.name.clone();
         let ext = if m.kind.is_hbc() { "hasm" } else { "pa" };
         let path = out_dir.join(format!("{mod_name}.{ext}"));
-        let size = disassemble_owned_to_path(m, &path, exec, observer)?;
-        written.push((mod_name, path, size));
+        let bytes = disassemble_owned_to_path(m, &path, exec, observer)?;
+        written.push(WrittenArtifact {
+            module: mod_name,
+            path,
+            bytes,
+        });
     }
     Ok(written)
 }

@@ -1,7 +1,9 @@
 //! `erek dis` — disassemble `.abc` to pandasm `.pa` text or `.hbc` (`v84`–`v99`)
-//! to Hermes `.hasm` text via [`erek::pipeline::dis`] (`ADR-27`, `#125`).
+//! to Hermes `.hasm` text via [`erek::pipeline::dis`] (`ADR-27`, `#125`, `#148`).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+pub use erek::pipeline::WrittenArtifact;
 
 use crate::input::InputModule;
 use crate::{CliError, ExecContext, StderrObserver};
@@ -71,7 +73,7 @@ pub fn disassemble_owned_to_path(
 pub fn write_all(
     modules: &[InputModule],
     out_dir: &Path,
-) -> Result<Vec<(String, PathBuf, usize)>, CliError> {
+) -> Result<Vec<WrittenArtifact>, CliError> {
     Ok(erek::pipeline::dis::write_all(modules, out_dir)?)
 }
 
@@ -81,7 +83,7 @@ pub fn write_all_owned(
     modules: Vec<InputModule>,
     out_dir: &Path,
     ctx: ExecContext,
-) -> Result<Vec<(String, PathBuf, usize)>, CliError> {
+) -> Result<Vec<WrittenArtifact>, CliError> {
     let mut obs = StderrObserver {
         timings: ctx.timings,
     };

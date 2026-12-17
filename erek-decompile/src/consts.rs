@@ -9,7 +9,6 @@
 //! (`NaN`, `Infinity`, `-Infinity`).
 
 use std::collections::HashSet;
-#[cfg(test)]
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -327,6 +326,24 @@ impl ConstMethodRefCache {
     #[cfg(test)]
     pub(crate) fn arc_of(&self, cid: ConstId) -> Option<&Arc<[FuncId]>> {
         self.inner.get_arc(cid)
+    }
+
+    pub(crate) fn const_method_refs_approx_heap_bytes(&self) -> u64 {
+        let pool_len = self.inner.pool_len();
+        let mut bytes =
+            (pool_len as u64).saturating_mul(std::mem::size_of::<Option<Arc<[FuncId]>>>() as u64);
+        let mut seen_arcs: HashSet<usize> = HashSet::new();
+        for idx in 0..pool_len {
+            if let Some(arc) = self.inner.get_arc(ConstId::new(idx as u32)) {
+                let ptr = Arc::as_ptr(arc) as *const () as usize;
+                if seen_arcs.insert(ptr) {
+                    bytes = bytes.saturating_add(crate::emit::prepared::arc_slice_heap_bytes::<
+                        FuncId,
+                    >(arc.len()));
+                }
+            }
+        }
+        bytes
     }
 }
 

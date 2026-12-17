@@ -1,24 +1,29 @@
 //! Terminal-free `.abc` and `.hbc` (`v84`–`v99`) -> JavaScript / TypeScript /
-//! ArkTS decompilation pipeline (`ADR-27`, `#125`).
+//! ArkTS decompilation pipeline (`ADR-27`, `#125`, `#148`).
 //!
-//! Consumes lifted pre-`erek-opt` SSA IR directly
-//! with automatic OpenHarmony (`OHOS_SPLIT_POLICY` + optional ArkUI) vs
-//! React Native Metro (`RN_SPLIT_POLICY`) split-path policy selection.
+//! Consumes lifted pre-`erek-opt` SSA IR directly with automatic OpenHarmony
+//! (`OHOS_SPLIT_POLICY` + optional ArkUI) vs React Native Metro
+//! (`RN_SPLIT_POLICY`) split-path policy selection, optional 3-way
+//! [`erek_decompile::SourceAnchor`] capture, and unified [`NameRestoration`]
+//! (`Semantic` vs zero-mutation `Display` [`erek_ir::SymbolOverlay`]).
 
 use std::io::{BufWriter, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
 use erek_decompile::{
     DecompiledModule, EmitOptions, SplitDecompiledModule, decompile_module, decompile_module_split,
-    decompile_module_split_each, decompile_module_to_writer,
+    decompile_module_split_each, decompile_module_to_writer, try_decompile_module,
+    try_decompile_module_split,
 };
 
-use crate::error::{ErekError, Result};
+use crate::error::{ErekError, ErrorCode, ErrorStage, Result};
 use crate::input::{InputModule, safe_join};
-use crate::lift::lift_module_parts;
+use crate::lift::{CapacityPolicy, LiftRequest, RecoveryPolicy, lift_module};
 use crate::observer::{ExecOptions, NoopObserver, PhaseTiming, PipelineObserver};
+
+pub use super::{SplitWriteStats, WrittenArtifact};
 
 const IO_BUF_CAPACITY: usize = 256 * 1024;
 
@@ -56,8 +61,47 @@ fn emit_counted<W: std::io::Write>(
     Ok(writer.get_ref().bytes)
 }
 
+fn output_io_err(msg: String, err: std::io::Error) -> ErekError {
+    ErekError::new(ErrorStage::Io, ErrorCode::OutputIo, msg).with_source(err)
+}
+
+/// OpenHarmony `arkguard` [`erek_model_ohos::NameCache`] restoration policy
+/// applied during decompilation (`.abc` modules only).
+#[derive(Clone, Debug, Default)]
+pub enum NameRestoration {
+    /// Emit raw IR symbols and module paths without symbol restoration.
+    #[default]
+    None,
+    /// Mutate the freshly lifted IR module's symbols and constants in place via
+    /// [`erek_model_ohos::NameCache::apply_to_module`] and restore split paths
+    /// via [`erek_model_ohos::NameCache::to_record_path_map`].
+    Semantic(Arc<erek_model_ohos::NameCache>),
+    /// Build a zero-mutation per-`.abc`-module [`erek_ir::SymbolOverlay`] via
+    /// [`erek_model_ohos::NameCache::to_symbol_overlay`] without mutating IR arenas.
+    Display(Arc<erek_model_ohos::NameCache>),
+}
+
+impl NameRestoration {
+    /// Return `true` when no [`erek_model_ohos::NameCache`] restoration is configured.
+    #[must_use]
+    #[inline]
+    pub const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// Borrow the underlying [`erek_model_ohos::NameCache`], if configured.
+    #[must_use]
+    #[inline]
+    pub fn name_cache(&self) -> Option<&Arc<erek_model_ohos::NameCache>> {
+        match self {
+            Self::None => None,
+            Self::Semantic(nc) | Self::Display(nc) => Some(nc),
+        }
+    }
+}
+
 /// High-level JavaScript / TypeScript / ArkTS emission options.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct DecompileOptions {
     /// Emit TypeScript annotations where IR signature metadata is present.
     pub ts: bool,
@@ -69,47 +113,98 @@ pub struct DecompileOptions {
     pub arkui: bool,
     /// Emit diagnostic `/* elided ... */` guard comments (omitted by default in human-facing output).
     pub guard_comments: bool,
+    /// Capture 3-way [`erek_decompile::SourceAnchor`]s (`TextSpan` <-> `FuncId`/`InstId` <-> `BytecodeSpan`).
+    pub capture_anchors: bool,
+    /// Optional OpenHarmony `arkguard` [`NameRestoration`] policy (`.abc` only).
+    pub restoration: NameRestoration,
+}
+
+impl DecompileOptions {
+    /// Attach an optional [`NameRestoration::Semantic`] `nameCache.json` handle.
+    #[must_use]
+    pub fn with_name_cache(mut self, name_cache: Option<Arc<erek_model_ohos::NameCache>>) -> Self {
+        self.restoration = match name_cache {
+            Some(nc) => NameRestoration::Semantic(nc),
+            None => NameRestoration::None,
+        };
+        self
+    }
+
+    /// Attach an optional zero-mutation [`NameRestoration::Display`] `nameCache.json` handle.
+    #[must_use]
+    pub fn with_display_name_cache(
+        mut self,
+        name_cache: Option<Arc<erek_model_ohos::NameCache>>,
+    ) -> Self {
+        self.restoration = match name_cache {
+            Some(nc) => NameRestoration::Display(nc),
+            None => NameRestoration::None,
+        };
+        self
+    }
+
+    /// Enable or disable 3-way [`erek_decompile::SourceAnchor`] capture.
+    #[must_use]
+    pub fn with_capture_anchors(mut self, capture_anchors: bool) -> Self {
+        self.capture_anchors = capture_anchors;
+        self
+    }
+
+    /// Clone these options with `restoration` cleared to [`NameRestoration::None`]
+    /// (used for `.hbc` entries inside hybrid `.abc` + `.hbc` batch writes).
+    #[must_use]
+    pub fn without_restoration(&self) -> Self {
+        let mut copy = self.clone();
+        copy.restoration = NameRestoration::None;
+        copy
+    }
+}
+
+fn base_emit_options(o: &DecompileOptions) -> EmitOptions {
+    EmitOptions {
+        line_anchors: o.line_anchors,
+        ts: o.ts,
+        call_entry: o.call_entry,
+        suppress_elided_comments: !o.guard_comments,
+        extension: o.arkui.then(erek_model_ohos::decompile::arkui_extension),
+        split_policy: Some(erek_model_ohos::decompile::OHOS_SPLIT_POLICY),
+        record_path_map: None,
+        capture_anchors: o.capture_anchors,
+        ..EmitOptions::default()
+    }
+}
+
+impl From<&DecompileOptions> for EmitOptions {
+    fn from(o: &DecompileOptions) -> Self {
+        base_emit_options(o)
+    }
 }
 
 impl From<DecompileOptions> for EmitOptions {
     fn from(o: DecompileOptions) -> Self {
-        EmitOptions {
-            line_anchors: o.line_anchors,
-            ts: o.ts,
-            call_entry: o.call_entry,
-            suppress_elided_comments: !o.guard_comments,
-            extension: o.arkui.then(erek_model_ohos::decompile::arkui_extension),
-            split_policy: Some(erek_model_ohos::decompile::OHOS_SPLIT_POLICY),
-            record_path_map: None,
-            ..EmitOptions::default()
-        }
+        base_emit_options(&o)
     }
 }
 
 /// Build format-aware [`EmitOptions`] for `kind`, selecting `OHOS_SPLIT_POLICY`
-/// (and optional `arkui_extension`) for `.abc` and `RN_SPLIT_POLICY` for `.hbc`.
+/// (and optional `arkui_extension` / [`NameRestoration::Semantic`] path map)
+/// for `.abc` and `RN_SPLIT_POLICY` for `.hbc`.
 pub fn emit_options_for(
-    opts: DecompileOptions,
+    opts: &DecompileOptions,
     kind: erek_pkg::BytecodeKind,
-) -> Result<EmitOptions> {
-    emit_options_for_with_name_cache(opts, kind, None)
-}
-
-/// Build format-aware [`EmitOptions`] for `kind` with an optional OpenHarmony
-/// `arkguard` [`erek_model_ohos::NameCache`] path-restoration map.
-pub fn emit_options_for_with_name_cache(
-    opts: DecompileOptions,
-    kind: erek_pkg::BytecodeKind,
-    name_cache: Option<&erek_model_ohos::NameCache>,
 ) -> Result<EmitOptions> {
     if kind.is_hbc() {
         if opts.arkui {
-            return Err(ErekError::user(
+            return Err(ErekError::new(
+                ErrorStage::Config,
+                ErrorCode::InvalidArgument,
                 "--arkui is only supported on OpenHarmony .abc inputs (use --split-modules for React Native Metro .hbc bundles)",
             ));
         }
-        if name_cache.is_some() {
-            return Err(ErekError::user(
+        if !opts.restoration.is_none() {
+            return Err(ErekError::new(
+                ErrorStage::Config,
+                ErrorCode::InvalidArgument,
                 "--name-cache is only supported on OpenHarmony .abc inputs",
             ));
         }
@@ -121,11 +216,12 @@ pub fn emit_options_for_with_name_cache(
             extension: None,
             split_policy: Some(erek_model_rn::RN_SPLIT_POLICY),
             record_path_map: None,
+            capture_anchors: opts.capture_anchors,
             ..EmitOptions::default()
         })
     } else {
-        let mut emit_opts: EmitOptions = opts.into();
-        if let Some(nc) = name_cache
+        let mut emit_opts = EmitOptions::from(opts);
+        if let NameRestoration::Semantic(nc) = &opts.restoration
             && !nc.is_empty()
         {
             let pmap = nc.to_record_path_map();
@@ -137,28 +233,56 @@ pub fn emit_options_for_with_name_cache(
     }
 }
 
-/// Decompile one [`InputModule`] to JavaScript / TypeScript / ArkTS text.
-pub fn decompile(module: &InputModule, opts: DecompileOptions) -> Result<DecompiledModule> {
-    decompile_with_name_cache(module, opts, None)
+fn prepare_lifted_for_decompile(
+    input: InputModule,
+    opts: &DecompileOptions,
+    recover_metro: bool,
+    exec: ExecOptions,
+    observer: &mut dyn PipelineObserver,
+) -> Result<(erek_ir::Module, EmitOptions)> {
+    let mut emit_opts = emit_options_for(opts, input.kind)?.with_forensic(exec.forensic);
+    let retain_cap = matches!(&opts.restoration, NameRestoration::Semantic(nc) if !nc.is_empty());
+    let lifted = lift_module(
+        input,
+        LiftRequest {
+            capacity: if retain_cap {
+                CapacityPolicy::RetainTailCapacity
+            } else {
+                CapacityPolicy::Compact
+            },
+            recovery: RecoveryPolicy::from_forensic(exec.forensic),
+            recover_metro,
+            capture_bytecode_spans: opts.capture_anchors,
+            parallel: true,
+        },
+        observer,
+    )?;
+    if opts.capture_anchors {
+        emit_opts.bytecode_provenance = lifted.bytecode_spans.map(Arc::new);
+    }
+    let mut ir = lifted.module;
+    match &opts.restoration {
+        NameRestoration::None => {}
+        NameRestoration::Semantic(nc) => {
+            if !nc.is_empty() {
+                nc.apply_to_module(&mut ir);
+            }
+        }
+        NameRestoration::Display(nc) => {
+            if !nc.is_empty() {
+                let overlay = nc.to_symbol_overlay(&ir);
+                if !overlay.is_empty() {
+                    emit_opts.symbol_overlay = Some(Arc::new(overlay));
+                }
+            }
+        }
+    }
+    Ok((ir, emit_opts))
 }
 
-/// Decompile one [`InputModule`] with optional OpenHarmony `arkguard`
-/// [`erek_model_ohos::NameCache`] symbol restoration.
-pub fn decompile_with_name_cache(
-    module: &InputModule,
-    opts: DecompileOptions,
-    name_cache: Option<&erek_model_ohos::NameCache>,
-) -> Result<DecompiledModule> {
-    decompile_arc(
-        module.kind,
-        Arc::clone(&module.abc),
-        &module.name,
-        &module.provenance,
-        opts,
-        name_cache,
-        ExecOptions::default(),
-        &mut NoopObserver,
-    )
+/// Decompile one [`InputModule`] to JavaScript / TypeScript / ArkTS text.
+pub fn decompile(module: &InputModule, opts: DecompileOptions) -> Result<DecompiledModule> {
+    decompile_with_observer(module, opts, ExecOptions::default(), &mut NoopObserver)
 }
 
 /// Decompile one [`InputModule`] with `exec` options and structured `observer` reporting.
@@ -173,8 +297,7 @@ pub fn decompile_with_observer(
         Arc::clone(&module.abc),
         &module.name,
         &module.provenance,
-        opts,
-        None,
+        &opts,
         exec,
         observer,
     )
@@ -187,17 +310,6 @@ pub fn decompile_owned(
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<DecompiledModule> {
-    decompile_owned_with_name_cache(module, opts, None, exec, observer)
-}
-
-/// Owned twin of [`decompile_with_name_cache`] accepting `exec` and `observer`.
-pub fn decompile_owned_with_name_cache(
-    module: InputModule,
-    opts: DecompileOptions,
-    name_cache: Option<&erek_model_ohos::NameCache>,
-    exec: ExecOptions,
-    observer: &mut dyn PipelineObserver,
-) -> Result<DecompiledModule> {
     let InputModule {
         name,
         kind,
@@ -205,45 +317,46 @@ pub fn decompile_owned_with_name_cache(
         provenance,
         ..
     } = module;
-    decompile_arc(
-        kind,
-        abc,
-        &name,
-        &provenance,
-        opts,
-        name_cache,
-        exec,
-        observer,
-    )
+    decompile_arc(kind, abc, &name, &provenance, &opts, exec, observer)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "unpacked InputModule fields plus optional NameCache and observer avoid cloning metadata"
-)]
 fn decompile_arc(
     kind: erek_pkg::BytecodeKind,
     abc: Arc<[u8]>,
     name: &str,
     provenance: &str,
-    opts: DecompileOptions,
-    name_cache: Option<&erek_model_ohos::NameCache>,
+    opts: &DecompileOptions,
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<DecompiledModule> {
-    let emit_opts =
-        emit_options_for_with_name_cache(opts, kind, name_cache)?.with_forensic(exec.forensic);
-    let retain_cap = name_cache.is_some_and(|nc| !nc.is_empty());
-    let mut ir = lift_module_parts(
-        kind, abc, name, provenance, retain_cap, false, exec, observer,
+    let t_start = observer.wants_timings();
+    let (ir, emit_opts) = prepare_lifted_for_decompile(
+        InputModule {
+            name: name.to_string(),
+            kind,
+            abc,
+            module_json: None,
+            provenance: provenance.to_string(),
+        },
+        opts,
+        false,
+        exec,
+        observer,
     )?;
-    let t_dec = observer.wants_timings().then(Instant::now);
-    if let Some(nc) = name_cache
-        && !nc.is_empty()
-    {
-        nc.apply_to_module(&mut ir);
-    }
-    let out = decompile_module(&ir, &emit_opts);
+    let t_dec = t_start.then(Instant::now);
+    let out = if emit_opts.capture_anchors {
+        try_decompile_module(&ir, &emit_opts).map_err(|e| {
+            ErekError::new(
+                ErrorStage::Decompile,
+                ErrorCode::AnchorOverflow,
+                e.to_string(),
+            )
+            .with_module(name, provenance)
+            .with_source(e)
+        })?
+    } else {
+        decompile_module(&ir, &emit_opts)
+    };
     if let Some(start) = t_dec {
         observer.on_phase_timing(PhaseTiming {
             label: name.to_string(),
@@ -256,21 +369,10 @@ fn decompile_arc(
 
 /// Stream one decompiled [`InputModule`] directly to `out`, returning the number
 /// of emitted bytes (propagating all writer `io::Error`s, including `BrokenPipe`,
-/// as [`ErekError::Processing`]).
+/// as [`crate::ErrorKind::Processing`]).
 pub fn decompile_to_writer<W: std::io::Write>(
     module: &InputModule,
     opts: DecompileOptions,
-    out: W,
-) -> Result<usize> {
-    decompile_to_writer_with_name_cache(module, opts, None, out)
-}
-
-/// Stream one decompiled [`InputModule`] directly to `out` with optional
-/// [`erek_model_ohos::NameCache`] symbol restoration.
-pub fn decompile_to_writer_with_name_cache<W: std::io::Write>(
-    module: &InputModule,
-    opts: DecompileOptions,
-    name_cache: Option<&erek_model_ohos::NameCache>,
     out: W,
 ) -> Result<usize> {
     decompile_arc_to_writer_raw(
@@ -278,13 +380,12 @@ pub fn decompile_to_writer_with_name_cache<W: std::io::Write>(
         Arc::clone(&module.abc),
         &module.name,
         &module.provenance,
-        opts,
-        name_cache,
+        &opts,
         out,
         ExecOptions::default(),
         &mut NoopObserver,
     )?
-    .map_err(|e| ErekError::processing(format!("failed writing output: {e}")))
+    .map_err(|e| output_io_err(format!("failed writing output: {e}"), e))
 }
 
 /// Owned twin of [`decompile_to_writer`] accepting `exec` and `observer`.
@@ -296,7 +397,7 @@ pub fn decompile_owned_to_writer<W: std::io::Write>(
     observer: &mut dyn PipelineObserver,
 ) -> Result<usize> {
     decompile_owned_to_writer_raw(module, opts, out, exec, observer)?
-        .map_err(|e| ErekError::processing(format!("failed writing output: {e}")))
+        .map_err(|e| output_io_err(format!("failed writing output: {e}"), e))
 }
 
 /// Stream one decompiled [`InputModule`] to `out`, returning decode/lift/option
@@ -309,19 +410,6 @@ pub fn decompile_owned_to_writer_raw<W: std::io::Write>(
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<std::io::Result<usize>> {
-    decompile_owned_to_writer_raw_with_name_cache(module, opts, None, out, exec, observer)
-}
-
-/// Owned twin of [`decompile_owned_to_writer_raw`] accepting an optional
-/// [`erek_model_ohos::NameCache`].
-pub fn decompile_owned_to_writer_raw_with_name_cache<W: std::io::Write>(
-    module: InputModule,
-    opts: DecompileOptions,
-    name_cache: Option<&erek_model_ohos::NameCache>,
-    out: W,
-    exec: ExecOptions,
-    observer: &mut dyn PipelineObserver,
-) -> Result<std::io::Result<usize>> {
     let InputModule {
         name,
         kind,
@@ -329,46 +417,38 @@ pub fn decompile_owned_to_writer_raw_with_name_cache<W: std::io::Write>(
         provenance,
         ..
     } = module;
-    decompile_arc_to_writer_raw(
-        kind,
-        abc,
-        &name,
-        &provenance,
-        opts,
-        name_cache,
-        out,
-        exec,
-        observer,
-    )
+    decompile_arc_to_writer_raw(kind, abc, &name, &provenance, &opts, out, exec, observer)
 }
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "unpacked InputModule fields plus optional NameCache, output sink, and observer avoid cloning metadata"
+    reason = "unpacked InputModule fields plus output sink and observer avoid cloning metadata"
 )]
 fn decompile_arc_to_writer_raw<W: std::io::Write>(
     kind: erek_pkg::BytecodeKind,
     abc: Arc<[u8]>,
     name: &str,
     provenance: &str,
-    opts: DecompileOptions,
-    name_cache: Option<&erek_model_ohos::NameCache>,
+    opts: &DecompileOptions,
     out: W,
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<std::io::Result<usize>> {
-    let emit_opts =
-        emit_options_for_with_name_cache(opts, kind, name_cache)?.with_forensic(exec.forensic);
-    let retain_cap = name_cache.is_some_and(|nc| !nc.is_empty());
-    let mut ir = lift_module_parts(
-        kind, abc, name, provenance, retain_cap, false, exec, observer,
+    let t_start = observer.wants_timings();
+    let (ir, emit_opts) = prepare_lifted_for_decompile(
+        InputModule {
+            name: name.to_string(),
+            kind,
+            abc,
+            module_json: None,
+            provenance: provenance.to_string(),
+        },
+        opts,
+        false,
+        exec,
+        observer,
     )?;
-    let t_dec = observer.wants_timings().then(Instant::now);
-    if let Some(nc) = name_cache
-        && !nc.is_empty()
-    {
-        nc.apply_to_module(&mut ir);
-    }
+    let t_dec = t_start.then(Instant::now);
     let io_res = emit_counted(&ir, &emit_opts, out);
     if let Some(start) = t_dec {
         observer.on_phase_timing(PhaseTiming {
@@ -387,24 +467,12 @@ pub fn decompile_to_path(
     opts: DecompileOptions,
     path: &Path,
 ) -> Result<usize> {
-    decompile_to_path_with_name_cache(module, opts, None, path)
-}
-
-/// Stream one decompiled [`InputModule`] to `path` with optional
-/// [`erek_model_ohos::NameCache`] symbol restoration.
-pub fn decompile_to_path_with_name_cache(
-    module: &InputModule,
-    opts: DecompileOptions,
-    name_cache: Option<&erek_model_ohos::NameCache>,
-    path: &Path,
-) -> Result<usize> {
     decompile_arc_to_path(
         module.kind,
         Arc::clone(&module.abc),
         &module.name,
         &module.provenance,
-        opts,
-        name_cache,
+        &opts,
         path,
         ExecOptions::default(),
         &mut NoopObserver,
@@ -419,18 +487,6 @@ pub fn decompile_owned_to_path(
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<usize> {
-    decompile_owned_to_path_with_name_cache(module, opts, None, path, exec, observer)
-}
-
-/// Owned twin of [`decompile_to_path_with_name_cache`] accepting `exec` and `observer`.
-pub fn decompile_owned_to_path_with_name_cache(
-    module: InputModule,
-    opts: DecompileOptions,
-    name_cache: Option<&erek_model_ohos::NameCache>,
-    path: &Path,
-    exec: ExecOptions,
-    observer: &mut dyn PipelineObserver,
-) -> Result<usize> {
     let InputModule {
         name,
         kind,
@@ -438,50 +494,42 @@ pub fn decompile_owned_to_path_with_name_cache(
         provenance,
         ..
     } = module;
-    decompile_arc_to_path(
-        kind,
-        abc,
-        &name,
-        &provenance,
-        opts,
-        name_cache,
-        path,
-        exec,
-        observer,
-    )
+    decompile_arc_to_path(kind, abc, &name, &provenance, &opts, path, exec, observer)
 }
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "unpacked InputModule fields plus optional NameCache, output sink, and observer avoid cloning metadata"
+    reason = "unpacked InputModule fields plus output path and observer avoid cloning metadata"
 )]
 fn decompile_arc_to_path(
     kind: erek_pkg::BytecodeKind,
     abc: Arc<[u8]>,
     name: &str,
     provenance: &str,
-    opts: DecompileOptions,
-    name_cache: Option<&erek_model_ohos::NameCache>,
+    opts: &DecompileOptions,
     path: &Path,
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<usize> {
-    let emit_opts =
-        emit_options_for_with_name_cache(opts, kind, name_cache)?.with_forensic(exec.forensic);
-    let retain_cap = name_cache.is_some_and(|nc| !nc.is_empty());
-    let mut ir = lift_module_parts(
-        kind, abc, name, provenance, retain_cap, false, exec, observer,
+    let t_start = observer.wants_timings();
+    let (ir, emit_opts) = prepare_lifted_for_decompile(
+        InputModule {
+            name: name.to_string(),
+            kind,
+            abc,
+            module_json: None,
+            provenance: provenance.to_string(),
+        },
+        opts,
+        false,
+        exec,
+        observer,
     )?;
     let out_file = std::fs::File::create(path)
-        .map_err(|e| ErekError::processing(format!("cannot write {}: {e}", path.display())))?;
-    let t_dec = observer.wants_timings().then(Instant::now);
-    if let Some(nc) = name_cache
-        && !nc.is_empty()
-    {
-        nc.apply_to_module(&mut ir);
-    }
+        .map_err(|e| output_io_err(format!("cannot write {}: {e}", path.display()), e))?;
+    let t_dec = t_start.then(Instant::now);
     let size = emit_counted(&ir, &emit_opts, out_file)
-        .map_err(|e| ErekError::processing(format!("cannot write {}: {e}", path.display())))?;
+        .map_err(|e| output_io_err(format!("cannot write {}: {e}", path.display()), e))?;
     if let Some(start) = t_dec {
         observer.on_phase_timing(PhaseTiming {
             label: name.to_string(),
@@ -497,26 +545,7 @@ pub fn decompile_split(
     module: &InputModule,
     opts: DecompileOptions,
 ) -> Result<SplitDecompiledModule> {
-    decompile_split_with_name_cache(module, opts, None)
-}
-
-/// Decompile one [`InputModule`] into an in-memory multi-file directory tree
-/// with optional [`erek_model_ohos::NameCache`] symbol and path restoration.
-pub fn decompile_split_with_name_cache(
-    module: &InputModule,
-    opts: DecompileOptions,
-    name_cache: Option<&erek_model_ohos::NameCache>,
-) -> Result<SplitDecompiledModule> {
-    decompile_split_arc(
-        module.kind,
-        Arc::clone(&module.abc),
-        &module.name,
-        &module.provenance,
-        opts,
-        name_cache,
-        ExecOptions::default(),
-        &mut NoopObserver,
-    )
+    decompile_split_with_observer(module, opts, ExecOptions::default(), &mut NoopObserver)
 }
 
 /// Decompile one [`InputModule`] into an in-memory multi-file directory tree
@@ -532,8 +561,7 @@ pub fn decompile_split_with_observer(
         Arc::clone(&module.abc),
         &module.name,
         &module.provenance,
-        opts,
-        None,
+        &opts,
         exec,
         observer,
     )
@@ -546,17 +574,6 @@ pub fn decompile_split_owned(
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<SplitDecompiledModule> {
-    decompile_split_owned_with_name_cache(module, opts, None, exec, observer)
-}
-
-/// Owned twin of [`decompile_split_with_name_cache`] accepting `exec` and `observer`.
-pub fn decompile_split_owned_with_name_cache(
-    module: InputModule,
-    opts: DecompileOptions,
-    name_cache: Option<&erek_model_ohos::NameCache>,
-    exec: ExecOptions,
-    observer: &mut dyn PipelineObserver,
-) -> Result<SplitDecompiledModule> {
     let InputModule {
         name,
         kind,
@@ -564,45 +581,46 @@ pub fn decompile_split_owned_with_name_cache(
         provenance,
         ..
     } = module;
-    decompile_split_arc(
-        kind,
-        abc,
-        &name,
-        &provenance,
-        opts,
-        name_cache,
-        exec,
-        observer,
-    )
+    decompile_split_arc(kind, abc, &name, &provenance, &opts, exec, observer)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "unpacked InputModule fields plus optional NameCache and observer avoid cloning metadata"
-)]
 fn decompile_split_arc(
     kind: erek_pkg::BytecodeKind,
     abc: Arc<[u8]>,
     name: &str,
     provenance: &str,
-    opts: DecompileOptions,
-    name_cache: Option<&erek_model_ohos::NameCache>,
+    opts: &DecompileOptions,
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<SplitDecompiledModule> {
-    let emit_opts =
-        emit_options_for_with_name_cache(opts, kind, name_cache)?.with_forensic(exec.forensic);
-    let retain_cap = name_cache.is_some_and(|nc| !nc.is_empty());
-    let mut ir = lift_module_parts(
-        kind, abc, name, provenance, retain_cap, true, exec, observer,
+    let t_start = observer.wants_timings();
+    let (ir, emit_opts) = prepare_lifted_for_decompile(
+        InputModule {
+            name: name.to_string(),
+            kind,
+            abc,
+            module_json: None,
+            provenance: provenance.to_string(),
+        },
+        opts,
+        true,
+        exec,
+        observer,
     )?;
-    let t_dec = observer.wants_timings().then(Instant::now);
-    if let Some(nc) = name_cache
-        && !nc.is_empty()
-    {
-        nc.apply_to_module(&mut ir);
-    }
-    let out = decompile_module_split(&ir, &emit_opts);
+    let t_dec = t_start.then(Instant::now);
+    let out = if emit_opts.capture_anchors {
+        try_decompile_module_split(&ir, &emit_opts).map_err(|e| {
+            ErekError::new(
+                ErrorStage::Decompile,
+                ErrorCode::AnchorOverflow,
+                e.to_string(),
+            )
+            .with_module(name, provenance)
+            .with_source(e)
+        })?
+    } else {
+        decompile_module_split(&ir, &emit_opts)
+    };
     if let Some(start) = t_dec {
         observer.on_phase_timing(PhaseTiming {
             label: name.to_string(),
@@ -618,26 +636,14 @@ pub fn write_split(
     module: &InputModule,
     out_dir: &Path,
     opts: DecompileOptions,
-) -> Result<(usize, usize)> {
-    write_split_with_name_cache(module, out_dir, opts, None)
-}
-
-/// Write a split module tree under `out_dir` with optional
-/// [`erek_model_ohos::NameCache`] symbol and path restoration.
-pub fn write_split_with_name_cache(
-    module: &InputModule,
-    out_dir: &Path,
-    opts: DecompileOptions,
-    name_cache: Option<&erek_model_ohos::NameCache>,
-) -> Result<(usize, usize)> {
+) -> Result<SplitWriteStats> {
     write_split_arc(
         module.kind,
         Arc::clone(&module.abc),
         &module.name,
         &module.provenance,
         out_dir,
-        opts,
-        name_cache,
+        &opts,
         ExecOptions::default(),
         &mut NoopObserver,
     )
@@ -650,19 +656,7 @@ pub fn write_split_owned(
     opts: DecompileOptions,
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
-) -> Result<(usize, usize)> {
-    write_split_owned_with_name_cache(module, out_dir, opts, None, exec, observer)
-}
-
-/// Owned twin of [`write_split_with_name_cache`] accepting `exec` and `observer`.
-pub fn write_split_owned_with_name_cache(
-    module: InputModule,
-    out_dir: &Path,
-    opts: DecompileOptions,
-    name_cache: Option<&erek_model_ohos::NameCache>,
-    exec: ExecOptions,
-    observer: &mut dyn PipelineObserver,
-) -> Result<(usize, usize)> {
+) -> Result<SplitWriteStats> {
     let InputModule {
         name,
         kind,
@@ -676,8 +670,7 @@ pub fn write_split_owned_with_name_cache(
         &name,
         &provenance,
         out_dir,
-        opts,
-        name_cache,
+        &opts,
         exec,
         observer,
     )
@@ -685,7 +678,7 @@ pub fn write_split_owned_with_name_cache(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "unpacked InputModule fields plus optional NameCache, output sink, and observer avoid cloning metadata"
+    reason = "unpacked InputModule fields plus output dir and observer avoid cloning metadata"
 )]
 fn write_split_arc(
     kind: erek_pkg::BytecodeKind,
@@ -693,42 +686,46 @@ fn write_split_arc(
     name: &str,
     provenance: &str,
     out_dir: &Path,
-    opts: DecompileOptions,
-    name_cache: Option<&erek_model_ohos::NameCache>,
+    opts: &DecompileOptions,
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
-) -> Result<(usize, usize)> {
-    let emit_opts =
-        emit_options_for_with_name_cache(opts, kind, name_cache)?.with_forensic(exec.forensic);
-    let retain_cap = name_cache.is_some_and(|nc| !nc.is_empty());
-    let mut ir = lift_module_parts(
-        kind, abc, name, provenance, retain_cap, true, exec, observer,
+) -> Result<SplitWriteStats> {
+    let t_start = observer.wants_timings();
+    let (ir, emit_opts) = prepare_lifted_for_decompile(
+        InputModule {
+            name: name.to_string(),
+            kind,
+            abc,
+            module_json: None,
+            provenance: provenance.to_string(),
+        },
+        opts,
+        true,
+        exec,
+        observer,
     )?;
     std::fs::create_dir_all(out_dir).map_err(|e| {
-        ErekError::processing(format!(
-            "cannot create output directory {}: {e}",
-            out_dir.display()
-        ))
+        output_io_err(
+            format!("cannot create output directory {}: {e}", out_dir.display()),
+            e,
+        )
     })?;
-    let t_dec = observer.wants_timings().then(Instant::now);
-    if let Some(nc) = name_cache
-        && !nc.is_empty()
-    {
-        nc.apply_to_module(&mut ir);
-    }
-    let mut total_files = 0usize;
-    let mut total_bytes = 0usize;
+    let t_dec = t_start.then(Instant::now);
+    let mut stats = SplitWriteStats::default();
     decompile_module_split_each(&ir, &emit_opts, |sf| -> Result<()> {
         let dst = safe_join(out_dir, &sf.rel_path)?;
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
-                ErekError::processing(format!("cannot create directory {}: {e}", parent.display()))
+                output_io_err(
+                    format!("cannot create directory {}: {e}", parent.display()),
+                    e,
+                )
             })?;
         }
         std::fs::write(&dst, &sf.text)
-            .map_err(|e| ErekError::processing(format!("cannot write {}: {e}", dst.display())))?;
-        total_files += 1;
-        total_bytes += sf.text.len();
+            .map_err(|e| output_io_err(format!("cannot write {}: {e}", dst.display()), e))?;
+        stats.files += 1;
+        stats.bytes += sf.text.len();
         Ok(())
     })?;
     if let Some(start) = t_dec {
@@ -738,7 +735,7 @@ fn write_split_arc(
             elapsed: start.elapsed(),
         });
     }
-    Ok((total_files, total_bytes))
+    Ok(stats)
 }
 
 fn write_all_ext(m: &InputModule) -> &'static str {
@@ -753,49 +750,55 @@ fn write_all_ext(m: &InputModule) -> &'static str {
     }
 }
 
+fn options_for_batch_member(
+    opts: &DecompileOptions,
+    kind: erek_pkg::BytecodeKind,
+) -> DecompileOptions {
+    if kind.is_hbc() {
+        opts.without_restoration()
+    } else {
+        opts.clone()
+    }
+}
+
 /// Write one decompiled module per input module into `out_dir` as `<module-name>.js`
 /// (or `<module-name>.ets` for static ArkTS 1.2 `.abc` modules).
 pub fn write_all(
     modules: &[InputModule],
     out_dir: &Path,
     opts: DecompileOptions,
-) -> Result<Vec<(String, PathBuf, usize)>> {
-    write_all_with_name_cache(modules, out_dir, opts, None)
-}
-
-/// Write one decompiled module per input module into `out_dir` with optional
-/// [`erek_model_ohos::NameCache`] symbol restoration.
-pub fn write_all_with_name_cache(
-    modules: &[InputModule],
-    out_dir: &Path,
-    opts: DecompileOptions,
-    name_cache: Option<&erek_model_ohos::NameCache>,
-) -> Result<Vec<(String, PathBuf, usize)>> {
+) -> Result<Vec<WrittenArtifact>> {
     let has_abc = modules
         .iter()
         .any(|m| m.kind == erek_pkg::BytecodeKind::Abc);
-    if !modules.is_empty() && !has_abc && name_cache.is_some() {
-        return Err(ErekError::user(
+    if !modules.is_empty() && !has_abc && !opts.restoration.is_none() {
+        return Err(ErekError::new(
+            ErrorStage::Config,
+            ErrorCode::InvalidArgument,
             "--name-cache is only supported on OpenHarmony .abc inputs",
         ));
     }
     for m in modules {
-        let m_nc = (!m.kind.is_hbc()).then_some(name_cache).flatten();
-        emit_options_for_with_name_cache(opts, m.kind, m_nc)?;
+        let m_opts = options_for_batch_member(&opts, m.kind);
+        emit_options_for(&m_opts, m.kind)?;
     }
     std::fs::create_dir_all(out_dir).map_err(|e| {
-        ErekError::processing(format!(
-            "cannot create output directory {}: {e}",
-            out_dir.display()
-        ))
+        output_io_err(
+            format!("cannot create output directory {}: {e}", out_dir.display()),
+            e,
+        )
     })?;
     let mut written = Vec::with_capacity(modules.len());
     for m in modules {
         let ext = write_all_ext(m);
         let path = out_dir.join(format!("{}.{ext}", m.name));
-        let m_nc = (!m.kind.is_hbc()).then_some(name_cache).flatten();
-        let size = decompile_to_path_with_name_cache(m, opts, m_nc, &path)?;
-        written.push((m.name.clone(), path, size));
+        let m_opts = options_for_batch_member(&opts, m.kind);
+        let bytes = decompile_to_path(m, m_opts, &path)?;
+        written.push(WrittenArtifact {
+            module: m.name.clone(),
+            path,
+            bytes,
+        });
     }
     Ok(written)
 }
@@ -807,45 +810,39 @@ pub fn write_all_owned(
     opts: DecompileOptions,
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
-) -> Result<Vec<(String, PathBuf, usize)>> {
-    write_all_owned_with_name_cache(modules, out_dir, opts, None, exec, observer)
-}
-
-/// Owned twin of [`write_all_with_name_cache`] accepting `exec` and `observer`.
-pub fn write_all_owned_with_name_cache(
-    modules: Vec<InputModule>,
-    out_dir: &Path,
-    opts: DecompileOptions,
-    name_cache: Option<&erek_model_ohos::NameCache>,
-    exec: ExecOptions,
-    observer: &mut dyn PipelineObserver,
-) -> Result<Vec<(String, PathBuf, usize)>> {
+) -> Result<Vec<WrittenArtifact>> {
     let has_abc = modules
         .iter()
         .any(|m| m.kind == erek_pkg::BytecodeKind::Abc);
-    if !modules.is_empty() && !has_abc && name_cache.is_some() {
-        return Err(ErekError::user(
+    if !modules.is_empty() && !has_abc && !opts.restoration.is_none() {
+        return Err(ErekError::new(
+            ErrorStage::Config,
+            ErrorCode::InvalidArgument,
             "--name-cache is only supported on OpenHarmony .abc inputs",
         ));
     }
     for m in &modules {
-        let m_nc = (!m.kind.is_hbc()).then_some(name_cache).flatten();
-        emit_options_for_with_name_cache(opts, m.kind, m_nc)?;
+        let m_opts = options_for_batch_member(&opts, m.kind);
+        emit_options_for(&m_opts, m.kind)?;
     }
     std::fs::create_dir_all(out_dir).map_err(|e| {
-        ErekError::processing(format!(
-            "cannot create output directory {}: {e}",
-            out_dir.display()
-        ))
+        output_io_err(
+            format!("cannot create output directory {}: {e}", out_dir.display()),
+            e,
+        )
     })?;
     let mut written = Vec::with_capacity(modules.len());
     for m in modules {
         let ext = write_all_ext(&m);
         let mod_name = m.name.clone();
         let path = out_dir.join(format!("{mod_name}.{ext}"));
-        let m_nc = (!m.kind.is_hbc()).then_some(name_cache).flatten();
-        let size = decompile_owned_to_path_with_name_cache(m, opts, m_nc, &path, exec, observer)?;
-        written.push((mod_name, path, size));
+        let m_opts = options_for_batch_member(&opts, m.kind);
+        let bytes = decompile_owned_to_path(m, m_opts, &path, exec, observer)?;
+        written.push(WrittenArtifact {
+            module: mod_name,
+            path,
+            bytes,
+        });
     }
     Ok(written)
 }

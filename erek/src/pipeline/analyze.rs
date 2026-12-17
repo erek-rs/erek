@@ -1,5 +1,5 @@
 //! Terminal-free structural & pointer analysis report pipeline (`erek analyze`)
-//! over lifted SSA IR (`ADR-27`, `#125`).
+//! over lifted SSA IR (`ADR-27`, `#125`, `#148`).
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -12,13 +12,13 @@ use erek_ir::{CallKind, FuncId, Module};
 use rayon::prelude::*;
 use serde::Serialize;
 
-use crate::error::{ErekError, Result};
+use crate::error::{ErekError, ErrorCode, ErrorStage, Result};
 use crate::input::InputModule;
 use crate::lift::lift_module_parts;
 use crate::observer::{ExecOptions, NoopObserver, PhaseTiming, PipelineObserver};
 
-/// Optional sections and alias rung computed by [`report`] / [`report_owned`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Optional sections, alias rung, and symbolication computed by [`report`] / [`report_owned`].
+#[derive(Clone, Debug, Default)]
 pub struct AnalyzeOptions {
     /// Include per-function call-site listing with resolved targets.
     pub callgraph: bool,
@@ -29,6 +29,26 @@ pub struct AnalyzeOptions {
     pub alias_rung: u8,
     /// Optional Rung-2 pointer-analysis step budget override.
     pub pta_budget: Option<usize>,
+    /// Optional OpenHarmony `arkguard` [`erek_model_ohos::NameCache`] function-name
+    /// symbolication (`.abc` inputs only).
+    pub name_cache: Option<Arc<erek_model_ohos::NameCache>>,
+}
+
+impl AnalyzeOptions {
+    /// Attach an optional [`erek_model_ohos::NameCache`] handle for function-name symbolication.
+    #[must_use]
+    pub fn with_name_cache(mut self, name_cache: Option<Arc<erek_model_ohos::NameCache>>) -> Self {
+        self.name_cache = name_cache;
+        self
+    }
+
+    /// Clone these options with `name_cache` cleared to `None`.
+    #[must_use]
+    pub fn without_name_cache(&self) -> Self {
+        let mut copy = self.clone();
+        copy.name_cache = None;
+        copy
+    }
 }
 
 /// Machine-readable structural & pointer analysis report of one module.
@@ -184,23 +204,12 @@ const ENTRY_NAME: &str = "func_main_0";
 
 /// Decode, lift, and analyze one [`InputModule`].
 pub fn report(module: &InputModule, opts: AnalyzeOptions) -> Result<AnalyzeReport> {
-    report_with_name_cache(module, opts, None)
-}
-
-/// Decode, lift, and analyze one [`InputModule`] with optional OpenHarmony
-/// `arkguard` [`erek_model_ohos::NameCache`] function-name symbolication.
-pub fn report_with_name_cache(
-    module: &InputModule,
-    opts: AnalyzeOptions,
-    name_cache: Option<&erek_model_ohos::NameCache>,
-) -> Result<AnalyzeReport> {
     report_arc(
         module.name.clone(),
         module.kind,
         module.provenance.clone(),
         Arc::clone(&module.abc),
-        opts,
-        name_cache,
+        &opts,
         ExecOptions::default(),
         &mut NoopObserver,
     )
@@ -213,17 +222,6 @@ pub fn report_owned(
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<AnalyzeReport> {
-    report_owned_with_name_cache(module, opts, None, exec, observer)
-}
-
-/// Owned twin of [`report_with_name_cache`] accepting `exec` and `observer`.
-pub fn report_owned_with_name_cache(
-    module: InputModule,
-    opts: AnalyzeOptions,
-    name_cache: Option<&erek_model_ohos::NameCache>,
-    exec: ExecOptions,
-    observer: &mut dyn PipelineObserver,
-) -> Result<AnalyzeReport> {
     let InputModule {
         name,
         kind,
@@ -231,41 +229,44 @@ pub fn report_owned_with_name_cache(
         provenance,
         ..
     } = module;
-    report_arc(
-        name, kind, provenance, abc, opts, name_cache, exec, observer,
-    )
+    report_arc(name, kind, provenance, abc, &opts, exec, observer)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "unpacked InputModule fields plus optional NameCache and observer avoid cloning metadata"
-)]
 fn report_arc(
     name: String,
     kind: erek_pkg::BytecodeKind,
     provenance: String,
     abc: Arc<[u8]>,
-    opts: AnalyzeOptions,
-    name_cache: Option<&erek_model_ohos::NameCache>,
+    opts: &AnalyzeOptions,
     exec: ExecOptions,
     observer: &mut dyn PipelineObserver,
 ) -> Result<AnalyzeReport> {
-    if kind.is_hbc() && name_cache.is_some() {
-        return Err(ErekError::user(
+    if kind.is_hbc() && opts.name_cache.is_some() {
+        return Err(ErekError::new(
+            ErrorStage::Config,
+            ErrorCode::InvalidArgument,
             "--name-cache is only supported on OpenHarmony .abc inputs",
         ));
     }
     if opts.alias_rung > 2 {
-        return Err(ErekError::user(format!(
-            "invalid alias_rung {} (expected 0, 1, or 2)",
-            opts.alias_rung
-        )));
+        return Err(ErekError::new(
+            ErrorStage::Config,
+            ErrorCode::InvalidArgument,
+            format!(
+                "invalid alias_rung {} (expected 0, 1, or 2)",
+                opts.alias_rung
+            ),
+        ));
     }
     if opts.pta_budget.is_some() && opts.alias_rung < 2 {
-        return Err(ErekError::user(format!(
-            "--pta-budget requires --alias-rung 2 (or --pta), got alias rung {}",
-            opts.alias_rung
-        )));
+        return Err(ErekError::new(
+            ErrorStage::Config,
+            ErrorCode::InvalidArgument,
+            format!(
+                "--pta-budget requires --alias-rung 2 (or --pta), got alias rung {}",
+                opts.alias_rung
+            ),
+        ));
     }
     let input_bytes = abc.len();
     let ir = lift_module_parts(kind, abc, &name, &provenance, false, true, exec, observer)?;
@@ -335,27 +336,30 @@ fn report_arc(
             (cg, Some(rep))
         }
         other => {
-            return Err(ErekError::user(format!(
-                "invalid alias_rung {other} (expected 0, 1, or 2)"
-            )));
+            return Err(ErekError::new(
+                ErrorStage::Config,
+                ErrorCode::InvalidArgument,
+                format!("invalid alias_rung {other} (expected 0, 1, or 2)"),
+            ));
         }
     };
     let histogram = graph.histogram(&ir);
-    let active_nc = name_cache.filter(|nc| !nc.is_empty());
+    let active_nc = opts.name_cache.as_deref().filter(|nc| !nc.is_empty());
     let sym_funcs = if opts.callgraph || opts.dominators {
         active_nc.map(|nc| nc.symbolicate_module_functions(&ir))
     } else {
         None
     };
+    let multi_globals = has_multiple_static_globals(&ir);
     let entry = discover_entry_func(&ir).map(|fid| {
         if let Some(table) = sym_funcs.as_deref() {
-            func_name_sym(&ir, fid, Some(table))
+            func_name_sym(&ir, fid, Some(table), multi_globals)
         } else if let Some(nc) = active_nc
             && let Some(restored) = nc.symbolicate_function(&ir, fid)
         {
             restored
         } else {
-            func_name(&ir, fid)
+            format_ir_func_name_cached(&ir, fid, multi_globals)
         }
     });
 
@@ -427,10 +431,27 @@ pub fn discover_entry_func(ir: &Module) -> Option<FuncId> {
 /// Discover the module's default entry-point display name, if present.
 #[must_use]
 pub fn discover_entry_name(ir: &Module) -> Option<String> {
-    discover_entry_func(ir).map(|fid| func_name(ir, fid))
+    discover_entry_func(ir).map(|fid| format_ir_func_name(ir, fid))
+}
+
+pub(crate) fn has_multiple_static_globals(ir: &Module) -> bool {
+    ir.classes
+        .iter()
+        .filter(|c| c.role == erek_ir::ClassRole::Global)
+        .take(2)
+        .count()
+        > 1
 }
 
 pub(crate) fn format_ir_func_name(ir: &Module, f: FuncId) -> String {
+    format_ir_func_name_cached(ir, f, has_multiple_static_globals(ir))
+}
+
+pub(crate) fn format_ir_func_name_cached(
+    ir: &Module,
+    f: FuncId,
+    multi_static_globals: bool,
+) -> String {
     let Some(fd) = ir.func(f) else {
         return "<unnamed>".to_string();
     };
@@ -452,12 +473,7 @@ pub(crate) fn format_ir_func_name(ir: &Module, f: FuncId) -> String {
         || internal == "ETSGLOBAL"
         || internal.ends_with("/ETSGLOBAL")
     {
-        let static_globals = ir
-            .classes
-            .iter()
-            .filter(|c| c.role == erek_ir::ClassRole::Global)
-            .count();
-        if static_globals > 1
+        if multi_static_globals
             && let Some(pkg) = internal.strip_suffix("/ETSGLOBAL")
             && !pkg.is_empty()
         {
@@ -472,15 +488,16 @@ pub(crate) fn format_ir_func_name(ir: &Module, f: FuncId) -> String {
     }
 }
 
-fn func_name(ir: &Module, f: FuncId) -> String {
-    format_ir_func_name(ir, f)
-}
-
-fn func_name_sym(ir: &Module, f: FuncId, sym_funcs: Option<&[Option<String>]>) -> String {
+fn func_name_sym(
+    ir: &Module,
+    f: FuncId,
+    sym_funcs: Option<&[Option<String>]>,
+    multi_static_globals: bool,
+) -> String {
     if let Some(Some(restored)) = sym_funcs.and_then(|t| t.get(f.index())) {
         return restored.clone();
     }
-    func_name(ir, f)
+    format_ir_func_name_cached(ir, f, multi_static_globals)
 }
 
 fn callgraph_section(
@@ -488,13 +505,14 @@ fn callgraph_section(
     graph: &CallGraph,
     sym_funcs: Option<&[Option<String>]>,
 ) -> CallgraphReport {
+    let multi_globals = has_multiple_static_globals(ir);
     let mut functions: Vec<FunctionCallgraph> = ir
         .functions
         .iter()
         .enumerate()
         .map(|(fi, _)| FunctionCallgraph {
             function_index: fi as u32,
-            function: func_name_sym(ir, FuncId::new(fi as u32), sym_funcs),
+            function: func_name_sym(ir, FuncId::new(fi as u32), sym_funcs, multi_globals),
             sites: Vec::new(),
         })
         .collect();
@@ -521,7 +539,7 @@ fn callgraph_section(
                 .iter()
                 .map(|t| CallTarget {
                     index: t.index() as u32,
-                    name: func_name_sym(ir, *t, sym_funcs),
+                    name: func_name_sym(ir, *t, sym_funcs, multi_globals),
                     external: ir.func(*t).is_some_and(|f| f.is_external),
                 })
                 .collect(),
@@ -542,6 +560,7 @@ fn callgraph_section(
 }
 
 fn dominator_sections(ir: &Module, sym_funcs: Option<&[Option<String>]>) -> Vec<DominatorTree> {
+    let multi_globals = has_multiple_static_globals(ir);
     ir.functions
         .par_iter()
         .enumerate()
@@ -559,7 +578,7 @@ fn dominator_sections(ir: &Module, sym_funcs: Option<&[Option<String>]>) -> Vec<
                 .collect();
             DominatorTree {
                 function_index: fi as u32,
-                function: func_name_sym(ir, func, sym_funcs),
+                function: func_name_sym(ir, func, sym_funcs, multi_globals),
                 blocks: f.blocks.len(),
                 reachable: dom.rpo().len(),
                 nodes,
@@ -609,8 +628,6 @@ mod tests {
         push_func(&mut none_mod, "ordinary", FuncRole::Normal);
         assert_eq!(discover_entry_name(&none_mod), None);
 
-        // Static ArkTS module without `<cctor>` falls back to `ETSGLOBAL::main`,
-        // while non-global static class methods format with `<Class>::<method>`.
         let mut static_mod = Module::new();
         let g_desc = static_mod.sym.intern("Lcom/demo/ETSGLOBAL;");
         let mut g_cls = ClassData::new(g_desc, g_desc);

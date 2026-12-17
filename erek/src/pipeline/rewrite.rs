@@ -1,5 +1,5 @@
 //! Terminal-free `.abc` and `.hbc` (`v84`–`v99` -> `v99`) SSA IR rewrite pipeline
-//! (`decode -> lift -> [opt] -> lower -> encode`, `ADR-27`, `#125`).
+//! (`decode -> lift -> [opt] -> lower -> encode`, `ADR-27`, `#125`, `#148`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,9 +10,11 @@ use erek_abc_ir::lower::LowerOptions;
 use erek_ir::verify_module;
 use serde::Serialize;
 
-use crate::error::{ErekError, Result};
+use crate::error::{ErekError, ErrorCode, ErrorStage, Result};
 use crate::input::InputModule;
 use crate::observer::{NoopObserver, PhaseTiming, PipelineObserver};
+
+pub use super::WrittenArtifact;
 
 /// Options controlling [`rewrite`] and [`rewrite_owned`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -65,6 +67,10 @@ fn shape(file: &File) -> (usize, usize) {
     (methods, instructions)
 }
 
+fn output_io_err(msg: String, err: std::io::Error) -> ErekError {
+    ErekError::new(ErrorStage::Io, ErrorCode::OutputIo, msg).with_source(err)
+}
+
 /// Rewrite one [`InputModule`] through `decode -> lift -> [opt] -> lower -> encode`.
 pub fn rewrite(module: &InputModule, opts: RewriteOptions) -> Result<RewrittenModule> {
     rewrite_core(
@@ -103,9 +109,14 @@ fn rewrite_core(
 ) -> Result<RewrittenModule> {
     match kind {
         erek_pkg::BytecodeKind::HbcDelta => {
-            return Err(ErekError::processing(format!(
-                "rewrite {name} ({provenance}): decode failed: delta-form Hermes bytecode (~HBC_MAGIC) requires base bundle reconstruction"
-            )));
+            return Err(ErekError::new(
+                ErrorStage::Decode,
+                ErrorCode::Decode,
+                format!(
+                    "rewrite {name} ({provenance}): decode failed: delta-form Hermes bytecode (~HBC_MAGIC) requires base bundle reconstruction"
+                ),
+            )
+            .with_module(&name, &provenance));
         }
         erek_pkg::BytecodeKind::Hbc => {
             return rewrite_hbc(name, kind, provenance, abc_in, opts, observer);
@@ -116,8 +127,15 @@ fn rewrite_core(
     let timings = observer.wants_timings();
 
     let t_dec = timings.then(Instant::now);
-    let file = erek_abc::decode_lazy(abc_in)
-        .map_err(|e| ErekError::processing(format!("{}: decode failed: {e}", ctx())))?;
+    let file = erek_abc::decode_lazy(abc_in).map_err(|e| {
+        ErekError::new(
+            ErrorStage::Decode,
+            ErrorCode::Decode,
+            format!("{}: decode failed: {e}", ctx()),
+        )
+        .with_module(&name, &provenance)
+        .with_source(e)
+    })?;
     if let Some(start) = t_dec {
         observer.on_phase_timing(PhaseTiming {
             label: name.clone(),
@@ -128,14 +146,23 @@ fn rewrite_core(
 
     let t_lift = timings.then(Instant::now);
     let mut lifted = erek_abc_ir::lift_lossless(&file, &erek_abc_ir::LiftOptions::default())
-        .map_err(|e| ErekError::processing(format!("{}: lift failed: {e}", ctx())))?;
+        .map_err(|e| {
+            ErekError::new(
+                ErrorStage::Lift,
+                ErrorCode::Lift,
+                format!("{}: lift failed: {e}", ctx()),
+            )
+            .with_module(&name, &provenance)
+            .with_source(e)
+        })?;
     let report = verify_module(&lifted.module);
     if !report.is_ok() {
-        return Err(ErekError::processing(format!(
-            "{}: IR verify failed: {:?}",
-            ctx(),
-            report.errors
-        )));
+        return Err(ErekError::new(
+            ErrorStage::Verify,
+            ErrorCode::Verify,
+            format!("{}: IR verify failed: {:?}", ctx(), report.errors),
+        )
+        .with_module(&name, &provenance));
     }
     if let Some(start) = t_lift {
         observer.on_phase_timing(PhaseTiming {
@@ -150,11 +177,16 @@ fn rewrite_core(
     if optimized_changed {
         let opt_report = verify_module(&lifted.module);
         if !opt_report.is_ok() {
-            return Err(ErekError::processing(format!(
-                "{}: post-optimize IR verify failed: {:?}",
-                ctx(),
-                opt_report.errors
-            )));
+            return Err(ErekError::new(
+                ErrorStage::Optimize,
+                ErrorCode::Verify,
+                format!(
+                    "{}: post-optimize IR verify failed: {:?}",
+                    ctx(),
+                    opt_report.errors
+                ),
+            )
+            .with_module(&name, &provenance));
         }
     }
 
@@ -180,8 +212,17 @@ fn rewrite_core(
         .count();
 
     let rewritten_file =
-        erek_abc_ir::rewrite_lossless_owned(&lifted, file, LowerOptions::default())
-            .map_err(|e| ErekError::processing(format!("{}: lower failed: {e}", ctx())))?;
+        erek_abc_ir::rewrite_lossless_owned(&lifted, file, LowerOptions::default()).map_err(
+            |e| {
+                ErekError::new(
+                    ErrorStage::Lower,
+                    ErrorCode::Lower,
+                    format!("{}: lower failed: {e}", ctx()),
+                )
+                .with_module(&name, &provenance)
+                .with_source(e)
+            },
+        )?;
     drop(lifted);
 
     let unchecked_output_instructions = if opts.check {
@@ -190,8 +231,15 @@ fn rewrite_core(
         shape(&rewritten_file).1
     };
 
-    let abc = erek_abc::encode(&rewritten_file)
-        .map_err(|e| ErekError::processing(format!("{}: encode failed: {e}", ctx())))?;
+    let abc = erek_abc::encode(&rewritten_file).map_err(|e| {
+        ErekError::new(
+            ErrorStage::Encode,
+            ErrorCode::Encode,
+            format!("{}: encode failed: {e}", ctx()),
+        )
+        .with_module(&name, &provenance)
+        .with_source(e)
+    })?;
     drop(rewritten_file);
 
     let output_instructions = if opts.check {
@@ -238,16 +286,28 @@ fn rewrite_hbc(
 ) -> Result<RewrittenModule> {
     let ctx = || format!("rewrite {name} ({provenance})");
     if erek_pkg::detect_bytecode_kind(&hbc_in) == Some(erek_pkg::BytecodeKind::HbcDelta) {
-        return Err(ErekError::processing(format!(
-            "{}: decode failed: delta-form Hermes bytecode (~HBC_MAGIC) requires base bundle reconstruction",
-            ctx()
-        )));
+        return Err(ErekError::new(
+            ErrorStage::Decode,
+            ErrorCode::Decode,
+            format!(
+                "{}: decode failed: delta-form Hermes bytecode (~HBC_MAGIC) requires base bundle reconstruction",
+                ctx()
+            ),
+        )
+        .with_module(&name, &provenance));
     }
     let timings = observer.wants_timings();
 
     let t_dec = timings.then(Instant::now);
-    let file = erek_hbc::HbcFile::decode(&hbc_in)
-        .map_err(|e| ErekError::processing(format!("{}: decode failed: {e}", ctx())))?;
+    let file = erek_hbc::HbcFile::decode(&hbc_in).map_err(|e| {
+        ErekError::new(
+            ErrorStage::Decode,
+            ErrorCode::Decode,
+            format!("{}: decode failed: {e}", ctx()),
+        )
+        .with_module(&name, &provenance)
+        .with_source(e)
+    })?;
     drop(hbc_in);
     let methods = file.functions.len();
     let input_instructions: usize = file.functions.iter().map(|f| f.instructions.len()).sum();
@@ -268,16 +328,24 @@ fn rewrite_hbc(
     }
 
     let t_lift = timings.then(Instant::now);
-    let mut ir = erek_hbc_ir::lift::lift_hbc(&file)
-        .map_err(|e| ErekError::processing(format!("{}: lift failed: {e}", ctx())))?;
+    let mut ir = erek_hbc_ir::lift::lift_hbc(&file).map_err(|e| {
+        ErekError::new(
+            ErrorStage::Lift,
+            ErrorCode::Lift,
+            format!("{}: lift failed: {e}", ctx()),
+        )
+        .with_module(&name, &provenance)
+        .with_source(e)
+    })?;
     drop(file);
     let report = verify_module(&ir);
     if !report.is_ok() {
-        return Err(ErekError::processing(format!(
-            "{}: IR verify failed: {:?}",
-            ctx(),
-            report.errors
-        )));
+        return Err(ErekError::new(
+            ErrorStage::Verify,
+            ErrorCode::Verify,
+            format!("{}: IR verify failed: {:?}", ctx(), report.errors),
+        )
+        .with_module(&name, &provenance));
     }
     if let Some(start) = t_lift {
         observer.on_phase_timing(PhaseTiming {
@@ -292,11 +360,16 @@ fn rewrite_hbc(
     if optimized_changed {
         let opt_report = verify_module(&ir);
         if !opt_report.is_ok() {
-            return Err(ErekError::processing(format!(
-                "{}: post-optimize IR verify failed: {:?}",
-                ctx(),
-                opt_report.errors
-            )));
+            return Err(ErekError::new(
+                ErrorStage::Optimize,
+                ErrorCode::Verify,
+                format!(
+                    "{}: post-optimize IR verify failed: {:?}",
+                    ctx(),
+                    opt_report.errors
+                ),
+            )
+            .with_module(&name, &provenance));
         }
     }
 
@@ -305,7 +378,15 @@ fn rewrite_hbc(
         &ir,
         &erek_hbc_ir::lower::LowerOptions::default(),
     )
-    .map_err(|e| ErekError::processing(format!("{}: lower failed: {e}", ctx())))?;
+    .map_err(|e| {
+        ErekError::new(
+            ErrorStage::Lower,
+            ErrorCode::Lower,
+            format!("{}: lower failed: {e}", ctx()),
+        )
+        .with_module(&name, &provenance)
+        .with_source(e)
+    })?;
     drop(ir);
     if let Some(start) = t_rw {
         observer.on_phase_timing(PhaseTiming {
@@ -349,14 +430,12 @@ fn check_or_count_emitted_hbc(
     before_nonempty: &[bool],
 ) -> Result<usize> {
     let redecoded = erek_hbc::HbcFile::decode(hbc).map_err(|e| {
-        if check {
-            ErekError::processing(format!(
-                "{}: --check: emitted bytes do not re-decode: {e}",
-                ctx()
-            ))
+        let msg = if check {
+            format!("{}: --check: emitted bytes do not re-decode: {e}", ctx())
         } else {
-            ErekError::processing(format!("{}: emitted .hbc failed to decode: {e}", ctx()))
-        }
+            format!("{}: emitted .hbc failed to decode: {e}", ctx())
+        };
+        ErekError::new(ErrorStage::Verify, ErrorCode::Verify, msg).with_source(e)
     })?;
     let out_instructions: usize = redecoded
         .functions
@@ -365,18 +444,26 @@ fn check_or_count_emitted_hbc(
         .sum();
     if check {
         if redecoded.header.version != erek_hbc::isa::HbcVersion::V99 {
-            return Err(ErekError::processing(format!(
-                "{}: --check: emitted .hbc version {:?} != HbcVersion::V99",
-                ctx(),
-                redecoded.header.version
-            )));
+            return Err(ErekError::new(
+                ErrorStage::Verify,
+                ErrorCode::Verify,
+                format!(
+                    "{}: --check: emitted .hbc version {:?} != HbcVersion::V99",
+                    ctx(),
+                    redecoded.header.version
+                ),
+            ));
         }
         let out_methods = redecoded.functions.len();
         if out_methods < expected_methods {
-            return Err(ErekError::processing(format!(
-                "{}: --check: function count shrank {expected_methods} -> {out_methods}",
-                ctx()
-            )));
+            return Err(ErekError::new(
+                ErrorStage::Verify,
+                ErrorCode::Verify,
+                format!(
+                    "{}: --check: function count shrank {expected_methods} -> {out_methods}",
+                    ctx()
+                ),
+            ));
         }
         for (idx, &was_nonempty) in before_nonempty.iter().enumerate() {
             if was_nonempty
@@ -385,26 +472,36 @@ fn check_or_count_emitted_hbc(
                     .get(idx)
                     .is_none_or(|f| f.instructions.is_empty())
             {
-                return Err(ErekError::processing(format!(
-                    "{}: --check: function {idx} body vanished after rewrite",
-                    ctx()
-                )));
+                return Err(ErekError::new(
+                    ErrorStage::Verify,
+                    ErrorCode::Verify,
+                    format!(
+                        "{}: --check: function {idx} body vanished after rewrite",
+                        ctx()
+                    ),
+                ));
             }
         }
         let relifted = erek_hbc_ir::lift::lift_hbc(&redecoded).map_err(|e| {
-            ErekError::processing(format!(
-                "{}: --check: emitted bytes failed to re-lift: {e}",
-                ctx()
-            ))
+            ErekError::new(
+                ErrorStage::Verify,
+                ErrorCode::Verify,
+                format!("{}: --check: emitted bytes failed to re-lift: {e}", ctx()),
+            )
+            .with_source(e)
         })?;
         drop(redecoded);
         let verify_report = verify_module(&relifted);
         if !verify_report.is_ok() {
-            return Err(ErekError::processing(format!(
-                "{}: --check: re-lifted IR verify failed: {:?}",
-                ctx(),
-                verify_report.errors
-            )));
+            return Err(ErekError::new(
+                ErrorStage::Verify,
+                ErrorCode::Verify,
+                format!(
+                    "{}: --check: re-lifted IR verify failed: {:?}",
+                    ctx(),
+                    verify_report.errors
+                ),
+            ));
         }
     }
     Ok(out_instructions)
@@ -466,10 +563,12 @@ fn check_emitted_with_static_sigs(
     before_static_sigs: Option<&[StaticMethodBodySig]>,
 ) -> Result<usize> {
     let redecoded = erek_abc::decode_lazy(Arc::from(abc)).map_err(|e| {
-        ErekError::processing(format!(
-            "{}: --check: emitted bytes do not re-decode: {e}",
-            ctx()
-        ))
+        ErekError::new(
+            ErrorStage::Verify,
+            ErrorCode::Verify,
+            format!("{}: --check: emitted bytes do not re-decode: {e}", ctx()),
+        )
+        .with_source(e)
     })?;
     let (out_methods, out_instructions) = shape(&redecoded);
     if redecoded.dialect() == Some(erek_abc::Dialect::Static) {
@@ -480,51 +579,73 @@ fn check_emitted_with_static_sigs(
             out_methods == expected_methods
         };
         if !count_ok {
-            return Err(ErekError::processing(format!(
-                "{}: --check: method count changed {expected_methods} -> {out_methods}",
-                ctx()
-            )));
+            return Err(ErekError::new(
+                ErrorStage::Verify,
+                ErrorCode::Verify,
+                format!(
+                    "{}: --check: method count changed {expected_methods} -> {out_methods}",
+                    ctx()
+                ),
+            ));
         }
         if let Some(before_sigs) = before_static_sigs {
             let after_sigs = collect_static_method_body_sigs(&redecoded, has_synth_byname);
             if before_sigs != after_sigs.as_slice() {
-                return Err(ErekError::processing(format!(
-                    "{}: --check: per-method body presence changed on static container",
-                    ctx(),
-                )));
+                return Err(ErekError::new(
+                    ErrorStage::Verify,
+                    ErrorCode::Verify,
+                    format!(
+                        "{}: --check: per-method body presence changed on static container",
+                        ctx(),
+                    ),
+                ));
             }
         }
     } else {
         if out_methods != expected_methods {
-            return Err(ErekError::processing(format!(
-                "{}: --check: method count changed {expected_methods} -> {out_methods}",
-                ctx()
-            )));
+            return Err(ErekError::new(
+                ErrorStage::Verify,
+                ErrorCode::Verify,
+                format!(
+                    "{}: --check: method count changed {expected_methods} -> {out_methods}",
+                    ctx()
+                ),
+            ));
         }
         for (&before_tag, (_, after)) in before_body_tags.iter().zip(redecoded.all_methods()) {
             let after_tag = body_state(&after.body);
             if before_tag != after_tag {
-                return Err(ErekError::processing(format!(
-                    "{}: --check: method body presence changed ({before_tag} -> {after_tag})",
-                    ctx(),
-                )));
+                return Err(ErekError::new(
+                    ErrorStage::Verify,
+                    ErrorCode::Verify,
+                    format!(
+                        "{}: --check: method body presence changed ({before_tag} -> {after_tag})",
+                        ctx(),
+                    ),
+                ));
             }
         }
     }
     let relifted = erek_abc_ir::lift::lift_file(&redecoded).map_err(|e| {
-        ErekError::processing(format!(
-            "{}: --check: emitted bytes failed to re-lift: {e}",
-            ctx()
-        ))
+        ErekError::new(
+            ErrorStage::Verify,
+            ErrorCode::Verify,
+            format!("{}: --check: emitted bytes failed to re-lift: {e}", ctx()),
+        )
+        .with_source(e)
     })?;
     drop(redecoded);
     let verify_report = verify_module(&relifted);
     if !verify_report.is_ok() {
-        return Err(ErekError::processing(format!(
-            "{}: --check: re-lifted IR verify failed: {:?}",
-            ctx(),
-            verify_report.errors
-        )));
+        return Err(ErekError::new(
+            ErrorStage::Verify,
+            ErrorCode::Verify,
+            format!(
+                "{}: --check: re-lifted IR verify failed: {:?}",
+                ctx(),
+                verify_report.errors
+            ),
+        ));
     }
     Ok(out_instructions)
 }
@@ -547,15 +668,21 @@ fn validate_rel_module_output_path(out_dir: &Path, name: &str, ext: &str) -> Res
     let rel = format!("{name}.{ext}");
     let rel_path = Path::new(&rel);
     if rel_path.as_os_str().is_empty() {
-        return Err(ErekError::processing("empty module output name"));
+        return Err(ErekError::new(
+            ErrorStage::Io,
+            ErrorCode::OutputIo,
+            "empty module output name",
+        ));
     }
     for comp in rel_path.components() {
         match comp {
             Component::Normal(_) | Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(ErekError::processing(format!(
-                    "unsafe module output name {name:?}"
-                )));
+                return Err(ErekError::new(
+                    ErrorStage::Io,
+                    ErrorCode::OutputIo,
+                    format!("unsafe module output name {name:?}"),
+                ));
             }
         }
     }
@@ -568,20 +695,30 @@ fn preflight_check_rewrite_batch(modules: &[InputModule]) -> Result<()> {
         if m.kind == erek_pkg::BytecodeKind::HbcDelta
             || erek_pkg::detect_bytecode_kind(&m.abc) == Some(erek_pkg::BytecodeKind::HbcDelta)
         {
-            return Err(ErekError::processing(format!(
-                "rewrite {} ({}): decode failed: delta-form Hermes bytecode (~HBC_MAGIC) requires base bundle reconstruction",
-                m.name, m.provenance
-            )));
+            return Err(ErekError::new(
+                ErrorStage::Decode,
+                ErrorCode::Decode,
+                format!(
+                    "rewrite {} ({}): decode failed: delta-form Hermes bytecode (~HBC_MAGIC) requires base bundle reconstruction",
+                    m.name, m.provenance
+                ),
+            )
+            .with_module(&m.name, &m.provenance));
         }
         if m.kind == erek_pkg::BytecodeKind::Abc
             && let Some(v) = erek_pkg::peek_abc_version(&m.abc)
         {
             let ver = erek_abc::Version::new(v[0], v[1], v[2], v[3]);
             if ver == erek_abc::Version::new(0, 0, 0, 5) {
-                return Err(ErekError::processing(format!(
-                    "rewrite {} ({}): decode failed: pre-0.0.0.6 static ArkTS 1.2 container ({ver}) is unsupported; minimum supported static .abc version is 0.0.0.6",
-                    m.name, m.provenance
-                )));
+                return Err(ErekError::new(
+                    ErrorStage::Decode,
+                    ErrorCode::Decode,
+                    format!(
+                        "rewrite {} ({}): decode failed: pre-0.0.0.6 static ArkTS 1.2 container ({ver}) is unsupported; minimum supported static .abc version is 0.0.0.6",
+                        m.name, m.provenance
+                    ),
+                )
+                .with_module(&m.name, &m.provenance));
             }
         }
     }
@@ -593,13 +730,13 @@ pub fn write_all(
     modules: &[InputModule],
     out_dir: &Path,
     opts: RewriteOptions,
-) -> Result<Vec<(String, PathBuf, usize)>> {
+) -> Result<Vec<WrittenArtifact>> {
     preflight_check_rewrite_batch(modules)?;
     std::fs::create_dir_all(out_dir).map_err(|e| {
-        ErekError::processing(format!(
-            "cannot create output directory {}: {e}",
-            out_dir.display()
-        ))
+        output_io_err(
+            format!("cannot create output directory {}: {e}", out_dir.display()),
+            e,
+        )
     })?;
     let mut written = Vec::with_capacity(modules.len());
     for m in modules {
@@ -608,15 +745,20 @@ pub fn write_all(
         let path = validate_rel_module_output_path(out_dir, &m.name, ext)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
-                ErekError::processing(format!(
-                    "cannot create output directory {}: {e}",
-                    parent.display()
-                ))
+                output_io_err(
+                    format!("cannot create output directory {}: {e}", parent.display()),
+                    e,
+                )
             })?;
         }
         std::fs::write(&path, &out.abc)
-            .map_err(|e| ErekError::processing(format!("cannot write {}: {e}", path.display())))?;
-        written.push((m.name.clone(), path, out.abc.len()));
+            .map_err(|e| output_io_err(format!("cannot write {}: {e}", path.display()), e))?;
+        let bytes = out.abc.len();
+        written.push(WrittenArtifact {
+            module: m.name.clone(),
+            path,
+            bytes,
+        });
     }
     Ok(written)
 }
@@ -627,13 +769,13 @@ pub fn write_all_owned(
     out_dir: &Path,
     opts: RewriteOptions,
     observer: &mut dyn PipelineObserver,
-) -> Result<Vec<(String, PathBuf, usize)>> {
+) -> Result<Vec<WrittenArtifact>> {
     preflight_check_rewrite_batch(&modules)?;
     std::fs::create_dir_all(out_dir).map_err(|e| {
-        ErekError::processing(format!(
-            "cannot create output directory {}: {e}",
-            out_dir.display()
-        ))
+        output_io_err(
+            format!("cannot create output directory {}: {e}", out_dir.display()),
+            e,
+        )
     })?;
     let mut written = Vec::with_capacity(modules.len());
     for m in modules {
@@ -642,16 +784,20 @@ pub fn write_all_owned(
         let path = validate_rel_module_output_path(out_dir, &out.name, ext)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
-                ErekError::processing(format!(
-                    "cannot create output directory {}: {e}",
-                    parent.display()
-                ))
+                output_io_err(
+                    format!("cannot create output directory {}: {e}", parent.display()),
+                    e,
+                )
             })?;
         }
         std::fs::write(&path, &out.abc)
-            .map_err(|e| ErekError::processing(format!("cannot write {}: {e}", path.display())))?;
-        let size = out.abc.len();
-        written.push((out.name, path, size));
+            .map_err(|e| output_io_err(format!("cannot write {}: {e}", path.display()), e))?;
+        let bytes = out.abc.len();
+        written.push(WrittenArtifact {
+            module: out.name,
+            path,
+            bytes,
+        });
     }
     Ok(written)
 }
@@ -970,6 +1116,7 @@ mod tests {
 
         let written = write_all(&modules, &out_dir, opts).expect("hybrid write_all must succeed");
         assert_eq!(written.len(), 2);
+        assert!(written.iter().all(|w| w.bytes > 0));
         assert!(out_dir.join("ets/modules.abc").is_file());
         let rewritten_static = std::fs::read(out_dir.join("ets/modules_static.abc")).unwrap();
         let dec_static = erek_abc::decode(&rewritten_static).unwrap();

@@ -505,6 +505,37 @@ impl SymbolTable {
     pub fn lossy_count(&self) -> usize {
         self.arena.cold.len()
     }
+
+    /// Approximate heap memory footprint of this symbol table in bytes.
+    ///
+    /// Sums the `Arc`-backed string arena header, the concatenated UTF-8 text
+    /// buffer capacity, the `u32` byte-offset table capacity, the
+    /// lone-surrogate MUTF-8 cold side-table capacity and boxed wire-byte
+    /// payloads, and the active UTF-8 / raw-MUTF-8 `HashTable` deduplication
+    /// indexes (when [`Self::has_index`] is `true`) using 32-bit-safe
+    /// saturating `u64` arithmetic.
+    #[must_use]
+    pub fn approx_heap_bytes(&self) -> u64 {
+        let arc_header_bytes = (std::mem::size_of::<usize>() as u64)
+            .saturating_mul(2)
+            .saturating_add(std::mem::size_of::<Arena>() as u64);
+        let text_bytes = self.arena.text.capacity() as u64;
+        let offs_bytes =
+            (self.arena.offs.capacity() as u64).saturating_mul(std::mem::size_of::<u32>() as u64);
+        let mut cold_bytes =
+            (self.arena.cold.capacity() as u64).saturating_mul(std::mem::size_of::<Cold>() as u64);
+        for c in &self.arena.cold {
+            cold_bytes = cold_bytes.saturating_add(c.raw.len() as u64);
+        }
+        let index_bytes = self.index.as_ref().map_or(0, |idx| {
+            (idx.utf8.allocation_size() as u64).saturating_add(idx.raw.allocation_size() as u64)
+        });
+        arc_header_bytes
+            .saturating_add(text_bytes)
+            .saturating_add(offs_bytes)
+            .saturating_add(cold_bytes)
+            .saturating_add(index_bytes)
+    }
 }
 
 /// Per-[`FuncId`] display and leaf-identifier symbolication overrides (`#148`).
@@ -625,6 +656,19 @@ fn box_str_map(entries: BTreeMap<String, String>) -> BTreeMap<Box<str>, Box<str>
         .into_iter()
         .map(|(k, v)| (k.into_boxed_str(), v.into_boxed_str()))
         .collect()
+}
+
+fn btree_box_str_map_heap_bytes(map: &BTreeMap<Box<str>, Box<str>>) -> u64 {
+    const ENTRY_OVERHEAD: u64 = (std::mem::size_of::<(Box<str>, Box<str>)>() as u64)
+        .saturating_add((std::mem::size_of::<usize>() as u64).saturating_mul(2));
+    let mut bytes = 0u64;
+    for (k, v) in map {
+        bytes = bytes
+            .saturating_add(ENTRY_OVERHEAD)
+            .saturating_add(k.len() as u64)
+            .saturating_add(v.len() as u64);
+    }
+    bytes
 }
 
 impl SymbolOverlay {
@@ -767,6 +811,33 @@ impl SymbolOverlay {
     #[inline]
     pub fn record_segment_fallbacks(&self) -> &BTreeMap<Box<str>, Box<str>> {
         &self.record_segment_fallbacks
+    }
+
+    /// Approximate heap memory footprint of this symbolication overlay in bytes.
+    ///
+    /// Accounts for the boxed class-coverage mask, the boxed per-function slot
+    /// slice and its owned display/leaf string slices, and the property and
+    /// logical module-record path override maps using 32-bit-safe saturating
+    /// `u64` arithmetic.
+    #[must_use]
+    pub fn approx_heap_bytes(&self) -> u64 {
+        let classes_bytes =
+            (self.covered_classes.len() as u64).saturating_mul(std::mem::size_of::<bool>() as u64);
+        let mut funcs_bytes = (self.functions.len() as u64)
+            .saturating_mul(std::mem::size_of::<FunctionSymbolSlot>() as u64);
+        for slot in self.functions.iter() {
+            if let Some(display) = &slot.display {
+                funcs_bytes = funcs_bytes.saturating_add(display.len() as u64);
+            }
+            if let Some(leaf) = &slot.leaf {
+                funcs_bytes = funcs_bytes.saturating_add(leaf.len() as u64);
+            }
+        }
+        classes_bytes
+            .saturating_add(funcs_bytes)
+            .saturating_add(btree_box_str_map_heap_bytes(&self.properties))
+            .saturating_add(btree_box_str_map_heap_bytes(&self.exact_record_paths))
+            .saturating_add(btree_box_str_map_heap_bytes(&self.record_segment_fallbacks))
     }
 }
 
@@ -1403,5 +1474,68 @@ mod tests {
             overlay.record_segment_fallbacks().get("b").map(Box::as_ref),
             Some("client")
         );
+    }
+
+    #[test]
+    fn approx_heap_bytes_grows_monotonically_for_symbol_table_and_overlay() {
+        let mut sym = SymbolTable::new();
+        let b0 = sym.approx_heap_bytes();
+        assert!(b0 > 0);
+
+        let mut prev = b0;
+        for i in 0..32u32 {
+            let s = format!("identifier_symbol_{i}");
+            let _ = sym.intern(&s);
+            let cur = sym.approx_heap_bytes();
+            assert!(cur >= prev, "UTF-8 intern must not shrink heap bytes");
+            prev = cur;
+        }
+        let b_utf8 = prev;
+        assert!(b_utf8 > b0);
+
+        // Lone-surrogate MUTF-8 (`U+D800`: `ED A0 80`) populates `cold` + `index.raw`.
+        let _ = sym.intern_raw_mutf8(&[0xED, 0xA0, 0x80, b'x']);
+        let b_lossy = sym.approx_heap_bytes();
+        assert!(b_lossy > b_utf8);
+
+        sym.drop_index();
+        let b_dropped = sym.approx_heap_bytes();
+        assert!(b_dropped < b_lossy);
+
+        // SymbolOverlay monotonic growth across all five backing stores.
+        let o0 = SymbolOverlay::new().approx_heap_bytes();
+        assert_eq!(o0, 0);
+
+        let mut parts = SymbolOverlayParts {
+            covered_classes: vec![true, false, true],
+            ..SymbolOverlayParts::default()
+        };
+        let o1 = SymbolOverlay::from_parts(parts.clone()).approx_heap_bytes();
+        assert!(o1 > o0);
+
+        parts.functions.push(FunctionSymbolOverride::new(
+            Some("pkg/service.run".to_owned()),
+            Some("run".to_owned()),
+        ));
+        let o2 = SymbolOverlay::from_parts(parts.clone()).approx_heap_bytes();
+        assert!(o2 > o1);
+
+        parts
+            .properties
+            .insert("p0".to_owned(), "payload".to_owned());
+        let o3 = SymbolOverlay::from_parts(parts.clone()).approx_heap_bytes();
+        assert!(o3 > o2);
+
+        parts
+            .exact_record_paths
+            .insert("a/b".to_owned(), "pkg/service.ts".to_owned());
+        let o4 = SymbolOverlay::from_parts(parts.clone()).approx_heap_bytes();
+        assert!(o4 > o3);
+
+        parts
+            .record_segment_fallbacks
+            .insert("a".to_owned(), "pkg".to_owned());
+        let o5 = SymbolOverlay::from_parts(parts).approx_heap_bytes();
+        assert!(o5 > o4);
     }
 }

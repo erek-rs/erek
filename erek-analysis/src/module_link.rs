@@ -73,7 +73,7 @@ use erek_ir::remap::{IdRemapper, remap_module_body};
 use erek_ir::symbol::SymbolTable;
 use erek_ir::ty::Ty;
 
-use crate::execution::ExecutionError;
+use crate::execution::{CancelToken, ExecutionError, check_cancel};
 
 /// Decomposed components of a normalized multi-bundle module specifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -3247,16 +3247,32 @@ where
     I: IntoIterator<Item = (S, Module)>,
     S: AsRef<str>,
 {
+    try_merge_ir_modules_with_origins_cancellable(modules, policies, None)
+}
+
+pub(crate) fn try_merge_ir_modules_with_origins_cancellable<I, S>(
+    modules: I,
+    policies: &SpecifierPolicyChain,
+    cancel: Option<&CancelToken>,
+) -> Result<MergedIrModules, ExecutionError>
+where
+    I: IntoIterator<Item = (S, Module)>,
+    S: AsRef<str>,
+{
+    check_cancel(cancel)?;
     let mut iter = modules.into_iter();
     let Some((first_name, mut out)) = iter.next() else {
+        check_cancel(cancel)?;
         return Ok(MergedIrModules {
             module: Module::new(),
             origins: ModuleOriginMap::default(),
         });
     };
+    check_cancel(cancel)?;
 
     let mut spans = Vec::new();
     let Some((second_name, second_mod)) = iter.next() else {
+        check_cancel(cancel)?;
         if out.dialect != Dialect::StaticArkTS && out.module_records.is_empty() {
             try_normalize_module_in_place(&mut out, first_name.as_ref(), policies)?;
         }
@@ -3275,6 +3291,7 @@ where
             },
         });
     };
+    check_cancel(cancel)?;
 
     let (rem_lower, _) = iter.size_hint();
     if let Some(hint_total) = 2usize.checked_add(rem_lower)
@@ -3294,15 +3311,17 @@ where
     push_origin_span(&mut spans, first_span)?;
 
     let second_span =
-        try_append_module_owned(&mut out, second_name.as_ref(), second_mod, policies)?;
+        try_append_module_owned(&mut out, second_name.as_ref(), second_mod, policies, cancel)?;
     drop(second_name);
     push_origin_span(&mut spans, second_span)?;
 
     for (mod_name, src) in iter {
-        let span = try_append_module_owned(&mut out, mod_name.as_ref(), src, policies)?;
+        check_cancel(cancel)?;
+        let span = try_append_module_owned(&mut out, mod_name.as_ref(), src, policies, cancel)?;
         drop(mod_name);
         push_origin_span(&mut spans, span)?;
     }
+    check_cancel(cancel)?;
 
     Ok(MergedIrModules {
         module: out,
@@ -3535,7 +3554,9 @@ fn try_append_module_owned(
     mod_name: &str,
     mut src: Module,
     chain: &SpecifierPolicyChain,
+    cancel: Option<&CancelToken>,
 ) -> Result<ModuleOriginSpan, ExecutionError> {
+    check_cancel(cancel)?;
     try_normalize_module_in_place(&mut src, mod_name, chain)?;
 
     let (class_offset, classes_end) =
@@ -3561,6 +3582,9 @@ fn try_append_module_owned(
             detail: format!("failed to reserve symbol remap table ({src_sym_len}): {err}"),
         })?;
     for i in 0..src_sym_len {
+        if (i & 255) == 0 {
+            check_cancel(cancel)?;
+        }
         let s = Sym::new(i as u32);
         let mapped =
             match src.sym.raw_mutf8(s) {
@@ -3578,13 +3602,14 @@ fn try_append_module_owned(
     src.sym.drop_index();
 
     let mut oob_empty_sym = None;
-    let const_map = try_remap_consts_into(
+    let const_map = try_remap_consts_into_cancellable(
         &src.consts,
         &mut dst.consts,
         &sym_map,
         &mut dst.sym,
         &mut oob_empty_sym,
         func_offset,
+        cancel,
     )?;
     src.consts = ConstPool::new();
     src.consts.drop_index();
@@ -3630,6 +3655,7 @@ fn try_append_module_owned(
     })
 }
 
+#[cfg(test)]
 fn try_remap_consts_into(
     src_consts: &ConstPool,
     dst_consts: &mut ConstPool,
@@ -3637,6 +3663,26 @@ fn try_remap_consts_into(
     dst_sym: &mut SymbolTable,
     oob_empty_sym: &mut Option<Sym>,
     func_offset: u32,
+) -> Result<Vec<ConstId>, ExecutionError> {
+    try_remap_consts_into_cancellable(
+        src_consts,
+        dst_consts,
+        sym_map,
+        dst_sym,
+        oob_empty_sym,
+        func_offset,
+        None,
+    )
+}
+
+fn try_remap_consts_into_cancellable(
+    src_consts: &ConstPool,
+    dst_consts: &mut ConstPool,
+    sym_map: &[Sym],
+    dst_sym: &mut SymbolTable,
+    oob_empty_sym: &mut Option<Sym>,
+    func_offset: u32,
+    cancel: Option<&CancelToken>,
 ) -> Result<Vec<ConstId>, ExecutionError> {
     enum ConstVisit<'a> {
         Enter(ConstId),
@@ -3693,13 +3739,21 @@ fn try_remap_consts_into(
     let mut out_items: Vec<ConstId> = Vec::new();
     let mut out_entries: Vec<ObjectEntry> = Vec::new();
 
+    let mut visit_steps = 0usize;
     for root_idx in 0..len {
+        if (root_idx & 255) == 0 {
+            check_cancel(cancel)?;
+        }
         let root_cid = ConstId::new(root_idx as u32);
         if mapped[root_idx].is_some() {
             continue;
         }
         stack.push(ConstVisit::Enter(root_cid));
         while let Some(step) = stack.pop() {
+            if (visit_steps & 255) == 0 {
+                check_cancel(cancel)?;
+            }
+            visit_steps = visit_steps.wrapping_add(1);
             match step {
                 ConstVisit::Enter(cid) => {
                     let Some(slot) = mapped.get(cid.index()) else {

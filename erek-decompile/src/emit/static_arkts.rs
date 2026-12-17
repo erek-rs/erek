@@ -118,9 +118,45 @@ pub(crate) struct StaticSplitPlan {
     direct_fields: HashSet<(ClassId, FieldId)>,
 }
 
+impl StaticSplitPlan {
+    #[inline]
+    pub(crate) fn direct_fields(&self) -> &HashSet<(ClassId, FieldId)> {
+        &self.direct_fields
+    }
+
+    pub(crate) fn static_split_plan_approx_heap_bytes(&self) -> u64 {
+        use super::prepared::{
+            hashmap_heap_bytes, hashset_plain_heap_bytes, string_heap_bytes, vec_heap_bytes,
+            vec_plain_heap_bytes,
+        };
+
+        (std::mem::size_of::<Self>() as u64)
+            .saturating_add(vec_heap_bytes(&self.planned, |p| {
+                string_heap_bytes(&p.rel_path)
+            }))
+            .saturating_add(vec_heap_bytes(&self.units, |u| {
+                string_heap_bytes(&u.rel_path)
+                    .saturating_add(string_heap_bytes(&u.record_name))
+                    .saturating_add(vec_plain_heap_bytes(&u.classes))
+            }))
+            .saturating_add(vec_heap_bytes(&self.unit_paths, string_heap_bytes))
+            .saturating_add(hashmap_heap_bytes(&self.cid_to_unit_idx, |_| 0, |_| 0))
+            .saturating_add(hashset_plain_heap_bytes(&self.direct_fields))
+    }
+}
+
 pub(crate) fn build_static_split_plan(
     module: &Module,
     index: &DecompileIndex,
+    opts: &EmitOptions,
+) -> StaticSplitPlan {
+    build_static_split_plan_with_fields(module, index, None, opts)
+}
+
+pub(crate) fn build_static_split_plan_with_fields(
+    module: &Module,
+    index: &DecompileIndex,
+    prebuilt_direct_fields: Option<&HashSet<(ClassId, FieldId)>>,
     opts: &EmitOptions,
 ) -> StaticSplitPlan {
     let policy = opts
@@ -151,7 +187,10 @@ pub(crate) fn build_static_split_plan(
         && active_overlay.is_some_and(|ov| !ov.covered_classes().is_empty());
 
     let emittable = collect_emittable_static_classes(module, opts, index);
-    let direct_fields = collect_directly_accessed_fields(module, index);
+    let direct_fields = match prebuilt_direct_fields {
+        Some(fields) => fields.clone(),
+        None => collect_directly_accessed_fields(module, index),
+    };
 
     // Group non-external classes by package prefix in deterministic first-seen order.
     let mut group_order: Vec<String> = Vec::new();

@@ -65,7 +65,7 @@ use crate::structure::{Leaf, SNode, structure_func_with_order};
 mod decl;
 mod expr;
 mod orphans;
-mod prepared;
+pub(crate) mod prepared;
 pub(crate) mod static_arkts;
 
 mod stmt;
@@ -421,6 +421,11 @@ impl EmitOptions {
     #[inline]
     pub(crate) fn active_overlay(&self) -> Option<&erek_ir::SymbolOverlay> {
         crate::names::active_symbol_overlay(self.symbol_overlay.as_deref())
+    }
+
+    #[inline]
+    pub(crate) fn active_overlay_arc(&self) -> Option<&std::sync::Arc<erek_ir::SymbolOverlay>> {
+        self.symbol_overlay.as_ref().filter(|ov| !ov.is_empty())
     }
 }
 

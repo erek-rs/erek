@@ -359,7 +359,8 @@ fn deflated_and_nested_container_arc_input_runs_across_all_subcommands() {
         assert!(rw.stats.optimized_changed);
 
         let cfg = erek_cli::taint::resolve_config(None, Some("ohos")).expect("ohos preset");
-        let taint_rep = erek_cli::taint::report(&mods[0], &cfg).expect("taint");
+        let taint_rep = erek_cli::taint::report(&mods[0], &erek_cli::taint::TaintOptions::new(cfg))
+            .expect("taint");
         assert_eq!(taint_rep.module, "deflated_entry");
     }
 

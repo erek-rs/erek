@@ -1,4 +1,4 @@
-//! Shared CLI input layer delegating to [`erek::input`] (`ADR-27`, `#125`).
+//! Shared CLI input layer delegating to [`erek::input`] (`ADR-27`, `#125`, `#148`).
 
 use std::path::Path;
 
@@ -30,6 +30,12 @@ pub fn load(path: &Path, selection: ModuleSelection<'_>) -> Result<Vec<InputModu
     Ok(erek::input::load(path, selection)?)
 }
 
+/// Read `path` from disk and resolve it to **exactly one** [`InputModule`] per
+/// `selection`, rejecting multi-module selections with [`CliError::User`].
+pub fn load_one(path: &Path, selection: ModuleSelection<'_>) -> Result<InputModule, CliError> {
+    Ok(erek::input::load_one(path, selection)?)
+}
+
 /// In-memory twin of [`load`]. `source_name` is used for provenance and the
 /// bare-bytecode module-name fallback.
 pub fn load_bytes(
@@ -38,6 +44,16 @@ pub fn load_bytes(
     selection: ModuleSelection<'_>,
 ) -> Result<Vec<InputModule>, CliError> {
     Ok(erek::input::load_bytes(bytes, source_name, selection)?)
+}
+
+/// In-memory twin of [`load_one`], resolving `bytes` to **exactly one**
+/// [`InputModule`] per `selection`.
+pub fn load_one_bytes(
+    bytes: &[u8],
+    source_name: &str,
+    selection: ModuleSelection<'_>,
+) -> Result<InputModule, CliError> {
+    Ok(erek::input::load_one_bytes(bytes, source_name, selection)?)
 }
 
 /// Extract every module of a container, rejecting bare `.abc` / `.hbc` buffers.
@@ -51,8 +67,8 @@ pub fn load_container_modules(
 /// Read and parse an OpenHarmony `arkguard` `nameCache.json` symbol/path
 /// restoration mapping. Unreadable paths and invalid JSON/schema map to
 /// [`CliError::User`] (exit code 1).
-pub fn load_name_cache(path: &Path) -> Result<erek::NameCache, CliError> {
-    Ok(erek::load_name_cache(path)?)
+pub fn load_name_cache(path: &Path) -> Result<erek::model_ohos::NameCache, CliError> {
+    Ok(erek::input::load_name_cache(path)?)
 }
 
 #[cfg(test)]
@@ -83,6 +99,11 @@ mod tests {
         assert_eq!(mods[0].name, "modules");
         assert_eq!(mods[0].abc.as_ref(), b"\x00\x01");
         assert_eq!(mods[0].provenance, "foo/modules.abc");
+
+        let one = load_one_bytes(b"\x00\x01", "foo/modules.abc", ModuleSelection::Single).unwrap();
+        assert_eq!(one.kind, erek_pkg::BytecodeKind::Abc);
+        assert_eq!(one.name, "modules");
+        assert_eq!(one.abc.as_ref(), b"\x00\x01");
     }
 
     #[test]

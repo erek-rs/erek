@@ -896,6 +896,40 @@ pub struct StaticLambdaRegistry {
     pub optional_undef_fields: HashSet<(ClassId, FieldId)>,
 }
 
+impl StaticLambdaRegistry {
+    pub(crate) fn static_lambdas_approx_heap_bytes(&self) -> u64 {
+        use crate::emit::prepared::{
+            hashmap_heap_bytes, hashset_plain_heap_bytes, string_heap_bytes, vec_heap_bytes,
+        };
+
+        let plans_bytes = hashmap_heap_bytes(
+            &self.plans,
+            |_| 0,
+            |plan| match &plan.binding {
+                LambdaCaptureBinding::ThisFields(fields) => {
+                    vec_heap_bytes(fields, string_heap_bytes)
+                }
+                LambdaCaptureBinding::LeadingParams { .. } => 0,
+            },
+        );
+        plans_bytes
+            .saturating_add(hashset_plain_heap_bytes(&self.suppressed_classes))
+            .saturating_add(hashset_plain_heap_bytes(&self.suppressed_helpers))
+            .saturating_add(hashmap_heap_bytes(
+                &self.leading_captured_params,
+                |_| 0,
+                |_| 0,
+            ))
+            .saturating_add(hashset_plain_heap_bytes(&self.foldable_ctor_calls))
+            .saturating_add(hashset_plain_heap_bytes(&self.optional_undef_params))
+            .saturating_add(hashset_plain_heap_bytes(&self.nullable_params))
+            .saturating_add(hashset_plain_heap_bytes(&self.optional_undef_returns))
+            .saturating_add(hashset_plain_heap_bytes(&self.nullable_returns))
+            .saturating_add(hashset_plain_heap_bytes(&self.nullable_fields))
+            .saturating_add(hashset_plain_heap_bytes(&self.optional_undef_fields))
+    }
+}
+
 /// Whether `cls` has compiler-synthesized lambda carrier metadata or naming.
 #[must_use]
 pub fn is_lambda_carrier_class_candidate(module: &Module, cls: &ClassData) -> bool {

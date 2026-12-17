@@ -32,7 +32,7 @@ Global flags accepted before or after any subcommand:
 
 ## 3. Exit Codes, Stdio Discipline & Global Allocator
 
-Full specification in [`../design/cli.md`](../design/cli.md), [`../design/standards.md`](../design/standards.md), and [`../design/decisions.md`](../design/decisions.md):
+Full architecture and stream contract in [`src/lib.rs`](src/lib.rs) crate-level rustdoc:
 
 - **`0` — Success**: primary artifacts (`.pa`, `.hasm`, `.js`/`.ts`/`.ets`, `.abc`, `.hbc`, aligned text, or `--json` object/array) are written strictly to `stdout` or `-o <path>` with zero diagnostic chatter on `stdout` (`BrokenPipe` on `stdout` exits `0` cleanly; `--timings` and `--forensic` diagnostics go exclusively to `stderr`).
 - **`1` — User / Invocation Error**: invalid CLI flags (`clap` parse errors remapped from `2` to `1`, `--jobs 0`, `--forensic` on unsupported subcommands, `--arkui` or `--name-cache` on `.hbc`, conflicting `--pta` / `--pta-budget` with `--alias-rung < 2`, or unsupported `asm --version`), unreadable inputs, undisambiguated multi-module containers, existing `extract` targets without `--force`, unparseable `.pa` text, invalid `nameCache.json`, or invalid `taint.toml` / `--preset` arguments (`stderr`).
