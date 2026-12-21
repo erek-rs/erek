@@ -69,7 +69,9 @@ pub use session::PtaSession;
 #[cfg(test)]
 use env::{EnvChain, join_chains};
 
-/// Default propagation-step budget (worklist pops). Generous — corpus
+/// Default combined solver step budget charged across propagated delta
+/// `(pointer, object)` facts, lexical-environment capture-site joins, and
+/// lexical-environment RPO block worklist dispatches. Generous — corpus
 /// modules are small; the cap exists so a pathological module degrades
 /// loudly to rung 1 instead of hanging the driver.
 pub const DEFAULT_STEP_BUDGET: usize = 25_000_000;
@@ -484,8 +486,11 @@ enum Handler {
 /// Engine configuration.
 #[derive(Clone, Debug)]
 pub struct PtaConfig {
-    /// Propagation-step budget (worklist pops); a cut sets
-    /// [`PtaStats::capped`] and the driver degrades to rung 1.
+    /// Combined solver step budget charged across propagated delta
+    /// `(pointer, object)` facts in the PTA worklist, lexical-environment
+    /// capture-site joins, and lexical-environment RPO block worklist
+    /// dispatches; a cut sets [`PtaStats::capped`] and the driver degrades to
+    /// rung 1.
     pub step_budget: usize,
     /// Lexical-environment stack depth cap.
     pub max_env_depth: usize,
@@ -539,11 +544,17 @@ pub struct PtaStats {
     pub call_sites_partial: usize,
     /// Fixed-point rounds of the lexical-environment capture analysis.
     pub env_rounds: usize,
-    /// Exact propagation steps consumed across `env_analysis` and the
-    /// delta-worklist solver (`<= step_budget`).
+    /// Exact combined steps consumed across lexical-environment RPO block
+    /// dispatches, lexical-environment capture-site joins, and propagated delta
+    /// `(pointer, object)` facts (`<= step_budget`).
     pub steps_taken: usize,
     /// Number of callees collapsed into `PackedCtx::COLLAPSED` (`0-CFA`; `#98`).
     pub collapsed_0cfa_funcs: usize,
+    /// `true` when whole-module PTA executed entirely in collapsed `0-CFA`
+    /// mode, either because [`PtaConfig::context_collapse_threshold`] was
+    /// `Some(0)` or because `module.functions.len() >= 16_384` triggered
+    /// automatic whole-module `0-CFA` collapse.
+    pub global_0cfa: bool,
     /// The step budget fired (the driver degrades to rung 1).
     pub capped: bool,
     /// `true` whenever `roots: Option<&[FuncId]>` excluded at least one
@@ -798,9 +809,7 @@ pub fn try_analyze_adaptive_with_links<'m>(
     allow_0cfa_retry: bool,
 ) -> Result<Outcome<AdaptivePtaStage<'m>>, ExecutionError> {
     let first = try_analyze_with_links_and_roots(module, links, base_graph, config, None)?;
-    let already_collapsed_to_0cfa = config.context_collapse_threshold == Some(0)
-        || (config.context_collapse_threshold.is_some()
-            && module.functions.len() >= WHOLE_MODULE_0CFA_FUNC_THRESHOLD);
+    let already_collapsed_to_0cfa = first.value.stats.global_0cfa;
     let (final_outcome, retried_0cfa_from) =
         if first.value.stats.capped && allow_0cfa_retry && !already_collapsed_to_0cfa {
             let first_stats = first.value.stats;

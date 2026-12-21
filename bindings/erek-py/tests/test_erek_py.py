@@ -361,12 +361,28 @@ def test_name_cache_decompile_analyze_taint_and_validation() -> None:
 
     with pytest.raises(TypeError):
         erek.decompile_bytes(abc, name_cache=123)  # type: ignore[arg-type]
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as bad_utf8:
         erek.decompile_bytes(abc, name_cache="\ud800")
-    with pytest.raises(ValueError):
+    assert bad_utf8.value.erek_kind == "user"
+    assert bad_utf8.value.erek_stage == "config"
+    assert bad_utf8.value.erek_code == "invalid_config"
+
+    with pytest.raises(ValueError) as bad_json:
         erek.decompile_bytes(abc, name_cache="{bad json")
-    with pytest.raises(ValueError):
+    assert bad_json.value.erek_kind == "user"
+    assert bad_json.value.erek_stage == "config"
+    assert bad_json.value.erek_code == "invalid_config"
+
+    with pytest.raises(ValueError) as bad_hbc_nc:
         erek.decompile_bytes(HBC_HDR_V96 + b"\x00" * 116, source_name="app.hbc", name_cache=nc_json)
+    assert bad_hbc_nc.value.erek_kind == "user"
+    assert bad_hbc_nc.value.erek_code == "invalid_argument"
+
+    with pytest.raises(ValueError) as bad_zip:
+        erek.inspect_zip_entries(b"corrupt-zip")
+    assert bad_zip.value.erek_kind == "processing"
+    assert bad_zip.value.erek_stage == "container"
+    assert bad_zip.value.erek_code == "container_format"
 
 
 def test_decompile_guard_comments_flag() -> None:

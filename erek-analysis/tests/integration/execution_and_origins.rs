@@ -645,6 +645,7 @@ fn adaptive_pta_stage_covers_1cfa_0cfa_retry_disabled_retry_and_rung1_base_graph
     assert!(retried_out.is_complete());
     assert_eq!(retried_out.value.alias_rung_used(), 2);
     assert!(!retried_out.value.stats().capped);
+    assert!(retried_out.value.stats().global_0cfa);
     assert_eq!(retried_out.value.stats().steps_taken, steps_0cfa);
     match &retried_out.value {
         AdaptivePtaStage::Rung2 {
@@ -652,6 +653,7 @@ fn adaptive_pta_stage_covers_1cfa_0cfa_retry_disabled_retry_and_rung1_base_graph
             ..
         } => {
             assert!(first_stats.capped);
+            assert!(!first_stats.global_0cfa);
             assert_eq!(first_stats.steps_taken, mid_budget);
         }
         other => panic!("expected Rung2 with retried_0cfa_from: Some(_), got {other:?}"),

@@ -85,7 +85,7 @@ Higher-order summaries (`Array.prototype.{forEach,map,filter}`, `String.prototyp
 ### Alias Oracle Rungs (`0` / `1` / `2`) & Pluggable Platform Models
 - **Rung 0** (`Rung0AliasOracle`): intraprocedural SSA def-chain allocation-site walk (the universal sound fallback floor).
 - **Rung 1** (`Rung1AliasOracle`): memoized demand-driven backward `points_to` with balanced call-site context stacks plus one-pass `CallGraph::refine_with_points_to`.
-- **Rung 2** (`Rung2AliasOracle`, default `alias_rung = 2`): adaptive whole-module `1-CFA` / `0-CFA` Andersen PTA (collapsing high-fan-in callees above `DEFAULT_CONTEXT_COLLAPSE_THRESHOLD` into shared `0-CFA` activations, retrying whole-module `0-CFA` on step-budget saturation before degrading to Rung 1) with on-the-fly call-graph co-evolution, `ClosedDispatchIndex::build_with_reactive` refinement, `ReactiveModelIndex` cell/bridge/channel resolution, `NewLexEnv` capture disambiguation, and fresh summary-container call-site keying. `TaintProblem` pairs whole-module PTA with `S_corridor_safe` sink-corridor gating, iterative Tarjan Root-SCC `Zero` seeding, continuation-observer return pruning, and `TaintConfig::ifds_step_budget` telemetry (`ifds_steps`, `ifds_capped`).
+- **Rung 2** (`Rung2AliasOracle`, default `alias_rung = 2`): adaptive whole-module `1-CFA` / `0-CFA` Andersen PTA (collapsing high-fan-in callees above `DEFAULT_CONTEXT_COLLAPSE_THRESHOLD` into shared `0-CFA` activations, starting directly in whole-module `0-CFA` at `>= 16,384` functions as `PtaExecutionStatus::Converged0CfaInitial`, or retrying whole-module `0-CFA` on step-budget saturation before degrading to Rung 1) with on-the-fly call-graph co-evolution, `ClosedDispatchIndex::build_with_reactive` refinement, `ReactiveModelIndex` cell/bridge/channel resolution, `NewLexEnv` capture disambiguation, and fresh summary-container call-site keying. `TaintProblem` pairs whole-module PTA with `S_corridor_safe` sink-corridor gating, iterative Tarjan Root-SCC `Zero` seeding, continuation-observer return pruning, and `TaintConfig::ifds_step_budget` telemetry (`ifds_steps`, `ifds_capped`).
 - **Pluggable Platform Models & `CompositePlatform` (`TaintConfig::platform_model` + `lifecycle_harness`)**: `TaintPlatformModel` extends `erek_analysis::bridge::AnalysisPlatform`; `PreparedModule` invokes `prepare_module` automatically on owned modules (and clones-then-prepares borrowed modules only when `needs_prepare_module` returns `true`), builds `ModuleLinkTable::build_with_policy_chain` using `model.specifier_policy_chain()`, synthesizes steady-state component lifecycle harnesses (`__erek_lifecycle_harness__`) via `EntryPlan` when `lifecycle_harness` is enabled, caches `Arc<ReactiveModelIndex>` once across call-graph, PTA, closed-dispatch, and `TaintProblem`, and runs cold-path 16-domain `ReactiveTaintIndex` harvesting plus thin channel-wrapper specialization before IFDS tabulation. `CompositePlatform` + `compose_taint_configs` / `apply_taint_config` iteratively flatten nested composites, dynamically bind disjoint `ChannelDomain` slots via `ChannelRegistry`, share a single `StaticLexEnvIndex` across child models, expose `CompositePlatform::link_bridge_modules`, and wire cross-VM `BridgeSurface` `BRIDGE_INIT_FUNC` ordering, `SharedPreamble` offset shifting, wired vs. unwired event-listener fallback scrubbing, exported bridge module steady-state scheduling, and host `BridgeEventEmitSite` → listener `DeclareWatchInfo` + `gap_edges` edges with zero cross-model crate coupling.
 
 ## 3. Soundness & Determinism Invariants
@@ -96,10 +96,12 @@ Higher-order summaries (`Array.prototype.{forEach,map,filter}`, `String.prototyp
 - **Sound `Rung0` Floor on Budget Cuts**: Incomplete or depth-capped Rung 1/2 queries
   fall back to `Rung0` local def-chains without fabricating must-alias kills. Whole-module
   Rung-2 PTA delegates to `erek_analysis::dataflow::pta::try_analyze_adaptive_with_links`
-  (`1-CFA` → `0-CFA` retry → Rung-1 fallback, surfaced on `TaintReport::pta_status` via
-  `PtaExecutionStatus`) so `Outcome::completion` remains `Completion::Complete` under Rung-1
-  fallback while `TaintConfig::ifds_step_budget` saturation reports
-  `Completion::BudgetExceeded { steps }` and cooperative `CancelToken` cancellation returns
+  (`1-CFA` / initial whole-module `0-CFA` → `0-CFA` retry → Rung-1 fallback, surfaced on
+  `TaintReport::pta_status` via `PtaExecutionStatus`) so `Outcome::completion` remains
+  `Completion::Complete` under Rung-1 fallback, whereas `TaintConfig::ifds_step_budget`
+  saturation reports `Completion::BudgetExceeded { steps }` (returning deterministic partial
+  hits, so zero hits under `BudgetExceeded` is an inconclusive negative result rather than
+  proof of absence of flows) and cooperative `CancelToken` cancellation returns
   `Err(ExecutionError::Cancelled)`.
 - **Frame-ABI Discipline (`N66`)**: Call, callback-gap, `CallReturn`, `CallbackParam`, and
   `JsBridgeRegistrationSpec` proxy-bridge parameter binding honors implicit

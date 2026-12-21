@@ -45,7 +45,8 @@ pub(crate) fn parse_fallback_lexenv(name: &str) -> Option<(usize, usize)> {
 #[derive(Clone)]
 pub(crate) struct OrphanScopeTable {
     owned_entry_frames: Vec<Option<(usize, u16)>>,
-    consumed: BTreeSet<FuncId>,
+    consumed: std::sync::Arc<BTreeSet<FuncId>>,
+    consumed_shared: bool,
     split_record_entries: BTreeSet<FuncId>,
     is_split: bool,
 }
@@ -55,6 +56,31 @@ impl OrphanScopeTable {
         module: &Module,
         index: &DecompileIndex,
         consumed: &BTreeSet<FuncId>,
+        unwrapped_inits: &BTreeSet<FuncId>,
+    ) -> Self {
+        Self::build_inner(
+            module,
+            index,
+            std::sync::Arc::new(consumed.clone()),
+            false,
+            unwrapped_inits,
+        )
+    }
+
+    pub(crate) fn build_with_shared_consumed(
+        module: &Module,
+        index: &DecompileIndex,
+        consumed: std::sync::Arc<BTreeSet<FuncId>>,
+        unwrapped_inits: &BTreeSet<FuncId>,
+    ) -> Self {
+        Self::build_inner(module, index, consumed, true, unwrapped_inits)
+    }
+
+    fn build_inner(
+        module: &Module,
+        index: &DecompileIndex,
+        consumed: std::sync::Arc<BTreeSet<FuncId>>,
+        consumed_shared: bool,
         unwrapped_inits: &BTreeSet<FuncId>,
     ) -> Self {
         let n = module.functions.len();
@@ -71,17 +97,24 @@ impl OrphanScopeTable {
         }
         Self {
             owned_entry_frames,
-            consumed: consumed.clone(),
+            consumed,
+            consumed_shared,
             split_record_entries: index.split_record_entries.clone().unwrap_or_default(),
             is_split: !index.is_single_file_build,
         }
     }
 
     pub(crate) fn orphan_scope_approx_heap_bytes(&self) -> u64 {
-        use super::prepared::{btreeset_heap_bytes, vec_plain_heap_bytes};
+        use super::prepared::{arc_box_heap_bytes, btreeset_heap_bytes, vec_plain_heap_bytes};
 
+        let consumed_bytes = if self.consumed_shared {
+            0
+        } else {
+            arc_box_heap_bytes::<BTreeSet<FuncId>>()
+                .saturating_add(btreeset_heap_bytes(&self.consumed, |_| 0))
+        };
         vec_plain_heap_bytes(&self.owned_entry_frames)
-            .saturating_add(btreeset_heap_bytes(&self.consumed, |_| 0))
+            .saturating_add(consumed_bytes)
             .saturating_add(btreeset_heap_bytes(&self.split_record_entries, |_| 0))
     }
 

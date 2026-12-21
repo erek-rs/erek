@@ -3444,3 +3444,984 @@ fn cancel_token_precancelled_mid_run_and_witness_replay_return_cancelled() {
         Err(ExecutionError::Cancelled)
     ));
 }
+
+#[test]
+fn pta_execution_status_distinguishes_initial_0cfa_from_1cfa_and_retry() {
+    let mut m_small = Module::new();
+    let d_mod = m_small.sym.intern("LMod0Cfa;");
+    let n_mod = m_small.sym.intern("Mod0Cfa");
+    let cid = ClassId::new(0);
+    m_small.classes.push(ClassData::new(d_mod, n_mod));
+
+    let empty_shape = m_small.consts.push_object([]);
+    let s_hop = m_small.sym.intern("hop");
+    let s_prop = m_small.sym.intern("secret");
+
+    let (id_fn, b_id, id_params) = add_fn(&mut m_small, cid, "boxChain", FunctionKind::Function, 4);
+    let mut cur = id_params[3];
+    for _ in 0..8 {
+        let box_obj = emit_val(&mut m_small, b_id, Op::AllocObject { shape: empty_shape });
+        emit_void(
+            &mut m_small,
+            b_id,
+            Op::StoreProp {
+                object: box_obj,
+                name: s_hop,
+                value: cur,
+            },
+        );
+        cur = emit_val(
+            &mut m_small,
+            b_id,
+            Op::LoadProp {
+                object: box_obj,
+                name: s_hop,
+            },
+        );
+    }
+    emit_void(&mut m_small, b_id, Op::Return { value: Some(cur) });
+
+    let (main_fn, b_main, _) = add_fn(&mut m_small, cid, "entry", FunctionKind::Function, 3);
+    m_small.func_mut(main_fn).unwrap().role = erek_ir::FuncRole::ModuleInit;
+    let s_src = m_small.sym.intern("HOST_SRC");
+    let s_sink = m_small.sym.intern("sink");
+    let id_ref = m_small.consts.push(Const::method_ref(id_fn));
+    let id_callee = emit_val(&mut m_small, b_main, Op::LoadConst(id_ref));
+    let src_val = emit_val(
+        &mut m_small,
+        b_main,
+        Op::TryGetGlobal {
+            name: s_src,
+            default: None,
+        },
+    );
+    let shared_obj = emit_val(&mut m_small, b_main, Op::AllocObject { shape: empty_shape });
+    emit_void(
+        &mut m_small,
+        b_main,
+        Op::StoreProp {
+            object: shared_obj,
+            name: s_prop,
+            value: src_val,
+        },
+    );
+    let mut first_res = None;
+    for site_idx in 0..8 {
+        let boxed = emit_val(
+            &mut m_small,
+            b_main,
+            Op::Call {
+                callee: id_callee,
+                this: None,
+                args: vec![shared_obj],
+                kind: CallKind::Direct,
+            },
+        );
+        if site_idx == 0 {
+            first_res = Some(boxed);
+        }
+    }
+    let loaded = emit_val(
+        &mut m_small,
+        b_main,
+        Op::LoadProp {
+            object: first_res.expect("site 0 result"),
+            name: s_prop,
+        },
+    );
+    let sink_callee = emit_val(
+        &mut m_small,
+        b_main,
+        Op::TryGetGlobal {
+            name: s_sink,
+            default: None,
+        },
+    );
+    let _ = emit_val(
+        &mut m_small,
+        b_main,
+        Op::Call {
+            callee: sink_callee,
+            this: None,
+            args: vec![loaded],
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m_small, b_main, Op::Return { value: None });
+
+    let base_cfg = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "HOST_SRC".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "sink".to_owned(),
+        }],
+        lifecycle_harness: false,
+        ..TaintConfig::default()
+    };
+
+    // 1. `< 16_384` functions: whole-module PTA runs in `1-CFA` (`!stats.global_0cfa`)
+    //    and reports `PtaExecutionStatus::Converged1Cfa`.
+    let prep_small = PreparedModule::borrowed(&m_small, &base_cfg);
+    let out_1cfa = try_run_taint_prepared(&prep_small, &base_cfg).expect("1-CFA ok");
+    assert_eq!(out_1cfa.completion, Completion::Complete);
+    assert_eq!(out_1cfa.value.alias_rung_used, 2);
+    assert_eq!(out_1cfa.value.hits.len(), 1);
+    let steps_1cfa = match out_1cfa.value.pta_status {
+        PtaExecutionStatus::Converged1Cfa(stats) => {
+            assert!(!stats.capped);
+            assert!(!stats.global_0cfa);
+            stats.steps_taken
+        }
+        other => panic!("expected Converged1Cfa, got {other:?}"),
+    };
+
+    // 2. `1-CFA -> 0-CFA` retry reports `PtaExecutionStatus::Converged0CfaRetry`
+    //    with `!first_capped.global_0cfa` and `final_stats.global_0cfa`.
+    let cg_small = CallGraph::build_with_reactive(
+        prep_small.module(),
+        prep_small.links(),
+        prep_small.reactive_model(),
+    );
+    let steps_0cfa = erek_analysis::dataflow::pta::analyze_with_links_and_roots(
+        prep_small.module(),
+        prep_small.links(),
+        &cg_small,
+        &PtaConfig {
+            context_collapse_threshold: Some(0),
+            reactive_model: Some(Arc::clone(prep_small.reactive_model())),
+            ..PtaConfig::default()
+        },
+        None,
+    )
+    .stats()
+    .steps_taken;
+    assert!(steps_0cfa + 4 < steps_1cfa);
+    let mid_budget = (steps_0cfa + steps_1cfa) / 2;
+    let mid_cfg = TaintConfig {
+        pta_step_budget: Some(mid_budget),
+        ..base_cfg.clone()
+    };
+    let retry_stage = build_graph_stage_with_retry(
+        prep_small.module(),
+        prep_small.links(),
+        &cg_small,
+        prep_small.reactive_model(),
+        &mid_cfg,
+        None,
+        true,
+    )
+    .expect("retry stage");
+    match retry_stage.pta_status() {
+        PtaExecutionStatus::Converged0CfaRetry {
+            first_capped,
+            final_stats,
+        } => {
+            assert!(first_capped.capped);
+            assert!(!first_capped.global_0cfa);
+            assert!(!final_stats.capped);
+            assert!(final_stats.global_0cfa);
+        }
+        other => panic!("expected Converged0CfaRetry, got {other:?}"),
+    }
+
+    // 3. `>= 16_384` functions: whole-module PTA automatically starts directly in
+    //    collapsed `0-CFA` (`stats.global_0cfa == true`) and MUST report
+    //    `PtaExecutionStatus::Converged0CfaInitial(stats)`, never `Converged1Cfa`.
+    let mut m_mega = m_small.clone();
+    let stub_sym = m_mega.sym.intern("ext_stub");
+    while m_mega.functions.len() < 16_384 {
+        let mut ext = FunctionData::new(cid, stub_sym, FunctionKind::Function);
+        ext.is_external = true;
+        m_mega.functions.push(ext);
+    }
+    let prep_mega = PreparedModule::borrowed(&m_mega, &base_cfg);
+    for out_init_0cfa in [
+        try_run_taint(&m_mega, &base_cfg).expect("mega try_run_taint"),
+        try_run_taint_prepared(&prep_mega, &base_cfg).expect("mega try_run_taint_prepared"),
+    ] {
+        assert_eq!(out_init_0cfa.completion, Completion::Complete);
+        assert_eq!(out_init_0cfa.value.alias_rung_used, 2);
+        assert_eq!(out_init_0cfa.value.hits.len(), 1);
+        match out_init_0cfa.value.pta_status {
+            PtaExecutionStatus::Converged0CfaInitial(stats) => {
+                assert!(!stats.capped);
+                assert!(stats.global_0cfa);
+                assert_eq!(stats.steps_taken, steps_0cfa);
+            }
+            other => panic!("expected Converged0CfaInitial, got {other:?}"),
+        }
+    }
+
+    // 4. Budget-capped `>= 16_384`-fn module skips redundant `0-CFA` retry and
+    //    degrades cleanly to `FellBackToRung1` with `capped_stats.global_0cfa == true`.
+    let tiny_cfg = TaintConfig {
+        pta_step_budget: Some(1),
+        ..base_cfg
+    };
+    let out_mega_fb = try_run_taint_prepared(&prep_mega, &tiny_cfg).expect("mega fallback");
+    assert_eq!(out_mega_fb.completion, Completion::Complete);
+    assert_eq!(out_mega_fb.value.alias_rung_used, 1);
+    match out_mega_fb.value.pta_status {
+        PtaExecutionStatus::FellBackToRung1 { capped_stats } => {
+            assert!(capped_stats.capped);
+            assert!(capped_stats.global_0cfa);
+        }
+        other => panic!("expected FellBackToRung1, got {other:?}"),
+    }
+}
+
+#[test]
+fn late_cancel_token_after_ifds_before_report_publication_returns_cancelled() {
+    use std::borrow::Cow;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+    use crate::platform::{PlatformNameRules, ReactiveTaintBuildCtx};
+    use crate::reactive::ReactiveTaintIndex;
+    use crate::summary::{Endpoint, Summary};
+
+    // 1. Post-IFDS cancellation during `reconcile_sparse_skipped_calls` on a 0-sink run.
+    {
+        let mut m = Module::new();
+        let d_mod = m.sym.intern("LPostIfdsSparseCancel;");
+        let n_mod = m.sym.intern("PostIfdsSparseCancel");
+        let cid = ClassId::new(0);
+        m.classes.push(ClassData::new(d_mod, n_mod));
+        let (main_fn, b_main, _) = add_fn(&mut m, cid, "entry", FunctionKind::Function, 3);
+        m.func_mut(main_fn).unwrap().role = erek_ir::FuncRole::ModuleInit;
+
+        let s_src = m.sym.intern("HOST_SRC");
+        let s_skipped = m.sym.intern("skippedHelper");
+        let c_one = m.consts.push(Const::Int32(1));
+
+        let raw = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_src,
+                default: None,
+            },
+        );
+        let one = emit_val(&mut m, b_main, Op::LoadConst(c_one));
+        let skipped_callee = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_skipped,
+                default: None,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: skipped_callee,
+                this: None,
+                args: vec![one],
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(&mut m, b_main, Op::Return { value: Some(raw) });
+
+        #[derive(Debug)]
+        struct SparseReconcileCancelRules {
+            token: CancelToken,
+            armed: AtomicBool,
+            fired: AtomicBool,
+        }
+        impl PlatformNameRules for SparseReconcileCancelRules {
+            fn global_alias_cow(&self, name: &str) -> Option<Cow<'static, str>> {
+                if self.armed.load(Ordering::Relaxed) && name == "skippedHelper" {
+                    self.fired.store(true, Ordering::Relaxed);
+                    self.token.cancel();
+                }
+                None
+            }
+        }
+        #[derive(Debug)]
+        struct SparseReconcileCancelModel {
+            rules: Arc<SparseReconcileCancelRules>,
+        }
+        impl AnalysisPlatform for SparseReconcileCancelModel {}
+        impl TaintPlatformModel for SparseReconcileCancelModel {
+            fn name_rules(&self) -> &dyn PlatformNameRules {
+                &*self.rules
+            }
+            fn build_reactive_taint(&self, _ctx: &ReactiveTaintBuildCtx<'_>) -> ReactiveTaintIndex {
+                self.rules.armed.store(true, Ordering::Relaxed);
+                ReactiveTaintIndex::default()
+            }
+        }
+
+        let token = CancelToken::new();
+        let rules = Arc::new(SparseReconcileCancelRules {
+            token: token.clone(),
+            armed: AtomicBool::new(false),
+            fired: AtomicBool::new(false),
+        });
+        let model: Arc<dyn TaintPlatformModel> = Arc::new(SparseReconcileCancelModel {
+            rules: Arc::clone(&rules),
+        });
+        let base_cfg = TaintConfig {
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "HOST_SRC".to_owned(),
+            }],
+            sinks: Vec::new(),
+            lifecycle_harness: false,
+            platform_model: Some(Arc::clone(&model)),
+            ..TaintConfig::default()
+        };
+        let prep = PreparedModule::borrowed(&m, &base_cfg);
+        let cancel_cfg = TaintConfig {
+            cancel: Some(token),
+            ..base_cfg
+        };
+        assert_eq!(
+            try_run_taint_prepared_full(&prep, &cancel_cfg).unwrap_err(),
+            ExecutionError::Cancelled
+        );
+        assert!(
+            rules.fired.load(Ordering::Relaxed),
+            "expected cancellation to fire inside post-IFDS reconcile_sparse_skipped_calls"
+        );
+    }
+
+    // 2. Post-IFDS cancellation during `collect_hits` on a ZERO-hit report
+    //    (where `PathIndex::build` and `reconstruct_path` are never entered).
+    {
+        let mut m = Module::new();
+        let d_mod = m.sym.intern("LPostIfdsZeroHitCancel;");
+        let n_mod = m.sym.intern("PostIfdsZeroHitCancel");
+        let cid = ClassId::new(0);
+        m.classes.push(ClassData::new(d_mod, n_mod));
+        let (main_fn, b_main, _) = add_fn(&mut m, cid, "entry", FunctionKind::Function, 3);
+        m.func_mut(main_fn).unwrap().role = erek_ir::FuncRole::ModuleInit;
+
+        let s_src = m.sym.intern("HOST_SRC");
+        let s_sink = m.sym.intern("sink");
+        let c_clean = m.consts.push(Const::Int32(42));
+
+        let tainted = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_src,
+                default: None,
+            },
+        );
+        let clean = emit_val(&mut m, b_main, Op::LoadConst(c_clean));
+        let sink_callee = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_sink,
+                default: None,
+            },
+        );
+        // `tainted` is live across `sink(clean)` to `Return(tainted)`, so
+        // `has_non_zero_fact_at(sink_call)` is true while `hits` remains empty!
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: sink_callee,
+                this: None,
+                args: vec![clean],
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_main,
+            Op::Return {
+                value: Some(tainted),
+            },
+        );
+
+        #[derive(Debug)]
+        struct ZeroHitPostSolveRules {
+            token: CancelToken,
+            armed: AtomicBool,
+            fired: AtomicBool,
+        }
+        impl PlatformNameRules for ZeroHitPostSolveRules {
+            fn global_alias_cow(&self, name: &str) -> Option<Cow<'static, str>> {
+                if self.armed.load(Ordering::Relaxed) && name == "sink" {
+                    self.fired.store(true, Ordering::Relaxed);
+                    self.token.cancel();
+                }
+                None
+            }
+        }
+        #[derive(Debug)]
+        struct ZeroHitPostSolveModel {
+            rules: Arc<ZeroHitPostSolveRules>,
+        }
+        impl AnalysisPlatform for ZeroHitPostSolveModel {}
+        impl TaintPlatformModel for ZeroHitPostSolveModel {
+            fn name_rules(&self) -> &dyn PlatformNameRules {
+                &*self.rules
+            }
+            fn build_reactive_taint(&self, _ctx: &ReactiveTaintBuildCtx<'_>) -> ReactiveTaintIndex {
+                self.rules.armed.store(true, Ordering::Relaxed);
+                ReactiveTaintIndex::default()
+            }
+        }
+
+        let base_cfg = TaintConfig {
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "HOST_SRC".to_owned(),
+            }],
+            sinks: vec![SinkSpec::Call {
+                name: "sink".to_owned(),
+            }],
+            lifecycle_harness: false,
+            ..TaintConfig::default()
+        };
+        let baseline = try_run_taint(&m, &base_cfg).expect("baseline ok");
+        assert!(baseline.value.hits.is_empty());
+
+        let token = CancelToken::new();
+        let rules = Arc::new(ZeroHitPostSolveRules {
+            token: token.clone(),
+            armed: AtomicBool::new(false),
+            fired: AtomicBool::new(false),
+        });
+        let model: Arc<dyn TaintPlatformModel> = Arc::new(ZeroHitPostSolveModel {
+            rules: Arc::clone(&rules),
+        });
+        let prep_cfg = TaintConfig {
+            platform_model: Some(Arc::clone(&model)),
+            ..base_cfg.clone()
+        };
+        let prep = PreparedModule::borrowed(&m, &prep_cfg);
+        let run_cfg = TaintConfig {
+            cancel: Some(token),
+            ..prep_cfg
+        };
+        assert_eq!(
+            try_run_taint_prepared(&prep, &run_cfg).unwrap_err(),
+            ExecutionError::Cancelled
+        );
+        assert!(
+            rules.fired.load(Ordering::Relaxed),
+            "expected cancellation to fire on zero-hit sink scan after IFDS"
+        );
+    }
+
+    // 3. Late cancellation INSIDE `reconstruct_path` (after `collect_hits`,
+    //    `shrink_for_path_replay`, and `PathIndex::build` have already succeeded)
+    //    right before `hits.sort_by` and `Ok(Outcome)` publication.
+    {
+        let mut m = Module::new();
+        let d_mod = m.sym.intern("LLateWitnessReplayCancel;");
+        let n_mod = m.sym.intern("LateWitnessReplayCancel");
+        let cid = ClassId::new(0);
+        m.classes.push(ClassData::new(d_mod, n_mod));
+        let (main_fn, b_main, _) = add_fn(&mut m, cid, "entry", FunctionKind::Function, 3);
+        m.func_mut(main_fn).unwrap().role = erek_ir::FuncRole::ModuleInit;
+
+        let s_src = m.sym.intern("HOST_SRC");
+        let s_relay = m.sym.intern("fwRelay");
+        let s_sink = m.sym.intern("sink");
+
+        let raw = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_src,
+                default: None,
+            },
+        );
+        let relay_callee = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_relay,
+                default: None,
+            },
+        );
+        let relayed = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: relay_callee,
+                this: None,
+                args: vec![raw],
+                kind: CallKind::Dynamic,
+            },
+        );
+        let sink_callee = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_sink,
+                default: None,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: sink_callee,
+                this: None,
+                args: vec![relayed],
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_void(&mut m, b_main, Op::Return { value: None });
+
+        // `stage`: 0 = pre-IFDS setup, 1 = IFDS running / awaiting `collect_hits`,
+        // 2 = inside post-`collect_hits` witness replay (`reconstruct_path`).
+        #[derive(Debug)]
+        struct LateReplayState {
+            token: CancelToken,
+            stage: AtomicU8,
+            fired_in_replay: AtomicBool,
+            relay_summary: OnceLock<Summary>,
+        }
+        #[derive(Debug)]
+        struct LateReplayRules {
+            state: Arc<LateReplayState>,
+        }
+        impl PlatformNameRules for LateReplayRules {
+            fn global_alias_cow(&self, name: &str) -> Option<Cow<'static, str>> {
+                if name == "sink" && self.state.stage.load(Ordering::Relaxed) == 1 {
+                    self.state.stage.store(2, Ordering::Relaxed);
+                }
+                None
+            }
+        }
+        #[derive(Debug)]
+        struct LateReplayModel {
+            state: Arc<LateReplayState>,
+            rules: LateReplayRules,
+        }
+        impl AnalysisPlatform for LateReplayModel {}
+        impl TaintPlatformModel for LateReplayModel {
+            fn name_rules(&self) -> &dyn PlatformNameRules {
+                &self.rules
+            }
+            fn build_reactive_taint(&self, _ctx: &ReactiveTaintBuildCtx<'_>) -> ReactiveTaintIndex {
+                self.state.stage.store(1, Ordering::Relaxed);
+                ReactiveTaintIndex::default()
+            }
+            fn lookup_framework_summary(&self, name: &str, argc: usize) -> Option<&Summary> {
+                if name == "fwRelay" && argc == 1 {
+                    if self.state.stage.load(Ordering::Relaxed) == 2 {
+                        self.state.fired_in_replay.store(true, Ordering::Relaxed);
+                        self.state.token.cancel();
+                    }
+                    return Some(self.state.relay_summary.get_or_init(|| {
+                        Summary::new("param0 -> return").flow(Endpoint::Param(0), Endpoint::Return)
+                    }));
+                }
+                None
+            }
+            fn has_any_framework_summary(&self, name: &str) -> bool {
+                name == "fwRelay"
+            }
+        }
+
+        let token = CancelToken::new();
+        let state = Arc::new(LateReplayState {
+            token: token.clone(),
+            stage: AtomicU8::new(0),
+            fired_in_replay: AtomicBool::new(false),
+            relay_summary: OnceLock::new(),
+        });
+        let model: Arc<dyn TaintPlatformModel> = Arc::new(LateReplayModel {
+            state: Arc::clone(&state),
+            rules: LateReplayRules {
+                state: Arc::clone(&state),
+            },
+        });
+        let base_cfg = TaintConfig {
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "HOST_SRC".to_owned(),
+            }],
+            sinks: vec![SinkSpec::Call {
+                name: "sink".to_owned(),
+            }],
+            lifecycle_harness: false,
+            platform_model: Some(Arc::clone(&model)),
+            ..TaintConfig::default()
+        };
+        let prep = PreparedModule::borrowed(&m, &base_cfg);
+        let run_cfg = TaintConfig {
+            cancel: Some(token),
+            ..base_cfg
+        };
+        assert_eq!(
+            try_run_taint_prepared_full(&prep, &run_cfg).unwrap_err(),
+            ExecutionError::Cancelled
+        );
+        assert!(
+            state.fired_in_replay.load(Ordering::Relaxed),
+            "expected cancellation to trigger inside reconstruct_path after PathIndex::build"
+        );
+    }
+}
+
+#[test]
+fn cancellable_hit_sort_matches_std_sort_by_and_cancels_promptly_mid_sort() {
+    use crate::fact::{HeapKey, TaintBase};
+
+    const TOTAL_HITS: usize = 2_803;
+
+    let positions = ["arg 0", "arg 1", "this", "base", "callee"];
+    let sinks = ["zeta_sink", "alpha_sink", "gamma_sink", "beta_sink"];
+
+    let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+    let mut next_u64 = || -> u64 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    let mut synthetic_hits = Vec::with_capacity(TOTAL_HITS);
+    for idx in 0..TOTAL_HITS {
+        // Every 11th entry duplicates the exact sort key `(call, position, fact, sink)` of an
+        // earlier hit while carrying a distinct `(seed, path)` payload to verify sort stability.
+        if idx >= 17 && idx % 11 == 0 {
+            let prev: &SinkHit = &synthetic_hits[idx - 17];
+            synthetic_hits.push(SinkHit {
+                sink: prev.sink.clone(),
+                call: prev.call,
+                loc: prev.loc,
+                position: prev.position.clone(),
+                fact: prev.fact.clone(),
+                seed: (FuncId::new(idx as u32), Fact::Zero),
+                path: vec![PathStep {
+                    inst: InstId::new(idx as u32),
+                    loc: None,
+                    op: format!("TieStep{idx}"),
+                }],
+            });
+            continue;
+        }
+
+        let r0 = next_u64();
+        let r1 = next_u64();
+        let call = InstId::new((r0 % 37) as u32);
+        let position = positions[(r0 as usize >> 8) % positions.len()].to_owned();
+        let sink = sinks[(r0 as usize >> 16) % sinks.len()].to_owned();
+        let base = match (r1 % 7) as u8 {
+            0 => TaintBase::Local(ValueId::new(((r1 >> 8) % 9) as u32)),
+            1 => TaintBase::Heap(HeapKey::Unknown),
+            2 => TaintBase::Heap(HeapKey::strong(InstId::new(((r1 >> 8) % 7) as u32))),
+            3 => TaintBase::Heap(HeapKey::weak(InstId::new(((r1 >> 8) % 7) as u32))),
+            4 => TaintBase::Global(erek_ir::Sym::new(((r1 >> 8) % 6) as u32)),
+            5 => TaintBase::ModuleVar(
+                ClassId::new(((r1 >> 8) % 3) as u32),
+                ((r1 >> 16) % 4) as u32,
+            ),
+            _ => TaintBase::LexVar(((r1 >> 8) % 4) as u32, ((r1 >> 16) % 4) as u16),
+        };
+        let mut fact = TaintFact::local(ValueId::new(0)).rebased(base);
+        let depth = ((r1 >> 24) % 4) as usize;
+        for step in 0..depth {
+            let key = match ((r1 >> (28 + step * 4)) % 3) as u8 {
+                0 => FieldKey::Named(erek_ir::Sym::new(((r0 >> (24 + step * 4)) % 5) as u32)),
+                1 => FieldKey::AnyIndex,
+                _ => FieldKey::AnyDynamic,
+            };
+            fact = fact.pushed(key, 5);
+        }
+
+        synthetic_hits.push(SinkHit {
+            sink,
+            call,
+            loc: None,
+            position,
+            fact,
+            seed: (FuncId::new(idx as u32), Fact::Zero),
+            path: vec![PathStep {
+                inst: InstId::new(idx as u32),
+                loc: None,
+                op: format!("Step{idx}"),
+            }],
+        });
+    }
+
+    assert_eq!(synthetic_hits.len(), TOTAL_HITS);
+    assert!(synthetic_hits.len() > 2_500 && synthetic_hits.len() > CANCELLABLE_SORT_THRESHOLD);
+
+    let mut expected = synthetic_hits.clone();
+    expected.sort_by(cmp_sink_hit);
+
+    // 1. Exact `N20` ordering & stability parity without a cancel token.
+    let mut actual_none = synthetic_hits.clone();
+    sort_hits_cancellable(&mut actual_none, None).expect("uncancelled sort must succeed");
+    assert_eq!(actual_none, expected);
+
+    // 2. Exact `N20` ordering & stability parity with an active, uncancelled token.
+    let live_token = CancelToken::new();
+    let mut actual_live = synthetic_hits.clone();
+    sort_hits_cancellable(&mut actual_live, Some(&live_token))
+        .expect("sort with live uncancelled token must succeed");
+    assert_eq!(actual_live, expected);
+
+    // 3. Prompt mid-sort `Err(ExecutionError::Cancelled)` within one 1024-op poll window.
+    let mut full_comparisons = 0usize;
+    let mut full_probe = synthetic_hits.clone();
+    sort_vec_cancellable_by(&mut full_probe, None, empty_sink_hit, |a, b| {
+        full_comparisons += 1;
+        cmp_sink_hit(a, b)
+    })
+    .expect("probe sort must succeed");
+    assert_eq!(full_probe, expected);
+    assert!(
+        full_comparisons > 20_000,
+        "expected > 20,000 merge comparisons across {TOTAL_HITS} hits, got {full_comparisons}"
+    );
+
+    let mid_token = CancelToken::new();
+    let trigger_at = 2_048usize;
+    let mut mid_comparisons = 0usize;
+    let mut mid_hits = synthetic_hits.clone();
+    let err = sort_vec_cancellable_by(&mut mid_hits, Some(&mid_token), empty_sink_hit, |a, b| {
+        mid_comparisons += 1;
+        if mid_comparisons == trigger_at {
+            mid_token.cancel();
+        }
+        cmp_sink_hit(a, b)
+    })
+    .expect_err("mid-sort CancelToken trigger must abort sort with Cancelled");
+    assert_eq!(err, ExecutionError::Cancelled);
+    assert!(
+        (trigger_at..=trigger_at + CANCELLABLE_SORT_THRESHOLD).contains(&mid_comparisons),
+        "expected prompt cancellation within <= {CANCELLABLE_SORT_THRESHOLD} ops after {trigger_at}, got {mid_comparisons} (full sort = {full_comparisons})"
+    );
+
+    // 4. Pre-triggered `CancelToken` aborts immediately on `sort_hits_cancellable`.
+    let pre_cancelled = CancelToken::new();
+    pre_cancelled.cancel();
+    let mut pre_hits = synthetic_hits;
+    assert_eq!(
+        sort_hits_cancellable(&mut pre_hits, Some(&pre_cancelled)).unwrap_err(),
+        ExecutionError::Cancelled
+    );
+}
+
+#[test]
+fn path_replay_anchor_and_fact_enumerators_short_circuit_underlying_csr_on_cancel() {
+    const ARITY: u16 = 16;
+
+    let mut m = Module::new();
+    let d_glob = m.sym.intern("LPathReplayShortCircuit;");
+    let n_glob = m.sym.intern("PathReplayShortCircuit");
+    let cid = ClassId::new(0);
+    m.classes.push(ClassData::new(d_glob, n_glob));
+
+    let (helper_fn, b_h, p_h) = add_fn(&mut m, cid, "helper", FunctionKind::Function, 3 + ARITY);
+    let mut acc = p_h[3];
+    for &arg in &p_h[4..] {
+        acc = emit_val(
+            &mut m,
+            b_h,
+            Op::BinaryOp {
+                op: erek_ir::BinOp::Add,
+                lhs: acc,
+                rhs: arg,
+            },
+        );
+    }
+    let s_sink = m.sym.intern("sink");
+    let sink_callee = emit_val(
+        &mut m,
+        b_h,
+        Op::TryGetGlobal {
+            name: s_sink,
+            default: None,
+        },
+    );
+    let sink_call = InstId::new(m.insts.len() as u32);
+    let _ = emit_val(
+        &mut m,
+        b_h,
+        Op::Call {
+            callee: sink_callee,
+            this: None,
+            args: vec![acc],
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, b_h, Op::Return { value: Some(acc) });
+
+    let (_main_fn, b_main, _) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    let s_src = m.sym.intern("HOST_SRC");
+    let mut call_args = Vec::with_capacity(ARITY as usize);
+    for _ in 0..ARITY {
+        call_args.push(emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_src,
+                default: None,
+            },
+        ));
+    }
+    let helper_ref = m.consts.push(Const::method_ref(helper_fn));
+    let helper_callee = emit_val(&mut m, b_main, Op::LoadConst(helper_ref));
+    let main_call = InstId::new(m.insts.len() as u32);
+    let _ = emit_val(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: helper_callee,
+            this: None,
+            args: call_args,
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, b_main, Op::Return { value: None });
+
+    let cfg = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "HOST_SRC".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "sink".to_owned(),
+        }],
+        lifecycle_harness: false,
+        ..TaintConfig::default()
+    };
+
+    let (rep, ifds) = run_taint_full(&m, &cfg);
+    assert_eq!(rep.hits.len(), 1);
+    let zero_id = ifds.id_of_fact(&Fact::Zero).expect("Zero fact interned");
+    let acc_fact_id = ifds
+        .id_of_fact(&Fact::Taint(TaintFact::local(acc)))
+        .expect("acc taint fact interned");
+    let helper_param0_fact_id = ifds
+        .id_of_fact(&Fact::Taint(TaintFact::local(p_h[3])))
+        .expect("helper param0 fact interned");
+
+    // 1. Baseline uncancelled `try_for_each_anchor_at` visits all 16 procedure-entry anchors.
+    let mut baseline_anchors = Vec::new();
+    let mut steps = 0usize;
+    path_replay::try_for_each_anchor_at(
+        &ifds,
+        sink_call,
+        acc_fact_id,
+        &mut steps,
+        None,
+        |src_id| baseline_anchors.push(src_id),
+    )
+    .expect("uncancelled anchor scan must succeed");
+    assert_eq!(baseline_anchors.len(), ARITY as usize);
+
+    // Mid-scan cancellation at the `poll_step` boundary short-circuits `IfdsResult` immediately
+    // on the 2nd anchor instead of draining all remaining anchors.
+    let mid_anchor_token = CancelToken::new();
+    let mut visited_anchors = 0usize;
+    let mut anchor_steps = 1023usize;
+    let err = path_replay::try_for_each_anchor_at(
+        &ifds,
+        sink_call,
+        acc_fact_id,
+        &mut anchor_steps,
+        Some(&mid_anchor_token),
+        |_src_id| {
+            visited_anchors += 1;
+            mid_anchor_token.cancel();
+        },
+    )
+    .expect_err("mid-scan CancelToken must abort anchor enumeration");
+    assert_eq!(err, ExecutionError::Cancelled);
+    assert_eq!(visited_anchors, 1);
+
+    // Pre-cancelled token aborts immediately even when 0 anchors match `(main_call, helper_param0_fact_id)`.
+    let pre_cancelled = CancelToken::new();
+    pre_cancelled.cancel();
+    let mut zero_match_steps = 1usize;
+    assert_eq!(
+        path_replay::try_for_each_anchor_at(
+            &ifds,
+            main_call,
+            helper_param0_fact_id,
+            &mut zero_match_steps,
+            Some(&pre_cancelled),
+            |_| panic!("closure must never run when pre-cancelled"),
+        )
+        .unwrap_err(),
+        ExecutionError::Cancelled
+    );
+
+    // 2. Baseline uncancelled `try_for_each_fact_with_anchor_at` visits all Zero-anchored facts at `main_call`.
+    let mut baseline_facts = Vec::new();
+    let mut fact_steps = 0usize;
+    path_replay::try_for_each_fact_with_anchor_at(
+        &ifds,
+        main_call,
+        zero_id,
+        &mut fact_steps,
+        None,
+        |dst_id| baseline_facts.push(dst_id),
+    )
+    .expect("uncancelled fact scan must succeed");
+    assert!(
+        baseline_facts.len() >= ARITY as usize,
+        "expected >= {ARITY} Zero-anchored facts at main_call, got {}",
+        baseline_facts.len()
+    );
+
+    // Mid-scan cancellation at the `poll_step` boundary short-circuits `IfdsResult` immediately
+    // on the 2nd matching CSR row instead of scanning all remaining rows.
+    let mid_fact_token = CancelToken::new();
+    let mut visited_facts = 0usize;
+    let mut mid_fact_steps = 1023usize;
+    let err = path_replay::try_for_each_fact_with_anchor_at(
+        &ifds,
+        main_call,
+        zero_id,
+        &mut mid_fact_steps,
+        Some(&mid_fact_token),
+        |_dst_id| {
+            visited_facts += 1;
+            mid_fact_token.cancel();
+        },
+    )
+    .expect_err("mid-scan CancelToken must abort fact enumeration");
+    assert_eq!(err, ExecutionError::Cancelled);
+    assert_eq!(visited_facts, 1);
+
+    // Pre-cancelled token aborts with `Cancelled` even when scanning a node whose CSR rows
+    // never match `helper_param0_fact_id` (where the closure is never invoked).
+    let mut non_matching_steps = 1usize;
+    assert_eq!(
+        path_replay::try_for_each_fact_with_anchor_at(
+            &ifds,
+            main_call,
+            helper_param0_fact_id,
+            &mut non_matching_steps,
+            Some(&pre_cancelled),
+            |_| panic!("closure must never run on non-matching pre-cancelled scan"),
+        )
+        .unwrap_err(),
+        ExecutionError::Cancelled
+    );
+
+    // 3. `try_has_any_fact_with_anchor_at` matches `Zero` at `main_call`, returns `false` for
+    // an unreached anchor, and aborts with `Cancelled` when `cancel` is tripped.
+    assert_eq!(
+        ifds.try_has_any_fact_with_anchor_at(main_call, zero_id, None),
+        Ok(true)
+    );
+    assert_eq!(
+        ifds.try_has_any_fact_with_anchor_at(main_call, helper_param0_fact_id, None),
+        Ok(false)
+    );
+    assert_eq!(
+        ifds.try_has_any_fact_with_anchor_at(
+            main_call,
+            helper_param0_fact_id,
+            Some(&pre_cancelled)
+        ),
+        Err(ExecutionError::Cancelled)
+    );
+}

@@ -53,7 +53,7 @@ pub(crate) struct SnapshotModule {
     pub(crate) input_bytes: u64,
     pub(crate) module_json: Option<Arc<[u8]>>,
     pub(crate) forensic: bool,
-    pub(crate) ir: Module,
+    pub(crate) ir: Arc<Module>,
     pub(crate) bytecode_spans: Option<Arc<BytecodeProvenance>>,
     pub(crate) base_prepared: Arc<PreparedDecompile>,
     pub(crate) callgraph: CallGraph,
@@ -86,11 +86,13 @@ const _: fn() = || {
 impl SnapshotModule {
     /// Lift `input` (eagerly dropping raw `.abc`/`.hbc` bytes and decoded
     /// container structures), build per-module indexes, and charge the module's
-    /// exact heap footprint to `admission`.
+    /// exact heap footprint to `admission` (sharing `pre_shared_json_res` across
+    /// sibling modules that reference the same `Arc<[u8]>` `module_json`).
     pub(crate) fn lift_and_index(
         input: InputModule,
         recovery: RecoveryPolicy,
         capture_bytecode_spans: bool,
+        pre_shared_json_res: Option<Arc<MemoryReservation>>,
         admission: &AdmissionController,
     ) -> Result<Arc<Self>> {
         let input_bytes = input.abc.len() as u64;
@@ -120,6 +122,7 @@ impl SnapshotModule {
             recovery.is_forensic(),
             diag.warnings,
             reservation,
+            pre_shared_json_res,
             admission,
         )
     }
@@ -138,7 +141,7 @@ impl SnapshotModule {
             ErrorStage::Session,
             &format!("derive_restored:{}", base.name),
         )?;
-        let mut ir = base.ir.clone();
+        let mut ir = (*base.ir).clone();
         if !name_cache.is_empty() {
             name_cache.apply_to_module(&mut ir);
         }
@@ -165,6 +168,7 @@ impl SnapshotModule {
         forensic: bool,
         forensic_warnings: Vec<ForensicWarning>,
         reservation: MemoryReservation,
+        pre_shared_json_res: Option<Arc<MemoryReservation>>,
         admission: &AdmissionController,
     ) -> Result<Arc<Self>> {
         let LiftedModuleOutput {
@@ -175,7 +179,6 @@ impl SnapshotModule {
             module,
             bytecode_spans,
         } = lifted;
-        let module_json: Option<Arc<[u8]>> = module_json.map(Arc::from);
         let bytecode_spans: Option<Arc<BytecodeProvenance>> = bytecode_spans.map(Arc::new);
         let shared_spans_res = match &bytecode_spans {
             Some(sp) => {
@@ -192,13 +195,16 @@ impl SnapshotModule {
             }
             None => None,
         };
-        let shared_json_res = match &module_json {
-            Some(mj) if !mj.is_empty() => Some(Arc::new(admission.try_reserve(
-                mj.len() as u64,
-                ErrorStage::Session,
-                &format!("manifest:{name}"),
-            )?)),
-            _ => None,
+        let shared_json_res = match pre_shared_json_res {
+            Some(existing) => Some(existing),
+            None => match &module_json {
+                Some(mj) if !mj.is_empty() => Some(Arc::new(admission.try_reserve(
+                    mj.len() as u64,
+                    ErrorStage::Session,
+                    &format!("manifest:{name}"),
+                )?)),
+                _ => None,
+            },
         };
         Self::index_ir_module(
             name,
@@ -234,8 +240,9 @@ impl SnapshotModule {
         shared_spans_res: Option<Arc<MemoryReservation>>,
         shared_json_res: Option<Arc<MemoryReservation>>,
     ) -> Result<Arc<Self>> {
+        let ir = Arc::new(ir);
         let emit_opts = base_emit_options_for_kind(kind, forensic);
-        let base_prepared = Arc::new(PreparedDecompile::new(&ir, &emit_opts));
+        let base_prepared = Arc::new(PreparedDecompile::from_arc(Arc::clone(&ir), &emit_opts));
 
         let callgraph = if kind.is_hbc() {
             let links =
@@ -481,6 +488,57 @@ fn build_const_method_ref_csr(
     (offs.into_boxed_slice(), sites.into_boxed_slice())
 }
 
+/// Shared, admission-accounted wrapper around an [`Arc<erek_model_ohos::NameCache>`]
+/// ensuring [`erek_model_ohos::NameCache::approx_heap_bytes`] is charged once across
+/// shared `Arc` references and released automatically when the last retaining
+/// [`DisplayOverlaySet`] drops (`#148` W5-B1).
+#[derive(Debug)]
+pub(crate) struct RetainedNameCache {
+    pub(crate) nc: Arc<erek_model_ohos::NameCache>,
+    pub(crate) approx_bytes: u64,
+    pub(crate) _reservation: MemoryReservation,
+}
+
+/// Session-wide weak deduplication table keyed by `Arc::as_ptr(&nc) as usize`
+/// (with `Arc::ptr_eq` verification against ABA address reuse).
+#[derive(Debug, Default)]
+pub(crate) struct RetainedNameCacheTable {
+    entries:
+        std::sync::Mutex<std::collections::BTreeMap<usize, std::sync::Weak<RetainedNameCache>>>,
+}
+
+impl RetainedNameCacheTable {
+    pub(crate) fn retain(
+        &self,
+        nc: Arc<erek_model_ohos::NameCache>,
+        admission: &AdmissionController,
+    ) -> Result<Arc<RetainedNameCache>> {
+        let key = Arc::as_ptr(&nc) as usize;
+        let mut map = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, w| w.strong_count() > 0);
+        if let Some(existing) = map.get(&key).and_then(std::sync::Weak::upgrade)
+            && Arc::ptr_eq(&existing.nc, &nc)
+        {
+            return Ok(existing);
+        }
+        let nc_bytes = (std::mem::size_of::<erek_model_ohos::NameCache>() as u64)
+            .saturating_add(nc.approx_heap_bytes())
+            .max(1);
+        let reservation =
+            admission.try_reserve(nc_bytes, ErrorStage::Session, "retained_name_cache")?;
+        let retained = Arc::new(RetainedNameCache {
+            nc,
+            approx_bytes: nc_bytes,
+            _reservation: reservation,
+        });
+        map.insert(key, Arc::downgrade(&retained));
+        Ok(retained)
+    }
+}
+
 /// Per-module view inside an immutable [`DisplayOverlaySet`].
 #[derive(Debug)]
 pub(crate) struct DisplayOverlayModuleView {
@@ -494,13 +552,18 @@ pub(crate) struct DisplayOverlayModuleView {
 #[derive(Debug)]
 pub(crate) struct DisplayOverlaySet {
     pub(crate) epoch: u64,
-    pub(crate) name_cache: Option<Arc<erek_model_ohos::NameCache>>,
+    pub(crate) retained_nc: Option<Arc<RetainedNameCache>>,
     pub(crate) modules: Box<[DisplayOverlayModuleView]>,
     pub(crate) approx_bytes: u64,
     pub(crate) _reservation: Option<MemoryReservation>,
 }
 
 impl DisplayOverlaySet {
+    #[inline]
+    pub(crate) fn name_cache(&self) -> Option<&erek_model_ohos::NameCache> {
+        self.retained_nc.as_deref().map(|r| r.nc.as_ref())
+    }
+
     /// Construct the initial `epoch == 0` identity overlay view (zero extra memory).
     pub(crate) fn base(modules: &[Arc<SnapshotModule>]) -> Arc<Self> {
         let views = modules
@@ -514,7 +577,7 @@ impl DisplayOverlaySet {
             .into_boxed_slice();
         Arc::new(Self {
             epoch: 0,
-            name_cache: None,
+            retained_nc: None,
             modules: views,
             approx_bytes: 0,
             _reservation: None,
@@ -523,11 +586,13 @@ impl DisplayOverlaySet {
 
     /// Build a new immutable [`DisplayOverlaySet`] at `epoch`, sharing each
     /// module's `DecompileIndex` via [`PreparedDecompile::replan_split`] and
-    /// charging incremental overlay + split-plan bytes to `admission`.
+    /// charging both the retained [`erek_model_ohos::NameCache`] (deduplicated
+    /// across shared `Arc`s) and incremental overlay + split-plan bytes to `admission`.
     pub(crate) fn build(
         epoch: u64,
         modules: &[Arc<SnapshotModule>],
         name_cache: Option<Arc<erek_model_ohos::NameCache>>,
+        nc_table: &RetainedNameCacheTable,
         admission: &AdmissionController,
     ) -> Result<Arc<Self>> {
         let has_abc = modules
@@ -553,12 +618,15 @@ impl DisplayOverlaySet {
                 .into_boxed_slice();
             return Ok(Arc::new(Self {
                 epoch,
-                name_cache: None,
+                retained_nc: None,
                 modules: views,
                 approx_bytes: 0,
                 _reservation: None,
             }));
         };
+
+        let retained = nc_table.retain(nc, admission)?;
+        let nc_ref = retained.nc.as_ref();
 
         let pre_overlay_est: u64 = modules
             .iter()
@@ -569,17 +637,18 @@ impl DisplayOverlaySet {
                     .saturating_add(m.base_prepared.split_plan_approx_heap_bytes())
             })
             .fold(0u64, u64::saturating_add);
-        let mut pre_res = if pre_overlay_est > 0 && !nc.is_empty() {
+        let mut pre_res = if pre_overlay_est > 0 && !nc_ref.is_empty() {
             Some(admission.try_reserve(pre_overlay_est, ErrorStage::Session, "display_overlay")?)
         } else {
             None
         };
 
         let mut views = Vec::with_capacity(modules.len());
-        let mut total_bytes = 0u64;
+        let mut view_bytes = (modules.len() as u64)
+            .saturating_mul(std::mem::size_of::<DisplayOverlayModuleView>() as u64);
 
         for m in modules {
-            if m.kind.is_hbc() || nc.is_empty() {
+            if m.kind.is_hbc() || nc_ref.is_empty() {
                 views.push(DisplayOverlayModuleView {
                     overlay: None,
                     func_names: None,
@@ -587,7 +656,7 @@ impl DisplayOverlaySet {
                 });
                 continue;
             }
-            let raw_overlay = nc.to_symbol_overlay(&m.ir);
+            let raw_overlay = nc_ref.to_symbol_overlay(&m.ir);
             if raw_overlay.is_empty() {
                 views.push(DisplayOverlayModuleView {
                     overlay: None,
@@ -603,7 +672,7 @@ impl DisplayOverlaySet {
             let replanned = Arc::new(m.base_prepared.replan_split(&m.ir, &emit_opts));
             let plan_bytes = replanned.split_plan_approx_heap_bytes();
 
-            let fn_vec = nc.symbolicate_module_functions(&m.ir);
+            let fn_vec = nc_ref.symbolicate_module_functions(&m.ir);
             let fn_bytes = (fn_vec.capacity() as u64)
                 .saturating_mul(std::mem::size_of::<Option<String>>() as u64)
                 .saturating_add(
@@ -614,7 +683,7 @@ impl DisplayOverlaySet {
                         .fold(0u64, u64::saturating_add),
                 );
 
-            total_bytes = total_bytes
+            view_bytes = view_bytes
                 .saturating_add(ov_bytes)
                 .saturating_add(plan_bytes)
                 .saturating_add(fn_bytes);
@@ -626,14 +695,14 @@ impl DisplayOverlaySet {
             });
         }
 
-        let reservation = if total_bytes > 0 {
+        let reservation = if view_bytes > 0 {
             match pre_res.take() {
                 Some(mut r) => {
-                    r.try_resize(total_bytes, ErrorStage::Session, "display_overlay")?;
+                    r.try_resize(view_bytes, ErrorStage::Session, "display_overlay")?;
                     Some(r)
                 }
                 None => Some(admission.try_reserve(
-                    total_bytes,
+                    view_bytes,
                     ErrorStage::Session,
                     "display_overlay",
                 )?),
@@ -643,11 +712,13 @@ impl DisplayOverlaySet {
             None
         };
 
+        let approx_bytes = retained.approx_bytes.saturating_add(view_bytes);
+
         Ok(Arc::new(Self {
             epoch,
-            name_cache: Some(nc),
+            retained_nc: Some(retained),
             modules: views.into_boxed_slice(),
-            approx_bytes: total_bytes,
+            approx_bytes,
             _reservation: reservation,
         }))
     }

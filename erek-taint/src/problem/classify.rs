@@ -486,6 +486,11 @@ impl<'m> TaintProblem<'m> {
         out
     }
 
+    /// Drain the unsorted applied-summary log for post-IFDS cancellable sorting (`W4-M1`).
+    pub(crate) fn take_unsorted_applied_summaries(&self) -> Vec<(InstId, String)> {
+        std::mem::take(&mut *self.applied.borrow_mut())
+    }
+
     /// The k-limit for field chains.
     pub(super) fn cap(&self) -> usize {
         self.config.max_field_chain

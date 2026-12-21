@@ -290,6 +290,7 @@ pub enum JobStatus {
 pub(crate) struct ScanRecord {
     pub(crate) summary: TaintScanSummary,
     pub(crate) findings: Box<[TaintFindingTrace]>,
+    pub(crate) origin_job: Option<JobId>,
     pub(crate) _reservation: MemoryReservation,
 }
 
@@ -301,13 +302,63 @@ pub(crate) enum JobTerminalState {
     Failed(Diagnostic),
 }
 
+#[derive(Clone, Debug)]
+struct JobState {
+    terminal: JobTerminalState,
+    /// Monotonic session completion sequence (`0` while `Running`, `>= 1` once terminal).
+    completed_seq: u64,
+}
+
 #[derive(Debug)]
 pub(crate) struct JobEntry {
     pub(crate) id: JobId,
     pub(crate) snapshot: SnapshotId,
     pub(crate) cancel: CancelToken,
-    pub(crate) state: Mutex<JobTerminalState>,
+    state: Mutex<JobState>,
     pub(crate) condvar: Condvar,
+    pub(crate) reservation: Mutex<Option<MemoryReservation>>,
+}
+
+const JOB_ENTRY_BASE_BYTES: u64 = 1024;
+const BOUNDED_FALLBACK_DIAG_MESSAGE_BYTES: usize = 256;
+
+fn truncate_string_in_place_bounded(s: &mut String, max_bytes: usize) {
+    if s.len() > max_bytes {
+        let mut cut = max_bytes.saturating_sub(3);
+        while cut > 0 && !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+        s.push_str("...");
+    }
+    s.shrink_to_fit();
+}
+
+fn approx_terminal_extra_bytes(state: &JobTerminalState) -> u64 {
+    match state {
+        JobTerminalState::Running | JobTerminalState::Cancelled => 0,
+        JobTerminalState::Completed(_) => std::mem::size_of::<TaintScanSummary>() as u64,
+        JobTerminalState::Failed(diag) => {
+            let loc_bytes = diag.location.as_ref().map_or(0u64, |l| {
+                l.module
+                    .as_ref()
+                    .map_or(0u64, |s| s.capacity() as u64)
+                    .saturating_add(l.provenance.as_ref().map_or(0u64, |s| s.capacity() as u64))
+            });
+            let causes_bytes = (diag.causes.capacity() as u64)
+                .saturating_mul(std::mem::size_of::<String>() as u64)
+                .saturating_add(
+                    diag.causes
+                        .iter()
+                        .map(|s| s.capacity() as u64)
+                        .fold(0u64, u64::saturating_add),
+                );
+            (std::mem::size_of::<Diagnostic>() as u64)
+                .saturating_add(diag.message.capacity() as u64)
+                .saturating_add(loc_bytes)
+                .saturating_add(causes_bytes)
+        }
+    }
 }
 
 const _: fn() = || {
@@ -316,26 +367,53 @@ const _: fn() = || {
     assert_send_sync::<JobEntry>();
 };
 
-pub(crate) fn lock_job_state(mutex: &Mutex<JobTerminalState>) -> MutexGuard<'_, JobTerminalState> {
+fn lock_job_state(mutex: &Mutex<JobState>) -> MutexGuard<'_, JobState> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl JobEntry {
-    pub(crate) fn new(id: JobId, snapshot: SnapshotId, cancel: CancelToken) -> Arc<Self> {
-        Arc::new(Self {
+    pub(crate) fn try_new(
+        id: JobId,
+        snapshot: SnapshotId,
+        cancel: CancelToken,
+        admission: &AdmissionController,
+    ) -> Result<Arc<Self>> {
+        let base_bytes = (std::mem::size_of::<Self>() as u64).max(JOB_ENTRY_BASE_BYTES);
+        let reservation =
+            admission.try_reserve(base_bytes, ErrorStage::Session, "taint_job_entry")?;
+        Ok(Arc::new(Self {
             id,
             snapshot,
             cancel,
-            state: Mutex::new(JobTerminalState::Running),
+            state: Mutex::new(JobState {
+                terminal: JobTerminalState::Running,
+                completed_seq: 0,
+            }),
             condvar: Condvar::new(),
-        })
+            reservation: Mutex::new(Some(reservation)),
+        }))
+    }
+
+    pub(crate) fn take_reservation(&self) -> Option<MemoryReservation> {
+        self.reservation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     pub(crate) fn status(&self) -> JobStatus {
         let guard = lock_job_state(&self.state);
-        self.project_status(&guard)
+        self.project_status(&guard.terminal)
+    }
+
+    /// Return `Some(completed_seq)` (`>= 1`) once this job has reached a
+    /// terminal state, or `None` while still `Running`.
+    pub(crate) fn completed_seq(&self) -> Option<u64> {
+        let guard = lock_job_state(&self.state);
+        (!matches!(guard.terminal, JobTerminalState::Running) && guard.completed_seq > 0)
+            .then_some(guard.completed_seq)
     }
 
     fn project_status(&self, state: &JobTerminalState) -> JobStatus {
@@ -361,22 +439,72 @@ impl JobEntry {
         }
     }
 
-    pub(crate) fn finish(&self, next: JobTerminalState) {
+    /// True up this entry's [`MemoryReservation`] for `next` outside any
+    /// registry lock. If `next` is `Failed(diag)` and the session soft budget
+    /// is completely full, bounds `diag` in-place so its retained heap
+    /// footprint fits strictly within the upfront `JOB_ENTRY_BASE_BYTES`
+    /// reservation (`0` uncharged bytes).
+    pub(crate) fn prepare_terminal_reservation(
+        &self,
+        mut next: JobTerminalState,
+    ) -> JobTerminalState {
+        let struct_bytes = std::mem::size_of::<Self>() as u64;
+        let desired_bytes = struct_bytes
+            .saturating_add(approx_terminal_extra_bytes(&next))
+            .max(1);
+        let mut res_guard = self
+            .reservation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(res) = res_guard.as_mut() else {
+            return next;
+        };
+        if desired_bytes <= res.bytes() {
+            res.shrink_to(desired_bytes);
+            return next;
+        }
+        if res
+            .try_resize(desired_bytes, ErrorStage::Session, "taint_job_entry")
+            .is_ok()
+        {
+            return next;
+        }
+        if let JobTerminalState::Failed(ref mut diag) = next {
+            diag.causes = Vec::new();
+            diag.location = None;
+            truncate_string_in_place_bounded(
+                &mut diag.message,
+                BOUNDED_FALLBACK_DIAG_MESSAGE_BYTES,
+            );
+        }
+        let bounded_bytes = struct_bytes
+            .saturating_add(approx_terminal_extra_bytes(&next))
+            .max(1);
+        if bounded_bytes <= res.bytes() {
+            res.shrink_to(bounded_bytes);
+        }
+        next
+    }
+
+    pub(crate) fn set_terminal_with_seq(&self, next: JobTerminalState, completed_seq: u64) {
         let mut guard = lock_job_state(&self.state);
-        *guard = next;
-        drop(guard);
+        guard.terminal = next;
+        guard.completed_seq = completed_seq.max(1);
+    }
+
+    pub(crate) fn notify_waiters(&self) {
         self.condvar.notify_all();
     }
 
     pub(crate) fn wait(&self) -> Result<TaintScanSummary> {
         let mut guard = lock_job_state(&self.state);
-        while matches!(*guard, JobTerminalState::Running) {
+        while matches!(guard.terminal, JobTerminalState::Running) {
             guard = self
                 .condvar
                 .wait(guard)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        match &*guard {
+        match &guard.terminal {
             JobTerminalState::Completed(summary) => Ok(summary.clone()),
             JobTerminalState::Cancelled => Err(ErekError::new(
                 ErrorStage::Taint,
@@ -394,11 +522,11 @@ impl JobEntry {
 
     pub(crate) fn wait_timeout(&self, timeout: std::time::Duration) -> JobStatus {
         let mut guard = lock_job_state(&self.state);
-        if !matches!(*guard, JobTerminalState::Running) || timeout.is_zero() {
-            return self.project_status(&guard);
+        if !matches!(guard.terminal, JobTerminalState::Running) || timeout.is_zero() {
+            return self.project_status(&guard.terminal);
         }
         let start = std::time::Instant::now();
-        while matches!(*guard, JobTerminalState::Running) {
+        while matches!(guard.terminal, JobTerminalState::Running) {
             let elapsed = start.elapsed();
             let Some(remaining) = timeout.checked_sub(elapsed) else {
                 break;
@@ -415,31 +543,41 @@ impl JobEntry {
                 break;
             }
         }
-        self.project_status(&guard)
+        self.project_status(&guard.terminal)
     }
 }
 
+type JobFinishCallback = Box<dyn FnOnce(&Arc<JobEntry>, JobTerminalState) + Send>;
+
 /// RAII panic safety guard ensuring [`JobEntry::condvar`] wakes all waiters
-/// with `JobTerminalState::Failed` even if a worker thread ever unwinds.
+/// with `JobTerminalState::Failed` (after completion-ordered pruning) even if
+/// a worker thread ever unwinds.
 pub(crate) struct WorkerFinishGuard {
     entry: Option<Arc<JobEntry>>,
+    on_finish: Option<JobFinishCallback>,
 }
 
 impl WorkerFinishGuard {
-    pub(crate) fn new(entry: Arc<JobEntry>) -> Self {
-        Self { entry: Some(entry) }
+    pub(crate) fn new(
+        entry: Arc<JobEntry>,
+        on_finish: impl FnOnce(&Arc<JobEntry>, JobTerminalState) + Send + 'static,
+    ) -> Self {
+        Self {
+            entry: Some(entry),
+            on_finish: Some(Box::new(on_finish)),
+        }
     }
 
     pub(crate) fn complete(mut self, terminal: JobTerminalState) {
-        if let Some(entry) = self.entry.take() {
-            entry.finish(terminal);
+        if let (Some(entry), Some(finish_fn)) = (self.entry.take(), self.on_finish.take()) {
+            finish_fn(&entry, terminal);
         }
     }
 }
 
 impl Drop for WorkerFinishGuard {
     fn drop(&mut self) {
-        if let Some(entry) = self.entry.take() {
+        if let (Some(entry), Some(finish_fn)) = (self.entry.take(), self.on_finish.take()) {
             let diag = ErekError::new(
                 ErrorStage::Session,
                 ErrorCode::Internal,
@@ -449,7 +587,7 @@ impl Drop for WorkerFinishGuard {
                 ),
             )
             .into_diagnostic();
-            entry.finish(JobTerminalState::Failed(diag));
+            finish_fn(&entry, JobTerminalState::Failed(diag));
         }
     }
 }
@@ -876,7 +1014,11 @@ pub(crate) struct PendingScanRecord {
 }
 
 impl PendingScanRecord {
-    pub(crate) fn into_scan_record(mut self, scan_id: ScanId) -> Arc<ScanRecord> {
+    pub(crate) fn into_scan_record(
+        mut self,
+        scan_id: ScanId,
+        origin_job: Option<JobId>,
+    ) -> Arc<ScanRecord> {
         self.summary.scan = scan_id;
         for f in &mut self.findings {
             f.finding.scan = scan_id;
@@ -884,6 +1026,7 @@ impl PendingScanRecord {
         Arc::new(ScanRecord {
             summary: self.summary,
             findings: self.findings.into_boxed_slice(),
+            origin_job,
             _reservation: self.reservation,
         })
     }
@@ -971,7 +1114,7 @@ pub(crate) fn execute_taint_scan(
                 "InstId arena exceeds u32::MAX",
             )
         })?;
-        let cloned_ir = base_mod.ir.clone();
+        let cloned_ir = (*base_mod.ir).clone();
         let prep = erek_taint::PreparedModule::try_prepare_owned(cloned_ir, &run_cfg)
             .map_err(|e| ErekError::from_execution(ErrorStage::Taint, e))?;
         (
@@ -1021,11 +1164,11 @@ pub(crate) fn execute_taint_scan(
             }
             let host_stream = host_slots.iter().filter_map(|&slot| {
                 let m = snap.modules.get(slot.index())?;
-                Some((m.name.clone(), m.ir.clone()))
+                Some((m.name.clone(), (*m.ir).clone()))
             });
             let guest_stream = guest_slots.iter().filter_map(|&slot| {
                 let m = snap.modules.get(slot.index())?;
-                Some((m.name.clone(), m.ir.clone()))
+                Some((m.name.clone(), (*m.ir).clone()))
             });
             let linked = rnoh_composite_platform()
                 .try_link_bridge_modules(host_stream, guest_stream, Some(&cancel))
@@ -1055,7 +1198,7 @@ pub(crate) fn execute_taint_scan(
                     return None;
                 }
                 let m = snap.modules.get(slot.index())?;
-                Some((m.name.clone(), m.ir.clone()))
+                Some((m.name.clone(), (*m.ir).clone()))
             });
             let use_rn_policy = all_hbc
                 || run_cfg
@@ -1110,7 +1253,7 @@ pub(crate) fn execute_taint_scan(
         let prepared_ir = prepared.module();
         let block_ctx = PreparedBlockContext::build(prepared_ir, snap, &projector);
         let active_nc = if req.use_display_overlay {
-            overlay.name_cache.as_deref().filter(|nc| !nc.is_empty())
+            overlay.name_cache().filter(|nc| !nc.is_empty())
         } else {
             None
         };

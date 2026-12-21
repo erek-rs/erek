@@ -42,6 +42,18 @@ pub enum ErrorKind {
     Processing,
 }
 
+impl ErrorKind {
+    /// Canonical `snake_case` machine-readable identifier matching serde output.
+    #[must_use]
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Processing => "processing",
+        }
+    }
+}
+
 /// Pipeline or subsystem stage where an [`ErekError`] originated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,6 +91,32 @@ pub enum ErrorStage {
     Session,
     /// Filesystem or stream output writing / thread-pool initialization.
     Io,
+}
+
+impl ErrorStage {
+    /// Canonical `snake_case` machine-readable identifier matching serde output.
+    #[must_use]
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::Input => "input",
+            Self::Container => "container",
+            Self::Decode => "decode",
+            Self::Verify => "verify",
+            Self::Lift => "lift",
+            Self::Optimize => "optimize",
+            Self::Lower => "lower",
+            Self::Encode => "encode",
+            Self::Assemble => "assemble",
+            Self::Disassemble => "disassemble",
+            Self::Decompile => "decompile",
+            Self::Analyze => "analyze",
+            Self::Taint => "taint",
+            Self::Session => "session",
+            Self::Io => "io",
+        }
+    }
 }
 
 /// Machine-actionable failure code classifying an [`ErekError`].
@@ -132,6 +170,33 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    /// Canonical `snake_case` machine-readable identifier matching serde output.
+    #[must_use]
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidArgument => "invalid_argument",
+            Self::ModuleSelection => "module_selection",
+            Self::InvalidConfig => "invalid_config",
+            Self::InputIo => "input_io",
+            Self::OutputIo => "output_io",
+            Self::ContainerFormat => "container_format",
+            Self::Decode => "decode",
+            Self::Verify => "verify",
+            Self::Lift => "lift",
+            Self::Lower => "lower",
+            Self::Encode => "encode",
+            Self::Assemble => "assemble",
+            Self::AnchorOverflow => "anchor_overflow",
+            Self::Cancelled => "cancelled",
+            Self::ResourceLimit => "resource_limit",
+            Self::AdmissionRejected => "admission_rejected",
+            Self::UnknownHandle => "unknown_handle",
+            Self::StaleHandle => "stale_handle",
+            Self::Internal => "internal",
+        }
+    }
+
     /// Deterministic [`ErrorKind`] associated with this [`ErrorCode`].
     #[must_use]
     #[inline]
@@ -221,9 +286,12 @@ struct ErrorData {
     code: ErrorCode,
     message: String,
     location: ErrorLocation,
-    source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    source: Option<std::sync::Arc<dyn std::error::Error + Send + Sync + 'static>>,
     preformatted_causes: Vec<String>,
 }
+
+/// Exact heap allocation size of `Box<ErrorData>` backing an [`ErekError`].
+pub(crate) const ERROR_BOX_HEAP_BYTES: usize = std::mem::size_of::<ErrorData>();
 
 /// Word-sized unified error returned by all `erek` SDK pipelines and `erek::session`
 /// (`size_of::<ErekError>() == size_of::<usize>()`).
@@ -364,7 +432,19 @@ impl ErekError {
     where
         E: std::error::Error + Send + Sync + 'static,
     {
-        self.0.source = Some(Box::new(source));
+        self.0.source = Some(std::sync::Arc::new(source));
+        self
+    }
+
+    /// Attach an already reference-counted underlying cause (`#[source]`) to
+    /// this error while preserving direct typed `downcast_ref::<E>()` access on
+    /// [`std::error::Error::source`].
+    #[must_use]
+    pub(crate) fn with_shared_source(
+        mut self,
+        source: std::sync::Arc<dyn std::error::Error + Send + Sync + 'static>,
+    ) -> Self {
+        self.0.source = Some(source);
         self
     }
 

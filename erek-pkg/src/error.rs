@@ -23,6 +23,12 @@ pub enum Error {
         /// Entry name.
         name: String,
     },
+    /// Peak or retained working-memory footprint exceeded `max_working_bytes`.
+    #[error("working-memory footprint exceeds {limit}-byte limit")]
+    WorkingMemoryLimit {
+        /// Configured `max_working_bytes` ceiling.
+        limit: u64,
+    },
     /// Compression method other than STORED (0) or DEFLATE (8).
     #[error("unsupported compression method {method} for entry {name}")]
     UnsupportedMethod {
@@ -86,4 +92,37 @@ pub enum Error {
         /// Validation failure reason.
         reason: &'static str,
     },
+}
+
+/// Build a zero-heap [`Error::WorkingMemoryLimit`] for a working-memory budget
+/// rejection.
+#[inline]
+pub(crate) const fn working_budget_exceeded(max_working_bytes: u64) -> Error {
+    Error::WorkingMemoryLimit {
+        limit: max_working_bytes,
+    }
+}
+
+/// Verify `working_bytes + delta <= max_working_bytes` without overflow.
+#[inline]
+pub(crate) const fn ensure_working_budget(
+    working_bytes: u64,
+    delta: u64,
+    max_working_bytes: u64,
+) -> Result<u64, Error> {
+    match working_bytes.checked_add(delta) {
+        Some(next) if next <= max_working_bytes => Ok(next),
+        _ => Err(working_budget_exceeded(max_working_bytes)),
+    }
+}
+
+/// Verify `working_bytes + delta <= max_working_bytes` and commit the charge.
+#[inline]
+pub(crate) fn charge_working_budget(
+    working_bytes: &mut u64,
+    delta: u64,
+    max_working_bytes: u64,
+) -> Result<(), Error> {
+    *working_bytes = ensure_working_budget(*working_bytes, delta, max_working_bytes)?;
+    Ok(())
 }

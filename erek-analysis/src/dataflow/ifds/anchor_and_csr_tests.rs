@@ -1322,9 +1322,14 @@ fn wave43_log_k_node_csr_and_single_pass_anchor_queries() {
             assert!(none_srcs.is_empty());
         }
 
+        let exp_has_any = !expected_dsts_in_arrival_order.is_empty();
         assert_eq!(
             res.has_any_fact_with_anchor_at(hot_ret, src_fid),
-            !expected_dsts_in_arrival_order.is_empty()
+            exp_has_any
+        );
+        assert_eq!(
+            res.try_has_any_fact_with_anchor_at(hot_ret, src_fid, None),
+            Ok(exp_has_any)
         );
         let mut got_dsts = Vec::new();
         res.for_each_fact_with_anchor_at(hot_ret, src_fid, |dst_fid| got_dsts.push(dst_fid));
@@ -1344,12 +1349,20 @@ fn wave43_log_k_node_csr_and_single_pass_anchor_queries() {
     let unused_fid = res.id_of_fact(&HotCsrFact::UnusedAnchor).unwrap();
     for &foreign_fid in &[other_anc_fid, e10_fid, unused_fid] {
         assert!(!res.has_any_fact_with_anchor_at(hot_ret, foreign_fid));
+        assert_eq!(
+            res.try_has_any_fact_with_anchor_at(hot_ret, foreign_fid, None),
+            Ok(false)
+        );
         let mut dsts = Vec::new();
         res.for_each_fact_with_anchor_at(hot_ret, foreign_fid, |d| dsts.push(d));
         assert!(dsts.is_empty());
     }
     let zero_fid = res.id_of_fact(&HotCsrFact::Zero).unwrap();
     assert!(!res.has_any_fact_with_anchor_at(dead_ret, zero_fid));
+    assert_eq!(
+        res.try_has_any_fact_with_anchor_at(dead_ret, zero_fid, None),
+        Ok(false)
+    );
 }
 
 #[test]
@@ -1480,5 +1493,813 @@ fn try_raw_path_edges_enforces_u32_ceiling_and_reserves_unreached_global_origins
             ExecutionError::ResourceLimit { stage: "ifds", .. }
         ));
         assert!(over.ordered_edges.get().is_none());
+    }
+}
+
+#[test]
+fn ifds_csr_resource_limit_propagates_without_poisoning_oncelock_caches() {
+    use super::RawPathEdge;
+    use super::factored::{EdgeCsr, NodeCsr};
+    use crate::ExecutionError;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::OnceLock;
+
+    // 1. Direct `EdgeCsr::try_build` & `NodeCsr::try_build` target-index overflow checks.
+    for bad_raw in [u32::MAX - 1, u32::MAX] {
+        let bad_inst = InstId::new(bad_raw);
+        let edge_err = EdgeCsr::try_build(&[RawPathEdge {
+            source_fact_id: 0,
+            target_node: bad_inst,
+            target_fact_id: 0,
+        }])
+        .expect_err("EdgeCsr::try_build must reject u32 target index overflow");
+        assert!(matches!(
+            edge_err,
+            ExecutionError::ResourceLimit { stage: "ifds", .. }
+        ));
+
+        let node_err = NodeCsr::try_build(&[(bad_inst, 0)])
+            .expect_err("NodeCsr::try_build must reject u32 target index overflow");
+        assert!(matches!(
+            node_err,
+            ExecutionError::ResourceLimit { stage: "ifds", .. }
+        ));
+    }
+
+    // 2. Build a real `IfdsResult` with known propagated edges.
+    struct SeedProblem {
+        entry: FuncId,
+    }
+    impl IfdsProblem for SeedProblem {
+        type Fact = u8;
+        fn zero(&self) -> u8 {
+            0
+        }
+        fn initial_seeds(&self) -> Vec<(FuncId, u8)> {
+            vec![(self.entry, 1)]
+        }
+        fn normal_flow_out(
+            &self,
+            _module: &Module,
+            _curr: InstId,
+            _succ: InstId,
+            _source_id: FactId,
+            _source: &u8,
+            out: &mut FlowSink<u8>,
+        ) {
+            out.pass_through();
+        }
+    }
+
+    let mut m = mk_module();
+    let (entry, _) = add_static_fn(&mut m, "csr_entry", 0);
+    let b = entry_of(&m, entry);
+    let v = load_num(&mut m, b, 7.0);
+    let ret_iid = emit_void(&mut m, b, Op::Return { value: Some(v) });
+    let cg = MapCg::default();
+    let res = IfdsSolver::new(&m, &SeedProblem { entry }, &cg, IfdsConfig::default()).solve();
+
+    // Valid queries — including sentinel `InstId::new(u32::MAX)` — succeed cleanly.
+    assert!(!res.try_edge_indices_at(ret_iid).unwrap().is_empty());
+    assert!(res.try_has_any_fact_at(ret_iid).unwrap());
+    assert_eq!(res.try_edge_indices_at(InstId::new(u32::MAX)), Ok(&[][..]));
+    assert_eq!(res.try_has_any_fact_at(InstId::new(u32::MAX)), Ok(false));
+
+    // 3. Edge-count ceiling (`total_path_edges = usize::MAX` across all pointer widths,
+    //    plus `u32::MAX + 1` on 64-bit): leaves `ordered_edges` & `csr` uninitialized so
+    //    repeated `try_edge_indices_at` calls continue returning `Err(ResourceLimit)`.
+    {
+        let mut over_edges = res.clone();
+        over_edges.ordered_edges = OnceLock::new();
+        over_edges.csr = OnceLock::new();
+        over_edges.total_path_edges = usize::MAX;
+
+        for attempt in 0..2 {
+            let err = over_edges
+                .try_edge_indices_at(ret_iid)
+                .expect_err("must fail with ResourceLimit on every attempt");
+            assert!(
+                matches!(err, ExecutionError::ResourceLimit { stage: "ifds", .. }),
+                "attempt {attempt}: unexpected {err:?}"
+            );
+            assert!(over_edges.ordered_edges.get().is_none());
+            assert!(over_edges.csr.get().is_none());
+        }
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| over_edges.edge_indices_at(ret_iid))).is_err(),
+            "infallible edge_indices_at wrapper must panic rather than returning &[]"
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        let mut over_u32 = res.clone();
+        over_u32.ordered_edges = OnceLock::new();
+        over_u32.csr = OnceLock::new();
+        over_u32.total_path_edges = (u32::MAX as usize) + 1;
+        for _ in 0..2 {
+            let err = over_u32
+                .try_edge_indices_at(ret_iid)
+                .expect_err("must reject > u32::MAX edge count");
+            assert!(matches!(
+                err,
+                ExecutionError::ResourceLimit { stage: "ifds", .. }
+            ));
+            assert!(over_u32.ordered_edges.get().is_none());
+            assert!(over_u32.csr.get().is_none());
+        }
+    }
+
+    // 4. `EdgeCsr::try_build` target-index overflow (`InstId::new(u32::MAX)`) when
+    //    `ordered_edges` is already populated: `csr` `OnceLock` stays uninitialized
+    //    and a second `try_edge_indices_at` call ALSO returns `Err(ResourceLimit)`.
+    {
+        let mut bad_edge_csr = res.clone();
+        let mut raw_edges = bad_edge_csr.try_raw_path_edges().unwrap().to_vec();
+        raw_edges.push(RawPathEdge {
+            source_fact_id: 0,
+            target_node: InstId::new(u32::MAX),
+            target_fact_id: 0,
+        });
+        bad_edge_csr.ordered_edges = OnceLock::from(raw_edges);
+        bad_edge_csr.csr = OnceLock::new();
+
+        for _ in 0..2 {
+            let err = bad_edge_csr
+                .try_edge_indices_at(ret_iid)
+                .expect_err("EdgeCsr target overflow must never cache empty CSR");
+            assert!(matches!(
+                err,
+                ExecutionError::ResourceLimit { stage: "ifds", .. }
+            ));
+            assert!(bad_edge_csr.csr.get().is_none());
+        }
+        assert!(catch_unwind(AssertUnwindSafe(|| bad_edge_csr.edge_indices_at(ret_iid))).is_err());
+    }
+
+    // 5. `NodeCsr::try_build` target-index overflow (`InstId::new(u32::MAX)`):
+    //    `node_csr` `OnceLock` stays uninitialized and a second `try_has_any_fact_at`
+    //    call ALSO returns `Err(ResourceLimit)`.
+    {
+        let mut bad_node_csr = res.clone();
+        bad_node_csr.node_csr = OnceLock::new();
+        bad_node_csr.node_facts.push((InstId::new(u32::MAX), 0));
+
+        for _ in 0..2 {
+            let err = bad_node_csr
+                .try_has_any_fact_at(ret_iid)
+                .expect_err("NodeCsr target overflow must never cache empty CSR");
+            assert!(matches!(
+                err,
+                ExecutionError::ResourceLimit { stage: "ifds", .. }
+            ));
+            assert!(bad_node_csr.node_csr.get().is_none());
+        }
+        assert!(catch_unwind(AssertUnwindSafe(|| bad_node_csr.has_any_fact_at(ret_iid))).is_err());
+    }
+}
+
+#[test]
+fn ifds_finalization_polls_late_cancellation_across_settlement_loops() {
+    use crate::{CancelToken, ExecutionError};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum BulkFact {
+        Zero,
+        Local(u16),
+        Global(u16),
+    }
+
+    struct FinalizationCancelProblem {
+        entry: FuncId,
+        gen_inst: InstId,
+        cancel_on_final_phase2_check: CancelToken,
+    }
+
+    impl IfdsProblem for FinalizationCancelProblem {
+        type Fact = BulkFact;
+
+        fn zero(&self) -> BulkFact {
+            BulkFact::Zero
+        }
+
+        fn initial_seeds(&self) -> Vec<(FuncId, BulkFact)> {
+            vec![(self.entry, BulkFact::Zero)]
+        }
+
+        fn sparse_enabled(&self) -> bool {
+            true
+        }
+
+        fn is_global_channel_fact(&self, _fact_id: FactId, fact: &BulkFact) -> bool {
+            matches!(fact, BulkFact::Global(_))
+        }
+
+        fn can_unbalanced_exit_return(
+            &self,
+            _module: &Module,
+            _callee: FuncId,
+            _exit: InstId,
+            _source_id: FactId,
+            _source: &BulkFact,
+        ) -> bool {
+            // Keep `pending_unbalanced_exits` empty so `try_run` breaks directly
+            // into finalization right after `take_reopened_unbalanced_funcs`!
+            false
+        }
+
+        fn normal_flow_out(
+            &self,
+            _module: &Module,
+            curr: InstId,
+            _succ: InstId,
+            _source_id: FactId,
+            source: &BulkFact,
+            out: &mut FlowSink<BulkFact>,
+        ) {
+            out.pass_through();
+            if curr == self.gen_inst && *source == BulkFact::Zero {
+                for k in 0..1200u16 {
+                    out.emit(BulkFact::Local(k));
+                }
+                for g in 0..32u16 {
+                    out.emit(BulkFact::Global(g));
+                }
+            }
+        }
+
+        fn take_reopened_unbalanced_funcs(&self, _out: &mut Vec<FuncId>) {
+            // Fires strictly AFTER the Phase-1 worklist finished and AFTER the
+            // Phase-2 pre-check, immediately before breaking into finalization.
+            self.cancel_on_final_phase2_check.cancel();
+        }
+    }
+
+    let mut m = mk_module();
+    let (entry, _) = add_static_fn(&mut m, "fin_cancel_entry", 0);
+    let b = entry_of(&m, entry);
+    let v0 = load_num(&mut m, b, 1.0);
+    let gen_inst = inst_of(&m, v0);
+    let v1 = emit(&mut m, b, Op::Mov { src: v0 });
+    emit_void(&mut m, b, Op::Return { value: Some(v1) });
+
+    let cg = MapCg::default();
+    let tok = CancelToken::new();
+    let prob = FinalizationCancelProblem {
+        entry,
+        gen_inst,
+        cancel_on_final_phase2_check: tok.clone(),
+    };
+    let err = IfdsSolver::new(
+        &m,
+        &prob,
+        &cg,
+        IfdsConfig {
+            follow_returns_past_seeds: true,
+            cancel: Some(tok),
+            ..IfdsConfig::default()
+        },
+    )
+    .try_solve()
+    .expect_err("late cancellation entering finalization must return Cancelled");
+    assert_eq!(err, ExecutionError::Cancelled);
+}
+
+#[test]
+fn try_for_each_anchor_queries_parity_short_circuit_non_matching_cancel_and_csr_limits() {
+    use crate::{CancelToken, ExecutionError};
+    use std::sync::OnceLock;
+
+    const ANCHOR_COUNT: u16 = 2_500;
+    const DERIVED_COUNT: u16 = 2_500;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    enum ScaleAnchorFact {
+        Zero,
+        Anchor(u16),
+        SharedSink,
+        Derived(u16),
+        KilledAnchor,
+        BookendAnchor,
+        LateOnlyAnchor,
+        BookendEarly,
+        BookendLate,
+        OtherFnAnchor,
+    }
+
+    struct ScaleAnchorProblem {
+        root: FuncId,
+        root_gen: InstId,
+        target_fn: FuncId,
+        other_fn: FuncId,
+        fast_gen: InstId,
+        detour_gen: InstId,
+    }
+
+    impl IfdsProblem for ScaleAnchorProblem {
+        type Fact = ScaleAnchorFact;
+
+        fn zero(&self) -> ScaleAnchorFact {
+            ScaleAnchorFact::Zero
+        }
+
+        fn initial_seeds(&self) -> Vec<(FuncId, ScaleAnchorFact)> {
+            vec![(self.root, ScaleAnchorFact::Zero)]
+        }
+
+        fn normal_flow_out(
+            &self,
+            _module: &Module,
+            curr: InstId,
+            _succ: InstId,
+            _source_id: FactId,
+            source: &ScaleAnchorFact,
+            out: &mut FlowSink<ScaleAnchorFact>,
+        ) {
+            if curr == self.root_gen && *source == ScaleAnchorFact::Zero {
+                out.pass_through();
+                out.emit(ScaleAnchorFact::BookendAnchor);
+                out.emit(ScaleAnchorFact::LateOnlyAnchor);
+                out.emit(ScaleAnchorFact::KilledAnchor);
+                for a in 0..ANCHOR_COUNT {
+                    out.emit(ScaleAnchorFact::Anchor(a));
+                }
+                out.emit(ScaleAnchorFact::OtherFnAnchor);
+                return;
+            }
+            if curr == self.fast_gen {
+                match *source {
+                    ScaleAnchorFact::BookendAnchor => {
+                        out.emit(ScaleAnchorFact::BookendEarly);
+                    }
+                    ScaleAnchorFact::Zero => {
+                        out.pass_through();
+                        for d in 0..DERIVED_COUNT {
+                            out.emit(ScaleAnchorFact::Derived(d));
+                        }
+                    }
+                    ScaleAnchorFact::Anchor(_) => {
+                        out.pass_through();
+                        out.emit(ScaleAnchorFact::SharedSink);
+                    }
+                    ScaleAnchorFact::KilledAnchor | ScaleAnchorFact::LateOnlyAnchor => {
+                        // Killed on the 1-hop arm before reaching `target_ret`:
+                        // - `KilledAnchor` holds a valid local `AnchorId` in `target_fn`
+                        //   while matching 0 of the `> 2,048` rows at `target_ret`!
+                        // - `LateOnlyAnchor` matches ONLY `BookendLate` on the 2-hop
+                        //   detour arm, strictly after `> 2,048` non-matching rows!
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            if curr == self.detour_gen {
+                if matches!(
+                    *source,
+                    ScaleAnchorFact::BookendAnchor | ScaleAnchorFact::LateOnlyAnchor
+                ) {
+                    out.emit(ScaleAnchorFact::BookendLate);
+                }
+                return;
+            }
+            out.pass_through();
+        }
+
+        fn call_flow_out(
+            &self,
+            _module: &Module,
+            _call: InstId,
+            callee: FuncId,
+            _source_id: FactId,
+            source: &ScaleAnchorFact,
+            out: &mut FlowSink<ScaleAnchorFact>,
+        ) {
+            if callee == self.target_fn {
+                match *source {
+                    ScaleAnchorFact::Zero
+                    | ScaleAnchorFact::BookendAnchor
+                    | ScaleAnchorFact::LateOnlyAnchor
+                    | ScaleAnchorFact::KilledAnchor
+                    | ScaleAnchorFact::Anchor(_) => out.pass_through(),
+                    _ => {}
+                }
+            } else if callee == self.other_fn
+                && matches!(
+                    *source,
+                    ScaleAnchorFact::Zero | ScaleAnchorFact::OtherFnAnchor
+                )
+            {
+                out.pass_through();
+            }
+        }
+
+        fn return_flow_out(
+            &self,
+            _module: &Module,
+            _call_site: Option<InstId>,
+            _callee: FuncId,
+            _exit: InstId,
+            _return_site: Option<InstId>,
+            _source_id: FactId,
+            _source: &ScaleAnchorFact,
+            out: &mut FlowSink<ScaleAnchorFact>,
+        ) {
+            out.pass_through();
+        }
+
+        fn call_to_return_flow_out(
+            &self,
+            _module: &Module,
+            _call: InstId,
+            _return_site: InstId,
+            _source_id: FactId,
+            _source: &ScaleAnchorFact,
+            out: &mut FlowSink<ScaleAnchorFact>,
+        ) {
+            out.pass_through();
+        }
+    }
+
+    let mut m = mk_module();
+    let (root, _) = add_static_fn(&mut m, "try_anc_root", 0);
+    let (target_fn, target_params) = add_static_fn(&mut m, "try_anc_target", 1);
+    let (other_fn, _) = add_static_fn(&mut m, "try_anc_other", 0);
+    let (dead_fn, _) = add_static_fn(&mut m, "try_anc_dead", 0);
+
+    let rb = entry_of(&m, root);
+    let rc = load_num(&mut m, rb, 1.0);
+    let root_gen = inst_of(&m, rc);
+    let (cs_target, _) = emit_call(&mut m, rb, rc);
+    let (cs_other, rv) = emit_call(&mut m, rb, rc);
+    emit_void(&mut m, rb, Op::Return { value: Some(rv) });
+
+    // `target_fn`: `b_entry` branches to 1-hop `b_fast -> b_ret` AND 2-hop
+    // `b_detour_pad -> b_detour -> b_ret` so `BookendEarly` arrives at
+    // `target_ret` BEFORE `> 2,048` non-matching rows (`Derived` + `Anchor`),
+    // while `BookendLate` arrives STRICTLY AFTER them!
+    let tb_entry = entry_of(&m, target_fn);
+    let b_fast = add_block(&mut m, target_fn);
+    let b_detour_pad = add_block(&mut m, target_fn);
+    let b_detour = add_block(&mut m, target_fn);
+    let b_ret = add_block(&mut m, target_fn);
+
+    emit_void(
+        &mut m,
+        tb_entry,
+        Op::CondBranch {
+            cond: target_params[3],
+            true_dest: b_fast,
+            false_dest: b_detour_pad,
+        },
+    );
+    link(&mut m, tb_entry, b_fast);
+    link(&mut m, tb_entry, b_detour_pad);
+
+    let fast_v = load_num(&mut m, b_fast, 10.0);
+    let fast_gen = inst_of(&m, fast_v);
+    emit_void(&mut m, b_fast, Op::Branch { dest: b_ret });
+    link(&mut m, b_fast, b_ret);
+
+    let _ = load_num(&mut m, b_detour_pad, 20.0);
+    emit_void(&mut m, b_detour_pad, Op::Branch { dest: b_detour });
+    link(&mut m, b_detour_pad, b_detour);
+
+    let detour_v = load_num(&mut m, b_detour, 30.0);
+    let detour_gen = inst_of(&m, detour_v);
+    emit_void(&mut m, b_detour, Op::Branch { dest: b_ret });
+    link(&mut m, b_detour, b_ret);
+
+    let ret_v = load_num(&mut m, b_ret, 40.0);
+    let target_ret = emit_void(&mut m, b_ret, Op::Return { value: Some(ret_v) });
+
+    let ob = entry_of(&m, other_fn);
+    let ov = load_num(&mut m, ob, 50.0);
+    let other_ret = emit_void(&mut m, ob, Op::Return { value: Some(ov) });
+
+    let db = entry_of(&m, dead_fn);
+    let dv = load_num(&mut m, db, 60.0);
+    let dead_ret = emit_void(&mut m, db, Op::Return { value: Some(dv) });
+
+    let mut cg = MapCg::default();
+    cg.add(cs_target, target_fn);
+    cg.add(cs_other, other_fn);
+
+    let prob = ScaleAnchorProblem {
+        root,
+        root_gen,
+        target_fn,
+        other_fn,
+        fast_gen,
+        detour_gen,
+    };
+    let res = IfdsSolver::new(&m, &prob, &cg, IfdsConfig::default()).solve();
+
+    let zero_fid = res.id_of_fact(&ScaleAnchorFact::Zero).unwrap();
+    let shared_sink_fid = res.id_of_fact(&ScaleAnchorFact::SharedSink).unwrap();
+    let killed_fid = res.id_of_fact(&ScaleAnchorFact::KilledAnchor).unwrap();
+    let bookend_fid = res.id_of_fact(&ScaleAnchorFact::BookendAnchor).unwrap();
+    let late_only_fid = res.id_of_fact(&ScaleAnchorFact::LateOnlyAnchor).unwrap();
+    let bookend_early_fid = res.id_of_fact(&ScaleAnchorFact::BookendEarly).unwrap();
+    let bookend_late_fid = res.id_of_fact(&ScaleAnchorFact::BookendLate).unwrap();
+    let other_fn_fid = res.id_of_fact(&ScaleAnchorFact::OtherFnAnchor).unwrap();
+    let anchor0_fid = res.id_of_fact(&ScaleAnchorFact::Anchor(0)).unwrap();
+    let derived0_fid = res.id_of_fact(&ScaleAnchorFact::Derived(0)).unwrap();
+
+    // Verify fixture invariants:
+    // - `KilledAnchor` IS an interned local anchor of `target_fn` (`lookup == Some`),
+    // - `target_ret` has `> 2,048` reached rows (`>= 5,000`), 0 of which match `KilledAnchor`,
+    // - `SharedSink` at `target_ret` carries all `2,500` `Anchor(0..2500)` `d1` anchors (`> 2,048`).
+    assert!(res.anchors.lookup(Some(target_fn), killed_fid).is_some());
+    assert!(res.anchors.lookup(Some(target_fn), late_only_fid).is_some());
+    let target_ret_nidxs = res.try_ensure_node_csr().unwrap().indices_at(target_ret);
+    let rows_at_target_ret = target_ret_nidxs.len();
+    assert!(
+        rows_at_target_ret > 2_048,
+        "expected > 2,048 rows at target_ret, got {rows_at_target_ret}"
+    );
+    let zero_row_pos = target_ret_nidxs
+        .iter()
+        .position(|&ni| res.node_facts[ni as usize].1 == zero_fid)
+        .expect("Zero row at target_ret");
+    let early_row_pos = target_ret_nidxs
+        .iter()
+        .position(|&ni| res.node_facts[ni as usize].1 == bookend_early_fid)
+        .expect("BookendEarly row at target_ret");
+    let late_row_pos = target_ret_nidxs
+        .iter()
+        .position(|&ni| res.node_facts[ni as usize].1 == bookend_late_fid)
+        .expect("BookendLate row at target_ret");
+    assert!(
+        zero_row_pos < 1_024 && early_row_pos + 2_048 < late_row_pos && late_row_pos > 2_048,
+        "unexpected row layout: zero={zero_row_pos}, early={early_row_pos}, late={late_row_pos}"
+    );
+
+    // (a) Exact output parity with `for_each_anchor_at` & `for_each_fact_with_anchor_at`
+    //     across `cancel: None` and `cancel: Some(&uncancelled_tok)`.
+    let live_tok = CancelToken::new();
+    for &(node, dst_fid) in &[
+        (target_ret, shared_sink_fid),
+        (target_ret, zero_fid),
+        (target_ret, derived0_fid),
+        (target_ret, bookend_early_fid),
+        (target_ret, bookend_late_fid),
+        (target_ret, killed_fid),
+        (target_ret, u32::MAX),
+        (other_ret, other_fn_fid),
+        (dead_ret, zero_fid),
+        (InstId::new(u32::MAX), zero_fid),
+    ] {
+        let mut exp_anchors = Vec::new();
+        res.for_each_anchor_at(node, dst_fid, |src| exp_anchors.push(src));
+
+        for cancel_opt in [None, Some(&live_tok)] {
+            let mut got = Vec::new();
+            res.try_for_each_anchor_at(node, dst_fid, cancel_opt, |src| {
+                got.push(src);
+                Ok(())
+            })
+            .expect("uncancelled try_for_each_anchor_at must succeed");
+            assert_eq!(got, exp_anchors);
+        }
+    }
+    let mut sink_anchors = Vec::new();
+    res.for_each_anchor_at(target_ret, shared_sink_fid, |src| sink_anchors.push(src));
+    assert_eq!(sink_anchors.len(), usize::from(ANCHOR_COUNT));
+
+    for &(node, src_fid) in &[
+        (target_ret, zero_fid),
+        (target_ret, bookend_fid),
+        (target_ret, late_only_fid),
+        (target_ret, killed_fid),
+        (target_ret, anchor0_fid),
+        (target_ret, other_fn_fid),
+        (target_ret, u32::MAX),
+        (other_ret, other_fn_fid),
+        (dead_ret, zero_fid),
+        (InstId::new(u32::MAX), zero_fid),
+    ] {
+        let mut exp_facts = Vec::new();
+        res.for_each_fact_with_anchor_at(node, src_fid, |dst| exp_facts.push(dst));
+        let exp_has_any = res.has_any_fact_with_anchor_at(node, src_fid);
+        assert_eq!(exp_has_any, !exp_facts.is_empty());
+
+        for cancel_opt in [None, Some(&live_tok)] {
+            let mut got = Vec::new();
+            res.try_for_each_fact_with_anchor_at(node, src_fid, cancel_opt, |dst| {
+                got.push(dst);
+                Ok(())
+            })
+            .expect("uncancelled try_for_each_fact_with_anchor_at must succeed");
+            assert_eq!(got, exp_facts);
+            assert_eq!(
+                res.try_has_any_fact_with_anchor_at(node, src_fid, cancel_opt),
+                Ok(exp_has_any)
+            );
+        }
+    }
+    let mut bookend_facts = Vec::new();
+    res.for_each_fact_with_anchor_at(target_ret, bookend_fid, |dst| bookend_facts.push(dst));
+    assert_eq!(bookend_facts, vec![bookend_early_fid, bookend_late_fid]);
+    let mut late_only_facts = Vec::new();
+    res.for_each_fact_with_anchor_at(target_ret, late_only_fid, |dst| late_only_facts.push(dst));
+    assert_eq!(late_only_facts, vec![bookend_late_fid]);
+
+    // (b) Immediate short-circuit:
+    //     - `try_for_each_*` aborts on the first element when `f` returns `Err(Cancelled)`,
+    //     - `try_has_any_fact_with_anchor_at` returns `Ok(true)` immediately on the first
+    //       matching row (`early_row_pos < 1,024`) without advancing to `row_step == 1,024`
+    //       or reading any trailing `node_anchors` element past `first_match_ni`.
+    {
+        let mut anchor_calls = 0usize;
+        let err = res
+            .try_for_each_anchor_at(target_ret, shared_sink_fid, None, |_src| {
+                anchor_calls += 1;
+                Err(ExecutionError::Cancelled)
+            })
+            .expect_err("callback Cancelled must short-circuit try_for_each_anchor_at");
+        assert_eq!(err, ExecutionError::Cancelled);
+        assert_eq!(anchor_calls, 1);
+
+        let mid_bitset_tok = CancelToken::new();
+        let mut mid_bitset_calls = 0usize;
+        let err = res
+            .try_for_each_anchor_at(target_ret, shared_sink_fid, Some(&mid_bitset_tok), |_src| {
+                mid_bitset_calls += 1;
+                mid_bitset_tok.cancel();
+                Ok(())
+            })
+            .expect_err("inner bitset poll must abort before 2,500 anchors finish");
+        assert_eq!(err, ExecutionError::Cancelled);
+        assert_eq!(mid_bitset_calls, 1024);
+
+        let mut fact_calls = 0usize;
+        let err = res
+            .try_for_each_fact_with_anchor_at(target_ret, zero_fid, None, |_dst| {
+                fact_calls += 1;
+                Err(ExecutionError::Cancelled)
+            })
+            .expect_err("callback Cancelled must short-circuit try_for_each_fact_with_anchor_at");
+        assert_eq!(err, ExecutionError::Cancelled);
+        assert_eq!(fact_calls, 1);
+
+        // Poll-budget proof:
+        // - For `zero_fid` (`zero_row_pos < 1,024`), `cancel_after_ok_polls(3)` permits
+        //   entry (1), post-CSR (2), and `row_step == 0` (3), and would fire `Cancelled`
+        //   at `row_step == 1,024` (4) if the scan failed to short-circuit.
+        let short_circuit_tok = CancelToken::cancel_after_ok_polls(3);
+        assert_eq!(
+            res.try_has_any_fact_with_anchor_at(target_ret, zero_fid, Some(&short_circuit_tok)),
+            Ok(true)
+        );
+        assert!(
+            !short_circuit_tok.is_cancelled(),
+            "matching row before row_step == 1,024 must return Ok(true) immediately"
+        );
+
+        // - For `bookend_fid` (`early_row_pos`, followed by `> 2,048` rows before `late_row_pos`),
+        //   `ok_polls_to_early = 2 + (early_row_pos / 1_024) + 1` permits polls up through
+        //   `early_row_pos` and would fire `Cancelled` on the very next `1,024`-row boundary.
+        let bookend_short_tok = CancelToken::cancel_after_ok_polls(3 + (early_row_pos / 1_024));
+        assert_eq!(
+            res.try_has_any_fact_with_anchor_at(target_ret, bookend_fid, Some(&bookend_short_tok)),
+            Ok(true)
+        );
+        assert!(
+            !bookend_short_tok.is_cancelled(),
+            "BookendEarly match must short-circuit before the next 1,024-row poll"
+        );
+
+        // Truncated-`node_anchors` proof: keeping only `0..=first_match_ni` (cutting off
+        // the `> 2,048` trailing rows including `BookendLate`) proves
+        // `try_has_any_fact_with_anchor_at` never inspects a single row past `first_match_ni`.
+        let first_match_ni = target_ret_nidxs[early_row_pos] as usize;
+        assert!(first_match_ni + 1 < res.node_anchors.len());
+        let mut short_circuit_probe = res.clone();
+        let _ = short_circuit_probe.try_ensure_node_csr().unwrap();
+        short_circuit_probe
+            .node_anchors
+            .truncate(first_match_ni + 1);
+        assert_eq!(
+            short_circuit_probe.try_has_any_fact_with_anchor_at(target_ret, bookend_fid, None),
+            Ok(true)
+        );
+    }
+
+    // (c) Cancellation detection across `> 2,048` non-matching rows at `target_ret`:
+    //     (c1) pre-cancelled token on `KilledAnchor`, `LateOnlyAnchor`, OOB fact, and
+    //          unreached `dead_ret`,
+    //     (c2) `try_for_each_fact_with_anchor_at` when `tok` is cancelled on row 0
+    //          (`BookendEarly`) and `> 5,000` non-matching rows precede `BookendLate`, and
+    //     (c3) `try_has_any_fact_with_anchor_at` `1,024`-row polling across `> 2,048`
+    //          non-matching rows (`row_step == 2,048`, poll #5 via `cancel_after_ok_polls(4)`)
+    //          for both `KilledAnchor` (0 matches) and `LateOnlyAnchor` (match at `late_row_pos > 2,048`).
+    {
+        let pre_cancelled = CancelToken::new();
+        pre_cancelled.cancel();
+
+        for &(node, src_fid) in &[
+            (target_ret, killed_fid),
+            (target_ret, late_only_fid),
+            (target_ret, u32::MAX),
+            (dead_ret, zero_fid),
+        ] {
+            assert_eq!(
+                res.try_has_any_fact_with_anchor_at(node, src_fid, Some(&pre_cancelled)),
+                Err(ExecutionError::Cancelled)
+            );
+        }
+
+        let mut never_called = 0usize;
+        let err = res
+            .try_for_each_fact_with_anchor_at(
+                target_ret,
+                killed_fid,
+                Some(&pre_cancelled),
+                |_dst| {
+                    never_called += 1;
+                    Ok(())
+                },
+            )
+            .expect_err("must detect cancellation when > 2,048 rows at node all fail contains");
+        assert_eq!(err, ExecutionError::Cancelled);
+        assert_eq!(never_called, 0);
+
+        let mut never_called_anchor = 0usize;
+        let err = res
+            .try_for_each_anchor_at(target_ret, killed_fid, Some(&pre_cancelled), |_src| {
+                never_called_anchor += 1;
+                Ok(())
+            })
+            .expect_err("must detect cancellation even when target_fact_id has 0 rows at node");
+        assert_eq!(err, ExecutionError::Cancelled);
+        assert_eq!(never_called_anchor, 0);
+
+        let mid_rows_tok = CancelToken::new();
+        let mut seen_bookends = Vec::new();
+        let err = res
+            .try_for_each_fact_with_anchor_at(target_ret, bookend_fid, Some(&mid_rows_tok), |dst| {
+                seen_bookends.push(dst);
+                mid_rows_tok.cancel();
+                Ok(())
+            })
+            .expect_err("1,024-row poll across > 2,048 non-matching rows must abort mid-scan");
+        assert_eq!(err, ExecutionError::Cancelled);
+        assert_eq!(
+            seen_bookends,
+            vec![bookend_early_fid],
+            "non-matching row poll must abort before reaching BookendLate"
+        );
+
+        // `cancel_after_ok_polls(4)` lets entry (1), post-CSR (2), `row_step == 0` (3),
+        // and `row_step == 1,024` (4) pass, then fires `Cancelled` at `row_step == 2,048` (5)
+        // across `> 2,048` non-matching rows!
+        for &src_fid in &[killed_fid, late_only_fid] {
+            let mid_scan_tok = CancelToken::cancel_after_ok_polls(4);
+            assert_eq!(
+                res.try_has_any_fact_with_anchor_at(target_ret, src_fid, Some(&mid_scan_tok)),
+                Err(ExecutionError::Cancelled)
+            );
+            assert!(
+                mid_scan_tok.is_cancelled(),
+                "expected 1,024-row poll at row_step == 2,048 to trigger cancellation"
+            );
+        }
+    }
+
+    // (d) `NodeCsr` `ExecutionError::ResourceLimit` propagates cleanly without panicking
+    //     or poisoning `node_csr` `OnceLock`.
+    {
+        let mut bad_csr = res.clone();
+        bad_csr.node_csr = OnceLock::new();
+        bad_csr.node_facts.push((InstId::new(u32::MAX), 0));
+        let mut funcs = bad_csr.node_funcs.to_vec();
+        funcs.push(target_fn.raw());
+        bad_csr.node_funcs = funcs.into_boxed_slice();
+        bad_csr.node_anchors.push(HybridBitSet::new());
+
+        for _ in 0..2 {
+            let err1 = bad_csr
+                .try_for_each_anchor_at(target_ret, shared_sink_fid, None, |_| Ok(()))
+                .expect_err("NodeCsr overflow must return ResourceLimit");
+            assert!(matches!(
+                err1,
+                ExecutionError::ResourceLimit { stage: "ifds", .. }
+            ));
+            let err2 = bad_csr
+                .try_for_each_fact_with_anchor_at(target_ret, zero_fid, None, |_| Ok(()))
+                .expect_err("NodeCsr overflow must return ResourceLimit");
+            assert!(matches!(
+                err2,
+                ExecutionError::ResourceLimit { stage: "ifds", .. }
+            ));
+            let err3 = bad_csr
+                .try_has_any_fact_with_anchor_at(target_ret, zero_fid, None)
+                .expect_err("NodeCsr overflow must return ResourceLimit");
+            assert!(matches!(
+                err3,
+                ExecutionError::ResourceLimit { stage: "ifds", .. }
+            ));
+            assert!(bad_csr.node_csr.get().is_none());
+        }
     }
 }

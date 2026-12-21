@@ -1079,6 +1079,9 @@ impl<'m> Pta<'m> {
                 self.drain_fires();
             }
         }
+        if self.config.context_collapse_threshold == Some(0) {
+            self.stats.global_0cfa = true;
+        }
 
         if had_sliced_scans {
             let cut_calls = std::mem::take(&mut self.hop_cut_calls);

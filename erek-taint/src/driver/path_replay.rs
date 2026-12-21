@@ -2,8 +2,8 @@
 //! `EdgeKey` BFS path reconstruction (`#78`, `#99`).
 //!
 //! Consumes [`IfdsResult::reached_node_facts`], [`IfdsResult::has_anchor_at`],
-//! [`IfdsResult::for_each_anchor_at`], [`IfdsResult::has_any_fact_with_anchor_at`],
-//! and [`IfdsResult::for_each_fact_with_anchor_at`] directly without ever
+//! [`IfdsResult::try_for_each_anchor_at`], [`IfdsResult::try_has_any_fact_with_anchor_at`],
+//! and [`IfdsResult::try_for_each_fact_with_anchor_at`] directly without ever
 //! materializing flat `(source_id, target_node, target_id)` path-edge triples
 //! or `EdgeCsr`.
 
@@ -24,31 +24,93 @@ use super::{PathStep, SinkHit, check_cancel};
 /// Compact factored path-edge state `(source_fact_id, inst, target_fact_id)` (`#99`).
 type EdgeKey = (u32, InstId, u32);
 
+const INNER_POLL_MASK: usize = 1023;
+
+#[inline]
+fn poll_step(steps: &mut usize, cancel: Option<&CancelToken>) -> Result<(), ExecutionError> {
+    if (*steps & INNER_POLL_MASK) == 0 {
+        check_cancel(cancel)?;
+    }
+    *steps = steps.wrapping_add(1);
+    Ok(())
+}
+
+#[inline]
+pub(super) fn try_for_each_anchor_at(
+    result: &IfdsResult<Fact>,
+    node: InstId,
+    target_fact_id: u32,
+    steps: &mut usize,
+    cancel: Option<&CancelToken>,
+    mut f: impl FnMut(u32),
+) -> Result<(), ExecutionError> {
+    result.try_for_each_anchor_at(node, target_fact_id, cancel, |src_id| {
+        poll_step(steps, cancel)?;
+        f(src_id);
+        Ok(())
+    })
+}
+
+#[inline]
+pub(super) fn try_for_each_fact_with_anchor_at(
+    result: &IfdsResult<Fact>,
+    node: InstId,
+    source_fact_id: u32,
+    steps: &mut usize,
+    cancel: Option<&CancelToken>,
+    mut f: impl FnMut(u32),
+) -> Result<(), ExecutionError> {
+    result.try_for_each_fact_with_anchor_at(node, source_fact_id, cancel, |dst_id| {
+        poll_step(steps, cancel)?;
+        f(dst_id);
+        Ok(())
+    })
+}
+
 /// Instruction predecessors for path reconstruction: the previous
 /// instruction in the block, the last instruction of each normal predecessor
 /// block, or the throwing instructions of each exceptional predecessor block.
-fn inst_preds(module: &Module, index: &PathIndex<'_>, inst: InstId) -> Vec<InstId> {
+fn inst_preds(
+    module: &Module,
+    index: &PathIndex<'_>,
+    inst: InstId,
+    steps: &mut usize,
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<InstId>, ExecutionError> {
     let Some(i) = module.inst(inst) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Some(block) = module.block(i.block) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut out = Vec::new();
-    let pos = index
+    let pos = if let Some(cached) = index
         .inst_pos_in_block
         .get(&inst)
         .copied()
         .filter(|&p| (p as usize) < block.insts.len() && block.insts[p as usize] == inst)
         .map(|p| p as usize)
-        .or_else(|| block.insts.iter().position(|&x| x == inst));
+    {
+        Some(cached)
+    } else {
+        let mut found = None;
+        for (idx, &x) in block.insts.iter().enumerate() {
+            poll_step(steps, cancel)?;
+            if x == inst {
+                found = Some(idx);
+                break;
+            }
+        }
+        found
+    };
     if let Some(pos) = pos
         && pos > 0
     {
         out.push(block.insts[pos - 1]);
-        return out;
+        return Ok(out);
     }
     for pred in &block.preds {
+        poll_step(steps, cancel)?;
         let Some(pb) = module.block(pred.from) else {
             continue;
         };
@@ -61,6 +123,7 @@ fn inst_preds(module: &Module, index: &PathIndex<'_>, inst: InstId) -> Vec<InstI
             erek_ir::EdgeKind::Exceptional => {
                 let before = out.len();
                 for &iid in &pb.insts {
+                    poll_step(steps, cancel)?;
                     if module
                         .inst(iid)
                         .is_some_and(|pi| pi.op.effects_in(module).may_throw)
@@ -76,7 +139,7 @@ fn inst_preds(module: &Module, index: &PathIndex<'_>, inst: InstId) -> Vec<InstI
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Sparse reached-function indices over the factored `(InstId, u32)` vertex set
@@ -139,12 +202,17 @@ impl<'m> PathIndex<'m> {
                 reached_funcs.push(fid);
             }
         }
-        reached_funcs.sort_unstable();
-        let facts_at_inst: HashMap<InstId, Box<[u32]>> = raw_facts_at_inst
-            .into_iter()
-            .map(|(iid, v)| (iid, v.into_boxed_slice()))
-            .collect();
+        super::sort_vec_cancellable_by(&mut reached_funcs, cancel, || FuncId::new(0), Ord::cmp)?;
+        let mut facts_at_inst: HashMap<InstId, Box<[u32]>> =
+            HashMap::with_capacity(raw_facts_at_inst.len());
+        for (idx, (iid, v)) in raw_facts_at_inst.into_iter().enumerate() {
+            if (idx & 255) == 0 {
+                check_cancel(cancel)?;
+            }
+            facts_at_inst.insert(iid, v.into_boxed_slice());
+        }
 
+        let mut steps: usize = 0;
         let mut inst_pos_in_block: HashMap<InstId, u32> = HashMap::new();
         for &func in &reached_funcs {
             check_cancel(cancel)?;
@@ -152,8 +220,10 @@ impl<'m> PathIndex<'m> {
                 continue;
             };
             for &b in &f.blocks {
+                poll_step(&mut steps, cancel)?;
                 let Some(bb) = module.block(b) else { continue };
                 for (pos, &iid) in bb.insts.iter().enumerate() {
+                    poll_step(&mut steps, cancel)?;
                     inst_pos_in_block.insert(iid, pos as u32);
                 }
             }
@@ -170,9 +240,11 @@ impl<'m> PathIndex<'m> {
                 continue;
             };
             for region in &f.try_regions {
+                poll_step(&mut steps, cancel)?;
                 let mut catch_entries = Vec::new();
                 let mut region_catch_all = false;
                 for catch in &region.catches {
+                    poll_step(&mut steps, cancel)?;
                     if catch.type_class.is_none() {
                         region_catch_all = true;
                     }
@@ -189,6 +261,7 @@ impl<'m> PathIndex<'m> {
                     continue;
                 }
                 for &prot_b in &region.protected {
+                    poll_step(&mut steps, cancel)?;
                     if block_func.get(prot_b.index()).copied().flatten() != Some(func) {
                         continue;
                     }
@@ -198,6 +271,7 @@ impl<'m> PathIndex<'m> {
                     if !catch_entries.is_empty() {
                         let slot = block_exc_handlers.entry(prot_b).or_default();
                         for &first in &catch_entries {
+                            poll_step(&mut steps, cancel)?;
                             if !slot.contains(&first) {
                                 slot.push(first);
                             }
@@ -227,8 +301,10 @@ impl<'m> PathIndex<'m> {
             let mut exits = Vec::new();
             let mut uncaught_calls = Vec::new();
             for &b in &f.blocks {
+                poll_step(&mut steps, cancel)?;
                 let Some(bb) = module.block(b) else { continue };
                 for (pos, &iid) in bb.insts.iter().enumerate() {
+                    poll_step(&mut steps, cancel)?;
                     let Some(inst) = module.inst(iid) else {
                         continue;
                     };
@@ -253,6 +329,7 @@ impl<'m> PathIndex<'m> {
                                 rs_buf.push(bb.insts[pos + 1]);
                             } else {
                                 for s in erek_analysis::control::block_succs(module, b) {
+                                    poll_step(&mut steps, cancel)?;
                                     if let Some(&first) =
                                         module.block(s).and_then(|sb| sb.insts.first())
                                     {
@@ -268,6 +345,7 @@ impl<'m> PathIndex<'m> {
                                 rs_buf.push(actual_bb.insts[actual_pos + 1]);
                             } else {
                                 for s in erek_analysis::control::block_succs(module, inst.block) {
+                                    poll_step(&mut steps, cancel)?;
                                     if let Some(&first) =
                                         module.block(s).and_then(|sb| sb.insts.first())
                                     {
@@ -280,12 +358,14 @@ impl<'m> PathIndex<'m> {
                             && let Some(exc_list) = block_exc_handlers.get(&inst.block)
                         {
                             for &first in exc_list {
+                                poll_step(&mut steps, cancel)?;
                                 if !rs_buf.contains(&first) {
                                     rs_buf.push(first);
                                 }
                             }
                         }
                         for &rs in &rs_buf {
+                            poll_step(&mut steps, cancel)?;
                             calls_at_return_site.entry(rs).or_default().push(iid);
                         }
                     }
@@ -296,6 +376,7 @@ impl<'m> PathIndex<'m> {
                 uncaught_calls_of.insert(func, uncaught_calls);
             }
         }
+        check_cancel(cancel)?;
         Ok(PathIndex {
             block_func,
             facts_at_inst,
@@ -348,6 +429,7 @@ pub(super) fn reconstruct_path(
     cancel: Option<&CancelToken>,
 ) -> Result<((FuncId, Fact), Vec<PathStep>), ExecutionError> {
     check_cancel(cancel)?;
+    let _ = result.try_has_any_fact_at(hit.call)?;
     let step_of = |inst: InstId| -> PathStep {
         let i = module.inst(inst);
         PathStep {
@@ -369,16 +451,24 @@ pub(super) fn reconstruct_path(
         )
     };
 
+    let mut steps: usize = 0;
     let zero_id = result.id_of_fact(&Fact::Zero);
     let Some(hit_fact_id) = result.id_of_fact(&Fact::Taint(hit.fact.clone())) else {
         return Ok(fallback());
     };
     let mut start_src: Option<u32> = None;
-    result.for_each_anchor_at(hit.call, hit_fact_id, |src_id| {
-        if start_src.is_none() || Some(src_id) == zero_id {
-            start_src = Some(src_id);
-        }
-    });
+    try_for_each_anchor_at(
+        result,
+        hit.call,
+        hit_fact_id,
+        &mut steps,
+        cancel,
+        |src_id| {
+            if start_src.is_none() || Some(src_id) == zero_id {
+                start_src = Some(src_id);
+            }
+        },
+    )?;
     let Some(start_src_id) = start_src else {
         return Ok(fallback());
     };
@@ -433,7 +523,11 @@ pub(super) fn reconstruct_path(
             // or caller facts mapped to `sp_fact` by `call_flow`.
             let func = index.func_of_sp[&n];
             let sp_fact = result.fact_by_id(dst_id);
-            for call in callgraph.callers_of(func) {
+            for (caller_idx, call) in callgraph.callers_of(func).iter().enumerate() {
+                if (caller_idx & 63) == 0 {
+                    check_cancel(cancel)?;
+                }
+                poll_step(&mut steps, cancel)?;
                 let Some(call_inst) = module.inst(*call) else {
                     continue;
                 };
@@ -456,6 +550,7 @@ pub(super) fn reconstruct_path(
                     });
                 }
                 for &p_dst in index.reached_facts_at(*call) {
+                    poll_step(&mut steps, cancel)?;
                     let matches_call = p_dst == src_id
                         || (Some(p_dst) != zero_id
                             && sp_fact.is_some_and(|df| {
@@ -476,9 +571,16 @@ pub(super) fn reconstruct_path(
                                 })
                             }));
                     if matches_call {
-                        result.for_each_anchor_at(*call, p_dst, |p_src| {
-                            preds.push((p_src, *call, p_dst));
-                        });
+                        try_for_each_anchor_at(
+                            result,
+                            *call,
+                            p_dst,
+                            &mut steps,
+                            cancel,
+                            |p_src| {
+                                preds.push((p_src, *call, p_dst));
+                            },
+                        )?;
                     }
                 }
             }
@@ -500,13 +602,14 @@ pub(super) fn reconstruct_path(
                 let is_uncaught_state = !is_uncaught_sentinel
                     && dst_local.is_none()
                     && !has_sparse_intraproc_arrival(
-                        module, index, result, n, src_id, dst_id, dst_fact,
-                    );
+                        module, index, result, edge, dst_fact, &mut steps, cancel,
+                    )?;
                 if (is_uncaught_sentinel || is_uncaught_state)
                     && let Some(dst_f) = dst_fact
                 {
                     let mut uncaught_preds: Vec<EdgeKey> = Vec::new();
                     for &callee in callgraph.callees_of_call_at(n) {
+                        poll_step(&mut steps, cancel)?;
                         let exit_iter = index
                             .exits_of
                             .get(&callee)
@@ -514,7 +617,9 @@ pub(super) fn reconstruct_path(
                             .flatten()
                             .chain(index.uncaught_calls_of.get(&callee).into_iter().flatten());
                         for &callee_exit in exit_iter {
+                            poll_step(&mut steps, cancel)?;
                             for &p_dst in index.reached_facts_at(callee_exit) {
+                                poll_step(&mut steps, cancel)?;
                                 let Some(src_f) = result.fact_by_id(p_dst) else {
                                     continue;
                                 };
@@ -528,14 +633,21 @@ pub(super) fn reconstruct_path(
                                     &mut replay_buf,
                                 );
                                 if replay_buf.contains(dst_f) {
-                                    result.for_each_anchor_at(callee_exit, p_dst, |e_src| {
-                                        if !(is_uncaught_state
-                                            && e_src == dst_id
-                                            && p_dst == dst_id)
-                                        {
-                                            uncaught_preds.push((e_src, callee_exit, p_dst));
-                                        }
-                                    });
+                                    try_for_each_anchor_at(
+                                        result,
+                                        callee_exit,
+                                        p_dst,
+                                        &mut steps,
+                                        cancel,
+                                        |e_src| {
+                                            if !(is_uncaught_state
+                                                && e_src == dst_id
+                                                && p_dst == dst_id)
+                                            {
+                                                uncaught_preds.push((e_src, callee_exit, p_dst));
+                                            }
+                                        },
+                                    )?;
                                 }
                             }
                         }
@@ -559,9 +671,16 @@ pub(super) fn reconstruct_path(
                     preds.push((origin.pred_fact_id, origin.publisher, origin.pred_fact_id));
                 } else {
                     let before = preds.len();
-                    result.for_each_anchor_at(origin.publisher, origin.pred_fact_id, |e_src| {
-                        preds.push((e_src, origin.publisher, origin.pred_fact_id));
-                    });
+                    try_for_each_anchor_at(
+                        result,
+                        origin.publisher,
+                        origin.pred_fact_id,
+                        &mut steps,
+                        cancel,
+                        |e_src| {
+                            preds.push((e_src, origin.publisher, origin.pred_fact_id));
+                        },
+                    )?;
                     if preds.len() == before
                         && let Some(zid) = zero_id
                     {
@@ -581,6 +700,7 @@ pub(super) fn reconstruct_path(
                     zero_id,
                     dst_fact,
                     dst_local,
+                    &mut steps,
                     cancel,
                     &mut replay_buf,
                     &mut preds,
@@ -589,6 +709,7 @@ pub(super) fn reconstruct_path(
         }
         check_cancel(cancel)?;
         for &pred_edge in &preds {
+            poll_step(&mut steps, cancel)?;
             if Some(pred_edge.0) == zero_id && pred_edge != edge && visited.insert(pred_edge) {
                 parent.insert(pred_edge, edge);
                 let (_, p_node, p_dst) = pred_edge;
@@ -603,6 +724,7 @@ pub(super) fn reconstruct_path(
             }
         }
         for pred_edge in preds {
+            poll_step(&mut steps, cancel)?;
             if Some(pred_edge.0) != zero_id && pred_edge != edge {
                 if parent.len() > 4096 || queue.len() > 8192 {
                     break;
@@ -640,16 +762,19 @@ pub(super) fn reconstruct_path(
     let mut chain = vec![seed_ek];
     let mut cur = seed_ek;
     while let Some(&next) = parent.get(&cur) {
+        poll_step(&mut steps, cancel)?;
         chain.push(next);
         cur = next;
         if chain.len() > 4096 {
             break;
         }
     }
-    let path = chain
-        .into_iter()
-        .map(|(_, node, _)| step_of(node))
-        .collect();
+    let mut path = Vec::with_capacity(chain.len());
+    for (_, node, _) in chain {
+        poll_step(&mut steps, cancel)?;
+        path.push(step_of(node));
+    }
+    check_cancel(cancel)?;
     Ok((seed, path))
 }
 
@@ -662,17 +787,19 @@ fn can_inst_mint_fact(
     pred_inst: InstId,
     succ_inst: InstId,
     dst_fact: Option<&Fact>,
-) -> bool {
+    steps: &mut usize,
+    cancel: Option<&CancelToken>,
+) -> Result<bool, ExecutionError> {
     let Some(Fact::Taint(tf)) = dst_fact else {
-        return true;
+        return Ok(true);
     };
     let Some(p_inst) = module.inst(pred_inst) else {
-        return false;
+        return Ok(false);
     };
-    match &tf.base {
+    let can_mint = match &tf.base {
         crate::fact::TaintBase::Local(v) => {
             if p_inst.result == Some(*v) {
-                return true;
+                return Ok(true);
             }
             if index.handler_entry_exc.get(&succ_inst) == Some(v)
                 && matches!(
@@ -684,7 +811,7 @@ fn can_inst_mint_fact(
                         }
                 )
             {
-                return true;
+                return Ok(true);
             }
             if let Some(s_inst) = module.inst(succ_inst)
                 && matches!(s_inst.op, Op::Phi { .. })
@@ -692,21 +819,25 @@ fn can_inst_mint_fact(
                 && s_bb.insts.first().copied() == Some(succ_inst)
             {
                 for &phi_iid in &s_bb.insts {
+                    poll_step(steps, cancel)?;
                     let Some(phi_i) = module.inst(phi_iid) else {
                         break;
                     };
                     let Op::Phi { entries } = &phi_i.op else {
                         break;
                     };
-                    if phi_i.result == Some(*v)
-                        && entries.iter().any(|entry| entry.edge.from == p_inst.block)
-                    {
-                        return true;
+                    if phi_i.result == Some(*v) {
+                        for entry in entries {
+                            poll_step(steps, cancel)?;
+                            if entry.edge.from == p_inst.block {
+                                return Ok(true);
+                            }
+                        }
                     }
                 }
             }
             if *v == UNCAUGHT_EXCEPTION_VALUE {
-                return is_call_op(&p_inst.op)
+                return Ok(is_call_op(&p_inst.op)
                     || matches!(
                         p_inst.op,
                         Op::Throw { .. }
@@ -715,7 +846,7 @@ fn can_inst_mint_fact(
                                 arg: Some(_),
                             }
                             | Op::RequireModule { .. }
-                    );
+                    ));
             }
             match &p_inst.op {
                 Op::ArraySpread { dst, .. } | Op::CopyDataProps { dst, .. } => *dst == *v,
@@ -803,7 +934,8 @@ fn can_inst_mint_fact(
                         | Op::RequireModule { .. }
                 )
         }
-    }
+    };
+    Ok(can_mint)
 }
 
 /// Check whether `(src_id, n, dst_id)` has a normal intraprocedural predecessor
@@ -812,30 +944,38 @@ fn has_sparse_intraproc_arrival(
     module: &Module,
     index: &PathIndex<'_>,
     result: &IfdsResult<Fact>,
-    n: InstId,
-    src_id: u32,
-    dst_id: u32,
+    edge: EdgeKey,
     dst_fact: Option<&Fact>,
-) -> bool {
+    steps: &mut usize,
+    cancel: Option<&CancelToken>,
+) -> Result<bool, ExecutionError> {
+    let (src_id, n, dst_id) = edge;
     let mut visited: HashSet<InstId> = HashSet::from([n]);
     let mut queue: VecDeque<InstId> = VecDeque::from([n]);
+    let mut step = 0usize;
     while let Some(u) = queue.pop_front() {
+        if (step & 63) == 0 {
+            check_cancel(cancel)?;
+        }
+        step += 1;
+        poll_step(steps, cancel)?;
         if visited.len() > 2048 {
             break;
         }
-        let non_call_preds = inst_preds(module, index, u);
+        let non_call_preds = inst_preds(module, index, u, steps, cancel)?;
         let call_preds = index
             .calls_at_return_site
             .get(&u)
             .map_or(&[][..], Vec::as_slice);
         for p in non_call_preds.into_iter().chain(call_preds.iter().copied()) {
+            poll_step(steps, cancel)?;
             if result.has_anchor_at(p, dst_id, src_id) {
-                return true;
+                return Ok(true);
             }
-            if can_inst_mint_fact(module, index, p, u, dst_fact)
-                && result.has_any_fact_with_anchor_at(p, src_id)
+            if can_inst_mint_fact(module, index, p, u, dst_fact, steps, cancel)?
+                && result.try_has_any_fact_with_anchor_at(p, src_id, cancel)?
             {
-                return true;
+                return Ok(true);
             }
             if !module
                 .inst(p)
@@ -846,12 +986,13 @@ fn has_sparse_intraproc_arrival(
             }
         }
         for &c in call_preds {
+            poll_step(steps, cancel)?;
             if visited.insert(c) {
                 queue.push_back(c);
             }
         }
     }
-    false
+    Ok(false)
 }
 
 /// Sparse-aware intraprocedural & return-site predecessor search (`#99`):
@@ -874,14 +1015,24 @@ fn collect_sparse_intraproc_or_return_preds(
     zero_id: Option<u32>,
     dst_fact: Option<&Fact>,
     dst_local: Option<erek_ir::ValueId>,
+    steps: &mut usize,
     cancel: Option<&CancelToken>,
     replay_buf: &mut Vec<Fact>,
     preds: &mut Vec<EdgeKey>,
 ) -> Result<(), ExecutionError> {
-    let check_return_site = |u: InstId, replay_buf: &mut Vec<Fact>| -> Option<Vec<EdgeKey>> {
-        let calls = index.calls_at_return_site.get(&u)?;
+    let check_return_site = |u: InstId,
+                             steps: &mut usize,
+                             replay_buf: &mut Vec<Fact>|
+     -> Result<Option<Vec<EdgeKey>>, ExecutionError> {
+        let Some(calls) = index.calls_at_return_site.get(&u) else {
+            return Ok(None);
+        };
         let handler_exc = index.handler_entry_exc.get(&u).copied();
-        for c in calls {
+        for (call_idx, c) in calls.iter().enumerate() {
+            if (call_idx & 63) == 0 {
+                check_cancel(cancel)?;
+            }
+            poll_step(steps, cancel)?;
             let result_val = module.inst(*c).and_then(|i| i.result);
             let is_handler_exc = dst_local.is_some() && dst_local == handler_exc;
             let on_result = (dst_local == result_val && result_val.is_some()) || is_handler_exc;
@@ -897,12 +1048,16 @@ fn collect_sparse_intraproc_or_return_preds(
             }
             // When `src_id != zero_id`, the call `c` must be reachable under the same
             // procedure-entry anchor `src_id` (either directly at `c` or upstream in `func(c)`).
-            if Some(src_id) != zero_id && !result.has_any_fact_with_anchor_at(*c, src_id) {
+            if Some(src_id) != zero_id
+                && !result.try_has_any_fact_with_anchor_at(*c, src_id, cancel)?
+            {
                 continue;
             }
             let mut exit_preds: Vec<EdgeKey> = Vec::new();
             if let Some(dst_f) = dst_fact {
                 for &callee in callgraph.callees_of_call_at(*c) {
+                    check_cancel(cancel)?;
+                    poll_step(steps, cancel)?;
                     let uncaught_slice: &[InstId] = if is_handler_exc {
                         index
                             .uncaught_calls_of
@@ -918,7 +1073,9 @@ fn collect_sparse_intraproc_or_return_preds(
                         .iter()
                         .chain(uncaught_slice.iter());
                     for &exit in exit_iter {
+                        poll_step(steps, cancel)?;
                         for &p_dst in index.reached_facts_at(exit) {
+                            poll_step(steps, cancel)?;
                             let Some(src_f) = result.fact_by_id(p_dst) else {
                                 continue;
                             };
@@ -933,26 +1090,33 @@ fn collect_sparse_intraproc_or_return_preds(
                                 replay_buf,
                             );
                             if replay_buf.contains(dst_f) {
-                                result.for_each_anchor_at(exit, p_dst, |e_src| {
-                                    // An identity summary `(dst_id, exit, dst_id)` is CTR-subsumed
-                                    // and never originates a new state fact in a caller that lacked it.
-                                    if !(is_heap_return && e_src == dst_id && p_dst == dst_id) {
-                                        exit_preds.push((e_src, exit, p_dst));
-                                    }
-                                });
+                                try_for_each_anchor_at(
+                                    result,
+                                    exit,
+                                    p_dst,
+                                    steps,
+                                    cancel,
+                                    |e_src| {
+                                        // An identity summary `(dst_id, exit, dst_id)` is CTR-subsumed
+                                        // and never originates a new state fact in a caller that lacked it.
+                                        if !(is_heap_return && e_src == dst_id && p_dst == dst_id) {
+                                            exit_preds.push((e_src, exit, p_dst));
+                                        }
+                                    },
+                                )?;
                             }
                         }
                     }
                 }
             }
             if !exit_preds.is_empty() {
-                return Some(exit_preds);
+                return Ok(Some(exit_preds));
             }
         }
-        None
+        Ok(None)
     };
 
-    if let Some(exit_preds) = check_return_site(n, replay_buf) {
+    if let Some(exit_preds) = check_return_site(n, steps, replay_buf)? {
         preds.extend(exit_preds);
         return Ok(());
     }
@@ -987,39 +1151,42 @@ fn collect_sparse_intraproc_or_return_preds(
     let mut mint_preds: Vec<EdgeKey> = Vec::new();
     let mut zero_preds: Vec<EdgeKey> = Vec::new();
 
-    for p in inst_preds(module, index, n) {
+    let immediate_preds = inst_preds(module, index, n, steps, cancel)?;
+    for &p in &immediate_preds {
+        poll_step(steps, cancel)?;
         if result.has_anchor_at(p, dst_id, src_id) {
             exact_preds.push((src_id, p, dst_id));
-        } else if can_inst_mint_fact(module, index, p, n, dst_fact) {
+        } else if can_inst_mint_fact(module, index, p, n, dst_fact, steps, cancel)? {
             if directly_mints_from_zero(p, n, replay_buf) {
                 exact_preds.push((src_id, p, src_id));
                 continue;
             }
-            result.for_each_fact_with_anchor_at(p, src_id, |p_dst| {
+            try_for_each_fact_with_anchor_at(result, p, src_id, steps, cancel, |p_dst| {
                 if Some(p_dst) != zero_id {
                     mint_preds.push((src_id, p, p_dst));
                 } else {
                     zero_preds.push((src_id, p, p_dst));
                 }
-            });
+            })?;
         }
     }
     if let Some(calls) = index.calls_at_return_site.get(&n) {
         for &c in calls {
+            poll_step(steps, cancel)?;
             if result.has_anchor_at(c, dst_id, src_id) {
                 exact_preds.push((src_id, c, dst_id));
-            } else if can_inst_mint_fact(module, index, c, n, dst_fact) {
+            } else if can_inst_mint_fact(module, index, c, n, dst_fact, steps, cancel)? {
                 if directly_mints_from_zero(c, n, replay_buf) {
                     exact_preds.push((src_id, c, src_id));
                     continue;
                 }
-                result.for_each_fact_with_anchor_at(c, src_id, |p_dst| {
+                try_for_each_fact_with_anchor_at(result, c, src_id, steps, cancel, |p_dst| {
                     if Some(p_dst) != zero_id {
                         mint_preds.push((src_id, c, p_dst));
                     } else {
                         zero_preds.push((src_id, c, p_dst));
                     }
-                });
+                })?;
             }
         }
     }
@@ -1035,7 +1202,8 @@ fn collect_sparse_intraproc_or_return_preds(
 
     let mut visited_insts: HashSet<InstId> = HashSet::from([n]);
     let mut bfs_q: VecDeque<InstId> = VecDeque::new();
-    for p in inst_preds(module, index, n) {
+    for p in immediate_preds {
+        poll_step(steps, cancel)?;
         if !module
             .inst(p)
             .is_some_and(|i| is_call_op(&i.op) || matches!(i.op, Op::RequireModule { .. }))
@@ -1046,6 +1214,7 @@ fn collect_sparse_intraproc_or_return_preds(
     }
     if let Some(calls) = index.calls_at_return_site.get(&n) {
         for &c in calls {
+            poll_step(steps, cancel)?;
             if visited_insts.insert(c) {
                 bfs_q.push_back(c);
             }
@@ -1056,33 +1225,35 @@ fn collect_sparse_intraproc_or_return_preds(
         && dst_fact.is_some_and(|f| matches!(f, Fact::Taint(tf) if tf.fields.is_empty()));
     while let Some(u) = bfs_q.pop_front() {
         check_cancel(cancel)?;
+        poll_step(steps, cancel)?;
         if visited_insts.len() > 4096 {
             break;
         }
-        if let Some(exit_preds) = check_return_site(u, replay_buf) {
+        if let Some(exit_preds) = check_return_site(u, steps, replay_buf)? {
             preds.extend(exit_preds);
             return Ok(());
         }
-        let step_preds = inst_preds(module, index, u);
+        let step_preds = inst_preds(module, index, u, steps, cancel)?;
         let step_calls = index
             .calls_at_return_site
             .get(&u)
             .map_or(&[][..], Vec::as_slice);
         for p in step_preds.iter().copied().chain(step_calls.iter().copied()) {
+            poll_step(steps, cancel)?;
             if result.has_anchor_at(p, dst_id, src_id) {
                 exact_preds.push((src_id, p, dst_id));
                 continue;
             }
-            if can_inst_mint_fact(module, index, p, u, dst_fact) {
+            if can_inst_mint_fact(module, index, p, u, dst_fact, steps, cancel)? {
                 if directly_mints_from_zero(p, u, replay_buf) {
                     exact_preds.push((src_id, p, src_id));
                     continue;
                 }
-                result.for_each_fact_with_anchor_at(p, src_id, |p_dst| {
+                try_for_each_fact_with_anchor_at(result, p, src_id, steps, cancel, |p_dst| {
                     if Some(p_dst) != zero_id {
                         mint_preds.push((src_id, p, p_dst));
                     }
-                });
+                })?;
             }
         }
         if !exact_preds.is_empty() {
@@ -1097,6 +1268,7 @@ fn collect_sparse_intraproc_or_return_preds(
             local_fields_empty && module.inst(iid).and_then(|i| i.result) == dst_local
         };
         for p in step_preds {
+            poll_step(steps, cancel)?;
             if !module
                 .inst(p)
                 .is_some_and(|i| is_call_op(&i.op) || matches!(i.op, Op::RequireModule { .. }))
@@ -1107,6 +1279,7 @@ fn collect_sparse_intraproc_or_return_preds(
             }
         }
         for &c in step_calls {
+            poll_step(steps, cancel)?;
             if !stops_local_def(c) && visited_insts.insert(c) {
                 bfs_q.push_back(c);
             }

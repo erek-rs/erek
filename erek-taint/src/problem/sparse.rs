@@ -11,6 +11,7 @@ use erek_ir::{
     BlockId, CallKind, ClassId, EdgeKind, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId,
 };
 
+use crate::driver::{CancelToken, ExecutionError, check_cancel};
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact, UNCAUGHT_EXCEPTION_VALUE};
 use crate::names::{
     CallSiteView, canonical_static_field_slot, is_call_op, peel_movs_fast,
@@ -2545,9 +2546,11 @@ impl<'m> TaintProblem<'m> {
         &self,
         module: &Module,
         result: &IfdsResult<Fact>,
-    ) {
+        cancel: Option<&CancelToken>,
+    ) -> Result<(), ExecutionError> {
+        check_cancel(cancel)?;
         if !self.sparse_enabled_impl() {
-            return;
+            return Ok(());
         }
         let mut marked_words = vec![0u64; module.insts.len().div_ceil(64)];
         let mut any_marked = false;
@@ -2580,13 +2583,17 @@ impl<'m> TaintProblem<'m> {
         });
 
         // Step 2: Reconcile monotone `GlobalLane` publisher functions.
+        check_cancel(cancel)?;
         let zero_id = result.id_of_fact(&Fact::Zero);
         let global_origins = result.global_origins();
         if !global_origins.is_empty() {
             let mut origins_by_func: DetHashMap<FuncId, Vec<(u32, GlobalOrigin)>> =
                 DetHashMap::default();
             let mut pub_func_order: Vec<FuncId> = Vec::new();
-            for &(d2, origin) in global_origins {
+            for (idx, &(d2, origin)) in global_origins.iter().enumerate() {
+                if (idx & 1023) == 0 {
+                    check_cancel(cancel)?;
+                }
                 if Some(d2) == zero_id {
                     continue;
                 }
@@ -2610,6 +2617,7 @@ impl<'m> TaintProblem<'m> {
                 let mut reader_scan_cache: Option<DetHashMap<(FuncId, u32), Vec<InstId>>> = None;
 
                 for fid in pub_func_order {
+                    check_cancel(cancel)?;
                     let Some(fd) = module.func(fid) else {
                         continue;
                     };
@@ -2675,9 +2683,14 @@ impl<'m> TaintProblem<'m> {
                     if rem_calls.is_empty() {
                         continue;
                     }
-                    let readers_map = reader_scan_cache.get_or_insert_with(|| {
+                    if reader_scan_cache.is_none() {
                         let mut map: DetHashMap<(FuncId, u32), Vec<InstId>> = DetHashMap::default();
-                        for &(target_node, d2) in result.reached_node_facts() {
+                        for (idx, &(target_node, d2)) in
+                            result.reached_node_facts().iter().enumerate()
+                        {
+                            if (idx & 1023) == 0 {
+                                check_cancel(cancel)?;
+                            }
                             if Some(d2) == zero_id || result.global_fact_origin(d2).is_none() {
                                 continue;
                             }
@@ -2688,8 +2701,11 @@ impl<'m> TaintProblem<'m> {
                                 map.entry((rf, d2)).or_default().push(target_node);
                             }
                         }
-                        map
-                    });
+                        reader_scan_cache = Some(map);
+                    }
+                    let Some(readers_map) = reader_scan_cache.as_ref() else {
+                        continue;
+                    };
                     let mut any_outside = false;
                     for &(d_out, orig) in f_origins {
                         let Some(r_nodes) = readers_map.get(&(fid, d_out)) else {
@@ -2720,9 +2736,11 @@ impl<'m> TaintProblem<'m> {
         }
 
         if !any_marked {
-            return;
+            check_cancel(cancel)?;
+            return Ok(());
         }
         // Step 3: Commit in strictly ascending `InstId` order (`N20`).
+        let mut committed = 0usize;
         for (wi, &word) in marked_words.iter().enumerate() {
             let mut m = word;
             if m == 0 {
@@ -2730,6 +2748,10 @@ impl<'m> TaintProblem<'m> {
             }
             let base = (wi as u32) << 6;
             while m != 0 {
+                if (committed & 63) == 0 {
+                    check_cancel(cancel)?;
+                }
+                committed += 1;
                 let tz = m.trailing_zeros();
                 m &= m - 1;
                 let call = InstId::new(base | tz);
@@ -2738,6 +2760,8 @@ impl<'m> TaintProblem<'m> {
                 }
             }
         }
+        check_cancel(cancel)?;
+        Ok(())
     }
 
     #[inline]

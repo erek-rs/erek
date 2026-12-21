@@ -8,7 +8,7 @@ use erek_ir::{FuncId, InstId};
 use hashbrown::HashTable;
 
 use crate::dataflow::pta::{DeltaScratch, HybridBitSet};
-use crate::execution::ExecutionError;
+use crate::execution::{CancelToken, ExecutionError, check_cancel};
 
 use super::solver::{DetHashMap, DetHashSet};
 use super::{RawPathEdge, ZERO_ANCHOR_ID};
@@ -809,7 +809,11 @@ impl FactoredGraph {
 
     /// Consume transient solver structures and build merged [`SettledFactoredGraph`]
     /// in exact first-arrival `(InstId, u32)` order (`N20`).
-    pub(super) fn try_into_settled(self) -> Result<SettledFactoredGraph, ExecutionError> {
+    pub(super) fn try_into_settled(
+        self,
+        cancel: Option<&CancelToken>,
+    ) -> Result<SettledFactoredGraph, ExecutionError> {
+        check_cancel(cancel)?;
         let Self {
             v_nodes,
             v_table,
@@ -852,6 +856,9 @@ impl FactoredGraph {
 
         let mut dual_uv_to_vid: DetHashMap<u32, u32> = DetHashMap::default();
         for (uv_idx, &(call_site, unc_fact)) in unc_nodes.iter().enumerate() {
+            if (uv_idx & 1023) == 0 {
+                check_cancel(cancel)?;
+            }
             if unc_anchors[uv_idx].is_empty() {
                 continue;
             }
@@ -870,7 +877,10 @@ impl FactoredGraph {
         let mut node_facts = Vec::with_capacity(reached_order.len());
         let mut node_anchors = Vec::with_capacity(reached_order.len());
         let mut total_path_edges = 0usize;
-        for &raw in &reached_order {
+        for (ri, &raw) in reached_order.iter().enumerate() {
+            if (ri & 1023) == 0 {
+                check_cancel(cancel)?;
+            }
             let (nf, merged) = if (raw & REACHED_UNC_BIT) == 0 {
                 let idx = raw as usize;
                 (v_nodes[idx], std::mem::take(&mut v_anchors[idx]))
@@ -883,7 +893,7 @@ impl FactoredGraph {
                 };
                 (unc_nodes[idx], anchors)
             };
-            if nf.0.index().checked_add(2).is_none() {
+            if nf.0.raw().checked_add(2).is_none() || nf.0.index().checked_add(2).is_none() {
                 return Err(ExecutionError::ResourceLimit {
                     stage: "ifds",
                     detail: format!("target InstId CSR offset overflow ({})", nf.0.raw()),
@@ -898,6 +908,7 @@ impl FactoredGraph {
             node_facts.push(nf);
             node_anchors.push(merged);
         }
+        check_cancel(cancel)?;
         Ok(SettledFactoredGraph {
             node_facts,
             node_anchors,
@@ -907,7 +918,7 @@ impl FactoredGraph {
 
     #[cfg(test)]
     pub(super) fn into_settled(self) -> (Vec<(InstId, u32)>, Vec<HybridBitSet>, usize) {
-        let s = self.try_into_settled().unwrap();
+        let s = self.try_into_settled(None).unwrap();
         (s.node_facts, s.node_anchors, s.total_path_edges)
     }
 }
@@ -928,11 +939,40 @@ pub(super) struct NodeCsr {
 }
 
 impl NodeCsr {
-    pub(super) fn build(node_facts: &[(InstId, u32)]) -> Self {
-        let Some(max_target_idx) = node_facts.iter().map(|nf| nf.0.index()).max() else {
-            return Self::default();
+    pub(super) fn try_build(node_facts: &[(InstId, u32)]) -> Result<Self, ExecutionError> {
+        if u32::try_from(node_facts.len()).is_err() {
+            return Err(ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!(
+                    "NodeCsr node_facts count exceeded u32 limit ({})",
+                    node_facts.len()
+                ),
+            });
+        }
+        let Some(max_target_raw) = node_facts.iter().map(|nf| nf.0.raw()).max() else {
+            return Ok(Self::default());
         };
-        let mut offsets = vec![0u32; max_target_idx + 2];
+        let offsets_len_u32 =
+            max_target_raw
+                .checked_add(2)
+                .ok_or_else(|| ExecutionError::ResourceLimit {
+                    stage: "ifds",
+                    detail: format!("NodeCsr target index overflow ({max_target_raw})"),
+                })?;
+        let offsets_len =
+            usize::try_from(offsets_len_u32).map_err(|_| ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!("NodeCsr target index overflow ({max_target_raw})"),
+            })?;
+        let max_target_idx = max_target_raw as usize;
+        let mut offsets = Vec::new();
+        offsets
+            .try_reserve_exact(offsets_len)
+            .map_err(|err| ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!("failed to reserve NodeCsr offsets ({offsets_len}): {err}"),
+            })?;
+        offsets.resize(offsets_len, 0u32);
         for &(target, _) in node_facts {
             offsets[target.index()] += 1;
         }
@@ -942,7 +982,17 @@ impl NodeCsr {
             *slot = acc;
             acc += cnt;
         }
-        let mut indices = vec![0u32; node_facts.len()];
+        let mut indices = Vec::new();
+        indices.try_reserve_exact(node_facts.len()).map_err(|err| {
+            ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!(
+                    "failed to reserve NodeCsr indices ({}): {err}",
+                    node_facts.len()
+                ),
+            }
+        })?;
+        indices.resize(node_facts.len(), 0u32);
         for (ni, &(target, _)) in node_facts.iter().enumerate() {
             let write_pos = &mut offsets[target.index()];
             indices[*write_pos as usize] = ni as u32;
@@ -951,7 +1001,17 @@ impl NodeCsr {
         offsets.copy_within(0..=max_target_idx, 1);
         offsets[0] = 0;
 
-        let mut sorted_by_fact = indices.clone();
+        let mut sorted_by_fact = Vec::new();
+        sorted_by_fact
+            .try_reserve_exact(indices.len())
+            .map_err(|err| ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!(
+                    "failed to reserve NodeCsr sorted_by_fact ({}): {err}",
+                    indices.len()
+                ),
+            })?;
+        sorted_by_fact.extend_from_slice(&indices);
         for bucket_idx in 0..=max_target_idx {
             let start = offsets[bucket_idx] as usize;
             let end = offsets[bucket_idx + 1] as usize;
@@ -960,11 +1020,11 @@ impl NodeCsr {
                     .sort_unstable_by_key(|&ni| (node_facts[ni as usize].1, ni));
             }
         }
-        Self {
+        Ok(Self {
             offsets: offsets.into_boxed_slice(),
             indices: indices.into_boxed_slice(),
             sorted_by_fact: sorted_by_fact.into_boxed_slice(),
-        }
+        })
     }
 
     #[inline]
@@ -1017,16 +1077,22 @@ impl EdgeCsr {
                 ),
             });
         }
-        let Some(max_target_idx) = ordered_edges.iter().map(|e| e.target_node.index()).max() else {
+        let Some(max_target_raw) = ordered_edges.iter().map(|e| e.target_node.raw()).max() else {
             return Ok(Self::default());
         };
-        let offsets_len =
-            max_target_idx
+        let offsets_len_u32 =
+            max_target_raw
                 .checked_add(2)
                 .ok_or_else(|| ExecutionError::ResourceLimit {
                     stage: "ifds",
-                    detail: format!("EdgeCsr target index overflow ({max_target_idx})"),
+                    detail: format!("EdgeCsr target index overflow ({max_target_raw})"),
                 })?;
+        let offsets_len =
+            usize::try_from(offsets_len_u32).map_err(|_| ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!("EdgeCsr target index overflow ({max_target_raw})"),
+            })?;
+        let max_target_idx = max_target_raw as usize;
         let mut offsets = Vec::new();
         offsets
             .try_reserve_exact(offsets_len)
@@ -1066,10 +1132,6 @@ impl EdgeCsr {
             offsets,
             edge_indices,
         })
-    }
-
-    pub(super) fn build(ordered_edges: &[RawPathEdge]) -> Self {
-        Self::try_build(ordered_edges).unwrap_or_default()
     }
 
     #[inline]

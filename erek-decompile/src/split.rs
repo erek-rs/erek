@@ -24,11 +24,11 @@ use crate::emit::{
     collect_orphans_for_funcs, collect_root_init_decls, consumed_functions_cached,
     emit_esm_imports, func_may_have_orphan_lexenv, index_has_fallback_module_slot,
     module_facing_name, next_bounded_top_batch_split_cached, precompute_func_inst_weights,
-    prepare_func_ex, try_extend_batch_funcs_split_cached,
+    prepare_func_ex_with_static_names, try_extend_batch_funcs_split_cached,
 };
 use crate::legalize::sanitize;
 use crate::names::{DecompileIndex, module_slot_fallback};
-use crate::recover::recover_func_with_index;
+use crate::recover::recover_func_ex_with_static_names;
 use crate::split_records::{
     SplitRequireContext, build_module_id_map, collect_module_record_entries,
 };
@@ -473,7 +473,7 @@ pub fn try_decompile_module_split(
     module: &Module,
     options: &EmitOptions,
 ) -> Result<SplitDecompiledModule, AnchorOverflowError> {
-    try_decompile_module_split_with_prebuilt(module, options, None, None, None, None)
+    try_decompile_module_split_with_prebuilt(module, options, None, None, None, None, None)
 }
 
 pub(crate) fn try_decompile_module_split_with_prebuilt(
@@ -483,6 +483,7 @@ pub(crate) fn try_decompile_module_split_with_prebuilt(
     prebuilt_weights: Option<&[u32]>,
     prebuilt_dynamic_plan: Option<&DynamicSplitPlan>,
     prebuilt_static_plan: Option<&crate::emit::static_arkts::StaticSplitPlan>,
+    prebuilt_static_names: Option<&std::sync::Arc<crate::static_folds::StaticNameTable>>,
 ) -> Result<SplitDecompiledModule, AnchorOverflowError> {
     let mut files = Vec::new();
     let mut overflow: Option<AnchorOverflowError> = None;
@@ -493,6 +494,7 @@ pub(crate) fn try_decompile_module_split_with_prebuilt(
         prebuilt_weights,
         prebuilt_dynamic_plan,
         prebuilt_static_plan,
+        prebuilt_static_names,
         BatchLimits::default(),
         |sf| -> Result<(), Infallible> {
             files.push(sf);
@@ -563,7 +565,8 @@ pub(crate) struct DynamicSplitPlan {
     pub(crate) id_to_planned_idx: BTreeMap<u32, usize>,
     pub(crate) path_map: Option<RecordPathMap>,
     pub(crate) record_entries: BTreeSet<FuncId>,
-    pub(crate) consumed: BTreeSet<FuncId>,
+    pub(crate) consumed: std::sync::Arc<BTreeSet<FuncId>>,
+    pub(crate) consumed_shared_with_snapshot: bool,
     pub(crate) class_all_funcs: HashMap<ClassId, Vec<FuncId>>,
     pub(crate) class_funcs: HashMap<ClassId, Vec<FuncId>>,
     pub(crate) unwrapped_inits: BTreeSet<FuncId>,
@@ -576,8 +579,8 @@ pub(crate) struct DynamicSplitPlan {
 impl DynamicSplitPlan {
     pub(crate) fn dynamic_split_plan_approx_heap_bytes(&self) -> u64 {
         use crate::emit::prepared::{
-            btreemap_heap_bytes, btreeset_heap_bytes, hashmap_heap_bytes, string_heap_bytes,
-            vec_heap_bytes, vec_plain_heap_bytes,
+            arc_box_heap_bytes, btreemap_heap_bytes, btreeset_heap_bytes, hashmap_heap_bytes,
+            string_heap_bytes, vec_heap_bytes, vec_plain_heap_bytes,
         };
 
         let path_map_bytes = self.path_map.as_ref().map_or(0, |pm| {
@@ -588,6 +591,12 @@ impl DynamicSplitPlan {
                     string_heap_bytes,
                 ))
         });
+        let consumed_bytes = if self.consumed_shared_with_snapshot {
+            0
+        } else {
+            arc_box_heap_bytes::<BTreeSet<FuncId>>()
+                .saturating_add(btreeset_heap_bytes(&self.consumed, |_| 0))
+        };
 
         (std::mem::size_of::<Self>() as u64)
             .saturating_add(vec_heap_bytes(&self.planned_public, |p| {
@@ -606,7 +615,7 @@ impl DynamicSplitPlan {
             .saturating_add(btreemap_heap_bytes(&self.id_to_planned_idx, |_| 0, |_| 0))
             .saturating_add(path_map_bytes)
             .saturating_add(btreeset_heap_bytes(&self.record_entries, |_| 0))
-            .saturating_add(btreeset_heap_bytes(&self.consumed, |_| 0))
+            .saturating_add(consumed_bytes)
             .saturating_add(hashmap_heap_bytes(
                 &self.class_all_funcs,
                 |_| 0,
@@ -634,7 +643,7 @@ pub(crate) fn build_dynamic_split_plan(
 pub(crate) fn build_dynamic_split_plan_with_consumed(
     module: &Module,
     index: &DecompileIndex,
-    prebuilt_consumed: Option<&BTreeSet<FuncId>>,
+    prebuilt_consumed: Option<&std::sync::Arc<BTreeSet<FuncId>>>,
     opts: &EmitOptions,
 ) -> DynamicSplitPlan {
     let policy = opts
@@ -651,13 +660,29 @@ pub(crate) fn build_dynamic_split_plan_with_consumed(
         .split_record_entries
         .clone()
         .unwrap_or_else(|| collect_module_record_entries(module));
-    let mut consumed = match prebuilt_consumed {
-        Some(base) => base.clone(),
-        None => consumed_functions_cached(module, &index.const_method_refs),
+    let consumed_cow: std::borrow::Cow<'_, BTreeSet<FuncId>> = match prebuilt_consumed {
+        Some(base) if record_entries.iter().all(|fid| !base.contains(fid)) => {
+            std::borrow::Cow::Borrowed(base.as_ref())
+        }
+        Some(base) => {
+            let mut filtered = (**base).clone();
+            for fid in &record_entries {
+                filtered.remove(fid);
+            }
+            std::borrow::Cow::Owned(filtered)
+        }
+        None => {
+            let mut fresh = consumed_functions_cached(module, &index.const_method_refs);
+            for fid in &record_entries {
+                fresh.remove(fid);
+            }
+            std::borrow::Cow::Owned(fresh)
+        }
     };
-    for fid in &record_entries {
-        consumed.remove(fid);
-    }
+    let (consumed, consumed_shared_with_snapshot) = match (prebuilt_consumed, consumed_cow) {
+        (Some(base), std::borrow::Cow::Borrowed(_)) => (std::sync::Arc::clone(base), true),
+        (_, cow) => (std::sync::Arc::new(cow.into_owned()), false),
+    };
     let has_fallback_slot = index_has_fallback_module_slot(index);
 
     // Group all functions and top-level unconsumed functions by `ClassId`.
@@ -677,7 +702,12 @@ pub(crate) fn build_dynamic_split_plan_with_consumed(
             }
         }
     }
-    let orphan_scope_table = OrphanScopeTable::build(module, index, &consumed, &unwrapped_inits);
+    let orphan_scope_table = OrphanScopeTable::build_with_shared_consumed(
+        module,
+        index,
+        std::sync::Arc::clone(&consumed),
+        &unwrapped_inits,
+    );
 
     let is_standalone = is_standalone_single_module(module, &class_all_funcs);
     let active_overlay = opts.active_overlay();
@@ -812,6 +842,7 @@ pub(crate) fn build_dynamic_split_plan_with_consumed(
         path_map,
         record_entries,
         consumed,
+        consumed_shared_with_snapshot,
         class_all_funcs,
         class_funcs,
         unwrapped_inits,
@@ -825,11 +856,16 @@ pub(crate) fn build_dynamic_split_plan_with_consumed(
 /// Render a single planned entry `entry_index` from `split_plan` on demand
 /// (`#148` `PreparedDecompile::decompile_split_entry`), keeping zero other
 /// records' ASTs resident.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "on-demand dynamic split renderer threads module, shared index, weights, split plan, optional prebuilt static name table, entry index, options, and batch limits"
+)]
 pub(crate) fn render_dynamic_split_entry(
     module: &Module,
     index: &DecompileIndex,
     inst_weights: &[u32],
     split_plan: &DynamicSplitPlan,
+    prebuilt_static_names: Option<&std::sync::Arc<crate::static_folds::StaticNameTable>>,
     entry_index: usize,
     opts: &EmitOptions,
     limits: BatchLimits,
@@ -849,6 +885,24 @@ pub(crate) fn render_dynamic_split_entry(
             anchors: Vec::new(),
         }));
     }
+    let mixed_static_names: Option<std::sync::Arc<crate::static_folds::StaticNameTable>> =
+        match prebuilt_static_names {
+            Some(sn) => Some(std::sync::Arc::clone(sn)),
+            None if crate::static_folds::StaticNameTable::module_has_any_static_func(module) => {
+                Some(std::sync::Arc::new(
+                    crate::static_folds::StaticNameTable::build(
+                        module,
+                        Some(&index.static_lambdas),
+                        opts.active_overlay(),
+                        None,
+                        opts.is_forensic(),
+                        crate::static_folds::StaticGlobalGrouping::PerClass,
+                    ),
+                ))
+            }
+            None => None,
+        };
+    let sn_ref = mixed_static_names.as_deref();
 
     let policy = opts
         .split_policy
@@ -925,12 +979,13 @@ pub(crate) fn render_dynamic_split_entry(
                     .map(|&fid| {
                         (
                             fid,
-                            prepare_func_ex(
+                            prepare_func_ex_with_static_names(
                                 module,
                                 Some(index),
                                 fid,
                                 !split_plan.consumed.contains(&fid),
                                 opts,
+                                sn_ref,
                                 Some(true),
                             ),
                         )
@@ -1004,7 +1059,15 @@ pub(crate) fn render_dynamic_split_entry(
                 let top_level = !split_plan.consumed.contains(&fid);
                 (
                     fid,
-                    prepare_func_ex(module, Some(index), fid, top_level, opts, Some(true)),
+                    prepare_func_ex_with_static_names(
+                        module,
+                        Some(index),
+                        fid,
+                        top_level,
+                        opts,
+                        sn_ref,
+                        Some(true),
+                    ),
                 )
             })
             .collect();
@@ -1051,7 +1114,15 @@ pub(crate) fn render_dynamic_split_entry(
                     if module.func(fid)?.class_id != plan.cid {
                         return None;
                     }
-                    let rf = recover_func_with_index(module, fid, index);
+                    let (rf, _) = recover_func_ex_with_static_names(
+                        module,
+                        fid,
+                        Some(index),
+                        opts.active_overlay(),
+                        sn_ref,
+                        Some(true),
+                        false,
+                    );
                     let os = split_plan
                         .orphan_scope_table
                         .orphans_in_recovered_func(module, index, &rf);
@@ -1094,6 +1165,7 @@ pub(crate) fn render_dynamic_split_entry(
     };
 
     let mut em = Emitter::new_internal(module, Some(index), opts, module.dialect);
+    em.static_names = mixed_static_names;
     em.prepared = batch_prepared;
     em.split_mode_override = Some(true);
     em.ts_enums = batch_ts_enums;
@@ -1155,7 +1227,7 @@ where
     F: FnMut(SplitFile) -> Result<(), E>,
 {
     decompile_module_split_each_capturing(
-        module, opts, None, None, None, None, limits, on_file, None,
+        module, opts, None, None, None, None, None, limits, on_file, None,
     )
 }
 
@@ -1170,6 +1242,7 @@ pub(crate) fn decompile_module_split_each_capturing<F, E>(
     prebuilt_weights: Option<&[u32]>,
     prebuilt_dynamic_plan: Option<&DynamicSplitPlan>,
     prebuilt_static_plan: Option<&crate::emit::static_arkts::StaticSplitPlan>,
+    prebuilt_static_names: Option<&std::sync::Arc<crate::static_folds::StaticNameTable>>,
     limits: BatchLimits,
     mut on_file: F,
     mut on_overflow: Option<&mut Option<AnchorOverflowError>>,
@@ -1178,11 +1251,12 @@ where
     F: FnMut(SplitFile) -> Result<(), E>,
 {
     if module.dialect == erek_ir::Dialect::StaticArkTS {
-        return crate::emit::static_arkts::decompile_static_module_split_each_with_limits(
+        return crate::emit::static_arkts::decompile_static_module_split_each_with_names(
             module,
             opts,
             prebuilt_index,
             prebuilt_static_plan,
+            prebuilt_static_names,
             limits,
             on_file,
             on_overflow,
@@ -1217,6 +1291,24 @@ where
             &owned_plan
         }
     };
+    let mixed_static_names: Option<std::sync::Arc<crate::static_folds::StaticNameTable>> =
+        match prebuilt_static_names {
+            Some(sn) => Some(std::sync::Arc::clone(sn)),
+            None if crate::static_folds::StaticNameTable::module_has_any_static_func(module) => {
+                Some(std::sync::Arc::new(
+                    crate::static_folds::StaticNameTable::build(
+                        module,
+                        Some(&index.static_lambdas),
+                        opts.active_overlay(),
+                        None,
+                        opts.is_forensic(),
+                        crate::static_folds::StaticGlobalGrouping::PerClass,
+                    ),
+                ))
+            }
+            None => None,
+        };
+    let sn_ref = mixed_static_names.as_deref();
 
     let ext = split_plan.active_ext.as_str();
     let planned = &split_plan.planned;
@@ -1339,12 +1431,13 @@ where
                         .map(|&fid| {
                             (
                                 fid,
-                                prepare_func_ex(
+                                prepare_func_ex_with_static_names(
                                     module,
                                     Some(index),
                                     fid,
                                     !consumed.contains(&fid),
                                     opts,
+                                    sn_ref,
                                     Some(true),
                                 ),
                             )
@@ -1429,7 +1522,15 @@ where
                     let top_level = !consumed.contains(&fid);
                     (
                         fid,
-                        prepare_func_ex(module, Some(index), fid, top_level, opts, Some(true)),
+                        prepare_func_ex_with_static_names(
+                            module,
+                            Some(index),
+                            fid,
+                            top_level,
+                            opts,
+                            sn_ref,
+                            Some(true),
+                        ),
                     )
                 })
                 .collect();
@@ -1476,7 +1577,15 @@ where
                     .par_iter()
                     .filter_map(|&fid| {
                         let cid = module.func(fid)?.class_id;
-                        let rf = recover_func_with_index(module, fid, index);
+                        let (rf, _) = recover_func_ex_with_static_names(
+                            module,
+                            fid,
+                            Some(index),
+                            opts.active_overlay(),
+                            sn_ref,
+                            Some(true),
+                            false,
+                        );
                         let orphans =
                             orphan_scope_table.orphans_in_recovered_func(module, index, &rf);
                         (!orphans.is_empty()).then_some((cid, orphans))
@@ -1535,6 +1644,7 @@ where
             let orphans = batch_orphans.remove(&plan.cid).unwrap_or_default();
 
             let mut em = Emitter::new_internal(module, Some(index), opts, module.dialect);
+            em.static_names = mixed_static_names.clone();
             em.prepared = std::mem::take(&mut batch_prepared);
             em.split_mode_override = Some(true);
             em.ts_enums = std::mem::take(&mut batch_ts_enums);
@@ -1979,13 +2089,23 @@ fn emit_single_record(
                 to_prepare.push(fid);
             }
             if !to_prepare.is_empty() {
+                let em_index = em.index;
+                let em_sn = em.static_names.as_deref();
                 let prepared_batch: Vec<(FuncId, PreparedFunc)> = to_prepare
                     .into_par_iter()
                     .map(|fid| {
                         let top_level = !consumed.contains(&fid);
                         (
                             fid,
-                            prepare_func_ex(module, em.index, fid, top_level, opts, Some(true)),
+                            prepare_func_ex_with_static_names(
+                                module,
+                                em_index,
+                                fid,
+                                top_level,
+                                opts,
+                                em_sn,
+                                Some(true),
+                            ),
                         )
                     })
                     .collect();
@@ -2021,7 +2141,7 @@ fn emit_single_record(
                     continue;
                 }
                 let emitted = em.emit_top_level_function(f, &mut out);
-                if opts.call_entry && (is_module_init || emitted.raw_name == "func_main_0") {
+                if opts.call_entry && is_module_init {
                     entry_call = Some(emitted.emitted_name);
                 }
                 if opts.has_sugar_extension() {
@@ -2046,7 +2166,7 @@ fn emit_single_record(
                 continue;
             }
             let emitted = em.emit_top_level_function(f, &mut out);
-            if opts.call_entry && (is_module_init || emitted.raw_name == "func_main_0") {
+            if opts.call_entry && is_module_init {
                 entry_call = Some(emitted.emitted_name);
             }
             if opts.has_sugar_extension() {

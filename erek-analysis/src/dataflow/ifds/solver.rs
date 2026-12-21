@@ -1148,16 +1148,21 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         }
 
         self.check_cancelled()?;
+        let cancel = self.config.cancel.as_ref();
         let SettledFactoredGraph {
             node_facts,
             node_anchors,
             mut total_path_edges,
-        } = self.fg.try_into_settled()?;
-        let node_funcs: Box<[u32]> = node_facts
-            .iter()
-            .map(|&(inst, _)| self.graph.func_of(inst).map_or(u32::MAX, FuncId::raw))
-            .collect();
-        let settled_global = self.global_lane.into_settled(&node_facts);
+        } = self.fg.try_into_settled(cancel)?;
+        let mut node_funcs = Vec::with_capacity(node_facts.len());
+        for (idx, &(inst, _)) in node_facts.iter().enumerate() {
+            if (idx & 1023) == 0 {
+                check_cancel(cancel)?;
+            }
+            node_funcs.push(self.graph.func_of(inst).map_or(u32::MAX, FuncId::raw));
+        }
+        let node_funcs = node_funcs.into_boxed_slice();
+        let settled_global = self.global_lane.try_into_settled(&node_facts, cancel)?;
         total_path_edges = total_path_edges
             .checked_add(settled_global.unreached_count)
             .ok_or_else(|| ExecutionError::ResourceLimit {
@@ -1165,6 +1170,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 detail: "IFDS total path edge count overflowed usize".to_owned(),
             })?;
         let sparse_bypassed_calls = self.sparse.into_bypassed_calls();
+        check_cancel(cancel)?;
         Ok(IfdsResult {
             facts: self.facts,
             fact_ids: self.fact_ids,

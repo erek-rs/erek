@@ -26,10 +26,12 @@
 //!   [`try_run_taint_prepared_full`]) accept cooperative [`CancelToken`]
 //!   cancellation and `pta_step_budget` / `ifds_step_budget` caps, returning
 //!   [`Outcome<TaintReport>`] ([`Completion::Complete`] vs.
-//!   [`Completion::BudgetExceeded`]) or [`ExecutionError::Cancelled`]. Whenever
-//!   whole-module Rung-2 PTA saturates its step budget, [`PtaExecutionStatus`]
-//!   records the adaptive `1-CFA` → `0-CFA` → Rung-1 fallback while
-//!   [`TaintReport::alias_rung_used`] reflects the active sound tier.
+//!   [`Completion::BudgetExceeded`], where zero hits under `BudgetExceeded` is an
+//!   inconclusive partial negative result rather than proof of absence of flows)
+//!   or [`ExecutionError::Cancelled`]. [`PtaExecutionStatus`] distinguishes
+//!   initial `1-CFA`, initial whole-module `0-CFA`, `1-CFA` → `0-CFA` retry, and
+//!   Rung-1 fallback while [`TaintReport::alias_rung_used`] reflects the active
+//!   sound tier.
 //!
 //! ## 2. Subsystem Map
 //!
@@ -162,8 +164,8 @@
 //!   across call-graph, PTA, closed-dispatch, and [`TaintProblem`].
 //! - **Adaptive Whole-Module PTA & Demand-Driven Tabulation**: Whole-module Rung-2
 //!   PTA delegates to [`erek_analysis::dataflow::pta::try_analyze_adaptive_with_links`]
-//!   (`1-CFA` → `0-CFA` retry → Rung-1 fallback, surfaced on
-//!   [`TaintReport::pta_status`]), while [`TaintProblem`] combines iterative Tarjan
+//!   (`1-CFA` / initial whole-module `0-CFA` → `0-CFA` retry → Rung-1 fallback,
+//!   surfaced on [`TaintReport::pta_status`]), while [`TaintProblem`] combines iterative Tarjan
 //!   **Root-SCC `Zero` seeding**, `ChannelObserverIndex` global-lane postings and
 //!   entry-order sticky prefix delivery, `StoreWidenIndex` cyclic Rung-2 store-chain
 //!   SCC condensation, monomorphic [`ReactiveTaintIndex`] wrapper & thin-channel

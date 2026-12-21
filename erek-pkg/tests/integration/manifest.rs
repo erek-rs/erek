@@ -2,7 +2,7 @@
 //! Stage `module.json` and FA `config.json` manifests.
 
 use crate::common::*;
-use erek_pkg::{ManifestSummary, abc_modules, parse_manifest_summary};
+use erek_pkg::{Error, ManifestSummary, abc_modules, parse_manifest_summary};
 
 #[test]
 fn stage_manifest_extracts_module_name_and_type_ignoring_nested_abilities() {
@@ -341,4 +341,123 @@ fn stage_manifest_extracts_arkts_mode_src_entry_and_static_dep_modules_determini
             ],
         })
     );
+}
+
+#[test]
+fn parse_module_name_bounded_skips_non_name_allocations_enforces_budget_and_matches_summary() {
+    // 1. Manifest with `"name": "entry_mod"` and 1,000 `"staticDepModuleInfos"`
+    //    dependency entries succeeds under `max_working_bytes = 1024` (1 KiB),
+    //    because dependencies, `srcEntry`, `type`, and `arkTSMode` are validated
+    //    in place without materializing `String` / `Vec<String>` allocations.
+    let mut many_deps = String::from(
+        r#"{"module":{"name":"entry_mod","type":"entry","arkTSMode":"hybrid","srcEntry":"./ets/entryability/EntryAbility.ets","staticDepModuleInfos":["#,
+    );
+    for idx in 0..1_000 {
+        if idx > 0 {
+            many_deps.push(',');
+        }
+        if idx % 2 == 0 {
+            many_deps.push_str(&format!(r#""shared_dep_module_{idx:04}_payload""#));
+        } else {
+            many_deps.push_str(&format!(
+                r#"{{"moduleName":"obj_dep_module_{idx:04}_payload","versionCode":{idx}}}"#
+            ));
+        }
+    }
+    many_deps.push_str("]}}");
+
+    assert_eq!(
+        ManifestSummary::parse_module_name_bounded(many_deps.as_bytes(), 1024),
+        Ok(Some("entry_mod".to_string()))
+    );
+    assert_eq!(
+        parse_manifest_summary(many_deps.as_bytes())
+            .as_ref()
+            .map(|s| s.static_dep_modules.len()),
+        Some(1_000)
+    );
+
+    // 2. 16 KiB `\u0041`-escaped `"name"` string, 16 KiB unescaped `"name"`
+    //    string, and 4,000-deep nested `[[[...]]]` JSON array all reject
+    //    pre-allocation under `max_working_bytes = 1024` with
+    //    `Error::WorkingMemoryLimit`.
+    let mut escaped_16k_name = String::with_capacity(16 * 1024 * 6 + 32);
+    escaped_16k_name.push_str(r#"{"module":{"name":""#);
+    for _ in 0..(16 * 1024) {
+        escaped_16k_name.push_str(r"\u0041");
+    }
+    escaped_16k_name.push_str(r#""}}"#);
+    assert_eq!(
+        ManifestSummary::parse_module_name_bounded(escaped_16k_name.as_bytes(), 1024),
+        Err(Error::WorkingMemoryLimit { limit: 1024 })
+    );
+    assert_eq!(
+        ManifestSummary::parse_module_name_bounded(escaped_16k_name.as_bytes(), 64 * 1024),
+        Ok(Some("A".repeat(16 * 1024)))
+    );
+
+    let unescaped_16k_name = format!(r#"{{"module":{{"name":"{}"}}}}"#, "B".repeat(16 * 1024));
+    assert_eq!(
+        ManifestSummary::parse_module_name_bounded(unescaped_16k_name.as_bytes(), 1024),
+        Err(Error::WorkingMemoryLimit { limit: 1024 })
+    );
+
+    let mut deep_4000_array = String::with_capacity(8_100);
+    deep_4000_array.push_str(r#"{"module":{"name":"deep_mod","arr":"#);
+    for _ in 0..4_000 {
+        deep_4000_array.push('[');
+    }
+    deep_4000_array.push('1');
+    for _ in 0..4_000 {
+        deep_4000_array.push(']');
+    }
+    deep_4000_array.push_str("}}");
+    assert_eq!(
+        ManifestSummary::parse_module_name_bounded(deep_4000_array.as_bytes(), 1024),
+        Err(Error::WorkingMemoryLimit { limit: 1024 })
+    );
+    assert_eq!(
+        ManifestSummary::parse_module_name_bounded(deep_4000_array.as_bytes(), 64 * 1024),
+        Ok(Some("deep_mod".to_string()))
+    );
+
+    // 3. Exact equivalence with `parse_manifest_summary(raw).and_then(|s| s.module_name)`
+    //    across valid Stage, valid FA (all key orders + missing distro name),
+    //    empty-name, BOM + escapes, and malformed JSON cases.
+    let mut bom_escaped = vec![0xEF, 0xBB, 0xBF];
+    bom_escaped.extend_from_slice(
+        br#"{"\u006d\u006f\u0064\u0075\u006c\u0065":{"\u006e\u0061\u006d\u0065":"bom_\uD83D\uDE80"}}"#,
+    );
+
+    let equivalence_cases: &[&[u8]] = &[
+        br#"{"module":{"name":"stage_ok","type":"entry"}}"#,
+        br#"{"module":{"type":"shared"}}"#,
+        br#"{"module":{"name":"","type":"entry"}}"#,
+        br#"{"module":{"name":123,"type":"entry"}}"#,
+        br#"{"module":{"name":".Pkg","distro":{"moduleName":"fa_after","moduleType":"entry"}}}"#,
+        br#"{"module":{"distro":{"moduleName":"fa_before","moduleType":"feature"},"name":".Pkg"}}"#,
+        br#"{"module":{"name":".Pkg","distro":{"moduleType":"entry"}}}"#,
+        br#"{"module":{"name":".Pkg","distro":{"moduleName":"","moduleType":"entry"}}}"#,
+        &bom_escaped,
+        b"",
+        b"{}",
+        br#"{"app":{"bundleName":"missing_module"}}"#,
+        br#"{"module":[]}"#,
+        br#"{"module":{"name":"ok","deps":["bad_esc_\x41"]}}"#,
+        br#"{"module":{"name":"ok","deps":["unpaired_\uD800"]}}"#,
+        br#"{"module":{"name":"ok","trailing":1,}}"#,
+        b"{\"module\":{\"name\":\"bad_utf8_\xFF\"}}",
+    ];
+
+    for (idx, &raw) in equivalence_cases.iter().enumerate() {
+        let expected = parse_manifest_summary(raw).and_then(|s| s.module_name);
+        let actual = ManifestSummary::parse_module_name_bounded(raw, 1024)
+            .expect("1 KiB working budget suffices for small equivalence cases");
+        assert_eq!(
+            actual,
+            expected,
+            "mismatch on case #{idx}: {:?}",
+            String::from_utf8_lossy(raw)
+        );
+    }
 }

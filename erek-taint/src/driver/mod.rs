@@ -71,6 +71,107 @@ pub(crate) fn check_cancel(cancel: Option<&CancelToken>) -> Result<(), Execution
     cancel.map_or(Ok(()), CancelToken::check)
 }
 
+const CANCELLABLE_SORT_THRESHOLD: usize = 1024;
+const CANCELLABLE_SORT_POLL_MASK: usize = 1023;
+
+#[inline]
+fn cmp_sink_hit(a: &SinkHit, b: &SinkHit) -> std::cmp::Ordering {
+    (a.call, &a.position, &a.fact, &a.sink).cmp(&(b.call, &b.position, &b.fact, &b.sink))
+}
+
+#[inline]
+fn empty_sink_hit() -> SinkHit {
+    SinkHit {
+        sink: String::new(),
+        call: InstId::new(0),
+        loc: None,
+        position: String::new(),
+        fact: TaintFact::local(erek_ir::ValueId::new(0)),
+        seed: (FuncId::new(0), Fact::Zero),
+        path: Vec::new(),
+    }
+}
+
+/// Deterministic, stable, zero-recursion bottom-up merge sort polling `cancel`
+/// every `1024` element comparisons/moves when `items.len() > 1024` (`W4-M1`, `N20`).
+fn sort_vec_cancellable_by<T, E, F>(
+    items: &mut Vec<T>,
+    cancel: Option<&CancelToken>,
+    mut make_empty: E,
+    mut cmp: F,
+) -> Result<(), ExecutionError>
+where
+    E: FnMut() -> T,
+    F: FnMut(&T, &T) -> std::cmp::Ordering,
+{
+    check_cancel(cancel)?;
+    let n = items.len();
+    if n <= 1 {
+        return Ok(());
+    }
+    if n <= CANCELLABLE_SORT_THRESHOLD {
+        items.sort_by(cmp);
+        check_cancel(cancel)?;
+        return Ok(());
+    }
+
+    let mut scratch: Vec<T> = Vec::with_capacity(n);
+    let mut width: usize = 1;
+    let mut ops: usize = 0;
+    while width < n {
+        check_cancel(cancel)?;
+        let mut start: usize = 0;
+        while start < n {
+            let mid = start.saturating_add(width).min(n);
+            let end = mid.saturating_add(width).min(n);
+            let mut left = start;
+            let mut right = mid;
+            while left < mid && right < end {
+                if (ops & CANCELLABLE_SORT_POLL_MASK) == 0 {
+                    check_cancel(cancel)?;
+                }
+                ops = ops.wrapping_add(1);
+                if cmp(&items[left], &items[right]) != std::cmp::Ordering::Greater {
+                    scratch.push(std::mem::replace(&mut items[left], make_empty()));
+                    left += 1;
+                } else {
+                    scratch.push(std::mem::replace(&mut items[right], make_empty()));
+                    right += 1;
+                }
+            }
+            while left < mid {
+                if (ops & CANCELLABLE_SORT_POLL_MASK) == 0 {
+                    check_cancel(cancel)?;
+                }
+                ops = ops.wrapping_add(1);
+                scratch.push(std::mem::replace(&mut items[left], make_empty()));
+                left += 1;
+            }
+            while right < end {
+                if (ops & CANCELLABLE_SORT_POLL_MASK) == 0 {
+                    check_cancel(cancel)?;
+                }
+                ops = ops.wrapping_add(1);
+                scratch.push(std::mem::replace(&mut items[right], make_empty()));
+                right += 1;
+            }
+            start = end;
+        }
+        items.clear();
+        std::mem::swap(items, &mut scratch);
+        width = width.saturating_mul(2);
+    }
+    check_cancel(cancel)?;
+    Ok(())
+}
+
+fn sort_hits_cancellable(
+    hits: &mut Vec<SinkHit>,
+    cancel: Option<&CancelToken>,
+) -> Result<(), ExecutionError> {
+    sort_vec_cancellable_by(hits, cancel, empty_sink_hit, cmp_sink_hit)
+}
+
 /// A taint source specification (name-keyed).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SourceSpec {
@@ -178,8 +279,12 @@ pub struct TaintConfig {
     /// Optional bundle manifest JSON text for platform entry discovery.
     pub manifest_json: Option<String>,
     /// Optional IFDS tabulation step budget (`None` = unbounded, the default; `#99`).
+    ///
     /// When reached with pending work remaining, [`TaintReport::ifds_capped`] is
-    /// set to `true` and partial hits discovered so far are returned deterministically.
+    /// set to `true` ([`Completion::BudgetExceeded`] on `try_run_taint*`) and
+    /// partial hits discovered so far are returned deterministically; an empty
+    /// [`TaintReport::hits`] under `ifds_capped == true` is therefore an
+    /// **inconclusive / partial negative result**, never proof of absence of flows.
     pub ifds_step_budget: Option<usize>,
     /// Optional cooperative [`CancelToken`] polled by [`PreparedModule::try_prepare_borrowed`],
     /// [`PreparedModule::try_prepare_owned`], [`try_run_taint`], [`try_run_taint_full`],
@@ -259,6 +364,9 @@ pub enum PtaExecutionStatus {
     },
     /// Initial `1-CFA` Rung-2 PTA converged within budget.
     Converged1Cfa(PtaStats),
+    /// Initial whole-module Rung-2 PTA executed directly in collapsed `0-CFA` mode
+    /// ([`PtaStats::global_0cfa`]) and converged within budget.
+    Converged0CfaInitial(PtaStats),
     /// Initial `1-CFA` hit the step budget and `0-CFA` retry converged within budget.
     Converged0CfaRetry {
         /// Budget-capped statistics from the initial `1-CFA` attempt.
@@ -307,6 +415,11 @@ pub struct TaintReport {
     /// Total IFDS solver dispatch steps executed (`#99`).
     pub ifds_steps: usize,
     /// Whether [`TaintConfig::ifds_step_budget`] stopped tabulation before fixed point (`#99`).
+    ///
+    /// When `true` ([`Completion::BudgetExceeded`] on `try_run_taint*`), [`Self::hits`]
+    /// contains only partial flows discovered before the step cap; zero hits under
+    /// `ifds_capped == true` is an **inconclusive / partial negative result** rather
+    /// than proof of absence of flows.
     pub ifds_capped: bool,
 }
 
@@ -696,7 +809,11 @@ pub fn run_taint_prepared_full(
 /// [`Outcome::completion`] reflects **IFDS tabulation budget exhaustion only**
 /// ([`Completion::BudgetExceeded`] iff [`TaintReport::ifds_capped`] is `true`,
 /// [`Completion::Complete`] otherwise — including when Rung-2 PTA fell back to
-/// Rung 1, which is recorded in [`TaintReport::pta_status`]).
+/// Rung 1, which is recorded in [`TaintReport::pta_status`]). When
+/// [`Outcome::completion`] is [`Completion::BudgetExceeded`], [`TaintReport::hits`]
+/// holds deterministic partial findings discovered within budget, so an empty
+/// `hits` vector is an inconclusive negative result rather than proof of absence
+/// of flows.
 ///
 /// # Errors
 ///
@@ -715,7 +832,9 @@ pub fn try_run_taint(
 /// Fallible, cancellable taint-analysis entrypoint over `module`, returning both
 /// [`TaintReport`] and [`IfdsResult`].
 ///
-/// [`Outcome::completion`] reflects **IFDS tabulation budget exhaustion only**.
+/// [`Outcome::completion`] reflects **IFDS tabulation budget exhaustion only**;
+/// under [`Completion::BudgetExceeded`], zero [`TaintReport::hits`] is a
+/// partial/inconclusive negative result rather than proof of absence of flows.
 ///
 /// # Errors
 ///
@@ -732,7 +851,9 @@ pub fn try_run_taint_full(
 
 /// Fallible, cancellable taint-analysis entrypoint over a pre-linked [`PreparedModule`].
 ///
-/// [`Outcome::completion`] reflects **IFDS tabulation budget exhaustion only**.
+/// [`Outcome::completion`] reflects **IFDS tabulation budget exhaustion only**;
+/// under [`Completion::BudgetExceeded`], zero [`TaintReport::hits`] is a
+/// partial/inconclusive negative result rather than proof of absence of flows.
 ///
 /// # Errors
 ///
@@ -748,7 +869,9 @@ pub fn try_run_taint_prepared(
 /// Fallible, cancellable taint-analysis entrypoint over a pre-linked [`PreparedModule`],
 /// returning both [`TaintReport`] and [`IfdsResult`].
 ///
-/// [`Outcome::completion`] reflects **IFDS tabulation budget exhaustion only**.
+/// [`Outcome::completion`] reflects **IFDS tabulation budget exhaustion only**;
+/// under [`Completion::BudgetExceeded`], zero [`TaintReport::hits`] is a
+/// partial/inconclusive negative result rather than proof of absence of flows.
 ///
 /// # Errors
 ///
@@ -941,12 +1064,13 @@ fn build_graph_stage_with_retry<'m: 'b, 'b>(
                 retried_0cfa_from,
             } => {
                 let stats = *outcome.stats();
-                let pta_status = match retried_0cfa_from {
-                    Some(first_capped) => PtaExecutionStatus::Converged0CfaRetry {
+                let pta_status = match (retried_0cfa_from, stats.global_0cfa) {
+                    (Some(first_capped), _) => PtaExecutionStatus::Converged0CfaRetry {
                         first_capped,
                         final_stats: stats,
                     },
-                    None => PtaExecutionStatus::Converged1Cfa(stats),
+                    (None, true) => PtaExecutionStatus::Converged0CfaInitial(stats),
+                    (None, false) => PtaExecutionStatus::Converged1Cfa(stats),
                 };
                 ResolvedGraphStage::ConvergedRung2(ConvergedRung2Stage {
                     outcome,
@@ -1060,7 +1184,7 @@ fn assemble_taint_report(
 ) -> Result<TaintReport, ExecutionError> {
     let cancel = config.cancel.as_ref();
     check_cancel(cancel)?;
-    problem.reconcile_sparse_skipped_calls(work_mod, result);
+    problem.reconcile_sparse_skipped_calls(work_mod, result, cancel)?;
     check_cancel(cancel)?;
     let hits = collect_hits(
         work_mod,
@@ -1071,22 +1195,44 @@ fn assemble_taint_report(
         orig_inst_len,
         cancel,
     )?;
-    let applied = problem
-        .applied_summaries()
-        .into_iter()
-        .filter(|(iid, _)| iid.index() < orig_inst_len)
-        .collect();
+    check_cancel(cancel)?;
+    let raw_applied = problem.take_unsorted_applied_summaries();
+    let mut applied = Vec::with_capacity(raw_applied.len());
+    for (idx, (iid, name)) in raw_applied.into_iter().enumerate() {
+        if (idx & 255) == 0 {
+            check_cancel(cancel)?;
+        }
+        if iid.index() < orig_inst_len {
+            applied.push((iid, name));
+        }
+    }
+    sort_vec_cancellable_by(
+        &mut applied,
+        cancel,
+        || (InstId::new(0), String::new()),
+        |(lhs, _), (rhs, _)| lhs.cmp(rhs),
+    )?;
     let (gap_sites_resolved, gap_sites_unresolved) = problem.gap_counts();
     let stats = registry.stats();
-    let resolve_map = |m: &std::collections::BTreeMap<erek_ir::Sym, usize>| {
-        m.iter()
-            .map(|(s, n)| (registry.resolve(*s).unwrap_or_default(), *n))
-            .collect()
+    let resolve_map = |m: &std::collections::BTreeMap<erek_ir::Sym, usize>| -> Result<
+        std::collections::BTreeMap<String, usize>,
+        ExecutionError,
+    > {
+        let mut out = std::collections::BTreeMap::new();
+        for (idx, (&s, &n)) in m.iter().enumerate() {
+            if (idx & 255) == 0 {
+                check_cancel(cancel)?;
+            }
+            out.insert(registry.resolve(s).unwrap_or_default(), n);
+        }
+        Ok(out)
     };
+    let summary_hits = resolve_map(&stats.hits)?;
+    let summary_misses = resolve_map(&stats.misses_named)?;
     let mut report = TaintReport {
         hits,
-        summary_hits: resolve_map(&stats.hits),
-        summary_misses: resolve_map(&stats.misses_named),
+        summary_hits,
+        summary_misses,
         stats,
         summaries_applied: applied,
         path_edges: result.path_edge_count(),
@@ -1104,7 +1250,7 @@ fn assemble_taint_report(
         drop(gap_graph);
         drop(problem);
     } else {
-        problem.shrink_for_path_replay(result);
+        problem.shrink_for_path_replay(result, cancel)?;
         let path_index = PathIndex::build(work_mod, links, result, cancel)?;
         for hit in &mut report.hits {
             check_cancel(cancel)?;
@@ -1143,10 +1289,9 @@ fn assemble_taint_report(
         drop(path_index);
         drop(gap_graph);
         drop(problem);
-        report.hits.sort_by(|a, b| {
-            (a.call, &a.position, &a.fact, &a.sink).cmp(&(b.call, &b.position, &b.fact, &b.sink))
-        });
+        sort_hits_cancellable(&mut report.hits, cancel)?;
     }
+    check_cancel(cancel)?;
     Ok(report)
 }
 
@@ -1216,6 +1361,7 @@ fn finish_taint_with_stage<'m>(
         ctx.orig_func_len,
         ctx.orig_inst_len,
     )?;
+    check_cancel(cancel)?;
     let ifds_capped = report.ifds_capped;
     let ifds_steps = report.ifds_steps;
     Ok(wrap_taint_outcome(
@@ -1328,8 +1474,14 @@ fn collect_hits(
     cancel: Option<&CancelToken>,
 ) -> Result<Vec<SinkHit>, ExecutionError> {
     if config.sinks.is_empty() {
+        check_cancel(cancel)?;
         return Ok(Vec::new());
     }
+    check_cancel(cancel)?;
+    // Fallibly pre-initialize `IfdsResult`'s lazy `NodeCsr` once so subsequent
+    // `has_non_zero_fact_at` / `facts_at` / witness-replay queries propagate
+    // `ExecutionError::ResourceLimit` cleanly instead of panicking.
+    let _ = result.try_has_any_fact_at(InstId::new(0))?;
     let name_rules = config.name_rules();
     let zero = Fact::Zero;
     let mut hits = Vec::new();
@@ -1358,7 +1510,10 @@ fn collect_hits(
             inst,
             callgraph.callees_of_call_at(iid),
         );
-        for f in callgraph.callees_of_call_at(iid) {
+        for (callee_idx, f) in callgraph.callees_of_call_at(iid).iter().enumerate() {
+            if (callee_idx & 1023) == 0 {
+                check_cancel(cancel)?;
+            }
             if let Some(fd) = module.func(*f)
                 && let Some(n) = module.sym.resolve(fd.name)
             {
@@ -1389,13 +1544,19 @@ fn collect_hits(
         if facts.is_empty() {
             continue;
         }
-        for sink in &config.sinks {
+        for (sink_idx, sink) in config.sinks.iter().enumerate() {
+            if (sink_idx & 1023) == 0 {
+                check_cancel(cancel)?;
+            }
             let SinkSpec::Call { name } = sink;
             if !names.iter().any(|n| n == name) {
                 continue;
             }
             let base = view.base_value(module, inst);
-            for fact in &facts {
+            for (fact_idx, fact) in facts.iter().enumerate() {
+                if (fact_idx & 255) == 0 {
+                    check_cancel(cancel)?;
+                }
                 let Fact::Taint(tf) = &fact else { continue };
                 let position = if let Some(pos) = view
                     .explicit_args
@@ -1452,7 +1613,10 @@ fn collect_hits(
                 continue;
             };
             let facts = result.facts_at(iid, &zero);
-            for fact in &facts {
+            for (fact_idx, fact) in facts.iter().enumerate() {
+                if (fact_idx & 255) == 0 {
+                    check_cancel(cancel)?;
+                }
                 let Fact::Taint(tf) = fact else { continue };
                 if problem.operand_matches_fact(*specifier, tf, iid) {
                     hits.push(SinkHit {
@@ -1468,6 +1632,7 @@ fn collect_hits(
             }
         }
     }
+    check_cancel(cancel)?;
     Ok(hits)
 }
 

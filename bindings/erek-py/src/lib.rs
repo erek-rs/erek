@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use ::erek::error::{ErrorCode, ErrorStage};
 use ::erek::model_ohos::NameCache;
 use ::erek::pipeline::analyze::{AnalyzeOptions, AnalyzeReport};
 use ::erek::pipeline::decompile::DecompileOptions;
@@ -24,7 +25,18 @@ use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
 fn to_py_err(err: ErekError) -> PyErr {
-    PyValueError::new_err(err.to_string())
+    let kind = err.kind().as_str();
+    let stage = err.stage().as_str();
+    let code = err.code().as_str();
+    let msg = err.into_message();
+    Python::with_gil(|py| {
+        let py_err = PyValueError::new_err(msg);
+        let val = py_err.value(py);
+        let _ = val.setattr("erek_kind", kind);
+        let _ = val.setattr("erek_stage", stage);
+        let _ = val.setattr("erek_code", code);
+        py_err
+    })
 }
 
 enum RawNameCache {
@@ -40,9 +52,13 @@ fn extract_raw_name_cache(arg: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Raw
         return Ok(None);
     }
     if obj.is_instance_of::<PyString>() {
-        let s = obj
-            .extract::<PyBackedStr>()
-            .map_err(|_| PyValueError::new_err("name_cache string is not valid UTF-8"))?;
+        let s = obj.extract::<PyBackedStr>().map_err(|_| {
+            to_py_err(ErekError::new(
+                ErrorStage::Config,
+                ErrorCode::InvalidConfig,
+                "name_cache string is not valid UTF-8",
+            ))
+        })?;
         return Ok(Some(RawNameCache::Str(s)));
     }
     if let Ok(b) = obj.extract::<PyBackedBytes>() {
@@ -58,10 +74,16 @@ fn parse_raw_name_cache(raw: Option<RawNameCache>) -> ::erek::Result<Option<Arc<
         None => Ok(None),
         Some(RawNameCache::Str(s)) => NameCache::from_json_str(&s)
             .map(|nc| Some(Arc::new(nc)))
-            .map_err(|e| ErekError::user(e.to_string()).with_source(e)),
+            .map_err(|e| {
+                ErekError::new(ErrorStage::Config, ErrorCode::InvalidConfig, e.to_string())
+                    .with_source(e)
+            }),
         Some(RawNameCache::Bytes(b)) => NameCache::from_json_slice(&b)
             .map(|nc| Some(Arc::new(nc)))
-            .map_err(|e| ErekError::user(e.to_string()).with_source(e)),
+            .map_err(|e| {
+                ErekError::new(ErrorStage::Config, ErrorCode::InvalidConfig, e.to_string())
+                    .with_source(e)
+            }),
     }
 }
 
@@ -129,7 +151,16 @@ fn classify_payload<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, Py
 /// and return central-directory entry metadata without writing to disk.
 #[pyfunction]
 fn inspect_zip_entries<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyList>> {
-    let archive = pkg::ZipArchive::open(data).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let archive = pkg::ZipArchive::open(data).map_err(|e| {
+        to_py_err(
+            ErekError::new(
+                ErrorStage::Container,
+                ErrorCode::ContainerFormat,
+                e.to_string(),
+            )
+            .with_source(e),
+        )
+    })?;
     let list = PyList::empty(py);
     for entry in archive.entries() {
         let name: &str = &entry.name;
@@ -148,7 +179,16 @@ fn inspect_zip_entries<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py,
 /// and decompression-bomb limits).
 #[pyfunction]
 fn extract_abc_modules<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyList>> {
-    let modules = pkg::abc_modules(data).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let modules = pkg::abc_modules(data).map_err(|e| {
+        to_py_err(
+            ErekError::new(
+                ErrorStage::Container,
+                ErrorCode::ContainerFormat,
+                e.to_string(),
+            )
+            .with_source(e),
+        )
+    })?;
     let list = PyList::empty(py);
     for m in &modules {
         let entry_name: &str = &m.entry_name;
@@ -174,14 +214,17 @@ fn decode_abc_bytecode<'py>(
     static_isa: bool,
 ) -> PyResult<Bound<'py, PyList>> {
     if legacy && static_isa {
-        return Err(PyValueError::new_err(
+        return Err(to_py_err(ErekError::user(
             "legacy and static_isa cannot both be True",
-        ));
+        )));
     }
     let list = PyList::empty(py);
     if static_isa {
-        let decoded =
-            abc_isa::decode_static(code).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let decoded = abc_isa::decode_static(code).map_err(|e| {
+            to_py_err(
+                ErekError::new(ErrorStage::Decode, ErrorCode::Decode, e.to_string()).with_source(e),
+            )
+        })?;
         for (op, offset) in &decoded {
             let text = op.to_string();
             let mnemonic = op.mnemonic();
@@ -198,7 +241,11 @@ fn decode_abc_bytecode<'py>(
     } else {
         abc_isa::decode(code)
     }
-    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    .map_err(|e| {
+        to_py_err(
+            ErekError::new(ErrorStage::Decode, ErrorCode::Decode, e.to_string()).with_source(e),
+        )
+    })?;
 
     for (op, offset) in &decoded {
         let text = op.to_string();
@@ -217,7 +264,16 @@ fn decode_abc_bytecode<'py>(
 /// including RNOH hybrid packages) in memory.
 #[pyfunction]
 fn extract_pkg_modules<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyList>> {
-    let modules = pkg::pkg_modules(data).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let modules = pkg::pkg_modules(data).map_err(|e| {
+        to_py_err(
+            ErekError::new(
+                ErrorStage::Container,
+                ErrorCode::ContainerFormat,
+                e.to_string(),
+            )
+            .with_source(e),
+        )
+    })?;
     let list = PyList::empty(py);
     for m in &modules {
         let bytecode_kind = match m.kind {
@@ -256,12 +312,16 @@ fn decode_hbc_bytecode<'py>(
     version: u32,
 ) -> PyResult<Bound<'py, PyList>> {
     let ver = hbc_isa::HbcVersion::from_u32(version).ok_or_else(|| {
-        PyValueError::new_err(format!(
+        to_py_err(ErekError::user(format!(
             "unsupported Hermes bytecode version {version} (expected 84, 85, 89, 90, 94, 96, 98, or 99)"
-        ))
+        )))
     })?;
     let slice = hbc_isa::CodeSlice::new(code, jump_tables.unwrap_or(&[]), base_align_mod4);
-    let decoded = hbc_isa::decode(ver, slice).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let decoded = hbc_isa::decode(ver, slice).map_err(|e| {
+        to_py_err(
+            ErekError::new(ErrorStage::Decode, ErrorCode::Decode, e.to_string()).with_source(e),
+        )
+    })?;
 
     let list = PyList::empty(py);
     for inst in &decoded {
@@ -674,9 +734,9 @@ fn taint_bytes<'py>(
     name_cache: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if preset.is_none() && config_toml.is_none() {
-        return Err(PyValueError::new_err(
+        return Err(to_py_err(ErekError::user(
             "taint_bytes requires at least one of `preset` (\"ohos\", \"rn\", \"rnoh\") or `config_toml`",
-        ));
+        )));
     }
     let raw_nc = extract_raw_name_cache(name_cache)?;
     let mut cfg = match config_toml {
@@ -696,9 +756,13 @@ fn taint_bytes<'py>(
         cfg.ifds_step_budget = Some(b);
     }
     if pta_budget.is_some() && cfg.alias_rung < 2 {
-        return Err(PyValueError::new_err(format!(
-            "pta_budget requires alias_rung == 2, got effective alias_rung {}",
-            cfg.alias_rung
+        return Err(to_py_err(ErekError::new(
+            ErrorStage::Config,
+            ErrorCode::InvalidConfig,
+            format!(
+                "pta_budget requires alias_rung == 2, got effective alias_rung {}",
+                cfg.alias_rung
+            ),
         )));
     }
 

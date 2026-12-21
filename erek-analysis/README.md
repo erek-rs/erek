@@ -78,9 +78,10 @@ source/sink presets live in `erek-taint`, and JS/TS AST recovery lives in
 - **Monotonic Precision-Ladder Soundness**: Climbing from Rung 0 to Rung 1 or
   Rung 2 refines `AllocSiteSet` keys without changing fact representations.
   Whenever an answer encounters opaque operations, `Obj::Unknown`, unbalanced
-  caller fan-out, `max_depth`, or `step_budget`, `site_info_at` degrades
-  cleanly to the sound Rung-0 local def-chain floor — never silently dropping
-  flows or fabricating must-alias proofs.
+  caller fan-out, `max_depth`, or `step_budget` (combined lexical-capture and
+  propagated delta-fact budget), `site_info_at` degrades cleanly to the sound
+  Rung-0 local def-chain floor — never silently dropping flows or fabricating
+  must-alias proofs.
 
 ## 4. Quick Start
 

@@ -52,7 +52,7 @@
 //! | `erek rewrite` | `.abc` → `rewrite_lossless_owned` → `encode`; `.hbc` (`v84`–`v99`) → `lower_to_hbc_v99` (`v99` `.hbc`) | `-o <path>`, `--opt`, `--check`, `--module` / `--all` |
 //! | `erek analyze` | `decode` → `lift_{file,hbc}` → `[recover_metro_modules]` → `erek-analysis` | `--callgraph`, `--dominators`, `--pta` (Rung 2, exposes `root_sliced`), `--alias-rung`, `--pta-budget`, `--name-cache <path>`, `--forensic`, `--json`, `--module` / `--all` |
 //! | `erek taint` | `decode` → `lift_{file,hbc}` → `[merge_ir_modules / CompositePlatform::try_link_bridge_modules + PreparedModule]` → `try_run_taint_prepared` | `--preset {ohos\|rn\|rnoh}` or `--config <taint.toml>` (`any_param_from:N`), `--link-modules`, `--alias-rung`, `--pta-budget`, `--ifds-budget`, `--name-cache <path>`, `--forensic`, `--json`, `--module` / `--all` |
-//! | `erek mcp` | [`erek::session::Session`] over stdio JSON-RPC 2.0 (MCP `2024-11-05` / `2025-03-26` / `2025-06-18`) | `--soft-memory-budget-bytes <bytes>`, `--max-concurrent-jobs <N>`, `-j <N>`, `--forensic` (auto-detected newline-delimited & `Content-Length` dual framing; 10 bounded-item + bounded-byte paginated tools; 100% pure JSON-RPC `stdout`) |
+//! | `erek mcp` | [`erek::session::Session`] over stdio JSON-RPC 2.0 (MCP `2024-11-05` / `2025-03-26` / `2025-06-18`) | `--soft-memory-budget-bytes <bytes>`, `--max-concurrent-jobs <N>`, `--max-batch-bytes <bytes>`, `-j <N>`, `--forensic` (auto-detected newline-delimited & `Content-Length` dual framing; 10 bounded-item + bounded-byte paginated tools; 100% pure JSON-RPC `stdout`) |
 //!
 //! # 3. Exit Codes, Path Containment & Stream Discipline
 //!

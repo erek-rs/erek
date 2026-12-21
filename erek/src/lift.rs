@@ -151,7 +151,7 @@ pub struct LiftedModuleOutput {
     /// Container/file provenance chain.
     pub provenance: String,
     /// Optional raw `module.json` / `config.json` manifest bytes from the outer package.
-    pub module_json: Option<Vec<u8>>,
+    pub module_json: Option<Arc<[u8]>>,
     /// Lifted semantic SSA IR [`erek_ir::Module`].
     pub module: erek_ir::Module,
     /// Opt-in instruction-to-bytecode PC provenance table, when requested.

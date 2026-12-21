@@ -138,38 +138,116 @@ fn push_global(m: &mut Module, b: BlockId, name: &str) -> ValueId {
 
 #[test]
 fn name_cache_rejects_malformed_and_schema_invalid_inputs_honestly() {
-    let bad_inputs = [
-        "",
-        "{unclosed",
-        "[]",
-        "42",
-        "\"str\"",
-        "null",
-        "true",
-        r##"{"compileSdkVersion": 12}"##,
-        r##"{"entryPackageInfo": ["entry"]}"##,
-        r##"{"PropertyCache": "not_an_obj"}"##,
-        r##"{"PropertyCache": null}"##,
-        r##"{"PropertyCache": {"orig": 123}}"##,
-        r##"{"FileNameCache": []}"##,
-        r##"{"FileNameCache": {"Index": false}}"##,
-        r##"{"entry/src/main/ets/Index.ets": [1, 2]}"##,
-        r##"{"entry/src/main/ets/Index.ets": 99}"##,
-        r##"{"entry/src/main/ets/Index.ets": true}"##,
-        r##"{"entry/src/main/ets/Index.ets": {"obfName": 7}}"##,
-        r##"{"entry/src/main/ets/Index.ets": {"IdentifierCache": "bad"}}"##,
-        r##"{"entry/src/main/ets/Index.ets": {"IdentifierCache": {"#x": 1}}}"##,
-        r##"{"entry/src/main/ets/Index.ets": {"MemberMethodCache": null}}"##,
-        r##"{"entry/src/main/ets/Index.ets": {"MemberMethodCache": {"m": []}}}"##,
+    let bad_inputs: &[(&str, &str)] = &[
+        ("", "invalid nameCache JSON:"),
+        ("{unclosed", "invalid nameCache JSON:"),
+        ("{} trailing", "invalid nameCache JSON:"),
+        ("{} {}", "invalid nameCache JSON:"),
+        ("[]", "nameCache.json root must be a JSON object"),
+        ("42", "nameCache.json root must be a JSON object"),
+        ("\"str\"", "nameCache.json root must be a JSON object"),
+        ("null", "nameCache.json root must be a JSON object"),
+        ("true", "nameCache.json root must be a JSON object"),
+        (
+            r##"{"compileSdkVersion": 12}"##,
+            "compileSdkVersion must be a string or null",
+        ),
+        (
+            r##"{"entryPackageInfo": ["entry"]}"##,
+            "entryPackageInfo must be a string or null",
+        ),
+        (
+            r##"{"PropertyCache": "not_an_obj"}"##,
+            "PropertyCache must be a JSON object of string values",
+        ),
+        (
+            r##"{"PropertyCache": null}"##,
+            "PropertyCache must be a JSON object of string values",
+        ),
+        (
+            r##"{"PropertyCache": {"orig": 123}}"##,
+            r#"PropertyCache entry "orig" must have a string value"#,
+        ),
+        (
+            r##"{"FileNameCache": []}"##,
+            "FileNameCache must be a JSON object of string values",
+        ),
+        (
+            r##"{"FileNameCache": {"Index": false}}"##,
+            r#"FileNameCache entry "Index" must have a string value"#,
+        ),
+        (
+            r##"{"entry/src/main/ets/Index.ets": [1, 2]}"##,
+            r#"unexpected non-object top-level entry "entry/src/main/ets/Index.ets""#,
+        ),
+        (
+            r##"{"entry/src/main/ets/Index.ets": 99}"##,
+            r#"unexpected non-object top-level entry "entry/src/main/ets/Index.ets""#,
+        ),
+        (
+            r##"{"entry/src/main/ets/Index.ets": true}"##,
+            r#"unexpected non-object top-level entry "entry/src/main/ets/Index.ets""#,
+        ),
+        (r##"{"": {}}"##, "file entry path must not be empty"),
+        (
+            r##"{"./": {"obfName": "a.ets"}}"##,
+            "file entry path must not be empty",
+        ),
+        (
+            r##"{"entry/src/main/ets/Index.ets": {"obfName": 7}}"##,
+            r#"obfName in "entry/src/main/ets/Index.ets" must be a string or null"#,
+        ),
+        (
+            r##"{"entry/src/main/ets/Index.ets": {"IdentifierCache": "bad"}}"##,
+            "IdentifierCache must be a JSON object of string values",
+        ),
+        (
+            r##"{"entry/src/main/ets/Index.ets": {"IdentifierCache": {"#x": 1}}}"##,
+            r##"IdentifierCache entry "#x" must have a string value"##,
+        ),
+        (
+            r##"{"entry/src/main/ets/Index.ets": {"MemberMethodCache": null}}"##,
+            "MemberMethodCache must be a JSON object of string values",
+        ),
+        (
+            r##"{"entry/src/main/ets/Index.ets": {"MemberMethodCache": {"m": []}}}"##,
+            r#"MemberMethodCache entry "m" must have a string value"#,
+        ),
+        (
+            r##"{"entry/src/main/ets/Index.ets": {"unknownObj": {"nested": 1}}}"##,
+            r#"invalid field "unknownObj" in file entry "entry/src/main/ets/Index.ets""#,
+        ),
+        (
+            r##"{"entry/src/main/ets/Index.ets": {"unknownArr": [1, 2, 3]}}"##,
+            r#"invalid field "unknownArr" in file entry "entry/src/main/ets/Index.ets""#,
+        ),
     ];
-    for raw in bad_inputs {
+    for &(raw, expected_msg) in bad_inputs {
         let err = NameCache::from_json_str(raw)
             .expect_err(&format!("expected Err for invalid nameCache input: {raw}"));
-        assert!(!err.message().is_empty());
+        assert!(
+            !err.is_memory_limit(),
+            "syntax/schema error must not set is_memory_limit: {raw}"
+        );
+        assert!(
+            err.message().contains(expected_msg),
+            "expected error containing {expected_msg:?} for {raw}, got {:?}",
+            err.message()
+        );
         assert_eq!(err.to_string(), err.message());
         let dyn_err: &dyn StdError = &err;
         assert!(dyn_err.source().is_none());
-        assert!(NameCache::from_json_slice(raw.as_bytes()).is_err());
+
+        let slice_err = NameCache::from_json_slice_with_max_heap_bytes(raw.as_bytes(), 64 * 1024)
+            .expect_err(&format!(
+                "expected bounded slice Err for invalid nameCache input: {raw}"
+            ));
+        assert!(!slice_err.is_memory_limit());
+        assert!(
+            slice_err.message().contains(expected_msg),
+            "expected slice error containing {expected_msg:?} for {raw}, got {:?}",
+            slice_err.message()
+        );
     }
 }
 
@@ -3892,4 +3970,371 @@ fn name_cache_symbol_overlay_decompile_and_split_preserve_module_immutability() 
     assert_eq!(m.consts.len(), const_len_before);
     erek_ir::modules_structurally_eq(&before, &m)
         .expect("EmitOptions::symbol_overlay decompilation must not mutate Module");
+}
+
+#[test]
+fn name_cache_approx_heap_bytes_is_zero_when_empty_and_scales_monotonically() {
+    assert_eq!(NameCache::default().approx_heap_bytes(), 0);
+
+    let small = NameCache::from_json_str(
+        r##"{
+            "compileSdkVersion": "5.0.0.71",
+            "entryPackageInfo": "entry|1.0.0",
+            "PropertyCache": {
+                "authToken": "a"
+            },
+            "entry/src/main/ets/net/Auth.ets": {
+                "obfName": "entry/src/main/ets/a/b.ets",
+                "IdentifierCache": {
+                    "#AuthService": "c",
+                    "#AuthService#login#token:1:20": "d"
+                },
+                "MemberMethodCache": {
+                    "#AuthService#login:1:20": "e"
+                }
+            }
+        }"##,
+    )
+    .expect("parse small nameCache");
+    let small_bytes = small.approx_heap_bytes();
+    assert!(small_bytes > 0);
+
+    let larger = NameCache::from_json_str(
+        r##"{
+            "compileSdkVersion": "5.0.0.71",
+            "entryPackageInfo": "entry|1.0.0",
+            "PropertyCache": {
+                "authToken": "a",
+                "refreshToken": "b",
+                "deviceFingerprint": "f"
+            },
+            "FileNameCache": {
+                "SessionStore.ets": "g.ets"
+            },
+            "entry/src/main/ets/net/Auth.ets": {
+                "obfName": "entry/src/main/ets/a/b.ets",
+                "IdentifierCache": {
+                    "#AuthService": "c",
+                    "#AuthService#login#token:1:20": "d",
+                    "#AuthService#refresh#header:22:45": "h"
+                },
+                "MemberMethodCache": {
+                    "#AuthService#login:1:20": "e",
+                    "#AuthService#refresh:22:45": "i"
+                }
+            },
+            "entry/src/main/ets/store/SessionStore.ets": {
+                "obfName": "entry/src/main/ets/s/g.ets",
+                "IdentifierCache": {
+                    "#SessionStore": "j",
+                    "#persistSession:1:18": "k"
+                },
+                "MemberMethodCache": {
+                    "#SessionStore#save:5:15": "l"
+                }
+            }
+        }"##,
+    )
+    .expect("parse larger nameCache");
+    let larger_bytes = larger.approx_heap_bytes();
+    assert!(
+        larger_bytes > small_bytes,
+        "larger nameCache ({larger_bytes} B) must exceed smaller nameCache ({small_bytes} B)"
+    );
+}
+
+#[test]
+fn name_cache_streaming_entry_points_preserve_bit_exact_parity_and_escaped_strings() {
+    let raw_json = r##"{
+        "compileSdkVersion": "5.0.0.\u0037\u0031",
+        "entryPackageInfo": "entry|1.0.0",
+        "extraStringMeta": "ignored-top-level-string",
+        "extraNullMeta": null,
+        "PropertyCache": {
+            "auth\u0054oken": "a",
+            "refreshToken": "b",
+            "collideOne": "z",
+            "collideTwo": "z"
+        },
+        "FileNameCache": {
+            "Session\u0053tore.ets": "g.ets"
+        },
+        "entry\/src\/main\/ets\/net\/Auth.ets": {
+            "obfName": "entry\/src\/main\/ets\/a\/b.ets",
+            "extraFileNote": "ignored-file-note",
+            "extraFileNull": null,
+            "IdentifierCache": {
+                "#Auth\u0053ervice": "c",
+                "#AuthService#login#token:1:20": "d",
+                "#__function:1:5": "skip_me"
+            },
+            "MemberMethodCache": {
+                "#AuthService#login:1:20": "e"
+            }
+        }
+    }"##;
+
+    let from_str = NameCache::from_json_str(raw_json).expect("from_json_str");
+    let from_slice = NameCache::from_json_slice(raw_json.as_bytes()).expect("from_json_slice");
+    let from_str_max =
+        NameCache::from_json_str_with_max_heap_bytes(raw_json, u64::MAX).expect("str u64::MAX");
+    let from_slice_max =
+        NameCache::from_json_slice_with_max_heap_bytes(raw_json.as_bytes(), u64::MAX)
+            .expect("slice u64::MAX");
+
+    assert_eq!(from_str, from_slice);
+    assert_eq!(from_str, from_str_max);
+    assert_eq!(from_str, from_slice_max);
+    assert_eq!(from_str.compile_sdk_version(), Some("5.0.0.71"));
+    assert_eq!(from_str.symbolicate_property("a"), Some("authToken"));
+    assert_eq!(from_str.symbolicate_property("z"), None);
+    assert_eq!(
+        from_str.approx_heap_bytes(),
+        from_slice_max.approx_heap_bytes()
+    );
+
+    let exact_bytes = from_str.approx_heap_bytes();
+    let from_exact =
+        NameCache::from_json_slice_with_max_heap_bytes(raw_json.as_bytes(), exact_bytes)
+            .expect("exact approx_heap_bytes budget must succeed");
+    assert_eq!(from_exact, from_str);
+    assert!(from_exact.approx_heap_bytes() <= exact_bytes);
+
+    let too_tight =
+        NameCache::from_json_slice_with_max_heap_bytes(raw_json.as_bytes(), exact_bytes - 1)
+            .expect_err("1 byte under approx_heap_bytes must fail");
+    assert!(too_tight.is_memory_limit());
+}
+
+#[test]
+fn name_cache_entry_package_prefix_and_compact_map_amplification_obey_max_heap_bytes() {
+    use std::fmt::Write as _;
+
+    // 1. Adversarial `entryPackageInfo` prefix amplification:
+    //    4 KiB `entryPackageInfo` prefix + 200 short `"ets/f{i}.ets": {"obfName": "ets/a{i}.ets"}`
+    //    entries: raw JSON is ~11.7 KiB (< 16 KiB), while expanded `path_index` exceeds 6 MiB (> 2 MiB)!
+    let long_pkg_prefix = "p".repeat(4096);
+    let mut raw = String::with_capacity(14 * 1024);
+    let _ = write!(raw, r#"{{"entryPackageInfo":"{long_pkg_prefix}|1.0.0""#);
+    for i in 0..200usize {
+        let _ = write!(raw, r#","ets/f{i}.ets":{{"obfName":"ets/a{i}.ets"}}"#);
+    }
+    raw.push('}');
+
+    assert!(
+        raw.len() < 16 * 1024,
+        "expected raw JSON < 16 KiB, got {} B",
+        raw.len()
+    );
+
+    let tight_limit = 64 * 1024;
+    let slice_err = NameCache::from_json_slice_with_max_heap_bytes(raw.as_bytes(), tight_limit)
+        .expect_err("64 KiB budget must reject > 2 MiB path_index amplification early");
+    assert!(
+        slice_err.is_memory_limit(),
+        "expected is_memory_limit() == true, got: {slice_err}"
+    );
+    let str_err = NameCache::from_json_str_with_max_heap_bytes(&raw, tight_limit)
+        .expect_err("64 KiB str budget must reject > 2 MiB path_index amplification early");
+    assert!(str_err.is_memory_limit());
+
+    let sufficient_limit = 16 * 1024 * 1024;
+    let nc = NameCache::from_json_slice_with_max_heap_bytes(raw.as_bytes(), sufficient_limit)
+        .expect("sufficient 16 MiB ceiling must succeed");
+    let approx = nc.approx_heap_bytes();
+    assert!(
+        approx > 2 * 1024 * 1024,
+        "expected expanded path_index heap > 2 MiB, got {approx} B"
+    );
+    assert!(
+        approx <= sufficient_limit,
+        "postcondition approx_heap_bytes ({approx}) <= limit ({sufficient_limit}) violated"
+    );
+    let nc_exact = NameCache::from_json_slice_with_max_heap_bytes(raw.as_bytes(), approx)
+        .expect("exact approx_heap_bytes ceiling must succeed");
+    assert_eq!(nc_exact, nc);
+    assert!(
+        NameCache::from_json_slice_with_max_heap_bytes(raw.as_bytes(), approx - 1)
+            .expect_err("1 byte below approx_heap_bytes must fail")
+            .is_memory_limit()
+    );
+
+    // 2. Compact `"k{i}":"v{i}"` map amplification (`PropertyCache` + `IdentifierCache`)
+    //    aborts during streaming deserialization before building full maps.
+    let mut compact_map_json = String::from(r#"{"PropertyCache":{"#);
+    for i in 0..1500usize {
+        if i > 0 {
+            compact_map_json.push(',');
+        }
+        let _ = write!(compact_map_json, r#""orig{i}":"p{i}""#);
+    }
+    compact_map_json.push_str("}}");
+
+    let map_err =
+        NameCache::from_json_slice_with_max_heap_bytes(compact_map_json.as_bytes(), 32 * 1024)
+            .expect_err("32 KiB ceiling must abort compact PropertyCache streaming early");
+    assert!(map_err.is_memory_limit());
+
+    // 3. 256 KiB worker-stack regression gate: deep bracket nesting (2,048 levels) and
+    //    budget-bounded streaming parse run safely in O(1) stack frames without recursion.
+    let handle = std::thread::Builder::new()
+        .name("name-cache-256k-stack".to_owned())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let deep_root = format!("{}{}", "[".repeat(2048), "]".repeat(2048));
+            let err_root =
+                NameCache::from_json_slice_with_max_heap_bytes(deep_root.as_bytes(), 64 * 1024)
+                    .expect_err("deep array root must fail cleanly on 256 KiB stack");
+            assert!(!err_root.is_memory_limit());
+            assert_eq!(
+                err_root.message(),
+                "nameCache.json root must be a JSON object"
+            );
+
+            let deep_field = format!(
+                r#"{{"ets/a.ets":{{"unknown":{}{}}}}}"#,
+                "[".repeat(2048),
+                "]".repeat(2048)
+            );
+            let err_field =
+                NameCache::from_json_slice_with_max_heap_bytes(deep_field.as_bytes(), 64 * 1024)
+                    .expect_err("deep unknown field must fail cleanly on 256 KiB stack");
+            assert!(!err_field.is_memory_limit());
+            assert_eq!(
+                err_field.message(),
+                r#"invalid field "unknown" in file entry "ets/a.ets""#
+            );
+
+            let amp_err =
+                NameCache::from_json_slice_with_max_heap_bytes(raw.as_bytes(), tight_limit)
+                    .expect_err("prefix amplification must fail cleanly on 256 KiB stack");
+            assert!(amp_err.is_memory_limit());
+        })
+        .expect("spawn 256 KiB stack worker");
+    handle.join().expect("256 KiB stack worker panicked");
+}
+
+#[test]
+fn name_cache_preflights_scoped_key_segments_single_file_path_variants_and_vec_growth() {
+    use std::fmt::Write as _;
+
+    // 1. Crafted `#a#a#a...` scoped key (`2,050` `#`-delimited scope segments + 1 leaf
+    //    in `< 4.5 KiB` raw JSON expanding to `> 48 KiB` of `Vec<String>` headers on
+    //    64-bit, `> 24 KiB` on 32-bit) must reject during preflight before allocating
+    //    the segment `Vec<String>`.
+    let scoped_key = "#a".repeat(2051);
+    let raw_scoped = format!(r#"{{"a.ets":{{"IdentifierCache":{{"{scoped_key}":"b"}}}}}}"#);
+    assert!(
+        raw_scoped.len() < 4608,
+        "expected raw scoped-key JSON < 4.5 KiB (4608 B), got {} B",
+        raw_scoped.len()
+    );
+
+    let scoped_budget: u64 = if cfg!(target_pointer_width = "64") {
+        40 * 1024
+    } else {
+        20 * 1024
+    };
+    let scoped_err =
+        NameCache::from_json_slice_with_max_heap_bytes(raw_scoped.as_bytes(), scoped_budget)
+            .expect_err("40 KiB budget must reject 2,050-segment `#a#a...` scoped-key expansion");
+    assert!(
+        scoped_err.is_memory_limit(),
+        "expected memory-limit error on `#a#a...` preflight, got: {scoped_err}"
+    );
+    let scoped_full = NameCache::from_json_slice(raw_scoped.as_bytes())
+        .expect("unbounded parse of 2,050-segment `#a#a...` key must succeed");
+    let min_expected_scoped = (2050 * std::mem::size_of::<String>()) as u64;
+    assert!(
+        scoped_full.approx_heap_bytes() > min_expected_scoped,
+        "expected expanded scoped-key heap ({}) > {min_expected_scoped} B",
+        scoped_full.approx_heap_bytes()
+    );
+
+    // Also verify `MemberMethodCache` follows the exact same preflight path.
+    let raw_method_scoped =
+        format!(r#"{{"a.ets":{{"MemberMethodCache":{{"{scoped_key}":"m"}}}}}}"#);
+    let method_scoped_err =
+        NameCache::from_json_slice_with_max_heap_bytes(raw_method_scoped.as_bytes(), scoped_budget)
+            .expect_err("MemberMethodCache `#a#a...` expansion must reject during preflight");
+    assert!(method_scoped_err.is_memory_limit());
+
+    // 2. Single `32 KiB` `entryPackageInfo` + 1 file entry (`< 33 KiB` raw JSON whose
+    //    `expand_path_variants` strings exceed `192 KiB`):
+    //    - Rejects at `40 KiB` (`EntryPackageInfo` prefix preflight before duplicating 32 KiB);
+    //    - Rejects at `80 KiB` inside `expand_path_variants_bounded` preflight before
+    //      materializing the 6-8 `32 KiB` path variant `String`s;
+    //    - Inferred `32 KiB` module prefix (`effective_entry_pkg()` without `entryPackageInfo`,
+    //      `< 33 KiB` JSON) also rejects at `40 KiB` inside `expand_path_variants_bounded`!
+    let pkg_32k = "p".repeat(32 * 1024);
+    let raw_single_entry_pkg = format!(
+        r#"{{"entryPackageInfo":"{pkg_32k}|1.0.0","ets/a.ets":{{"obfName":"ets/b.ets"}}}}"#
+    );
+    assert!(
+        raw_single_entry_pkg.len() < 33 * 1024,
+        "expected raw single-file entryPackageInfo JSON < 33 KiB, got {} B",
+        raw_single_entry_pkg.len()
+    );
+
+    let err_40k =
+        NameCache::from_json_slice_with_max_heap_bytes(raw_single_entry_pkg.as_bytes(), 40 * 1024)
+            .expect_err("40 KiB budget must reject 32 KiB entryPackageInfo + 1 file entry");
+    assert!(
+        err_40k.is_memory_limit(),
+        "expected is_memory_limit() == true at 40 KiB, got: {err_40k}"
+    );
+
+    let err_80k =
+        NameCache::from_json_slice_with_max_heap_bytes(raw_single_entry_pkg.as_bytes(), 80 * 1024)
+            .expect_err(
+                "80 KiB budget must reject > 192 KiB expand_path_variants_bounded preflight",
+            );
+    assert!(
+        err_80k.is_memory_limit(),
+        "expected is_memory_limit() == true at 80 KiB, got: {err_80k}"
+    );
+
+    let full_single_pkg = NameCache::from_json_slice(raw_single_entry_pkg.as_bytes())
+        .expect("unbounded single-file 32 KiB entryPackageInfo must succeed");
+    assert!(
+        full_single_pkg.approx_heap_bytes() > 192 * 1024,
+        "expected expanded variants > 192 KiB, got {} B",
+        full_single_pkg.approx_heap_bytes()
+    );
+
+    let raw_inferred_pkg =
+        format!(r#"{{"{pkg_32k}/src/main/ets/a.ets":{{"obfName":"ets/b.ets"}}}}"#);
+    assert!(raw_inferred_pkg.len() < 33 * 1024);
+    let err_inferred_40k =
+        NameCache::from_json_slice_with_max_heap_bytes(raw_inferred_pkg.as_bytes(), 40 * 1024)
+            .expect_err("40 KiB budget must reject inferred 32 KiB prefix variant expansion");
+    assert!(err_inferred_40k.is_memory_limit());
+
+    // 3. `push_vec_bounded` capacity-doubling preflight: 17 file entries force
+    //    `Vec<FileCacheEntry>` capacity transitions `0 -> 4 -> 8 -> 16 -> 32`.
+    //    A budget 1 byte below `approx_heap_bytes()` must fail cleanly with
+    //    `is_memory_limit()`, while exact `approx_heap_bytes()` succeeds.
+    let mut raw_17_files = String::from("{");
+    for i in 0..17usize {
+        if i > 0 {
+            raw_17_files.push(',');
+        }
+        let _ = write!(
+            raw_17_files,
+            r##""ets/f{i}.ets":{{"MemberMethodCache":{{"#C#m0":"a","#C#m1":"a","#C#m2":"a","#C#m3":"a","#C#m4":"a"}}}}"##
+        );
+    }
+    raw_17_files.push('}');
+
+    let parsed_17 = NameCache::from_json_slice(raw_17_files.as_bytes()).expect("parse 17 files");
+    let exact_17 = parsed_17.approx_heap_bytes();
+    let ok_exact_17 =
+        NameCache::from_json_slice_with_max_heap_bytes(raw_17_files.as_bytes(), exact_17)
+            .expect("exact budget at Vec doubling boundary must succeed");
+    assert_eq!(ok_exact_17, parsed_17);
+    assert_eq!(ok_exact_17.approx_heap_bytes(), exact_17);
+    let err_under_17 =
+        NameCache::from_json_slice_with_max_heap_bytes(raw_17_files.as_bytes(), exact_17 - 1)
+            .expect_err("1 byte below Vec doubling boundary must reject before reallocating");
+    assert!(err_under_17.is_memory_limit());
 }

@@ -15,7 +15,9 @@ use super::env::{EnvAnalysisOut, EnvState, try_env_analysis};
 use super::oracle::{INCOMPLETE_ANSWER_SLOT, NON_HEAP_ANSWER_SLOT, Rung2Tables};
 use super::scan::compute_sliced_bfs;
 use super::solver::Pta;
-use super::{MAX_SLICED_BASE_HOP, PtaConfig, PtaOutcome, PtaStats};
+use super::{
+    MAX_SLICED_BASE_HOP, PtaConfig, PtaOutcome, PtaStats, WHOLE_MODULE_0CFA_FUNC_THRESHOLD,
+};
 
 /// Resumable Rung-2 pointer-analysis session (`#98`).
 ///
@@ -271,17 +273,34 @@ impl<'m> PtaSession<'m> {
     }
 
     pub(super) fn try_finish(self) -> Result<PtaOutcome, ExecutionError> {
-        check_cancel(self.config.cancel.as_ref())?;
-        let root_sliced = !self.whole_module
-            && self.module.functions.iter().enumerate().any(|(fi, fd)| {
-                !fd.is_bodyless()
+        let cancel = self.config.cancel.as_ref();
+        check_cancel(cancel)?;
+        let mut root_sliced = false;
+        if !self.whole_module {
+            for (fi, fd) in self.module.functions.iter().enumerate() {
+                if (fi & 1023) == 0 {
+                    check_cancel(cancel)?;
+                }
+                if !fd.is_bodyless()
                     && !fd.blocks.is_empty()
                     && !self.accumulated_roots.contains(&FuncId::new(fi as u32))
-            });
+                {
+                    root_sliced = true;
+                    break;
+                }
+            }
+        }
 
         let Some(engine) = self.engine else {
+            let global_0cfa = self.whole_module
+                && (self.config.context_collapse_threshold == Some(0)
+                    || (self.config.context_collapse_threshold.is_some()
+                        && self.module.functions.len() >= WHOLE_MODULE_0CFA_FUNC_THRESHOLD));
             let mut answer_slot = vec![INCOMPLETE_ANSWER_SLOT; self.module.values.len()];
             for (v, slot) in answer_slot.iter_mut().enumerate() {
+                if (v & 1023) == 0 {
+                    check_cancel(cancel)?;
+                }
                 if matches!(
                     self.module.value(ValueId::new(v as u32)).map(|val| val.def),
                     Some(ValueDef::Const(_))
@@ -289,24 +308,38 @@ impl<'m> PtaSession<'m> {
                     *slot = NON_HEAP_ANSWER_SLOT;
                 }
             }
+            check_cancel(cancel)?;
             let empty_env = Arc::new(EnvState::default());
+            let mut env_stack_at = Vec::with_capacity(self.module.insts.len());
+            for ii in 0..self.module.insts.len() {
+                if (ii & 1023) == 0 {
+                    check_cancel(cancel)?;
+                }
+                env_stack_at.push(Arc::clone(&empty_env));
+            }
+            check_cancel(cancel)?;
             let singletons = SingletonSiteClassifier::build_with_links(
                 self.module,
                 self.links,
                 self.base,
                 self.config.harness_func,
             );
+            check_cancel(cancel)?;
             let n_funcs = self.module.functions.len();
             let mut externally_invocable_bits = vec![0u64; n_funcs.div_ceil(64)].into_boxed_slice();
             for fi in 0..n_funcs {
+                if (fi & 1023) == 0 {
+                    check_cancel(cancel)?;
+                }
                 externally_invocable_bits[fi >> 6] |= 1u64 << (fi & 63);
             }
+            check_cancel(cancel)?;
             return Ok(PtaOutcome {
                 graph: self.base.clone(),
                 tables: Rung2Tables {
                     answer_slot,
                     answer_entries: Vec::new(),
-                    env_stack_at: vec![empty_env; self.module.insts.len()],
+                    env_stack_at,
                     env_sites: self.env_sites,
                     singletons,
                     externally_invocable_bits,
@@ -318,6 +351,7 @@ impl<'m> PtaSession<'m> {
                 stats: PtaStats {
                     env_rounds: self.env_rounds,
                     steps_taken: self.steps,
+                    global_0cfa,
                     capped: true,
                     root_sliced,
                     ..PtaStats::default()
@@ -344,8 +378,9 @@ impl<'m> PtaSession<'m> {
             self.steps,
             root_sliced,
             roots_vec.as_deref(),
-            self.config.cancel.as_ref(),
+            cancel,
         )?;
+        check_cancel(cancel)?;
         Ok(PtaOutcome {
             graph,
             tables: Rung2Tables {
@@ -437,5 +472,137 @@ mod tests {
             ans.sites.is_empty(),
             "poisoned session must not expose incomplete partial points-to answers as complete"
         );
+    }
+
+    #[test]
+    fn late_and_pre_cancelled_token_during_session_try_finish_returns_cancelled() {
+        use erek_ir::{Capture, EnvBase, LexEnvKind};
+
+        let mut m = mk_module();
+        let main = add_func_named(&mut m, "main");
+        let child = add_func_named(&mut m, "child");
+        {
+            let cb = m.func(child).unwrap().blocks[0];
+            let rv = emit(
+                &mut m,
+                cb,
+                Op::GetLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            emit_void(&mut m, cb, Op::Return { value: Some(rv) });
+        }
+        {
+            let mb = m.func(main).unwrap().blocks[0];
+            let obj = alloc_object(&mut m, mb);
+            let env = emit(
+                &mut m,
+                mb,
+                Op::NewLexEnv {
+                    parent: EnvBase::Current,
+                    num_vars: 1,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            emit_void(
+                &mut m,
+                mb,
+                Op::PutLexVar {
+                    env: EnvBase::Value(env),
+                    level: 0,
+                    slot: 0,
+                    value: obj,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let cap_sym = m.sym.intern("cap");
+            let _ = emit(
+                &mut m,
+                mb,
+                Op::DefineFunc {
+                    env: EnvBase::Value(env),
+                    body: child,
+                    captures: vec![Capture::new(cap_sym, obj)],
+                    length: 0,
+                },
+            );
+            let mut cur = obj;
+            for _ in 0..1100 {
+                cur = emit(&mut m, mb, Op::Mov { src: cur });
+            }
+            emit_void(&mut m, mb, Op::Return { value: Some(cur) });
+        }
+        for idx in 0..1100 {
+            let f = add_func_named(&mut m, &format!("extra_{idx}"));
+            let eb = m.func(f).unwrap().blocks[0];
+            emit_void(&mut m, eb, Op::Return { value: None });
+        }
+
+        let links = ModuleLinkTable::build(&m);
+        let base = CallGraph::build_with_links(&m, &links);
+
+        // 1. Pre-cancelled token rejected immediately.
+        let pre_tok = CancelToken::new();
+        pre_tok.cancel();
+        assert!(matches!(
+            PtaSession::try_new(
+                &m,
+                &links,
+                &base,
+                &PtaConfig {
+                    cancel: Some(pre_tok),
+                    ..PtaConfig::default()
+                },
+            ),
+            Err(ExecutionError::Cancelled)
+        ));
+
+        // 2. Late cancellation entering `try_finish` on an env-capped session (`engine == None`,
+        //    >1,024 values, instructions, and functions).
+        let env_cap_tok = CancelToken::new();
+        let mut env_capped_sess = PtaSession::try_new(
+            &m,
+            &links,
+            &base,
+            &PtaConfig {
+                step_budget: 0,
+                cancel: Some(env_cap_tok.clone()),
+                ..PtaConfig::default()
+            },
+        )
+        .expect("uncancelled try_new at step_budget=0");
+        assert!(env_capped_sess.engine.is_none());
+        env_capped_sess
+            .try_expand_roots(None)
+            .expect("uncancelled expand_roots");
+        env_cap_tok.cancel();
+        assert!(matches!(
+            env_capped_sess.try_finish(),
+            Err(ExecutionError::Cancelled)
+        ));
+
+        // 3. Late cancellation entering `try_finish` on a converged whole-module session (`engine == Some`).
+        let full_tok = CancelToken::new();
+        let mut full_sess = PtaSession::try_new(
+            &m,
+            &links,
+            &base,
+            &PtaConfig {
+                cancel: Some(full_tok.clone()),
+                ..PtaConfig::default()
+            },
+        )
+        .expect("uncancelled try_new");
+        full_sess
+            .try_expand_roots(Some(&[main]))
+            .expect("uncancelled sliced expand_roots");
+        full_tok.cancel();
+        assert!(matches!(
+            full_sess.try_finish(),
+            Err(ExecutionError::Cancelled)
+        ));
     }
 }
