@@ -24,8 +24,9 @@ fn for_of_fold_positive_and_normalized_test_form() {
     let SNode::While { body, cond, .. } = &mut nodes[1] else {
         unreachable!()
     };
+    let _ = cond.take();
     let test_if = if_node(
-        cond.take().unwrap(),
+        istrue(tm("done", 25)),
         vec![SNode::Break { label: None }],
         vec![],
     );
@@ -124,8 +125,22 @@ fn for_of_match_bail_pins() {
     };
     hdr.push(expr_stmt(ident("extra")));
     assert!(match_for_of(&pre, &wcond, &bbody).is_none());
-    // The while test must be the done temp (wrappers stripped).
+    // The while test must be the `!done` entry / `done` break test (wrappers stripped; #147).
     assert!(match_for_of(&pre, &isfalse(tm("done", 25)), &body).is_some());
+    assert!(match_for_of(&pre, &istrue(tm("done", 25)), &body).is_none());
+    assert!(
+        crate::folds::loops::match_for_of_with_polarity(&pre, &istrue(tm("done", 25)), true, &body)
+            .is_some()
+    );
+    assert!(
+        crate::folds::loops::match_for_of_with_polarity(
+            &pre,
+            &isfalse(tm("done", 25)),
+            true,
+            &body
+        )
+        .is_none()
+    );
     assert!(match_for_of(&pre, &ident("other"), &body).is_none());
     assert!(match_for_of(&pre, &num(1.0), &body).is_none());
     // The pre-loop assigns must wire `next` into the call's phi.
@@ -681,6 +696,7 @@ fn for_await_driver_try_wrapped_binding() {
     otherwise[0] = SNode::Try {
         body: vec![run(vec![
             decl("x", 26, prop(tm("aw", 24), "value")),
+            exc_assign("it2", tm("ip", 21)),
             Leaf::Raw(Stmt::StoreProp {
                 object: tm("bk", 22),
                 name: "items".to_string(),
@@ -691,10 +707,23 @@ fn for_await_driver_try_wrapped_binding() {
         ])],
         catches: vec![catch(
             "ce",
-            vec![run(vec![
-                decl("rr", 55, prop(ident("it2"), "return")),
-                Leaf::Raw(Stmt::Throw(tm("ce", 56))),
-            ])],
+            vec![
+                run(vec![
+                    phi_decl("it2", 54),
+                    decl("rr", 55, prop(tm("it2", 54), "return")),
+                ]),
+                if_node(
+                    cmp(CmpOp::NotEq, tm("rr", 55), Expr::Lit(Lit::Null)),
+                    vec![run(vec![expr_stmt(Expr::Call {
+                        callee: bx(tm("rr", 55)),
+                        this: Some(bx(tm("it2", 54))),
+                        args: vec![],
+                        kind: CallKind::Dynamic,
+                    })])],
+                    vec![],
+                ),
+                run(vec![Leaf::Raw(Stmt::Throw(tm("ce", 56)))]),
+            ],
         )],
         note: None,
         finally: None,
@@ -960,10 +989,20 @@ fn for_of_cleanup_try_binding() {
         body: vec![SNode::Honest("cut".to_string()), binding_run],
         catches: vec![catch(
             "ce",
-            vec![run(vec![
-                decl("rr", 55, prop(tm("it", 10), "return")),
-                Leaf::Raw(Stmt::Throw(tm("ce", 56))),
-            ])],
+            vec![
+                run(vec![decl("rr", 55, prop(tm("it", 10), "return"))]),
+                if_node(
+                    cmp(CmpOp::NotEq, tm("rr", 55), Expr::Lit(Lit::Null)),
+                    vec![run(vec![expr_stmt(Expr::Call {
+                        callee: bx(tm("rr", 55)),
+                        this: Some(bx(tm("it", 10))),
+                        args: vec![],
+                        kind: CallKind::Dynamic,
+                    })])],
+                    vec![],
+                ),
+                run(vec![Leaf::Raw(Stmt::Throw(tm("ce", 56)))]),
+            ],
         )],
         note: None,
         finally: None,
@@ -1133,10 +1172,13 @@ fn rebuild_loop_body_shape_bails() {
         is_await: false,
         is_in: false,
         iter: ident("src"),
+        iter_val: None,
         pre_cut: 0,
         phi_names: vec!["np".to_string()],
         res_name: Some("res".to_string()),
         done_name: Some("done".to_string()),
+        done_flag_seeds: vec![],
+        done_falsy_seeds: vec![],
         extra_internals: vec!["it".to_string(), "next".to_string()],
         hoisted: vec![],
     };
@@ -1185,10 +1227,13 @@ fn rebuild_loop_body_shape_bails() {
         is_await: false,
         is_in: true,
         iter: ident("src"),
+        iter_val: None,
         pre_cut: 0,
         phi_names: vec!["ip".to_string()],
         res_name: None,
         done_name: None,
+        done_flag_seeds: vec![],
+        done_falsy_seeds: vec![],
         extra_internals: vec!["ip".to_string()],
         hoisted: vec![],
     };
@@ -1259,4 +1304,1460 @@ fn single_pass_residual_pins() {
     let mut nodes = single_pass_for_in_site(cmp(CmpOp::Eq, tm("k", 31), undef()));
     nodes.insert(1, SNode::Honest("dissolved".to_string()));
     assert!(match_single_pass_for_in(&nodes, 2).is_some());
+}
+
+#[test]
+fn hermes_for_of_declines_early_break_with_post_tail_and_preserves_foreign_iter_close_try() {
+    let mk_hermes_for_of = |exit_arm: Vec<SNode>, extra_body: Vec<SNode>| -> Vec<SNode> {
+        let mut iter_arm = extra_body;
+        iter_arm.push(run(vec![
+            expr_stmt(call1(ident("work"), tm("val_p", 30))),
+            phi_assign("it_p", tm("next_it", 31)),
+        ]));
+        iter_arm.push(SNode::Continue {
+            label: Some("L$0".to_string()),
+        });
+        vec![
+            run(vec![
+                decl(
+                    "it",
+                    10,
+                    Expr::Iter {
+                        op: IterOp::GetIterator,
+                        obj: bx(ident("src")),
+                        status: NodeStatus::Plumbing,
+                    },
+                ),
+                phi_assign("it_p", tm("it", 10)),
+            ]),
+            SNode::While {
+                label: Some("L$0".to_string()),
+                cond: None,
+                body: vec![
+                    run(vec![
+                        phi_decl("it_p", 20),
+                        decl("nxt", 21, prop(tm("it_p", 20), "next")),
+                        decl(
+                            "res",
+                            22,
+                            Expr::Call {
+                                callee: bx(tm("nxt", 21)),
+                                this: Some(bx(tm("it_p", 20))),
+                                args: vec![],
+                                kind: CallKind::Dynamic,
+                            },
+                        ),
+                        decl("done", 23, prop(tm("res", 22), "done")),
+                    ]),
+                    if_node(
+                        tm("done", 23),
+                        vec![run(vec![
+                            phi_assign("val_p", undef()),
+                            phi_assign("next_it", undef()),
+                        ])],
+                        vec![run(vec![
+                            phi_assign("val_p", prop(tm("res", 22), "value")),
+                            phi_assign("next_it", tm("it_p", 20)),
+                        ])],
+                    ),
+                    run(vec![phi_decl("val_p", 30), phi_decl("next_it", 31)]),
+                    if_node(
+                        cmp(CmpOp::StrictEq, tm("next_it", 31), undef()),
+                        exit_arm,
+                        iter_arm,
+                    ),
+                ],
+            },
+        ]
+    };
+
+    // When `exit_arm` carries a non-empty `post_tail` (`afterLoop()`), a free
+    // `break L$0;` inside `iter_arm` MUST decline the fold so an early `break` never
+    // falsely executes `afterLoop()`.
+    let early_break = vec![if_node(
+        ident("stop"),
+        vec![SNode::Break {
+            label: Some("L$0".to_string()),
+        }],
+        vec![],
+    )];
+    let mut with_post_tail_and_break = mk_hermes_for_of(
+        vec![
+            run(vec![expr_stmt(call0(ident("afterLoop")))]),
+            SNode::Break {
+                label: Some("L$0".to_string()),
+            },
+        ],
+        early_break.clone(),
+    );
+    let mut stats_declined = FoldStats::default();
+    fold(&mut with_post_tail_and_break, &mut stats_declined);
+    assert_eq!(
+        stats_declined.for_of, 0,
+        "Hermes for..of with early loop break and non-empty post_tail must decline: {with_post_tail_and_break:?}"
+    );
+
+    // When `post_tail` is empty (only `break L$0;`), the same early `break` folds cleanly!
+    let mut empty_post_tail_with_break = mk_hermes_for_of(
+        vec![SNode::Break {
+            label: Some("L$0".to_string()),
+        }],
+        early_break,
+    );
+    let mut stats_ok = FoldStats::default();
+    fold(&mut empty_post_tail_with_break, &mut stats_ok);
+    assert_eq!(stats_ok.for_of, 1);
+
+    // Explicit `PropName("call")` (`nxt.call(it_p)`) in the `for-of` header MUST NOT fold!
+    let mut explicit_dot_call_hdr = mk_hermes_for_of(
+        vec![SNode::Break {
+            label: Some("L$0".to_string()),
+        }],
+        vec![],
+    );
+    if let SNode::While { body, .. } = &mut explicit_dot_call_hdr[1]
+        && let SNode::Stmts(hdr_ls) = &mut body[0]
+    {
+        hdr_ls[2] = decl(
+            "res",
+            22,
+            Expr::Call {
+                callee: bx(prop(tm("nxt", 21), "call")),
+                this: Some(bx(tm("nxt", 21))),
+                args: vec![tm("it_p", 20)],
+                kind: CallKind::Dynamic,
+            },
+        );
+    }
+    let mut dot_call_hdr_stats = FoldStats::default();
+    fold(&mut explicit_dot_call_hdr, &mut dot_call_hdr_stats);
+    assert_eq!(
+        dot_call_hdr_stats.for_of, 0,
+        "explicit `PropName(\"call\")` on `nxt.call(it_p)` in for-of header must NOT fold"
+    );
+
+    // Both dynamic `.abc` `for..of` and Hermes `for..of` MUST preserve an inner
+    // user `try { ... } catch (e) { other_it.return(); throw e; }` closing a DIFFERENT
+    // iterator `other_it` (only THIS loop's iterator cleanup may dissolve).
+    let mk_foreign_close_try = |body_expr: Expr| -> SNode {
+        SNode::Try {
+            body: vec![run(vec![expr_stmt(body_expr)])],
+            catches: vec![catch(
+                "ce",
+                vec![run(vec![
+                    decl("rm", 77, prop(ident("other_it"), "return")),
+                    expr_stmt(Expr::Call {
+                        callee: bx(tm("rm", 77)),
+                        this: Some(bx(ident("other_it"))),
+                        args: vec![],
+                        kind: CallKind::Dynamic,
+                    }),
+                    Leaf::Raw(Stmt::Throw(tm("ce", 78))),
+                ])],
+            )],
+            note: None,
+            finally: None,
+        }
+    };
+
+    let mut abc_foreign = for_of_site();
+    {
+        let SNode::While { body, .. } = &mut abc_foreign[1] else {
+            unreachable!()
+        };
+        body[1] = run(vec![decl("v", 26, prop(tm("res", 23), "value"))]);
+        body.insert(2, mk_foreign_close_try(call1(ident("print"), tm("v", 26))));
+    }
+    let mut stats_abc = FoldStats::default();
+    fold(&mut abc_foreign, &mut stats_abc);
+    assert_eq!(stats_abc.for_of, 1);
+    let SNode::ForOf {
+        body: abc_for_body, ..
+    } = &abc_foreign[0]
+    else {
+        panic!("expected ForOf: {abc_foreign:?}");
+    };
+    assert!(
+        abc_for_body.iter().any(|n| matches!(n, SNode::Try { .. })),
+        "dynamic .abc for..of must preserve inner Try closing foreign iterator other_it: {abc_for_body:?}"
+    );
+
+    let mut hbc_foreign = mk_hermes_for_of(
+        vec![SNode::Break {
+            label: Some("L$0".to_string()),
+        }],
+        vec![mk_foreign_close_try(call0(ident("guarded_step")))],
+    );
+    let mut stats_hbc = FoldStats::default();
+    fold(&mut hbc_foreign, &mut stats_hbc);
+    assert_eq!(stats_hbc.for_of, 1);
+    let SNode::ForOf {
+        body: hbc_for_body, ..
+    } = &hbc_foreign[0]
+    else {
+        panic!("expected ForOf: {hbc_foreign:?}");
+    };
+    assert!(
+        hbc_for_body.iter().any(|n| matches!(n, SNode::Try { .. })),
+        "Hermes for..of must preserve inner Try closing foreign iterator other_it: {hbc_for_body:?}"
+    );
+}
+
+#[test]
+fn for_of_and_for_await_preserve_try_with_user_finally() {
+    // An `SNode::Try` inside `for..of` or `for await..of` that carries (#147)
+    // `finally: Some(_)` MUST NEVER be unwrapped as an `IteratorClose` wrapper
+    // (dropping the user `finally` body)!
+    let mut nodes_sync = for_of_site();
+    {
+        let SNode::While { body, .. } = &mut nodes_sync[1] else {
+            unreachable!()
+        };
+        let binding_run = body[1].clone();
+        body[1] = SNode::Try {
+            body: vec![binding_run],
+            catches: vec![catch(
+                "ce",
+                vec![run(vec![
+                    decl("rr", 55, prop(tm("it", 10), "return")),
+                    expr_stmt(Expr::Call {
+                        callee: bx(tm("rr", 55)),
+                        this: Some(bx(tm("it", 10))),
+                        args: vec![],
+                        kind: CallKind::Dynamic,
+                    }),
+                    Leaf::Raw(Stmt::Throw(tm("ce", 56))),
+                ])],
+            )],
+            note: None,
+            finally: Some(vec![run(vec![expr_stmt(call0(ident(
+                "user_sync_finally",
+            )))])]),
+        };
+    }
+    let mut stats_sync = FoldStats::default();
+    fold(&mut nodes_sync, &mut stats_sync);
+    let mut saw_sync_finally = false;
+    walk_leaves(&nodes_sync, &mut |l| {
+        if leaf_uses_name(l, "user_sync_finally") {
+            saw_sync_finally = true;
+        }
+    });
+    assert!(
+        saw_sync_finally,
+        "for..of must never delete user finally when unwrapping IteratorClose Try: {nodes_sync:?}"
+    );
+
+    // Also test non-binding body `Try` with `finally: Some(_)` inside a folded `for..of`:
+    let mut nodes_sync_inner = for_of_site();
+    {
+        let SNode::While { body, .. } = &mut nodes_sync_inner[1] else {
+            unreachable!()
+        };
+        body[1] = run(vec![decl("v", 26, prop(tm("res", 23), "value"))]);
+        body.insert(
+            2,
+            SNode::Try {
+                body: vec![run(vec![expr_stmt(call1(ident("print"), tm("v", 26)))])],
+                catches: vec![catch(
+                    "ce",
+                    vec![run(vec![
+                        decl("rr", 55, prop(tm("it", 10), "return")),
+                        expr_stmt(Expr::Call {
+                            callee: bx(tm("rr", 55)),
+                            this: Some(bx(tm("it", 10))),
+                            args: vec![],
+                            kind: CallKind::Dynamic,
+                        }),
+                        Leaf::Raw(Stmt::Throw(tm("ce", 56))),
+                    ])],
+                )],
+                note: None,
+                finally: Some(vec![run(vec![expr_stmt(call0(ident(
+                    "inner_user_finally",
+                )))])]),
+            },
+        );
+    }
+    let mut stats_inner = FoldStats::default();
+    fold(&mut nodes_sync_inner, &mut stats_inner);
+    assert_eq!(
+        stats_inner.for_of, 0,
+        "Try with finally: Some(_) referencing `it` must NOT be dissolved as IteratorClose"
+    );
+    let mut saw_inner_finally = false;
+    walk_leaves(&nodes_sync_inner, &mut |l| {
+        if leaf_uses_name(l, "inner_user_finally") {
+            saw_inner_finally = true;
+        }
+    });
+    assert!(
+        saw_inner_finally,
+        "for..of must preserve inner Try with user finally: {nodes_sync_inner:?}"
+    );
+
+    // And when an inner `Try` inside `for..of` has `finally: Some(_)` without referencing `it`,
+    // `for..of` folds cleanly while preserving the inner `Try` and its `finally`!
+    let mut nodes_sync_user_fin = for_of_site();
+    {
+        let SNode::While { body, .. } = &mut nodes_sync_user_fin[1] else {
+            unreachable!()
+        };
+        body[1] = run(vec![decl("v", 26, prop(tm("res", 23), "value"))]);
+        body.insert(
+            2,
+            SNode::Try {
+                body: vec![run(vec![expr_stmt(call1(ident("print"), tm("v", 26)))])],
+                catches: Vec::new(),
+                note: None,
+                finally: Some(vec![run(vec![expr_stmt(call0(ident(
+                    "preserved_body_finally",
+                )))])]),
+            },
+        );
+    }
+    let mut stats_user_fin = FoldStats::default();
+    fold(&mut nodes_sync_user_fin, &mut stats_user_fin);
+    assert_eq!(stats_user_fin.for_of, 1);
+    let mut saw_body_fin = false;
+    walk_leaves(&nodes_sync_user_fin, &mut |l| {
+        if leaf_uses_name(l, "preserved_body_finally") {
+            saw_body_fin = true;
+        }
+    });
+    assert!(
+        saw_body_fin,
+        "folded for..of body must preserve inner Try/finally: {nodes_sync_user_fin:?}"
+    );
+
+    // `for await..of` with `finally: Some(_)` on the binding `Try`:
+    let mut nodes_async = driver_shape();
+    {
+        let body = driver_body(&mut nodes_async);
+        let SNode::If { otherwise, .. } = &mut body[3] else {
+            unreachable!()
+        };
+        otherwise[0] = SNode::Try {
+            body: vec![run(vec![
+                decl("x", 26, prop(tm("aw", 24), "value")),
+                exc_assign("it2", tm("ip", 21)),
+                Leaf::Raw(Stmt::StoreProp {
+                    object: tm("bk", 22),
+                    name: "items".to_string(),
+                    dot_legal: true,
+                    value: tm("x", 26),
+                    own: false,
+                }),
+            ])],
+            catches: vec![catch(
+                "ce",
+                vec![run(vec![
+                    phi_decl("it2", 54),
+                    decl("rr", 55, prop(tm("it2", 54), "return")),
+                    expr_stmt(Expr::Call {
+                        callee: bx(tm("rr", 55)),
+                        this: Some(bx(tm("it2", 54))),
+                        args: vec![],
+                        kind: CallKind::Dynamic,
+                    }),
+                    Leaf::Raw(Stmt::Throw(tm("ce", 56))),
+                ])],
+            )],
+            note: None,
+            finally: Some(vec![run(vec![expr_stmt(call0(ident(
+                "user_async_finally",
+            )))])]),
+        };
+    }
+    assert!(
+        match_for_await_driver(&nodes_async, 1).is_none(),
+        "for await..of matcher must refuse to treat a Try with finally: Some(_) as pure IteratorClose"
+    );
+    let mut stats_async = FoldStats::default();
+    fold(&mut nodes_async, &mut stats_async);
+    let mut saw_async_finally = false;
+    walk_leaves(&nodes_async, &mut |l| {
+        if leaf_uses_name(l, "user_async_finally") {
+            saw_async_finally = true;
+        }
+    });
+    assert!(
+        saw_async_finally,
+        "for await..of must preserve user finally: {nodes_async:?}"
+    );
+}
+
+#[test]
+fn for_of_rejects_inverted_polarity_and_separates_falsy_done_from_exact_false_flags() {
+    // 1. Inverted `while (done)` and `while (true) { hdr; if (!done) break; ... }` MUST NOT fold (#147).
+    let mut inv_while = for_of_site();
+    if let SNode::While { cond, .. } = &mut inv_while[1] {
+        *cond = Some(istrue(tm("done", 25)));
+    }
+    let mut inv_stats = FoldStats::default();
+    fold(&mut inv_while, &mut inv_stats);
+    assert_eq!(
+        inv_stats.for_of, 0,
+        "inverted `while (done)` must never fold to `for..of` (#147)"
+    );
+
+    let mut inv_break = for_of_site();
+    if let SNode::While { body, cond, .. } = &mut inv_break[1] {
+        let _ = cond.take();
+        body.insert(
+            1,
+            if_node(
+                isfalse(tm("done", 25)),
+                vec![SNode::Break { label: None }],
+                vec![],
+            ),
+        );
+    }
+    let mut inv_break_stats = FoldStats::default();
+    fold(&mut inv_break, &mut inv_break_stats);
+    assert_eq!(
+        inv_break_stats.for_of, 0,
+        "inverted `if (!done) break;` must never fold to `for..of` (#147)"
+    );
+
+    // 2. Inside a valid `while (!done)` loop, `done = res.done` is `FalsyUnknown`:
+    //    `if (r != null && !done) r.call(it)` folds (`!FalsyUnknown == Bool(true)`), whereas
+    //    `if (r != null && done === false) r.call(it)` MUST NOT unwrap (`FalsyUnknown === false` is `Unknown`,
+    //    since `{ value: 1 }` has `done === undefined`)!
+    let mk_for_of_with_close_guard = |extra_guard: Expr| -> Vec<SNode> {
+        let mut nodes = for_of_site();
+        let SNode::While { body, .. } = &mut nodes[1] else {
+            unreachable!()
+        };
+        let binding_run = body[1].clone();
+        body[1] = SNode::Try {
+            body: vec![binding_run],
+            catches: vec![catch(
+                "ce",
+                vec![
+                    run(vec![decl("rr", 55, prop(tm("it", 10), "return"))]),
+                    if_node(
+                        Expr::Logical {
+                            op: crate::sugar::LogicalOp::And,
+                            left: bx(cmp(CmpOp::NotEq, tm("rr", 55), Expr::Lit(Lit::Null))),
+                            right: bx(extra_guard),
+                        },
+                        vec![run(vec![expr_stmt(Expr::Call {
+                            callee: bx(tm("rr", 55)),
+                            this: Some(bx(tm("it", 10))),
+                            args: vec![],
+                            kind: CallKind::Dynamic,
+                        })])],
+                        vec![],
+                    ),
+                    run(vec![Leaf::Raw(Stmt::Throw(tm("ce", 56)))]),
+                ],
+            )],
+            note: None,
+            finally: None,
+        };
+        nodes
+    };
+
+    let mut ok_not_done = mk_for_of_with_close_guard(isfalse(tm("done", 25)));
+    let mut ok_stats = FoldStats::default();
+    fold(&mut ok_not_done, &mut ok_stats);
+    assert_eq!(
+        ok_stats.for_of, 1,
+        "`!done` guard on falsy `done` must unwrap cleanup try and fold `for..of` (#147)"
+    );
+
+    let mut bad_strict_eq_done =
+        mk_for_of_with_close_guard(cmp(CmpOp::StrictEq, tm("done", 25), boolean(false)));
+    let mut bad_stats = FoldStats::default();
+    fold(&mut bad_strict_eq_done, &mut bad_stats);
+    assert_eq!(
+        bad_stats.for_of, 0,
+        "`done === false` on truthiness-derived `res.done` must NOT unwrap cleanup try (#147)"
+    );
+}
+
+#[test]
+fn for_of_and_for_await_reject_detached_return_call_unrelated_await_and_surviving_res_uses() {
+    let mk_bound_ret_call = |fn_name: &str, fn_vid: u32, recv: Expr| -> Expr {
+        Expr::Call {
+            callee: bx(tm(fn_name, fn_vid)),
+            this: Some(bx(recv)),
+            args: vec![],
+            kind: CallKind::Dynamic,
+        }
+    };
+
+    // 0. Explicit `.call` property lookup `rr.call(it)` (`PropName { object: rr, name: "call" }`)
+    //    inside `for..of` MUST NOT unwrap the cleanup try (observable `.call` lookup on
+    //    non-callable `{ call() { sideEffect() } }`).
+    let mut explicit_dot_call_for_of = for_of_site();
+    {
+        let SNode::While { body, .. } = &mut explicit_dot_call_for_of[1] else {
+            unreachable!()
+        };
+        let binding_run = body[1].clone();
+        body[1] = SNode::Try {
+            body: vec![binding_run],
+            catches: vec![catch(
+                "ce",
+                vec![
+                    run(vec![decl("rr", 55, prop(tm("it", 10), "return"))]),
+                    if_node(
+                        cmp(CmpOp::NotEq, tm("rr", 55), Expr::Lit(Lit::Null)),
+                        vec![run(vec![expr_stmt(Expr::Call {
+                            callee: bx(prop(tm("rr", 55), "call")),
+                            this: Some(bx(tm("rr", 55))),
+                            args: vec![tm("it", 10)],
+                            kind: CallKind::Dynamic,
+                        })])],
+                        vec![],
+                    ),
+                    run(vec![Leaf::Raw(Stmt::Throw(tm("ce", 56)))]),
+                ],
+            )],
+            note: None,
+            finally: None,
+        };
+    }
+    let mut dot_call_stats = FoldStats::default();
+    fold(&mut explicit_dot_call_for_of, &mut dot_call_stats);
+    assert_eq!(
+        dot_call_stats.for_of, 0,
+        "explicit `PropName(\"call\")` property lookup on `rr` must NOT fold as IteratorClose"
+    );
+
+    // 1. Detached `const rr = it.return; if (rr != null) rr(); throw ce;` (`this: None`)
+    //    inside `for..of` MUST NOT unwrap the cleanup try (#147).
+    let mut detached_for_of = for_of_site();
+    {
+        let SNode::While { body, .. } = &mut detached_for_of[1] else {
+            unreachable!()
+        };
+        let binding_run = body[1].clone();
+        body[1] = SNode::Try {
+            body: vec![binding_run],
+            catches: vec![catch(
+                "ce",
+                vec![
+                    run(vec![decl("rr", 55, prop(tm("it", 10), "return"))]),
+                    if_node(
+                        cmp(CmpOp::NotEq, tm("rr", 55), Expr::Lit(Lit::Null)),
+                        vec![run(vec![expr_stmt(call0(tm("rr", 55)))])],
+                        vec![],
+                    ),
+                    run(vec![Leaf::Raw(Stmt::Throw(tm("ce", 56)))]),
+                ],
+            )],
+            note: None,
+            finally: None,
+        };
+    }
+    let mut detached_stats = FoldStats::default();
+    fold(&mut detached_for_of, &mut detached_stats);
+    assert_eq!(
+        detached_stats.for_of, 0,
+        "detached `rr()` (`this: None`) binds `this` to undefined and must NOT fold IteratorClose (#147)"
+    );
+
+    // 2. `await rr.call(it)` inside SYNC `for..of` cleanup MUST be rejected,
+    //    whereas `await rr.call(it)` inside `for await..of` cleanup MUST succeed (#147),
+    //    and `await unrelated` alongside `rr.call(it)` inside `for await..of` MUST be rejected!
+    let mk_for_of_with_await_cleanup = |async_iter: bool, extra_await_other: bool| -> Vec<SNode> {
+        let mut nodes = for_of_site();
+        if async_iter {
+            let SNode::Stmts(pre) = &mut nodes[0] else {
+                unreachable!()
+            };
+            pre[0] = decl(
+                "it",
+                10,
+                Expr::Iter {
+                    op: IterOp::GetAsyncIterator,
+                    obj: bx(ident("src")),
+                    status: NodeStatus::Plumbing,
+                },
+            );
+        }
+        let SNode::While { body, .. } = &mut nodes[1] else {
+            unreachable!()
+        };
+        let binding_run = body[1].clone();
+        let mut call_leaves = vec![expr_stmt(Expr::Await {
+            value: bx(mk_bound_ret_call("rr", 55, tm("it", 10))),
+            uncaught: true,
+        })];
+        if extra_await_other {
+            call_leaves[0] = expr_stmt(mk_bound_ret_call("rr", 55, tm("it", 10)));
+            call_leaves.push(expr_stmt(Expr::Await {
+                value: bx(tm("unrelated_promise", 901)),
+                uncaught: true,
+            }));
+        }
+        body[1] = SNode::Try {
+            body: vec![binding_run],
+            catches: vec![catch(
+                "ce",
+                vec![
+                    run(vec![decl("rr", 55, prop(tm("it", 10), "return"))]),
+                    if_node(
+                        cmp(CmpOp::NotEq, tm("rr", 55), Expr::Lit(Lit::Null)),
+                        vec![run(call_leaves)],
+                        vec![],
+                    ),
+                    run(vec![Leaf::Raw(Stmt::Throw(tm("ce", 56)))]),
+                ],
+            )],
+            note: None,
+            finally: None,
+        };
+        nodes
+    };
+
+    let mut sync_with_await = mk_for_of_with_await_cleanup(false, false);
+    let mut sync_await_stats = FoldStats::default();
+    fold(&mut sync_with_await, &mut sync_await_stats);
+    assert_eq!(
+        sync_await_stats.for_of, 0,
+        "`await rr.call(it)` inside sync `for..of` cleanup must be rejected (#147)"
+    );
+
+    let mut async_valid_await = mk_for_of_with_await_cleanup(true, false);
+    let mut async_ok_stats = FoldStats::default();
+    fold(&mut async_valid_await, &mut async_ok_stats);
+    assert_eq!(
+        async_ok_stats.for_await_of, 1,
+        "valid `await rr.call(it)` inside `for await..of` cleanup must fold (#147)"
+    );
+
+    let mut async_unrelated_await = mk_for_of_with_await_cleanup(true, true);
+    let mut async_bad_stats = FoldStats::default();
+    fold(&mut async_unrelated_await, &mut async_bad_stats);
+    assert_eq!(
+        async_bad_stats.for_await_of, 0,
+        "`await unrelated_promise` inside `for await..of` cleanup must be rejected (#147)"
+    );
+
+    // Also test `match_for_await_driver` (`for_await.rs`) with valid `await rr.call(it2)` vs `await other`:
+    let mk_driver_with_close = |close_leaves: Vec<Leaf>| -> Vec<SNode> {
+        let mut nodes = driver_shape();
+        let body = driver_body(&mut nodes);
+        let SNode::If { otherwise, .. } = &mut body[3] else {
+            unreachable!()
+        };
+        otherwise[0] = SNode::Try {
+            body: vec![run(vec![
+                decl("x", 26, prop(tm("aw", 24), "value")),
+                exc_assign("it2", tm("ip", 21)),
+                Leaf::Raw(Stmt::StoreProp {
+                    object: tm("bk", 22),
+                    name: "items".to_string(),
+                    dot_legal: true,
+                    value: tm("x", 26),
+                    own: false,
+                }),
+            ])],
+            catches: vec![catch(
+                "ce",
+                vec![
+                    run(vec![
+                        phi_decl("it2", 54),
+                        decl("rr", 55, prop(tm("it2", 54), "return")),
+                    ]),
+                    if_node(
+                        cmp(CmpOp::NotEq, tm("rr", 55), Expr::Lit(Lit::Null)),
+                        vec![run(close_leaves)],
+                        vec![],
+                    ),
+                    run(vec![Leaf::Raw(Stmt::Throw(tm("ce", 56)))]),
+                ],
+            )],
+            note: None,
+            finally: None,
+        };
+        nodes
+    };
+    let driver_valid_two_step_await = mk_driver_with_close(vec![
+        decl("close_res", 57, mk_bound_ret_call("rr", 55, tm("it2", 54))),
+        decl(
+            "close_aw",
+            58,
+            Expr::Await {
+                value: bx(tm("close_res", 57)),
+                uncaught: true,
+            },
+        ),
+        Leaf::Raw(Stmt::ThrowIfNotObject {
+            value: tm("close_aw", 58),
+            loc: None,
+        }),
+    ]);
+    assert!(
+        match_for_await_driver(&driver_valid_two_step_await, 1).is_some(),
+        "valid two-step `const close_res = rr.call(it2); const close_aw = await close_res;` must fold (#147)"
+    );
+    let driver_bad_other_await = mk_driver_with_close(vec![
+        expr_stmt(mk_bound_ret_call("rr", 55, tm("it2", 54))),
+        expr_stmt(Expr::Await {
+            value: bx(tm("unrelated_p", 902)),
+            uncaught: true,
+        }),
+    ]);
+    assert!(
+        match_for_await_driver(&driver_bad_other_await, 1).is_none(),
+        "`await unrelated_p` inside `for_await` driver cleanup must bail (#147)"
+    );
+
+    // 3. Surviving `res` (`res_name`) reference inside `for..of` body (`const v = res.value; consume(res);`)
+    //    AND after `for..of` loop (`consume(res)` / `consume(np)` in `nodes[i + 1..]`) MUST bail (#147)!
+    let mut body_uses_res = for_of_site();
+    {
+        let SNode::While { body, .. } = &mut body_uses_res[1] else {
+            unreachable!()
+        };
+        let SNode::Stmts(leaves) = &mut body[1] else {
+            unreachable!()
+        };
+        leaves.push(expr_stmt(call1(ident("consume"), tm("res", 23))));
+    }
+    let mut body_res_stats = FoldStats::default();
+    fold(&mut body_uses_res, &mut body_res_stats);
+    assert_eq!(
+        body_res_stats.for_of, 0,
+        "surviving `consume(res)` inside `for..of` body must veto folding (#147)"
+    );
+
+    let mut post_loop_uses_res = for_of_site();
+    post_loop_uses_res.push(run(vec![expr_stmt(call1(ident("consume"), tm("res", 23)))]));
+    let mut post_res_stats = FoldStats::default();
+    fold(&mut post_loop_uses_res, &mut post_res_stats);
+    assert_eq!(
+        post_res_stats.for_of, 0,
+        "post-loop `consume(res)` must veto `for..of` folding (#147)"
+    );
+
+    let mut post_loop_uses_np = for_of_site();
+    post_loop_uses_np.push(run(vec![expr_stmt(call1(ident("consume"), tm("np", 20)))]));
+    let mut post_np_stats = FoldStats::default();
+    fold(&mut post_loop_uses_np, &mut post_np_stats);
+    assert_eq!(
+        post_np_stats.for_of, 0,
+        "post-loop `consume(np)` header-phi read must veto `for..of` folding (#147)"
+    );
+}
+
+#[test]
+fn iterator_close_rejects_zero_call_uninitialized_nested_catch_and_outer_phi_assign() {
+    let mk_bound_ret_call = |fn_name: &str, fn_vid: u32, recv: Expr| -> Expr {
+        Expr::Call {
+            callee: bx(tm(fn_name, fn_vid)),
+            this: Some(bx(recv)),
+            args: vec![],
+            kind: CallKind::Dynamic,
+        }
+    };
+
+    // 1. Nested `catch (e_in) { var p; if (c) p = ce; throw p; }` (0 close calls in
+    //    nested catch, uninitialized `p` on `!c` path) MUST be rejected (`req_mask != 0`),
+    //    nested `catch (e_in) { throw e_in; }` propagating the inner `.return()` exception
+    //    instead of outer `ce` MUST be rejected (ECMA-262 §7.4.6 step 6), whereas definite
+    //    assignment of outer `ce` on all branches succeeds (#147).
+    let mk_nested_catch_close = |assign_both_arms: bool, throw_inner: bool| -> Vec<SNode> {
+        let mut nodes = for_of_site();
+        let SNode::While { body, .. } = &mut nodes[1] else {
+            unreachable!()
+        };
+        let binding_run = body[1].clone();
+        let src_err = if throw_inner {
+            ident("e_in")
+        } else {
+            tm("ce", 56)
+        };
+        let else_arm = if assign_both_arms {
+            vec![run(vec![phi_assign("p_in", src_err.clone())])]
+        } else {
+            vec![]
+        };
+        let nested_catch_body = vec![
+            run(vec![
+                Leaf::Raw(Stmt::CatchBind {
+                    name: "e_in".to_string(),
+                }),
+                phi_decl("p_in", 88),
+            ]),
+            if_node(
+                tm("c", 95),
+                vec![run(vec![phi_assign("p_in", src_err)])],
+                else_arm,
+            ),
+            run(vec![Leaf::Raw(Stmt::Throw(tm("p_in", 88)))]),
+        ];
+        body[1] = SNode::Try {
+            body: vec![binding_run],
+            catches: vec![catch(
+                "ce",
+                vec![
+                    run(vec![decl("rr", 55, prop(tm("it", 10), "return"))]),
+                    if_node(
+                        cmp(CmpOp::NotEq, tm("rr", 55), Expr::Lit(Lit::Null)),
+                        vec![SNode::Try {
+                            body: vec![run(vec![expr_stmt(mk_bound_ret_call(
+                                "rr",
+                                55,
+                                tm("it", 10),
+                            ))])],
+                            catches: vec![catch("e_in", nested_catch_body)],
+                            note: None,
+                            finally: None,
+                        }],
+                        vec![],
+                    ),
+                    run(vec![Leaf::Raw(Stmt::Throw(tm("ce", 56)))]),
+                ],
+            )],
+            note: None,
+            finally: None,
+        };
+        nodes
+    };
+
+    let mut bad_nested = mk_nested_catch_close(false, false);
+    let mut bad_nested_stats = FoldStats::default();
+    fold(&mut bad_nested, &mut bad_nested_stats);
+    assert_eq!(
+        bad_nested_stats.for_of, 0,
+        "0-call nested catch with uninitialized rethrow alias `p_in` path must be rejected (#147)"
+    );
+
+    let mut bad_nested_inner_err = mk_nested_catch_close(true, true);
+    let mut bad_nested_inner_stats = FoldStats::default();
+    fold(&mut bad_nested_inner_err, &mut bad_nested_inner_stats);
+    assert_eq!(
+        bad_nested_inner_stats.for_of, 0,
+        "nested catch propagating inner `.return()` exception `e_in` instead of outer `ce` must be rejected (#147)"
+    );
+
+    let mut ok_nested = mk_nested_catch_close(true, false);
+    let mut ok_nested_stats = FoldStats::default();
+    fold(&mut ok_nested, &mut ok_nested_stats);
+    assert_eq!(
+        ok_nested_stats.for_of, 1,
+        "0-call nested catch with definitely-assigned outer rethrow alias `p_in` must fold (#147)"
+    );
+
+    // 2. Outer `PhiAssign`: `outer_p` has its `PhiDecl` OUTSIDE the cleanup catch region,
+    //    and inside the cleanup catch `if (q) outer_p = false; if (!outer_p && rr != null) rr.call(it);`
+    //    MUST be rejected (ignoring external entry value of `outer_p` is unsound, #147).
+    let mut outer_phi_nodes = for_of_site();
+    {
+        let SNode::Stmts(pre) = &mut outer_phi_nodes[0] else {
+            unreachable!()
+        };
+        pre.insert(0, phi_assign("outer_p", boolean(true)));
+        pre.insert(0, phi_decl("outer_p", 77));
+        let SNode::While { body, .. } = &mut outer_phi_nodes[1] else {
+            unreachable!()
+        };
+        let binding_run = body[1].clone();
+        body[1] = SNode::Try {
+            body: vec![binding_run],
+            catches: vec![catch(
+                "ce",
+                vec![
+                    if_node(
+                        tm("q", 96),
+                        vec![run(vec![phi_assign("outer_p", boolean(false))])],
+                        vec![],
+                    ),
+                    run(vec![decl("rr", 55, prop(tm("it", 10), "return"))]),
+                    if_node(
+                        isfalse(tm("outer_p", 77)),
+                        vec![if_node(
+                            cmp(CmpOp::NotEq, tm("rr", 55), Expr::Lit(Lit::Null)),
+                            vec![run(vec![expr_stmt(mk_bound_ret_call(
+                                "rr",
+                                55,
+                                tm("it", 10),
+                            ))])],
+                            vec![],
+                        )],
+                        vec![],
+                    ),
+                    run(vec![Leaf::Raw(Stmt::Throw(tm("ce", 56)))]),
+                ],
+            )],
+            note: None,
+            finally: None,
+        };
+    }
+    let mut outer_phi_stats = FoldStats::default();
+    fold(&mut outer_phi_nodes, &mut outer_phi_stats);
+    assert_eq!(
+        outer_phi_stats.for_of, 0,
+        "conditional `PhiAssign` to outer `outer_p` inside cleanup catch must NOT fold as constant false (#147)"
+    );
+}
+
+#[test]
+fn for_await_cleanup_rejects_mixed_or_nullish_branch_return_res_await_and_accepts_guarded() {
+    let mk_bound_ret_call = |fn_name: &str, fn_vid: u32, recv: Expr| -> Expr {
+        Expr::Call {
+            callee: bx(tm(fn_name, fn_vid)),
+            this: Some(bx(recv)),
+            args: vec![],
+            kind: CallKind::Dynamic,
+        }
+    };
+
+    let mk_for_await_with_catch_body = |catch_body: Vec<SNode>| -> Vec<SNode> {
+        let mut nodes = for_of_site();
+        {
+            let SNode::Stmts(pre) = &mut nodes[0] else {
+                unreachable!()
+            };
+            pre[0] = decl(
+                "it",
+                10,
+                Expr::Iter {
+                    op: IterOp::GetAsyncIterator,
+                    obj: bx(ident("src")),
+                    status: NodeStatus::Plumbing,
+                },
+            );
+        }
+        let SNode::While { body, .. } = &mut nodes[1] else {
+            unreachable!()
+        };
+        let binding_run = body[1].clone();
+        body[1] = SNode::Try {
+            body: vec![binding_run],
+            catches: vec![catch("ce", catch_body)],
+            note: None,
+            finally: None,
+        };
+        nodes
+    };
+
+    // 1. Mixed-result `if (rr != null) p = rr.call(it); else p = unrelated; await p;` -> REJECTED!
+    let mut mixed_res = mk_for_await_with_catch_body(vec![
+        run(vec![
+            decl("rr", 55, prop(tm("it", 10), "return")),
+            phi_decl("p", 57),
+        ]),
+        if_node(
+            cmp(CmpOp::NotEq, tm("rr", 55), Expr::Lit(Lit::Null)),
+            vec![run(vec![phi_assign(
+                "p",
+                mk_bound_ret_call("rr", 55, tm("it", 10)),
+            )])],
+            vec![run(vec![phi_assign("p", tm("unrelated", 900))])],
+        ),
+        run(vec![
+            expr_stmt(Expr::Await {
+                value: bx(tm("p", 57)),
+                uncaught: true,
+            }),
+            Leaf::Raw(Stmt::Throw(tm("ce", 56))),
+        ]),
+    ]);
+    let mut mixed_stats = FoldStats::default();
+    fold(&mut mixed_res, &mut mixed_stats);
+    assert_eq!(
+        mixed_stats.for_await_of, 0,
+        "mixed-result `if (r != null) p = r.call(it); else p = unrelated; await p;` must be rejected (#147)"
+    );
+
+    // 2. Nullish-else unguarded `if (rr != null) p = rr.call(it); else p = undefined; await p;` -> REJECTED!
+    let mut nullish_branch_await = mk_for_await_with_catch_body(vec![
+        run(vec![
+            decl("rr", 55, prop(tm("it", 10), "return")),
+            phi_decl("p", 57),
+        ]),
+        if_node(
+            cmp(CmpOp::NotEq, tm("rr", 55), Expr::Lit(Lit::Null)),
+            vec![run(vec![phi_assign(
+                "p",
+                mk_bound_ret_call("rr", 55, tm("it", 10)),
+            )])],
+            vec![run(vec![phi_assign("p", undef())])],
+        ),
+        run(vec![
+            expr_stmt(Expr::Await {
+                value: bx(tm("p", 57)),
+                uncaught: true,
+            }),
+            Leaf::Raw(Stmt::Throw(tm("ce", 56))),
+        ]),
+    ]);
+    let mut nullish_await_stats = FoldStats::default();
+    fold(&mut nullish_branch_await, &mut nullish_await_stats);
+    assert_eq!(
+        nullish_await_stats.for_await_of, 0,
+        "`if (r != null) p = r.call(it); else p = undefined; await p;` suspends microtask when `.return` is absent and must be rejected (#147)"
+    );
+
+    // 3. Valid guarded `if (rr != null) { const p = rr.call(it); await p; } throw ce;` -> SUCCEEDS!
+    let mut valid_guarded_await = mk_for_await_with_catch_body(vec![
+        run(vec![decl("rr", 55, prop(tm("it", 10), "return"))]),
+        if_node(
+            cmp(CmpOp::NotEq, tm("rr", 55), Expr::Lit(Lit::Null)),
+            vec![run(vec![
+                decl("p", 57, mk_bound_ret_call("rr", 55, tm("it", 10))),
+                expr_stmt(Expr::Await {
+                    value: bx(tm("p", 57)),
+                    uncaught: true,
+                }),
+            ])],
+            vec![],
+        ),
+        run(vec![Leaf::Raw(Stmt::Throw(tm("ce", 56)))]),
+    ]);
+    let mut valid_stats = FoldStats::default();
+    fold(&mut valid_guarded_await, &mut valid_stats);
+    assert_eq!(
+        valid_stats.for_await_of, 1,
+        "valid `if (r != null) {{ const p = r.call(it); await p; }}` must fold (#147)"
+    );
+}
+
+#[test]
+fn loop_head_bindings_never_shadow_iterable_expr_and_single_pass_false_phi_worklist() {
+    // 1. Unused `for..of` over an iterable named `_unused` MUST mint `_unused$1`,
+    //    never `for (const _unused of _unused)` (TDZ ReferenceError, #147).
+    let mut unused_over_unused = for_of_site();
+    {
+        let SNode::Stmts(pre) = &mut unused_over_unused[0] else {
+            unreachable!()
+        };
+        pre[0] = decl(
+            "it",
+            10,
+            Expr::Iter {
+                op: IterOp::GetIterator,
+                obj: bx(ident("_unused")),
+                status: NodeStatus::Plumbing,
+            },
+        );
+        let SNode::While { body, .. } = &mut unused_over_unused[1] else {
+            unreachable!()
+        };
+        body[1] = run(vec![
+            expr_stmt(prop(tm("res", 23), "value")),
+            expr_stmt(call0(ident("tick"))),
+        ]);
+    }
+    let mut unused_stats = FoldStats::default();
+    fold(&mut unused_over_unused, &mut unused_stats);
+    assert_eq!(unused_stats.for_of, 1);
+    let Some(SNode::ForOf { binding, iter, .. }) = unused_over_unused
+        .iter()
+        .find(|n| matches!(n, SNode::ForOf { .. }))
+    else {
+        panic!("expected folded SNode::ForOf: {unused_over_unused:?}");
+    };
+    assert_eq!(
+        binding, "_unused$1",
+        "unused for..of over `_unused` must mint `_unused$1` (#147)"
+    );
+    assert_eq!(*iter, ident("_unused"));
+
+    // 2. Used `for..of` where `<iter>` references outer `x` (`ValueId(1)`) while the
+    //    element binding is also named `"x"` (`ValueId(26)`): head binding + body uses
+    //    rename to `"x$1"`, leaving `<iter>` as outer `"x"` (#147).
+    let mut used_self_named = for_of_site();
+    {
+        let SNode::Stmts(pre) = &mut used_self_named[0] else {
+            unreachable!()
+        };
+        pre[0] = decl(
+            "it",
+            10,
+            Expr::Iter {
+                op: IterOp::GetIterator,
+                obj: bx(tm("x", 1)),
+                status: NodeStatus::Plumbing,
+            },
+        );
+        let SNode::While { body, .. } = &mut used_self_named[1] else {
+            unreachable!()
+        };
+        body[1] = run(vec![
+            decl("x", 26, prop(tm("res", 23), "value")),
+            expr_stmt(call1(ident("useItem"), tm("x", 26))),
+        ]);
+    }
+    let mut self_stats = FoldStats::default();
+    fold(&mut used_self_named, &mut self_stats);
+    assert_eq!(self_stats.for_of, 1);
+    let Some(SNode::ForOf {
+        binding: b2,
+        iter: it2,
+        body: body2,
+        ..
+    }) = used_self_named
+        .iter()
+        .find(|n| matches!(n, SNode::ForOf { .. }))
+    else {
+        panic!("expected folded SNode::ForOf: {used_self_named:?}");
+    };
+    assert_eq!(b2, "x$1");
+    assert_eq!(*it2, tm("x", 1), "iter expr must still reference outer `x`");
+    assert!(
+        nodes_use_any(body2, &["x$1".to_string()]) && !nodes_use_any(body2, &["x".to_string()]),
+        "body references to inner binding_vid must rewrite to `x$1`: {body2:?}"
+    );
+
+    // 3. Multi-hop `false`-invariant loop-phi Kahn worklist (`p3 <- p2 <- p1 <- flag = false`,
+    //    plus `bad_phi` mutated to `true` on one branch excluded from seeds; #147).
+    let pre_assigns = vec![
+        ("p1".to_string(), tm("flag", 5)),
+        ("p2".to_string(), tm("p1", 6)),
+        ("p3".to_string(), tm("p2", 7)),
+        ("bad_phi".to_string(), boolean(false)),
+    ];
+    let loop_body = vec![
+        run(vec![
+            phi_decl("p1", 6),
+            phi_decl("p2", 7),
+            phi_decl("p3", 8),
+            phi_decl("bad_phi", 9),
+        ]),
+        if_node(
+            ident("branch"),
+            vec![run(vec![phi_assign("bad_phi", boolean(true))])],
+            vec![run(vec![
+                phi_assign("p1", tm("p1", 6)),
+                phi_assign("p2", tm("p1", 6)),
+                phi_assign("p3", tm("p2", 7)),
+            ])],
+        ),
+    ];
+    let seeds = collect_false_invariant_loop_seeds(
+        Some("flag"),
+        &[
+            "p3".to_string(),
+            "p2".to_string(),
+            "p1".to_string(),
+            "bad_phi".to_string(),
+        ],
+        &pre_assigns,
+        &loop_body,
+    );
+    assert_eq!(
+        seeds,
+        vec![
+            "flag".to_string(),
+            "p3".to_string(),
+            "p2".to_string(),
+            "p1".to_string()
+        ]
+    );
+
+    // 4. Unused `for..of` over `Expr::SelfFunction("_unused")` MUST mint `_unused$1`,
+    //    and `for..of` with `binding == "globalThis"` over `Expr::GlobalThis` MUST
+    //    disambiguate to `"globalThis$1"` (#147)!
+    let mut self_fn_unused = for_of_site();
+    {
+        let SNode::Stmts(pre) = &mut self_fn_unused[0] else {
+            unreachable!()
+        };
+        pre[0] = decl(
+            "it",
+            10,
+            Expr::Iter {
+                op: IterOp::GetIterator,
+                obj: bx(Expr::SelfFunction("_unused".to_string())),
+                status: NodeStatus::Plumbing,
+            },
+        );
+        let SNode::While { body, .. } = &mut self_fn_unused[1] else {
+            unreachable!()
+        };
+        body[1] = run(vec![
+            expr_stmt(prop(tm("res", 23), "value")),
+            expr_stmt(call0(ident("tick"))),
+        ]);
+    }
+    let mut self_fn_stats = FoldStats::default();
+    fold(&mut self_fn_unused, &mut self_fn_stats);
+    assert_eq!(self_fn_stats.for_of, 1);
+    let Some(SNode::ForOf {
+        binding: sf_binding,
+        iter: sf_iter,
+        ..
+    }) = self_fn_unused
+        .iter()
+        .find(|n| matches!(n, SNode::ForOf { .. }))
+    else {
+        panic!("expected folded SNode::ForOf: {self_fn_unused:?}");
+    };
+    assert_eq!(
+        sf_binding, "_unused$1",
+        "unused for..of over `Expr::SelfFunction(\"_unused\")` must mint `_unused$1` (#147)"
+    );
+    assert_eq!(*sf_iter, Expr::SelfFunction("_unused".to_string()));
+
+    let mut global_this_head = for_of_site();
+    {
+        let SNode::Stmts(pre) = &mut global_this_head[0] else {
+            unreachable!()
+        };
+        pre[0] = decl(
+            "it",
+            10,
+            Expr::Iter {
+                op: IterOp::GetIterator,
+                obj: bx(prop(Expr::GlobalThis, "items")),
+                status: NodeStatus::Plumbing,
+            },
+        );
+        let SNode::While { body, .. } = &mut global_this_head[1] else {
+            unreachable!()
+        };
+        body[1] = run(vec![
+            decl("globalThis", 26, prop(tm("res", 23), "value")),
+            expr_stmt(call1(ident("useItem"), tm("globalThis", 26))),
+        ]);
+    }
+    let mut gt_stats = FoldStats::default();
+    fold(&mut global_this_head, &mut gt_stats);
+    assert_eq!(gt_stats.for_of, 1);
+    let Some(SNode::ForOf {
+        binding: gt_binding,
+        ..
+    }) = global_this_head
+        .iter()
+        .find(|n| matches!(n, SNode::ForOf { .. }))
+    else {
+        panic!("expected folded SNode::ForOf: {global_this_head:?}");
+    };
+    assert_eq!(
+        gt_binding, "globalThis$1",
+        "binding named `globalThis` over `globalThis.items` must disambiguate to `globalThis$1` (#147)"
+    );
+
+    // 5. `catch { flag = true; continue; }` jumps to the next loop iteration with
+    //    `flag == true`, so `collect_false_invariant_loop_seeds` MUST disqualify `flag`
+    //    (while an abrupt `catch { flag = true; throw e; }` exiting the loop keeps `flag`, #147)!
+    let continue_catch_body = vec![SNode::Try {
+        body: vec![run(vec![expr_stmt(call0(ident("step")))])],
+        catches: vec![catch(
+            "e",
+            vec![
+                run(vec![phi_assign("flag", boolean(true))]),
+                SNode::Continue { label: None },
+            ],
+        )],
+        note: None,
+        finally: None,
+    }];
+    let continue_seeds =
+        collect_false_invariant_loop_seeds(Some("flag"), &[], &[], &continue_catch_body);
+    assert!(
+        continue_seeds.is_empty(),
+        "`catch {{ flag = true; continue; }}` must disqualify `flag` from false-invariant loop seeds (#147)"
+    );
+
+    let rethrow_catch_body = vec![SNode::Try {
+        body: vec![run(vec![expr_stmt(call0(ident("step")))])],
+        catches: vec![catch(
+            "e",
+            vec![run(vec![
+                phi_assign("flag", boolean(true)),
+                Leaf::Raw(Stmt::Throw(tm("e", 99))),
+            ])],
+        )],
+        note: None,
+        finally: None,
+    }];
+    let rethrow_seeds =
+        collect_false_invariant_loop_seeds(Some("flag"), &[], &[], &rethrow_catch_body);
+    assert_eq!(
+        rethrow_seeds,
+        vec!["flag".to_string()],
+        "abrupt loop-exiting `catch {{ flag = true; throw e; }}` must preserve `flag` (#147)"
+    );
+
+    // 6. Nested loop inside abrupt `catch` executing `continue outer;` (#147):
+    //    `outer: for (...) { try { ... } catch (e) { while (cond) { flag = true; continue outer; } throw e; } }`
+    //    Even though `c.body` ends with `throw e;` and `continue outer;` sits inside a
+    //    nested `while (cond)`, `continue outer;` targets the enclosing `outer` loop
+    //    (unbound inside `c.body`), so `flag` MUST be disqualified!
+    let nested_labeled_continue_outer = vec![SNode::Try {
+        body: vec![run(vec![expr_stmt(call0(ident("step")))])],
+        catches: vec![catch(
+            "e",
+            vec![
+                SNode::While {
+                    label: None,
+                    cond: Some(tm("cond", 91)),
+                    body: vec![
+                        run(vec![phi_assign("flag", boolean(true))]),
+                        SNode::Continue {
+                            label: Some("outer".to_string()),
+                        },
+                    ],
+                },
+                run(vec![Leaf::Raw(Stmt::Throw(tm("e", 99)))]),
+            ],
+        )],
+        note: None,
+        finally: None,
+    }];
+    let outer_cont_seeds =
+        collect_false_invariant_loop_seeds(Some("flag"), &[], &[], &nested_labeled_continue_outer);
+    assert!(
+        outer_cont_seeds.is_empty(),
+        "`while (cond) {{ flag = true; continue outer; }} throw e;` inside catch must disqualify `flag` (#147)"
+    );
+
+    // Positive control: `inner: while (cond) { flag = true; continue inner; } throw e;`
+    // binds `inner` INSIDE `c.body` itself and cannot re-enter the enclosing loop!
+    let nested_labeled_continue_inner = vec![SNode::Try {
+        body: vec![run(vec![expr_stmt(call0(ident("step")))])],
+        catches: vec![catch(
+            "e",
+            vec![
+                SNode::While {
+                    label: Some("inner".to_string()),
+                    cond: Some(tm("cond", 91)),
+                    body: vec![
+                        run(vec![phi_assign("flag", boolean(true))]),
+                        SNode::Continue {
+                            label: Some("inner".to_string()),
+                        },
+                    ],
+                },
+                run(vec![Leaf::Raw(Stmt::Throw(tm("e", 99)))]),
+            ],
+        )],
+        note: None,
+        finally: None,
+    }];
+    let inner_cont_seeds =
+        collect_false_invariant_loop_seeds(Some("flag"), &[], &[], &nested_labeled_continue_inner);
+    assert_eq!(
+        inner_cont_seeds,
+        vec!["flag".to_string()],
+        "self-bound `inner: while (cond) {{ flag = true; continue inner; }} throw e;` inside catch must preserve `flag` (#147)"
+    );
+}
+
+#[test]
+fn iterator_close_rejects_unavailable_or_dropped_honest_markers_and_allows_info_notes() {
+    let mk_bound_ret_call = |fn_nm: &str, fn_id: u32, recv: Expr| -> Expr {
+        Expr::Call {
+            callee: bx(tm(fn_nm, fn_id)),
+            this: Some(bx(recv)),
+            args: vec![],
+            kind: CallKind::Dynamic,
+        }
+    };
+
+    let mk_candidate = |is_await: bool, nested_catch_honest: SNode| -> Vec<SNode> {
+        let mut nodes = for_of_site();
+        if is_await {
+            let SNode::Stmts(pre) = &mut nodes[0] else {
+                unreachable!()
+            };
+            pre[0] = decl(
+                "it",
+                10,
+                Expr::Iter {
+                    op: IterOp::GetAsyncIterator,
+                    obj: bx(ident("src")),
+                    status: NodeStatus::Plumbing,
+                },
+            );
+        }
+        let SNode::While { body, .. } = &mut nodes[1] else {
+            unreachable!()
+        };
+        let binding_run = body[1].clone();
+        let ret_call = if is_await {
+            vec![
+                decl("p", 57, mk_bound_ret_call("rr", 55, tm("it", 10))),
+                expr_stmt(Expr::Await {
+                    value: bx(tm("p", 57)),
+                    uncaught: true,
+                }),
+            ]
+        } else {
+            vec![expr_stmt(mk_bound_ret_call("rr", 55, tm("it", 10)))]
+        };
+        let outer_catch_body = vec![
+            SNode::Try {
+                body: vec![
+                    run(vec![decl("rr", 55, prop(tm("it", 10), "return"))]),
+                    if_node(
+                        cmp(CmpOp::NotEq, tm("rr", 55), Expr::Lit(Lit::Null)),
+                        vec![run(ret_call)],
+                        vec![],
+                    ),
+                    run(vec![Leaf::Raw(Stmt::Throw(tm("ce", 56)))]),
+                ],
+                catches: vec![catch("e_inner", vec![nested_catch_honest])],
+                note: None,
+                finally: None,
+            },
+            run(vec![Leaf::Raw(Stmt::Throw(tm("ce", 56)))]),
+        ];
+        body[1] = SNode::Try {
+            body: vec![binding_run],
+            catches: vec![catch("ce", outer_catch_body)],
+            note: None,
+            finally: None,
+        };
+        nodes
+    };
+
+    // 1. `"body unavailable"` inside a nested catch of `IteratorClose` / `AsyncIteratorClose`
+    //    MUST reject both `for-of` and `for-await-of` folding.
+    for is_await in [false, true] {
+        let mut nodes = mk_candidate(
+            is_await,
+            SNode::Honest(
+                "handler B17: body unavailable (no shim — exotic entry shape)".to_string(),
+            ),
+        );
+        let mut stats = FoldStats::default();
+        fold(&mut nodes, &mut stats);
+        assert_eq!(
+            (stats.for_of, stats.for_await_of),
+            (0, 0),
+            "`body unavailable` Honest marker inside nested catch must reject loop fold (is_await={is_await}): {nodes:?}"
+        );
+    }
+
+    // 2. `"content dropped"` marker MUST also reject folding.
+    {
+        let mut nodes = mk_candidate(
+            true,
+            SNode::Honest(
+                "malformed alternates node (no labeled arms) — content dropped".to_string(),
+            ),
+        );
+        let mut stats = FoldStats::default();
+        fold(&mut nodes, &mut stats);
+        assert_eq!(
+            (stats.for_of, stats.for_await_of),
+            (0, 0),
+            "`content dropped` Honest marker inside nested catch must reject loop fold: {nodes:?}"
+        );
+    }
+
+    // 3. Informational `SNode::Honest` notes (not dropped/unavailable AST) remain
+    //    valid no-op `Fallthrough` and fold cleanly.
+    {
+        let mut nodes = mk_candidate(
+            true,
+            SNode::Honest("try region 0: the protected range cuts a structured region".to_string()),
+        );
+        let mut stats = FoldStats::default();
+        fold(&mut nodes, &mut stats);
+        assert_eq!(
+            stats.for_await_of, 1,
+            "informational `SNode::Honest` note must remain fallthrough and allow `for-await-of` fold"
+        );
+    }
 }

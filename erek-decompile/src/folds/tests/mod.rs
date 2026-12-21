@@ -181,7 +181,7 @@ pub(super) fn for_of_site() -> Vec<SNode> {
         ]),
         SNode::While {
             label: None,
-            cond: Some(istrue(tm("done", 25))),
+            cond: Some(isfalse(tm("done", 25))),
             body: vec![
                 run(vec![
                     phi_decl("np", 20),
@@ -527,7 +527,7 @@ pub(super) fn agen_body() -> Vec<SNode> {
             cmp(CmpOp::Eq, tm("m1", 32), num(1.0)),
             vec![run(vec![Leaf::Raw(Stmt::Throw(tm("r1", 31)))])],
             vec![
-                run(vec![phi_assign("pp", ident("z"))]),
+                run(vec![phi_assign("pp", tm("z", 900))]),
                 run(vec![ry, my]),
                 if_node(
                     cmp(CmpOp::Eq, tm("my", 34), num(0.0)),
@@ -543,7 +543,7 @@ pub(super) fn agen_body() -> Vec<SNode> {
                         run(vec![Leaf::Raw(Stmt::Return(Some(tm("a2", 35))))]),
                     ],
                     vec![
-                        run(vec![phi_assign("pp2", ident("z"))]),
+                        run(vec![phi_assign("pp2", tm("z", 900))]),
                         if_node(
                             cmp(CmpOp::Eq, tm("my", 34), num(1.0)),
                             vec![run(vec![Leaf::Raw(Stmt::Throw(tm("ry", 33)))])],
@@ -583,6 +583,9 @@ pub(super) fn agen_cx(nodes: &[SNode]) -> AsyncMachineCx {
         const_env,
         consumed_consts: BTreeSet::new(),
         uses,
+        decls: BTreeMap::new(),
+        suspend_uses: BTreeMap::new(),
+        folded_resumes: BTreeSet::new(),
     }
 }
 

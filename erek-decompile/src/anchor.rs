@@ -24,7 +24,7 @@
 //!   accessor, arrow, or extension-emitted component declaration headers
 //!   targeting [`AnchorTarget::Function`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
 
 use erek_ir::id::{BlockId, FuncId, InstId, ValueId};
@@ -856,6 +856,13 @@ pub(crate) struct FuncProvenance {
     pub(crate) linearized_blocks: Option<Vec<BlockId>>,
     pub(crate) fold_stats: FoldStats,
     pub(crate) static_coro_folded: bool,
+    pub(crate) yield_star_modes: VecDeque<crate::folds::YieldStarProvMode>,
+    pub(crate) for_of_iter_vals: VecDeque<Option<ValueId>>,
+    pub(crate) has_for_of_prov_queue: bool,
+    pub(crate) hbc_legacy_gen_folded: bool,
+    pub(crate) hbc_folded_yield_resumes: BTreeSet<ValueId>,
+    pub(crate) hbc_plain_yield_vals: VecDeque<(Option<ValueId>, bool)>,
+    pub(crate) hbc_expr_stmt_yield_vals: VecDeque<Option<ValueId>>,
 }
 
 impl FuncProvenance {
@@ -877,12 +884,29 @@ impl FuncProvenance {
             linearized_blocks: None,
             fold_stats: FoldStats::default(),
             static_coro_folded: false,
+            yield_star_modes: VecDeque::new(),
+            for_of_iter_vals: VecDeque::new(),
+            has_for_of_prov_queue: false,
+            hbc_legacy_gen_folded: false,
+            hbc_folded_yield_resumes: BTreeSet::new(),
+            hbc_plain_yield_vals: VecDeque::new(),
+            hbc_expr_stmt_yield_vals: VecDeque::new(),
         }
     }
 
     pub(crate) fn set_linearized_order(&mut self, emitted_blocks: Vec<BlockId>, folds: &FoldStats) {
         self.linearized_blocks = Some(emitted_blocks);
         self.fold_stats = folds.clone();
+    }
+
+    pub(crate) fn set_coro_fold_meta(&mut self, meta: &crate::folds::CoroFoldMeta) {
+        self.yield_star_modes = meta.yield_star_modes.clone();
+        self.for_of_iter_vals = meta.for_of_iter_vals.clone();
+        self.has_for_of_prov_queue = meta.has_for_of_prov_queue;
+        self.hbc_legacy_gen_folded = meta.hbc_legacy_gen_folded;
+        self.hbc_folded_yield_resumes = meta.hbc_folded_yield_resumes.clone();
+        self.hbc_plain_yield_vals = meta.hbc_plain_yield_vals.clone();
+        self.hbc_expr_stmt_yield_vals = meta.hbc_expr_stmt_yield_vals.clone();
     }
 
     #[must_use]
@@ -929,6 +953,24 @@ impl FuncProvenance {
             .map(|(k, v)| (k.clone(), v.iter().copied().collect()))
             .collect();
 
+        let entry_yields = self.fold_stats.gen_driver_entry + self.fold_stats.agen_entry;
+        if !self.hbc_legacy_gen_folded
+            && entry_yields > 0
+            && let Some(yq) = exprs.get_mut(&ExprProvKind::Yield)
+        {
+            for _ in 0..entry_yields {
+                let _ = yq.pop_front();
+            }
+        }
+
+        let mut iter_inst_slots: Vec<Option<InstId>> = Vec::with_capacity(self.iter_insts.len());
+        let mut iter_inst_index: HashMap<InstId, VecDeque<usize>> =
+            HashMap::with_capacity(self.iter_insts.len());
+        for (slot, &iid) in self.iter_insts.iter().enumerate() {
+            iter_inst_slots.push(Some(iid));
+            iter_inst_index.entry(iid).or_default().push_back(slot);
+        }
+
         FuncAnchorCursor {
             func: self.func,
             val_origins: self.val_origins.clone(),
@@ -938,13 +980,22 @@ impl FuncProvenance {
             stmts,
             exprs,
             ident_exprs,
-            iter_insts: self.iter_insts.iter().copied().collect(),
+            iter_inst_slots,
+            iter_inst_cursor: 0,
+            iter_inst_index,
             prop_iter_insts: self.prop_iter_insts.iter().copied().collect(),
             rest_obj_insts: self.rest_obj_insts.iter().copied().collect(),
             lex_stores,
             global_stores,
             fold_stats: self.fold_stats.clone(),
             static_coro_folded: self.static_coro_folded,
+            yield_star_modes: self.yield_star_modes.clone(),
+            for_of_iter_vals: self.for_of_iter_vals.clone(),
+            has_for_of_prov_queue: self.has_for_of_prov_queue,
+            hbc_legacy_gen_folded: self.hbc_legacy_gen_folded,
+            hbc_folded_yield_resumes: self.hbc_folded_yield_resumes.clone(),
+            hbc_plain_yield_vals: self.hbc_plain_yield_vals.clone(),
+            hbc_expr_stmt_yield_vals: self.hbc_expr_stmt_yield_vals.clone(),
         }
     }
 }
@@ -961,13 +1012,22 @@ pub(crate) struct FuncAnchorCursor {
     stmts: HashMap<StmtProvKind, VecDeque<TrackedOrigin>>,
     exprs: HashMap<ExprProvKind, VecDeque<Option<TrackedOrigin>>>,
     ident_exprs: HashMap<String, VecDeque<Option<TrackedOrigin>>>,
-    iter_insts: VecDeque<InstId>,
+    iter_inst_slots: Vec<Option<InstId>>,
+    iter_inst_cursor: usize,
+    iter_inst_index: HashMap<InstId, VecDeque<usize>>,
     prop_iter_insts: VecDeque<InstId>,
     rest_obj_insts: VecDeque<InstId>,
     lex_stores: HashMap<String, VecDeque<InstId>>,
     global_stores: HashMap<String, VecDeque<InstId>>,
     pub(crate) fold_stats: FoldStats,
     pub(crate) static_coro_folded: bool,
+    yield_star_modes: VecDeque<crate::folds::YieldStarProvMode>,
+    for_of_iter_vals: VecDeque<Option<ValueId>>,
+    has_for_of_prov_queue: bool,
+    hbc_legacy_gen_folded: bool,
+    hbc_folded_yield_resumes: BTreeSet<ValueId>,
+    hbc_plain_yield_vals: VecDeque<(Option<ValueId>, bool)>,
+    hbc_expr_stmt_yield_vals: VecDeque<Option<ValueId>>,
 }
 
 impl FuncAnchorCursor {
@@ -977,6 +1037,12 @@ impl FuncAnchorCursor {
                 value_id, value, ..
             } => {
                 let mut orig = *self.val_origins.get(value_id)?;
+                if self.hbc_legacy_gen_folded && matches!(value, Expr::Yield { .. }) {
+                    if self.hbc_folded_yield_resumes.contains(value_id) {
+                        orig = orig.as_folded();
+                    }
+                    return Some(orig);
+                }
                 if expr_is_stage_b_folded(value, &self.fold_stats)
                     || (self.static_coro_folded
                         && matches!(
@@ -1016,6 +1082,13 @@ impl FuncAnchorCursor {
                 Some(orig)
             }
             Stmt::Expr(e) => {
+                if self.hbc_legacy_gen_folded
+                    && matches!(e, Expr::Yield { .. })
+                    && let Some(Some(vid)) = self.hbc_expr_stmt_yield_vals.pop_front()
+                    && let Some(&orig) = self.val_origins.get(&vid)
+                {
+                    return Some(orig.as_folded());
+                }
                 if let Some(mut orig) = self
                     .stmts
                     .get_mut(&StmtProvKind::Expr)
@@ -1064,8 +1137,40 @@ impl FuncAnchorCursor {
         self.pop_cond_branch(true)
     }
 
+    fn consume_iter_inst(&mut self, iid: InstId) {
+        if let Some(q) = self.iter_inst_index.get_mut(&iid)
+            && let Some(slot) = q.pop_front()
+            && let Some(cell) = self.iter_inst_slots.get_mut(slot)
+        {
+            *cell = None;
+        }
+    }
+
+    fn pop_next_iter_inst(&mut self) -> Option<InstId> {
+        while self.iter_inst_cursor < self.iter_inst_slots.len() {
+            let idx = self.iter_inst_cursor;
+            self.iter_inst_cursor += 1;
+            if let Some(iid) = self.iter_inst_slots[idx].take() {
+                if let Some(q) = self.iter_inst_index.get_mut(&iid) {
+                    let _ = q.pop_front();
+                }
+                return Some(iid);
+            }
+        }
+        None
+    }
+
     pub(crate) fn pop_for_of(&mut self) -> Option<TrackedOrigin> {
-        self.iter_insts.pop_front().map(TrackedOrigin::folded)
+        if self.has_for_of_prov_queue {
+            let orig = self
+                .for_of_iter_vals
+                .pop_front()
+                .flatten()
+                .and_then(|vid| self.val_origins.get(&vid).copied())?;
+            self.consume_iter_inst(orig.inst);
+            return Some(orig.as_folded());
+        }
+        self.pop_next_iter_inst().map(TrackedOrigin::folded)
     }
 
     pub(crate) fn pop_for_in(&mut self) -> Option<TrackedOrigin> {
@@ -1158,18 +1263,67 @@ impl FuncAnchorCursor {
             Expr::Logical { .. } | Expr::Conditional { .. } | Expr::OptionalChain { .. } => {
                 self.pop_cond_branch(true)
             }
-            Expr::YieldStar { .. } => self
-                .iter_insts
-                .pop_front()
-                .map(TrackedOrigin::folded)
-                .or_else(|| {
-                    self.exprs
+            Expr::YieldStar { .. } => match self.yield_star_modes.pop_front() {
+                Some(crate::folds::YieldStarProvMode::FromIter {
+                    iter_val,
+                    internal_yields,
+                }) => {
+                    if let Some(yq) = self.exprs.get_mut(&ExprProvKind::Yield) {
+                        for _ in 0..internal_yields {
+                            let _ = yq.pop_front();
+                        }
+                    }
+                    let orig = iter_val.and_then(|vid| self.val_origins.get(&vid).copied())?;
+                    self.consume_iter_inst(orig.inst);
+                    Some(orig.as_folded())
+                }
+                Some(crate::folds::YieldStarProvMode::FromYieldsOnly {
+                    primary_yield_val,
+                    internal_yields,
+                }) => {
+                    let mut first_yield_orig: Option<TrackedOrigin> = None;
+                    if let Some(yq) = self.exprs.get_mut(&ExprProvKind::Yield) {
+                        let drain_cnt = internal_yields.max(1);
+                        for k in 0..drain_cnt {
+                            let popped = yq.pop_front().flatten();
+                            if k == 0 {
+                                first_yield_orig = popped;
+                            }
+                        }
+                    }
+                    primary_yield_val
+                        .and_then(|vid| self.val_origins.get(&vid).copied())
+                        .or(first_yield_orig)
+                        .map(TrackedOrigin::as_folded)
+                }
+                None if self.has_for_of_prov_queue => None,
+                None => self
+                    .pop_next_iter_inst()
+                    .map(TrackedOrigin::folded)
+                    .or_else(|| {
+                        self.exprs
+                            .get_mut(&ExprProvKind::Yield)
+                            .and_then(VecDeque::pop_front)
+                            .flatten()
+                            .map(TrackedOrigin::as_folded)
+                    }),
+            },
+            Expr::Yield { .. } => {
+                if self.hbc_legacy_gen_folded {
+                    let queued = self
+                        .exprs
                         .get_mut(&ExprProvKind::Yield)
                         .and_then(VecDeque::pop_front)
-                        .flatten()
-                        .map(TrackedOrigin::as_folded)
-                }),
-            Expr::Yield { .. } => {
+                        .flatten();
+                    if let Some((Some(vid), is_folded)) = self.hbc_plain_yield_vals.pop_front()
+                        && let Some(&orig) = self.val_origins.get(&vid)
+                    {
+                        return Some(if is_folded { orig.as_folded() } else { orig });
+                    }
+                    if let Some(orig) = queued {
+                        return Some(orig);
+                    }
+                }
                 let mut orig = self
                     .exprs
                     .get_mut(&ExprProvKind::Yield)
@@ -1508,5 +1662,60 @@ mod tests {
                 .iter()
                 .any(|a| a.target == target_b && a.precision == AnchorPrecision::Exact)
         );
+    }
+
+    #[test]
+    fn cursor_resolves_200_for_of_and_200_from_iter_yield_star_sites_in_o_n() {
+        use crate::expr::{Expr, Lit};
+        use crate::folds::{CoroFoldMeta, YieldStarProvMode};
+        use erek_ir::ValueId;
+
+        let f0 = FuncId::new(0);
+        let mut prov = FuncProvenance::new(f0);
+        let mut meta = CoroFoldMeta::default();
+        meta.has_for_of_prov_queue = true;
+
+        // Interleave 200 `for-of` `GetIterator` instructions (even `InstId`s `0, 2, ..., 398`)
+        // and 200 `yield*` `GetIterator` instructions (odd `InstId`s `1, 3, ..., 399`) in `iter_insts`,
+        // then consume all 200 `for-of` sites followed by all 200 `FromIter` `yield*` sites.
+        for k in 0..200u32 {
+            let for_of_iid = InstId::new(k * 2);
+            let for_of_vid = ValueId::new(k * 2);
+            prov.iter_insts.push(for_of_iid);
+            prov.val_origins
+                .insert(for_of_vid, TrackedOrigin::exact(for_of_iid));
+            meta.for_of_iter_vals.push_back(Some(for_of_vid));
+
+            let ys_iid = InstId::new(k * 2 + 1);
+            let ys_vid = ValueId::new(k * 2 + 1);
+            prov.iter_insts.push(ys_iid);
+            prov.val_origins
+                .insert(ys_vid, TrackedOrigin::exact(ys_iid));
+            meta.yield_star_modes
+                .push_back(YieldStarProvMode::FromIter {
+                    iter_val: Some(ys_vid),
+                    internal_yields: 0,
+                });
+        }
+        prov.set_coro_fold_meta(&meta);
+
+        let mut cursor = prov.cursor();
+        for k in 0..200u32 {
+            let orig = cursor.pop_for_of().expect("for-of origin must resolve");
+            assert_eq!(orig.inst, InstId::new(k * 2));
+            assert_eq!(orig.precision, AnchorPrecision::Folded);
+        }
+        let ys_expr = Expr::YieldStar {
+            value: Box::new(Expr::Lit(Lit::Undefined)),
+        };
+        for k in 0..200u32 {
+            let orig = cursor
+                .resolve_expr(&ys_expr)
+                .expect("FromIter yield* origin must resolve");
+            assert_eq!(orig.inst, InstId::new(k * 2 + 1));
+            assert_eq!(orig.precision, AnchorPrecision::Folded);
+        }
+        // All 400 iterator instruction slots were marked consumed in O(1); sequential fallback is empty.
+        assert_eq!(cursor.pop_next_iter_inst(), None);
     }
 }

@@ -177,10 +177,16 @@ pub(in crate::folds) struct AsyncMachineCx {
     pub(in crate::folds) const_env: BTreeMap<ValueId, u64>,
     /// Const temps a successful dispatch match resolved.
     pub(in crate::folds) consumed_consts: BTreeSet<ValueId>,
-    /// Whole-tree temp use counts, computed once up front (the fold
-    /// only REMOVES the counted machinery uses, so the counts stay
-    /// valid for the per-site dead-resume decisions).
+    /// Whole-tree temp use counts, computed once up front.
     pub(in crate::folds) uses: BTreeMap<ValueId, usize>,
+    /// Whole-tree `Stmt::Declare` counts per temp (`K` when Stage-B tail
+    /// duplication clones a block across `K` arms).
+    pub(in crate::folds) decls: BTreeMap<ValueId, usize>,
+    /// Direct `SuspendGenerator(t)` operand use counts per temp.
+    pub(in crate::folds) suspend_uses: BTreeMap<ValueId, usize>,
+    /// Resume temps tentatively bound to `Stmt::Declare` at folded await sites,
+    /// downgraded to `Stmt::Expr(Expr::Await)` post-fold when `0` uses remain.
+    pub(in crate::folds) folded_resumes: BTreeSet<ValueId>,
 }
 
 /// Fold the es2abc async suspend/resume machinery back into plain
@@ -247,6 +253,21 @@ pub fn async_machine_fold(nodes: &mut Vec<SNode>, kind: FunctionKind, stats: &mu
     });
     let mut uses = BTreeMap::new();
     count_temp_uses(nodes, &mut uses);
+    let mut decls: BTreeMap<ValueId, usize> = BTreeMap::new();
+    let mut suspend_uses: BTreeMap<ValueId, usize> = BTreeMap::new();
+    walk_leaves(nodes, &mut |l| match l {
+        Leaf::Raw(Stmt::Declare { value_id, .. }) => {
+            *decls.entry(*value_id).or_insert(0) += 1;
+        }
+        Leaf::Raw(Stmt::Expr(Expr::Yield { value })) => {
+            if let Some(v) = temp_value(value) {
+                *suspend_uses.entry(v).or_insert(0) += 1;
+            }
+        }
+        _ => {}
+    });
+    let has_multi_decl = decls.values().any(|&d| d > 1);
+    let backup = has_multi_decl.then(|| (nodes.clone(), stats.clone()));
     let mut cx = AsyncMachineCx {
         genobj,
         aliases,
@@ -254,8 +275,50 @@ pub fn async_machine_fold(nodes: &mut Vec<SNode>, kind: FunctionKind, stats: &mu
         const_env,
         consumed_consts: BTreeSet::new(),
         uses,
+        decls,
+        suspend_uses,
+        folded_resumes: BTreeSet::new(),
     };
-    async_machine_seq(nodes, &mut cx, stats);
+    let mut matched_temp_uses: BTreeMap<ValueId, usize> = BTreeMap::new();
+    let mut matched_temp_decls: BTreeMap<ValueId, usize> = BTreeMap::new();
+    async_machine_seq_tracked(
+        nodes,
+        &mut cx,
+        stats,
+        &BTreeSet::new(),
+        &mut matched_temp_uses,
+        &mut matched_temp_decls,
+    );
+    if let Some((orig_nodes, orig_stats)) = backup {
+        let mut lopsided: BTreeSet<ValueId> = BTreeSet::new();
+        for (&vid, &m_decls) in &matched_temp_decls {
+            let total_decls = cx.decls.get(&vid).copied().unwrap_or(0);
+            if total_decls > 1 {
+                let total_uses = cx.uses.get(&vid).copied().unwrap_or(0);
+                let m_uses = matched_temp_uses.get(&vid).copied().unwrap_or(0);
+                if m_decls != total_decls || m_uses != total_uses {
+                    lopsided.insert(vid);
+                }
+            }
+        }
+        if !lopsided.is_empty() {
+            *nodes = orig_nodes;
+            *stats = orig_stats;
+            cx.consumed_consts.clear();
+            cx.folded_resumes.clear();
+            matched_temp_uses.clear();
+            matched_temp_decls.clear();
+            async_machine_seq_tracked(
+                nodes,
+                &mut cx,
+                stats,
+                &lopsided,
+                &mut matched_temp_uses,
+                &mut matched_temp_decls,
+            );
+        }
+    }
+    finalize_folded_async_resumes(nodes, &cx.folded_resumes, stats);
     // Sweep the temps the fold made dead: resolved mode-immediate
     // consts, and the funcObj fallback temp itself once its remaining
     // uses are only dead catch-region phi assigns (N68 remainder item:
@@ -273,11 +336,19 @@ pub fn async_machine_fold(nodes: &mut Vec<SNode>, kind: FunctionKind, stats: &mu
 /// alias (a real funcObj source — a phi fed only by itself is dead
 /// bookkeeping, not the funcObj). The returned set includes `genobj`.
 pub(in crate::folds) fn funcobj_aliases(nodes: &[SNode], genobj: ValueId) -> BTreeSet<ValueId> {
+    funcobj_aliases_with_extra_live(nodes, &[], genobj)
+}
+
+pub(in crate::folds) fn funcobj_aliases_with_extra_live(
+    nodes: &[SNode],
+    extra_live_seqs: &[&[SNode]],
+    genobj: ValueId,
+) -> BTreeSet<ValueId> {
     // Phi temp name → value id (PhiAssign targets are name-linked).
     let mut phi_ids: BTreeMap<String, ValueId> = BTreeMap::new();
     // Phi target name → assigned value exprs.
     let mut assigns: BTreeMap<String, Vec<Expr>> = BTreeMap::new();
-    walk_leaves(nodes, &mut |l| match l {
+    let mut collect_phi_leaf = |l: &Leaf| match l {
         Leaf::Raw(Stmt::PhiDecl { name, value_id }) => {
             phi_ids.insert(name.clone(), *value_id);
         }
@@ -288,7 +359,11 @@ pub(in crate::folds) fn funcobj_aliases(nodes: &[SNode], genobj: ValueId) -> BTr
                 .push(value.clone());
         }
         _ => {}
-    });
+    };
+    walk_leaves(nodes, &mut collect_phi_leaf);
+    for seq in extra_live_seqs {
+        walk_leaves(seq, &mut collect_phi_leaf);
+    }
     let mut aliases: BTreeSet<ValueId> = [genobj].into_iter().collect();
     loop {
         let mut grew = false;
@@ -525,6 +600,8 @@ pub(in crate::folds) enum AsyncMode {
     Raw(ValueId),
     /// `const cmp = GetResumeMode(g) == 1;` (split before `isfalse`/`jeqz` by `R2-C1`).
     EqThrow(ValueId),
+    /// `const cmp = GetResumeMode(g) != 1;` (split before `isfalse`/`jeqz` by `R2-C1`).
+    NeqThrow(ValueId),
 }
 
 /// One matched await site (immutable match; applied separately).
@@ -535,6 +612,10 @@ pub(in crate::folds) struct AsyncSite {
     /// Offset of the dispatch node from `nodes[i]` (1 + the number of
     /// intervening phi-partition runs).
     pub(in crate::folds) dispatch_off: usize,
+    /// Exclusive end index in `nodes` replaced when splicing `continuation`
+    /// (`i + dispatch_off + 1` for inline throw/break arms, or `nodes.len()`
+    /// when a diverging non-THROW arm leaves `throw <resume>;` as the sibling tail).
+    pub(in crate::folds) dispatch_end: usize,
     /// The awaited value expression (moved into the folded `await`).
     pub(in crate::folds) awaited: Expr,
     /// The resume temp binding, when the `ResumeGenerator` result was
@@ -543,11 +624,37 @@ pub(in crate::folds) struct AsyncSite {
     pub(in crate::folds) resume: Option<(ValueId, String)>,
     /// The dispatch's continuation (the real control flow).
     pub(in crate::folds) continuation: Vec<SNode>,
+    /// Declared `AwaitUncaught` temp consumed by this site (`1` use in `SuspendGenerator`).
+    pub(in crate::folds) awaited_temp: Option<ValueId>,
+    /// Declared mode/comparison temp consumed by this site and its local `If.cond` use count.
+    pub(in crate::folds) mode_temp: Option<(ValueId, usize)>,
+}
+
+fn count_value_uses_in_expr(root: &Expr, vid: ValueId) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        if temp_value(cur) == Some(vid) {
+            count += 1;
+        }
+        stack.extend(expr_children(cur));
+    }
+    count
+}
+
+fn count_value_uses_in_leaf(leaf: &Leaf, vid: ValueId) -> usize {
+    leaf_exprs(leaf)
+        .into_iter()
+        .map(|e| count_value_uses_in_expr(e, vid))
+        .sum()
 }
 
 pub(in crate::folds) fn is_phi_or_gen_state(l: &Leaf) -> bool {
-    matches!(l, Leaf::Raw(Stmt::PhiAssign { .. }))
-        || matches!(l, Leaf::Raw(Stmt::Elided { op, .. }) if *op == "SetGeneratorState")
+    matches!(
+        l,
+        Leaf::Raw(Stmt::PhiAssign { value, .. })
+            if crate::folds::machines::yield_star::ys_is_pure_exc_value(value)
+    ) || matches!(l, Leaf::Raw(Stmt::Elided { op, .. }) if *op == "SetGeneratorState")
 }
 
 /// The index of the previous non-phi-assign leaf before `cur`
@@ -632,13 +739,15 @@ pub(in crate::folds) fn match_await_site(
             Leaf::Raw(Stmt::Declare {
                 value:
                     Expr::Compare {
-                        op: CmpOp::Eq,
+                        op: op @ (CmpOp::Eq | CmpOp::StrictEq | CmpOp::NotEq | CmpOp::StrictNotEq),
                         left,
                         right,
                     },
                 value_id,
                 ..
-            }) if cx.uses.get(value_id).copied().unwrap_or(0) <= 1 => {
+            }) if cx.uses.get(value_id).copied().unwrap_or(0)
+                <= cx.decls.get(value_id).copied().unwrap_or(1).max(1) =>
+            {
                 let bits = if is_mode_drv(left) {
                     resolve_num(right, &cx.const_env, &mut spec_consts)
                 } else if is_mode_drv(right) {
@@ -647,7 +756,11 @@ pub(in crate::folds) fn match_await_site(
                     None
                 };
                 if bits.is_some_and(|b| f64::from_bits(b) == 1.0) {
-                    mode = AsyncMode::EqThrow(*value_id);
+                    mode = if matches!(op, CmpOp::Eq | CmpOp::StrictEq) {
+                        AsyncMode::EqThrow(*value_id)
+                    } else {
+                        AsyncMode::NeqThrow(*value_id)
+                    };
                     remove.push((mni, mli));
                 } else {
                     spec_consts.clear();
@@ -686,10 +799,18 @@ pub(in crate::folds) fn match_await_site(
         return None;
     };
     let awaited: Expr;
+    let mut awaited_temp: Option<ValueId> = None;
     match value.as_ref() {
         // Declared form: `const a = await v;` then the suspend of `a`.
+        // Under Stage-B tail duplication across `K` arms, `a` has `decls[a] == K`,
+        // `uses[a] == K`, and `suspend_uses[a] == K` (every use of `a` is its arm's
+        // `SuspendGenerator(a)`).
         Expr::Temp { value: at, .. } => {
-            if cx.uses.get(at).copied().unwrap_or(0) != 1 {
+            let u = cx.uses.get(at).copied().unwrap_or(0);
+            let d = cx.decls.get(at).copied().unwrap_or(0);
+            let su = cx.suspend_uses.get(at).copied().unwrap_or(0);
+            let ok = if d == 0 { u == 1 } else { u == d && su == d };
+            if !ok {
                 return None;
             }
             let (ani, ali, aleaf) = prev_non_phi_multi(nodes, &mut ni, &mut li)?;
@@ -709,6 +830,7 @@ pub(in crate::folds) fn match_await_site(
                 return None;
             }
             awaited = (**x).clone();
+            awaited_temp = Some(*at);
             remove.push((sni, sli));
             remove.push((ani, ali));
         }
@@ -732,24 +854,86 @@ pub(in crate::folds) fn match_await_site(
     } {
         dispatch_off += 1;
     }
-    let continuation = match_async_dispatch_mode(
-        nodes.get(i + dispatch_off)?,
+    let dispatch_idx = i + dispatch_off;
+    let dispatch_node = nodes.get(dispatch_idx)?;
+    let sibling_tail = nodes.get(dispatch_idx + 1..).unwrap_or(&[]);
+    let (continuation, consumes_sibling_tail) = match_async_dispatch_mode_with_tail(
+        dispatch_node,
+        sibling_tail,
         mode,
         resume.as_ref().map(|(r, _)| *r),
         cx,
+        &mut spec_consts,
     )?;
-    if let AsyncMode::EqThrow(cid) = mode
-        && nodes_use_temp(&continuation, cid)
-    {
-        return None;
+    let dispatch_end = if consumes_sibling_tail {
+        nodes.len()
+    } else {
+        dispatch_idx + 1
+    };
+    let min_ni = remove.iter().map(|&(rni, _)| rni).min().unwrap_or(i);
+    let is_removed_leaf =
+        |qni: usize, qli: usize| remove.iter().any(|&(rni, rli)| rni == qni && rli == qli);
+    let surviving_site_uses_temp = |vid: ValueId| -> bool {
+        for (off, node) in nodes[min_ni..dispatch_idx].iter().enumerate() {
+            let qni = min_ni + off;
+            if let SNode::Stmts(run) = node {
+                for (qli, leaf) in run.iter().enumerate() {
+                    if !is_removed_leaf(qni, qli) && count_value_uses_in_leaf(leaf, vid) > 0 {
+                        return true;
+                    }
+                }
+            } else if nodes_use_temp(std::slice::from_ref(node), vid) {
+                return true;
+            }
+        }
+        false
+    };
+    if let Some(at) = awaited_temp {
+        // Per-site `O(1)` local + global parity check (#147): `total_u == total_d`
+        // (with multi-decl `total_d > 1` guarded by post-pass `lopsided` rollback)
+        // plus `count_value_uses_in_leaf(sleaf, at) == 1` guarantees `0` uses of `at`
+        // outside the folded suspend statements without rescanning `continuation` or
+        // `nodes[dispatch_end..]`.
+        let total_u = cx.uses.get(&at).copied().unwrap_or(0);
+        let total_d = cx.decls.get(&at).copied().unwrap_or(0).max(1);
+        if total_u != total_d
+            || count_value_uses_in_leaf(sleaf, at) != 1
+            || expr_uses_value(&awaited, at)
+            || surviving_site_uses_temp(at)
+        {
+            return None;
+        }
+    }
+    let mut mode_temp: Option<(ValueId, usize)> = None;
+    if let AsyncMode::Raw(cid) | AsyncMode::EqThrow(cid) | AsyncMode::NeqThrow(cid) = mode {
+        let SNode::If { cond, .. } = dispatch_node else {
+            return None;
+        };
+        let total_u = cx.uses.get(&cid).copied().unwrap_or(0);
+        let total_d = cx.decls.get(&cid).copied().unwrap_or(0).max(1);
+        let cond_uses = count_value_uses_in_expr(cond, cid);
+        // Per-site `O(|cond|)` check (#147): `cond_uses == 1` and
+        // `total_u == total_d` prove `0` uses of `cid` outside the folded
+        // dispatch condition(s) without `O(N^2)` subtree rescanning.
+        if cond_uses != 1
+            || total_u != total_d
+            || expr_uses_value(&awaited, cid)
+            || surviving_site_uses_temp(cid)
+        {
+            return None;
+        }
+        mode_temp = Some((cid, cond_uses));
     }
     cx.consumed_consts.extend(spec_consts);
     Some(AsyncSite {
         remove,
         dispatch_off,
+        dispatch_end,
         awaited,
         resume,
         continuation,
+        awaited_temp,
+        mode_temp,
     })
 }
 
@@ -767,15 +951,716 @@ pub(in crate::folds) fn match_async_dispatch(
     cx: &mut AsyncMachineCx,
 ) -> Option<Vec<SNode>> {
     let amode = mode.map_or(AsyncMode::Inlined, AsyncMode::Raw);
-    match_async_dispatch_mode(n, amode, resume, cx)
+    let mut spec_consts = BTreeSet::new();
+    let (cont, _) =
+        match_async_dispatch_mode_with_tail(n, &[], amode, resume, cx, &mut spec_consts)?;
+    cx.consumed_consts.extend(spec_consts);
+    Some(cont)
 }
 
-pub(in crate::folds) fn match_async_dispatch_mode(
+fn arm_has_no_significant_stmts(arm: &[SNode]) -> bool {
+    arm.iter().all(|n| match n {
+        SNode::Honest(_) => true,
+        SNode::Stmts(run) => run.iter().all(is_phi_or_gen_state),
+        _ => false,
+    })
+}
+
+#[derive(Clone, Default)]
+pub(in crate::folds) struct AbruptFlow {
+    pub(in crate::folds) falls_through: bool,
+    pub(in crate::folds) has_unlabeled_break: bool,
+    pub(in crate::folds) labeled_breaks: BTreeSet<String>,
+    pub(in crate::folds) has_uncaught_throw: bool,
+}
+
+/// Single-pass `O(N log N)` bottom-up iterative abrupt/throw flow summary over `nodes`,
+/// avoiding nested subtree re-scans on `Labeled` / `While` chains (#147).
+pub(in crate::folds) fn compute_abrupt_flow(nodes: &[SNode]) -> AbruptFlow {
+    enum Step<'a> {
+        Seq {
+            slice: &'a [SNode],
+            idx: usize,
+            acc: Option<AbruptFlow>,
+        },
+        Node(&'a SNode),
+        FinishIf,
+        FinishLabeled(&'a str),
+        FinishInfiniteWhile(Option<&'a str>),
+        FinishCondLoop(Option<&'a str>),
+        FinishSwitch(usize),
+        FinishTry {
+            catch_count: usize,
+            has_catch_all: bool,
+            has_finally: bool,
+        },
+    }
+
+    let mut steps = vec![Step::Seq {
+        slice: nodes,
+        idx: 0,
+        acc: None,
+    }];
+    let mut vals: Vec<AbruptFlow> = Vec::new();
+
+    while let Some(step) = steps.pop() {
+        match step {
+            Step::Seq {
+                slice,
+                mut idx,
+                mut acc,
+            } => {
+                if let Some(mut prev) = acc.take() {
+                    let child = vals.pop().unwrap_or(AbruptFlow {
+                        falls_through: true,
+                        ..AbruptFlow::default()
+                    });
+                    prev.falls_through = child.falls_through;
+                    prev.has_unlabeled_break |= child.has_unlabeled_break;
+                    prev.labeled_breaks.extend(child.labeled_breaks);
+                    prev.has_uncaught_throw |= child.has_uncaught_throw;
+                    if !prev.falls_through {
+                        vals.push(prev);
+                        continue;
+                    }
+                    idx += 1;
+                    if idx >= slice.len() {
+                        vals.push(prev);
+                        continue;
+                    }
+                    steps.push(Step::Seq {
+                        slice,
+                        idx,
+                        acc: Some(prev),
+                    });
+                    steps.push(Step::Node(&slice[idx]));
+                    continue;
+                }
+                if idx >= slice.len() {
+                    vals.push(AbruptFlow {
+                        falls_through: true,
+                        ..AbruptFlow::default()
+                    });
+                    continue;
+                }
+                steps.push(Step::Seq {
+                    slice,
+                    idx,
+                    acc: Some(AbruptFlow {
+                        falls_through: true,
+                        ..AbruptFlow::default()
+                    }),
+                });
+                steps.push(Step::Node(&slice[idx]));
+            }
+            Step::Node(node) => match node {
+                SNode::Stmts(run) => {
+                    let mut flow = AbruptFlow {
+                        falls_through: true,
+                        ..AbruptFlow::default()
+                    };
+                    for l in run {
+                        match l {
+                            Leaf::Raw(Stmt::Throw(_)) => {
+                                flow.falls_through = false;
+                                flow.has_uncaught_throw = true;
+                                break;
+                            }
+                            Leaf::Raw(Stmt::Return(_) | Stmt::Unreachable) => {
+                                flow.falls_through = false;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    vals.push(flow);
+                }
+                SNode::Break { label: None } => vals.push(AbruptFlow {
+                    falls_through: false,
+                    has_unlabeled_break: true,
+                    ..AbruptFlow::default()
+                }),
+                SNode::Break { label: Some(l) } => {
+                    let mut labeled_breaks = BTreeSet::new();
+                    labeled_breaks.insert(l.clone());
+                    vals.push(AbruptFlow {
+                        falls_through: false,
+                        has_unlabeled_break: false,
+                        labeled_breaks,
+                        has_uncaught_throw: false,
+                    });
+                }
+                SNode::Continue { .. } => vals.push(AbruptFlow {
+                    falls_through: false,
+                    ..AbruptFlow::default()
+                }),
+                SNode::Honest(_) => vals.push(AbruptFlow {
+                    falls_through: true,
+                    ..AbruptFlow::default()
+                }),
+                SNode::Block(body) => steps.push(Step::Seq {
+                    slice: body,
+                    idx: 0,
+                    acc: None,
+                }),
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    steps.push(Step::FinishIf);
+                    steps.push(Step::Seq {
+                        slice: otherwise,
+                        idx: 0,
+                        acc: None,
+                    });
+                    steps.push(Step::Seq {
+                        slice: then,
+                        idx: 0,
+                        acc: None,
+                    });
+                }
+                SNode::Labeled { label, body } => {
+                    steps.push(Step::FinishLabeled(label.as_str()));
+                    steps.push(Step::Seq {
+                        slice: body,
+                        idx: 0,
+                        acc: None,
+                    });
+                }
+                SNode::While {
+                    label,
+                    cond: None,
+                    body,
+                } => {
+                    steps.push(Step::FinishInfiniteWhile(label.as_deref()));
+                    steps.push(Step::Seq {
+                        slice: body,
+                        idx: 0,
+                        acc: None,
+                    });
+                }
+                SNode::While {
+                    label,
+                    cond: Some(_),
+                    body,
+                }
+                | SNode::DoWhile { label, body, .. } => {
+                    steps.push(Step::FinishCondLoop(label.as_deref()));
+                    steps.push(Step::Seq {
+                        slice: body,
+                        idx: 0,
+                        acc: None,
+                    });
+                }
+                SNode::ForOf { body, .. } | SNode::ForIn { body, .. } => {
+                    steps.push(Step::FinishCondLoop(None));
+                    steps.push(Step::Seq {
+                        slice: body,
+                        idx: 0,
+                        acc: None,
+                    });
+                }
+                SNode::Switch { cases, .. } => {
+                    steps.push(Step::FinishSwitch(cases.len()));
+                    for c in cases.iter().rev() {
+                        steps.push(Step::Seq {
+                            slice: &c.body,
+                            idx: 0,
+                            acc: None,
+                        });
+                    }
+                }
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    let has_catch_all = catches.iter().any(|c| c.type_classes.is_empty());
+                    steps.push(Step::FinishTry {
+                        catch_count: catches.len(),
+                        has_catch_all,
+                        has_finally: finally.is_some(),
+                    });
+                    if let Some(f) = finally {
+                        steps.push(Step::Seq {
+                            slice: f,
+                            idx: 0,
+                            acc: None,
+                        });
+                    }
+                    for c in catches.iter().rev() {
+                        steps.push(Step::Seq {
+                            slice: &c.body,
+                            idx: 0,
+                            acc: None,
+                        });
+                    }
+                    steps.push(Step::Seq {
+                        slice: body,
+                        idx: 0,
+                        acc: None,
+                    });
+                }
+            },
+            Step::FinishIf => {
+                let mut o = vals.pop().unwrap_or_default();
+                let mut t = vals.pop().unwrap_or_default();
+                t.falls_through |= o.falls_through;
+                t.has_unlabeled_break |= o.has_unlabeled_break;
+                t.labeled_breaks.append(&mut o.labeled_breaks);
+                t.has_uncaught_throw |= o.has_uncaught_throw;
+                vals.push(t);
+            }
+            Step::FinishLabeled(lbl) => {
+                let mut b = vals.pop().unwrap_or_default();
+                let broke_self = b.labeled_breaks.remove(lbl);
+                b.falls_through |= broke_self;
+                vals.push(b);
+            }
+            Step::FinishInfiniteWhile(lbl) => {
+                let mut b = vals.pop().unwrap_or_default();
+                let broke_unlabeled = b.has_unlabeled_break;
+                b.has_unlabeled_break = false;
+                let broke_self = lbl.is_some_and(|l| b.labeled_breaks.remove(l));
+                b.falls_through = broke_unlabeled || broke_self;
+                vals.push(b);
+            }
+            Step::FinishCondLoop(lbl) => {
+                let mut b = vals.pop().unwrap_or_default();
+                b.has_unlabeled_break = false;
+                if let Some(l) = lbl {
+                    b.labeled_breaks.remove(l);
+                }
+                b.falls_through = true;
+                vals.push(b);
+            }
+            Step::FinishSwitch(case_count) => {
+                let mut out = AbruptFlow {
+                    falls_through: true,
+                    ..AbruptFlow::default()
+                };
+                for _ in 0..case_count {
+                    let mut c = vals.pop().unwrap_or_default();
+                    out.labeled_breaks.append(&mut c.labeled_breaks);
+                    out.has_uncaught_throw |= c.has_uncaught_throw;
+                }
+                vals.push(out);
+            }
+            Step::FinishTry {
+                catch_count,
+                has_catch_all,
+                has_finally,
+            } => {
+                let fin_flow = has_finally.then(|| vals.pop().unwrap_or_default());
+                let mut catches_fall_through = false;
+                let mut catches_unlabeled_break = false;
+                let mut catches_labeled_breaks = BTreeSet::new();
+                let mut catches_throw = false;
+                for _ in 0..catch_count {
+                    let mut c = vals.pop().unwrap_or_default();
+                    catches_fall_through |= c.falls_through;
+                    catches_unlabeled_break |= c.has_unlabeled_break;
+                    catches_labeled_breaks.append(&mut c.labeled_breaks);
+                    catches_throw |= c.has_uncaught_throw;
+                }
+                let mut b = vals.pop().unwrap_or_default();
+                let try_catch_falls = b.falls_through || catches_fall_through;
+                let mut has_uncaught_throw =
+                    (!has_catch_all && b.has_uncaught_throw) || catches_throw;
+                let mut has_unlabeled_break = b.has_unlabeled_break || catches_unlabeled_break;
+                b.labeled_breaks.append(&mut catches_labeled_breaks);
+
+                let falls_through = if let Some(mut ff) = fin_flow {
+                    has_uncaught_throw |= ff.has_uncaught_throw;
+                    if !ff.falls_through {
+                        has_unlabeled_break = ff.has_unlabeled_break;
+                        b.labeled_breaks = ff.labeled_breaks;
+                        false
+                    } else {
+                        has_unlabeled_break |= ff.has_unlabeled_break;
+                        b.labeled_breaks.append(&mut ff.labeled_breaks);
+                        try_catch_falls
+                    }
+                } else {
+                    try_catch_falls
+                };
+                vals.push(AbruptFlow {
+                    falls_through,
+                    has_unlabeled_break,
+                    labeled_breaks: b.labeled_breaks,
+                    has_uncaught_throw,
+                });
+            }
+        }
+    }
+    vals.pop().unwrap_or(AbruptFlow {
+        falls_through: true,
+        ..AbruptFlow::default()
+    })
+}
+
+/// Iteratively test whether every execution path through `nodes` terminates
+/// abruptly (`return`, `throw`, `break`, `continue`, or `unreachable`) without
+/// falling through to the following sibling statement.
+pub(in crate::folds) fn seq_ends_abruptly(nodes: &[SNode]) -> bool {
+    !compute_abrupt_flow(nodes).falls_through
+}
+
+/// Precompute `seq_ends_abruptly(slice)` for every non-empty sequence slice in
+/// `root` (keyed by `(slice.as_ptr() as usize, slice.len())`) alongside the set
+/// of individual `SNode` pointers (`node as *const SNode as usize`) that never
+/// fall through, in one bottom-up iterative post-order pass (`O(N log N)` time
+/// over `BTreeMap`/`BTreeSet`, zero recursion).
+pub(in crate::folds) fn precompute_abrupt_seqs(
+    root: &[SNode],
+) -> (BTreeMap<(usize, usize), bool>, BTreeSet<usize>) {
+    enum Step<'a> {
+        Seq {
+            slice: &'a [SNode],
+            idx: usize,
+            acc: Option<(AbruptFlow, bool)>,
+        },
+        Node(&'a SNode),
+        FinishIf,
+        FinishLabeled(&'a str),
+        FinishInfiniteWhile(Option<&'a str>),
+        FinishCondLoop(Option<&'a str>),
+        FinishSwitch(usize),
+        FinishTry {
+            catch_count: usize,
+            has_catch_all: bool,
+            has_finally: bool,
+        },
+    }
+
+    let mut out = BTreeMap::new();
+    let mut abrupt_nodes = BTreeSet::new();
+    let mut steps = vec![Step::Seq {
+        slice: root,
+        idx: 0,
+        acc: None,
+    }];
+    let mut vals: Vec<AbruptFlow> = Vec::new();
+
+    while let Some(step) = steps.pop() {
+        match step {
+            Step::Seq {
+                slice,
+                mut idx,
+                mut acc,
+            } => {
+                if let Some((mut prev, mut frozen)) = acc.take() {
+                    let child = vals.pop().unwrap_or(AbruptFlow {
+                        falls_through: true,
+                        ..AbruptFlow::default()
+                    });
+                    if !child.falls_through {
+                        abrupt_nodes.insert(&slice[idx] as *const SNode as usize);
+                    }
+                    if !frozen {
+                        prev.falls_through = child.falls_through;
+                        prev.has_unlabeled_break |= child.has_unlabeled_break;
+                        prev.labeled_breaks.extend(child.labeled_breaks);
+                        prev.has_uncaught_throw |= child.has_uncaught_throw;
+                        if !prev.falls_through {
+                            frozen = true;
+                        }
+                    }
+                    idx += 1;
+                    if idx >= slice.len() {
+                        if !slice.is_empty() {
+                            out.insert((slice.as_ptr() as usize, slice.len()), !prev.falls_through);
+                        }
+                        vals.push(prev);
+                        continue;
+                    }
+                    steps.push(Step::Seq {
+                        slice,
+                        idx,
+                        acc: Some((prev, frozen)),
+                    });
+                    steps.push(Step::Node(&slice[idx]));
+                    continue;
+                }
+                if idx >= slice.len() {
+                    vals.push(AbruptFlow {
+                        falls_through: true,
+                        ..AbruptFlow::default()
+                    });
+                    continue;
+                }
+                steps.push(Step::Seq {
+                    slice,
+                    idx,
+                    acc: Some((
+                        AbruptFlow {
+                            falls_through: true,
+                            ..AbruptFlow::default()
+                        },
+                        false,
+                    )),
+                });
+                steps.push(Step::Node(&slice[idx]));
+            }
+            Step::Node(node) => match node {
+                SNode::Stmts(run) => {
+                    let mut flow = AbruptFlow {
+                        falls_through: true,
+                        ..AbruptFlow::default()
+                    };
+                    for l in run {
+                        match l {
+                            Leaf::Raw(Stmt::Throw(_)) => {
+                                flow.falls_through = false;
+                                flow.has_uncaught_throw = true;
+                                break;
+                            }
+                            Leaf::Raw(Stmt::Return(_) | Stmt::Unreachable) => {
+                                flow.falls_through = false;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    vals.push(flow);
+                }
+                SNode::Break { label: None } => vals.push(AbruptFlow {
+                    falls_through: false,
+                    has_unlabeled_break: true,
+                    ..AbruptFlow::default()
+                }),
+                SNode::Break { label: Some(l) } => {
+                    let mut labeled_breaks = BTreeSet::new();
+                    labeled_breaks.insert(l.clone());
+                    vals.push(AbruptFlow {
+                        falls_through: false,
+                        has_unlabeled_break: false,
+                        labeled_breaks,
+                        has_uncaught_throw: false,
+                    });
+                }
+                SNode::Continue { .. } => vals.push(AbruptFlow {
+                    falls_through: false,
+                    ..AbruptFlow::default()
+                }),
+                SNode::Honest(_) => vals.push(AbruptFlow {
+                    falls_through: true,
+                    ..AbruptFlow::default()
+                }),
+                SNode::Block(body) => steps.push(Step::Seq {
+                    slice: body,
+                    idx: 0,
+                    acc: None,
+                }),
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    steps.push(Step::FinishIf);
+                    steps.push(Step::Seq {
+                        slice: otherwise,
+                        idx: 0,
+                        acc: None,
+                    });
+                    steps.push(Step::Seq {
+                        slice: then,
+                        idx: 0,
+                        acc: None,
+                    });
+                }
+                SNode::Labeled { label, body } => {
+                    steps.push(Step::FinishLabeled(label.as_str()));
+                    steps.push(Step::Seq {
+                        slice: body,
+                        idx: 0,
+                        acc: None,
+                    });
+                }
+                SNode::While {
+                    label,
+                    cond: None,
+                    body,
+                } => {
+                    steps.push(Step::FinishInfiniteWhile(label.as_deref()));
+                    steps.push(Step::Seq {
+                        slice: body,
+                        idx: 0,
+                        acc: None,
+                    });
+                }
+                SNode::While {
+                    label,
+                    cond: Some(_),
+                    body,
+                }
+                | SNode::DoWhile { label, body, .. } => {
+                    steps.push(Step::FinishCondLoop(label.as_deref()));
+                    steps.push(Step::Seq {
+                        slice: body,
+                        idx: 0,
+                        acc: None,
+                    });
+                }
+                SNode::ForOf { body, .. } | SNode::ForIn { body, .. } => {
+                    steps.push(Step::FinishCondLoop(None));
+                    steps.push(Step::Seq {
+                        slice: body,
+                        idx: 0,
+                        acc: None,
+                    });
+                }
+                SNode::Switch { cases, .. } => {
+                    steps.push(Step::FinishSwitch(cases.len()));
+                    for c in cases.iter().rev() {
+                        steps.push(Step::Seq {
+                            slice: &c.body,
+                            idx: 0,
+                            acc: None,
+                        });
+                    }
+                }
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    let has_catch_all = catches.iter().any(|c| c.type_classes.is_empty());
+                    steps.push(Step::FinishTry {
+                        catch_count: catches.len(),
+                        has_catch_all,
+                        has_finally: finally.is_some(),
+                    });
+                    if let Some(f) = finally {
+                        steps.push(Step::Seq {
+                            slice: f,
+                            idx: 0,
+                            acc: None,
+                        });
+                    }
+                    for c in catches.iter().rev() {
+                        steps.push(Step::Seq {
+                            slice: &c.body,
+                            idx: 0,
+                            acc: None,
+                        });
+                    }
+                    steps.push(Step::Seq {
+                        slice: body,
+                        idx: 0,
+                        acc: None,
+                    });
+                }
+            },
+            Step::FinishIf => {
+                let mut o = vals.pop().unwrap_or_default();
+                let mut t = vals.pop().unwrap_or_default();
+                t.falls_through |= o.falls_through;
+                t.has_unlabeled_break |= o.has_unlabeled_break;
+                t.labeled_breaks.append(&mut o.labeled_breaks);
+                t.has_uncaught_throw |= o.has_uncaught_throw;
+                vals.push(t);
+            }
+            Step::FinishLabeled(lbl) => {
+                let mut b = vals.pop().unwrap_or_default();
+                let broke_self = b.labeled_breaks.remove(lbl);
+                b.falls_through |= broke_self;
+                vals.push(b);
+            }
+            Step::FinishInfiniteWhile(lbl) => {
+                let mut b = vals.pop().unwrap_or_default();
+                let broke_unlabeled = b.has_unlabeled_break;
+                b.has_unlabeled_break = false;
+                let broke_self = lbl.is_some_and(|l| b.labeled_breaks.remove(l));
+                b.falls_through = broke_unlabeled || broke_self;
+                vals.push(b);
+            }
+            Step::FinishCondLoop(lbl) => {
+                let mut b = vals.pop().unwrap_or_default();
+                b.has_unlabeled_break = false;
+                if let Some(l) = lbl {
+                    b.labeled_breaks.remove(l);
+                }
+                b.falls_through = true;
+                vals.push(b);
+            }
+            Step::FinishSwitch(case_count) => {
+                let mut sw = AbruptFlow {
+                    falls_through: true,
+                    ..AbruptFlow::default()
+                };
+                for _ in 0..case_count {
+                    let mut c = vals.pop().unwrap_or_default();
+                    sw.labeled_breaks.append(&mut c.labeled_breaks);
+                    sw.has_uncaught_throw |= c.has_uncaught_throw;
+                }
+                vals.push(sw);
+            }
+            Step::FinishTry {
+                catch_count,
+                has_catch_all,
+                has_finally,
+            } => {
+                let fin_flow = has_finally.then(|| vals.pop().unwrap_or_default());
+                let mut catches_fall_through = false;
+                let mut catches_unlabeled_break = false;
+                let mut catches_labeled_breaks = BTreeSet::new();
+                let mut catches_throw = false;
+                for _ in 0..catch_count {
+                    let mut c = vals.pop().unwrap_or_default();
+                    catches_fall_through |= c.falls_through;
+                    catches_unlabeled_break |= c.has_unlabeled_break;
+                    catches_labeled_breaks.append(&mut c.labeled_breaks);
+                    catches_throw |= c.has_uncaught_throw;
+                }
+                let mut b = vals.pop().unwrap_or_default();
+                let try_catch_falls = b.falls_through || catches_fall_through;
+                let mut has_uncaught_throw =
+                    (!has_catch_all && b.has_uncaught_throw) || catches_throw;
+                let mut has_unlabeled_break = b.has_unlabeled_break || catches_unlabeled_break;
+                b.labeled_breaks.append(&mut catches_labeled_breaks);
+
+                let falls_through = if let Some(mut ff) = fin_flow {
+                    has_uncaught_throw |= ff.has_uncaught_throw;
+                    if !ff.falls_through {
+                        has_unlabeled_break = ff.has_unlabeled_break;
+                        b.labeled_breaks = ff.labeled_breaks;
+                        false
+                    } else {
+                        has_unlabeled_break |= ff.has_unlabeled_break;
+                        b.labeled_breaks.append(&mut ff.labeled_breaks);
+                        try_catch_falls
+                    }
+                } else {
+                    try_catch_falls
+                };
+                vals.push(AbruptFlow {
+                    falls_through,
+                    has_unlabeled_break,
+                    labeled_breaks: b.labeled_breaks,
+                    has_uncaught_throw,
+                });
+            }
+        }
+    }
+    (out, abrupt_nodes)
+}
+
+/// Iteratively test whether every execution path through `nodes` terminates
+/// abruptly via `return`, `break`, `continue`, or `unreachable` with **zero**
+/// uncaught `Stmt::Throw` statements anywhere in `nodes` (#147).
+pub(in crate::folds) fn seq_ends_abruptly_without_throw(nodes: &[SNode]) -> bool {
+    let flow = compute_abrupt_flow(nodes);
+    !flow.falls_through && !flow.has_uncaught_throw
+}
+
+pub(in crate::folds) fn match_async_dispatch_mode_with_tail(
     n: &SNode,
+    sibling_tail: &[SNode],
     mode: AsyncMode,
     resume: Option<ValueId>,
-    cx: &mut AsyncMachineCx,
-) -> Option<Vec<SNode>> {
+    cx: &AsyncMachineCx,
+    spec_consts: &mut BTreeSet<ValueId>,
+) -> Option<(Vec<SNode>, bool)> {
     let SNode::If {
         cond,
         then,
@@ -811,15 +1696,24 @@ pub(in crate::folds) fn match_async_dispatch_mode(
                 return None;
             }
         }
+        AsyncMode::NeqThrow(cid) => {
+            if temp_value(e) != Some(cid) {
+                return None;
+            }
+            positive = !positive;
+        }
         AsyncMode::Raw(_) | AsyncMode::Inlined => {
             let Expr::Compare {
-                op: CmpOp::Eq,
+                op: op @ (CmpOp::Eq | CmpOp::StrictEq | CmpOp::NotEq | CmpOp::StrictNotEq),
                 left,
                 right,
             } = e
             else {
                 return None;
             };
+            if matches!(op, CmpOp::NotEq | CmpOp::StrictNotEq) {
+                positive = !positive;
+            }
             let is_mode = |e: &Expr| match mode {
                 AsyncMode::Raw(md) => temp_value(e) == Some(md),
                 AsyncMode::Inlined => matches!(
@@ -829,12 +1723,12 @@ pub(in crate::folds) fn match_async_dispatch_mode(
                         genobj: mg,
                     } if temp_value(mg).is_some_and(|v| genobj.contains(&v))
                 ),
-                AsyncMode::EqThrow(_) => unreachable!(),
+                AsyncMode::EqThrow(_) | AsyncMode::NeqThrow(_) => false,
             };
             let bits = if is_mode(left) {
-                resolve_num(right, &cx.const_env, &mut cx.consumed_consts)
+                resolve_num(right, &cx.const_env, spec_consts)
             } else if is_mode(right) {
-                resolve_num(left, &cx.const_env, &mut cx.consumed_consts)
+                resolve_num(left, &cx.const_env, spec_consts)
             } else {
                 None
             }?;
@@ -850,14 +1744,24 @@ pub(in crate::folds) fn match_async_dispatch_mode(
         (otherwise, then)
     };
     if check_async_throw_arm(throw_arm, resume, genobj).is_some() {
-        return Some(cont.clone());
+        return Some((cont.clone(), false));
     }
     // N70: the loop-exit routing (break arm) — the continuation arm is
     // spliced in place exactly as for the inline-throw shape. The exit
     // throw the `break` routed to stays in place (dead post-fold: the
     // loop's remaining exits are terminal).
     if check_async_break_arm(throw_arm, resume, cx).is_some() {
-        return Some(cont.clone());
+        return Some((cont.clone(), false));
+    }
+    // OHOS 5.1–7.0 es2abc abrupt-`then` sibling-throw shape:
+    // `if (GetResumeMode(g) != 1.0) { <abrupt cont> } throw <resume>;`
+    if !sibling_tail.is_empty()
+        && arm_has_no_significant_stmts(throw_arm)
+        && seq_ends_abruptly(cont)
+        && (check_async_throw_arm(sibling_tail, resume, genobj).is_some()
+            || check_async_break_arm(sibling_tail, resume, cx).is_some())
+    {
+        return Some((cont.clone(), true));
     }
     None
 }
@@ -944,24 +1848,42 @@ pub(in crate::folds) fn check_async_break_arm(
 
 /// The rewrite pass: children first (inner sites fold before the
 /// outer sites whose continuations contain them), then the scan.
-pub(in crate::folds) fn async_machine_seq(
+fn async_machine_seq_tracked(
     nodes: &mut Vec<SNode>,
     cx: &mut AsyncMachineCx,
     stats: &mut FoldStats,
+    forbidden_temps: &BTreeSet<ValueId>,
+    matched_uses: &mut BTreeMap<ValueId, usize>,
+    matched_decls: &mut BTreeMap<ValueId, usize>,
 ) {
     fold_snode_vecs_postorder(nodes, |seq| {
         let mut i = 0;
         while i + 1 < seq.len() {
             let site = match_await_site(seq, i, cx);
             match site {
-                Some(site) => {
+                Some(site)
+                    if site
+                        .awaited_temp
+                        .is_none_or(|at| !forbidden_temps.contains(&at))
+                        && site
+                            .mode_temp
+                            .is_none_or(|(cid, _)| !forbidden_temps.contains(&cid)) =>
+                {
                     let Some(&(insert_ni, insert_li)) = site.remove.last() else {
                         i += 1;
                         continue;
                     };
+                    if let Some(at) = site.awaited_temp {
+                        *matched_decls.entry(at).or_insert(0) += 1;
+                        *matched_uses.entry(at).or_insert(0) += 1;
+                    }
+                    if let Some((cid, c_uses)) = site.mode_temp {
+                        *matched_decls.entry(cid).or_insert(0) += 1;
+                        *matched_uses.entry(cid).or_insert(0) += c_uses;
+                    }
                     for &(rni, rli) in &site.remove {
                         let SNode::Stmts(run) = &mut seq[rni] else {
-                            unreachable!()
+                            continue;
                         };
                         run.remove(rli);
                     }
@@ -969,13 +1891,10 @@ pub(in crate::folds) fn async_machine_seq(
                         value: Box::new(site.awaited),
                         uncaught: true,
                     };
-                    {
-                        let SNode::Stmts(run) = &mut seq[insert_ni] else {
-                            unreachable!()
-                        };
+                    if let SNode::Stmts(run) = &mut seq[insert_ni] {
                         let insert_at = insert_li.min(run.len());
                         match site.resume {
-                            Some((r, name)) if cx.uses.get(&r).copied().unwrap_or(0) > 1 => {
+                            Some((r, name)) => {
                                 run.insert(
                                     insert_at,
                                     Leaf::Raw(Stmt::Declare {
@@ -985,19 +1904,62 @@ pub(in crate::folds) fn async_machine_seq(
                                         value_id: r,
                                     }),
                                 );
-                                stats.async_machine_bound += 1;
+                                cx.folded_resumes.insert(r);
                             }
-                            _ => run.insert(insert_at, Leaf::Raw(Stmt::Expr(aw))),
+                            None => run.insert(insert_at, Leaf::Raw(Stmt::Expr(aw))),
                         }
                     }
                     stats.async_machine_sites += 1;
-                    seq.splice(
-                        i + site.dispatch_off..i + site.dispatch_off + 1,
-                        site.continuation,
-                    );
+                    seq.splice(i + site.dispatch_off..site.dispatch_end, site.continuation);
                     i = insert_ni + 1;
                 }
-                None => i += 1,
+                _ => i += 1,
+            }
+        }
+    });
+}
+
+/// Downgrade tentatively bound `const <r> = await <v>;` declarations to bare
+/// `await <v>;` expression statements whenever `<r>` has `0` remaining uses
+/// across the folded body (including tail-duplicated `K`-copy await sites whose
+/// `K` throw arms have all dissolved), and count `stats.async_machine_bound`
+/// for sites whose resume binding remains live.
+fn finalize_folded_async_resumes(
+    nodes: &mut [SNode],
+    folded_resumes: &BTreeSet<ValueId>,
+    stats: &mut FoldStats,
+) {
+    if folded_resumes.is_empty() {
+        return;
+    }
+    let mut post_uses: BTreeMap<ValueId, usize> = BTreeMap::new();
+    count_temp_uses(nodes, &mut post_uses);
+    walk_stmts_runs_mut(nodes, |run| {
+        for leaf in run.iter_mut() {
+            let downgrade_or_keep = match leaf {
+                Leaf::Raw(Stmt::Declare {
+                    mutable: false,
+                    value: Expr::Await { uncaught: true, .. },
+                    value_id,
+                    ..
+                }) if folded_resumes.contains(value_id) => {
+                    Some(post_uses.get(value_id).copied().unwrap_or(0) == 0)
+                }
+                _ => None,
+            };
+            match downgrade_or_keep {
+                Some(true) => {
+                    let Leaf::Raw(Stmt::Declare { value, .. }) =
+                        std::mem::replace(leaf, Leaf::Raw(Stmt::Unreachable))
+                    else {
+                        continue;
+                    };
+                    *leaf = Leaf::Raw(Stmt::Expr(value));
+                }
+                Some(false) => {
+                    stats.async_machine_bound += 1;
+                }
+                None => {}
             }
         }
     });
@@ -1016,7 +1978,86 @@ pub(in crate::folds) fn sweep_async_machinery(
     aliases: &BTreeSet<ValueId>,
     consumed: &BTreeSet<ValueId>,
 ) {
-    let mut uses: BTreeMap<ValueId, usize> = BTreeMap::new();
+    sweep_async_machinery_with_extra_live(nodes, &[], genobj, aliases, consumed);
+}
+
+fn walk_control_header_exprs(nodes: &[SNode], f: &mut dyn FnMut(&Expr)) {
+    let mut stack: Vec<&[SNode]> = vec![nodes];
+    while let Some(slice) = stack.pop() {
+        for n in slice {
+            match n {
+                SNode::Stmts(_)
+                | SNode::Break { .. }
+                | SNode::Continue { .. }
+                | SNode::Honest(_) => {}
+                SNode::If {
+                    cond,
+                    then,
+                    otherwise,
+                } => {
+                    f(cond);
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::While { cond, body, .. } => {
+                    if let Some(c) = cond {
+                        f(c);
+                    }
+                    stack.push(body);
+                }
+                SNode::DoWhile { body, cond, .. } => {
+                    f(cond);
+                    stack.push(body);
+                }
+                SNode::ForOf { iter, body, .. } => {
+                    f(iter);
+                    stack.push(body);
+                }
+                SNode::ForIn { obj, body, .. } => {
+                    f(obj);
+                    stack.push(body);
+                }
+                SNode::Labeled { body, .. } | SNode::Block(body) => stack.push(body),
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(fin) = finally {
+                        stack.push(fin);
+                    }
+                    for c in catches.iter().rev() {
+                        stack.push(&c.body);
+                    }
+                    stack.push(body);
+                }
+                SNode::Switch { disc, cases } => {
+                    f(disc);
+                    for c in cases.iter().rev() {
+                        for t in &c.tests {
+                            f(t);
+                        }
+                        stack.push(&c.body);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(in crate::folds) fn sweep_async_machinery_with_extra_live(
+    nodes: &mut [SNode],
+    extra_live_seqs: &[&[SNode]],
+    genobj: ValueId,
+    aliases: &BTreeSet<ValueId>,
+    consumed: &BTreeSet<ValueId>,
+) {
+    let mut extra_uses: BTreeMap<ValueId, usize> = BTreeMap::new();
+    for seq in extra_live_seqs {
+        count_temp_uses(seq, &mut extra_uses);
+    }
+    let mut uses: BTreeMap<ValueId, usize> = extra_uses.clone();
     count_temp_uses(nodes, &mut uses);
     // Phi temps by name (PhiAssign targets are name-linked).
     let mut phi_ids: BTreeMap<String, ValueId> = BTreeMap::new();
@@ -1025,6 +2066,13 @@ pub(in crate::folds) fn sweep_async_machinery(
             phi_ids.insert(name.clone(), *value_id);
         }
     });
+    for seq in extra_live_seqs {
+        walk_leaves(seq, &mut |l| {
+            if let Leaf::Raw(Stmt::PhiDecl { name, value_id }) = l {
+                phi_ids.insert(name.clone(), *value_id);
+            }
+        });
+    }
     // Classify alias uses: a `phi = <alias>` assign FEEDS the phi
     // target (bookkeeping); any other occurrence is a REAL use. An
     // alias is dead bookkeeping when it has no real use and every phi
@@ -1032,6 +2080,17 @@ pub(in crate::folds) fn sweep_async_machinery(
     // N70: `v62 = v65; v65 = v7` — transitive, so a fixpoint).
     let mut feeds: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
     let mut real_use: BTreeSet<ValueId> = BTreeSet::new();
+    let mark_expr_aliases = |root: &Expr, real: &mut BTreeSet<ValueId>| {
+        let mut estack = vec![root];
+        while let Some(cur) = estack.pop() {
+            if let Expr::Temp { value, .. } = cur
+                && aliases.contains(value)
+            {
+                real.insert(*value);
+            }
+            estack.extend(expr_children(cur));
+        }
+    };
     // Alias-valued assigns into DEAD non-alias phi temps lose just the
     // assign (the temp keeps its other sources) — the pre-N70 behavior.
     let mut strip_only: BTreeSet<String> = BTreeSet::new();
@@ -1039,11 +2098,7 @@ pub(in crate::folds) fn sweep_async_machinery(
         if let Leaf::Raw(Stmt::PhiAssign { target, value, .. }) = l {
             let Some(v) = temp_value(value) else {
                 // A richer phi-assign value may still read an alias.
-                for a in aliases {
-                    if expr_uses_value(value, *a) {
-                        real_use.insert(*a);
-                    }
-                }
+                mark_expr_aliases(value, &mut real_use);
                 return;
             };
             if !aliases.contains(&v) {
@@ -1063,13 +2118,39 @@ pub(in crate::folds) fn sweep_async_machinery(
             return;
         }
         for e in leaf_exprs(l) {
-            for a in aliases {
-                if expr_uses_value(e, *a) {
-                    real_use.insert(*a);
-                }
-            }
+            mark_expr_aliases(e, &mut real_use);
         }
     });
+    // Also scan all control-header expressions (`If.cond`, `While.cond`, `DoWhile.cond`,
+    // `ForOf.iter`, `ForIn.obj`, `Switch.disc`, `Switch.cases[].tests`) in `nodes` (#147)
+    // because `walk_leaves` visits only `SNode::Stmts` leaves.
+    walk_control_header_exprs(nodes, &mut |e| {
+        mark_expr_aliases(e, &mut real_use);
+    });
+    // Any occurrence of an alias (including control-header expressions such as
+    // `If.cond` / `Switch.disc` / loop headers counted by `extra_uses`) or `PhiAssign`
+    // inside stashed `extra_live_seqs` (such as `pending_ys_cleanups` restored later
+    // by `reconcile_ys_return_cleanups`) is a live use because `strip_genobj_phi_assigns`
+    // only strips `nodes` (#147).
+    for &a in aliases {
+        if extra_uses.get(&a).copied().unwrap_or(0) > 0 {
+            real_use.insert(a);
+        }
+    }
+    let mut extra_remaining_phi_targets: BTreeSet<String> = BTreeSet::new();
+    for seq in extra_live_seqs {
+        walk_leaves(seq, &mut |l| {
+            if let Leaf::Raw(Stmt::PhiAssign { target, .. }) = l {
+                extra_remaining_phi_targets.insert(target.clone());
+                if let Some(&tv) = phi_ids.get(target)
+                    && aliases.contains(&tv)
+                {
+                    real_use.insert(tv);
+                }
+            }
+        });
+    }
+    strip_only.retain(|t| !extra_remaining_phi_targets.contains(t));
     // Backward fixpoint: an alias is alive when it has a real use or
     // feeds an alive alias.
     let mut alive: BTreeSet<ValueId> = real_use;
@@ -1102,23 +2183,23 @@ pub(in crate::folds) fn sweep_async_machinery(
             .collect();
         let mut phi_targets = dead_alias_names.clone();
         phi_targets.extend(strip_only);
-        dead.insert(genobj);
-        if !phi_targets.is_empty() {
+        let genobj_remaining_uses = if !phi_targets.is_empty() {
             strip_genobj_phi_assigns(nodes, aliases, &phi_targets);
-            let mut remaining: BTreeSet<String> = BTreeSet::new();
+            let mut remaining: BTreeSet<String> = extra_remaining_phi_targets;
             walk_leaves(nodes, &mut |l| {
                 if let Leaf::Raw(Stmt::PhiAssign { target, .. }) = l {
                     remaining.insert(target.clone());
                 }
             });
-            // The pre-computed use counts still charge dead aliases
-            // for the (removed) feed assigns — zero them for the decl
-            // sweep.
-            let mut uses_adj = uses.clone();
-            for vid in aliases.iter().filter(|v| !alive.contains(*v)) {
-                uses_adj.insert(*vid, 0);
-            }
-            strip_dead_phi_decls(nodes, &phi_targets, &remaining, &uses_adj);
+            let mut post_uses: BTreeMap<ValueId, usize> = extra_uses.clone();
+            count_temp_uses(nodes, &mut post_uses);
+            strip_dead_phi_decls(nodes, &phi_targets, &remaining, &post_uses);
+            post_uses.get(&genobj).copied().unwrap_or(0)
+        } else {
+            uses.get(&genobj).copied().unwrap_or(0)
+        };
+        if genobj_remaining_uses == 0 && extra_uses.get(&genobj).copied().unwrap_or(0) == 0 {
+            dead.insert(genobj);
         }
     } else if !strip_only.is_empty() {
         // Even when the genObj alias web remains alive (e.g. a subsequent

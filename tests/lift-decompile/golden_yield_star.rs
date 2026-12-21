@@ -98,7 +98,6 @@ function func_main_0() {
 };
   outer = function* outer() {
   /* rethrow-only try/catch dissolved (semantic no-op) */
-  const v39 = /*CreateGenerator plumbing*/ outer;
   const inner$1 = inner;
   const value$1 = yield* inner$1();
   yield value$1;
@@ -133,7 +132,6 @@ let log;
 function func_main_0() {
   outer = function* outer() {
   /* rethrow-only try/catch dissolved (semantic no-op) */
-  const v5 = /*CreateGenerator plumbing*/ outer;
   yield 0.0;
   yield* [10.0, 20.0, 30.0];
   yield 99.0;
@@ -182,7 +180,6 @@ function func_main_0() {
 };
   outer = function* outer() {
   /* rethrow-only try/catch dissolved (semantic no-op) */
-  const v33 = /*CreateGenerator plumbing*/ outer;
   const boom$1 = boom;
   yield* boom$1();
   yield "after";
@@ -244,7 +241,6 @@ fn golden_yield_star_delegate_async() {
   /* rethrow-only try/catch dissolved (semantic no-op) */
   const v131 = /*CreateGenerator plumbing*/ outer;
   const inner$1 = inner;
-  /* rethrow-only try/catch dissolved (semantic no-op) */
   /* try region 1: protected statements are not contiguous in the structured output — this is wrapper #2 for the same region (catch body duplicated, finally-style) */
   const value$2 = yield* inner$1();
   yield value$2;

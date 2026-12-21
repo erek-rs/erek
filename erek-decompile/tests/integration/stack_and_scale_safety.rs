@@ -1064,3 +1064,688 @@ fn single_block_8192_load_store_pairs_decompile_soundly_on_256k_stack() {
         );
     });
 }
+
+#[test]
+fn stack_256k_deeply_nested_hermes_legacy_gen_try_finally_and_yield_guards() {
+    use erek_ir::consts::Const;
+    use erek_ir::{BlockId, Catch, FrameAbi, TryRegion};
+
+    let mut m = mk_module();
+    let f = add_func_kind(&mut m, "deepGenFin", FunctionKind::Generator);
+    m.func_mut(f).unwrap().frame_abi = FrameAbi::HERMES_DEFAULT;
+    let _this = add_param(&mut m, f);
+    let p_sink = add_param(&mut m, f);
+
+    let b_entry = entry_of(&m, f);
+    let b_entry_ret = add_block(&mut m, f);
+    let cur_b = add_block(&mut m, f);
+
+    let undef_cid = m.consts.intern(Const::Undefined);
+    let f_self = emit(&mut m, b_entry, Op::LoadConst(undef_cid));
+    let genobj = emit(&mut m, b_entry, Op::CreateGenerator { func: f_self });
+    let m0 = emit(&mut m, b_entry, Op::GetResumeMode { genobj });
+    let z0 = load_number(&mut m, b_entry, 0.0);
+    let eq0 = emit(
+        &mut m,
+        b_entry,
+        Op::Compare {
+            op: CmpOp::StrictEq,
+            lhs: m0,
+            rhs: z0,
+        },
+    );
+    let c0 = emit(
+        &mut m,
+        b_entry,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: eq0,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_entry,
+        Op::CondBranch {
+            cond: c0,
+            true_dest: b_entry_ret,
+            false_dest: cur_b,
+        },
+    );
+    link(&mut m, b_entry, b_entry_ret);
+    link(&mut m, b_entry, cur_b);
+    let u0 = emit(&mut m, b_entry_ret, Op::LoadConst(undef_cid));
+    emit_void(&mut m, b_entry_ret, Op::Return { value: Some(u0) });
+
+    // 1. Build 64 nested `try { p_sink(1000 + level); ... } finally { p_sink(level); }` layers
+    //    (producing >2,000 split Stage-B `Try` wrappers coalesced into a 64-deep `SNode::Try` AST),
+    // 2. Followed by an in-`try` plain `yield` + `.return()` guard whose absorbed normal & early
+    //    `finally` copies strip cleanly and expose the `yield` guard (`gen_driver_sites == 2`).
+    let depth = 64usize;
+    let mut pre_blocks: Vec<BlockId> = Vec::with_capacity(depth);
+    pre_blocks.push(cur_b);
+    for _ in 1..depth {
+        pre_blocks.push(add_block(&mut m, f));
+    }
+    let mut catch_blocks = vec![b_entry; depth];
+    let mut post_blocks = vec![b_entry; depth];
+    for level in (0..depth).rev() {
+        catch_blocks[level] = add_block(&mut m, f);
+        post_blocks[level] = add_block(&mut m, f);
+    }
+    let b_yield_try = add_block(&mut m, f);
+    let b_yield_ret = add_block(&mut m, f);
+    let b_yield_catch = add_block(&mut m, f);
+    let b_after_yield = add_block(&mut m, f);
+
+    for level in 0..depth {
+        let b = pre_blocks[level];
+        let next_b = if level + 1 < depth {
+            pre_blocks[level + 1]
+        } else {
+            post_blocks[depth - 1]
+        };
+        let n = load_number(&mut m, b, (1000 + level) as f64);
+        let _ = emit(
+            &mut m,
+            b,
+            Op::Call {
+                kind: CallKind::Dynamic,
+                callee: p_sink,
+                this: None,
+                args: vec![n],
+            },
+        );
+        emit_void(&mut m, b, Op::Branch { dest: next_b });
+        link(&mut m, b, next_b);
+    }
+
+    // Normal completion unwinds `post_blocks[depth - 1] -> ... -> post_blocks[0] -> b_yield_try`:
+    for level in (0..depth).rev() {
+        let pb = post_blocks[level];
+        let next_pb = if level > 0 {
+            post_blocks[level - 1]
+        } else {
+            b_yield_try
+        };
+        let lc = load_number(&mut m, pb, level as f64);
+        let _ = emit(
+            &mut m,
+            pb,
+            Op::Call {
+                kind: CallKind::Dynamic,
+                callee: p_sink,
+                this: None,
+                args: vec![lc],
+            },
+        );
+        emit_void(&mut m, pb, Op::Branch { dest: next_pb });
+        link(&mut m, pb, next_pb);
+    }
+
+    // Register contiguous nested `TryRegion`s innermost-outward (`63..=0`):
+    let mut inner_protected: Vec<BlockId> = Vec::new();
+    for level in (0..depth).rev() {
+        let catch_b = catch_blocks[level];
+        let exc = add_exception_param(&mut m, catch_b);
+        let lvl_c = load_number(&mut m, catch_b, level as f64);
+        let _ = emit(
+            &mut m,
+            catch_b,
+            Op::Call {
+                kind: CallKind::Dynamic,
+                callee: p_sink,
+                this: None,
+                args: vec![lvl_c],
+            },
+        );
+        emit_void(&mut m, catch_b, Op::Throw { value: exc });
+        emit_void(&mut m, catch_b, Op::Unreachable);
+
+        let mut protected = vec![pre_blocks[level]];
+        protected.extend_from_slice(&inner_protected);
+        for &blk in &protected {
+            link_exc(&mut m, blk, catch_b);
+        }
+        m.func_mut(f).unwrap().try_regions.push(TryRegion {
+            protected: protected.clone(),
+            catches: vec![Catch {
+                handler: catch_b,
+                exception: exc,
+                type_class: None,
+            }],
+        });
+
+        protected.push(catch_b);
+        protected.push(post_blocks[level]);
+        inner_protected = protected;
+    }
+
+    // Trailing `try { const yv = yield p_sink; if (mode === 0) { p_sink(900); return yv; } } finally { p_sink(900); }`:
+    let yv = emit(
+        &mut m,
+        b_yield_try,
+        Op::SuspendGenerator {
+            genobj,
+            value: p_sink,
+        },
+    );
+    let ym = emit(&mut m, b_yield_try, Op::GetResumeMode { genobj });
+    let yz = load_number(&mut m, b_yield_try, 0.0);
+    let yeq = emit(
+        &mut m,
+        b_yield_try,
+        Op::Compare {
+            op: CmpOp::StrictEq,
+            lhs: ym,
+            rhs: yz,
+        },
+    );
+    let yc = emit(
+        &mut m,
+        b_yield_try,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: yeq,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_yield_try,
+        Op::CondBranch {
+            cond: yc,
+            true_dest: b_yield_ret,
+            false_dest: b_after_yield,
+        },
+    );
+    link(&mut m, b_yield_try, b_yield_ret);
+    link(&mut m, b_yield_try, b_after_yield);
+
+    let f900_ret = load_number(&mut m, b_yield_ret, 900.0);
+    let _ = emit(
+        &mut m,
+        b_yield_ret,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: p_sink,
+            this: None,
+            args: vec![f900_ret],
+        },
+    );
+    emit_void(&mut m, b_yield_ret, Op::Return { value: Some(yv) });
+
+    let f900_norm = load_number(&mut m, b_after_yield, 900.0);
+    let _ = emit(
+        &mut m,
+        b_after_yield,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: p_sink,
+            this: None,
+            args: vec![f900_norm],
+        },
+    );
+    emit_void(&mut m, b_after_yield, Op::Return { value: Some(yv) });
+
+    let y_exc = add_exception_param(&mut m, b_yield_catch);
+    let f900_exc = load_number(&mut m, b_yield_catch, 900.0);
+    let _ = emit(
+        &mut m,
+        b_yield_catch,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: p_sink,
+            this: None,
+            args: vec![f900_exc],
+        },
+    );
+    emit_void(&mut m, b_yield_catch, Op::Throw { value: y_exc });
+    emit_void(&mut m, b_yield_catch, Op::Unreachable);
+    link_exc(&mut m, b_yield_try, b_yield_catch);
+    m.func_mut(f).unwrap().try_regions.push(TryRegion {
+        protected: vec![b_yield_try],
+        catches: vec![Catch {
+            handler: b_yield_catch,
+            exception: y_exc,
+            type_class: None,
+        }],
+    });
+
+    run_on_256k_stack("decompile-64-nested-gen-finally-256k", || {
+        let d = decompile_module(&m, &EmitOptions::default());
+        assert_eq!(d.stats.folds.finally_fold, depth + 1);
+        assert_eq!(d.stats.folds.gen_driver_entry, 1);
+        assert_eq!(d.stats.folds.gen_driver_sites, 2);
+        assert_eq!(d.stats.folds.gen_driver_bound, 1);
+        assert!(
+            !d.text.contains("hard-fallback") && !d.text.contains("CreateGenerator"),
+            "expected all 65 finally blocks and generator guards to fold on 256 KiB stack:\n{}",
+            &d.text[..d.text.len().min(800)]
+        );
+    });
+}
+
+#[test]
+fn wide_600_sequential_if_siblings_decompile_linearly() {
+    // 600 sequential `if (p_cond) { p_sink(i); }` siblings in one function body (#147,
+    // plus two adjacent split-catch `Try` blocks at the end) must
+    // scale linearly without `O(N * S)` eager AST suffix cloning.
+    let mut m = mk_module();
+    let f = add_func_kind(&mut m, "wide_600_siblings", FunctionKind::Function);
+    let p_cond = add_param(&mut m, f);
+    let p_sink = add_param(&mut m, f);
+
+    let mut cur = entry_of(&m, f);
+    let width = 600usize;
+    for i in 0..width {
+        let b_then = add_block(&mut m, f);
+        let b_join = add_block(&mut m, f);
+        let c = emit(
+            &mut m,
+            cur,
+            Op::UnaryOp {
+                op: UnOp::IsTrue,
+                operand: p_cond,
+            },
+        );
+        emit_void(
+            &mut m,
+            cur,
+            Op::CondBranch {
+                cond: c,
+                true_dest: b_then,
+                false_dest: b_join,
+            },
+        );
+        link(&mut m, cur, b_then);
+        link(&mut m, cur, b_join);
+
+        let idx_v = load_number(&mut m, b_then, i as f64);
+        let _ = emit(
+            &mut m,
+            b_then,
+            Op::Call {
+                kind: CallKind::Dynamic,
+                callee: p_sink,
+                this: None,
+                args: vec![idx_v],
+            },
+        );
+        emit_void(&mut m, b_then, Op::Branch { dest: b_join });
+        link(&mut m, b_then, b_join);
+        cur = b_join;
+    }
+
+    // Add two `Try` blocks at the tail so `tree_count_trys_up_to(nodes, 2) == 2`
+    // ALSO exercises `coalesce_split_trys_tree` across the 600-wide sequence!
+    let b_try1 = cur;
+    let b_try2 = add_block(&mut m, f);
+    let b_catch1 = add_block(&mut m, f);
+    let b_catch2 = add_block(&mut m, f);
+    let b_ret = add_block(&mut m, f);
+
+    let n1 = load_number(&mut m, b_try1, 1001.0);
+    let _ = emit(
+        &mut m,
+        b_try1,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: p_sink,
+            this: None,
+            args: vec![n1],
+        },
+    );
+    emit_void(&mut m, b_try1, Op::Branch { dest: b_try2 });
+    link(&mut m, b_try1, b_try2);
+
+    let n2 = load_number(&mut m, b_try2, 1002.0);
+    let _ = emit(
+        &mut m,
+        b_try2,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: p_sink,
+            this: None,
+            args: vec![n2],
+        },
+    );
+    emit_void(&mut m, b_try2, Op::Branch { dest: b_ret });
+    link(&mut m, b_try2, b_ret);
+
+    let e1 = add_exception_param(&mut m, b_catch1);
+    emit_void(&mut m, b_catch1, Op::Throw { value: e1 });
+    emit_void(&mut m, b_catch1, Op::Unreachable);
+    add_try(&mut m, f, vec![b_try1], b_catch1, e1);
+
+    let e2 = add_exception_param(&mut m, b_catch2);
+    emit_void(&mut m, b_catch2, Op::Throw { value: e2 });
+    emit_void(&mut m, b_catch2, Op::Unreachable);
+    add_try(&mut m, f, vec![b_try2], b_catch2, e2);
+
+    let done_v = load_number(&mut m, b_ret, 0.0);
+    emit_void(
+        &mut m,
+        b_ret,
+        Op::Return {
+            value: Some(done_v),
+        },
+    );
+
+    let t0 = std::time::Instant::now();
+    let d = decompile_module(&m, &EmitOptions::default());
+    let elapsed = t0.elapsed();
+    assert!(
+        !d.text.contains("hard-fallback")
+            && d.text.contains("0.0")
+            && d.text.contains("599.0")
+            && d.stats.fallback_comments.is_empty(),
+        "expected clean emission of all 600 wide siblings with zero fallbacks, got:\n{}",
+        &d.text[..d.text.len().min(600)]
+    );
+    assert!(
+        elapsed.as_secs() < 30,
+        "600 wide siblings with 2 trailing Trys exceeded 30s sanity ceiling ({elapsed:?})"
+    );
+}
+
+#[test]
+fn stack_256k_520_deep_async_abrupt_sibling_throw_and_nested_ifs() {
+    // 520-level deep nested `if` cascade inside an `Async` function's (#147)
+    // abrupt `CmpOp::NotEq` (`GetResumeMode(g) != 1.0`) `then` arm followed by sibling
+    // `throw resume;` — exercises `compute_abrupt_flow` (`O(N)` iterative bottom-up) +
+    // `async_machine_fold` + `fold_with_params` + Stage-C emission at 520+ depth on a
+    // 256 KiB stack!
+    let mut m = mk_module();
+    let f = add_func_kind(&mut m, "async_520_abrupt", FunctionKind::Async);
+    let _this = add_param(&mut m, f);
+    let p_prom = add_param(&mut m, f);
+    let p_cond = add_param(&mut m, f);
+
+    let b_entry = entry_of(&m, f);
+    let b_throw = add_block(&mut m, f);
+    let b_then_top = add_block(&mut m, f);
+
+    let funcobj = emit(&mut m, b_entry, Op::AsyncFunctionEnter);
+    let aw = emit(
+        &mut m,
+        b_entry,
+        Op::AwaitUncaught {
+            funcobj,
+            value: p_prom,
+        },
+    );
+    let _ = emit(
+        &mut m,
+        b_entry,
+        Op::SuspendGenerator {
+            genobj: funcobj,
+            value: aw,
+        },
+    );
+    let resumed = emit(&mut m, b_entry, Op::ResumeGenerator { genobj: funcobj });
+    let mode = emit(&mut m, b_entry, Op::GetResumeMode { genobj: funcobj });
+    let one = load_number(&mut m, b_entry, 1.0);
+    let neq = emit(
+        &mut m,
+        b_entry,
+        Op::Compare {
+            op: CmpOp::NotEq,
+            lhs: mode,
+            rhs: one,
+        },
+    );
+    let c_neq = emit(
+        &mut m,
+        b_entry,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: neq,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_entry,
+        Op::CondBranch {
+            cond: c_neq,
+            true_dest: b_then_top,
+            false_dest: b_throw,
+        },
+    );
+    link(&mut m, b_entry, b_then_top);
+    link(&mut m, b_entry, b_throw);
+
+    emit_void(&mut m, b_throw, Op::Throw { value: resumed });
+    emit_void(&mut m, b_throw, Op::Unreachable);
+
+    let depth = 520usize;
+    let mut cur = b_then_top;
+    for level in 0..depth {
+        let b_deep = add_block(&mut m, f);
+        let b_early_ret = add_block(&mut m, f);
+        let c = emit(
+            &mut m,
+            cur,
+            Op::UnaryOp {
+                op: UnOp::IsTrue,
+                operand: p_cond,
+            },
+        );
+        emit_void(
+            &mut m,
+            cur,
+            Op::CondBranch {
+                cond: c,
+                true_dest: b_deep,
+                false_dest: b_early_ret,
+            },
+        );
+        link(&mut m, cur, b_deep);
+        link(&mut m, cur, b_early_ret);
+
+        let lv = load_number(&mut m, b_early_ret, level as f64);
+        let r_early = emit(&mut m, b_early_ret, Op::AsyncResolve { funcobj, value: lv });
+        emit_void(
+            &mut m,
+            b_early_ret,
+            Op::Return {
+                value: Some(r_early),
+            },
+        );
+        cur = b_deep;
+    }
+    let r_leaf = emit(
+        &mut m,
+        cur,
+        Op::AsyncResolve {
+            funcobj,
+            value: resumed,
+        },
+    );
+    emit_void(
+        &mut m,
+        cur,
+        Op::Return {
+            value: Some(r_leaf),
+        },
+    );
+
+    run_on_256k_stack("decompile-520-deep-async-abrupt-256k", || {
+        let d = decompile_module(&m, &EmitOptions::default());
+        assert_eq!(d.stats.folds.async_machine_sites, 1);
+        assert_eq!(d.stats.folds.async_machine_bound, 1);
+        assert_eq!(d.stats.folds.async_driver, depth + 1);
+        assert!(
+            !d.text.contains("ResumeGenerator") && !d.text.contains("GetResumeMode"),
+            "expected 520-deep abrupt-then sibling-throw async site to fold on 256 KiB stack:\n{}",
+            &d.text[..d.text.len().min(600)]
+        );
+    });
+}
+
+#[test]
+fn stack_256k_5000_deep_nested_blocks_euler_spans_fold_linearly() {
+    use erek_ir::{Catch, TryRegion};
+
+    // 5,000-level nested `if (p_cond)` chain along the `then` spine (`else` returns early,
+    // keeping CFG structuring O(D) with 10,000+ SNode sequences and 5,000+ distinct temps)
+    // terminating in an innermost `try/finally` idiom at depth 5,000 (#147).
+    // Under the old Theta(D^2) `Vec<usize>` ancestor-path copy/LCA table this required
+    // hundreds of MiBs; Euler-tour interval indexing completes in O(|AST|) time & memory
+    // on a 256 KiB thread stack.
+    let mut m = mk_module();
+    let f = add_func_kind(&mut m, "deep_5000_euler_blocks", FunctionKind::Function);
+    let _this = add_param(&mut m, f);
+    let p_cond = add_param(&mut m, f);
+    let p_sink = add_param(&mut m, f);
+
+    let depth = 5_000usize;
+    let mut cur = entry_of(&m, f);
+    for level in 0..depth {
+        let b_deep = add_block(&mut m, f);
+        let b_early = add_block(&mut m, f);
+        let c = emit(
+            &mut m,
+            cur,
+            Op::UnaryOp {
+                op: UnOp::IsTrue,
+                operand: p_cond,
+            },
+        );
+        emit_void(
+            &mut m,
+            cur,
+            Op::CondBranch {
+                cond: c,
+                true_dest: b_deep,
+                false_dest: b_early,
+            },
+        );
+        link(&mut m, cur, b_deep);
+        link(&mut m, cur, b_early);
+
+        let lv = load_number(&mut m, b_early, level as f64);
+        let call_res = emit(
+            &mut m,
+            b_early,
+            Op::Call {
+                kind: CallKind::Dynamic,
+                callee: p_sink,
+                this: None,
+                args: vec![lv],
+            },
+        );
+        emit_void(
+            &mut m,
+            b_early,
+            Op::Return {
+                value: Some(call_res),
+            },
+        );
+        cur = b_deep;
+    }
+
+    // Innermost depth-5,000 post-try `finally` (`err_phi !== Hole ? throw err_phi : return 42`):
+    use erek_ir::consts::Const;
+    let b_try = cur;
+    let b_catch = add_block(&mut m, f);
+    let b_join = add_block(&mut m, f);
+    let b_rethrow = add_block(&mut m, f);
+    let b_ret = add_block(&mut m, f);
+
+    let v_work = load_number(&mut m, b_try, 5_000.0);
+    let _ = emit(
+        &mut m,
+        b_try,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: p_sink,
+            this: None,
+            args: vec![v_work],
+        },
+    );
+    let hole_try = load_const(&mut m, b_try, Const::Hole);
+    emit_void(&mut m, b_try, Op::Branch { dest: b_join });
+    link(&mut m, b_try, b_join);
+
+    let exc = add_exception_param(&mut m, b_catch);
+    emit_void(&mut m, b_catch, Op::Branch { dest: b_join });
+    link(&mut m, b_catch, b_join);
+    link_exc(&mut m, b_try, b_catch);
+
+    let err_phi = emit(
+        &mut m,
+        b_join,
+        Op::Phi {
+            entries: vec![
+                PhiInput::normal(b_try, hole_try),
+                PhiInput::normal(b_catch, exc),
+            ],
+        },
+    );
+    let v_fin = load_number(&mut m, b_join, 9_999.0);
+    let _ = emit(
+        &mut m,
+        b_join,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: p_sink,
+            this: None,
+            args: vec![v_fin],
+        },
+    );
+    let hole_join = load_const(&mut m, b_join, Const::Hole);
+    let has_err = emit(
+        &mut m,
+        b_join,
+        Op::Compare {
+            op: CmpOp::StrictNotEq,
+            lhs: err_phi,
+            rhs: hole_join,
+        },
+    );
+    let cond_err = emit(
+        &mut m,
+        b_join,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: has_err,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_join,
+        Op::CondBranch {
+            cond: cond_err,
+            true_dest: b_rethrow,
+            false_dest: b_ret,
+        },
+    );
+    link(&mut m, b_join, b_rethrow);
+    link(&mut m, b_join, b_ret);
+
+    emit_void(&mut m, b_rethrow, Op::Throw { value: err_phi });
+    emit_void(&mut m, b_rethrow, Op::Unreachable);
+
+    let v_ret = load_number(&mut m, b_ret, 42.0);
+    emit_void(&mut m, b_ret, Op::Return { value: Some(v_ret) });
+
+    m.func_mut(f).unwrap().try_regions.push(TryRegion {
+        protected: vec![b_try],
+        catches: vec![Catch {
+            handler: b_catch,
+            exception: exc,
+            type_class: None,
+        }],
+    });
+
+    run_on_256k_stack("decompile-5000-deep-euler-256k", || {
+        let d = decompile_module(&m, &EmitOptions::default());
+        assert_eq!(
+            d.stats.folds.finally_fold, 1,
+            "expected innermost depth-5,000 finally block to fold linearly on 256 KiB stack"
+        );
+        assert!(
+            d.text.contains("finally {"),
+            "expected emitted `finally` block at depth 5,000"
+        );
+    });
+}

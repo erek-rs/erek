@@ -141,6 +141,21 @@ pub fn async_generator_machine_fold(
     });
     let mut uses = BTreeMap::new();
     count_temp_uses(nodes, &mut uses);
+    let mut decls: BTreeMap<ValueId, usize> = BTreeMap::new();
+    let mut suspend_uses: BTreeMap<ValueId, usize> = BTreeMap::new();
+    walk_leaves(nodes, &mut |l| match l {
+        Leaf::Raw(Stmt::Declare { value_id, .. }) => {
+            *decls.entry(*value_id).or_insert(0) += 1;
+        }
+        Leaf::Raw(Stmt::Expr(Expr::Yield { value })) => {
+            if let Some(v) = temp_value(value) {
+                *suspend_uses.entry(v).or_insert(0) += 1;
+            }
+        }
+        _ => {}
+    });
+    let has_multi_decl = decls.values().any(|&c| c > 1);
+    let backup = has_multi_decl.then(|| (nodes.clone(), stats.clone()));
     // N70 note: keep singleton `genobj` (no phi-alias closure) so
     // `yield*`'s loop-phi `genobj` sites remain intact for `yield_star_fold`.
     let mut cx = AsyncMachineCx {
@@ -150,8 +165,34 @@ pub fn async_generator_machine_fold(
         const_env,
         consumed_consts: BTreeSet::new(),
         uses,
+        decls,
+        suspend_uses,
+        folded_resumes: BTreeSet::new(),
     };
     agen_fold_seq_inner(nodes, &mut cx, &bool_env, stats);
+    if let Some((orig_nodes, orig_stats)) = backup {
+        let mut post_uses: BTreeMap<ValueId, usize> = BTreeMap::new();
+        count_temp_uses(nodes, &mut post_uses);
+        let mut post_decls: BTreeMap<ValueId, usize> = BTreeMap::new();
+        walk_leaves(nodes, &mut |l| {
+            if let Leaf::Raw(Stmt::Declare { value_id, .. }) = l {
+                *post_decls.entry(*value_id).or_insert(0) += 1;
+            }
+        });
+        let has_lopsided = cx.decls.iter().any(|(&vid, &orig_d)| {
+            if orig_d <= 1 {
+                return false;
+            }
+            let pd = post_decls.get(&vid).copied().unwrap_or(0);
+            let pu = post_uses.get(&vid).copied().unwrap_or(0);
+            pd < orig_d && (pd != 0 || pu != 0)
+        });
+        if has_lopsided {
+            *nodes = orig_nodes;
+            *stats = orig_stats;
+            return;
+        }
+    }
     // Sweep the temps the fold made dead: resolved mode-immediate
     // consts, and the genObj temp itself once its remaining uses are
     // only dead catch-region phi assigns. A partially folded function
@@ -250,10 +291,17 @@ pub(in crate::folds) fn agen_entry_elide(
                             Leaf::Raw(Stmt::Declare {
                                 value: Expr::Lit(_),
                                 ..
-                            })
-                            | Leaf::Raw(Stmt::PhiAssign {
-                                exceptional: true, ..
                             }) => k += 1,
+                            Leaf::Raw(Stmt::PhiAssign {
+                                exceptional: true,
+                                value,
+                                ..
+                            }) if crate::folds::machines::yield_star::ys_is_pure_exc_value(
+                                value,
+                            ) =>
+                            {
+                                k += 1
+                            }
                             Leaf::Raw(Stmt::Elided { op, .. }) if *op == "SetGeneratorState" => {
                                 elide.push(k);
                                 k += 1;
@@ -297,8 +345,13 @@ pub(in crate::folds) fn agen_entry_elide(
                                 k += 1;
                             }
                             Some(Leaf::Raw(Stmt::PhiAssign {
-                                exceptional: true, ..
-                            })) => {
+                                exceptional: true,
+                                value,
+                                ..
+                            })) if crate::folds::machines::yield_star::ys_is_pure_exc_value(
+                                value,
+                            ) =>
+                            {
                                 k += 1;
                             }
                             _ => break,
@@ -440,7 +493,7 @@ fn agen_fold_seq_inner(
                 }
                 stats.agen_yields += 1;
                 seq.splice(
-                    i + site.await_site.dispatch_off..i + site.await_site.dispatch_off + 1,
+                    i + site.await_site.dispatch_off..site.await_site.dispatch_end,
                     site.continuation,
                 );
                 i = insert_ni + 1;
@@ -483,10 +536,7 @@ fn agen_fold_seq_inner(
                     }
                 }
                 stats.agen_awaits += 1;
-                seq.splice(
-                    i + site.dispatch_off..i + site.dispatch_off + 1,
-                    site.continuation,
-                );
+                seq.splice(i + site.dispatch_off..site.dispatch_end, site.continuation);
                 i = insert_ni + 1;
                 continue;
             }

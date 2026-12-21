@@ -48,8 +48,9 @@ pub(in crate::structure) struct CutTryOuterStep {
 }
 
 pub(in crate::structure) struct CutTryPlan {
-    pub(in crate::structure) rejoin: usize,
-    pub(in crate::structure) p_rejoin_entry: BlockId,
+    pub(in crate::structure) rejoin: Option<usize>,
+    pub(in crate::structure) p_rejoin_entry: Option<BlockId>,
+    pub(in crate::structure) first_defer_entry: BlockId,
     pub(in crate::structure) all_deferred: Vec<RegionId>,
     pub(in crate::structure) handlers: Vec<BlockId>,
     pub(in crate::structure) outer_steps: Vec<CutTryOuterStep>,
@@ -95,6 +96,73 @@ pub(in crate::structure) fn schedule_dedup_handlers(
             extra_continue,
         });
     }
+}
+
+/// Iterative expression purity check for shared abrupt handler shims:
+/// permits only primitive constants, SSA temporaries, local `safe_idents`
+/// (`Param` / `CatchBind` / `PhiDecl`), non-coercing boolean/typeof/void unary
+/// tests, and strict equality (`===` / `!==`), while forbidding `own_catch_binds`
+/// and any identifier in `forbidden_reads`.
+fn is_pure_shared_shim_expr(
+    expr: &Expr,
+    safe_idents: &HashSet<String>,
+    own_catch_binds: &BTreeSet<String>,
+    forbidden_reads: Option<&BTreeSet<String>>,
+) -> bool {
+    use crate::expr::Lit;
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Expr::Lit(
+                Lit::Undefined
+                | Lit::Hole
+                | Lit::Null
+                | Lit::Bool(_)
+                | Lit::Number(_)
+                | Lit::Int64(_)
+                | Lit::UInt64(_)
+                | Lit::String(_)
+                | Lit::Utf16(_)
+                | Lit::BigInt(_),
+            ) => {}
+            Expr::Temp { name, .. } => {
+                if own_catch_binds.contains(name)
+                    || forbidden_reads.is_some_and(|f| f.contains(name))
+                {
+                    return false;
+                }
+            }
+            Expr::Ident(name) => {
+                if !safe_idents.contains(name)
+                    || own_catch_binds.contains(name)
+                    || forbidden_reads.is_some_and(|f| f.contains(name))
+                {
+                    return false;
+                }
+            }
+            Expr::Unary {
+                op:
+                    UnOp::LogicalNot
+                    | UnOp::IsTrue
+                    | UnOp::IsFalse
+                    | UnOp::TypeOf
+                    | UnOp::Void
+                    | UnOp::JumpEqz
+                    | UnOp::JumpNez,
+                operand,
+            } => stack.push(operand),
+            Expr::Compare {
+                op: CmpOp::StrictEq | CmpOp::StrictNotEq,
+                left,
+                right,
+            } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 impl<'m> Ctx<'m> {
@@ -224,11 +292,21 @@ impl<'m> Ctx<'m> {
                     continue;
                 }
                 let protected: BTreeSet<BlockId> = tr.protected.iter().copied().collect();
+                let all_protected_of_h: BTreeSet<BlockId> = f
+                    .try_regions
+                    .iter()
+                    .filter(|tr2| tr2.catches.iter().any(|c2| c2.handler == h))
+                    .flat_map(|tr2| tr2.protected.iter().copied())
+                    .collect();
                 let mut set = approx_sets[&h].clone();
-                for (&a, aset) in &approx_sets {
+                let mut sharing_ancestors: Vec<BlockId> = Vec::new();
+                for &a in &handlers {
                     if a == h {
                         continue;
                     }
+                    let Some(aset) = approx_sets.get(&a) else {
+                        continue;
+                    };
                     // a is an ancestor of this handler when the region's
                     // protected set is inside a's reach.
                     let region_of_a_protects_h = f.try_regions.iter().any(|tr2| {
@@ -236,8 +314,28 @@ impl<'m> Ctx<'m> {
                             && protected.iter().all(|b| aset.contains(b))
                     });
                     if region_of_a_protects_h && protected.iter().all(|b| aset.contains(b)) {
-                        for b in aset {
-                            set.remove(b);
+                        if aset.contains(&h) {
+                            sharing_ancestors.push(a);
+                        } else {
+                            for b in aset {
+                                set.remove(b);
+                            }
+                        }
+                    }
+                }
+                if !sharing_ancestors.is_empty()
+                    && !self.is_pure_abrupt_idempotent_shared_handler(
+                        h,
+                        &set,
+                        &all_protected_of_h,
+                        &sharing_ancestors,
+                    )
+                {
+                    for a in sharing_ancestors {
+                        if let Some(aset) = approx_sets.get(&a) {
+                            for b in aset {
+                                set.remove(b);
+                            }
                         }
                     }
                 }
@@ -347,6 +445,247 @@ impl<'m> Ctx<'m> {
             self.stats.handler_shims += 1;
         }
         self.build_deabsorb(&handlers, &approx_sets);
+    }
+
+    /// True when a nested catch handler `h` that is also Normal-reachable from
+    /// an enclosing catch handler `a` (`aset.contains(&h)`, e.g. `es2abc --opt-level 2`
+    /// merging `AsyncIteratorClose`'s post-`try` jump directly into its exception-ignoring
+    /// `.catchall` rethrow block) forms a closed, acyclic, 100% abrupt (`throw` / `return`),
+    /// `CatchBind`-independent, side-effect-free, and idempotent (`H ; H ≡ H`) sub-CFG
+    /// safe to retain as `h`'s catch shim without falling through into duplicate post-`try`
+    /// execution.
+    fn is_pure_abrupt_idempotent_shared_handler(
+        &self,
+        h: BlockId,
+        set: &BTreeSet<BlockId>,
+        protected: &BTreeSet<BlockId>,
+        sharing_ancestors: &[BlockId],
+    ) -> bool {
+        if !set.contains(&h) || !set.is_disjoint(protected) {
+            return false;
+        }
+        let Some(f) = self.module.func(self.rf.func) else {
+            return false;
+        };
+        // Reject any `TryRegion` whose `protected` set intersects `set` unless it is a
+        // strictly enclosing outer `TryRegion` (such as an `async` function's top-level
+        // `AsyncReject` catch-all) covering ALL of `set`, ALL of `h`'s own `protected`
+        // blocks, and every `sharing_ancestor` `a` (with its own handlers outside `set`),
+        // so an inner or partially overlapping `TryRegion` can never ride along into
+        // `shim_trees[&h]` or drop/alter a handler on a sink `Throw` inside `h`'s shim.
+        for tr in &f.try_regions {
+            if !tr.protected.iter().any(|b| set.contains(b)) {
+                continue;
+            }
+            let tr_prot: BTreeSet<BlockId> = tr.protected.iter().copied().collect();
+            let strictly_encloses_all = !protected.is_empty()
+                && protected.iter().all(|b| tr_prot.contains(b))
+                && set.iter().all(|b| tr_prot.contains(b))
+                && sharing_ancestors.iter().all(|a| tr_prot.contains(a))
+                && !tr.catches.iter().any(|c| set.contains(&c.handler));
+            if !strictly_encloses_all {
+                return false;
+            }
+        }
+
+        // Closed under Normal successors, acyclic DAG (iterative Kahn's in-degree), >= 1 sink.
+        let mut succs_map: std::collections::BTreeMap<BlockId, Vec<BlockId>> =
+            std::collections::BTreeMap::new();
+        let mut indeg: std::collections::BTreeMap<BlockId, usize> =
+            set.iter().map(|&b| (b, 0usize)).collect();
+        let mut has_sink = false;
+        for &b in set {
+            if !self.bmap.contains_key(&b) {
+                return false;
+            }
+            let succs = block_succs(self.module, b);
+            if succs.is_empty() {
+                has_sink = true;
+            }
+            for &s in &succs {
+                let Some(deg) = indeg.get_mut(&s) else {
+                    return false; // Outgoing Normal edge leaves `set`
+                };
+                *deg += 1;
+            }
+            succs_map.insert(b, succs);
+        }
+        if !has_sink {
+            return false;
+        }
+        let mut ready: Vec<BlockId> = indeg
+            .iter()
+            .filter_map(|(&b, &d)| (d == 0).then_some(b))
+            .collect();
+        let mut visited = 0usize;
+        while let Some(b) = ready.pop() {
+            visited += 1;
+            if let Some(succs) = succs_map.get(&b) {
+                for &s in succs {
+                    if let Some(deg) = indeg.get_mut(&s) {
+                        *deg -= 1;
+                        if *deg == 0 {
+                            ready.push(s);
+                        }
+                    }
+                }
+            }
+        }
+        if visited != set.len() {
+            return false; // Cycle inside `set`
+        }
+
+        // Collect `h`'s own `CatchBind` names (must not be read anywhere in `set`).
+        let mut own_catch_binds: BTreeSet<String> = BTreeSet::new();
+        if let Some(&h_bi) = self.bmap.get(&h) {
+            for s in &self.rf.blocks[h_bi].stmts {
+                if let Stmt::CatchBind { name } = s {
+                    own_catch_binds.insert(name.clone());
+                }
+            }
+        }
+
+        // Pass 1: verify abrupt sink terminators, whitelist allowed statement kinds,
+        // and collect all `Stmt::PhiAssign` targets (`written_phis`).
+        let mut all_parts: Vec<BlockParts> = Vec::with_capacity(set.len());
+        let mut written_phis: BTreeSet<String> = BTreeSet::new();
+        let mut declared_locals: BTreeSet<String> = BTreeSet::new();
+
+        for &b in set {
+            let is_sink = succs_map.get(&b).is_some_and(Vec::is_empty);
+            let parts = self.block_parts(b);
+            if is_sink {
+                if !matches!(parts.term, Term::None) {
+                    return false;
+                }
+                if parts.phi.iter().any(|s| {
+                    !matches!(
+                        s,
+                        Stmt::PhiAssign {
+                            exceptional: true,
+                            ..
+                        }
+                    )
+                }) {
+                    return false;
+                }
+                let Some(last_sub_idx) = parts
+                    .main
+                    .iter()
+                    .rposition(|s| !matches!(s, Stmt::Unreachable | Stmt::Elided { .. }))
+                else {
+                    return false;
+                };
+                if !matches!(parts.main[last_sub_idx], Stmt::Throw(_) | Stmt::Return(_)) {
+                    return false;
+                }
+                if parts.main[..last_sub_idx]
+                    .iter()
+                    .any(|s| matches!(s, Stmt::Throw(_) | Stmt::Return(_)))
+                {
+                    return false;
+                }
+            } else {
+                if matches!(parts.term, Term::None) {
+                    return false;
+                }
+                if parts
+                    .main
+                    .iter()
+                    .any(|s| matches!(s, Stmt::Throw(_) | Stmt::Return(_)))
+                {
+                    return false;
+                }
+            }
+
+            for s in parts.main.iter().chain(parts.phi.iter()) {
+                match s {
+                    Stmt::CatchBind { .. } => {
+                        if b != h {
+                            return false;
+                        }
+                    }
+                    Stmt::Elided { .. } | Stmt::Unreachable => {}
+                    Stmt::PhiDecl { name, .. } => {
+                        if own_catch_binds.contains(name) {
+                            return false;
+                        }
+                    }
+                    Stmt::Declare { name, .. } => {
+                        if own_catch_binds.contains(name) || !declared_locals.insert(name.clone()) {
+                            return false;
+                        }
+                    }
+                    Stmt::PhiAssign { target, .. } => {
+                        if own_catch_binds.contains(target) {
+                            return false;
+                        }
+                        written_phis.insert(target.clone());
+                    }
+                    Stmt::Throw(_) | Stmt::Return(_) => {}
+                    _ => return false,
+                }
+            }
+            all_parts.push(parts);
+        }
+        if !declared_locals.is_disjoint(&written_phis) {
+            return false;
+        }
+
+        // Pass 2: verify expression purity, `CatchBind` independence, and `H ; H ≡ H`
+        // idempotence (every `Declare`, `PhiAssign`, and branch condition reads only
+        // identifiers outside `written_phis`, so re-executing `set` from `h` traverses
+        // the identical path and recomputes every `w ∈ written_phis` from untouched
+        // outer invariants).
+        for parts in &all_parts {
+            for s in parts.main.iter().chain(parts.phi.iter()) {
+                let stmt_ok = match s {
+                    Stmt::Declare { value, .. } | Stmt::PhiAssign { value, .. } => {
+                        is_pure_shared_shim_expr(
+                            value,
+                            &self.safe_idents,
+                            &own_catch_binds,
+                            Some(&written_phis),
+                        )
+                    }
+                    Stmt::Throw(value) | Stmt::Return(Some(value)) => {
+                        is_pure_shared_shim_expr(value, &self.safe_idents, &own_catch_binds, None)
+                    }
+                    _ => true,
+                };
+                if !stmt_ok {
+                    return false;
+                }
+            }
+            let term_ok = match &parts.term {
+                Term::None | Term::Branch(_) => true,
+                Term::Cond(cond, _, _) => is_pure_shared_shim_expr(
+                    cond,
+                    &self.safe_idents,
+                    &own_catch_binds,
+                    Some(&written_phis),
+                ),
+                Term::Switch { disc, cases, .. } => {
+                    is_pure_shared_shim_expr(
+                        disc,
+                        &self.safe_idents,
+                        &own_catch_binds,
+                        Some(&written_phis),
+                    ) && cases.iter().all(|(ce, _)| {
+                        is_pure_shared_shim_expr(
+                            ce,
+                            &self.safe_idents,
+                            &own_catch_binds,
+                            Some(&written_phis),
+                        )
+                    })
+                }
+            };
+            if !term_ok {
+                return false;
+            }
+        }
+        true
     }
 
     /// N77: the continuation de-absorption analysis. The legacy handler

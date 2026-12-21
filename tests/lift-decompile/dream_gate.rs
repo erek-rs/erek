@@ -271,8 +271,8 @@ fn dream_gate_oracle() {
         report.fixture_unsupported
     );
     assert!(
-        report.pass >= 1478,
-        "dream gate regression: pass {} < 1478 (corpus-abc-v2 acceptance floor)",
+        report.pass >= 1536,
+        "dream gate regression: pass {} < 1536 (corpus-abc-v2 100% acceptance floor)",
         report.pass
     );
 }

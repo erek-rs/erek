@@ -97,7 +97,7 @@ pub(in crate::folds) fn ys_match_loop_tail_async(
                 return None;
             };
             let rv = *arg;
-            if !phis.values().any(|v| *v == rv) {
+            if rv == rt || rv == it || rv == flag_id || !phis.values().any(|v| *v == rv) {
                 return None;
             }
             let rv_name = phis
@@ -184,7 +184,12 @@ pub(in crate::folds) fn ys_match_loop_tail_async(
                 return None;
             };
             let rv = *arg;
-            if !phis.values().any(|v| *v == rv) || temp_value(aw_val) != Some(*res) {
+            if rv == rt
+                || rv == it
+                || rv == flag_id
+                || !phis.values().any(|v| *v == rv)
+                || temp_value(aw_val) != Some(*res)
+            {
                 return None;
             }
             let rv_name = phis
@@ -375,6 +380,8 @@ pub(in crate::folds) fn ys_match_loop_tail_async(
         bind: Some((bind_name.to_string(), bind_id)),
         continuation,
         in_loop_exit: true,
+        ret_cleanup: Vec::new(),
+        consumed_consts: std::collections::BTreeSet::new(),
     })
 }
 

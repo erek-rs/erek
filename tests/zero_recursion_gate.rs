@@ -816,6 +816,303 @@ struct ScopeFrame {
     impl_type: Option<String>,
 }
 
+fn resolve_mod_path_candidates(cur_mod: &str, segs: &[String]) -> Vec<String> {
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    if segs[0] == "crate" {
+        if segs.len() >= 2 {
+            return vec![segs[1..].join("::")];
+        }
+        return vec![String::new()];
+    }
+    if segs[0] == "self" {
+        let rest = &segs[1..];
+        if rest.is_empty() {
+            return vec![cur_mod.to_string()];
+        }
+        return if cur_mod.is_empty() {
+            vec![rest.join("::")]
+        } else {
+            vec![format!("{cur_mod}::{}", rest.join("::"))]
+        };
+    }
+    if segs[0] == "super" {
+        let sup_cnt = segs.iter().take_while(|s| s.as_str() == "super").count();
+        let rest = &segs[sup_cnt..];
+        let mut parts: Vec<&str> = if cur_mod.is_empty() {
+            Vec::new()
+        } else {
+            cur_mod.split("::").collect()
+        };
+        if sup_cnt > parts.len() {
+            return Vec::new();
+        }
+        let keep = parts.len() - sup_cnt;
+        parts.truncate(keep);
+        if rest.is_empty() {
+            return vec![parts.join("::")];
+        }
+        return if parts.is_empty() {
+            vec![rest.join("::")]
+        } else {
+            vec![format!("{}::{}", parts.join("::"), rest.join("::"))]
+        };
+    }
+    let joined = segs.join("::");
+    if cur_mod.is_empty() {
+        vec![joined]
+    } else {
+        vec![format!("{cur_mod}::{joined}"), joined]
+    }
+}
+
+#[derive(Default)]
+struct ModuleImports {
+    explicit: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    raw_globs: BTreeMap<String, Vec<Vec<String>>>,
+    inline_mods: BTreeSet<String>,
+}
+
+fn register_known_mod_and_ancestors(known_mods: &mut BTreeSet<String>, mod_path: &str) {
+    known_mods.insert(mod_path.to_string());
+    let mut cur = mod_path;
+    while let Some((parent, _)) = cur.rsplit_once("::") {
+        known_mods.insert(parent.to_string());
+        cur = parent;
+    }
+}
+
+fn expand_transitive_globs(
+    mod_imports: &ModuleImports,
+    known_mods: &BTreeSet<String>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut reachable: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    loop {
+        let mut changed = false;
+        for (mod_path, glob_specs) in &mod_imports.raw_globs {
+            let current_scopes: Vec<String> = std::iter::once(mod_path.clone())
+                .chain(
+                    reachable
+                        .get(mod_path)
+                        .into_iter()
+                        .flat_map(|s| s.iter().cloned()),
+                )
+                .collect();
+            let mut additions: Vec<String> = Vec::new();
+            for glob_segs in glob_specs {
+                if glob_segs.is_empty() {
+                    continue;
+                }
+                for cand in resolve_mod_path_candidates(mod_path, glob_segs) {
+                    if &cand != mod_path && known_mods.contains(&cand) {
+                        additions.push(cand);
+                    }
+                }
+                let head = glob_segs[0].as_str();
+                if !matches!(head, "crate" | "self" | "super") {
+                    let rest = (glob_segs.len() > 1).then(|| glob_segs[1..].join("::"));
+                    for scope in &current_scopes {
+                        if let Some(imp_map) = mod_imports.explicit.get(scope)
+                            && let Some(prefixes) = imp_map.get(head)
+                        {
+                            for pref in prefixes {
+                                let resolved = match &rest {
+                                    Some(r) if pref.is_empty() => r.clone(),
+                                    Some(r) => format!("{pref}::{r}"),
+                                    None => pref.clone(),
+                                };
+                                if &resolved != mod_path && known_mods.contains(&resolved) {
+                                    additions.push(resolved);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for scope in &current_scopes {
+                if scope != mod_path
+                    && let Some(trans) = reachable.get(scope)
+                {
+                    for ng in trans {
+                        if ng != mod_path && known_mods.contains(ng) {
+                            additions.push(ng.clone());
+                        }
+                    }
+                }
+            }
+            if !additions.is_empty() {
+                let entry = reachable.entry(mod_path.clone()).or_default();
+                for add in additions {
+                    if entry.insert(add) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    reachable
+        .into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
+        .collect()
+}
+
+struct UseTreeWorkItem {
+    lo: usize,
+    hi: usize,
+    prefix: Vec<String>,
+}
+
+fn record_use_tree_imports(
+    cur_mod: &str,
+    toks: &[SpannedTok],
+    start: usize,
+    end: usize,
+    imports: &mut ModuleImports,
+) {
+    if start >= end {
+        return;
+    }
+    let mut stack = vec![UseTreeWorkItem {
+        lo: start,
+        hi: end,
+        prefix: Vec::new(),
+    }];
+    while let Some(frame) = stack.pop() {
+        // Split `[frame.lo .. frame.hi]` on top-level commas, skipping `{ ... }`.
+        let mut item_start = frame.lo;
+        let mut cursor = frame.lo;
+        let mut items: Vec<(usize, usize)> = Vec::new();
+        while cursor < frame.hi {
+            match &toks[cursor].tok {
+                RTok::Punct('{') => {
+                    cursor = (find_matching_delim(toks, cursor, '{', '}') + 1).min(frame.hi);
+                }
+                RTok::Punct(',') => {
+                    if item_start < cursor {
+                        items.push((item_start, cursor));
+                    }
+                    cursor += 1;
+                    item_start = cursor;
+                }
+                _ => {
+                    cursor += 1;
+                }
+            }
+        }
+        if item_start < frame.hi {
+            items.push((item_start, frame.hi));
+        }
+
+        for (ilo, ihi) in items {
+            let mut p = ilo;
+            // Skip leading `::` in `use ::foo::bar;`
+            if p < ihi && toks[p].tok == RTok::ColonColon {
+                p += 1;
+            }
+            let mut local_segs: Vec<String> = Vec::new();
+            let mut hit_group: Option<usize> = None;
+            let mut hit_glob = false;
+            let mut alias: Option<String> = None;
+
+            while p < ihi {
+                match &toks[p].tok {
+                    RTok::Ident(s) if s == "as" => {
+                        if let Some(SpannedTok {
+                            tok: RTok::Ident(al),
+                            ..
+                        }) = toks.get(p + 1)
+                            && p + 1 < ihi
+                        {
+                            alias = Some(al.clone());
+                        }
+                        break;
+                    }
+                    RTok::Ident(s) => {
+                        local_segs.push(s.clone());
+                        p += 1;
+                    }
+                    RTok::ColonColon => {
+                        p += 1;
+                    }
+                    RTok::Punct('{') => {
+                        hit_group = Some(p);
+                        break;
+                    }
+                    RTok::Punct('*') => {
+                        hit_glob = true;
+                        break;
+                    }
+                    _ => {
+                        p += 1;
+                    }
+                }
+            }
+
+            if hit_glob {
+                let mut glob_segs = frame.prefix.clone();
+                glob_segs.extend(local_segs);
+                if !glob_segs.is_empty() {
+                    let g_entry = imports.raw_globs.entry(cur_mod.to_string()).or_default();
+                    if !g_entry.contains(&glob_segs) {
+                        g_entry.push(glob_segs);
+                    }
+                }
+                continue;
+            }
+            if let Some(open_brace) = hit_group {
+                let close_brace = find_matching_delim(toks, open_brace, '{', '}').min(ihi);
+                let mut next_prefix = frame.prefix.clone();
+                next_prefix.extend(local_segs);
+                if open_brace + 1 < close_brace {
+                    stack.push(UseTreeWorkItem {
+                        lo: open_brace + 1,
+                        hi: close_brace,
+                        prefix: next_prefix,
+                    });
+                }
+                continue;
+            }
+
+            let mut full_segs = frame.prefix.clone();
+            if local_segs.last().is_some_and(|s| s == "self")
+                && (!frame.prefix.is_empty() || local_segs.len() > 1)
+            {
+                full_segs.extend_from_slice(&local_segs[..local_segs.len() - 1]);
+            } else {
+                full_segs.extend(local_segs);
+            }
+            if full_segs.is_empty() {
+                continue;
+            }
+            let bound = alias.unwrap_or_else(|| full_segs.last().cloned().unwrap_or_default());
+            if bound.is_empty() || bound == "_" {
+                continue;
+            }
+            let cands: Vec<String> = resolve_mod_path_candidates(cur_mod, &full_segs)
+                .into_iter()
+                .filter(|c| !c.is_empty())
+                .collect();
+            if !cands.is_empty() {
+                let entry = imports
+                    .explicit
+                    .entry(cur_mod.to_string())
+                    .or_default()
+                    .entry(bound)
+                    .or_default();
+                for c in cands {
+                    if !entry.contains(&c) {
+                        entry.push(c);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn parse_rust_file_items(
     file: &Path,
     base_mod: &str,
@@ -823,7 +1120,7 @@ fn parse_rust_file_items(
     types: &mut Vec<RustTypeDef>,
     drop_impls: &mut BTreeSet<String>,
     fns: &mut Vec<RustFnDef>,
-    mod_imports: &mut HashMap<String, HashMap<String, String>>,
+    mod_imports: &mut ModuleImports,
 ) {
     let mut scope_stack: Vec<ScopeFrame> = Vec::new();
     let mut idx = 0usize;
@@ -883,43 +1180,13 @@ fn parse_rust_file_items(
 
         match &toks[item_idx].tok {
             RTok::Ident(kw) if kw == "use" => {
-                // Record simple `use crate::a::b::foo;` or `use super::foo;` imports.
+                // Record simple, module-relative, `self::`/`super::`, and grouped
+                // `use a::b::{c, d as e, f::{g, self}};` imports iteratively.
                 let mut end = item_idx + 1;
                 while end < toks.len() && toks[end].tok != RTok::Punct(';') {
                     end += 1;
                 }
-                let mut segs = Vec::new();
-                for t in &toks[item_idx + 1..end] {
-                    if let RTok::Ident(s) = &t.tok {
-                        segs.push(s.clone());
-                    } else if t.tok == RTok::Punct('{') || t.tok == RTok::Punct('*') {
-                        segs.clear();
-                        break;
-                    }
-                }
-                if segs.len() >= 2
-                    && let Some(last) = segs.last().cloned()
-                {
-                    let resolved = if segs[0] == "crate" {
-                        segs[1..].join("::")
-                    } else if segs[0] == "super" {
-                        let parent = cur_mod
-                            .rsplit_once("::")
-                            .map(|(p, _)| p.to_string())
-                            .unwrap_or_default();
-                        if parent.is_empty() {
-                            segs[1..].join("::")
-                        } else {
-                            format!("{parent}::{}", segs[1..].join("::"))
-                        }
-                    } else {
-                        segs.join("::")
-                    };
-                    mod_imports
-                        .entry(cur_mod.clone())
-                        .or_default()
-                        .insert(last, resolved);
-                }
+                record_use_tree_imports(&cur_mod, toks, item_idx + 1, end, mod_imports);
                 idx = (end + 1).min(toks.len());
             }
             RTok::Ident(kw) if kw == "mod" => {
@@ -935,6 +1202,7 @@ fn parse_rust_file_items(
                     } else {
                         format!("{cur_mod}::{mname}")
                     };
+                    mod_imports.inline_mods.insert(sub_mod.clone());
                     scope_stack.push(ScopeFrame {
                         end_brace: close,
                         mod_path: sub_mod,
@@ -1151,19 +1419,31 @@ fn parse_rust_file_items(
 }
 
 fn check_rust_crate(crate_name: &str, files: &[PathBuf], src_dir: &Path, errors: &mut Vec<String>) {
-    let mut types: Vec<RustTypeDef> = Vec::new();
-    let mut drop_impls: BTreeSet<String> = BTreeSet::new();
-    let mut fns: Vec<RustFnDef> = Vec::new();
-    let mut mod_imports: HashMap<String, HashMap<String, String>> = HashMap::new();
-
+    let mut sources: Vec<(PathBuf, String, String)> = Vec::with_capacity(files.len());
     for file in files {
         let src = fs::read_to_string(file)
             .unwrap_or_else(|e| panic!("failed reading {}: {e}", file.display()));
-        let toks = tokenize_rust(&src);
         let base_mod = module_path_for_file(src_dir, file);
+        sources.push((file.clone(), base_mod, src));
+    }
+    check_rust_sources(crate_name, &sources, errors);
+}
+
+fn check_rust_sources(
+    crate_name: &str,
+    sources: &[(PathBuf, String, String)],
+    errors: &mut Vec<String>,
+) {
+    let mut types: Vec<RustTypeDef> = Vec::new();
+    let mut drop_impls: BTreeSet<String> = BTreeSet::new();
+    let mut fns: Vec<RustFnDef> = Vec::new();
+    let mut mod_imports = ModuleImports::default();
+
+    for (file, base_mod, src) in sources {
+        let toks = tokenize_rust(src);
         parse_rust_file_items(
             file,
-            &base_mod,
+            base_mod,
             &toks,
             &mut types,
             &mut drop_impls,
@@ -1265,6 +1545,15 @@ fn check_rust_crate(crate_name: &str, files: &[PathBuf], src_dir: &Path, errors:
         }
     }
 
+    let mut known_mods: BTreeSet<String> = BTreeSet::new();
+    known_mods.insert(String::new());
+    for (_, base_mod, _) in sources {
+        register_known_mod_and_ancestors(&mut known_mods, base_mod);
+    }
+    for inline_mod in &mod_imports.inline_mods {
+        register_known_mod_and_ancestors(&mut known_mods, inline_mod);
+    }
+    let expanded_globs = expand_transitive_globs(&mod_imports, &known_mods);
     let mut fn_adj = vec![Vec::new(); fns.len()];
     for (caller_idx, f) in fns.iter().enumerate() {
         // Also strip nested local `fn` items inside `f.body_toks`? No — nested local `fn`s
@@ -1353,11 +1642,39 @@ fn check_rust_crate(crate_name: &str, files: &[PathBuf], src_dir: &Path, errors:
                                 fn_by_mod_short.get(&(f.mod_path.clone(), callee.clone()))
                             {
                                 fn_adj[caller_idx].extend(targets.iter().copied());
-                            } else if let Some(imp_map) = mod_imports.get(&f.mod_path)
-                                && let Some(qual) = imp_map.get(callee)
-                                && let Some(targets) = fn_by_qual.get(qual)
-                            {
-                                fn_adj[caller_idx].extend(targets.iter().copied());
+                            } else {
+                                let mut matched_explicit = false;
+                                if let Some(imp_map) = mod_imports.explicit.get(&f.mod_path)
+                                    && let Some(quals) = imp_map.get(callee)
+                                {
+                                    for qual in quals {
+                                        if let Some(targets) = fn_by_qual.get(qual) {
+                                            fn_adj[caller_idx].extend(targets.iter().copied());
+                                            matched_explicit = true;
+                                        }
+                                    }
+                                }
+                                if !matched_explicit
+                                    && let Some(globs) = expanded_globs.get(&f.mod_path)
+                                {
+                                    for gmod in globs {
+                                        if let Some(targets) =
+                                            fn_by_mod_short.get(&(gmod.clone(), callee.clone()))
+                                        {
+                                            fn_adj[caller_idx].extend(targets.iter().copied());
+                                        }
+                                        if let Some(gimp) = mod_imports.explicit.get(gmod)
+                                            && let Some(quals) = gimp.get(callee)
+                                        {
+                                            for qual in quals {
+                                                if let Some(targets) = fn_by_qual.get(qual) {
+                                                    fn_adj[caller_idx]
+                                                        .extend(targets.iter().copied());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         } else if f.impl_type.is_none() && callee == &f.short_name {
                             fn_adj[caller_idx].push(caller_idx);
@@ -1389,28 +1706,53 @@ fn check_rust_crate(crate_name: &str, files: &[PathBuf], src_dir: &Path, errors:
                                 fn_adj[caller_idx].push(targets[0]);
                             }
                         } else {
-                            let cand_qual = if segs[0] == "crate" {
-                                segs[1..].join("::")
-                            } else if segs[0] == "super" {
-                                let parent = f
-                                    .mod_path
-                                    .rsplit_once("::")
-                                    .map(|(p, _)| p.to_string())
-                                    .unwrap_or_default();
-                                if parent.is_empty() {
-                                    segs[1..].join("::")
-                                } else {
-                                    format!("{parent}::{}", segs[1..].join("::"))
+                            let mut cand_quals = resolve_mod_path_candidates(&f.mod_path, &segs);
+                            let tail = segs[1..].join("::");
+                            if let Some(imp_map) = mod_imports.explicit.get(&f.mod_path)
+                                && let Some(prefixes) = imp_map.get(&segs[0])
+                            {
+                                for pref in prefixes {
+                                    let q = if pref.is_empty() {
+                                        tail.clone()
+                                    } else {
+                                        format!("{pref}::{tail}")
+                                    };
+                                    if !cand_quals.contains(&q) {
+                                        cand_quals.push(q);
+                                    }
                                 }
-                            } else if f.mod_path.is_empty() {
-                                segs.join("::")
-                            } else {
-                                format!("{}::{}", f.mod_path, segs.join("::"))
-                            };
-                            if let Some(targets) = fn_by_qual.get(&cand_qual) {
-                                fn_adj[caller_idx].extend(targets.iter().copied());
-                            } else if let Some(targets) = fn_by_qual.get(&segs.join("::")) {
-                                fn_adj[caller_idx].extend(targets.iter().copied());
+                            }
+                            if let Some(globs) = expanded_globs.get(&f.mod_path) {
+                                let joined = segs.join("::");
+                                for gmod in globs {
+                                    let q = if gmod.is_empty() {
+                                        joined.clone()
+                                    } else {
+                                        format!("{gmod}::{joined}")
+                                    };
+                                    if !cand_quals.contains(&q) {
+                                        cand_quals.push(q);
+                                    }
+                                    if let Some(gimp) = mod_imports.explicit.get(gmod)
+                                        && let Some(prefixes) = gimp.get(&segs[0])
+                                    {
+                                        for pref in prefixes {
+                                            let q = if pref.is_empty() {
+                                                tail.clone()
+                                            } else {
+                                                format!("{pref}::{tail}")
+                                            };
+                                            if !cand_quals.contains(&q) {
+                                                cand_quals.push(q);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            for cand_qual in cand_quals {
+                                if let Some(targets) = fn_by_qual.get(&cand_qual) {
+                                    fn_adj[caller_idx].extend(targets.iter().copied());
+                                }
                             }
                         }
                     }
@@ -1904,5 +2246,372 @@ fn zero_recursion_across_all_rust_crates_cpp_bridges_and_python_scripts() {
         "Workspace zero-recursion gate found {} violation(s):\n  - {}",
         errors.len(),
         errors.join("\n  - ")
+    );
+}
+
+#[test]
+fn grouped_and_relative_use_imports_detect_mutual_recursion_cycles() {
+    let sources = vec![
+        (
+            PathBuf::from("src/folds/mod.rs"),
+            "folds".to_string(),
+            r#"
+use control::{helper_other, step_into_child as aliased_step};
+
+pub fn fold_entry() {
+    aliased_step();
+}
+"#
+            .to_string(),
+        ),
+        (
+            PathBuf::from("src/folds/control.rs"),
+            "folds::control".to_string(),
+            r#"
+pub fn helper_other() {}
+
+pub fn step_into_child() {
+    super::fold_entry();
+}
+"#
+            .to_string(),
+        ),
+    ];
+    let mut errors = Vec::new();
+    check_rust_sources("synthetic_grouped_use_cycle", &sources, &mut errors);
+    assert_eq!(
+        errors.len(),
+        1,
+        "expected grouped module-relative `use` mutual recursion cycle to be caught: {errors:?}"
+    );
+    assert!(
+        errors[0].contains("folds::fold_entry")
+            && errors[0].contains("folds::control::step_into_child"),
+        "unexpected cycle report: {}",
+        errors[0]
+    );
+
+    // 2. Glob `use super::*;` bare-call mutual cycle (`control::child_fn` -> `parent_fn`).
+    let glob_sources = vec![
+        (
+            PathBuf::from("src/folds/mod.rs"),
+            "folds".to_string(),
+            r#"
+use control::{child_fn};
+
+pub fn parent_fn() {
+    child_fn();
+}
+"#
+            .to_string(),
+        ),
+        (
+            PathBuf::from("src/folds/control.rs"),
+            "folds::control".to_string(),
+            r#"
+use super::*;
+
+pub fn child_fn() {
+    parent_fn();
+}
+"#
+            .to_string(),
+        ),
+    ];
+    let mut glob_errors = Vec::new();
+    check_rust_sources("synthetic_glob_use_cycle", &glob_sources, &mut glob_errors);
+    assert_eq!(
+        glob_errors.len(),
+        1,
+        "expected `use super::*;` bare-call mutual recursion cycle to be caught: {glob_errors:?}"
+    );
+    assert!(
+        glob_errors[0].contains("folds::parent_fn")
+            && glob_errors[0].contains("folds::control::child_fn"),
+        "unexpected glob cycle report: {}",
+        glob_errors[0]
+    );
+
+    // 3. Grouped `self` module import (`use super::b::{self, helper};`) + qualified `b::step()` cycle.
+    let self_mod_sources = vec![
+        (
+            PathBuf::from("src/outer/a.rs"),
+            "outer::a".to_string(),
+            r#"
+use super::b::{self, helper};
+
+pub fn run_a() {
+    let _ = helper;
+    b::step_b();
+}
+"#
+            .to_string(),
+        ),
+        (
+            PathBuf::from("src/outer/b.rs"),
+            "outer::b".to_string(),
+            r#"
+use super::a::{self};
+
+pub fn helper() {}
+
+pub fn step_b() {
+    a::run_a();
+}
+"#
+            .to_string(),
+        ),
+    ];
+    let mut self_mod_errors = Vec::new();
+    check_rust_sources(
+        "synthetic_self_mod_qualified_cycle",
+        &self_mod_sources,
+        &mut self_mod_errors,
+    );
+    assert_eq!(
+        self_mod_errors.len(),
+        1,
+        "expected `use super::b::{{self}}` + `b::step_b()` cycle to be caught: {self_mod_errors:?}"
+    );
+    assert!(
+        self_mod_errors[0].contains("outer::a::run_a")
+            && self_mod_errors[0].contains("outer::b::step_b"),
+        "unexpected self-module cycle report: {}",
+        self_mod_errors[0]
+    );
+
+    // 4. Glob-inherited module alias (`use crate::b as sibling` in parent + `use super::*;
+    //    sibling::step_b()` in child) + glob-inherited submodule path (`use super::*; sub::...`).
+    let glob_alias_sources = vec![
+        (
+            PathBuf::from("src/outer/mod.rs"),
+            "outer".to_string(),
+            r#"
+use crate::b as sibling;
+
+pub fn entry() {
+    child::run_child();
+}
+"#
+            .to_string(),
+        ),
+        (
+            PathBuf::from("src/outer/child.rs"),
+            "outer::child".to_string(),
+            r#"
+use super::*;
+
+pub fn run_child() {
+    sibling::step_b();
+}
+"#
+            .to_string(),
+        ),
+        (
+            PathBuf::from("src/b.rs"),
+            "b".to_string(),
+            r#"
+pub fn step_b() {
+    crate::outer::entry();
+}
+"#
+            .to_string(),
+        ),
+    ];
+    let mut glob_alias_errors = Vec::new();
+    check_rust_sources(
+        "synthetic_glob_alias_qualified_cycle",
+        &glob_alias_sources,
+        &mut glob_alias_errors,
+    );
+    assert_eq!(
+        glob_alias_errors.len(),
+        1,
+        "expected `use super::*; sibling::step_b()` glob-inherited alias cycle to be caught: {glob_alias_errors:?}"
+    );
+    assert!(
+        glob_alias_errors[0].contains("outer::entry")
+            && glob_alias_errors[0].contains("outer::child::run_child")
+            && glob_alias_errors[0].contains("b::step_b"),
+        "unexpected glob-alias cycle report: {}",
+        glob_alias_errors[0]
+    );
+
+    // 5. Glob-inherited submodule qualified call (`use super::*; sub::step_sub()`) and
+    //    2-hop transitive glob (`use crate::*;` in parent + `use super::*;` in child).
+    let transitive_glob_sources = vec![
+        (
+            PathBuf::from("src/lib.rs"),
+            String::new(),
+            r#"
+pub fn root_entry() {
+    folds::other::run_other();
+}
+"#
+            .to_string(),
+        ),
+        (
+            PathBuf::from("src/folds/mod.rs"),
+            "folds".to_string(),
+            r#"
+use crate::*;
+"#
+            .to_string(),
+        ),
+        (
+            PathBuf::from("src/folds/other.rs"),
+            "folds::other".to_string(),
+            r#"
+use super::*;
+
+pub fn run_other() {
+    sub::step_sub();
+}
+"#
+            .to_string(),
+        ),
+        (
+            PathBuf::from("src/folds/sub.rs"),
+            "folds::sub".to_string(),
+            r#"
+use super::*;
+
+pub fn step_sub() {
+    root_entry();
+}
+"#
+            .to_string(),
+        ),
+    ];
+    let mut transitive_glob_errors = Vec::new();
+    check_rust_sources(
+        "synthetic_transitive_glob_and_submod_cycle",
+        &transitive_glob_sources,
+        &mut transitive_glob_errors,
+    );
+    assert_eq!(
+        transitive_glob_errors.len(),
+        1,
+        "expected 2-hop `use crate::*;` + `use super::*; sub::step_sub()` cycle to be caught: {transitive_glob_errors:?}"
+    );
+    assert!(
+        transitive_glob_errors[0].contains("root_entry")
+            && transitive_glob_errors[0].contains("folds::other::run_other")
+            && transitive_glob_errors[0].contains("folds::sub::step_sub"),
+        "unexpected transitive-glob cycle report: {}",
+        transitive_glob_errors[0]
+    );
+
+    // 6. Self-referential alias (`use crate::a::b as a; use crate::a::*; use a::*;`) terminates
+    //    cleanly over canonical `known_mods` without unbounded `a::b::b...` expansion, and
+    //    reverse-ordered `use sibling::*; use super::*;` resolves inherited aliases independent
+    //    of import order.
+    let self_ref_alias_sources = vec![
+        (
+            PathBuf::from("src/a/mod.rs"),
+            "a".to_string(),
+            r#"
+pub fn in_a() {}
+"#
+            .to_string(),
+        ),
+        (
+            PathBuf::from("src/a/b.rs"),
+            "a::b".to_string(),
+            r#"
+pub fn step_ab() {
+    crate::caller::entry_caller();
+}
+"#
+            .to_string(),
+        ),
+        (
+            PathBuf::from("src/caller.rs"),
+            "caller".to_string(),
+            r#"
+use crate::a::b as a;
+use crate::a::*;
+use a::*;
+
+pub fn entry_caller() {
+    in_a();
+    step_ab();
+}
+"#
+            .to_string(),
+        ),
+    ];
+    let mut self_ref_errors = Vec::new();
+    check_rust_sources(
+        "synthetic_self_referential_alias_glob_terminates",
+        &self_ref_alias_sources,
+        &mut self_ref_errors,
+    );
+    assert_eq!(
+        self_ref_errors.len(),
+        1,
+        "expected self-referential alias + glob to terminate and catch cycle: {self_ref_errors:?}"
+    );
+    assert!(
+        self_ref_errors[0].contains("caller::entry_caller")
+            && self_ref_errors[0].contains("a::b::step_ab"),
+        "unexpected self-referential alias cycle report: {}",
+        self_ref_errors[0]
+    );
+
+    let reverse_order_glob_sources = vec![
+        (
+            PathBuf::from("src/outer/mod.rs"),
+            "outer".to_string(),
+            r#"
+use crate::b as sibling;
+
+pub fn entry() {
+    child::run_child();
+}
+"#
+            .to_string(),
+        ),
+        (
+            PathBuf::from("src/outer/child.rs"),
+            "outer::child".to_string(),
+            r#"
+use sibling::*;
+use super::*;
+
+pub fn run_child() {
+    step_b();
+}
+"#
+            .to_string(),
+        ),
+        (
+            PathBuf::from("src/b.rs"),
+            "b".to_string(),
+            r#"
+pub fn step_b() {
+    crate::outer::entry();
+}
+"#
+            .to_string(),
+        ),
+    ];
+    let mut reverse_order_errors = Vec::new();
+    check_rust_sources(
+        "synthetic_reverse_order_inherited_alias_glob_cycle",
+        &reverse_order_glob_sources,
+        &mut reverse_order_errors,
+    );
+    assert_eq!(
+        reverse_order_errors.len(),
+        1,
+        "expected `use sibling::*; use super::*;` reverse-order glob cycle to be caught: {reverse_order_errors:?}"
+    );
+    assert!(
+        reverse_order_errors[0].contains("outer::entry")
+            && reverse_order_errors[0].contains("outer::child::run_child")
+            && reverse_order_errors[0].contains("b::step_b"),
+        "unexpected reverse-order glob cycle report: {}",
+        reverse_order_errors[0]
     );
 }

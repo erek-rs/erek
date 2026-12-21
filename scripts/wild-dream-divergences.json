@@ -1,30 +1,6 @@
 {
- "$comment": "wild core-25 fallback ledger (corpus image sha256:a3952612…, see erek_decompile crate rustdoc & AGENTS.md §5; #142 reduced fallbacks from 54/65530 to 27/65530 = 0.041% after Op::DefineSendableClass & class-tail folding). Values: [functions_with_fallbacks, ir_functions] per PACKAGE (summed over ALL the package's abc modules; packages with zero fallbacks are absent, same convention as the empty buckets in scripts/test262-dream-divergences.json). Hard-error both directions: a package whose pair drifts without a relist = red (undocumented); a listed row that no longer matches = red (stale — fixing fallbacks forces the delist, the self-cleaning property). Plus the gate's global tripwire: total fallbacks <= 1% of lifted functions. Regenerate: cargo test -p erek-workspace --test lift-decompile --release -- --ignored --nocapture wild_gate writes the observed map to target/wild-gate/fallback-observed.json on every run; copy it here deliberately.",
+ "$comment": "wild core-25 fallback ledger (corpus image sha256:a3952612…, see erek_decompile crate rustdoc & AGENTS.md §5; #147 reduced fallbacks from 27/65530 to 1/65530 = 0.0015%, clearing 24 of 25 packages completely to 0 and leaving only the single irreducible 1120-case dispatch-loop function in OpenHarmony-7.0-Beta1/Settings.hap). Values: [functions_with_fallbacks, ir_functions] per PACKAGE (summed over ALL the package's abc modules; packages with zero fallbacks are absent, same convention as the empty buckets in scripts/test262-dream-divergences.json). Hard-error both directions: a package whose pair drifts without a relist = red (undocumented); a listed row that no longer matches = red (stale — fixing fallbacks forces the delist, the self-cleaning property). Plus the gate's global tripwire: total fallbacks <= 1% of lifted functions. Regenerate: cargo test -p erek-workspace --test lift-decompile --release -- --ignored --nocapture wild_gate writes the observed map to target/wild-gate/fallback-observed.json on every run; copy it here deliberately.",
  "fallback-counts": {
-  "OpenHarmony-4.0-Release/dlp_manager.hap": [
-   4,
-   1355
-  ],
-  "OpenHarmony-4.1-Release/Photos.hap": [
-   3,
-   7136
-  ],
-  "OpenHarmony-5.1.0-Release/Photos.hap": [
-   8,
-   7294
-  ],
-  "OpenHarmony-6.1-LTS/Contacts.hap": [
-   1,
-   3901
-  ],
-  "OpenHarmony-6.1-LTS/Photos.hap": [
-   8,
-   7300
-  ],
-  "OpenHarmony-7.0-Beta1/Launcher.hap": [
-   2,
-   3450
-  ],
   "OpenHarmony-7.0-Beta1/Settings.hap": [
    1,
    5841

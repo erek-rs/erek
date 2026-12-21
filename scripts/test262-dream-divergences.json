@@ -1,10 +1,3 @@
 {
- "$comment": "test262 dream-gate documented divergences (corpus-abc-v2, #113/#35/#142 widened test262 with es2panda/test/test262harness.js + includes/async/module: 3,533 compiled rows; 3,528/3,533 pass, 0 non-fallback divergences). Self-cleaning hard-error discipline is ARMED: unlisted divergence = red; listed row fixed-not-delisted = red.",
- "expected-fallback-generator-machinery": [
-  "24.0.0.0/test262/built-ins/GeneratorPrototype/return/try-finally-nested-try-catch-within-catch/baseline/input.abc",
-  "24.0.0.0/test262/built-ins/GeneratorPrototype/throw/try-finally-following-finally/baseline/input.abc",
-  "24.0.0.0/test262/built-ins/GeneratorPrototype/throw/try-finally-within-finally/baseline/input.abc",
-  "24.0.0.0/test262/language/expressions/yield/star-rhs-iter-rtrn-res-value-final/baseline/input.abc",
-  "24.0.0.0/test262/language/statements/for-of/yield-star-from-try/baseline/input.abc"
- ]
+ "$comment": "test262 dream-gate documented divergences (corpus-abc-v2, #113/#35/#142/#147 widened test262 with es2panda/test/test262harness.js + includes/async/module: 3,533 compiled rows; 3,533/3,533 = 100.00% pass, 0 divergences). Self-cleaning hard-error discipline is ARMED: unlisted divergence = red; listed row fixed-not-delisted = red."
 }

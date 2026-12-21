@@ -194,6 +194,8 @@ pub(in crate::folds) struct DriverSite {
     pub(in crate::folds) pre_idx: usize,
     /// Indices of `[resume_idx, mode_idx]` in `run` (ascending).
     pub(in crate::folds) pair_indices: [usize; 2],
+    /// Offset from `i` to the dispatch `SNode::If` (skipping `SNode::Honest` notes).
+    pub(in crate::folds) dispatch_off: usize,
     /// The dispatch's continuation (the real control flow).
     pub(in crate::folds) continuation: Vec<SNode>,
 }
@@ -208,8 +210,9 @@ fn is_gen_plumbing(l: &Leaf) -> bool {
             l,
             Leaf::Raw(Stmt::PhiAssign {
                 exceptional: true,
+                value,
                 ..
-            })
+            }) if crate::folds::machines::yield_star::ys_is_pure_exc_value(value)
         )
 }
 
@@ -294,8 +297,12 @@ pub(in crate::folds) fn match_driver_site(
         },
         _ => return None,
     };
+    let mut dispatch_off = 1;
+    while matches!(nodes.get(i + dispatch_off), Some(SNode::Honest(_))) {
+        dispatch_off += 1;
+    }
     let continuation = match_dispatch(
-        nodes.get(i + 1)?,
+        nodes.get(i + dispatch_off)?,
         *mode,
         *resume,
         &cx.const_env,
@@ -309,6 +316,7 @@ pub(in crate::folds) fn match_driver_site(
         yield_value,
         pre_idx,
         pair_indices: [resume_idx, mode_idx],
+        dispatch_off,
         continuation,
     })
 }
@@ -572,11 +580,67 @@ pub(in crate::folds) fn gen_fold_seq(
                         }
                     }
                     stats.gen_driver_sites += 1;
-                    seq.splice(i + 1..i + 2, site.continuation);
+                    seq.splice(
+                        i + site.dispatch_off..i + site.dispatch_off + 1,
+                        site.continuation,
+                    );
                     i += 1;
                 }
                 _ => i += 1,
             }
         }
     });
+}
+
+/// Re-sweep any remaining canonical generator `DriverSite`s exposed after
+/// `fold_finally` strips inlined `finally` bodies out of `if (mode == 0.0) { F; return r; }`
+/// arms, and sweep dead `CreateGenerator` + mode-constant declarations once `genobj`
+/// has `0` remaining uses.
+pub(crate) fn generator_remaining_sites_fold(
+    nodes: &mut Vec<SNode>,
+    kind: FunctionKind,
+    stats: &mut FoldStats,
+) -> bool {
+    if kind != FunctionKind::Generator || stats.gen_driver_entry == 0 {
+        return false;
+    }
+    let mut genobjs = Vec::new();
+    let mut const_env = BTreeMap::new();
+    walk_leaves(nodes, &mut |l| match l {
+        Leaf::Raw(Stmt::Declare {
+            value: Expr::CreateGenerator { .. },
+            value_id,
+            ..
+        }) => genobjs.push(*value_id),
+        Leaf::Raw(Stmt::Declare {
+            value: Expr::Lit(Lit::Number(bits)),
+            value_id,
+            ..
+        }) => {
+            const_env.insert(*value_id, *bits);
+        }
+        _ => {}
+    });
+    let [genobj] = genobjs[..] else {
+        return false;
+    };
+    let before_sites = stats.gen_driver_sites;
+    let mut cx = GenDriverCx {
+        genobj,
+        const_env,
+        consumed_consts: BTreeSet::new(),
+    };
+    gen_fold_seq(nodes, &mut cx, stats);
+    let mut uses: BTreeMap<ValueId, usize> = BTreeMap::new();
+    count_temp_uses(nodes, &mut uses);
+    let mut dead: BTreeSet<ValueId> = cx.consumed_consts;
+    dead.insert(cx.genobj);
+    let dead: BTreeSet<ValueId> = dead
+        .into_iter()
+        .filter(|v| uses.get(v).copied().unwrap_or(0) == 0)
+        .collect();
+    if !dead.is_empty() {
+        sweep_dead_decls(nodes, &dead);
+    }
+    stats.gen_driver_sites > before_sites
 }

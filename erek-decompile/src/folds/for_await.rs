@@ -11,6 +11,12 @@ use super::*;
 pub(in crate::folds) struct DriverFold {
     /// The iterated expression.
     pub(in crate::folds) iter: Expr,
+    /// SSA `ValueId` of the matched `GetAsyncIterator` declaration (#147).
+    pub(in crate::folds) iter_val: Option<ValueId>,
+    /// Per-loop iterator temp aliases (#147).
+    pub(in crate::folds) iter_aliases: BTreeSet<String>,
+    /// Loop-internal exact-`false` and falsy `done` temp aliases (#147).
+    pub(in crate::folds) done_flags: LoopDoneFlags,
     /// The iteration binding.
     pub(in crate::folds) binding: String,
     /// The rebuilt loop body.
@@ -127,7 +133,7 @@ pub(in crate::folds) fn match_for_await_driver(nodes: &[SNode], i: usize) -> Opt
     if tail < 2 {
         return None;
     }
-    let (it_name, iter_expr) = match &pre[tail - 2] {
+    let (it_name, it_vid, iter_expr) = match &pre[tail - 2] {
         Leaf::Raw(Stmt::Declare {
             name: it_name,
             value:
@@ -136,8 +142,9 @@ pub(in crate::folds) fn match_for_await_driver(nodes: &[SNode], i: usize) -> Opt
                     obj,
                     ..
                 },
+            value_id,
             ..
-        }) => (it_name.clone(), obj.as_ref().clone()),
+        }) => (it_name.clone(), *value_id, obj.as_ref().clone()),
         _ => return None,
     };
     let next_name = match &pre[tail - 1] {
@@ -332,6 +339,35 @@ pub(in crate::folds) fn match_for_await_driver(nodes: &[SNode], i: usize) -> Opt
     // sits inside the `IteratorClose` cleanup try.
     let mut binding: Option<(String, ValueId)> = None;
     let mut splice_idx: Option<usize> = None;
+    let mut seed_iters = vec![it_name.clone()];
+    if recv_phi != it_name {
+        seed_iters.push(recv_phi.clone());
+    }
+    for (t, v) in &assigns {
+        if temp_name(v) == Some(it_name.as_str()) && !seed_iters.contains(t) {
+            seed_iters.push((*t).clone());
+        }
+    }
+    let mut done_falsy_seeds = Vec::new();
+    if !loops::nodes_have_any_write_to(&done_name, &body_nodes) {
+        done_falsy_seeds.push(done_name.clone());
+    }
+    let candidate_false_phis: Vec<String> = phi_names
+        .iter()
+        .filter(|p| **p != next_phi && **p != recv_phi)
+        .cloned()
+        .collect();
+    let done_flag_seeds = loops::collect_false_invariant_loop_seeds(
+        flag_decl.as_deref(),
+        &candidate_false_phis,
+        &assigns,
+        body,
+    );
+    let loop_iter_aliases = loops::collect_pure_iter_aliases(&body_nodes, &seed_iters);
+    let loop_done_flags = LoopDoneFlags {
+        exact_false: loops::collect_pure_iter_aliases(body, &done_flag_seeds),
+        falsy: loops::collect_pure_iter_aliases(&body_nodes, &done_falsy_seeds),
+    };
     for (bi, n) in body_nodes.iter_mut().enumerate() {
         match n {
             SNode::Honest(_) => continue,
@@ -349,11 +385,20 @@ pub(in crate::folds) fn match_for_await_driver(nodes: &[SNode], i: usize) -> Opt
                     while matches!(body_nodes.get(ti), Some(SNode::Honest(_))) {
                         ti += 1;
                     }
-                    if let Some(SNode::Try { catches, .. }) = body_nodes.get(ti)
+                    if let Some(SNode::Try {
+                        catches,
+                        finally: None,
+                        ..
+                    }) = body_nodes.get(ti)
                         && body_nodes[ti + 1..]
                             .iter()
                             .all(|tail_n| matches!(tail_n, SNode::Honest(_)))
-                        && cleanup_handlers_ok(catches)
+                        && loops::cleanup_handlers_ok_for_iters_with_flags(
+                            catches,
+                            Some(&loop_iter_aliases),
+                            &loop_done_flags,
+                            true,
+                        )
                     {
                         splice_idx = Some(ti);
                     }
@@ -363,6 +408,7 @@ pub(in crate::folds) fn match_for_await_driver(nodes: &[SNode], i: usize) -> Opt
             SNode::Try {
                 body: tbody,
                 catches,
+                finally: None,
                 ..
             } => {
                 for n2 in tbody.iter_mut() {
@@ -374,7 +420,12 @@ pub(in crate::folds) fn match_for_await_driver(nodes: &[SNode], i: usize) -> Opt
                     }
                 }
                 if binding.is_some() {
-                    if !cleanup_handlers_ok(catches) {
+                    if !loops::cleanup_handlers_ok_for_iters_with_flags(
+                        catches,
+                        Some(&loop_iter_aliases),
+                        &loop_done_flags,
+                        true,
+                    ) {
                         return None;
                     }
                     splice_idx = Some(bi);
@@ -388,9 +439,15 @@ pub(in crate::folds) fn match_for_await_driver(nodes: &[SNode], i: usize) -> Opt
     if let Some(bi) = splice_idx {
         // Replace the cleanup try with its body (loudly) — the
         // for-await protocol runs IteratorClose implicitly.
-        let Some(SNode::Try { body: inner, .. }) = body_nodes.get(bi) else {
-            unreachable!()
+        let Some(SNode::Try {
+            body: inner,
+            catches,
+            ..
+        }) = body_nodes.get(bi)
+        else {
+            return None;
         };
+        let extra_phis = crate::folds::control::extract_phi_decls_from_catches(catches);
         let inner = inner.clone();
         let mut replacement: Vec<SNode> = vec![SNode::Honest(
             "iterator-cleanup try/catch folded into for-of's implicit cleanup (ECMA-262 §14.7.5)"
@@ -398,6 +455,22 @@ pub(in crate::folds) fn match_for_await_driver(nodes: &[SNode], i: usize) -> Opt
         )];
         replacement.extend(inner);
         body_nodes.splice(bi..bi + 1, replacement);
+        loops::retain_live_unwrapped_phi_decls(&mut body_nodes, extra_phis);
+        let mut iter_roots: BTreeMap<String, Expr> = BTreeMap::new();
+        for (p, vid) in &phi_vids {
+            if seed_iters.contains(p) || p == &next_phi {
+                iter_roots.insert(
+                    p.clone(),
+                    Expr::Temp {
+                        name: p.clone(),
+                        value: *vid,
+                    },
+                );
+            }
+        }
+        if !iter_roots.is_empty() {
+            loops::elim_internal_copy_phis(&mut body_nodes, &iter_roots);
+        }
     }
 
     // ── Loop-carried bookkeeping phis (everything except the next/iter
@@ -477,7 +550,9 @@ pub(in crate::folds) fn match_for_await_driver(nodes: &[SNode], i: usize) -> Opt
     if let Some(f) = flag_decl {
         internals.push(f);
     }
-    internals.retain(|n| *n != binding);
+    if internals.contains(&binding) {
+        return None;
+    }
     if nodes_use_any(&body_nodes, &internals)
         || nodes_use_any(&tail_nodes, &internals)
         || nodes_use_any(&nodes[i + 1..], &internals)
@@ -497,9 +572,13 @@ pub(in crate::folds) fn match_for_await_driver(nodes: &[SNode], i: usize) -> Opt
     if nodes_use_temp(&tail_nodes, binding_vid) || nodes_use_temp(&nodes[i + 1..], binding_vid) {
         return None;
     }
-    let binding = loops::disambiguate_loop_const_binding(binding, binding_vid, &mut body_nodes);
+    let binding =
+        loops::disambiguate_loop_const_binding(binding, binding_vid, &iter_expr, &mut body_nodes);
     Some(DriverFold {
         iter: iter_expr,
+        iter_val: Some(it_vid),
+        iter_aliases: loop_iter_aliases,
+        done_flags: loop_done_flags,
         binding,
         body: body_nodes,
         tail: tail_nodes,
@@ -510,13 +589,29 @@ pub(in crate::folds) fn match_for_await_driver(nodes: &[SNode], i: usize) -> Opt
 /// Apply a matched driver fold: replace the loop with the literal
 /// `for await`, re-home the done-arm tail after it, and trim the
 /// consumed pre-loop plumbing. Returns the next scan index.
+#[cfg(test)]
+#[allow(dead_code, reason = "unit-test entrypoint without CoroFoldMeta")]
 pub(in crate::folds) fn apply_for_await_driver(
     nodes: &mut Vec<SNode>,
     i: usize,
     plan: DriverFold,
     stats: &mut FoldStats,
 ) -> usize {
+    let mut dummy = CoroFoldMeta::default();
+    apply_for_await_driver_with_meta(nodes, i, plan, stats, &mut dummy)
+}
+
+pub(in crate::folds) fn apply_for_await_driver_with_meta(
+    nodes: &mut Vec<SNode>,
+    i: usize,
+    mut plan: DriverFold,
+    stats: &mut FoldStats,
+    meta: &mut CoroFoldMeta,
+) -> usize {
     stats.for_await_of += 1;
+    let for_of_marker =
+        meta.register_for_of_with_flags(true, plan.iter_val, plan.iter_aliases, plan.done_flags);
+    plan.body.insert(0, for_of_marker);
     let tail_len = plan.tail.len();
     nodes[i] = SNode::ForOf {
         is_await: true,
