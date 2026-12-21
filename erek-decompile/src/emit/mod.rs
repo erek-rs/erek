@@ -2074,12 +2074,29 @@ fn finish_prepare(
     }
     let (mut structured, emitted_blocks) = structure_func_with_order(module, &rf);
     let mut fstats = FoldStats::default();
+    let mut coro_meta = folds::CoroFoldMeta::default();
+    coro_meta.allow_try_finally_lit_return = rf.kind != FunctionKind::AsyncGenerator;
     folds::generator_machine_fold(&mut structured.body, rf.kind, &mut fstats);
+    folds::hbc_legacy_gen_fold_with_meta(
+        &mut structured.body,
+        rf.kind,
+        &mut fstats,
+        &mut coro_meta,
+    );
     folds::async_driver_fold(&mut structured.body, rf.kind, &mut fstats);
     folds::async_machine_fold(&mut structured.body, rf.kind, &mut fstats);
     folds::async_generator_machine_fold(&mut structured.body, rf.kind, &mut fstats);
-    folds::yield_star_fold(&mut structured.body, rf.kind, &mut fstats);
-    folds::fold_with_params(&mut structured.body, &rf.params, &mut fstats);
+    folds::yield_star_fold_with_meta(&mut structured.body, rf.kind, &mut fstats, &mut coro_meta);
+    folds::fold_with_params_and_meta(
+        &mut structured.body,
+        &rf.params,
+        &mut fstats,
+        &mut coro_meta,
+    );
+    if folds::generator_remaining_sites_fold(&mut structured.body, rf.kind, &mut fstats) {
+        folds::reinline_temps_with_params(&mut structured.body, &rf.params);
+    }
+    folds::ensure_all_phi_assign_targets_declared(&mut structured.body, &rf.params);
     folds::scope_fold(&mut structured.body, &rf.params, &mut fstats);
     let is_strict_or_hermes = module.func(rf.func).is_some_and(|fd| {
         fd.modifiers.contains(erek_ir::Modifiers::STRICT)
@@ -2111,6 +2128,7 @@ fn finish_prepare(
     folds::unnest_deep_abrupt_else_chains(&mut structured.body);
     folds::disambiguate_block_decls(&mut structured.body, &rf.params, rf.hidden_params, false);
     if let Some(prov) = provenance.as_mut() {
+        prov.set_coro_fold_meta(&coro_meta);
         prov.set_linearized_order(emitted_blocks, &fstats);
     }
     PreparedFunc {

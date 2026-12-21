@@ -1156,6 +1156,19 @@ pub fn structure_subgraph(module: &Module, subgraph: &CfgSubgraph<'_>) -> Region
                     };
                 }
             }
+            if let EdgeClass::Continue {
+                header,
+                labeled: ref mut lbl @ false,
+            } = class
+            {
+                let inner_hdr = region_loops
+                    .iter()
+                    .rfind(|(_, bits)| bits.contains(ui))
+                    .map(|&(h, _)| h);
+                if inner_hdr.is_some_and(|ih| ih != header) {
+                    *lbl = true;
+                }
+            }
             if let Some(sw_hi) = enclosing_switch_head[ui as usize] {
                 match class {
                     EdgeClass::Break {

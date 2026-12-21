@@ -1,6 +1,8 @@
 //! Cross-arm shared-tail & tree-form duplication, handler-shim terminal
 //! tail duplication, and Ramsey (*ICFP* 2022) forward labeled-block merges.
 
+use std::collections::BTreeMap;
+
 use super::*;
 
 pub(in crate::structure) struct CrossArmDup {
@@ -847,6 +849,7 @@ impl<'m> Ctx<'m> {
                 .arm_bodies
                 .last()
                 .is_some_and(|ab| !ab.slice.contains(&to))
+            || self.shim_edge_loop_break_idx(to).is_some()
             || matches!(
                 self.f().eclass.get(&(from, to)),
                 Some(EdgeClass::Break { .. } | EdgeClass::Continue { .. })
@@ -865,6 +868,7 @@ impl<'m> Ctx<'m> {
                 .arm_bodies
                 .last()
                 .is_some_and(|ab| !ab.slice.contains(&to))
+            || self.shim_edge_loop_break_idx(to).is_some()
             || matches!(
                 self.f().eclass.get(&(from, to)),
                 Some(EdgeClass::Break { .. } | EdgeClass::Continue { .. })
@@ -889,6 +893,7 @@ impl<'m> Ctx<'m> {
                 .arm_bodies
                 .last()
                 .is_some_and(|ab| !ab.slice.contains(&to))
+            || self.shim_edge_loop_break_idx(to).is_some()
             || match self.f().eclass.get(&(from, to)) {
                 Some(EdgeClass::Continue { .. }) => true,
                 Some(EdgeClass::Break { header, .. }) => !internal_blocks.contains(header),
@@ -914,13 +919,21 @@ impl<'m> Ctx<'m> {
         &mut self,
         tgt: RamseyTarget,
     ) -> (String, Follow, bool) {
+        self.open_ramsey_scope_with_fallthrough(tgt, true)
+    }
+
+    pub(in crate::structure) fn open_ramsey_scope_with_fallthrough(
+        &mut self,
+        tgt: RamseyTarget,
+        fallthrough_ok: bool,
+    ) -> (String, Follow, bool) {
         match tgt {
             RamseyTarget::Block(m) => {
                 let label = format!("L${}", m.index());
                 self.f_mut().arm_scopes.push(ArmScope {
                     entry: m,
                     label: label.clone(),
-                    fallthrough_ok: true,
+                    fallthrough_ok,
                     ramsey: true,
                 });
                 (label, Follow::Entry(m), false)
@@ -948,6 +961,17 @@ impl<'m> Ctx<'m> {
         active: Option<usize>,
         follow: Follow,
     ) -> Option<RamseyTarget> {
+        self.ramsey_target_at_with_plan(slice, off, active, follow, None)
+    }
+
+    fn ramsey_target_at_with_plan(
+        &mut self,
+        slice: &[RegionId],
+        off: usize,
+        active: Option<usize>,
+        follow: Follow,
+        allow_same_plan: Option<usize>,
+    ) -> Option<RamseyTarget> {
         let fl = if off < slice.len() {
             if self
                 .f()
@@ -959,6 +983,7 @@ impl<'m> Ctx<'m> {
             }
             if let Cov::Uniform(Some(p)) = self.f_mut().cov(slice[off - 1])
                 && Some(p) != active
+                && Some(p) != allow_same_plan
                 && self.f_mut().cov(slice[off]) == Cov::Uniform(Some(p))
             {
                 return None;
@@ -1124,6 +1149,300 @@ impl<'m> Ctx<'m> {
                 }
             }
             scan += 1;
+        }
+
+        Some((reach_off, reach_tgt))
+    }
+
+    /// Collect handlers of all non-`active` `TryPlan`s whose protected block set
+    /// intersects `outer_blocks`, looking up pre-indexed `Frame::plans_covering_block`
+    /// and deduplicating handlers in deterministic ascending plan order (`#147`).
+    fn collect_overlapping_plan_handlers(
+        &mut self,
+        outer_blocks: &BTreeSet<BlockId>,
+        active: Option<usize>,
+    ) -> Vec<BlockId> {
+        let mut overlapping_plans: BTreeSet<usize> = BTreeSet::new();
+        for &b in outer_blocks {
+            for &p in self.f_mut().plans_covering_block(b) {
+                if Some(p) != active {
+                    overlapping_plans.insert(p);
+                }
+            }
+        }
+        if overlapping_plans.is_empty() {
+            return Vec::new();
+        }
+        let mut seen_handlers: BTreeSet<BlockId> = BTreeSet::new();
+        let mut candidate_handlers: Vec<BlockId> = Vec::new();
+        for p in overlapping_plans {
+            for &h in &self.f().plans[p].handlers {
+                if seen_handlers.insert(h) {
+                    candidate_handlers.push(h);
+                }
+            }
+        }
+        candidate_handlers
+    }
+
+    /// Precompute `ramsey_target_at_with_plan` once over `start_off..=slice.len()`
+    /// and close `(reach_off, reach_tgt)` upward over `slice[1..reach_off]` in
+    /// `O(slice.len() + |scanned_blocks|)` time (`#147`).
+    fn close_handler_ramsey_reach(
+        &mut self,
+        slice: &[RegionId],
+        start_off: usize,
+        active: Option<usize>,
+        follow: Follow,
+        head_plan: Option<usize>,
+        forward_cuts: &BTreeSet<BlockId>,
+    ) -> Option<(usize, RamseyTarget)> {
+        if start_off > slice.len() {
+            return None;
+        }
+        let mut block_to_max_off: BTreeMap<BlockId, (usize, RamseyTarget)> = BTreeMap::new();
+        let mut irr_to_max_off: BTreeMap<RegionId, (usize, RamseyTarget)> = BTreeMap::new();
+        for off in start_off..=slice.len() {
+            let Some(tgt) = self.ramsey_target_at_with_plan(slice, off, active, follow, head_plan)
+            else {
+                continue;
+            };
+            match tgt {
+                RamseyTarget::Block(m) => {
+                    block_to_max_off.insert(m, (off, tgt));
+                }
+                RamseyTarget::Irreducible(irr_id) => {
+                    irr_to_max_off.insert(irr_id, (off, tgt));
+                }
+            }
+        }
+        let mut best: Option<(usize, RamseyTarget)> = None;
+        for &cut_m in forward_cuts {
+            if let Some(&(off, tgt)) = block_to_max_off.get(&cut_m)
+                && best.is_none_or(|(boff, _)| off > boff)
+            {
+                best = Some((off, tgt));
+            }
+        }
+        let (mut reach_off, mut reach_tgt) = best?;
+
+        let mut scan = 1usize;
+        while scan < reach_off && reach_off < slice.len() {
+            let mid_blocks = self.f_mut().node_blocks(slice[scan]);
+            let mut next_best: Option<(usize, RamseyTarget)> = None;
+            for &u in &mid_blocks {
+                let parts = self.block_parts(u);
+                let mut dests: BTreeSet<BlockId> = BTreeSet::new();
+                match parts.term {
+                    Term::Branch(d) => {
+                        dests.insert(d);
+                    }
+                    Term::Cond(_, t, f) => {
+                        dests.insert(t);
+                        dests.insert(f);
+                    }
+                    Term::Switch {
+                        cases,
+                        default_dest,
+                        ..
+                    } => {
+                        dests.insert(default_dest);
+                        for (_, d) in cases {
+                            dests.insert(d);
+                        }
+                    }
+                    Term::None => {}
+                }
+                let u_irr = self.f().irr_of_block.get(&u).copied();
+                for d in dests {
+                    if let Some(&(off2, tgt2)) = block_to_max_off.get(&d)
+                        && off2 > reach_off
+                        && next_best.is_none_or(|(boff, _)| off2 > boff)
+                        && !self.edge_has_external_action(u, d, &mid_blocks)
+                    {
+                        let dup_handled = !self.edge_is_internal_loop_break(u, d, &mid_blocks)
+                            && self.f().cross_arm.contains(&(u, d))
+                            && self.cross_arm_dup_inner(u, d, true).is_some_and(|res| {
+                                Self::dup_ok_for_follow(res.stop, Follow::Entry(d))
+                            });
+                        if !dup_handled {
+                            next_best = Some((off2, tgt2));
+                        }
+                    }
+                    if !irr_to_max_off.is_empty()
+                        && let Some(&irr_id) = self.f().irr_of_block.get(&d)
+                        && u_irr != Some(irr_id)
+                        && let Some(&(off2, tgt2)) = irr_to_max_off.get(&irr_id)
+                        && off2 > reach_off
+                        && next_best.is_none_or(|(boff, _)| off2 > boff)
+                    {
+                        next_best = Some((off2, tgt2));
+                    }
+                }
+            }
+            if let Some((off2, tgt2)) = next_best {
+                reach_off = off2;
+                reach_tgt = tgt2;
+            }
+            scan += 1;
+        }
+        Some((reach_off, reach_tgt))
+    }
+
+    /// Find the furthest forward Ramsey merge `tgt` (`off >= 1`) needed when
+    /// `slice[0]` is a `RegionNode::If` that encloses at least one inner loop
+    /// and a catch handler of a `try` plan inside `slice[0]` has an out-of-shim
+    /// Normal cut edge jumping past that inner loop to `slice[off]` (`#147`).
+    pub(in crate::structure) fn find_if_loop_handler_ramsey_merge(
+        &mut self,
+        slice: &[RegionId],
+        active: Option<usize>,
+        follow: Follow,
+    ) -> Option<(usize, RamseyTarget)> {
+        if slice.len() < 2 || self.f().shim_of.is_some() || self.f().plans.is_empty() {
+            return None;
+        }
+        let RegionNode::If { head: if_head, .. } = *self.f().node(slice[0]) else {
+            return None;
+        };
+        let if_blocks = self.f_mut().node_blocks(slice[0]);
+        if !self
+            .f()
+            .loop_headers
+            .iter()
+            .any(|lh| if_blocks.contains(lh))
+        {
+            return None;
+        }
+        let if_head_plan = self.f_mut().plan_of(if_head);
+        let candidate_handlers = self.collect_overlapping_plan_handlers(&if_blocks, active);
+        if candidate_handlers.is_empty() {
+            return None;
+        }
+        let mut forward_cuts: BTreeSet<BlockId> = BTreeSet::new();
+        for h in candidate_handlers {
+            let Some(set) = self.shim_sets.get(&h).cloned() else {
+                continue;
+            };
+            if !set.contains(&h) {
+                continue;
+            }
+            for &b in &set {
+                for s in block_succs(self.module, b) {
+                    if set.contains(&s)
+                        || if_blocks.contains(&s)
+                        || self.shared_join.contains(&s)
+                        || self.verified_fallout.contains(&s)
+                        || self.hoist_rejoins.contains(&s)
+                        || self.f().arm_scopes.iter().any(|sc| sc.entry == s)
+                    {
+                        continue;
+                    }
+                    if self.shim_tail_dup_for_set(&set, s, true).is_some() {
+                        continue;
+                    }
+                    forward_cuts.insert(s);
+                }
+            }
+        }
+        if forward_cuts.is_empty() {
+            return None;
+        }
+
+        let (reach_off, reach_tgt) =
+            self.close_handler_ramsey_reach(slice, 1, active, follow, if_head_plan, &forward_cuts)?;
+
+        if self
+            .f()
+            .cut_defer
+            .as_ref()
+            .is_some_and(|cd| slice[..reach_off].iter().any(|id| cd.ids.contains(id)))
+        {
+            return None;
+        }
+
+        Some((reach_off, reach_tgt))
+    }
+
+    /// Find the furthest forward Ramsey merge `tgt` (`off >= 2`, skipping at
+    /// least `slice[1]`) needed by out-of-shim Normal cut edges from catch
+    /// handlers of `try` plans nested inside `slice[0] = RegionNode::Loop`
+    /// (for example, when a loop's normal `break` flows through an exit-phi
+    /// block `slice[1]` while an inner `catch` jumps directly to the merge
+    /// block `slice[off]`, `#147`).
+    pub(in crate::structure) fn find_loop_handler_ramsey_merge(
+        &mut self,
+        slice: &[RegionId],
+        active: Option<usize>,
+        follow: Follow,
+    ) -> Option<(usize, RamseyTarget)> {
+        if slice.len() < 2 || self.f().shim_of.is_some() || self.f().plans.is_empty() {
+            return None;
+        }
+        let RegionNode::Loop {
+            header: loop_header,
+            ..
+        } = *self.f().node(slice[0])
+        else {
+            return None;
+        };
+        let loop_header_plan = self.f_mut().plan_of(loop_header);
+        let loop_blocks = self.f_mut().node_blocks(slice[0]);
+        let fallout_entry = match self.entry_of(slice[1]) {
+            Follow::Entry(fb) => Some(fb),
+            _ => None,
+        };
+        let candidate_handlers = self.collect_overlapping_plan_handlers(&loop_blocks, active);
+        if candidate_handlers.is_empty() {
+            return None;
+        }
+        let mut forward_cuts: BTreeSet<BlockId> = BTreeSet::new();
+        for h in candidate_handlers {
+            let Some(set) = self.shim_sets.get(&h).cloned() else {
+                continue;
+            };
+            if !set.contains(&h) {
+                continue;
+            }
+            for &b in &set {
+                for s in block_succs(self.module, b) {
+                    if set.contains(&s)
+                        || loop_blocks.contains(&s)
+                        || Some(s) == fallout_entry
+                        || self.shared_join.contains(&s)
+                        || self.verified_fallout.contains(&s)
+                        || self.hoist_rejoins.contains(&s)
+                        || self.f().arm_scopes.iter().any(|sc| sc.entry == s)
+                    {
+                        continue;
+                    }
+                    if self.shim_tail_dup_for_set(&set, s, true).is_some() {
+                        continue;
+                    }
+                    forward_cuts.insert(s);
+                }
+            }
+        }
+        if forward_cuts.is_empty() {
+            return None;
+        }
+
+        let (reach_off, reach_tgt) = self.close_handler_ramsey_reach(
+            slice,
+            2,
+            active,
+            follow,
+            loop_header_plan,
+            &forward_cuts,
+        )?;
+
+        if self
+            .f()
+            .cut_defer
+            .as_ref()
+            .is_some_and(|cd| slice[..reach_off].iter().any(|id| cd.ids.contains(id)))
+        {
+            return None;
         }
 
         Some((reach_off, reach_tgt))

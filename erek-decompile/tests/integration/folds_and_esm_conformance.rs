@@ -1387,3 +1387,261 @@ fn issue88_portable_split_paths_windows_devices_and_case_insensitive_dedup() {
     let paths: Vec<&str> = split.files.iter().map(|f| f.rel_path.as_str()).collect();
     assert_eq!(paths, vec!["Foo.js", "foo$1.js"]);
 }
+
+#[test]
+fn for_of_unused_binding_never_shadows_unused_iterable_in_emitted_js() {
+    let mut m = mk_module();
+    let f = add_func_named(&mut m, "iterUnused");
+    let _this = add_param(&mut m, f);
+    let p_unused = add_param(&mut m, f);
+    let p_tick = add_param(&mut m, f);
+    let b_entry = entry_of(&m, f);
+    let b_hdr = add_block(&mut m, f);
+    let b_body = add_block(&mut m, f);
+    let b_exit = add_block(&mut m, f);
+
+    let unused_sym = m.sym.intern("_unused");
+    let tick_sym = m.sym.intern("tick");
+    m.func_mut(f).unwrap().debug = Some(DebugData {
+        param_names: vec![unused_sym, tick_sym],
+        ..Default::default()
+    });
+    let s_next = m.sym.intern("next");
+    let s_done = m.sym.intern("done");
+    let s_value = m.sym.intern("value");
+
+    let it = emit(&mut m, b_entry, Op::GetIterator { obj: p_unused });
+    let next_fn = emit(
+        &mut m,
+        b_entry,
+        Op::LoadProp {
+            object: it,
+            name: s_next,
+        },
+    );
+    emit_void(&mut m, b_entry, Op::Branch { dest: b_hdr });
+    link(&mut m, b_entry, b_hdr);
+
+    let np = emit(&mut m, b_hdr, Op::Phi { entries: vec![] });
+    let ip = emit(&mut m, b_hdr, Op::Phi { entries: vec![] });
+    let res = emit(
+        &mut m,
+        b_hdr,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: np,
+            this: Some(ip),
+            args: vec![],
+        },
+    );
+    let done = emit(
+        &mut m,
+        b_hdr,
+        Op::LoadProp {
+            object: res,
+            name: s_done,
+        },
+    );
+    let not_done = emit(
+        &mut m,
+        b_hdr,
+        Op::UnaryOp {
+            op: UnOp::IsFalse,
+            operand: done,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_hdr,
+        Op::CondBranch {
+            cond: not_done,
+            true_dest: b_body,
+            false_dest: b_exit,
+        },
+    );
+    link(&mut m, b_hdr, b_body);
+    link(&mut m, b_hdr, b_exit);
+
+    // Unused `res.value` load + side-effect call in loop body:
+    let _unused_val = emit(
+        &mut m,
+        b_body,
+        Op::LoadProp {
+            object: res,
+            name: s_value,
+        },
+    );
+    let _ = emit(
+        &mut m,
+        b_body,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: p_tick,
+            this: None,
+            args: vec![],
+        },
+    );
+    emit_void(&mut m, b_body, Op::Branch { dest: b_hdr });
+    link(&mut m, b_body, b_hdr);
+
+    wire_phi(
+        &mut m,
+        np,
+        vec![
+            PhiInput::normal(b_entry, next_fn),
+            PhiInput::normal(b_body, np),
+        ],
+    );
+    wire_phi(
+        &mut m,
+        ip,
+        vec![PhiInput::normal(b_entry, it), PhiInput::normal(b_body, ip)],
+    );
+
+    emit_void(&mut m, b_exit, Op::Return { value: None });
+
+    let d = decompile_module(&m, &EmitOptions::default());
+    assert_eq!(
+        d.stats.folds.for_of, 1,
+        "expected for..of fold:\n{}",
+        d.text
+    );
+    assert!(
+        d.text.contains("for (const _unused$1 of _unused)"),
+        "expected `for (const _unused$1 of _unused)` without TDZ self-shadowing (#147):\n{}",
+        d.text
+    );
+    assert!(
+        !d.text.contains("for (const _unused of _unused)"),
+        "must never emit `for (const _unused of _unused)`:\n{}",
+        d.text
+    );
+}
+
+#[test]
+fn for_of_unused_binding_over_self_function_unused_emits_disambiguated_binding() {
+    let mut m = mk_module();
+    let f = add_func_named(&mut m, "_unused");
+    let _this = add_param(&mut m, f);
+    let p_tick = add_param(&mut m, f);
+    let b_entry = entry_of(&m, f);
+    let b_hdr = add_block(&mut m, f);
+    let b_body = add_block(&mut m, f);
+    let b_exit = add_block(&mut m, f);
+
+    let tick_sym = m.sym.intern("tick");
+    m.func_mut(f).unwrap().debug = Some(DebugData {
+        param_names: vec![tick_sym],
+        ..Default::default()
+    });
+    let s_next = m.sym.intern("next");
+    let s_done = m.sym.intern("done");
+    let s_value = m.sym.intern("value");
+
+    let self_fn = emit(&mut m, b_entry, Op::LoadFunction);
+    let it = emit(&mut m, b_entry, Op::GetIterator { obj: self_fn });
+    let next_fn = emit(
+        &mut m,
+        b_entry,
+        Op::LoadProp {
+            object: it,
+            name: s_next,
+        },
+    );
+    emit_void(&mut m, b_entry, Op::Branch { dest: b_hdr });
+    link(&mut m, b_entry, b_hdr);
+
+    let np = emit(&mut m, b_hdr, Op::Phi { entries: vec![] });
+    let ip = emit(&mut m, b_hdr, Op::Phi { entries: vec![] });
+    let res = emit(
+        &mut m,
+        b_hdr,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: np,
+            this: Some(ip),
+            args: vec![],
+        },
+    );
+    let done = emit(
+        &mut m,
+        b_hdr,
+        Op::LoadProp {
+            object: res,
+            name: s_done,
+        },
+    );
+    let not_done = emit(
+        &mut m,
+        b_hdr,
+        Op::UnaryOp {
+            op: UnOp::IsFalse,
+            operand: done,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_hdr,
+        Op::CondBranch {
+            cond: not_done,
+            true_dest: b_body,
+            false_dest: b_exit,
+        },
+    );
+    link(&mut m, b_hdr, b_body);
+    link(&mut m, b_hdr, b_exit);
+
+    let _unused_val = emit(
+        &mut m,
+        b_body,
+        Op::LoadProp {
+            object: res,
+            name: s_value,
+        },
+    );
+    let _ = emit(
+        &mut m,
+        b_body,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: p_tick,
+            this: None,
+            args: vec![],
+        },
+    );
+    emit_void(&mut m, b_body, Op::Branch { dest: b_hdr });
+    link(&mut m, b_body, b_hdr);
+
+    wire_phi(
+        &mut m,
+        np,
+        vec![
+            PhiInput::normal(b_entry, next_fn),
+            PhiInput::normal(b_body, np),
+        ],
+    );
+    wire_phi(
+        &mut m,
+        ip,
+        vec![PhiInput::normal(b_entry, it), PhiInput::normal(b_body, ip)],
+    );
+
+    emit_void(&mut m, b_exit, Op::Return { value: None });
+
+    let d = decompile_module(&m, &EmitOptions::default());
+    assert_eq!(
+        d.stats.folds.for_of, 1,
+        "expected for..of fold:\n{}",
+        d.text
+    );
+    assert!(
+        d.text.contains("for (const _unused$1 of _unused)"),
+        "expected `for (const _unused$1 of _unused)` for `Expr::SelfFunction(\"_unused\")` (#147):\n{}",
+        d.text
+    );
+    assert!(
+        !d.text.contains("for (const _unused of _unused)"),
+        "must never emit TDZ-faulting `for (const _unused of _unused)`:\n{}",
+        d.text
+    );
+}

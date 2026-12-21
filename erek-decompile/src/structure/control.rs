@@ -232,7 +232,7 @@ impl<'m> Ctx<'m> {
     /// Sequence emission step with [`RegionNode::Alternates`] pre-registration.
     pub(in crate::structure) fn step_seq(
         &mut self,
-        children: Vec<RegionId>,
+        mut children: Vec<RegionId>,
         idx: &mut usize,
         active: Option<usize>,
         follow: Follow,
@@ -454,6 +454,47 @@ impl<'m> Ctx<'m> {
             //    span jumps into a later `Alternates` outside the slice: widen `j`
             //    (or open that `Alternates` first) so no child's jump into an
             //    alternate arm can ever be swallowed without its `ArmScope` active.
+            // Flatten `children[i + 1..]` BEFORE computing `next_alt` when a
+            // `Loop`/`If` handler-Ramsey probe is eligible, ensuring `next_alt`
+            // never holds a pre-flatten stale index (`#147`). Keeping the
+            // associativity-preserving flattened `Seq` siblings in `children`
+            // even when `next_alt` later wins or the probe misses is intentional
+            // so sibling `Loop`/`If` steps never re-flatten `children[i + 1..]` (`O(N)`).
+            let mut cached_handler_ramsey: Option<((usize, RamseyTarget), bool)> = None;
+            let mut handler_ramsey_computed = false;
+            if deferred_try_end.is_none()
+                && self.f().cut_defer.is_none()
+                && self.f().shim_of.is_none()
+                && !self.f().plans.is_empty()
+                && i + 1 < children.len()
+                && matches!(
+                    self.f().node(children[i]),
+                    RegionNode::Loop { .. } | RegionNode::If { .. }
+                )
+            {
+                if matches!(self.f().node(children[i + 1]), RegionNode::Seq(_)) {
+                    let mut flat_tail = Vec::with_capacity(children.len() - i + 1);
+                    let mut fstack: Vec<RegionId> =
+                        children[i + 1..].iter().copied().rev().collect();
+                    while let Some(cid) = fstack.pop() {
+                        if let RegionNode::Seq(nested) = self.f().node(cid) {
+                            fstack.extend(nested.iter().copied().rev());
+                        } else {
+                            flat_tail.push(cid);
+                        }
+                    }
+                    children.splice(i + 1.., flat_tail);
+                }
+                handler_ramsey_computed = true;
+                cached_handler_ramsey = self
+                    .find_loop_handler_ramsey_merge(&children[i..], active, follow)
+                    .map(|r| (r, true))
+                    .or_else(|| {
+                        self.find_if_loop_handler_ramsey_merge(&children[i..], active, follow)
+                            .map(|r| (r, false))
+                    });
+            }
+
             let span_end = deferred_try_end.unwrap_or(i + 1);
             let mut next_alt = (i..children.len()).find(|&j| {
                 matches!(self.f().node(children[j]), RegionNode::Alternates(_))
@@ -474,15 +515,30 @@ impl<'m> Ctx<'m> {
                 }
                 next_alt = Some(j);
             }
+            let mut cached_chosen_ramsey: Option<((usize, RamseyTarget), bool)> = None;
+            let mut chosen_ramsey_computed = false;
             if next_alt.is_none() && self.f().cut_defer.is_none() {
+                if !handler_ramsey_computed {
+                    cached_handler_ramsey = self
+                        .find_loop_handler_ramsey_merge(&children[i..], active, follow)
+                        .map(|r| (r, true))
+                        .or_else(|| {
+                            self.find_if_loop_handler_ramsey_merge(&children[i..], active, follow)
+                                .map(|r| (r, false))
+                        });
+                }
+                cached_chosen_ramsey = self
+                    .find_ramsey_forward_merge(&children[i..], active, follow)
+                    .map(|r| (r, true))
+                    .or(cached_handler_ramsey);
+                chosen_ramsey_computed = true;
                 // Before `try_run_fold` or `find_ramsey_forward_merge` can consume
                 // or slice a multi-child prefix `children[i..end]` (`end > i + 1`),
                 // check if any child in a prospective multi-child span jumps into a
                 // later `Alternates` `alt_j >= end`; if so, open `alt_j` first so
                 // its `ArmScope`s are active during `try_run_fold` / Ramsey emission.
-                let ramsey_end = self
-                    .find_ramsey_forward_merge(&children[i..], active, follow)
-                    .map(|(off, _)| i + off)
+                let ramsey_end = cached_chosen_ramsey
+                    .map(|((off, _), _)| i + off)
                     .unwrap_or(i + 1);
                 // `try_run_fold` consumes at most `1 + MAX_ARM` (`9`) plain blocks
                 // starting at `i` when `children[i]` is a conditional `Block`.
@@ -514,11 +570,30 @@ impl<'m> Ctx<'m> {
                     *idx += consumed;
                     continue;
                 }
-                if let Some((off, tgt)) =
+                let chosen_ramsey = if chosen_ramsey_computed {
+                    cached_chosen_ramsey
+                } else {
+                    if !handler_ramsey_computed {
+                        cached_handler_ramsey = self
+                            .find_loop_handler_ramsey_merge(&children[i..], active, follow)
+                            .map(|r| (r, true))
+                            .or_else(|| {
+                                self.find_if_loop_handler_ramsey_merge(
+                                    &children[i..],
+                                    active,
+                                    follow,
+                                )
+                                .map(|r| (r, false))
+                            });
+                    }
                     self.find_ramsey_forward_merge(&children[i..], active, follow)
-                {
+                        .map(|r| (r, true))
+                        .or(cached_handler_ramsey)
+                };
+                if let Some(((off, tgt), fallthrough_ok)) = chosen_ramsey {
                     let d_max = i + off;
-                    let (label, inner_fl, is_irr) = self.open_ramsey_scope(tgt);
+                    let (label, inner_fl, is_irr) =
+                        self.open_ramsey_scope_with_fallthrough(tgt, fallthrough_ok);
                     ts.sinks.push(Vec::new());
                     if d_max < children.len() {
                         ts.tasks.push(StructTask::SeqStep {
@@ -1191,11 +1266,19 @@ impl<'m> Ctx<'m> {
                         self.push_main_phi(&mut body, &parts.main, &hdr_phi);
                         self.f_mut().skip_blocks.insert(header);
                         let while_cond = if t_in { cond } else { negate(&cond) };
+                        let has_shim_scope = self.push_shim_loop_scope(
+                            header,
+                            &body_blocks,
+                            label.as_deref(),
+                            follow,
+                            phi_exit.is_empty(),
+                        );
                         ts.sinks.push(body);
                         ts.tasks.push(StructTask::FinishCleanWhile {
                             label,
                             while_cond,
                             phi_exit,
+                            has_shim_scope,
                         });
                         ts.tasks.push(StructTask::EmitNode {
                             id: body_r,
@@ -1259,6 +1342,13 @@ impl<'m> Ctx<'m> {
                     latch_phi.extend(rest);
                     let phi_exit = Self::stmts_leaves(&phi_exit);
                     self.f_mut().skip_blocks.insert(latch);
+                    let has_shim_scope = self.push_shim_loop_scope(
+                        header,
+                        &body_blocks,
+                        label.as_deref(),
+                        follow,
+                        phi_exit.is_empty(),
+                    );
                     ts.sinks.push(Vec::new());
                     ts.tasks.push(StructTask::FinishDoWhile {
                         latch,
@@ -1267,6 +1357,7 @@ impl<'m> Ctx<'m> {
                         latch_phi,
                         while_cond,
                         phi_exit,
+                        has_shim_scope,
                     });
                     ts.tasks.push(StructTask::EmitNode {
                         id: body_r,
@@ -1279,13 +1370,93 @@ impl<'m> Ctx<'m> {
         }
 
         self.stats.loops_while_true += 1;
+        let has_shim_scope =
+            self.push_shim_loop_scope(header, &body_blocks, label.as_deref(), follow, true);
         ts.sinks.push(Vec::new());
-        ts.tasks.push(StructTask::FinishWhileTrue { label });
+        ts.tasks.push(StructTask::FinishWhileTrue {
+            label,
+            has_shim_scope,
+        });
         ts.tasks.push(StructTask::EmitNode {
             id: body_r,
             active,
             follow: Follow::Tail,
         });
+    }
+
+    fn push_shim_loop_scope(
+        &mut self,
+        header: BlockId,
+        body_blocks: &BTreeSet<BlockId>,
+        existing_label: Option<&str>,
+        follow: Follow,
+        exit_phis_empty: bool,
+    ) -> bool {
+        let saved_vf = std::mem::take(&mut self.verified_fallout);
+        let saved_hr = std::mem::take(&mut self.hoist_rejoins);
+        self.loop_fallout_stack.push((saved_vf, saved_hr));
+        if !exit_phis_empty {
+            return false;
+        }
+        let Follow::Entry(exit_b) = follow else {
+            return false;
+        };
+        if body_blocks.contains(&exit_b)
+            || self.f().irr_of_block.contains_key(&exit_b)
+            || self
+                .f()
+                .arm_bodies
+                .last()
+                .is_some_and(|ab| !ab.slice.contains(&exit_b))
+        {
+            return false;
+        }
+        let lbl = existing_label
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("L${}", header.index()));
+        self.shim_loop_scopes.push(ShimLoopScope {
+            break_target: exit_b,
+            label: lbl,
+            used: false,
+        });
+        true
+    }
+
+    pub(in crate::structure) fn pop_shim_loop_scope(
+        &mut self,
+        existing_label: Option<String>,
+        has_shim_scope: bool,
+    ) -> Option<String> {
+        if let Some((saved_vf, saved_hr)) = self.loop_fallout_stack.pop() {
+            self.verified_fallout = saved_vf;
+            self.hoist_rejoins = saved_hr;
+        }
+        let popped = has_shim_scope
+            .then(|| self.shim_loop_scopes.pop())
+            .flatten();
+        match (existing_label, popped) {
+            (Some(l), _) => Some(l),
+            (None, Some(sc)) if sc.used => {
+                self.stats.labeled_exits += 1;
+                Some(sc.label)
+            }
+            (None, _) => None,
+        }
+    }
+
+    pub(in crate::structure) fn shim_edge_loop_break_idx(&self, to: BlockId) -> Option<usize> {
+        if self.f().shim_of.is_none()
+            || !self.frame_shim_set().is_some_and(|s| !s.contains(&to))
+            || self.verified_fallout.contains(&to)
+            || self.hoist_rejoins.contains(&to)
+            || self.pending_joins.iter().any(|js| js.contains(&to))
+            || self.f().arm_scopes.iter().any(|sc| sc.entry == to)
+        {
+            return None;
+        }
+        self.shim_loop_scopes
+            .iter()
+            .position(|sc| sc.break_target == to)
     }
 
     /// The first block a region emits (iterative over `Seq`).

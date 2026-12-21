@@ -292,37 +292,69 @@ impl<'m> Ctx<'m> {
         p: usize,
         defers: &[RegionId],
     ) -> Option<usize> {
-        let mut index: Option<usize> = None;
-        for &h in &self.f().plans[p].handlers {
-            let Some(set) = self.shim_sets.get(&h) else {
-                return None; // exotic handler shape — no shim, no hoist
-            };
-            if !set.contains(&h) {
-                return None;
-            }
-            for &b in set {
-                for s in block_succs(self.module, b) {
-                    if !set.contains(&s) {
-                        let k = defers
-                            .iter()
-                            .position(|&d| self.entry_of(d) == Follow::Entry(s))?;
-                        if index.is_some_and(|i| i != k) {
-                            return None;
-                        }
-                        index = Some(k);
-                    }
-                }
-            }
-        }
-        index
+        self.handler_rejoin_or_abrupt(p, defers).ok().flatten()
     }
 
     /// Whether a deferred-tail prefix is pure phi wiring (phi decls /
-    /// assigns, elided guards — nothing that can throw). Only then may
-    /// it stay inline in the try body: it is reachable solely from the
-    /// try path, and over-protection is impossible when no instruction
-    /// can raise (dream gate: test-passes-under-try-catch's B5, d-P5).
+    /// assigns, elided guards, and non-throwing terminator expressions —
+    /// nothing that can throw). Only then may it stay inline in the try
+    /// body: it is reachable solely from the try path, and over-protection
+    /// is impossible when no instruction can raise (dream gate:
+    /// test-passes-under-try-catch's B5, d-P5).
     pub(in crate::structure) fn defer_prefix_phi_only(&mut self, prefix: &[RegionId]) -> bool {
+        fn term_expr_cannot_throw(root: &Expr) -> bool {
+            let mut stack = vec![root];
+            while let Some(cur) = stack.pop() {
+                match cur {
+                    Expr::Lit(_) | Expr::Temp { .. } | Expr::NewTarget | Expr::GlobalThis => {}
+                    Expr::Ident(s) if matches!(s.as_str(), "this" | "arguments" | "undefined") => {}
+                    Expr::Unary {
+                        op:
+                            UnOp::TypeOf
+                            | UnOp::LogicalNot
+                            | UnOp::Void
+                            | UnOp::IsTrue
+                            | UnOp::IsFalse
+                            | UnOp::JumpEqz
+                            | UnOp::JumpNez,
+                        operand,
+                    } => stack.push(operand),
+                    Expr::Compare {
+                        op: CmpOp::StrictEq | CmpOp::StrictNotEq,
+                        left,
+                        right,
+                    }
+                    | Expr::Logical { left, right, .. } => {
+                        stack.push(right);
+                        stack.push(left);
+                    }
+                    Expr::Compare {
+                        op: CmpOp::Eq | CmpOp::NotEq,
+                        left,
+                        right,
+                    } if crate::expr::is_nullish_lit(left)
+                        || crate::expr::is_nullish_lit(right)
+                        || (crate::expr::is_primitive_lit(left)
+                            && crate::expr::is_primitive_lit(right)) =>
+                    {
+                        stack.push(right);
+                        stack.push(left);
+                    }
+                    Expr::Conditional {
+                        cond,
+                        then_expr,
+                        else_expr,
+                    } => {
+                        stack.push(else_expr);
+                        stack.push(then_expr);
+                        stack.push(cond);
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        }
+
         for &id in prefix {
             let blocks = self.f_mut().node_blocks(id);
             for b in blocks {
@@ -333,6 +365,17 @@ impl<'m> Ctx<'m> {
                         Stmt::PhiDecl { .. } | Stmt::PhiAssign { .. } | Stmt::Elided { .. }
                     )
                 }) {
+                    return false;
+                }
+                let term_ok = match &parts.term {
+                    crate::structure::Term::None | crate::structure::Term::Branch(_) => true,
+                    crate::structure::Term::Cond(cond, ..) => term_expr_cannot_throw(cond),
+                    crate::structure::Term::Switch { disc, cases, .. } => {
+                        term_expr_cannot_throw(disc)
+                            && cases.iter().all(|(e, _)| term_expr_cannot_throw(e))
+                    }
+                };
+                if !term_ok {
                     return false;
                 }
             }
@@ -442,16 +485,34 @@ impl<'m> Ctx<'m> {
             def_lvls.push(lvl);
         }
 
-        let rejoin_0 = self.handler_rejoin_index(p, &defers)?;
-        if rejoin_0 > 0 && !self.defer_prefix_phi_only(&defers[..rejoin_0]) {
+        if self.f().plans[p].handlers.is_empty() {
             return None;
         }
-        let Follow::Entry(p_rejoin_entry) = self.entry_of(defers[rejoin_0]) else {
+        let rejoin_0 = self.handler_rejoin_or_abrupt(p, &defers).ok()?;
+        let (first_defer_idx, p_rejoin_entry) = match rejoin_0 {
+            Some(r0) => {
+                if r0 > 0 && !self.defer_prefix_phi_only(&defers[..r0]) {
+                    return None;
+                }
+                let Follow::Entry(pe) = self.entry_of(defers[r0]) else {
+                    return None;
+                };
+                (r0, Some(pe))
+            }
+            None => {
+                if outer_chain.is_empty() {
+                    return None;
+                }
+                (0, None)
+            }
+        };
+        let Follow::Entry(first_defer_entry) = self.entry_of(defers[first_defer_idx]) else {
             return None;
         };
 
-        let mut cursor = rejoin_0;
+        let mut cursor = first_defer_idx;
         let mut outer_steps = Vec::with_capacity(outer_chain.len());
+        let mut first_outer_rejoin_idx: Option<usize> = None;
         for (k, &q) in outer_chain.iter().enumerate() {
             let mut end_k = cursor;
             while end_k < defers.len() && def_lvls[end_k] == k {
@@ -464,6 +525,9 @@ impl<'m> Ctx<'m> {
                     }
                     if r > end_k && !self.defer_prefix_phi_only(&defers[end_k..r]) {
                         return None;
+                    }
+                    if first_outer_rejoin_idx.is_none() {
+                        first_outer_rejoin_idx = Some(r);
                     }
                     let Follow::Entry(rb) = self.entry_of(defers[r]) else {
                         return None;
@@ -481,19 +545,32 @@ impl<'m> Ctx<'m> {
             cursor = inline_end;
         }
 
+        if rejoin_0.is_none() {
+            let first_r = first_outer_rejoin_idx?;
+            if !self.defer_prefix_phi_only(&defers[..first_r]) {
+                return None;
+            }
+        }
+
         let final_lvl = outer_chain.len();
         if def_lvls[cursor..].iter().any(|&l| l != final_lvl) {
             return None;
         }
-        if !outer_chain.is_empty() && outer_steps.iter().all(|s| s.body_tail.is_empty()) {
+        if !outer_chain.is_empty()
+            && ((rejoin_0.is_some() && outer_steps.iter().all(|s| s.body_tail.is_empty()))
+                || outer_steps
+                    .iter()
+                    .all(|s| s.body_tail.is_empty() && s.rejoin_entry.is_none()))
+        {
             return None;
         }
-        let all_deferred = defers[rejoin_0..].to_vec();
+        let all_deferred = defers[first_defer_idx..].to_vec();
         let after_tail = defers[cursor..].to_vec();
         let handlers = self.f().plans[p].handlers.clone();
         Some(CutTryPlan {
             rejoin: rejoin_0,
             p_rejoin_entry,
+            first_defer_entry,
             all_deferred,
             handlers,
             outer_steps,
@@ -667,9 +744,13 @@ impl<'m> Ctx<'m> {
             }
             _ => "nested below the protected run in the region tree",
         };
-        if plan.rejoin > 0 {
+        if plan.rejoin.is_some_and(|r| r > 0) {
             body.push(SNode::Honest(format!(
                 "try region {region}: the handler continuation (the try's join) is {buried} — the rejoin suffix is hoisted to after the try/catch; the try-path-only phi prefix stays inline (it cannot throw, so over-protection is impossible)"
+            )));
+        } else if plan.rejoin.is_none() {
+            body.push(SNode::Honest(format!(
+                "try region {region}: abrupt inner handler nested inside outer rejoining try — the outer handler continuation is hoisted to after the outer try/catch"
             )));
         } else {
             body.push(SNode::Honest(format!(
@@ -686,7 +767,7 @@ impl<'m> Ctx<'m> {
         let defer_ids: HashSet<RegionId> = plan.all_deferred.iter().copied().collect();
         self.f_mut().cut_defer = Some(CutDefer { ids: defer_ids });
         let skel_fl = match &input {
-            CutTryInput::Slice(_) => Follow::Entry(plan.p_rejoin_entry),
+            CutTryInput::Slice(_) => Follow::Entry(plan.first_defer_entry),
             CutTryInput::Node(_) => follow,
         };
         ts.sinks.push(body);
@@ -1497,7 +1578,12 @@ impl<'m> Ctx<'m> {
                         "try region {region}: join-hoist analysis/emission mismatch — part of the tail stayed inline (phase-3 tail remains authoritative)"
                     )));
                 }
-                self.hoist_rejoins.push(plan.p_rejoin_entry);
+                let rejoin_pushed = if let Some(pe) = plan.p_rejoin_entry {
+                    self.hoist_rejoins.push(pe);
+                    true
+                } else {
+                    false
+                };
                 let handlers = plan.handlers.clone();
                 ts.catch_lists.push(Vec::new());
                 ts.tasks.push(StructTask::CutTryAfterCatches {
@@ -1505,7 +1591,7 @@ impl<'m> Ctx<'m> {
                     step_idx: 0,
                     cur_region: region,
                     cur_body: body,
-                    rejoin_pushed: true,
+                    rejoin_pushed,
                     pending_mark,
                     suppress_mark,
                     active,

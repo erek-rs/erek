@@ -88,65 +88,603 @@ pub(in crate::folds) struct YsLoop {
     /// from the done arm inside the loop; sync: from the sibling
     /// completion dispatch — filled by [`ys_match_exit`]).
     pub(in crate::folds) bind: Option<(String, ValueId)>,
-    /// The post-delegation continuation (async or R3-M1 sync: done-arm content).
+    /// The post-delegation continuation (async or in-loop-exit sync: done-arm content).
     pub(in crate::folds) continuation: Vec<SNode>,
     /// Whether `bind` and `continuation` were extracted from an in-loop
     /// completion dispatch inside the `done` arm (always true for async;
-    /// true for R3-M1 sync when `ThrowNotExists` has no fallthrough edge).
+    /// true for sync `es2abc` shapes where `ThrowNotExists` has no fallthrough edge).
     pub(in crate::folds) in_loop_exit: bool,
+    /// Optional identical `.return()` propagation cleanup `<C>` extracted from
+    /// both `.return()` propagation exits (`retM == undefined` and `done && exitReturn`).
+    pub(in crate::folds) ret_cleanup: Vec<SNode>,
+    /// Pure numeric-constant temps consumed by mode comparisons / loop init.
+    pub(in crate::folds) consumed_consts: BTreeSet<ValueId>,
+}
+
+/// Collect single-def immutable numeric-constant temps (`const c = <num>;`) with
+/// zero `PhiAssign`/`Assign`/`PhiDecl` mutations anywhere in `nodes`.
+fn ys_collect_const_env(nodes: &[SNode]) -> BTreeMap<ValueId, f64> {
+    let mut mutated_names: BTreeSet<String> = BTreeSet::new();
+    let mut name_decl_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut candidates: Vec<(ValueId, String, f64)> = Vec::new();
+    walk_leaves(nodes, &mut |l| match l {
+        Leaf::Raw(Stmt::Declare {
+            name,
+            value,
+            value_id,
+            ..
+        }) => {
+            *name_decl_counts.entry(name.clone()).or_insert(0) += 1;
+            if let Expr::Lit(Lit::Number(bits)) = value {
+                candidates.push((*value_id, name.clone(), f64::from_bits(*bits)));
+            }
+        }
+        Leaf::Decl { name, .. } => {
+            *name_decl_counts.entry(name.clone()).or_insert(0) += 1;
+        }
+        Leaf::Raw(Stmt::PhiDecl { name, .. }) => {
+            mutated_names.insert(name.clone());
+        }
+        Leaf::Raw(Stmt::PhiAssign { target, .. }) | Leaf::Assign { target, .. } => {
+            mutated_names.insert(target.clone());
+        }
+        _ => {}
+    });
+    let mut env = BTreeMap::new();
+    for (vid, name, num) in candidates {
+        if !mutated_names.contains(&name) && name_decl_counts.get(&name).copied() == Some(1) {
+            env.insert(vid, num);
+        }
+    }
+    env
+}
+
+pub(in crate::folds) fn ys_count_yield_exprs_in_node(node: &SNode) -> usize {
+    let mut count = 0usize;
+    walk_leaves(std::slice::from_ref(node), &mut |l| {
+        for root in leaf_exprs(l) {
+            let mut stack = vec![root];
+            while let Some(e) = stack.pop() {
+                if matches!(e, Expr::Yield { .. }) {
+                    count += 1;
+                }
+                for c in expr_children(e) {
+                    stack.push(c);
+                }
+            }
+        }
+    });
+    count
+}
+
+fn ys_resolve_num_expr(
+    e: &Expr,
+    const_env: &BTreeMap<ValueId, f64>,
+    consumed: &mut BTreeSet<ValueId>,
+) -> Option<f64> {
+    match e {
+        Expr::Lit(Lit::Number(bits)) => Some(f64::from_bits(*bits)),
+        Expr::Temp { value, .. } => {
+            let num = *const_env.get(value)?;
+            consumed.insert(*value);
+            Some(num)
+        }
+        _ => None,
+    }
 }
 
 /// Fold the es2panda YieldStar driver loop back to `yield* <expr>`.
 /// Runs after the generator/async-generator machine folds (their
 /// entry gates already vetted the function's genobj plumbing; the
 /// YieldStar suspend sites are not theirs and stay for this fold).
+#[cfg(test)]
 pub fn yield_star_fold(nodes: &mut Vec<SNode>, kind: FunctionKind, stats: &mut FoldStats) {
+    let mut meta = CoroFoldMeta::default();
+    yield_star_fold_with_meta(nodes, kind, stats, &mut meta);
+    if !meta.pending_ys_cleanups.is_empty() {
+        crate::folds::control::reconcile_ys_return_cleanups(nodes, &mut meta);
+    }
+    crate::folds::finalize_coro_provenance_in_emission_order(nodes, stats, &mut meta);
+}
+
+pub(crate) fn yield_star_fold_with_meta(
+    nodes: &mut Vec<SNode>,
+    kind: FunctionKind,
+    stats: &mut FoldStats,
+    meta: &mut CoroFoldMeta,
+) {
     let async_ = match kind {
         FunctionKind::Generator => false,
         FunctionKind::AsyncGenerator => true,
         _ => return,
     };
-    // `async_generator_machine_fold` strips dead catch-context `PhiAssign`
-    // leaves in place (`strip_genobj_phi_assigns`), which can leave empty
-    // `SNode::Stmts([])` placeholders where an exceptional-only run used to sit.
     fold_snode_vecs_postorder(nodes, |seq| {
         seq.retain(|n| !matches!(n, SNode::Stmts(r) if r.is_empty()));
     });
+    let const_env = ys_collect_const_env(nodes);
+    let hoisted_phis = ys_collect_hoisted_phi_decls(nodes);
     let mut uses = BTreeMap::new();
     count_temp_uses(nodes, &mut uses);
-    ys_fold_seq(nodes, async_, &uses, stats);
+    let before_sites = stats.yield_star_sites;
+    let mut all_consumed_consts = BTreeSet::new();
+    ys_fold_seq_with_env(
+        nodes,
+        async_,
+        &uses,
+        &const_env,
+        &hoisted_phis,
+        &mut all_consumed_consts,
+        stats,
+        meta,
+    );
+    if stats.yield_star_sites > before_sites {
+        ys_sweep_dead_genobj_and_consts(
+            nodes,
+            async_,
+            &all_consumed_consts,
+            &hoisted_phis,
+            &meta.pending_ys_cleanups,
+        );
+    }
 }
 
-/// The iterative post-order driver: children first, then the sequence scan.
-pub(in crate::folds) fn ys_fold_seq(
+fn ys_collect_hoisted_phi_decls(nodes: &[SNode]) -> BTreeMap<String, ValueId> {
+    let mut out = BTreeMap::new();
+    walk_leaves(nodes, &mut |l| {
+        if let Leaf::Raw(Stmt::PhiDecl { name, value_id }) = l {
+            out.entry(name.clone()).or_insert(*value_id);
+        }
+    });
+    out
+}
+
+fn collect_live_non_phi_decl_names<'a>(roots: &'a [SNode], out: &mut BTreeSet<&'a str>) {
+    let collect_expr_names = |root: &'a Expr, set: &mut BTreeSet<&'a str>| {
+        let mut estack = vec![root];
+        while let Some(cur) = estack.pop() {
+            match cur {
+                Expr::Temp { name, .. } | Expr::Ident(name) => {
+                    set.insert(name.as_str());
+                }
+                _ => estack.extend(expr_children(cur)),
+            }
+        }
+    };
+    let mut stack: Vec<&'a [SNode]> = vec![roots];
+    while let Some(seq) = stack.pop() {
+        for n in seq {
+            match n {
+                SNode::Stmts(run) => {
+                    for l in run {
+                        if matches!(l, Leaf::Raw(Stmt::PhiDecl { .. })) {
+                            continue;
+                        }
+                        match l {
+                            Leaf::Raw(
+                                Stmt::Declare { name, .. }
+                                | Stmt::CatchBind { name }
+                                | Stmt::PhiAssign { target: name, .. }
+                                | Stmt::LexStore { name, .. },
+                            )
+                            | Leaf::Decl { name, .. }
+                            | Leaf::Assign { target: name, .. } => {
+                                out.insert(name.as_str());
+                            }
+                            Leaf::Destructure { keys, rest, .. } => {
+                                out.insert(rest.as_str());
+                                for (_, target) in keys {
+                                    out.insert(target.as_str());
+                                }
+                            }
+                            Leaf::ObjDestructure { keys, .. } => {
+                                for (_, target) in keys {
+                                    out.insert(target.as_str());
+                                }
+                            }
+                            _ => {}
+                        }
+                        for e in leaf_exprs(l) {
+                            collect_expr_names(e, out);
+                        }
+                    }
+                }
+                SNode::If {
+                    cond,
+                    then,
+                    otherwise,
+                } => {
+                    collect_expr_names(cond, out);
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::While { cond, body, .. } => {
+                    if let Some(c) = cond {
+                        collect_expr_names(c, out);
+                    }
+                    stack.push(body);
+                }
+                SNode::DoWhile { body, cond, .. } => {
+                    collect_expr_names(cond, out);
+                    stack.push(body);
+                }
+                SNode::ForOf {
+                    binding,
+                    iter,
+                    body,
+                    ..
+                } => {
+                    out.insert(binding.as_str());
+                    collect_expr_names(iter, out);
+                    stack.push(body);
+                }
+                SNode::ForIn { binding, obj, body } => {
+                    out.insert(binding.as_str());
+                    collect_expr_names(obj, out);
+                    stack.push(body);
+                }
+                SNode::Switch { disc, cases } => {
+                    collect_expr_names(disc, out);
+                    for c in cases.iter().rev() {
+                        for t in &c.tests {
+                            collect_expr_names(t, out);
+                        }
+                        stack.push(&c.body);
+                    }
+                }
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(f) = finally {
+                        stack.push(f);
+                    }
+                    for c in catches.iter().rev() {
+                        if let Some(b) = &c.binding {
+                            out.insert(b.as_str());
+                        }
+                        stack.push(&c.body);
+                    }
+                    stack.push(body);
+                }
+                SNode::Block(b) | SNode::Labeled { body: b, .. } => stack.push(b),
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
+    }
+}
+
+fn ys_sweep_dead_genobj_and_consts(
+    nodes: &mut Vec<SNode>,
+    async_: bool,
+    consumed_consts: &BTreeSet<ValueId>,
+    hoisted_phis: &BTreeMap<String, ValueId>,
+    pending_cleanups: &BTreeMap<u32, Vec<SNode>>,
+) {
+    let mut genobjs = Vec::new();
+    walk_leaves(nodes, &mut |l| match l {
+        Leaf::Raw(Stmt::Declare {
+            value: Expr::CreateGenerator { .. },
+            value_id,
+            ..
+        }) if !async_ => genobjs.push(*value_id),
+        Leaf::Raw(Stmt::Declare {
+            value: Expr::Fallback { op, .. },
+            value_id,
+            ..
+        }) if async_ && *op == "CreateAsyncGeneratorObj" => genobjs.push(*value_id),
+        _ => {}
+    });
+    let extra_live_seqs: Vec<&[SNode]> = pending_cleanups.values().map(Vec::as_slice).collect();
+    if let [genobj] = genobjs[..] {
+        let aliases = crate::folds::machines::async_fn::funcobj_aliases_with_extra_live(
+            nodes,
+            &extra_live_seqs,
+            genobj,
+        );
+        crate::folds::machines::async_fn::sweep_async_machinery_with_extra_live(
+            nodes,
+            &extra_live_seqs,
+            genobj,
+            &aliases,
+            consumed_consts,
+        );
+    } else if !consumed_consts.is_empty() {
+        let mut post_uses = BTreeMap::new();
+        count_temp_uses(nodes, &mut post_uses);
+        for clean_seq in pending_cleanups.values() {
+            count_temp_uses(clean_seq, &mut post_uses);
+        }
+        let dead: BTreeSet<ValueId> = consumed_consts
+            .iter()
+            .copied()
+            .filter(|v| post_uses.get(v).copied().unwrap_or(0) == 0)
+            .collect();
+        if !dead.is_empty() {
+            sweep_dead_decls(nodes, &dead);
+        }
+    }
+    if !hoisted_phis.is_empty() {
+        // Single iterative `O(|AST| log |AST|)` live-name pass across `nodes` and
+        // stashed `pending_cleanups` (`#147`), eliminating per-phi AST scans.
+        let dead_phi_names: BTreeSet<&str> = {
+            let mut live_names: BTreeSet<&str> = BTreeSet::new();
+            collect_live_non_phi_decl_names(nodes, &mut live_names);
+            for clean_seq in pending_cleanups.values() {
+                collect_live_non_phi_decl_names(clean_seq, &mut live_names);
+            }
+            hoisted_phis
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !live_names.contains(*k))
+                .collect()
+        };
+        if !dead_phi_names.is_empty() {
+            fold_snode_vecs_postorder(nodes, |seq| {
+                seq.retain_mut(|n| match n {
+                    SNode::Stmts(run) => {
+                        run.retain(|l| {
+                            !matches!(
+                                l,
+                                Leaf::Raw(Stmt::PhiDecl { name, .. })
+                                    if dead_phi_names.contains(name.as_str())
+                            )
+                        });
+                        !run.is_empty()
+                    }
+                    _ => true,
+                });
+            });
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal yield* walker threads shared pre-computed temp/const/phi environments"
+)]
+fn ys_fold_seq_with_env(
     nodes: &mut Vec<SNode>,
     async_: bool,
     uses: &BTreeMap<ValueId, usize>,
+    const_env: &BTreeMap<ValueId, f64>,
+    hoisted_phis: &BTreeMap<String, ValueId>,
+    consumed_consts: &mut BTreeSet<ValueId>,
     stats: &mut FoldStats,
+    meta: &mut CoroFoldMeta,
 ) {
-    fold_snode_vecs_postorder(nodes, |seq| {
-        let mut i = 0;
-        while i < seq.len() {
-            if matches!(&seq[i], SNode::While { cond: None, .. })
-                && ys_apply_bare(seq, i, async_, uses, stats)
-            {
-                continue;
+    let mut fold_one_seq =
+        |seq: &mut Vec<SNode>, anc_catches: &[Vec<crate::structure::CatchClause>]| {
+            let mut i = 0;
+            while i < seq.len() {
+                if matches!(&seq[i], SNode::While { cond: None, .. })
+                    && let Some(next_i) = ys_apply_bare_env(
+                        seq,
+                        i,
+                        async_,
+                        uses,
+                        const_env,
+                        hoisted_phis,
+                        anc_catches,
+                        consumed_consts,
+                        stats,
+                        meta,
+                    )
+                {
+                    i = next_i;
+                    continue;
+                }
+                if matches!(&seq[i], SNode::Try { .. })
+                    && let Some(next_i) = ys_apply_fragments_env(
+                        seq,
+                        i,
+                        async_,
+                        uses,
+                        const_env,
+                        hoisted_phis,
+                        anc_catches,
+                        consumed_consts,
+                        stats,
+                        meta,
+                    )
+                {
+                    i = next_i;
+                    continue;
+                }
+                i += 1;
             }
-            if matches!(&seq[i], SNode::Try { .. })
-                && ys_apply_fragments(seq, i, async_, uses, stats)
-            {
-                continue;
+        };
+
+    enum PostTask {
+        EnterSeq(Vec<SNode>),
+        PushAncCatch(Vec<crate::structure::CatchClause>),
+        PopAncCatch,
+        FinishNode { shell: SNode, child_count: usize },
+        FinishSeq(usize),
+    }
+
+    let mut anc_catches: Vec<Vec<crate::structure::CatchClause>> = Vec::new();
+    let mut tasks = vec![PostTask::EnterSeq(std::mem::take(nodes))];
+    let mut done_seqs: Vec<Vec<SNode>> = Vec::new();
+    let mut done_nodes: Vec<SNode> = Vec::new();
+
+    while let Some(task) = tasks.pop() {
+        match task {
+            PostTask::PushAncCatch(c) => anc_catches.push(c),
+            PostTask::PopAncCatch => {
+                anc_catches.pop();
             }
-            i += 1;
+            PostTask::EnterSeq(mut seq) => {
+                let has_compound = seq.iter().any(|n| {
+                    !matches!(
+                        n,
+                        SNode::Stmts(_)
+                            | SNode::Break { .. }
+                            | SNode::Continue { .. }
+                            | SNode::Honest(_)
+                    )
+                });
+                if !has_compound {
+                    fold_one_seq(&mut seq, &anc_catches);
+                    done_seqs.push(seq);
+                    continue;
+                }
+                tasks.push(PostTask::FinishSeq(seq.len()));
+                for mut node in seq.into_iter().rev() {
+                    match &mut node {
+                        SNode::If {
+                            then, otherwise, ..
+                        } => {
+                            let t = std::mem::take(then);
+                            let o = std::mem::take(otherwise);
+                            tasks.push(PostTask::FinishNode {
+                                shell: node,
+                                child_count: 2,
+                            });
+                            tasks.push(PostTask::EnterSeq(o));
+                            tasks.push(PostTask::EnterSeq(t));
+                        }
+                        SNode::Block(body)
+                        | SNode::While { body, .. }
+                        | SNode::DoWhile { body, .. }
+                        | SNode::Labeled { body, .. }
+                        | SNode::ForOf { body, .. }
+                        | SNode::ForIn { body, .. } => {
+                            let b = std::mem::take(body);
+                            tasks.push(PostTask::FinishNode {
+                                shell: node,
+                                child_count: 1,
+                            });
+                            tasks.push(PostTask::EnterSeq(b));
+                        }
+                        SNode::Try {
+                            body,
+                            catches,
+                            finally,
+                            ..
+                        } => {
+                            let pushed_anc = (!catches.is_empty())
+                                .then(|| crate::folds::control::canon_catches_deep(catches));
+                            let b = std::mem::take(body);
+                            let cs: Vec<Vec<SNode>> = catches
+                                .iter_mut()
+                                .map(|c| std::mem::take(&mut c.body))
+                                .collect();
+                            let fin = finally.as_mut().map(std::mem::take);
+                            let child_count = 1 + cs.len() + usize::from(fin.is_some());
+                            tasks.push(PostTask::FinishNode {
+                                shell: node,
+                                child_count,
+                            });
+                            if let Some(f) = fin {
+                                tasks.push(PostTask::EnterSeq(f));
+                            }
+                            for cb in cs.into_iter().rev() {
+                                tasks.push(PostTask::EnterSeq(cb));
+                            }
+                            if let Some(canon_c) = pushed_anc {
+                                tasks.push(PostTask::PopAncCatch);
+                                tasks.push(PostTask::EnterSeq(b));
+                                tasks.push(PostTask::PushAncCatch(canon_c));
+                            } else {
+                                tasks.push(PostTask::EnterSeq(b));
+                            }
+                        }
+                        SNode::Switch { cases, .. } => {
+                            let cbs: Vec<Vec<SNode>> = cases
+                                .iter_mut()
+                                .map(|c| std::mem::take(&mut c.body))
+                                .collect();
+                            let child_count = cbs.len();
+                            tasks.push(PostTask::FinishNode {
+                                shell: node,
+                                child_count,
+                            });
+                            for cb in cbs.into_iter().rev() {
+                                tasks.push(PostTask::EnterSeq(cb));
+                            }
+                        }
+                        SNode::Stmts(_)
+                        | SNode::Break { .. }
+                        | SNode::Continue { .. }
+                        | SNode::Honest(_) => {
+                            tasks.push(PostTask::FinishNode {
+                                shell: node,
+                                child_count: 0,
+                            });
+                        }
+                    }
+                }
+            }
+            PostTask::FinishNode {
+                mut shell,
+                child_count,
+            } => {
+                if child_count > 0 {
+                    let mut children = done_seqs.split_off(done_seqs.len() - child_count);
+                    let mut it = children.drain(..);
+                    match &mut shell {
+                        SNode::If {
+                            then, otherwise, ..
+                        } => {
+                            *then = it.next().unwrap_or_default();
+                            *otherwise = it.next().unwrap_or_default();
+                        }
+                        SNode::Block(body)
+                        | SNode::While { body, .. }
+                        | SNode::DoWhile { body, .. }
+                        | SNode::Labeled { body, .. }
+                        | SNode::ForOf { body, .. }
+                        | SNode::ForIn { body, .. } => {
+                            *body = it.next().unwrap_or_default();
+                        }
+                        SNode::Try {
+                            body,
+                            catches,
+                            finally,
+                            ..
+                        } => {
+                            *body = it.next().unwrap_or_default();
+                            for c in catches.iter_mut() {
+                                c.body = it.next().unwrap_or_default();
+                            }
+                            if let Some(fin) = finally.as_mut() {
+                                *fin = it.next().unwrap_or_default();
+                            }
+                        }
+                        SNode::Switch { cases, .. } => {
+                            for c in cases.iter_mut() {
+                                c.body = it.next().unwrap_or_default();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                done_nodes.push(shell);
+            }
+            PostTask::FinishSeq(len) => {
+                let mut seq = done_nodes.split_off(done_nodes.len() - len);
+                fold_one_seq(&mut seq, &anc_catches);
+                done_seqs.push(seq);
+            }
         }
-    });
+    }
+    *nodes = done_seqs.pop().unwrap_or_default();
 }
 
 // ── small matchers ─────────────────────────────────────────────────
 
-/// A `Stmts` run consisting solely of exceptional phi assigns (the
-/// catch-region context plumbing es2abc sprinkles everywhere in an
-/// async generator / around a source try).
+/// Whether `value` is a non-throwing pure RHS for an exceptional `PhiAssign`
+/// (`#147`), ensuring side-effecting or throwing expressions inside standalone
+/// `PhiAssign { exceptional: true }` runs can never be silently skipped.
+pub(in crate::folds) fn ys_is_pure_exc_value(value: &Expr) -> bool {
+    crate::expr::is_primitive_lit(value)
+        || matches!(value, Expr::Temp { .. })
+        || matches!(value, Expr::Ident(id) if id == "undefined")
+}
+
+/// A `Stmts` run consisting solely of pure non-throwing exceptional phi assigns (`#147`).
 pub(in crate::folds) fn ys_is_exc_run(n: &SNode) -> bool {
     let SNode::Stmts(run) = n else {
         return false;
@@ -157,20 +695,21 @@ pub(in crate::folds) fn ys_is_exc_run(n: &SNode) -> bool {
                 l,
                 Leaf::Raw(Stmt::PhiAssign {
                     exceptional: true,
+                    value,
                     ..
-                })
+                }) if ys_is_pure_exc_value(value)
             )
         })
 }
 
-/// The sequence's significant nodes (exceptional-assign runs dropped).
+/// The sequence's significant nodes (pure exceptional-assign runs dropped, `#147`).
 pub(in crate::folds) fn ys_sig(nodes: &[SNode]) -> Vec<&SNode> {
     nodes.iter().filter(|n| !ys_is_exc_run(n)).collect()
 }
 
 /// A run of phi assigns whose NON-exceptional members all target one
-/// block (exceptional catch-context assigns may be interspersed —
-/// they are machinery plumbing); returns that block.
+/// block (pure exceptional catch-context assigns may be interspersed —
+/// they are machinery plumbing, `#147`); returns that block.
 pub(in crate::folds) fn ys_assign_run(n: &SNode) -> Option<erek_ir::BlockId> {
     let SNode::Stmts(run) = n else {
         return None;
@@ -181,12 +720,18 @@ pub(in crate::folds) fn ys_assign_run(n: &SNode) -> Option<erek_ir::BlockId> {
     let mut to = None;
     for l in run {
         let Leaf::Raw(Stmt::PhiAssign {
-            to: t, exceptional, ..
+            value,
+            to: t,
+            exceptional,
+            ..
         }) = l
         else {
             return None;
         };
         if *exceptional {
+            if !ys_is_pure_exc_value(value) {
+                return None;
+            }
             continue;
         }
         if let Some(prev) = to {
@@ -280,7 +825,19 @@ pub(in crate::folds) fn ys_flag_test(cond: &Expr) -> Option<(ValueId, bool)> {
 
 /// Polarity-aware mode test: `(IsFalse|JumpEqz|LogicalNot|IsTrue|JumpNez)* (StrictEq|StrictNotEq)(Temp(phi), <num>)`.
 /// Returns `(phi, positive)` where `positive == true` means the `then` arm is `phi === want`.
+#[cfg(test)]
 pub(in crate::folds) fn ys_mode_test_pol(cond: &Expr, want: f64) -> Option<(ValueId, bool)> {
+    let empty_env = BTreeMap::new();
+    let mut dummy = BTreeSet::new();
+    ys_mode_test_pol_env(cond, want, &empty_env, &mut dummy)
+}
+
+pub(in crate::folds) fn ys_mode_test_pol_env(
+    cond: &Expr,
+    want: f64,
+    const_env: &BTreeMap<ValueId, f64>,
+    consumed: &mut BTreeSet<ValueId>,
+) -> Option<(ValueId, bool)> {
     let (cmp_expr, mut positive) = ys_strip_polarity_wrappers(cond);
     let Expr::Compare { op, left, right } = cmp_expr else {
         return None;
@@ -290,14 +847,23 @@ pub(in crate::folds) fn ys_mode_test_pol(cond: &Expr, want: f64) -> Option<(Valu
         CmpOp::StrictNotEq => positive = !positive,
         _ => return None,
     }
-    let (t, n) = if let Expr::Lit(Lit::Number(bits)) = right.as_ref() {
-        (temp_value(left)?, f64::from_bits(*bits))
-    } else if let Expr::Lit(Lit::Number(bits)) = left.as_ref() {
-        (temp_value(right)?, f64::from_bits(*bits))
-    } else {
-        return None;
-    };
-    (n == want).then_some((t, positive))
+    let mut spec = BTreeSet::new();
+    if let Some(n) = ys_resolve_num_expr(right, const_env, &mut spec)
+        && n == want
+        && let Some(t) = temp_value(left)
+    {
+        consumed.extend(spec);
+        return Some((t, positive));
+    }
+    spec.clear();
+    if let Some(n) = ys_resolve_num_expr(left, const_env, &mut spec)
+        && n == want
+        && let Some(t) = temp_value(right)
+    {
+        consumed.extend(spec);
+        return Some((t, positive));
+    }
+    None
 }
 
 /// `<temp> == undefined` / `<temp> != undefined` (either order, `Eq` / `NotEq`):
@@ -424,19 +990,31 @@ pub(in crate::folds) fn ys_contains_elided(nodes: &[SNode], op: &str) -> bool {
 
 /// Match the YieldStar driver loop. `async_` selects the async
 /// (AsyncGenerator) tail shape.
+#[cfg(test)]
 pub(in crate::folds) fn ys_match_loop(w: &SNode, async_: bool) -> Option<YsLoop> {
+    ys_match_loop_env(w, async_, &BTreeMap::new(), &BTreeMap::new(), &[])
+}
+
+pub(in crate::folds) fn ys_match_loop_env(
+    w: &SNode,
+    async_: bool,
+    const_env: &BTreeMap<ValueId, f64>,
+    hoisted_phis: &BTreeMap<String, ValueId>,
+    enclosing_catches: &[Vec<crate::structure::CatchClause>],
+) -> Option<YsLoop> {
     let SNode::While {
-        cond: None, body, ..
+        label: loop_label,
+        cond: None,
+        body,
     } = w
     else {
         return None;
     };
+    let mut consumed_consts = BTreeSet::new();
     let sig = ys_sig(body);
-    // [header, dispatch, pre-call, done-test | async-call-await, …]
     if sig.len() < 4 {
         return None;
     }
-    // ── header run: phi decls + `exitReturn = false` ──
     let SNode::Stmts(header) = sig[0] else {
         return None;
     };
@@ -463,7 +1041,6 @@ pub(in crate::folds) fn ys_match_loop(w: &SNode, async_: bool) -> Option<YsLoop>
     };
     let in_phis = |id: &ValueId| phis.values().any(|v| v == id);
 
-    // ── the mode dispatch ──
     let SNode::If {
         cond,
         then,
@@ -473,7 +1050,9 @@ pub(in crate::folds) fn ys_match_loop(w: &SNode, async_: bool) -> Option<YsLoop>
         ys_trace("loop:sig1-not-if");
         return None;
     };
-    let Some((rt_id, pos_next)) = ys_mode_test_pol(cond, 2.0).filter(|(id, _)| in_phis(id)) else {
+    let Some((rt_id, pos_next)) = ys_mode_test_pol_env(cond, 2.0, const_env, &mut consumed_consts)
+        .filter(|(id, _)| in_phis(id))
+    else {
         ys_trace("loop:mode-test");
         return None;
     };
@@ -505,7 +1084,7 @@ pub(in crate::folds) fn ys_match_loop(w: &SNode, async_: bool) -> Option<YsLoop>
     else {
         return None;
     };
-    let (rt_id2, pos_throw) = ys_mode_test_pol(cond2, 1.0)?;
+    let (rt_id2, pos_throw) = ys_mode_test_pol_env(cond2, 1.0, const_env, &mut consumed_consts)?;
     if rt_id2 != rt_id {
         return None;
     }
@@ -515,24 +1094,31 @@ pub(in crate::folds) fn ys_match_loop(w: &SNode, async_: bool) -> Option<YsLoop>
         (arm_b, arm_a)
     };
 
-    // ── RETURN arm: extract the iterator temp, the exitReturn phi,
-    // and the received-value phi (the DirectReturn temp) ──
     let rasig = ys_sig(ret_arm);
-    let Some(((it_id, it_name), exit_phi, rv_id)) =
-        ys_match_return_arm(&rasig, &phis, call_block, async_)
+    let Some(((it_id, it_name), exit_phi, opt_rv_id, ret_cleanup)) =
+        ys_match_return_arm_with_cleanup(&rasig, &phis, call_block, Some(rt_id), async_)
     else {
         ys_trace("loop:return-arm");
         return None;
     };
+    let sync_rv_id = if async_ {
+        None
+    } else {
+        let r = opt_rv_id?;
+        if r == rt_id || r == it_id {
+            return None;
+        }
+        Some(r)
+    };
     // Async: the received-value phi comes from the call's argument in
     // the tail (the RETURN arm's DirectReturn is the awaited
     // completion machinery, not a plain `return received`).
-    let rv_name = if async_ {
-        String::new()
-    } else {
+    let rv_name = if let Some(rv_id) = sync_rv_id {
         phis.iter()
             .find(|(_, v)| **v == rv_id)
             .map(|(n, _)| n.clone())?
+    } else {
+        String::new()
     };
     let exit_name = exit_phi.1.clone();
     let next_method_val = {
@@ -560,17 +1146,20 @@ pub(in crate::folds) fn ys_match_loop(w: &SNode, async_: bool) -> Option<YsLoop>
         BTreeMap::new()
     } else {
         phis.iter()
-            .filter(|(_, v)| **v != rt_id && (async_ || **v != rv_id))
+            .filter(|(_, v)| **v != rt_id && (async_ || Some(**v) != sync_rv_id))
             .map(|(k, v)| (k.clone(), *v))
             .collect()
     };
     let Some((flag_id, flag_name)) = ys_match_throw_arm_pair(
         &ys_sig(throw_arm),
-        it_id,
+        (it_id, &it_name),
         &exit_name,
         exit_decl,
         call_block,
         &extra_phis,
+        async_,
+        hoisted_phis,
+        enclosing_catches,
     ) else {
         ys_trace("loop:throw-arm");
         return None;
@@ -582,15 +1171,34 @@ pub(in crate::folds) fn ys_match_loop(w: &SNode, async_: bool) -> Option<YsLoop>
             flag_name,
         )
     } else {
-        ys_match_loop_tail_sync(
-            &sig, &phis, rt_id, it_id, rv_id, exit_decl, flag_id, exit_phi, rt_name, rv_name,
-            it_name, flag_name,
+        let rv_id = sync_rv_id?;
+        ys_match_loop_tail_sync_ext(
+            &sig,
+            &phis,
+            rt_id,
+            it_id,
+            rv_id,
+            exit_decl,
+            flag_id,
+            exit_phi,
+            rt_name,
+            rv_name,
+            it_name,
+            flag_name,
+            loop_label.as_deref(),
+            ret_cleanup,
         )
     };
     if let Some(lp) = &mut out {
+        if async_
+            && let Some(used_rv) = opt_rv_id
+            && (used_rv != lp.rv.0 || used_rv == flag_id || used_rv == lp.g.0)
+        {
+            ys_trace("loop:async-ret-rv-mismatch");
+            return None;
+        }
         lp.next_method_val = next_method_val;
-        // Every header phi in `phis` must be accounted for among the matched
-        // YieldStar loop roles `{rt, rv, it, g, flag}`.
+        lp.consumed_consts = consumed_consts;
         let roles = [lp.rt.0, lp.rv.0, lp.it.0, lp.g.0, lp.flag.0];
         if !phis.values().all(|v| roles.contains(v)) {
             ys_trace("loop:unaccounted-phi");
@@ -602,24 +1210,95 @@ pub(in crate::folds) fn ys_match_loop(w: &SNode, async_: bool) -> Option<YsLoop>
     out
 }
 
+#[cfg(test)]
 pub(in crate::folds) type YsReturnArmMatch = ((ValueId, String), (ValueId, String), ValueId);
+type YsReturnArmWithCleanup = (
+    (ValueId, String),
+    (ValueId, String),
+    Option<ValueId>,
+    Vec<SNode>,
+);
+
+/// Iteratively split `[<cleanup...>, return <ret_expr>;]` from `nodes`
+/// (including when wrapped inside one or more Ramsey `A$k: { <cleanup...>, return <ret_expr>; }`
+/// labeled blocks, preserving `A$k: { <cleanup...> }` whenever `<cleanup...>` breaks to `A$k`).
+pub(in crate::folds) fn ys_split_trailing_return_with_cleanup(
+    nodes: &[SNode],
+) -> Option<(Expr, Vec<SNode>)> {
+    let mut cur_labels: Vec<String> = Vec::new();
+    let mut cur_prefixes: Vec<Vec<SNode>> = Vec::new();
+    let mut cur_slice: &[SNode] = nodes;
+    loop {
+        let sig_pos: Vec<usize> = cur_slice
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, n)| (!ys_is_exc_run(n) && !is_non_marker_honest(n)).then_some(idx))
+            .collect();
+        let &last_idx = sig_pos.last()?;
+        let mut pref: Vec<SNode> = cur_slice[..last_idx]
+            .iter()
+            .filter(|n| !ys_is_exc_run(n) && !is_non_marker_honest(n))
+            .cloned()
+            .collect();
+        match &cur_slice[last_idx] {
+            SNode::Labeled { label, body } => {
+                cur_labels.push(label.clone());
+                cur_prefixes.push(pref);
+                cur_slice = body;
+            }
+            SNode::Stmts(run) => {
+                let is_pure_trailing_plumb = |l: &Leaf| -> bool {
+                    ys_skip_plumbing_leaf(l)
+                        || matches!(l, Leaf::Raw(Stmt::Unreachable))
+                        || matches!(
+                            l,
+                            Leaf::Raw(Stmt::PhiAssign { value, .. }) if ys_is_pure_exc_value(value)
+                        )
+                };
+                let mut non_plumb: Vec<usize> = run
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(li, l)| (!is_pure_trailing_plumb(l)).then_some(li))
+                    .collect();
+                let ret_li = non_plumb.pop()?;
+                let Leaf::Raw(Stmt::Return(Some(ret_e))) = &run[ret_li] else {
+                    return None;
+                };
+                if !run[ret_li + 1..].iter().all(is_pure_trailing_plumb) {
+                    return None;
+                }
+                let head_leaves: Vec<Leaf> = run[..ret_li]
+                    .iter()
+                    .filter(|l| !ys_skip_plumbing_leaf(l))
+                    .cloned()
+                    .collect();
+                if !head_leaves.is_empty() {
+                    pref.push(SNode::Stmts(head_leaves));
+                }
+                let mut acc = pref;
+                while let (Some(lbl), Some(mut outer_pref)) = (cur_labels.pop(), cur_prefixes.pop())
+                {
+                    if !acc.is_empty() {
+                        if ys_slice_breaks_to_label(&acc, &lbl) {
+                            outer_pref.push(SNode::Labeled {
+                                label: lbl,
+                                body: acc,
+                            });
+                        } else {
+                            outer_pref.extend(acc);
+                        }
+                    }
+                    acc = outer_pref;
+                }
+                return Some((ret_e.clone(), acc));
+            }
+            _ => return None,
+        }
+    }
+}
 
 fn ys_sync_propagation_return(run: &[Leaf], in_phis: impl Fn(&ValueId) -> bool) -> Option<ValueId> {
-    let ret_sig: Vec<&Leaf> = run
-        .iter()
-        .filter(|l| {
-            !matches!(
-                l,
-                Leaf::Raw(Stmt::Elided { op, .. }) if *op == "SetGeneratorState"
-            ) && !matches!(
-                l,
-                Leaf::Raw(Stmt::PhiAssign {
-                    exceptional: true,
-                    ..
-                })
-            )
-        })
-        .collect();
+    let ret_sig: Vec<&Leaf> = run.iter().filter(|l| !ys_skip_plumbing_leaf(l)).collect();
     if let [Leaf::Raw(Stmt::Return(Some(e)))] = ret_sig.as_slice() {
         temp_value(e).filter(in_phis)
     } else {
@@ -634,45 +1313,104 @@ fn ys_sync_propagation_return(run: &[Leaf], in_phis: impl Fn(&ValueId) -> bool) 
 ///   else { break | return received }, (return received)?]`
 ///
 /// Returns ((it, itName), exitPhi, received).
+#[cfg(test)]
 pub(in crate::folds) fn ys_match_return_arm(
     arm: &[&SNode],
     phis: &BTreeMap<String, ValueId>,
     call_block: erek_ir::BlockId,
     async_: bool,
 ) -> Option<YsReturnArmMatch> {
+    let (it, exit_phi, opt_rv, cleanup) =
+        ys_match_return_arm_with_cleanup(arm, phis, call_block, None, async_)?;
+    let rv = if async_ {
+        opt_rv.unwrap_or(ValueId::new(u32::MAX))
+    } else {
+        opt_rv?
+    };
+    cleanup.is_empty().then_some((it, exit_phi, rv))
+}
+
+fn ys_match_return_arm_with_cleanup(
+    arm: &[&SNode],
+    phis: &BTreeMap<String, ValueId>,
+    call_block: erek_ir::BlockId,
+    rt_id: Option<ValueId>,
+    async_: bool,
+) -> Option<YsReturnArmWithCleanup> {
     let in_phis = |id: &ValueId| phis.values().any(|v| v == id);
     let (arm_label, arm_nodes) = ys_unwrap_labeled_arm(arm);
     let mut it_info: Option<((ValueId, String), ValueId)> = None;
     let mut true_decl = None;
     let mut exit_phi = None;
     let mut rv_id = None;
+    let mut ret_cleanup: Vec<SNode> = Vec::new();
     let mut saw_break_if = false;
-    for (idx, n) in arm_nodes.iter().enumerate() {
+    let mut idx = 0;
+    while idx < arm_nodes.len() {
+        let n = arm_nodes[idx];
         match n {
-            SNode::Stmts(run) => {
-                // The decl run: [phis…, T = true, retM = it.return].
-                for l in run {
-                    if let Some((_, id, value)) = ys_declare_of(l) {
-                        if matches!(value, Expr::Lit(Lit::Bool(true))) {
-                            true_decl = Some(id);
-                        }
-                        if let Some(base) = ys_prop_temp(value, "return") {
-                            it_info = Some((base, id));
-                        }
-                    }
-                }
-                // The propagation return: `return received`.
+            n if is_non_marker_honest(n) => {
+                idx += 1;
+            }
+            SNode::Stmts(run) if !saw_break_if => {
                 if !async_ && let Some(t) = ys_sync_propagation_return(run, in_phis) {
                     rv_id = Some(t);
+                    idx += 1;
+                    continue;
                 }
+                for l in run {
+                    match l {
+                        Leaf::Raw(
+                            Stmt::PhiDecl { .. } | Stmt::Elided { .. } | Stmt::Unreachable,
+                        ) => {}
+                        Leaf::Raw(Stmt::PhiAssign { value, .. }) => {
+                            if !ys_is_pure_exc_value(value) {
+                                return None;
+                            }
+                        }
+                        Leaf::Raw(Stmt::Declare {
+                            value_id, value, ..
+                        }) => {
+                            let id = *value_id;
+                            if matches!(value, Expr::Lit(Lit::Bool(true))) {
+                                true_decl = Some(id);
+                            } else if let Some(base) = ys_prop_temp(value, "return") {
+                                it_info = Some((base, id));
+                            } else if matches!(
+                                value,
+                                Expr::Lit(
+                                    Lit::Bool(false) | Lit::Undefined | Lit::Null | Lit::Number(_)
+                                ) | Expr::GeneratorDriver { .. }
+                                    | Expr::Temp { .. }
+                            ) {
+                            } else if let Expr::Compare {
+                                op: CmpOp::Eq | CmpOp::NotEq | CmpOp::StrictEq | CmpOp::StrictNotEq,
+                                left,
+                                right,
+                            } = value
+                            {
+                                let expected_m = it_info.as_ref().map(|(_, m)| *m);
+                                let ok_cmp = (temp_value(left) == expected_m
+                                    && matches!(right.as_ref(), Expr::Lit(Lit::Undefined)))
+                                    || (temp_value(right) == expected_m
+                                        && matches!(left.as_ref(), Expr::Lit(Lit::Undefined)));
+                                if !ok_cmp || expected_m.is_none() {
+                                    return None;
+                                }
+                            } else {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                idx += 1;
             }
             SNode::If {
                 cond,
                 then,
                 otherwise,
-            } => {
-                // `if (retM !== undefined) { assigns → B_call } else { break | return received }`
-                // or `if (retM == undefined) { break | return received } else { assigns → B_call }`.
+            } if !saw_break_if => {
                 let Some((t, defined)) = ys_undefined_test(cond) else {
                     ys_trace("ret-arm:undefined-test");
                     return None;
@@ -695,7 +1433,6 @@ pub(in crate::folds) fn ys_match_return_arm(
                     ys_trace("ret-arm:call-block");
                     return None;
                 }
-                // The exitReturn phi gets the `true` decl here.
                 let SNode::Stmts(arun) = assigns else {
                     return None;
                 };
@@ -703,9 +1440,6 @@ pub(in crate::folds) fn ys_match_return_arm(
                     if let Leaf::Raw(Stmt::PhiAssign { target, value, .. }) = l
                         && temp_value(value) == true_decl
                     {
-                        // The exitReturn phi is declared in the
-                        // pre-call run, not the header — carry the
-                        // name; the tail resolves the id.
                         exit_phi = Some((ValueId::new(u32::MAX), target.clone()));
                     }
                 }
@@ -715,38 +1449,63 @@ pub(in crate::folds) fn ys_match_return_arm(
                 }
                 let bsig = ys_sig(break_arm);
                 if async_ {
-                    match bsig.as_slice() {
-                        [SNode::Break { .. }] | [SNode::Stmts(_), ..] => {}
-                        [] if idx + 1 < arm_nodes.len() => {}
-                        _ => {
-                            ys_trace("ret-arm:break");
-                            return None;
-                        }
+                    let cur_it_id = it_info.as_ref().map(|(base, _)| base.0)?;
+                    let rem_after_if = &arm_nodes[idx + 1..];
+                    let Some(async_rv_phi) = ys_verify_async_return_undef_completion(
+                        &bsig,
+                        rem_after_if,
+                        phis,
+                        cur_it_id,
+                        rt_id,
+                    ) else {
+                        ys_trace("ret-arm:async-break");
+                        return None;
+                    };
+                    rv_id = async_rv_phi;
+                    saw_break_if = true;
+                    break;
+                }
+                match bsig.as_slice() {
+                    [SNode::Break { .. }] => {
+                        idx += 1;
                     }
-                } else {
-                    match bsig.as_slice() {
-                        [SNode::Break { .. }] => {}
-                        [SNode::Stmts(run)] => {
-                            let Some(t) = ys_sync_propagation_return(run, in_phis) else {
-                                ys_trace("ret-arm:break");
-                                return None;
-                            };
-                            rv_id = Some(t);
-                        }
-                        _ => {
-                            ys_trace("ret-arm:break");
-                            return None;
-                        }
+                    [] if arm_label.is_some() && idx + 1 < arm_nodes.len() => {
+                        idx += 1;
+                    }
+                    [SNode::Stmts(run)]
+                        if idx + 1 == arm_nodes.len()
+                            && ys_sync_propagation_return(run, in_phis).is_some() =>
+                    {
+                        rv_id = ys_sync_propagation_return(run, in_phis);
+                        idx += 1;
+                    }
+                    _ if idx + 1 == arm_nodes.len() => {
+                        let owned_break: Vec<SNode> = bsig.iter().map(|sn| (*sn).clone()).collect();
+                        let (ret_e, cleanup) = ys_split_trailing_return_with_cleanup(&owned_break)?;
+                        rv_id = Some(temp_value(&ret_e).filter(&in_phis)?);
+                        ret_cleanup = cleanup;
+                        idx += 1;
+                    }
+                    _ => {
+                        ys_trace("ret-arm:break");
+                        return None;
                     }
                 }
                 saw_break_if = true;
-                if async_ {
-                    // The async RETURN arm continues with the awaited
-                    // DirectReturn machinery (d-P14 shapes) — the head
-                    // anchors above pin the vendor shape; the rest is
-                    // consumed with the loop either way.
-                    break;
+            }
+            _ if saw_break_if && !async_ && rv_id.is_none() => {
+                let rem_owned: Vec<SNode> =
+                    arm_nodes[idx..].iter().map(|sn| (*sn).clone()).collect();
+                if let [SNode::Stmts(run)] = rem_owned.as_slice()
+                    && let Some(t) = ys_sync_propagation_return(run, in_phis)
+                {
+                    rv_id = Some(t);
+                } else {
+                    let (ret_e, cleanup) = ys_split_trailing_return_with_cleanup(&rem_owned)?;
+                    rv_id = Some(temp_value(&ret_e).filter(&in_phis)?);
+                    ret_cleanup = cleanup;
                 }
+                break;
             }
             _ => return None,
         }
@@ -756,11 +1515,1337 @@ pub(in crate::folds) fn ys_match_return_arm(
         return None;
     }
     if async_ {
-        let _ = rv_id;
-        Some((it_info?.0, exit_phi?, ValueId::new(u32::MAX)))
+        Some((it_info?.0, exit_phi?, rv_id, Vec::new()))
     } else {
-        Some((it_info?.0, exit_phi?, rv_id?))
+        let sync_rv = rv_id?;
+        let it_pair = it_info?.0;
+        if sync_rv == it_pair.0 || Some(sync_rv) == rt_id {
+            return None;
+        }
+        Some((it_pair, exit_phi?, Some(sync_rv), ret_cleanup))
     }
+}
+
+/// Exhaustively verify the async-generator `.return()` `retM == undefined`
+/// completion (`bsig` + trailing `rem_after_if`, #147), enforcing strict
+/// role-separated dataflow between `received` (`val_payloads`), resume mode
+/// (`mode_temps`), rejection payload (`err_payloads`), and resolved completion
+/// records (`completion_objs`), with zero arbitrary user calls or stores.
+///
+/// Returns `Some(None)` when the arm simply breaks out to the loop tail
+/// (`[Break]` with empty `rem_after_if`), or `Some(Some(used_rv_phi))` when the
+/// inlined async return completion awaits/resolves the single header phi `used_rv_phi`.
+fn ys_verify_async_return_undef_completion(
+    bsig: &[&SNode],
+    rem_after_if: &[&SNode],
+    phis: &BTreeMap<String, ValueId>,
+    it_id: ValueId,
+    rt_id: Option<ValueId>,
+) -> Option<Option<ValueId>> {
+    let rem_sig: Vec<&SNode> = rem_after_if
+        .iter()
+        .copied()
+        .filter(|n| !is_non_marker_honest(n) && !ys_is_exc_run(n))
+        .collect();
+    if matches!(bsig, [SNode::Break { .. }]) && rem_sig.is_empty() {
+        return Some(None);
+    }
+    let mut comp_nodes: Vec<&SNode> = Vec::new();
+    match bsig {
+        [SNode::Break { .. }] | [] => {
+            if rem_sig.is_empty() {
+                return None;
+            }
+            comp_nodes.extend(rem_sig);
+        }
+        _ => {
+            if !rem_sig.is_empty() {
+                return None;
+            }
+            comp_nodes.extend(
+                bsig.iter()
+                    .copied()
+                    .filter(|n| !is_non_marker_honest(n) && !ys_is_exc_run(n)),
+            );
+        }
+    }
+
+    let rv_phi_candidates: BTreeSet<ValueId> = phis
+        .values()
+        .copied()
+        .filter(|&v| v != it_id && Some(v) != rt_id)
+        .collect();
+    let mut used_rv_phi: Option<ValueId> = None;
+    let mut val_payloads: BTreeSet<ValueId> = BTreeSet::new();
+    let mut mode_temps: BTreeSet<ValueId> = rt_id.into_iter().collect();
+    let mut err_payloads: BTreeSet<ValueId> = BTreeSet::new();
+    let mut completion_objs: BTreeSet<ValueId> = BTreeSet::new();
+    let mut true_lits: BTreeSet<ValueId> = BTreeSet::new();
+    let mut other_lits: BTreeSet<ValueId> = BTreeSet::new();
+    let mut num_lits: BTreeSet<ValueId> = BTreeSet::new();
+    let mut bool_cmp_temps: BTreeSet<ValueId> = BTreeSet::new();
+    let mut local_phi_ids: BTreeMap<String, ValueId> = BTreeMap::new();
+
+    let claim_val_payload =
+        |v: ValueId, val_set: &mut BTreeSet<ValueId>, used_rv: &mut Option<ValueId>| -> bool {
+            if val_set.contains(&v) {
+                return true;
+            }
+            if !rv_phi_candidates.contains(&v) {
+                return false;
+            }
+            if let Some(prev) = *used_rv
+                && prev != v
+            {
+                return false;
+            }
+            *used_rv = Some(v);
+            val_set.insert(v);
+            true
+        };
+
+    let check_strict_mode_cmp = |cond: &Expr,
+                                 modes: &BTreeSet<ValueId>,
+                                 nums: &BTreeSet<ValueId>,
+                                 cmps: &BTreeSet<ValueId>|
+     -> bool {
+        let (inner, _) = ys_strip_polarity_wrappers(cond);
+        match inner {
+            Expr::Temp { value, .. } => cmps.contains(value),
+            Expr::Compare {
+                op: CmpOp::StrictEq | CmpOp::StrictNotEq,
+                left,
+                right,
+            } => {
+                let side_mode = |e: &Expr| {
+                    matches!(e, Expr::GeneratorDriver { resume: false, .. })
+                        || temp_value(e).is_some_and(|v| modes.contains(&v))
+                };
+                let side_num = |e: &Expr| {
+                    matches!(e, Expr::Lit(Lit::Number(b)) if matches!(f64::from_bits(*b), 0.0 | 1.0 | 2.0))
+                        || temp_value(e).is_some_and(|v| nums.contains(&v))
+                };
+                (side_mode(left) && side_num(right)) || (side_num(left) && side_mode(right))
+            }
+            _ => false,
+        }
+    };
+
+    let check_true_done = |e: &Expr, trues: &BTreeSet<ValueId>| -> bool {
+        matches!(e, Expr::Lit(Lit::Bool(true))) || temp_value(e).is_some_and(|v| trues.contains(&v))
+    };
+
+    // Pass 1: fixed-point role classification over `Declare` and local `PhiDecl`/`PhiAssign`.
+    let mut collect_stack: Vec<Vec<&SNode>> = vec![comp_nodes.clone()];
+    while let Some(seq) = collect_stack.pop() {
+        for n in seq {
+            match n {
+                SNode::Stmts(run) => {
+                    for l in run {
+                        if let Leaf::Raw(Stmt::PhiDecl { name, value_id }) = l {
+                            local_phi_ids.insert(name.clone(), *value_id);
+                        }
+                    }
+                }
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    collect_stack.push(otherwise.iter().collect());
+                    collect_stack.push(then.iter().collect());
+                }
+                SNode::Labeled { body, .. } | SNode::Block(body) => {
+                    collect_stack.push(body.iter().collect());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    loop {
+        let mut grew = false;
+        let mut phi_writes: BTreeMap<ValueId, Vec<&Expr>> = BTreeMap::new();
+        let mut pstack: Vec<Vec<&SNode>> = vec![comp_nodes.clone()];
+        while let Some(seq) = pstack.pop() {
+            for n in seq {
+                match n {
+                    SNode::Stmts(run) => {
+                        for l in run {
+                            match l {
+                                Leaf::Raw(Stmt::Declare {
+                                    value_id, value, ..
+                                }) => {
+                                    let vid = *value_id;
+                                    match value {
+                                        Expr::Lit(Lit::Bool(true)) => {
+                                            grew |= true_lits.insert(vid);
+                                        }
+                                        Expr::Lit(
+                                            Lit::Bool(false)
+                                            | Lit::Undefined
+                                            | Lit::Null
+                                            | Lit::Hole,
+                                        ) => {
+                                            grew |= other_lits.insert(vid);
+                                        }
+                                        Expr::Lit(Lit::Number(b))
+                                            if matches!(f64::from_bits(*b), 0.0 | 1.0 | 2.0) =>
+                                        {
+                                            grew |= num_lits.insert(vid);
+                                        }
+                                        Expr::GeneratorDriver { resume: true, .. } => {
+                                            grew |= val_payloads.insert(vid);
+                                            grew |= err_payloads.insert(vid);
+                                        }
+                                        Expr::GeneratorDriver { resume: false, .. } => {
+                                            grew |= mode_temps.insert(vid);
+                                        }
+                                        Expr::Await { value: aw, .. } => {
+                                            if let Some(sv) = temp_value(aw)
+                                                && claim_val_payload(
+                                                    sv,
+                                                    &mut val_payloads,
+                                                    &mut used_rv_phi,
+                                                )
+                                            {
+                                                grew |= val_payloads.insert(vid);
+                                            }
+                                        }
+                                        Expr::AsyncGeneratorResolve { value: v, done, .. }
+                                        | Expr::IterResultObj { value: v, done } => {
+                                            if check_true_done(done, &true_lits)
+                                                && let Some(sv) = temp_value(v)
+                                                && claim_val_payload(
+                                                    sv,
+                                                    &mut val_payloads,
+                                                    &mut used_rv_phi,
+                                                )
+                                            {
+                                                grew |= completion_objs.insert(vid);
+                                            }
+                                        }
+                                        Expr::AsyncDriver {
+                                            resolve: true,
+                                            value: v,
+                                        } => {
+                                            if let Some(sv) = temp_value(v)
+                                                && claim_val_payload(
+                                                    sv,
+                                                    &mut val_payloads,
+                                                    &mut used_rv_phi,
+                                                )
+                                            {
+                                                grew |= completion_objs.insert(vid);
+                                            }
+                                        }
+                                        Expr::Temp { value: src, .. } => {
+                                            let sv = *src;
+                                            if val_payloads.contains(&sv) {
+                                                grew |= val_payloads.insert(vid);
+                                            }
+                                            if mode_temps.contains(&sv) {
+                                                grew |= mode_temps.insert(vid);
+                                            }
+                                            if err_payloads.contains(&sv) {
+                                                grew |= err_payloads.insert(vid);
+                                            }
+                                            if completion_objs.contains(&sv) {
+                                                grew |= completion_objs.insert(vid);
+                                            }
+                                            if true_lits.contains(&sv) {
+                                                grew |= true_lits.insert(vid);
+                                            }
+                                            if other_lits.contains(&sv) {
+                                                grew |= other_lits.insert(vid);
+                                            }
+                                            if num_lits.contains(&sv) {
+                                                grew |= num_lits.insert(vid);
+                                            }
+                                            if bool_cmp_temps.contains(&sv) {
+                                                grew |= bool_cmp_temps.insert(vid);
+                                            }
+                                            if rv_phi_candidates.contains(&sv)
+                                                && claim_val_payload(
+                                                    sv,
+                                                    &mut val_payloads,
+                                                    &mut used_rv_phi,
+                                                )
+                                            {
+                                                grew |= val_payloads.insert(vid);
+                                            }
+                                        }
+                                        other => {
+                                            if check_strict_mode_cmp(
+                                                other,
+                                                &mode_temps,
+                                                &num_lits,
+                                                &bool_cmp_temps,
+                                            ) {
+                                                grew |= bool_cmp_temps.insert(vid);
+                                            }
+                                        }
+                                    }
+                                }
+                                Leaf::Raw(Stmt::PhiAssign {
+                                    target,
+                                    value,
+                                    exceptional: false,
+                                    ..
+                                }) => {
+                                    if let Some(&pvid) = local_phi_ids.get(target) {
+                                        phi_writes.entry(pvid).or_default().push(value);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    SNode::If {
+                        then, otherwise, ..
+                    } => {
+                        pstack.push(otherwise.iter().collect());
+                        pstack.push(then.iter().collect());
+                    }
+                    SNode::Labeled { body, .. } | SNode::Block(body) => {
+                        pstack.push(body.iter().collect());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (pvid, writes) in phi_writes {
+            if writes.is_empty() {
+                continue;
+            }
+            if writes.iter().all(|w| {
+                matches!(w, Expr::GeneratorDriver { resume: false, .. })
+                    || temp_value(w).is_some_and(|v| mode_temps.contains(&v))
+            }) {
+                grew |= mode_temps.insert(pvid);
+            } else if writes.iter().all(|w| {
+                matches!(w, Expr::GeneratorDriver { resume: true, .. })
+                    || temp_value(w).is_some_and(|v| val_payloads.contains(&v))
+            }) {
+                grew |= val_payloads.insert(pvid);
+            } else if writes
+                .iter()
+                .all(|w| temp_value(w).is_some_and(|v| completion_objs.contains(&v)))
+            {
+                grew |= completion_objs.insert(pvid);
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    let is_any_known_internal_temp = |v: ValueId,
+                                      vals: &BTreeSet<ValueId>,
+                                      modes: &BTreeSet<ValueId>,
+                                      errs: &BTreeSet<ValueId>,
+                                      cobjs: &BTreeSet<ValueId>,
+                                      trues: &BTreeSet<ValueId>,
+                                      others: &BTreeSet<ValueId>,
+                                      nums: &BTreeSet<ValueId>,
+                                      cmps: &BTreeSet<ValueId>|
+     -> bool {
+        vals.contains(&v)
+            || modes.contains(&v)
+            || errs.contains(&v)
+            || cobjs.contains(&v)
+            || trues.contains(&v)
+            || others.contains(&v)
+            || nums.contains(&v)
+            || cmps.contains(&v)
+    };
+
+    let genobj_ok = |g: &Expr, used_rv: Option<ValueId>| -> bool {
+        let Some(gv) = temp_value(g) else {
+            return false;
+        };
+        gv != it_id && Some(gv) != rt_id && Some(gv) != used_rv
+    };
+
+    // Pass 2: validate every `SNode`, `Leaf`, and `Expr` in `comp_nodes` against role sets.
+    let mut saw_terminal = false;
+    let mut vstack: Vec<Vec<&SNode>> = vec![comp_nodes];
+    while let Some(seq) = vstack.pop() {
+        for n in seq {
+            if is_non_marker_honest(n) || ys_is_exc_run(n) {
+                continue;
+            }
+            match n {
+                SNode::Break { .. } => {
+                    saw_terminal = true;
+                }
+                SNode::Labeled { body, .. } | SNode::Block(body) => {
+                    vstack.push(body.iter().collect());
+                }
+                SNode::If {
+                    cond,
+                    then,
+                    otherwise,
+                } => {
+                    if !check_strict_mode_cmp(cond, &mode_temps, &num_lits, &bool_cmp_temps) {
+                        return None;
+                    }
+                    vstack.push(otherwise.iter().collect());
+                    vstack.push(then.iter().collect());
+                }
+                SNode::Stmts(run) => {
+                    for l in run {
+                        if ys_is_pure_plumbing_leaf(l) {
+                            continue;
+                        }
+                        match l {
+                            Leaf::Raw(
+                                Stmt::PhiDecl { .. } | Stmt::Elided { .. } | Stmt::Unreachable,
+                            ) => {}
+                            Leaf::Raw(Stmt::PhiAssign {
+                                value,
+                                exceptional: false,
+                                ..
+                            }) => {
+                                let ok = match value {
+                                    Expr::Lit(
+                                        Lit::Bool(_) | Lit::Undefined | Lit::Null | Lit::Hole,
+                                    ) => true,
+                                    Expr::Lit(Lit::Number(b)) => {
+                                        matches!(f64::from_bits(*b), 0.0 | 1.0 | 2.0)
+                                    }
+                                    Expr::GeneratorDriver { genobj, .. } => {
+                                        genobj_ok(genobj, used_rv_phi)
+                                    }
+                                    Expr::Temp { value: v, .. } => is_any_known_internal_temp(
+                                        *v,
+                                        &val_payloads,
+                                        &mode_temps,
+                                        &err_payloads,
+                                        &completion_objs,
+                                        &true_lits,
+                                        &other_lits,
+                                        &num_lits,
+                                        &bool_cmp_temps,
+                                    ),
+                                    _ => false,
+                                };
+                                if !ok {
+                                    return None;
+                                }
+                            }
+                            Leaf::Raw(Stmt::Declare {
+                                value_id, value, ..
+                            }) => {
+                                let vid = *value_id;
+                                let ok = match value {
+                                    Expr::Lit(
+                                        Lit::Bool(_) | Lit::Undefined | Lit::Null | Lit::Hole,
+                                    ) => true,
+                                    Expr::Lit(Lit::Number(b)) => {
+                                        matches!(f64::from_bits(*b), 0.0 | 1.0 | 2.0)
+                                    }
+                                    Expr::Temp { .. } => is_any_known_internal_temp(
+                                        vid,
+                                        &val_payloads,
+                                        &mode_temps,
+                                        &err_payloads,
+                                        &completion_objs,
+                                        &true_lits,
+                                        &other_lits,
+                                        &num_lits,
+                                        &bool_cmp_temps,
+                                    ),
+                                    Expr::Await { value: aw, .. } => {
+                                        temp_value(aw).is_some_and(|v| val_payloads.contains(&v))
+                                            && val_payloads.contains(&vid)
+                                    }
+                                    Expr::GeneratorDriver { genobj, .. } => {
+                                        genobj_ok(genobj, used_rv_phi)
+                                    }
+                                    Expr::AsyncGeneratorResolve {
+                                        genobj,
+                                        value: v,
+                                        done,
+                                    } => {
+                                        genobj_ok(genobj, used_rv_phi)
+                                            && temp_value(v)
+                                                .is_some_and(|sv| val_payloads.contains(&sv))
+                                            && check_true_done(done, &true_lits)
+                                            && completion_objs.contains(&vid)
+                                    }
+                                    Expr::IterResultObj { value: v, done } => {
+                                        temp_value(v).is_some_and(|sv| val_payloads.contains(&sv))
+                                            && check_true_done(done, &true_lits)
+                                            && completion_objs.contains(&vid)
+                                    }
+                                    Expr::AsyncDriver {
+                                        resolve: true,
+                                        value: v,
+                                    } => {
+                                        temp_value(v).is_some_and(|sv| val_payloads.contains(&sv))
+                                            && completion_objs.contains(&vid)
+                                    }
+                                    other => {
+                                        check_strict_mode_cmp(
+                                            other,
+                                            &mode_temps,
+                                            &num_lits,
+                                            &bool_cmp_temps,
+                                        ) && bool_cmp_temps.contains(&vid)
+                                    }
+                                };
+                                if !ok {
+                                    return None;
+                                }
+                            }
+                            Leaf::Raw(Stmt::Expr(Expr::Yield { value })) => {
+                                if !temp_value(value).is_some_and(|v| {
+                                    val_payloads.contains(&v) || completion_objs.contains(&v)
+                                }) {
+                                    return None;
+                                }
+                            }
+                            Leaf::Raw(Stmt::Expr(Expr::Await { value, .. })) => {
+                                if !temp_value(value).is_some_and(|v| {
+                                    claim_val_payload(v, &mut val_payloads, &mut used_rv_phi)
+                                }) {
+                                    return None;
+                                }
+                            }
+                            Leaf::Raw(Stmt::Return(Some(ret_e))) => {
+                                let ok = match ret_e {
+                                    Expr::Temp { value: v, .. } => {
+                                        completion_objs.contains(v)
+                                            || claim_val_payload(
+                                                *v,
+                                                &mut val_payloads,
+                                                &mut used_rv_phi,
+                                            )
+                                    }
+                                    Expr::AsyncGeneratorResolve {
+                                        genobj,
+                                        value: v,
+                                        done,
+                                    } => {
+                                        genobj_ok(genobj, used_rv_phi)
+                                            && temp_value(v).is_some_and(|sv| {
+                                                claim_val_payload(
+                                                    sv,
+                                                    &mut val_payloads,
+                                                    &mut used_rv_phi,
+                                                )
+                                            })
+                                            && check_true_done(done, &true_lits)
+                                    }
+                                    Expr::IterResultObj { value: v, done } => {
+                                        temp_value(v).is_some_and(|sv| {
+                                            claim_val_payload(
+                                                sv,
+                                                &mut val_payloads,
+                                                &mut used_rv_phi,
+                                            )
+                                        }) && check_true_done(done, &true_lits)
+                                    }
+                                    Expr::AsyncDriver {
+                                        resolve: true,
+                                        value: v,
+                                    } => temp_value(v).is_some_and(|sv| {
+                                        claim_val_payload(sv, &mut val_payloads, &mut used_rv_phi)
+                                    }),
+                                    _ => false,
+                                };
+                                if !ok {
+                                    return None;
+                                }
+                                saw_terminal = true;
+                            }
+                            Leaf::Raw(Stmt::Throw(thr_e)) => {
+                                if !temp_value(thr_e).is_some_and(|v| err_payloads.contains(&v)) {
+                                    return None;
+                                }
+                                saw_terminal = true;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+    (saw_terminal && used_rv_phi.is_some()).then_some(used_rv_phi)
+}
+
+fn ys_is_throw_not_exists_leaf(l: &Leaf) -> bool {
+    match l {
+        Leaf::Raw(Stmt::Elided { op, .. }) if *op == "ThrowNotExists" => true,
+        Leaf::Raw(Stmt::Throw(Expr::Call {
+            callee,
+            args,
+            kind: erek_ir::op::CallKind::New,
+            ..
+        })) => {
+            matches!(callee.as_ref(), Expr::Ident(k) if k == "ReferenceError")
+                && matches!(
+                    args.as_slice(),
+                    [Expr::Lit(Lit::String(msg))] if msg == "Variable does not exist"
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Iteratively check whether `nodes` contains any `SNode::Try` node.
+fn ys_nodes_contain_try(nodes: &[SNode]) -> bool {
+    let mut stack: Vec<&[SNode]> = vec![nodes];
+    while let Some(seq) = stack.pop() {
+        for n in seq {
+            match n {
+                SNode::Try { .. } => return true,
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::Block(b)
+                | SNode::Labeled { body: b, .. }
+                | SNode::While { body: b, .. }
+                | SNode::DoWhile { body: b, .. }
+                | SNode::ForOf { body: b, .. }
+                | SNode::ForIn { body: b, .. } => stack.push(b),
+                SNode::Switch { cases, .. } => {
+                    for c in cases.iter().rev() {
+                        stack.push(&c.body);
+                    }
+                }
+                SNode::Stmts(_)
+                | SNode::Break { .. }
+                | SNode::Continue { .. }
+                | SNode::Honest(_) => {}
+            }
+        }
+    }
+    false
+}
+
+/// Exhaustively verify every `SNode`, `Leaf`, and `Expr` in the `.throw()` close
+/// subtree (`A$k` / `L$m` / `if (!flag)`, #147), allowing ONLY pure
+/// `IteratorClose(it_id)` + `ThrowNotExists` machinery (plus unreachable
+/// enclosing `Try` wrappers in `enclosing_catches` around a non-throwing
+/// catch-all inner `IteratorClose` `Try`) with at most 1 `.return` lookup and
+/// at most 1 `.return` call on `it_id` — zero user side effects.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "throw-close verifier checks delegate iterator/flag bindings against hoisted phis and enclosing Try handlers"
+)]
+fn ys_verify_throw_close_subtree(
+    nodes: &[SNode],
+    it_id: ValueId,
+    it_name: &str,
+    flag_id: ValueId,
+    flag_name: &str,
+    async_: bool,
+    hoisted_phis: &BTreeMap<String, ValueId>,
+    enclosing_catches: &[Vec<crate::structure::CatchClause>],
+) -> bool {
+    let matches_it = |e: &Expr| -> bool {
+        temp_value(e) == Some(it_id) || (!it_name.is_empty() && temp_name(e) == Some(it_name))
+    };
+    let matches_flag = |e: &Expr| -> bool {
+        temp_value(e) == Some(flag_id) || (!flag_name.is_empty() && temp_name(e) == Some(flag_name))
+    };
+
+    // Pre-collect `PhiDecl` names declared in `nodes` outside `CatchClause` bodies,
+    // unioned with function-wide `hoisted_phis`.
+    let mut allowed_phi_targets: BTreeSet<String> = hoisted_phis.keys().cloned().collect();
+    {
+        let mut ph_stack: Vec<&[SNode]> = vec![nodes];
+        while let Some(seq) = ph_stack.pop() {
+            for n in seq {
+                match n {
+                    SNode::Stmts(run) => {
+                        for l in run {
+                            if let Leaf::Raw(Stmt::PhiDecl { name, .. }) = l {
+                                allowed_phi_targets.insert(name.clone());
+                            }
+                        }
+                    }
+                    SNode::If {
+                        then, otherwise, ..
+                    } => {
+                        ph_stack.push(otherwise);
+                        ph_stack.push(then);
+                    }
+                    SNode::Block(b) | SNode::Labeled { body: b, .. } => ph_stack.push(b),
+                    SNode::Try {
+                        body,
+                        finally: None,
+                        ..
+                    } => ph_stack.push(body),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let is_unreachable_enclosing_handler_wrapper =
+        |outer_body: &[SNode], outer_catches: &[crate::structure::CatchClause]| -> bool {
+            if outer_catches.is_empty() || enclosing_catches.is_empty() {
+                return false;
+            }
+            if !enclosing_catches
+                .contains(&crate::folds::control::canon_catches_deep(outer_catches))
+            {
+                return false;
+            }
+            fn single_try_child(seq: &[SNode]) -> Option<&SNode> {
+                let mut sole = None;
+                for n in seq {
+                    if is_non_marker_honest(n) || ys_is_exc_run(n) {
+                        continue;
+                    }
+                    if sole.is_some() || !matches!(n, SNode::Try { finally: None, .. }) {
+                        return None;
+                    }
+                    sole = Some(n);
+                }
+                sole
+            }
+            let mut cur_try = match single_try_child(outer_body) {
+                Some(t) => t,
+                None => return false,
+            };
+            loop {
+                let SNode::Try {
+                    body: child_body,
+                    catches: child_catches,
+                    finally: None,
+                    ..
+                } = cur_try
+                else {
+                    return false;
+                };
+                if let Some(next_try) = single_try_child(child_body) {
+                    let mid_ok = !child_catches.is_empty()
+                        && enclosing_catches
+                            .contains(&crate::folds::control::canon_catches_deep(child_catches));
+                    if !mid_ok {
+                        return false;
+                    }
+                    cur_try = next_try;
+                    continue;
+                }
+                // Reached innermost `IteratorClose` `Try`: verify its body has no
+                // nested `Try`s and its catch is a single unguarded catch-all whose
+                // body cannot throw.
+                if ys_nodes_contain_try(child_body) || child_catches.len() != 1 {
+                    return false;
+                }
+                let inner_c = &child_catches[0];
+                if !inner_c.type_classes.is_empty() {
+                    return false;
+                }
+                let inner_binding = inner_c.binding.as_deref();
+                let mut inner_local_phis: BTreeSet<&str> = BTreeSet::new();
+                {
+                    let mut pstack: Vec<&[SNode]> = vec![&inner_c.body];
+                    while let Some(seq) = pstack.pop() {
+                        for n in seq {
+                            match n {
+                                SNode::Block(b) => pstack.push(b),
+                                SNode::Stmts(ls) => {
+                                    for l in ls {
+                                        if let Leaf::Raw(Stmt::PhiDecl { name, .. }) = l {
+                                            inner_local_phis.insert(name.as_str());
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                let mut inner_local_decls: BTreeSet<&str> = BTreeSet::new();
+                let mut istack: Vec<&[SNode]> = vec![&inner_c.body];
+                while let Some(seq) = istack.pop() {
+                    for n in seq {
+                        if is_non_marker_honest(n) {
+                            continue;
+                        }
+                        match n {
+                            SNode::Block(b) => istack.push(b),
+                            SNode::Stmts(ls) => {
+                                for l in ls {
+                                    match l {
+                                        Leaf::Raw(
+                                            Stmt::CatchBind { .. }
+                                            | Stmt::PhiDecl { .. }
+                                            | Stmt::Unreachable
+                                            | Stmt::Elided { .. },
+                                        ) => {}
+                                        Leaf::Raw(Stmt::PhiAssign {
+                                            exceptional: true,
+                                            value,
+                                            ..
+                                        }) => {
+                                            let rhs_ok = crate::expr::is_primitive_lit(value)
+                                                || matches!(value, Expr::Temp { .. })
+                                                || matches!(
+                                                    value,
+                                                    Expr::Ident(id)
+                                                        if id == "undefined"
+                                                            || inner_binding == Some(id.as_str())
+                                                            || inner_local_decls
+                                                                .contains(id.as_str())
+                                                );
+                                            if !rhs_ok {
+                                                return false;
+                                            }
+                                        }
+                                        Leaf::Raw(Stmt::Declare { name, value, .. }) => {
+                                            let rhs_ok = crate::expr::is_primitive_lit(value)
+                                                || matches!(value, Expr::Temp { .. })
+                                                || matches!(
+                                                    value,
+                                                    Expr::Ident(id)
+                                                        if id == "undefined"
+                                                            || inner_binding == Some(id.as_str())
+                                                            || inner_local_decls
+                                                                .contains(id.as_str())
+                                                );
+                                            if !rhs_ok {
+                                                return false;
+                                            }
+                                            inner_local_decls.insert(name.as_str());
+                                        }
+                                        Leaf::Raw(Stmt::PhiAssign {
+                                            target,
+                                            value,
+                                            exceptional: false,
+                                            ..
+                                        }) => {
+                                            let target_ok = allowed_phi_targets.contains(target)
+                                                || inner_local_phis.contains(target.as_str());
+                                            let rhs_ok = crate::expr::is_primitive_lit(value)
+                                                || matches!(value, Expr::Temp { .. })
+                                                || matches!(
+                                                    value,
+                                                    Expr::Ident(id)
+                                                        if id == "undefined"
+                                                            || inner_binding == Some(id.as_str())
+                                                            || inner_local_decls
+                                                                .contains(id.as_str())
+                                                );
+                                            if !target_ok || !rhs_ok {
+                                                return false;
+                                            }
+                                        }
+                                        _ => return false,
+                                    }
+                                }
+                            }
+                            _ => return false,
+                        }
+                    }
+                }
+                return true;
+            }
+        };
+    let is_skipped_outer_try =
+        |body: &[SNode], catches: &[crate::structure::CatchClause]| -> bool {
+            is_unreachable_enclosing_handler_wrapper(body, catches)
+        };
+
+    let mut local_temps: BTreeSet<String> = BTreeSet::new();
+    if !it_name.is_empty() {
+        local_temps.insert(it_name.to_string());
+    }
+    if !flag_name.is_empty() {
+        local_temps.insert(flag_name.to_string());
+    }
+    let mut ret_fn_temps: BTreeSet<String> = BTreeSet::new();
+    let mut close_res_temps: BTreeSet<String> = BTreeSet::new();
+    let mut err_temps: BTreeSet<String> = BTreeSet::new();
+    let mut nullish_temps: BTreeSet<String> = BTreeSet::new();
+    let mut bool_cmp_temps: BTreeSet<String> = BTreeSet::new();
+    let mut async_await_temps: BTreeSet<String> = BTreeSet::new();
+
+    // Pass 1: collect local protocol temps (skipping outer `ForOf` rethrow catch bodies).
+    let mut cstack: Vec<&[SNode]> = vec![nodes];
+    while let Some(seq) = cstack.pop() {
+        for n in seq {
+            match n {
+                SNode::Stmts(run) => {
+                    for l in run {
+                        match l {
+                            Leaf::Raw(Stmt::PhiDecl { name, .. }) => {
+                                local_temps.insert(name.clone());
+                            }
+                            Leaf::Raw(Stmt::CatchBind { name }) => {
+                                local_temps.insert(name.clone());
+                                err_temps.insert(name.clone());
+                            }
+                            Leaf::Raw(Stmt::Declare { name, value, .. }) => {
+                                local_temps.insert(name.clone());
+                                if matches!(
+                                    value,
+                                    Expr::PropName { object, name: pn, .. }
+                                        if pn == "return" && matches_it(object)
+                                ) {
+                                    ret_fn_temps.insert(name.clone());
+                                } else if crate::expr::is_nullish_lit(value) {
+                                    nullish_temps.insert(name.clone());
+                                } else if matches!(value, Expr::Compare { .. }) {
+                                    bool_cmp_temps.insert(name.clone());
+                                } else if async_ {
+                                    if matches!(value, Expr::Await { .. }) {
+                                        async_await_temps.insert(name.clone());
+                                        close_res_temps.insert(name.clone());
+                                    } else if matches!(
+                                        value,
+                                        Expr::GeneratorDriver { resume: true, .. }
+                                    ) {
+                                        close_res_temps.insert(name.clone());
+                                        err_temps.insert(name.clone());
+                                    }
+                                }
+                            }
+                            Leaf::Raw(Stmt::PhiAssign {
+                                target,
+                                value,
+                                exceptional: false,
+                                ..
+                            }) => {
+                                local_temps.insert(target.clone());
+                                if matches!(
+                                    value,
+                                    Expr::PropName { object, name: pn, .. }
+                                        if pn == "return" && matches_it(object)
+                                ) {
+                                    ret_fn_temps.insert(target.clone());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    cstack.push(otherwise);
+                    cstack.push(then);
+                }
+                SNode::Labeled { body, .. } | SNode::Block(body) => cstack.push(body),
+                SNode::Try {
+                    body,
+                    catches,
+                    finally: None,
+                    ..
+                } => {
+                    if !is_skipped_outer_try(body, catches) {
+                        for c in catches.iter().rev() {
+                            if let Some(b) = c.binding.as_deref() {
+                                local_temps.insert(b.to_string());
+                                err_temps.insert(b.to_string());
+                            }
+                            cstack.push(&c.body);
+                        }
+                    }
+                    cstack.push(body);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let is_delegate_ret_call = |e: &Expr, ret_fns: &BTreeSet<String>| -> bool {
+        match e {
+            Expr::Iter {
+                op: IterOp::Return,
+                obj,
+                ..
+            } => matches_it(obj),
+            Expr::Call {
+                callee,
+                this,
+                args,
+                kind,
+            } if !matches!(kind, erek_ir::op::CallKind::New) => {
+                match (callee.as_ref(), this.as_deref()) {
+                    (Expr::PropName { object, name, .. }, this_opt) if name == "return" => {
+                        matches_it(object) && this_opt.is_none_or(&matches_it) && args.is_empty()
+                    }
+                    (callee_e, Some(this_e)) => {
+                        temp_name(callee_e).is_some_and(|f| ret_fns.contains(f))
+                            && matches_it(this_e)
+                            && args.is_empty()
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    };
+
+    // Fixed-point propagation of `ret_fn_temps`, `close_res_temps`, `err_temps`, `nullish_temps`.
+    loop {
+        let mut grew = false;
+        let mut pstack: Vec<&[SNode]> = vec![nodes];
+        while let Some(seq) = pstack.pop() {
+            for n in seq {
+                match n {
+                    SNode::Stmts(run) => {
+                        for l in run {
+                            let (dst, val) = match l {
+                                Leaf::Raw(Stmt::Declare { name, value, .. }) => {
+                                    (name.as_str(), value)
+                                }
+                                Leaf::Raw(Stmt::PhiAssign {
+                                    target,
+                                    value,
+                                    exceptional: false,
+                                    ..
+                                }) => (target.as_str(), value),
+                                _ => continue,
+                            };
+                            if is_delegate_ret_call(val, &ret_fn_temps)
+                                && close_res_temps.insert(dst.to_string())
+                            {
+                                grew = true;
+                            }
+                            if async_
+                                && let Expr::Await { value: aw, .. } = val
+                                && (is_delegate_ret_call(aw, &ret_fn_temps)
+                                    || temp_name(aw).is_some_and(|s| close_res_temps.contains(s)))
+                                && close_res_temps.insert(dst.to_string())
+                            {
+                                grew = true;
+                            }
+                            if let Some(src) = temp_name(val) {
+                                if ret_fn_temps.contains(src)
+                                    && ret_fn_temps.insert(dst.to_string())
+                                {
+                                    grew = true;
+                                }
+                                if close_res_temps.contains(src)
+                                    && close_res_temps.insert(dst.to_string())
+                                {
+                                    grew = true;
+                                }
+                                if err_temps.contains(src) && err_temps.insert(dst.to_string()) {
+                                    grew = true;
+                                }
+                                if nullish_temps.contains(src)
+                                    && nullish_temps.insert(dst.to_string())
+                                {
+                                    grew = true;
+                                }
+                            }
+                        }
+                    }
+                    SNode::If {
+                        then, otherwise, ..
+                    } => {
+                        pstack.push(otherwise);
+                        pstack.push(then);
+                    }
+                    SNode::Labeled { body, .. } | SNode::Block(body) => pstack.push(body),
+                    SNode::Try {
+                        body,
+                        catches,
+                        finally: None,
+                        ..
+                    } => {
+                        if !is_skipped_outer_try(body, catches) {
+                            for c in catches.iter().rev() {
+                                pstack.push(&c.body);
+                            }
+                        }
+                        pstack.push(body);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    let is_close_cond_expr = |cond: &Expr| -> bool {
+        let (inner, _) = ys_strip_polarity_wrappers(cond);
+        if matches_flag(inner)
+            || temp_name(inner).is_some_and(|nm| {
+                bool_cmp_temps.contains(nm)
+                    || ret_fn_temps.contains(nm)
+                    || close_res_temps.contains(nm)
+            })
+        {
+            return true;
+        }
+        let Expr::Compare { op, left, right } = inner else {
+            return false;
+        };
+        if !matches!(
+            op,
+            CmpOp::Eq | CmpOp::NotEq | CmpOp::StrictEq | CmpOp::StrictNotEq
+        ) {
+            return false;
+        }
+        let is_nullish = |e: &Expr| {
+            crate::expr::is_nullish_lit(e)
+                || matches!(e, Expr::Ident(id) if id == "undefined")
+                || temp_name(e).is_some_and(|nm| nullish_temps.contains(nm))
+        };
+        let is_proto_subj = |e: &Expr| {
+            matches_flag(e)
+                || temp_name(e).is_some_and(|nm| {
+                    ret_fn_temps.contains(nm)
+                        || err_temps.contains(nm)
+                        || close_res_temps.contains(nm)
+                        || local_temps.contains(nm)
+                })
+        };
+        if (is_nullish(left) && is_proto_subj(right)) || (is_proto_subj(left) && is_nullish(right))
+        {
+            return true;
+        }
+        if async_ {
+            let is_mode = |e: &Expr| {
+                matches!(e, Expr::GeneratorDriver { resume: false, .. })
+                    || temp_name(e).is_some_and(|nm| local_temps.contains(nm))
+            };
+            let is_one =
+                |e: &Expr| matches!(e, Expr::Lit(Lit::Number(b)) if f64::from_bits(*b) == 1.0);
+            if (is_mode(left) && is_one(right)) || (is_one(left) && is_mode(right)) {
+                return true;
+            }
+        }
+        false
+    };
+
+    // Pass 2: exhaustively check every `SNode`, `Leaf`, and `Expr`.
+    let mut saw_throw_not_exists = 0usize;
+    let mut ret_load_count = 0usize;
+    let mut ret_call_count = 0usize;
+
+    let check_rhs_expr = |val: &Expr,
+                          ret_load_count: &mut usize,
+                          ret_call_count: &mut usize|
+     -> bool {
+        match val {
+            Expr::Lit(
+                Lit::Bool(_)
+                | Lit::Undefined
+                | Lit::Null
+                | Lit::Hole
+                | Lit::AccessorPlaceholder
+                | Lit::Number(_),
+            ) => true,
+            Expr::Ident(id) => {
+                id == "undefined" || err_temps.contains(id) || local_temps.contains(id)
+            }
+            Expr::Temp { name, .. } => {
+                matches_it(val) || matches_flag(val) || local_temps.contains(name)
+            }
+            Expr::PropName { object, name, .. } if name == "return" && matches_it(object) => {
+                *ret_load_count += 1;
+                true
+            }
+            other if is_delegate_ret_call(other, &ret_fn_temps) => {
+                if matches!(
+                    other,
+                    Expr::Call {
+                        callee,
+                        ..
+                    } if matches!(callee.as_ref(), Expr::PropName { name, .. } if name == "return")
+                ) {
+                    *ret_load_count += 1;
+                }
+                *ret_call_count += 1;
+                true
+            }
+            Expr::Await { value: aw, .. } if async_ => {
+                if is_delegate_ret_call(aw, &ret_fn_temps) {
+                    if matches!(
+                        aw.as_ref(),
+                        Expr::Call {
+                            callee,
+                            ..
+                        } if matches!(callee.as_ref(), Expr::PropName { name, .. } if name == "return")
+                    ) {
+                        *ret_load_count += 1;
+                    }
+                    *ret_call_count += 1;
+                    true
+                } else {
+                    temp_name(aw)
+                        .is_some_and(|nm| close_res_temps.contains(nm) || local_temps.contains(nm))
+                }
+            }
+            Expr::GeneratorDriver { .. } if async_ => true,
+            other => is_close_cond_expr(other),
+        }
+    };
+
+    let mut vstack: Vec<&[SNode]> = vec![nodes];
+    while let Some(seq) = vstack.pop() {
+        for n in seq {
+            if is_non_marker_honest(n) || ys_is_exc_run(n) {
+                continue;
+            }
+            match n {
+                SNode::Labeled { body, .. } | SNode::Block(body) => vstack.push(body),
+                SNode::Break { .. } => {}
+                SNode::If {
+                    cond,
+                    then,
+                    otherwise,
+                } => {
+                    if !is_close_cond_expr(cond) {
+                        return false;
+                    }
+                    vstack.push(otherwise);
+                    vstack.push(then);
+                }
+                SNode::Try {
+                    body,
+                    catches,
+                    finally: None,
+                    ..
+                } => {
+                    if !is_skipped_outer_try(body, catches) {
+                        if catches.len() > 1 || ys_nodes_contain_try(body) {
+                            return false;
+                        }
+                        for c in catches.iter().rev() {
+                            vstack.push(&c.body);
+                        }
+                    }
+                    vstack.push(body);
+                }
+                SNode::Stmts(run) => {
+                    for l in run {
+                        if ys_is_throw_not_exists_leaf(l) {
+                            saw_throw_not_exists += 1;
+                            continue;
+                        }
+                        if ys_is_pure_plumbing_leaf(l) {
+                            continue;
+                        }
+                        if let Leaf::Raw(Stmt::PhiAssign {
+                            exceptional: true,
+                            value,
+                            ..
+                        }) = l
+                        {
+                            let exc_ok = ys_is_pure_exc_value(value)
+                                || matches!(
+                                    value,
+                                    Expr::Ident(id)
+                                        if err_temps.contains(id) || local_temps.contains(id)
+                                );
+                            if !exc_ok {
+                                return false;
+                            }
+                            continue;
+                        }
+                        match l {
+                            Leaf::Raw(
+                                Stmt::PhiDecl { .. }
+                                | Stmt::CatchBind { .. }
+                                | Stmt::Unreachable
+                                | Stmt::Elided { .. },
+                            ) => {}
+                            Leaf::Raw(Stmt::Declare { value, .. }) => {
+                                if !check_rhs_expr(value, &mut ret_load_count, &mut ret_call_count)
+                                {
+                                    return false;
+                                }
+                            }
+                            Leaf::Raw(Stmt::PhiAssign {
+                                target,
+                                value,
+                                exceptional: false,
+                                ..
+                            })
+                            | Leaf::Assign { target, value } => {
+                                if target != flag_name && !local_temps.contains(target) {
+                                    return false;
+                                }
+                                if !check_rhs_expr(value, &mut ret_load_count, &mut ret_call_count)
+                                {
+                                    return false;
+                                }
+                            }
+                            Leaf::Raw(Stmt::Expr(e)) => {
+                                if is_delegate_ret_call(e, &ret_fn_temps) {
+                                    if matches!(
+                                        e,
+                                        Expr::Call {
+                                            callee,
+                                            ..
+                                        } if matches!(callee.as_ref(), Expr::PropName { name, .. } if name == "return")
+                                    ) {
+                                        ret_load_count += 1;
+                                    }
+                                    ret_call_count += 1;
+                                } else if async_ {
+                                    let ok_async_expr = match e {
+                                        Expr::Await { value: aw, .. } => {
+                                            if is_delegate_ret_call(aw, &ret_fn_temps) {
+                                                if matches!(
+                                                    aw.as_ref(),
+                                                    Expr::Call {
+                                                        callee,
+                                                        ..
+                                                    } if matches!(callee.as_ref(), Expr::PropName { name, .. } if name == "return")
+                                                ) {
+                                                    ret_load_count += 1;
+                                                }
+                                                ret_call_count += 1;
+                                                true
+                                            } else {
+                                                temp_name(aw).is_some_and(|nm| {
+                                                    close_res_temps.contains(nm)
+                                                        || local_temps.contains(nm)
+                                                })
+                                            }
+                                        }
+                                        Expr::Yield { value: yv } => temp_name(yv)
+                                            .is_some_and(|nm| async_await_temps.contains(nm)),
+                                        _ => false,
+                                    };
+                                    if !ok_async_expr {
+                                        return false;
+                                    }
+                                } else {
+                                    return false;
+                                }
+                            }
+                            Leaf::Raw(Stmt::ThrowIfNotObject { value, .. }) => {
+                                let ok = matches_it(value)
+                                    || temp_name(value)
+                                        .is_some_and(|nm| close_res_temps.contains(nm));
+                                if !ok {
+                                    return false;
+                                }
+                            }
+                            Leaf::Raw(Stmt::Throw(e)) => {
+                                if !temp_name(e).is_some_and(|nm| err_temps.contains(nm)) {
+                                    return false;
+                                }
+                            }
+                            _ => return false,
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    saw_throw_not_exists >= 1 && ret_load_count <= 1 && ret_call_count <= 1
 }
 
 /// Extract the close-attempt flag `(id, name)` from a labeled close wrapper
@@ -793,7 +2878,18 @@ pub(in crate::folds) fn ys_match_throw_arm(
     call_block: erek_ir::BlockId,
     phis: &BTreeMap<String, ValueId>,
 ) -> Option<ValueId> {
-    ys_match_throw_arm_pair(arm, it, exit_name, exit_decl, call_block, phis).map(|(id, _)| id)
+    ys_match_throw_arm_pair(
+        arm,
+        (it, ""),
+        exit_name,
+        exit_decl,
+        call_block,
+        phis,
+        false,
+        &BTreeMap::new(),
+        &[],
+    )
+    .map(|(id, _)| id)
 }
 
 /// The THROW completion arm:
@@ -803,13 +2899,20 @@ pub(in crate::folds) fn ys_match_throw_arm(
 ///  if (flag | !flag) { close machinery }` (possibly wrapped in Ramsey `A$k` / `L$m`)
 ///
 /// Returns `(flag_id, flag_name)`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "throw-arm matcher validates delegate iterator id/name, exit phi, call block, header phis, async mode, and enclosing handlers"
+)]
 pub(in crate::folds) fn ys_match_throw_arm_pair(
     arm: &[&SNode],
-    it: ValueId,
+    (it, it_name): (ValueId, &str),
     exit_name: &str,
     exit_decl: ValueId,
     call_block: erek_ir::BlockId,
     phis: &BTreeMap<String, ValueId>,
+    async_: bool,
+    hoisted_phis: &BTreeMap<String, ValueId>,
+    enclosing_catches: &[Vec<crate::structure::CatchClause>],
 ) -> Option<(ValueId, String)> {
     let flag_ok = |t: ValueId| phis.is_empty() || phis.values().any(|v| *v == t);
     let (arm_label, arm_nodes) = ys_unwrap_labeled_arm(arm);
@@ -841,23 +2944,51 @@ pub(in crate::folds) fn ys_match_throw_arm_pair(
         match n {
             SNode::Stmts(run) => {
                 for l in run {
-                    if let Some((_, id, value)) = ys_declare_of(l) {
-                        if ys_prop(value, "throw") == Some(it) {
-                            throw_m = Some(id);
-                        }
-                        if let Expr::Compare {
-                            op: CmpOp::Eq,
-                            left,
-                            right,
-                        } = value
-                        {
-                            let is_undef_pair = |a: &Expr, b: &Expr| {
-                                temp_value(a) == throw_m && matches!(b, Expr::Lit(Lit::Undefined))
-                            };
-                            if is_undef_pair(left, right) || is_undef_pair(right, left) {
-                                eq_m = Some(id);
+                    match l {
+                        Leaf::Raw(
+                            Stmt::PhiDecl { .. } | Stmt::Elided { .. } | Stmt::Unreachable,
+                        ) => {}
+                        Leaf::Raw(Stmt::PhiAssign { value, .. }) => {
+                            if !ys_is_pure_exc_value(value) {
+                                return None;
                             }
                         }
+                        Leaf::Raw(Stmt::Declare {
+                            value_id, value, ..
+                        }) => {
+                            let id = *value_id;
+                            if ys_prop(value, "throw") == Some(it) {
+                                throw_m = Some(id);
+                            } else if let Expr::Compare {
+                                op: CmpOp::Eq | CmpOp::NotEq | CmpOp::StrictEq | CmpOp::StrictNotEq,
+                                left,
+                                right,
+                            } = value
+                            {
+                                let is_undef_pair = |a: &Expr, b: &Expr| {
+                                    throw_m.is_some()
+                                        && temp_value(a) == throw_m
+                                        && matches!(b, Expr::Lit(Lit::Undefined))
+                                };
+                                if is_undef_pair(left, right) || is_undef_pair(right, left) {
+                                    if matches!(value, Expr::Compare { op: CmpOp::Eq, .. }) {
+                                        eq_m = Some(id);
+                                    }
+                                } else {
+                                    return None;
+                                }
+                            } else if matches!(
+                                value,
+                                Expr::Lit(
+                                    Lit::Bool(_) | Lit::Undefined | Lit::Null | Lit::Number(_)
+                                ) | Expr::GeneratorDriver { .. }
+                                    | Expr::Temp { .. }
+                            ) {
+                            } else {
+                                return None;
+                            }
+                        }
+                        _ => return None,
                     }
                 }
             }
@@ -876,13 +3007,56 @@ pub(in crate::folds) fn ys_match_throw_arm_pair(
                     };
                     check_assign_arm(assign_arm)?;
                     let osig = ys_sig(other_arm);
-                    let other_ok = if defined {
+                    let other_empty = if defined {
                         osig.is_empty()
                     } else {
                         matches!(osig.as_slice(), [] | [SNode::Break { .. }])
                     };
-                    if !other_ok {
-                        return None;
+                    if !other_empty {
+                        if saw_close_if {
+                            return None;
+                        }
+                        match osig.as_slice() {
+                            [close_lbl @ SNode::Labeled { .. }] => {
+                                let pair = ys_labeled_close_flag(close_lbl)?;
+                                if !flag_ok(pair.0)
+                                    || !ys_verify_throw_close_subtree(
+                                        std::slice::from_ref(*close_lbl),
+                                        it,
+                                        it_name,
+                                        pair.0,
+                                        &pair.1,
+                                        async_,
+                                        hoisted_phis,
+                                        enclosing_catches,
+                                    )
+                                {
+                                    return None;
+                                }
+                                flag = Some(pair);
+                                saw_close_if = true;
+                            }
+                            [close_if @ SNode::If { cond: c_cond, .. }] => {
+                                let (pair, _) = ys_flag_test_pair(c_cond)?;
+                                if !flag_ok(pair.0)
+                                    || !ys_verify_throw_close_subtree(
+                                        std::slice::from_ref(*close_if),
+                                        it,
+                                        it_name,
+                                        pair.0,
+                                        &pair.1,
+                                        async_,
+                                        hoisted_phis,
+                                        enclosing_catches,
+                                    )
+                                {
+                                    return None;
+                                }
+                                flag = Some(pair);
+                                saw_close_if = true;
+                            }
+                            _ => return None,
+                        }
                     }
                     saw_method_if = true;
                     continue;
@@ -896,20 +3070,72 @@ pub(in crate::folds) fn ys_match_throw_arm_pair(
                         };
                         check_assign_arm(assign_arm)?;
                         let osig = ys_sig(other_arm);
-                        let other_ok = if !positive {
+                        let other_empty = if !positive {
                             osig.is_empty()
                         } else {
                             matches!(osig.as_slice(), [] | [SNode::Break { .. }])
                         };
-                        if !other_ok {
-                            return None;
+                        if !other_empty {
+                            if saw_close_if {
+                                return None;
+                            }
+                            match osig.as_slice() {
+                                [close_lbl @ SNode::Labeled { .. }] => {
+                                    let pair = ys_labeled_close_flag(close_lbl)?;
+                                    if !flag_ok(pair.0)
+                                        || !ys_verify_throw_close_subtree(
+                                            std::slice::from_ref(*close_lbl),
+                                            it,
+                                            it_name,
+                                            pair.0,
+                                            &pair.1,
+                                            async_,
+                                            hoisted_phis,
+                                            enclosing_catches,
+                                        )
+                                    {
+                                        return None;
+                                    }
+                                    flag = Some(pair);
+                                    saw_close_if = true;
+                                }
+                                [close_if @ SNode::If { cond: c_cond, .. }] => {
+                                    let (pair, _) = ys_flag_test_pair(c_cond)?;
+                                    if !flag_ok(pair.0)
+                                        || !ys_verify_throw_close_subtree(
+                                            std::slice::from_ref(*close_if),
+                                            it,
+                                            it_name,
+                                            pair.0,
+                                            &pair.1,
+                                            async_,
+                                            hoisted_phis,
+                                            enclosing_catches,
+                                        )
+                                    {
+                                        return None;
+                                    }
+                                    flag = Some(pair);
+                                    saw_close_if = true;
+                                }
+                                _ => return None,
+                            }
                         }
                         saw_method_if = true;
                         continue;
                     }
-                    if flag_ok(t)
-                        && (ys_contains_throw_not_exists(then)
-                            || ys_contains_throw_not_exists(otherwise))
+                    if !saw_close_if
+                        && flag_ok(t)
+                        && ys_verify_throw_close_subtree(
+                            std::slice::from_ref(n),
+                            it,
+                            it_name,
+                            t,
+                            &t_name,
+                            async_,
+                            hoisted_phis,
+                            enclosing_catches,
+                        )
                     {
                         flag = Some((t, t_name));
                         saw_close_if = true;
@@ -920,7 +3146,18 @@ pub(in crate::folds) fn ys_match_throw_arm_pair(
             }
             SNode::Labeled { .. } if !saw_close_if => {
                 let pair = ys_labeled_close_flag(n)?;
-                if !flag_ok(pair.0) {
+                if !flag_ok(pair.0)
+                    || !ys_verify_throw_close_subtree(
+                        std::slice::from_ref(n),
+                        it,
+                        it_name,
+                        pair.0,
+                        &pair.1,
+                        async_,
+                        hoisted_phis,
+                        enclosing_catches,
+                    )
+                {
                     return None;
                 }
                 flag = Some(pair);
@@ -1000,14 +3237,19 @@ pub(in crate::folds) fn ys_contains_throw_not_exists(nodes: &[SNode]) -> bool {
     false
 }
 
+pub(in crate::folds) fn ys_is_pure_plumbing_leaf(l: &Leaf) -> bool {
+    ys_skip_plumbing_leaf(l)
+}
+
 pub(in crate::folds) fn ys_skip_plumbing_leaf(l: &Leaf) -> bool {
     matches!(l, Leaf::Raw(Stmt::Elided { op, .. }) if *op == "SetGeneratorState")
         || matches!(
             l,
             Leaf::Raw(Stmt::PhiAssign {
                 exceptional: true,
+                value,
                 ..
-            })
+            }) if ys_is_pure_exc_value(value)
         )
 }
 
@@ -1035,6 +3277,9 @@ pub(in crate::folds) fn ys_match_sync_suspend_loopback(
                 return None;
             };
             if *exceptional {
+                if !ys_is_pure_exc_value(value) {
+                    return None;
+                }
                 continue;
             }
             if *target == rt_name && ys_driver(value, false, g_id) {
@@ -1121,13 +3366,11 @@ pub(in crate::folds) fn ys_match_sync_suspend_loopback(
     }
 }
 
-/// The sync driver tail: pre-call run, done test, pass-through
-/// suspend, loop-back assigns, continue.
 #[allow(
     clippy::too_many_arguments,
-    reason = "sync yield-star tail matcher binds distinct SSA phis and names"
+    reason = "sync yield-star tail matcher binds distinct SSA phis, loop label, and `.return()` cleanup"
 )]
-pub(in crate::folds) fn ys_match_loop_tail_sync(
+fn ys_match_loop_tail_sync_ext(
     sig: &[&SNode],
     phis: &BTreeMap<String, ValueId>,
     rt: ValueId,
@@ -1140,6 +3383,8 @@ pub(in crate::folds) fn ys_match_loop_tail_sync(
     rv_name: String,
     it_name: String,
     flag_name: String,
+    loop_label: Option<&str>,
+    ret_cleanup: Vec<SNode>,
 ) -> Option<YsLoop> {
     if !matches!(sig.len(), 4 | 7) {
         ys_trace("sync-tail:skeleton");
@@ -1164,7 +3409,6 @@ pub(in crate::folds) fn ys_match_loop_tail_sync(
                 value_id,
                 ..
             }) => {
-                // `res = methodPhi.call(iter, received)`.
                 if !pre_phis.values().any(|v| temp_value(callee) == Some(*v)) {
                     return None;
                 }
@@ -1232,15 +3476,15 @@ pub(in crate::folds) fn ys_match_loop_tail_sync(
             (g_pair, None, Vec::new(), false)
         }
         [_, _, _, _] => {
-            // R3-M1 in-loop completion: `if (done) { exit_if; break?; } else { suspend+loopback; continue; }`.
             let then_sig = ys_sig(then);
             let (exit_if, has_break) = match then_sig.as_slice() {
                 [exit_if, SNode::Break { .. }] => (*exit_if, true),
                 [exit_if] => (*exit_if, false),
                 _ => return None,
             };
-            let (bind, continuation) = ys_match_exit(exit_if, exit_phi.0, res)?;
-            if !has_break && !ys_continuation_exits_loop(&continuation) {
+            let (bind, continuation) =
+                ys_match_exit_with_expected_cleanup(exit_if, exit_phi.0, res, &ret_cleanup)?;
+            if !has_break && !ys_continuation_exits_loop_for_label(&continuation, loop_label) {
                 return None;
             }
             let nsig = ys_sig(otherwise);
@@ -1270,6 +3514,8 @@ pub(in crate::folds) fn ys_match_loop_tail_sync(
         bind,
         continuation,
         in_loop_exit,
+        ret_cleanup,
+        consumed_consts: BTreeSet::new(),
     })
 }
 
@@ -1352,7 +3598,10 @@ pub(in crate::folds) fn ys_loopback(
             return None;
         };
         if *exceptional {
-            // Catch-region context plumbing — interspersed machinery.
+            // Pure catch-region context plumbing — interspersed machinery (#147).
+            if !ys_is_pure_exc_value(v) {
+                return None;
+            }
             continue;
         }
         if let Some(prev) = to {
@@ -1393,10 +3642,20 @@ pub(in crate::folds) type ExitMatch = (Option<(String, ValueId)>, Vec<SNode>);
 /// `if (!exitReturn) { value = res.value; <continuation> } else {
 /// v2 = res.value; return v2 }`. Returns the binding (when the
 /// completion value is used) and the continuation.
+#[cfg(test)]
 pub(in crate::folds) fn ys_match_exit(
     n: &SNode,
     exit_phi: ValueId,
     res: ValueId,
+) -> Option<ExitMatch> {
+    ys_match_exit_with_expected_cleanup(n, exit_phi, res, &[])
+}
+
+fn ys_match_exit_with_expected_cleanup(
+    n: &SNode,
+    exit_phi: ValueId,
+    res: ValueId,
+    expected_cleanup: &[SNode],
 ) -> Option<ExitMatch> {
     let SNode::If {
         cond,
@@ -1410,9 +3669,10 @@ pub(in crate::folds) fn ys_match_exit(
     if t != exit_phi || positive {
         return None;
     }
-    // Normal arm: first run starts with the completion-value load
-    // (a Declare when used, a dead Expr load when unused).
-    let tsig = ys_sig(then);
+    let tsig: Vec<&SNode> = ys_sig(then)
+        .into_iter()
+        .filter(|sn| !is_non_marker_honest(sn))
+        .collect();
     let [SNode::Stmts(first), rest @ ..] = tsig.as_slice() else {
         return None;
     };
@@ -1436,30 +3696,76 @@ pub(in crate::folds) fn ys_match_exit(
         continuation.push(SNode::Stmts(first_rest.to_vec()));
     }
     continuation.extend(rest.iter().map(|n| (*n).clone()));
-    // Return arm: `v2 = res.value; return v2` (+ dead plumbing assigns / SetGeneratorState).
-    let rsig = ys_sig(otherwise);
-    let [SNode::Stmts(rrun)] = rsig.as_slice() else {
-        return None;
-    };
-    let rrun_sig: Vec<&Leaf> = rrun.iter().filter(|l| !ys_skip_plumbing_leaf(l)).collect();
-    let [
-        Leaf::Raw(Stmt::Declare {
-            value: v2load,
-            value_id: v2,
-            ..
-        }),
-        Leaf::Raw(Stmt::Return(Some(ret_e))),
-        tail @ ..,
-    ] = rrun_sig.as_slice()
-    else {
-        return None;
-    };
-    if ys_prop(v2load, "value") != Some(res) || temp_value(ret_e) != Some(*v2) {
-        return None;
+
+    if expected_cleanup.is_empty() {
+        let rsig: Vec<&SNode> = ys_sig(otherwise)
+            .into_iter()
+            .filter(|sn| !is_non_marker_honest(sn))
+            .collect();
+        let [SNode::Stmts(rrun)] = rsig.as_slice() else {
+            return None;
+        };
+        let rrun_sig: Vec<&Leaf> = rrun.iter().filter(|l| !ys_skip_plumbing_leaf(l)).collect();
+        match rrun_sig.as_slice() {
+            [
+                Leaf::Raw(Stmt::Declare {
+                    value: v2load,
+                    value_id: v2,
+                    ..
+                }),
+                Leaf::Raw(Stmt::Return(Some(ret_e))),
+                tail @ ..,
+            ] => {
+                if ys_prop(v2load, "value") != Some(res) || temp_value(ret_e) != Some(*v2) {
+                    return None;
+                }
+                if !tail
+                    .iter()
+                    .all(|l| matches!(l, Leaf::Raw(Stmt::PhiAssign { .. } | Stmt::Unreachable)))
+                {
+                    return None;
+                }
+            }
+            [Leaf::Raw(Stmt::Return(Some(ret_e))), tail @ ..] => {
+                if ys_prop(ret_e, "value") != Some(res) {
+                    return None;
+                }
+                if !tail
+                    .iter()
+                    .all(|l| matches!(l, Leaf::Raw(Stmt::PhiAssign { .. } | Stmt::Unreachable)))
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        return Some((bind, continuation));
     }
-    if !tail
+
+    let owned_oth: Vec<SNode> = otherwise
         .iter()
-        .all(|l| matches!(l, Leaf::Raw(Stmt::PhiAssign { .. })))
+        .filter(|sn| !ys_is_exc_run(sn) && !is_non_marker_honest(sn))
+        .cloned()
+        .collect();
+    let (ret_e, mut exit_cleanup) = ys_split_trailing_return_with_cleanup(&owned_oth)?;
+    if ys_prop(&ret_e, "value") != Some(res) {
+        let v2_id = temp_value(&ret_e)?;
+        let Some(SNode::Stmts(first_c)) = exit_cleanup.first_mut() else {
+            return None;
+        };
+        let d_pos = first_c.iter().position(|l| !ys_skip_plumbing_leaf(l))?;
+        let (_, decl_id, decl_val) = ys_declare_of(&first_c[d_pos])?;
+        if decl_id != v2_id || ys_prop(decl_val, "value") != Some(res) {
+            return None;
+        }
+        first_c.drain(..=d_pos);
+        if first_c.is_empty() {
+            exit_cleanup.remove(0);
+        }
+    }
+    if exit_cleanup.is_empty()
+        || crate::folds::control::canon_nodes_deep(&exit_cleanup)
+            != crate::folds::control::canon_nodes_deep(expected_cleanup)
     {
         return None;
     }
@@ -1524,6 +3830,13 @@ fn ys_slice_breaks_to_label(nodes: &[SNode], target: &str) -> bool {
 /// driver loop (via `Return`, `Throw`, `Unreachable`, or `Break`) without falling
 /// through to the end of `nodes` or continuing the driver loop.
 pub(in crate::folds) fn ys_continuation_exits_loop(nodes: &[SNode]) -> bool {
+    ys_continuation_exits_loop_for_label(nodes, None)
+}
+
+pub(in crate::folds) fn ys_continuation_exits_loop_for_label(
+    nodes: &[SNode],
+    driver_label: Option<&str>,
+) -> bool {
     #[derive(Clone, Copy)]
     struct Res {
         exits: bool,
@@ -1606,10 +3919,20 @@ pub(in crate::folds) fn ys_continuation_exits_loop(nodes: &[SNode]) -> bool {
                     exits: true,
                     bad_continue: false,
                 }),
-                SNode::Continue { .. } => vals.push(Res {
-                    exits: false,
-                    bad_continue: true,
-                }),
+                SNode::Continue { label } => match label.as_deref() {
+                    None => vals.push(Res {
+                        exits: false,
+                        bad_continue: true,
+                    }),
+                    Some(l) if Some(l) == driver_label => vals.push(Res {
+                        exits: false,
+                        bad_continue: true,
+                    }),
+                    Some(_) => vals.push(Res {
+                        exits: true,
+                        bad_continue: false,
+                    }),
+                },
                 SNode::If {
                     then, otherwise, ..
                 } => {
@@ -1732,7 +4055,27 @@ pub(in crate::folds) fn ys_match_setup(
     async_: bool,
     uses: &BTreeMap<ValueId, usize>,
 ) -> Option<(Expr, ValueId, ValueId, Vec<Leaf>)> {
-    ys_match_setup_with_flag(n, async_, uses, None)
+    ys_match_setup_with_flag(n, async_, uses, None, &BTreeMap::new())
+}
+
+fn ys_declare_or_hoisted_phi_of<'a>(
+    l: &'a Leaf,
+    hoisted_phis: &BTreeMap<String, ValueId>,
+) -> Option<(&'a str, ValueId, &'a Expr)> {
+    if let Some(d) = ys_declare_of(l) {
+        return Some(d);
+    }
+    if let Leaf::Raw(Stmt::PhiAssign {
+        target,
+        value,
+        exceptional: false,
+        ..
+    }) = l
+        && let Some(&vid) = hoisted_phis.get(target)
+    {
+        return Some((target.as_str(), vid, value));
+    }
+    None
 }
 
 pub(in crate::folds) fn ys_match_setup_with_flag(
@@ -1740,31 +4083,47 @@ pub(in crate::folds) fn ys_match_setup_with_flag(
     async_: bool,
     uses: &BTreeMap<ValueId, usize>,
     want_flag: Option<ValueId>,
+    hoisted_phis: &BTreeMap<String, ValueId>,
 ) -> Option<(Expr, ValueId, ValueId, Vec<Leaf>)> {
     let SNode::Stmts(run) = n else {
         return None;
     };
-    let mut sig_indices: Vec<usize> = run
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| !ys_skip_plumbing_leaf(l))
-        .map(|(idx, _)| idx)
-        .collect();
+    ys_match_setup_leaves(run, async_, uses, want_flag, hoisted_phis)
+}
+
+fn ys_match_setup_leaves(
+    run: &[Leaf],
+    async_: bool,
+    uses: &BTreeMap<ValueId, usize>,
+    want_flag: Option<ValueId>,
+    hoisted_phis: &BTreeMap<String, ValueId>,
+) -> Option<(Expr, ValueId, ValueId, Vec<Leaf>)> {
+    let need = 2 + usize::from(want_flag.is_some());
+    let mut rev_sig: Vec<usize> = Vec::with_capacity(need);
+    for (idx, l) in run.iter().enumerate().rev() {
+        if !ys_skip_plumbing_leaf(l) {
+            rev_sig.push(idx);
+            if rev_sig.len() == need {
+                break;
+            }
+        }
+    }
+    if rev_sig.len() < need {
+        return None;
+    }
+    let mut pos = 0usize;
     if let Some(fid) = want_flag {
-        let flag_idx = *sig_indices.last()?;
-        let (_, decl_id, decl_val) = ys_declare_of(&run[flag_idx])?;
+        let flag_idx = rev_sig[0];
+        let (_, decl_id, decl_val) = ys_declare_or_hoisted_phi_of(&run[flag_idx], hoisted_phis)?;
         if decl_id != fid || !matches!(decl_val, Expr::Lit(Lit::Bool(false))) {
             return None;
         }
-        sig_indices.pop();
+        pos = 1;
     }
-    if sig_indices.len() < 2 {
-        return None;
-    }
-    let next_idx = sig_indices[sig_indices.len() - 1];
-    let iter_idx = sig_indices[sig_indices.len() - 2];
-    let (.., next_id, next_val) = ys_declare_of(&run[next_idx])?;
-    let (_, iter_id, iter_val) = ys_declare_of(&run[iter_idx])?;
+    let next_idx = rev_sig[pos];
+    let iter_idx = rev_sig[pos + 1];
+    let (.., next_id, next_val) = ys_declare_or_hoisted_phi_of(&run[next_idx], hoisted_phis)?;
+    let (_, iter_id, iter_val) = ys_declare_or_hoisted_phi_of(&run[iter_idx], hoisted_phis)?;
     let Expr::Iter { op, obj, .. } = iter_val else {
         return None;
     };
@@ -1814,15 +4173,40 @@ pub(in crate::folds) fn ys_match_setup_with_flag(
 /// The phi-init run: all phi assigns; the non-exceptional ones go to
 /// one block and must set mode ← NEXT(2.0) and received ← undefined,
 /// plus any loop-header phis still present for flag / iter / genobj / next.
+#[cfg(test)]
 pub(in crate::folds) fn ys_match_init(
     n: &SNode,
     lp: &YsLoop,
     iter: ValueId,
     next: ValueId,
 ) -> Option<()> {
+    let empty_env = BTreeMap::new();
+    let mut dummy = BTreeSet::new();
+    ys_match_init_env(n, lp, iter, next, &empty_env, &mut dummy)
+}
+
+pub(in crate::folds) fn ys_match_init_env(
+    n: &SNode,
+    lp: &YsLoop,
+    iter: ValueId,
+    next: ValueId,
+    const_env: &BTreeMap<ValueId, f64>,
+    consumed: &mut BTreeSet<ValueId>,
+) -> Option<()> {
     let SNode::Stmts(run) = n else {
         return None;
     };
+    ys_match_init_leaves(run, lp, iter, next, const_env, consumed)
+}
+
+fn ys_match_init_leaves(
+    run: &[Leaf],
+    lp: &YsLoop,
+    iter: ValueId,
+    next: ValueId,
+    const_env: &BTreeMap<ValueId, f64>,
+    consumed: &mut BTreeSet<ValueId>,
+) -> Option<()> {
     if run.is_empty() {
         return None;
     }
@@ -1833,7 +4217,11 @@ pub(in crate::folds) fn ys_match_init(
     let mut saw_it = false;
     let mut saw_g = false;
     let mut saw_next = 0usize;
+    let mut spec = BTreeSet::new();
     for l in run {
+        if matches!(l, Leaf::Raw(Stmt::Elided { op, .. }) if *op == "SetGeneratorState") {
+            continue;
+        }
         let Leaf::Raw(Stmt::PhiAssign {
             target,
             value,
@@ -1844,6 +4232,9 @@ pub(in crate::folds) fn ys_match_init(
             return None;
         };
         if *exceptional {
+            if !ys_is_pure_exc_value(value) {
+                return None;
+            }
             continue;
         }
         if let Some(prev) = to {
@@ -1854,7 +4245,7 @@ pub(in crate::folds) fn ys_match_init(
             to = Some(*t);
         }
         if *target == lp.rt.1 {
-            if !matches!(value, Expr::Lit(Lit::Number(b)) if f64::from_bits(*b) == 2.0) {
+            if ys_resolve_num_expr(value, const_env, &mut spec) != Some(2.0) {
                 return None;
             }
             saw_rt = true;
@@ -1889,7 +4280,77 @@ pub(in crate::folds) fn ys_match_init(
     };
     let g_ok = if lp.g_in_phis { saw_g } else { true };
     let next_ok = saw_next == 1 || (saw_next == 0 && lp.next_method_val == Some(next));
-    (saw_rt && saw_rv && flag_ok && it_ok && g_ok && next_ok).then_some(())
+    if saw_rt && saw_rv && flag_ok && it_ok && g_ok && next_ok {
+        consumed.extend(spec);
+        Some(())
+    } else {
+        None
+    }
+}
+
+/// Match a single `SNode::Stmts` run `[prefix..., setup_decls..., trailing_init_phi_assigns...]`
+/// in `O(|trailing_phis|)` without `Vec<Leaf>` slice cloning (#147).
+fn ys_match_combined_setup_init(
+    n: &SNode,
+    lp: &YsLoop,
+    async_: bool,
+    uses: &BTreeMap<ValueId, usize>,
+    const_env: &BTreeMap<ValueId, f64>,
+    hoisted_phis: &BTreeMap<String, ValueId>,
+    consumed: &mut BTreeSet<ValueId>,
+) -> Option<(Expr, ValueId, ValueId, Vec<Leaf>)> {
+    let SNode::Stmts(run) = n else {
+        return None;
+    };
+    let want_flag = (!lp.flag_in_phis).then_some(lp.flag.0);
+    let mut min_split = run.len();
+    while min_split > 0 {
+        match &run[min_split - 1] {
+            Leaf::Raw(Stmt::PhiAssign { .. }) => min_split -= 1,
+            Leaf::Raw(Stmt::Elided { op, .. }) if *op == "SetGeneratorState" => min_split -= 1,
+            _ => break,
+        }
+    }
+    if min_split == run.len() {
+        return None;
+    }
+    // `setup` ends right at `min_split` (when `iter`/`next`/`flag` are `Declare`s)
+    // or includes at most 3 hoisted non-exceptional `PhiAssign` setup leaves (`iter`,
+    // `next`, and optional `want_flag`) starting at `min_split`.
+    let max_hoisted_setup = 2 + usize::from(want_flag.is_some());
+    let mut cands = Vec::with_capacity(max_hoisted_setup + 1);
+    if min_split >= 1 && min_split < run.len() {
+        cands.push(min_split);
+    }
+    let mut non_exc_seen = 0usize;
+    for (offset, l) in run[min_split..].iter().enumerate() {
+        if let Leaf::Raw(Stmt::PhiAssign {
+            exceptional: false, ..
+        }) = l
+        {
+            non_exc_seen += 1;
+            let split_at = min_split + offset + 1;
+            if split_at >= 1 && split_at < run.len() {
+                cands.push(split_at);
+            }
+            if non_exc_seen >= max_hoisted_setup {
+                break;
+            }
+        }
+    }
+    for split_at in cands.into_iter().rev() {
+        let Some((delegate, iter, next, prefix)) =
+            ys_match_setup_leaves(&run[..split_at], async_, uses, want_flag, hoisted_phis)
+        else {
+            continue;
+        };
+        let mut spec = BTreeSet::new();
+        if ys_match_init_leaves(&run[split_at..], lp, iter, next, const_env, &mut spec).is_some() {
+            consumed.extend(spec);
+            return Some((delegate, iter, next, prefix));
+        }
+    }
+    None
 }
 
 // ── apply ──────────────────────────────────────────────────────────
@@ -1912,86 +4373,137 @@ pub(in crate::folds) fn ys_stmt(lp: &YsLoop, delegate: Expr) -> SNode {
     SNode::Stmts(vec![leaf])
 }
 
-/// Arrangement A: bare siblings `[…, setup, Honest*, init, Honest*, While, exit?]`.
-pub(in crate::folds) fn ys_apply_bare(
+/// Arrangement A: bare siblings `[…, setup, Honest*, init, Honest*, While, exit?]`
+/// OR combined `[…, setup+init, Honest*, While, exit?]`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "bare yield-star applier threads sequence index, async mode, use counts, const_env, hoisted_phis, stats, and metadata"
+)]
+fn ys_apply_bare_env(
     nodes: &mut Vec<SNode>,
     i: usize,
     async_: bool,
     uses: &BTreeMap<ValueId, usize>,
+    const_env: &BTreeMap<ValueId, f64>,
+    hoisted_phis: &BTreeMap<String, ValueId>,
+    anc_catches: &[Vec<crate::structure::CatchClause>],
+    consumed_consts: &mut BTreeSet<ValueId>,
     stats: &mut FoldStats,
-) -> bool {
-    let Some(mut lp) = ys_match_loop(&nodes[i], async_) else {
+    meta: &mut CoroFoldMeta,
+) -> Option<usize> {
+    let Some(mut lp) = ys_match_loop_env(&nodes[i], async_, const_env, hoisted_phis, anc_catches)
+    else {
         ys_trace("loop");
-        return false;
+        return None;
     };
     let prev_sig_idx = |from: usize| -> Option<usize> {
         let mut j = from;
         while j > 0 {
             j -= 1;
-            if !matches!(&nodes[j], SNode::Honest(_)) && !ys_is_exc_run(&nodes[j]) {
+            if !is_non_marker_honest(&nodes[j]) && !ys_is_exc_run(&nodes[j]) {
                 return Some(j);
             }
         }
         None
     };
-    let Some(init_idx) = prev_sig_idx(i) else {
-        return false;
-    };
-    let Some(setup_idx) = prev_sig_idx(init_idx) else {
-        return false;
-    };
+    let init_idx = prev_sig_idx(i)?;
     let want_flag = (!lp.flag_in_phis).then_some(lp.flag.0);
-    let Some((delegate, iter, next, prefix)) =
-        ys_match_setup_with_flag(&nodes[setup_idx], async_, uses, want_flag)
-    else {
-        ys_trace("setup");
-        return false;
+    let mut init_consts = BTreeSet::new();
+    let matched_pre = if let Some(s_idx) = prev_sig_idx(init_idx)
+        && let Some((del, iter, next, pref)) =
+            ys_match_setup_with_flag(&nodes[s_idx], async_, uses, want_flag, hoisted_phis)
+        && ys_match_init_env(
+            &nodes[init_idx],
+            &lp,
+            iter,
+            next,
+            const_env,
+            &mut init_consts,
+        )
+        .is_some()
+    {
+        Some((s_idx, iter, del, pref))
+    } else if let Some((del, iter, _next, pref)) = ys_match_combined_setup_init(
+        &nodes[init_idx],
+        &lp,
+        async_,
+        uses,
+        const_env,
+        hoisted_phis,
+        &mut init_consts,
+    ) {
+        Some((init_idx, iter, del, pref))
+    } else {
+        None
     };
-    if ys_match_init(&nodes[init_idx], &lp, iter, next).is_none() {
-        ys_trace("init");
-        return false;
-    }
-    let kept_honest: Vec<SNode> = nodes[setup_idx + 1..i]
+    let Some((start_idx, iter_vid, delegate, prefix)) = matched_pre else {
+        ys_trace("setup/init");
+        return None;
+    };
+    let kept_honest: Vec<SNode> = nodes[start_idx + 1..i]
         .iter()
-        .filter(|n| matches!(n, SNode::Honest(_)))
+        .filter(|n| is_non_marker_honest(n))
         .cloned()
         .collect();
-    if !async_ && !lp.in_loop_exit {
-        // The sync completion dispatch must be the next sibling.
-        let Some(res) = ys_sync_res(&nodes[i]) else {
-            return false;
-        };
-        let Some((bind, continuation)) = nodes
-            .get(i + 1)
-            .and_then(|n| ys_match_exit(n, lp.exit_phi.0, res))
-        else {
-            return false;
-        };
+    let total_loop_yields = ys_count_yield_exprs_in_node(&nodes[i]);
+    let next_i = if !async_ && !lp.in_loop_exit {
+        let res = ys_sync_res(&nodes[i])?;
+        let (bind, continuation) = nodes.get(i + 1).and_then(|n| {
+            ys_match_exit_with_expected_cleanup(n, lp.exit_phi.0, res, &lp.ret_cleanup)
+        })?;
         lp.bind = bind;
         lp.continuation = continuation;
+        let prov_marker = meta.register_ys_prov(YieldStarProvMode::FromIter {
+            iter_val: Some(iter_vid),
+            internal_yields: total_loop_yields,
+        });
         let mut new: Vec<SNode> = Vec::new();
         if !prefix.is_empty() {
             new.push(SNode::Stmts(prefix));
         }
         new.extend(kept_honest);
+        if !lp.ret_cleanup.is_empty() {
+            new.push(meta.register_ys_cleanup(std::mem::take(&mut lp.ret_cleanup)));
+        }
+        new.push(prov_marker);
         new.push(ys_stmt(&lp, delegate));
+        let cursor_past_ys = start_idx + new.len();
         new.extend(lp.continuation);
-        nodes.splice(setup_idx..i + 2, new);
+        nodes.splice(start_idx..i + 2, new);
+        cursor_past_ys
     } else {
+        let cont_yields: usize = lp
+            .continuation
+            .iter()
+            .map(ys_count_yield_exprs_in_node)
+            .sum();
+        let internal_yields = total_loop_yields.saturating_sub(cont_yields);
+        let prov_marker = meta.register_ys_prov(YieldStarProvMode::FromIter {
+            iter_val: Some(iter_vid),
+            internal_yields,
+        });
         let mut new: Vec<SNode> = Vec::new();
         if !prefix.is_empty() {
             new.push(SNode::Stmts(prefix));
         }
         new.extend(kept_honest);
+        if !lp.ret_cleanup.is_empty() {
+            new.push(meta.register_ys_cleanup(std::mem::take(&mut lp.ret_cleanup)));
+        }
+        new.push(prov_marker);
         new.push(ys_stmt(&lp, delegate));
+        let cursor_past_ys = start_idx + new.len();
         new.extend(lp.continuation);
-        nodes.splice(setup_idx..i + 1, new);
-    }
+        nodes.splice(start_idx..i + 1, new);
+        cursor_past_ys
+    };
+    consumed_consts.extend(lp.consumed_consts);
+    consumed_consts.extend(init_consts);
     stats.yield_star_sites += 1;
     if lp.bind.is_some() {
         stats.yield_star_bound += 1;
     }
-    true
+    Some(next_i)
 }
 
 /// The sync loop's call-result temp (re-derived for the exit match).
@@ -2016,19 +4528,35 @@ pub(in crate::folds) fn ys_sync_res(w: &SNode) -> Option<ValueId> {
     None
 }
 
-/// Descend iteratively through nested single-child `Try` wrappers to the
-/// innermost body sequence.
+/// Descend iteratively through nested single-child `Try` wrappers (ignoring
+/// diagnostic `SNode::Honest` notes) to the innermost body sequence.
 pub(in crate::folds) fn ys_innermost_body_mut(mut t: &mut SNode) -> &mut Vec<SNode> {
     loop {
-        let has_single_try = matches!(
-            t,
-            SNode::Try { body, .. } if body.len() == 1 && matches!(body[0], SNode::Try { .. })
-        );
-        if has_single_try {
+        let sole_try_idx = match t {
+            SNode::Try {
+                body,
+                finally: None,
+                ..
+            } => {
+                let mut found = None;
+                let mut count = 0usize;
+                for (idx, n) in body.iter().enumerate() {
+                    if !is_non_marker_honest(n) {
+                        count += 1;
+                        if matches!(n, SNode::Try { finally: None, .. }) {
+                            found = Some(idx);
+                        }
+                    }
+                }
+                if count == 1 { found } else { None }
+            }
+            _ => None,
+        };
+        if let Some(idx) = sole_try_idx {
             let SNode::Try { body, .. } = t else {
                 unreachable!()
             };
-            t = &mut body[0];
+            t = &mut body[idx];
         } else {
             let SNode::Try { body, .. } = t else {
                 unreachable!()
@@ -2040,19 +4568,36 @@ pub(in crate::folds) fn ys_innermost_body_mut(mut t: &mut SNode) -> &mut Vec<SNo
 
 pub(in crate::folds) fn ys_innermost_body(mut t: &SNode) -> Option<&Vec<SNode>> {
     loop {
-        let SNode::Try { body, .. } = t else {
+        let SNode::Try {
+            body,
+            finally: None,
+            ..
+        } = t
+        else {
             return None;
         };
-        if body.len() == 1 && matches!(body[0], SNode::Try { .. }) {
-            t = &body[0];
+        let mut sole_try = None;
+        let mut count = 0usize;
+        for n in body {
+            if !is_non_marker_honest(n) {
+                count += 1;
+                if matches!(n, SNode::Try { finally: None, .. }) {
+                    sole_try = Some(n);
+                }
+            }
+        }
+        if count == 1
+            && let Some(inner) = sole_try
+        {
+            t = inner;
         } else {
             return Some(body);
         }
     }
 }
 
-/// Arrangement B: try fragments `[Try(setup+init), Try(While),
-/// Try(exit)]` (the structurer's non-contiguous-region split).
+/// Arrangement B: try fragments `[Try(setup+init), Try(While), Try(exit)?]`.
+#[cfg(test)]
 pub(in crate::folds) fn ys_apply_fragments(
     nodes: &mut [SNode],
     i: usize,
@@ -2060,116 +4605,390 @@ pub(in crate::folds) fn ys_apply_fragments(
     uses: &BTreeMap<ValueId, usize>,
     stats: &mut FoldStats,
 ) -> bool {
-    // The While sits at the end of nodes[i]'s innermost try body
-    // (after Honest noise).
-    let loop_body = ys_innermost_body(&nodes[i]).cloned();
-    let Some(loop_body) = loop_body else {
+    let const_env = BTreeMap::new();
+    let hoisted_phis = BTreeMap::new();
+    let mut consumed = BTreeSet::new();
+    let mut meta = CoroFoldMeta::default();
+    ys_apply_fragments_env(
+        nodes,
+        i,
+        async_,
+        uses,
+        &const_env,
+        &hoisted_phis,
+        &[],
+        &mut consumed,
+        stats,
+        &mut meta,
+    )
+    .is_some()
+}
+
+/// Fast zero-allocation pre-filter confirming `while_node` has the coroutine
+/// `yield*` header shape and contains `GeneratorDriver` or `Yield` before
+/// canonicalizing enclosing `Try` handler chains (#147).
+fn ys_while_has_coro_driver_quick(while_node: &SNode) -> bool {
+    let SNode::While {
+        cond: None, body, ..
+    } = while_node
+    else {
         return false;
     };
-    let lsig = ys_sig(&loop_body);
-    let Some(SNode::While { .. }) = lsig.last() else {
+    let mut sig_it = body.iter().filter(|n| !ys_is_exc_run(n));
+    let Some(SNode::Stmts(hdr)) = sig_it.next() else {
         return false;
     };
-    let Some(mut lp) = ys_match_loop(lsig[lsig.len() - 1], async_) else {
-        ys_trace("frag:loop");
+    let Some(SNode::If { .. }) = sig_it.next() else {
         return false;
     };
-    // nodes[i-1]: the setup+init fragment (tail of its innermost body).
-    if i == 0 {
+    if sig_it.next().is_none() || sig_it.next().is_none() {
         return false;
     }
-    let Some(setup_body) = ys_innermost_body(&nodes[i - 1]).cloned() else {
-        ys_trace("frag:setup-body");
+    let Some(last_hdr) = hdr.iter().rev().find(|l| !ys_skip_plumbing_leaf(l)) else {
         return false;
     };
-    let ssig = ys_sig(&setup_body);
-    if ssig.len() < 2 {
+    if !matches!(
+        last_hdr,
+        Leaf::Raw(Stmt::Declare {
+            value: Expr::Lit(Lit::Bool(false)),
+            ..
+        })
+    ) {
         return false;
+    }
+    let expr_has_coro = |root: &Expr| -> bool {
+        let mut estack = vec![root];
+        while let Some(e) = estack.pop() {
+            if matches!(e, Expr::GeneratorDriver { .. } | Expr::Yield { .. }) {
+                return true;
+            }
+            estack.extend(expr_children(e));
+        }
+        false
+    };
+    let mut stack: Vec<&[SNode]> = vec![body];
+    while let Some(seq) = stack.pop() {
+        for n in seq {
+            match n {
+                SNode::Stmts(ls) => {
+                    if ls
+                        .iter()
+                        .any(|l| leaf_exprs(l).into_iter().any(expr_has_coro))
+                    {
+                        return true;
+                    }
+                }
+                SNode::If {
+                    cond,
+                    then,
+                    otherwise,
+                } => {
+                    if expr_has_coro(cond) {
+                        return true;
+                    }
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::While { cond, body: b, .. } => {
+                    if cond.as_ref().is_some_and(expr_has_coro) {
+                        return true;
+                    }
+                    stack.push(b);
+                }
+                SNode::DoWhile { body: b, cond, .. } => {
+                    if expr_has_coro(cond) {
+                        return true;
+                    }
+                    stack.push(b);
+                }
+                SNode::Block(b)
+                | SNode::Labeled { body: b, .. }
+                | SNode::ForOf { body: b, .. }
+                | SNode::ForIn { body: b, .. } => stack.push(b),
+                SNode::Try {
+                    body: b,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(f) = finally {
+                        stack.push(f);
+                    }
+                    for c in catches.iter().rev() {
+                        stack.push(&c.body);
+                    }
+                    stack.push(b);
+                }
+                SNode::Switch { disc, cases } => {
+                    if expr_has_coro(disc) {
+                        return true;
+                    }
+                    for c in cases.iter().rev() {
+                        if c.tests.iter().any(expr_has_coro) {
+                            return true;
+                        }
+                        stack.push(&c.body);
+                    }
+                }
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
+    }
+    false
+}
+
+/// Collect the ordered chain of non-empty canonical `CatchClause` handlers along
+/// the nested single-child `SNode::Try { finally: None, .. }` spine of `t` (#147).
+fn ys_enclosing_try_catches_chain(
+    mut t: &SNode,
+) -> Option<Vec<Vec<crate::structure::CatchClause>>> {
+    let mut chain = Vec::new();
+    loop {
+        let SNode::Try {
+            body,
+            catches,
+            finally: None,
+            ..
+        } = t
+        else {
+            return None;
+        };
+        if !catches.is_empty() {
+            chain.push(crate::folds::control::canon_catches_deep(catches));
+        }
+        let mut sole_try = None;
+        let mut count = 0usize;
+        for n in body {
+            if !is_non_marker_honest(n) {
+                count += 1;
+                if matches!(n, SNode::Try { finally: None, .. }) {
+                    sole_try = Some(n);
+                }
+            }
+        }
+        if count == 1
+            && let Some(inner) = sole_try
+        {
+            t = inner;
+        } else {
+            return Some(chain);
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "fragmented yield-star applier threads sequence index, async mode, use counts, const_env, hoisted_phis, stats, and metadata"
+)]
+fn ys_apply_fragments_env(
+    nodes: &mut [SNode],
+    i: usize,
+    async_: bool,
+    uses: &BTreeMap<ValueId, usize>,
+    const_env: &BTreeMap<ValueId, f64>,
+    hoisted_phis: &BTreeMap<String, ValueId>,
+    anc_catches: &[Vec<crate::structure::CatchClause>],
+    consumed_consts: &mut BTreeSet<ValueId>,
+    stats: &mut FoldStats,
+    meta: &mut CoroFoldMeta,
+) -> Option<usize> {
+    let mut prev_frag_idx = i;
+    loop {
+        if prev_frag_idx == 0 {
+            return None;
+        }
+        prev_frag_idx -= 1;
+        if !is_non_marker_honest(&nodes[prev_frag_idx]) {
+            break;
+        }
+    }
+    if !matches!(&nodes[prev_frag_idx], SNode::Try { finally: None, .. }) {
+        return None;
+    }
+    let loop_body = ys_innermost_body(&nodes[i])?;
+    let lsig = ys_sig(loop_body);
+    let Some(while_node @ SNode::While { cond: None, .. }) = lsig.last().copied() else {
+        return None;
+    };
+    if !lsig[..lsig.len() - 1]
+        .iter()
+        .all(|n| is_non_marker_honest(n))
+        || !ys_while_has_coro_driver_quick(while_node)
+    {
+        return None;
+    }
+
+    let loop_catches_chain = ys_enclosing_try_catches_chain(&nodes[i])?;
+    let mut full_enclosing_catches: Vec<Vec<crate::structure::CatchClause>> =
+        Vec::with_capacity(anc_catches.len() + loop_catches_chain.len());
+    full_enclosing_catches.extend_from_slice(anc_catches);
+    full_enclosing_catches.extend(loop_catches_chain.iter().cloned());
+    let Some(mut lp) = ys_match_loop_env(
+        while_node,
+        async_,
+        const_env,
+        hoisted_phis,
+        &full_enclosing_catches,
+    ) else {
+        ys_trace("frag:loop");
+        return None;
+    };
+    let total_loop_yields = ys_count_yield_exprs_in_node(while_node);
+
+    if ys_enclosing_try_catches_chain(&nodes[prev_frag_idx]).as_ref() != Some(&loop_catches_chain) {
+        ys_trace("frag:setup-catches-mismatch");
+        return None;
+    }
+    let Some(setup_body) = ys_innermost_body(&nodes[prev_frag_idx]) else {
+        ys_trace("frag:setup-body");
+        return None;
+    };
+    let ssig: Vec<&SNode> = setup_body
+        .iter()
+        .filter(|n| !ys_is_exc_run(n) && !is_non_marker_honest(n))
+        .collect();
+    if ssig.is_empty() {
+        return None;
     }
     let want_flag = (!lp.flag_in_phis).then_some(lp.flag.0);
-    let Some((delegate, iter, next, prefix)) =
-        ys_match_setup_with_flag(ssig[ssig.len() - 2], async_, uses, want_flag)
-    else {
-        ys_trace("frag:setup");
-        return false;
+    let mut init_consts = BTreeSet::new();
+    let matched_setup = if ssig.len() >= 2
+        && let Some((del, iter, next, pref)) =
+            ys_match_setup_with_flag(ssig[ssig.len() - 2], async_, uses, want_flag, hoisted_phis)
+        && ys_match_init_env(
+            ssig[ssig.len() - 1],
+            &lp,
+            iter,
+            next,
+            const_env,
+            &mut init_consts,
+        )
+        .is_some()
+    {
+        Some((true, iter, del, pref))
+    } else if let Some((del, iter, _next, pref)) = ys_match_combined_setup_init(
+        ssig[ssig.len() - 1],
+        &lp,
+        async_,
+        uses,
+        const_env,
+        hoisted_phis,
+        &mut init_consts,
+    ) {
+        Some((false, iter, del, pref))
+    } else {
+        None
     };
-    if ys_match_init(ssig[ssig.len() - 1], &lp, iter, next).is_none() {
-        ys_trace("frag:init");
-        return false;
-    }
+    let Some((two_setup_nodes, iter_vid, delegate, prefix)) = matched_setup else {
+        ys_trace("frag:setup/init");
+        return None;
+    };
+
+    let mut next_frag_idx = i + 1;
     if !async_ && !lp.in_loop_exit {
-        // The completion dispatch is the first significant node of
-        // nodes[i+1]'s innermost body.
-        let Some(exit_body) = nodes.get(i + 1).and_then(ys_innermost_body).cloned() else {
-            return false;
-        };
-        let esig = ys_sig(&exit_body);
-        let Some(res) = ys_sync_res(lsig[lsig.len() - 1]) else {
-            return false;
-        };
-        let Some(exit_node) = esig
+        let res = ys_sync_res(while_node)?;
+        while next_frag_idx < nodes.len() && is_non_marker_honest(&nodes[next_frag_idx]) {
+            next_frag_idx += 1;
+        }
+        if nodes
+            .get(next_frag_idx)
+            .and_then(ys_enclosing_try_catches_chain)
+            .as_ref()
+            != Some(&loop_catches_chain)
+        {
+            ys_trace("frag:exit-catches-mismatch");
+            return None;
+        }
+        let exit_body = nodes.get(next_frag_idx).and_then(ys_innermost_body)?;
+        let esig: Vec<&SNode> = exit_body
             .iter()
-            .find(|n| !matches!(n, SNode::Honest(_)))
-            .copied()
-        else {
-            return false;
+            .filter(|n| !ys_is_exc_run(n) && !is_non_marker_honest(n))
+            .collect();
+        let [exit_node] = esig.as_slice() else {
+            return None;
         };
-        let Some((bind, continuation)) = ys_match_exit(exit_node, lp.exit_phi.0, res) else {
+        let Some((bind, continuation)) =
+            ys_match_exit_with_expected_cleanup(exit_node, lp.exit_phi.0, res, &lp.ret_cleanup)
+        else {
             ys_trace("frag:exit");
-            return false;
+            return None;
         };
         lp.bind = bind;
         lp.continuation = continuation;
     }
-    // ── apply ──
-    // 1. The loop fragment: replace the While with the yield* stmt (+
-    //    the continuation for in-loop completions).
+
+    let internal_yields = if async_ || lp.in_loop_exit {
+        let cont_yields: usize = lp
+            .continuation
+            .iter()
+            .map(ys_count_yield_exprs_in_node)
+            .sum();
+        total_loop_yields.saturating_sub(cont_yields)
+    } else {
+        total_loop_yields
+    };
+
     {
         let body = ys_innermost_body_mut(&mut nodes[i]);
         let pos = body
             .iter()
-            .rposition(|n| matches!(n, SNode::While { .. }))
-            .expect("the matched While");
-        let mut new = vec![ys_stmt(&lp, delegate.clone())];
+            .rposition(|n| matches!(n, SNode::While { .. }))?;
+        let mut new = Vec::new();
+        if !lp.ret_cleanup.is_empty() {
+            new.push(meta.register_ys_cleanup(std::mem::take(&mut lp.ret_cleanup)));
+        }
+        new.push(meta.register_ys_prov(YieldStarProvMode::FromIter {
+            iter_val: Some(iter_vid),
+            internal_yields,
+        }));
+        new.push(ys_stmt(&lp, delegate));
         if async_ || lp.in_loop_exit {
-            new.extend(lp.continuation.clone());
+            new.extend(std::mem::take(&mut lp.continuation));
         }
         body.splice(pos..pos + 1, new);
     }
-    // 2. The setup fragment: drop the init run; replace the setup run
-    //    with its prefix (or drop it when empty).
     {
-        let body = ys_innermost_body_mut(&mut nodes[i - 1]);
+        let body = ys_innermost_body_mut(&mut nodes[prev_frag_idx]);
         let sig_positions: Vec<usize> = body
             .iter()
             .enumerate()
-            .filter(|(_, n)| !ys_is_exc_run(n))
+            .filter(|(_, n)| !ys_is_exc_run(n) && !is_non_marker_honest(n))
             .map(|(p, _)| p)
             .collect();
-        let (setup_pos, init_pos) = (
-            sig_positions[sig_positions.len() - 2],
-            sig_positions[sig_positions.len() - 1],
-        );
-        body.remove(init_pos);
-        if prefix.is_empty() {
-            body.remove(setup_pos);
+        if two_setup_nodes {
+            let (setup_pos, init_pos) = (
+                sig_positions[sig_positions.len() - 2],
+                sig_positions[sig_positions.len() - 1],
+            );
+            body.remove(init_pos);
+            if prefix.is_empty() {
+                body.remove(setup_pos);
+            } else {
+                body[setup_pos] = SNode::Stmts(prefix);
+            }
         } else {
-            body[setup_pos] = SNode::Stmts(prefix);
+            let combined_pos = sig_positions[sig_positions.len() - 1];
+            if prefix.is_empty() {
+                body.remove(combined_pos);
+            } else {
+                body[combined_pos] = SNode::Stmts(prefix);
+            }
         }
     }
-    // 3. The completion fragment (legacy sync): replace the exit-If with its
-    //    continuation.
     if !async_ && !lp.in_loop_exit {
-        let body = ys_innermost_body_mut(&mut nodes[i + 1]);
-        let pos = body
+        let body = ys_innermost_body_mut(&mut nodes[next_frag_idx]);
+        if let Some(pos) = body
             .iter()
-            .position(|n| !ys_is_exc_run(n) && !matches!(n, SNode::Honest(_)))
-            .expect("the matched exit-If");
-        body.splice(pos..pos + 1, lp.continuation);
+            .position(|n| !ys_is_exc_run(n) && !is_non_marker_honest(n))
+        {
+            body.splice(pos..pos + 1, lp.continuation);
+        }
     }
+    consumed_consts.extend(lp.consumed_consts);
+    consumed_consts.extend(init_consts);
     stats.yield_star_sites += 1;
     if lp.bind.is_some() {
         stats.yield_star_bound += 1;
     }
-    true
+    Some(i + 1)
 }

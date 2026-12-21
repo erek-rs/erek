@@ -462,6 +462,125 @@ fn a07_async_generator_kind_bails() {
     );
 }
 
+/// Wild OHOS 5.1–7.0 `es2abc` shape (`#147` Part 1):
+/// two arms jump to a shared join block containing `await p2;` +
+/// `if (GetResumeMode(funcobj) != 1.0) { return ...; }` + sibling `throw r;`
+/// so Stage-B tail-duplicates the `await` block across both arms (`decls == uses == 2`)
+/// and places the `throw r;` arm as a sibling after the abrupt `then` arm.
+#[test]
+fn a08_tail_duplicated_neq_abrupt_then_sibling_throw_folds() {
+    let mut m = mk_module();
+    let (f, entry, mut sc) = begin_async(&mut m, "wildAsync");
+    let _this = add_param(&mut m, f);
+    let p1 = add_param(&mut m, f);
+    let p2 = add_param(&mut m, f);
+
+    let arm_a = add_block(&mut m, f);
+    let arm_b = add_block(&mut m, f);
+    let join_await = add_block(&mut m, f);
+    let cont_ret = add_block(&mut m, f);
+    let throw_b = add_block(&mut m, f);
+    sc.protected
+        .extend([arm_a, arm_b, join_await, cont_ret, throw_b]);
+
+    let c = emit(
+        &mut m,
+        entry,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: p1,
+        },
+    );
+    emit_void(
+        &mut m,
+        entry,
+        Op::CondBranch {
+            cond: c,
+            true_dest: arm_a,
+            false_dest: arm_b,
+        },
+    );
+    link(&mut m, entry, arm_a);
+    link(&mut m, entry, arm_b);
+
+    let _ = emit(
+        &mut m,
+        arm_a,
+        Op::Call {
+            kind: erek_ir::op::CallKind::Dynamic,
+            callee: p2,
+            this: None,
+            args: vec![],
+        },
+    );
+    emit_void(&mut m, arm_a, Op::Branch { dest: join_await });
+    link(&mut m, arm_a, join_await);
+
+    emit_void(&mut m, arm_b, Op::Branch { dest: join_await });
+    link(&mut m, arm_b, join_await);
+
+    // Join block: `await p2` with unread resume (`0` user uses) and `mode != 1.0`:
+    let (resume, mode) = await_point(&mut m, join_await, &sc, p2);
+    let one = load_number(&mut m, join_await, 1.0);
+    let neq = emit(
+        &mut m,
+        join_await,
+        Op::Compare {
+            op: CmpOp::NotEq,
+            lhs: mode,
+            rhs: one,
+        },
+    );
+    let cond = emit(
+        &mut m,
+        join_await,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: neq,
+        },
+    );
+    emit_void(
+        &mut m,
+        join_await,
+        Op::CondBranch {
+            cond,
+            true_dest: cont_ret,
+            false_dest: throw_b,
+        },
+    );
+    link(&mut m, join_await, cont_ret);
+    link(&mut m, join_await, throw_b);
+
+    let done_val = load_number(&mut m, cont_ret, 7.0);
+    let res = emit(
+        &mut m,
+        cont_ret,
+        Op::AsyncResolve {
+            funcobj: sc.funcobj,
+            value: done_val,
+        },
+    );
+    emit_void(&mut m, cont_ret, Op::Return { value: Some(res) });
+
+    emit_void(&mut m, throw_b, Op::Throw { value: resume });
+    emit_void(&mut m, throw_b, Op::Unreachable);
+    finish_async(&mut m, f, &sc);
+
+    let d = decompile_module(&m, &EmitOptions::default());
+    assert!(
+        !d.text.contains("hard-fallback") && !d.text.contains("fallback AsyncFunctionEnter"),
+        "expected zero async fallbacks in:\n{}",
+        d.text
+    );
+    assert!(
+        d.stats.folds.async_machine_sites >= 1 && d.stats.folds.async_machine_bound == 0,
+        "unread await resume must downgrade to bare `await p2;`, stats={:?}\ntext:\n{}",
+        d.stats.folds,
+        d.text
+    );
+    assert!(d.text.contains("await p2;\n"), "{}", d.text);
+}
+
 /// Reviewed-expectation helper: on mismatch, print the actual text in
 /// a paste-ready form.
 fn expect(actual: &str, expected: &str) {

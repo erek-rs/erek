@@ -643,6 +643,315 @@ fn g06_async_driver_fold() {
     );
 }
 
+/// Issue `#147` Parts 2 & 3:
+/// 1. `try { yield p1; } finally { p2(); }` in a generator where `es2abc`
+///    inlines `p2()` into `if (mode == 0.0) { p2(); return r; }` and emits the
+///    post-try de-absorbed `err_phi != Hole` rethrow tail — `fold_finally` strips
+///    `p2()` from the early `.return()` arm and `generator_remaining_sites_fold`
+///    re-sweeps the exposed `DriverSite` and dead `CreateGenerator` temp.
+/// 2. Unused-binding `for..of` where `res.value;` is emitted as a side-effect
+///    expression (`0` temp uses) folds into `for (const _unused of p1)`.
+#[test]
+fn g10_try_yield_finally_refolds_remaining_driver_site_and_unused_for_of() {
+    let mut m = mk_module();
+    let (f, entry, mut sc) = begin_gen(&mut m, "genTryFin");
+    let p1 = add_param(&mut m, f);
+    let p2 = add_param(&mut m, f);
+    sc.protected.push(entry);
+
+    let (er, em) = entry_suspend(&mut m, entry, &sc);
+    let try_b = dispatch_inline(&mut m, f, &mut sc, entry, em, er);
+    sc.protected.push(try_b);
+
+    // Inside `try`: `yield p1`, `mode == 1.0 -> throw r`, `mode == 0.0 -> { p2(); return r; }`,
+    // normal completion -> `err_phi = Hole; jmp fin_b`.
+    let (yr, ym) = yield_point(&mut m, try_b, &sc, p1);
+    let throw_b = add_block(&mut m, f);
+    let check_ret_b = add_block(&mut m, f);
+    let ret_b = add_block(&mut m, f);
+    let norm_b = add_block(&mut m, f);
+    let catch_b = add_block(&mut m, f);
+    let fin_b = add_block(&mut m, f);
+    let rethrow_b = add_block(&mut m, f);
+    let after_b = add_block(&mut m, f);
+    sc.protected.extend([
+        throw_b,
+        check_ret_b,
+        ret_b,
+        norm_b,
+        catch_b,
+        fin_b,
+        rethrow_b,
+        after_b,
+    ]);
+
+    let one = load_number(&mut m, try_b, 1.0);
+    let eq1 = emit(
+        &mut m,
+        try_b,
+        Op::Compare {
+            op: CmpOp::Eq,
+            lhs: ym,
+            rhs: one,
+        },
+    );
+    let c1 = emit(
+        &mut m,
+        try_b,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: eq1,
+        },
+    );
+    emit_void(
+        &mut m,
+        try_b,
+        Op::CondBranch {
+            cond: c1,
+            true_dest: throw_b,
+            false_dest: check_ret_b,
+        },
+    );
+    link(&mut m, try_b, throw_b);
+    link(&mut m, try_b, check_ret_b);
+
+    emit_void(&mut m, throw_b, Op::Throw { value: yr });
+    emit_void(&mut m, throw_b, Op::Unreachable);
+
+    let zero = load_number(&mut m, check_ret_b, 0.0);
+    let eq0 = emit(
+        &mut m,
+        check_ret_b,
+        Op::Compare {
+            op: CmpOp::Eq,
+            lhs: ym,
+            rhs: zero,
+        },
+    );
+    let c0 = emit(
+        &mut m,
+        check_ret_b,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: eq0,
+        },
+    );
+    emit_void(
+        &mut m,
+        check_ret_b,
+        Op::CondBranch {
+            cond: c0,
+            true_dest: ret_b,
+            false_dest: norm_b,
+        },
+    );
+    link(&mut m, check_ret_b, ret_b);
+    link(&mut m, check_ret_b, norm_b);
+
+    let _ = emit(
+        &mut m,
+        ret_b,
+        Op::Call {
+            kind: erek_ir::op::CallKind::Dynamic,
+            callee: p2,
+            this: None,
+            args: vec![],
+        },
+    );
+    emit_void(&mut m, ret_b, Op::Return { value: Some(yr) });
+
+    let hole_norm = load_const(&mut m, norm_b, Const::Hole);
+    emit_void(&mut m, norm_b, Op::Branch { dest: fin_b });
+    link(&mut m, norm_b, fin_b);
+
+    let exc = add_exception_param(&mut m, catch_b);
+    emit_void(&mut m, catch_b, Op::Branch { dest: fin_b });
+    link(&mut m, catch_b, fin_b);
+
+    add_try(
+        &mut m,
+        f,
+        vec![try_b, throw_b, check_ret_b, ret_b, norm_b],
+        catch_b,
+        exc,
+    );
+
+    let err_phi = emit(
+        &mut m,
+        fin_b,
+        Op::Phi {
+            entries: vec![
+                erek_ir::PhiInput::new(
+                    erek_ir::Edge {
+                        from: norm_b,
+                        kind: erek_ir::EdgeKind::Normal,
+                    },
+                    hole_norm,
+                ),
+                erek_ir::PhiInput::new(
+                    erek_ir::Edge {
+                        from: catch_b,
+                        kind: erek_ir::EdgeKind::Normal,
+                    },
+                    exc,
+                ),
+            ],
+        },
+    );
+    let _ = emit(
+        &mut m,
+        fin_b,
+        Op::Call {
+            kind: erek_ir::op::CallKind::Dynamic,
+            callee: p2,
+            this: None,
+            args: vec![],
+        },
+    );
+    let hole_chk = load_const(&mut m, fin_b, Const::Hole);
+    let neq_hole = emit(
+        &mut m,
+        fin_b,
+        Op::Compare {
+            op: CmpOp::NotEq,
+            lhs: hole_chk,
+            rhs: err_phi,
+        },
+    );
+    let c_reth = emit(
+        &mut m,
+        fin_b,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: neq_hole,
+        },
+    );
+    emit_void(
+        &mut m,
+        fin_b,
+        Op::CondBranch {
+            cond: c_reth,
+            true_dest: rethrow_b,
+            false_dest: after_b,
+        },
+    );
+    link(&mut m, fin_b, rethrow_b);
+    link(&mut m, fin_b, after_b);
+
+    emit_void(&mut m, rethrow_b, Op::Throw { value: err_phi });
+    emit_void(&mut m, rethrow_b, Op::Unreachable);
+
+    let undef = load_const(&mut m, after_b, Const::Undefined);
+    emit_void(&mut m, after_b, Op::Return { value: Some(undef) });
+    finish_gen(&mut m, f, &sc);
+
+    // Function 2: `for (var _ of p1) { p2(); }` with unread `res.value`:
+    let f2 = add_func_named(&mut m, "unusedForOf");
+    let _this2 = add_param(&mut m, f2);
+    let iter_src = add_param(&mut m, f2);
+    let sink2 = add_param(&mut m, f2);
+    let b2_pre = entry_of(&m, f2);
+    let b2_hdr = add_block(&mut m, f2);
+    let b2_body = add_block(&mut m, f2);
+    let b2_exit = add_block(&mut m, f2);
+
+    let it = emit(&mut m, b2_pre, Op::GetIterator { obj: iter_src });
+    let s_next = m.sym.intern("next");
+    let s_done = m.sym.intern("done");
+    let s_val = m.sym.intern("value");
+    let next_m = emit(
+        &mut m,
+        b2_pre,
+        Op::LoadProp {
+            object: it,
+            name: s_next,
+        },
+    );
+    emit_void(&mut m, b2_pre, Op::Branch { dest: b2_hdr });
+    link(&mut m, b2_pre, b2_hdr);
+
+    let res = emit(
+        &mut m,
+        b2_hdr,
+        Op::Call {
+            kind: erek_ir::op::CallKind::Dynamic,
+            callee: next_m,
+            this: Some(it),
+            args: vec![],
+        },
+    );
+    emit_void(&mut m, b2_hdr, Op::ThrowIfNotObject { value: res });
+    let done = emit(
+        &mut m,
+        b2_hdr,
+        Op::LoadProp {
+            object: res,
+            name: s_done,
+        },
+    );
+    let done_c = emit(
+        &mut m,
+        b2_hdr,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: done,
+        },
+    );
+    emit_void(
+        &mut m,
+        b2_hdr,
+        Op::CondBranch {
+            cond: done_c,
+            true_dest: b2_exit,
+            false_dest: b2_body,
+        },
+    );
+    link(&mut m, b2_hdr, b2_exit);
+    link(&mut m, b2_hdr, b2_body);
+
+    // Unread `res.value` load (`0` uses — Stage-A emits `res.value;`):
+    let _unused_val = emit(
+        &mut m,
+        b2_body,
+        Op::LoadProp {
+            object: res,
+            name: s_val,
+        },
+    );
+    let _ = emit(
+        &mut m,
+        b2_body,
+        Op::Call {
+            kind: erek_ir::op::CallKind::Dynamic,
+            callee: sink2,
+            this: None,
+            args: vec![],
+        },
+    );
+    emit_void(&mut m, b2_body, Op::Branch { dest: b2_hdr });
+    link(&mut m, b2_body, b2_hdr);
+    emit_void(&mut m, b2_exit, Op::Return { value: None });
+
+    let d = decompile_module(&m, &EmitOptions::default());
+    assert!(
+        !d.text.contains("hard-fallback") && !d.text.contains("CreateGenerator"),
+        "expected zero generator fallbacks in:\n{}",
+        d.text
+    );
+    assert!(
+        d.text.contains("try {\n")
+            && d.text
+                .contains("    yield p1;\n  } finally {\n    p2();\n  }"),
+        "expected clean try/yield/finally in:\n{}",
+        d.text
+    );
+    assert!(
+        d.text.contains("for (const _unused of p1) {\n    p2();\n"),
+        "expected minted unused for..of binding in:\n{}",
+        d.text
+    );
+}
+
 /// Reviewed-expectation helper: on mismatch, print the actual text in
 /// a paste-ready form.
 fn expect(actual: &str, expected: &str) {

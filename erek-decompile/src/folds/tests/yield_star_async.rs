@@ -634,10 +634,13 @@ fn ys_setup_init_exit_matchers() {
     let mut bad = init.clone();
     bad.remove(4);
     assert!(ys_match_init(&run(bad), &lp, ValueId::new(200), ValueId::new(201)).is_none());
-    // An exceptional assign rides along free.
+    // A pure exceptional assign rides along free, whereas an impure RHS rejects (#147).
     let mut good = init.clone();
-    good.push(exc_assign("vx", ident("z")));
+    good.push(exc_assign("vx", tm("z", 900)));
     assert!(ys_match_init(&run(good), &lp, ValueId::new(200), ValueId::new(201)).is_some());
+    let mut bad_impure = init.clone();
+    bad_impure.push(exc_assign("vx", call0(ident("evil"))));
+    assert!(ys_match_init(&run(bad_impure), &lp, ValueId::new(200), ValueId::new(201)).is_none());
 
     // ys_match_exit.
     let res = ys_sync_res(&full[2]).expect("the res temp");
@@ -741,27 +744,38 @@ fn ys_setup_init_exit_matchers() {
 
 #[test]
 fn ys_small_matcher_tables() {
-    // ys_is_exc_run / ys_sig.
+    // ys_is_exc_run / ys_sig: pure exceptional assigns only (#147).
     let exc = || {
         run(vec![
-            exc_assign("a", ident("x")),
-            exc_assign("b", ident("y")),
+            exc_assign("a", tm("x", 901)),
+            exc_assign("b", tm("y", 902)),
         ])
     };
     assert!(ys_is_exc_run(&exc()));
+    assert!(!ys_is_exc_run(&run(vec![exc_assign(
+        "a",
+        call0(ident("evil")),
+    )])));
     assert!(!ys_is_exc_run(&run(vec![])));
     assert!(!ys_is_exc_run(&run(vec![phi_assign("a", ident("x"))])));
     assert!(!ys_is_exc_run(&SNode::Honest("h".to_string())));
     let nodes = vec![exc(), run(vec![expr_stmt(ident("a"))])];
     assert_eq!(ys_sig(&nodes).len(), 1);
-    // ys_assign_run: phi assigns to ONE block (exceptional skipped).
+    // ys_assign_run: phi assigns to ONE block (pure exceptional skipped, impure rejected).
     assert_eq!(
         ys_assign_run(&run(vec![
             phi_assign("a", ident("x")),
-            exc_assign("b", ident("y")),
+            exc_assign("b", tm("y", 902)),
             phi_assign("c", ident("z")),
         ])),
         Some(BlockId::new(7))
+    );
+    assert!(
+        ys_assign_run(&run(vec![
+            phi_assign("a", ident("x")),
+            exc_assign("b", call0(ident("evil"))),
+        ]))
+        .is_none()
     );
     assert!(ys_assign_run(&SNode::Honest("h".to_string())).is_none());
     assert!(ys_assign_run(&run(vec![])).is_none());
@@ -935,11 +949,11 @@ fn ys_small_matcher_tables() {
         )
         .is_some()
     );
-    // … with exceptional plumbing interspersed…
+    // … with pure exceptional plumbing interspersed…
     assert!(
         ys_loopback(
             &lb(vec![
-                exc_assign("x", ident("y")),
+                exc_assign("x", tm("y", 902)),
                 phi_assign("rt", tm("m", 5)),
                 phi_assign("rv", tm("r", 6)),
             ]),
@@ -1516,7 +1530,7 @@ fn round3_yield_star_polarity_in_loop_exit_and_async_gen_resolve() {
     assert!(matches!(&nodes[0], SNode::Honest(_)), "{nodes:?}");
     assert!(matches!(&nodes[2], SNode::Try { .. }), "{nodes:?}");
 
-    // 2. Sync R3-M1/R3-X1 shape: positive mode/undefined/throw polarities + 4-node in-loop exit.
+    // 2. Sync in-loop-exit shape (#147): positive mode/undefined/throw polarities + 4-node in-loop exit.
     let pos_ret = |async_: bool| {
         let mut out = vec![run(vec![
             decl("vt", 120, boolean(true)),
@@ -1627,7 +1641,7 @@ fn round3_yield_star_polarity_in_loop_exit_and_async_gen_resolve() {
     yield_star_fold(&mut frags, FunctionKind::Generator, &mut stats);
     assert_eq!((stats.yield_star_sites, stats.yield_star_bound), (1, 1));
 
-    // 3. Async R3-C2/R3-X1 shape: AsyncGeneratorResolve + SetGeneratorState + positive throw/mode.
+    // 3. Async positive-polarity shape (#147): AsyncGeneratorResolve + SetGeneratorState + positive throw/mode.
     let [asetup, ainit] = ys_setup_init(true);
     let mut async_nodes = vec![
         asetup,

@@ -772,4 +772,27 @@ impl Lit {
     }
 }
 
+/// Whether `e` is a nullish literal (`undefined`, `null`, TDZ hole, or accessor
+/// placeholder) whose `IsLooselyEqual` (`==` / `!=`) comparison never invokes
+/// `ToPrimitive` on the other operand (ECMA-262 §7.2.14).
+#[inline]
+pub(crate) fn is_nullish_lit(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Lit(Lit::Undefined | Lit::Null | Lit::Hole | Lit::AccessorPlaceholder)
+    )
+}
+
+/// Whether `e` is a primitive literal (excluding allocating/callable `Array`,
+/// `Object`, and `MethodRef` shapes) so loose comparison between two primitive
+/// literals never invokes `ToPrimitive`.
+#[inline]
+pub(crate) fn is_primitive_lit(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Lit(lit)
+            if !matches!(lit, Lit::Array(_) | Lit::Object(_) | Lit::MethodRef(_))
+    )
+}
+
 mod traits;

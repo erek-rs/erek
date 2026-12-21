@@ -280,6 +280,14 @@ pub(in crate::structure) struct Ctx<'m> {
     /// Labels in `catch_retry_scopes` actually referenced by a `continue T$k;`
     /// inside an emitted handler shim.
     pub(in crate::structure) used_catch_retry_labels: HashSet<String>,
+    /// Active enclosing loop exit scopes `(break_target, label, used)` so
+    /// handler-shim cut edges targeting an enclosing loop's immediate post-loop
+    /// continuation emit `break L$<header>;` instead of dropping the loop exit (#147).
+    pub(in crate::structure) shim_loop_scopes: Vec<ShimLoopScope>,
+    /// Saved outer `(verified_fallout, hoist_rejoins)` stacks across loop bodies
+    /// (falling out of a `catch` inside a loop body stays inside the loop and
+    /// never reaches post-loop outer fall-out blocks, `#147`).
+    pub(in crate::structure) loop_fallout_stack: Vec<(Vec<BlockId>, Vec<BlockId>)>,
     /// True when structuring a `Dialect::StaticArkTS` function (`#68`), where
     /// multiple typed `catch (e: ErrorType)` clauses have direct surface syntax.
     pub(in crate::structure) is_static_arkts: bool,
@@ -343,6 +351,8 @@ impl<'m> Ctx<'m> {
             deferred_try_catches: Vec::new(),
             catch_retry_scopes: Vec::new(),
             used_catch_retry_labels: HashSet::new(),
+            shim_loop_scopes: Vec::new(),
+            loop_fallout_stack: Vec::new(),
             is_static_arkts,
             emitted_blocks: Vec::new(),
         }
@@ -859,6 +869,13 @@ impl<'m> Ctx<'m> {
             self.used_catch_retry_labels.insert(label.clone());
             return Some(SNode::Continue { label: Some(label) });
         }
+        // 2c. Handler-shim cut edge exiting an active enclosing loop directly to
+        //     its immediate post-loop continuation (`break L$<header>;`, #147).
+        if let Some(idx) = self.shim_edge_loop_break_idx(to) {
+            self.shim_loop_scopes[idx].used = true;
+            let lbl = self.shim_loop_scopes[idx].label.clone();
+            return Some(SNode::Break { label: Some(lbl) });
+        }
         // 3. The structural classification.
         match self.f().eclass.get(&(from, to)).copied() {
             Some(EdgeClass::Break { header, labeled }) => {
@@ -1145,6 +1162,7 @@ pub(in crate::structure) enum StructTask {
         label: Option<String>,
         while_cond: Expr,
         phi_exit: Vec<Stmt>,
+        has_shim_scope: bool,
     },
     FinishDoWhile {
         latch: BlockId,
@@ -1153,9 +1171,11 @@ pub(in crate::structure) enum StructTask {
         latch_phi: Vec<Stmt>,
         while_cond: Expr,
         phi_exit: Vec<Leaf>,
+        has_shim_scope: bool,
     },
     FinishWhileTrue {
         label: Option<String>,
+        has_shim_scope: bool,
     },
     EmitHandler {
         region: usize,
@@ -1966,11 +1986,13 @@ impl<'m> Ctx<'m> {
                     label,
                     while_cond,
                     phi_exit,
+                    has_shim_scope,
                 } => {
+                    let final_label = self.pop_shim_loop_scope(label, has_shim_scope);
                     let body = ts.sinks.pop().unwrap_or_default();
                     if let Some(sink) = ts.sinks.last_mut() {
                         sink.push(SNode::While {
-                            label,
+                            label: final_label,
                             cond: Some(while_cond),
                             body,
                         });
@@ -1987,13 +2009,15 @@ impl<'m> Ctx<'m> {
                     latch_phi,
                     while_cond,
                     phi_exit,
+                    has_shim_scope,
                 } => {
+                    let final_label = self.pop_shim_loop_scope(label, has_shim_scope);
                     let mut body = ts.sinks.pop().unwrap_or_default();
                     self.emitted_blocks.push(latch);
                     self.push_main_phi(&mut body, &lp_main, &latch_phi);
                     if let Some(sink) = ts.sinks.last_mut() {
                         sink.push(SNode::DoWhile {
-                            label,
+                            label: final_label,
                             body,
                             cond: while_cond,
                         });
@@ -2003,11 +2027,15 @@ impl<'m> Ctx<'m> {
                         }
                     }
                 }
-                StructTask::FinishWhileTrue { label } => {
+                StructTask::FinishWhileTrue {
+                    label,
+                    has_shim_scope,
+                } => {
+                    let final_label = self.pop_shim_loop_scope(label, has_shim_scope);
                     let body = ts.sinks.pop().unwrap_or_default();
                     if let Some(sink) = ts.sinks.last_mut() {
                         sink.push(SNode::While {
-                            label,
+                            label: final_label,
                             cond: None,
                             body,
                         });
@@ -2066,18 +2094,54 @@ impl<'m> Ctx<'m> {
                     let mut frame = Frame::new(tree, plans);
                     frame.shim_of = Some(h);
                     frame.shim_uniq = uniq;
-                    if self.pending_wraps.is_empty()
-                        && let Some(parent) = self.frames.last()
-                    {
+                    if let Some(parent) = self.frames.last() {
                         let shim_set = if uniq {
                             self.uniq_sets.get(&h)
                         } else {
                             self.shim_sets.get(&h)
                         };
+                        // Pre-index each `pending_wraps` set against same-handler root
+                        // `TryPlan`s once (`#147`) instead of rescanning `BTreeSet`
+                        // equality per `(arm_scope, pending_wrap)` pair.
+                        let root_plans = self.frames.first().map(|rf| rf.plans.as_slice());
+                        let wrap_groups: Vec<(&BTreeSet<BlockId>, Vec<&BTreeSet<BlockId>>)> =
+                            if parent.arm_scopes.is_empty() || self.pending_wraps.is_empty() {
+                                Vec::new()
+                            } else {
+                                self.pending_wraps
+                                    .iter()
+                                    .map(|cp| {
+                                        let mut sibs = Vec::new();
+                                        if let Some(plans) = root_plans
+                                            && let Some(&probe) = cp.iter().next()
+                                            && let Some(cp_plan) = plans.iter().find(|pl| {
+                                                pl.protected.len() == cp.len()
+                                                    && pl.protected.contains(&probe)
+                                                    && &pl.protected == cp
+                                            })
+                                        {
+                                            for pl in plans {
+                                                if !std::ptr::eq(pl, cp_plan)
+                                                    && pl.handlers == cp_plan.handlers
+                                                {
+                                                    sibs.push(&pl.protected);
+                                                }
+                                            }
+                                        }
+                                        (cp, sibs)
+                                    })
+                                    .collect()
+                            };
                         for sc in &parent.arm_scopes {
-                            if shim_set.is_none_or(|set| !set.contains(&sc.entry))
-                                && !self.verified_fallout.contains(&sc.entry)
-                                && !self.hoist_rejoins.contains(&sc.entry)
+                            let force_explicit_ramsey = sc.ramsey && !sc.fallthrough_ok;
+                            let entry_protected = wrap_groups.iter().all(|(cp, sibs)| {
+                                cp.contains(&sc.entry) || sibs.iter().any(|p| p.contains(&sc.entry))
+                            });
+                            if entry_protected
+                                && shim_set.is_none_or(|set| !set.contains(&sc.entry))
+                                && (force_explicit_ramsey
+                                    || (!self.verified_fallout.contains(&sc.entry)
+                                        && !self.hoist_rejoins.contains(&sc.entry)))
                             {
                                 frame.arm_scopes.push(ArmScope {
                                     entry: sc.entry,

@@ -1312,3 +1312,3100 @@ fn v1_coro_bails_soundly_when_catch_has_user_handler_logic() {
         d.text
     );
 }
+
+#[test]
+fn hermes_legacy_generator_for_of_yield_star_try_finally_and_source_anchors() {
+    use erek_decompile::anchor::anchors_for_inst;
+    use erek_decompile::{AnchorPrecision, AnchorTarget, try_decompile_module};
+    use erek_ir::{BlockId, Edge, EdgeKind, InstId};
+
+    let phi_in = |pred: BlockId, val: ValueId| -> PhiInput {
+        PhiInput::new(
+            Edge {
+                from: pred,
+                kind: EdgeKind::Normal,
+            },
+            val,
+        )
+    };
+
+    fn last_emitted_inst(m: &Module, b: BlockId) -> InstId {
+        *m.block(b).unwrap().insts.last().unwrap()
+    }
+
+    let mut m = mk_module();
+    let f = add_hermes_func(&mut m, "legacyGen", FunctionKind::Generator);
+    let _this = add_param(&mut m, f);
+    let p_outer_src = add_param(&mut m, f);
+    let p_delegate = add_param(&mut m, f);
+    let p_fin = add_param(&mut m, f);
+    let p_tail = add_param(&mut m, f);
+
+    let s_next = m.sym.intern("next");
+    let s_done = m.sym.intern("done");
+    let s_val = m.sym.intern("value");
+    let s_ret = m.sym.intern("return");
+    let s_thr = m.sym.intern("throw");
+    let s_sym = m.sym.intern("Symbol");
+    let s_iter = m.sym.intern("iterator");
+    let s_te = m.sym.intern("TypeError");
+
+    // 1. Entry `.return()` guard:
+    let b_entry = entry_of(&m, f);
+    let b_entry_ret = add_block(&mut m, f);
+    let b_for_pre = add_block(&mut m, f);
+    let func_self = load_undef(&mut m, b_entry);
+    let genobj = emit(&mut m, b_entry, Op::CreateGenerator { func: func_self });
+    let m0 = emit(&mut m, b_entry, Op::GetResumeMode { genobj });
+    let z0 = load_number(&mut m, b_entry, 0.0);
+    let eq0 = emit(
+        &mut m,
+        b_entry,
+        Op::Compare {
+            op: CmpOp::StrictEq,
+            lhs: m0,
+            rhs: z0,
+        },
+    );
+    let c0 = emit(
+        &mut m,
+        b_entry,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: eq0,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_entry,
+        Op::CondBranch {
+            cond: c0,
+            true_dest: b_entry_ret,
+            false_dest: b_for_pre,
+        },
+    );
+    link(&mut m, b_entry, b_entry_ret);
+    link(&mut m, b_entry, b_for_pre);
+    let u_ret = load_undef(&mut m, b_entry_ret);
+    emit_void(&mut m, b_entry_ret, Op::Return { value: Some(u_ret) });
+
+    // 2. Outer Hermes `for..of` (`GetIterator` + `it_phi` + `next_it === undefined` exit):
+    let outer_it = emit(&mut m, b_for_pre, Op::GetIterator { obj: p_outer_src });
+    let inst_get_iter = last_emitted_inst(&m, b_for_pre);
+    let outer_next_m = emit(
+        &mut m,
+        b_for_pre,
+        Op::LoadProp {
+            object: outer_it,
+            name: s_next,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_for_pre,
+        Op::Branch {
+            dest: BlockId::new(3),
+        },
+    ); // placeholder replaced below
+
+    let b_for_hdr = add_block(&mut m, f);
+    // Fix branch target from `b_for_pre` -> `b_for_hdr`:
+    let pre_term = last_emitted_inst(&m, b_for_pre);
+    m.inst_mut(pre_term).unwrap().op = Op::Branch { dest: b_for_hdr };
+    link(&mut m, b_for_pre, b_for_hdr);
+
+    let b_for_done = add_block(&mut m, f);
+    let b_for_next = add_block(&mut m, f);
+    let b_for_join = add_block(&mut m, f);
+    let b_for_exit = add_block(&mut m, f);
+    let b_ys_pre = add_block(&mut m, f);
+    let b_for_catch = add_block(&mut m, f);
+
+    let it_phi = emit(
+        &mut m,
+        b_for_hdr,
+        Op::Phi {
+            entries: Vec::new(),
+        },
+    );
+    let it_phi_iid = last_emitted_inst(&m, b_for_hdr);
+    let outer_res = emit(
+        &mut m,
+        b_for_hdr,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: outer_next_m,
+            this: Some(it_phi),
+            args: Vec::new(),
+        },
+    );
+    let outer_done = emit(
+        &mut m,
+        b_for_hdr,
+        Op::LoadProp {
+            object: outer_res,
+            name: s_done,
+        },
+    );
+    let outer_dc = emit(
+        &mut m,
+        b_for_hdr,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: outer_done,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_for_hdr,
+        Op::CondBranch {
+            cond: outer_dc,
+            true_dest: b_for_done,
+            false_dest: b_for_next,
+        },
+    );
+    link(&mut m, b_for_hdr, b_for_done);
+    link(&mut m, b_for_hdr, b_for_next);
+
+    let u_done = load_undef(&mut m, b_for_done);
+    emit_void(&mut m, b_for_done, Op::Branch { dest: b_for_join });
+    link(&mut m, b_for_done, b_for_join);
+
+    let outer_elem = emit(
+        &mut m,
+        b_for_next,
+        Op::LoadProp {
+            object: outer_res,
+            name: s_val,
+        },
+    );
+    emit_void(&mut m, b_for_next, Op::Branch { dest: b_for_join });
+    link(&mut m, b_for_next, b_for_join);
+
+    let val_phi = emit(
+        &mut m,
+        b_for_join,
+        Op::Phi {
+            entries: vec![phi_in(b_for_done, u_done), phi_in(b_for_next, outer_elem)],
+        },
+    );
+    let next_it = emit(
+        &mut m,
+        b_for_join,
+        Op::Phi {
+            entries: vec![phi_in(b_for_done, u_done), phi_in(b_for_next, it_phi)],
+        },
+    );
+    let u_chk = load_undef(&mut m, b_for_join);
+    let eq_exit = emit(
+        &mut m,
+        b_for_join,
+        Op::Compare {
+            op: CmpOp::StrictEq,
+            lhs: next_it,
+            rhs: u_chk,
+        },
+    );
+    let c_exit = emit(
+        &mut m,
+        b_for_join,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: eq_exit,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_for_join,
+        Op::CondBranch {
+            cond: c_exit,
+            true_dest: b_for_exit,
+            false_dest: b_ys_pre,
+        },
+    );
+    link(&mut m, b_for_join, b_for_exit);
+    link(&mut m, b_for_join, b_ys_pre);
+
+    // 3. Inside `for..of`: read `val_phi` + Hermes `v96` `yield* p_delegate` loop:
+    let _ = emit(
+        &mut m,
+        b_ys_pre,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: p_tail,
+            this: None,
+            args: vec![val_phi],
+        },
+    );
+    let sym_g = emit(
+        &mut m,
+        b_ys_pre,
+        Op::TryGetGlobal {
+            name: s_sym,
+            default: None,
+        },
+    );
+    let sym_iter = emit(
+        &mut m,
+        b_ys_pre,
+        Op::LoadProp {
+            object: sym_g,
+            name: s_iter,
+        },
+    );
+    let del_fn = emit(
+        &mut m,
+        b_ys_pre,
+        Op::LoadPropDyn {
+            object: p_delegate,
+            key: sym_iter,
+        },
+    );
+    let del_it = emit(
+        &mut m,
+        b_ys_pre,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: del_fn,
+            this: Some(p_delegate),
+            args: Vec::new(),
+        },
+    );
+    emit_void(&mut m, b_ys_pre, Op::ThrowIfNotObject { value: del_it });
+    let del_next = emit(
+        &mut m,
+        b_ys_pre,
+        Op::LoadProp {
+            object: del_it,
+            name: s_next,
+        },
+    );
+    let u_rv0 = load_undef(&mut m, b_ys_pre);
+
+    let b_ys_hdr = add_block(&mut m, f);
+    let b_ys_done = add_block(&mut m, f);
+    let b_ys_yield = add_block(&mut m, f);
+    let b_ys_ret_hdr = add_block(&mut m, f);
+    let b_ys_next_mode = add_block(&mut m, f);
+    let b_ys_ret_lookup = add_block(&mut m, f);
+    let b_ys_ret_undef = add_block(&mut m, f);
+    let b_ys_ret_call = add_block(&mut m, f);
+    let b_ys_ret_done = add_block(&mut m, f);
+    let b_ys_ret_cont = add_block(&mut m, f);
+    let b_ys_throw_catch = add_block(&mut m, f);
+    let b_ys_throw_undef = add_block(&mut m, f);
+    let b_ys_throw_call = add_block(&mut m, f);
+    let b_ys_throw_done = add_block(&mut m, f);
+    let b_ys_throw_cont = add_block(&mut m, f);
+    let b_ys_after = add_block(&mut m, f);
+
+    emit_void(&mut m, b_ys_pre, Op::Branch { dest: b_ys_hdr });
+    link(&mut m, b_ys_pre, b_ys_hdr);
+
+    let rv_phi = emit(
+        &mut m,
+        b_ys_hdr,
+        Op::Phi {
+            entries: Vec::new(),
+        },
+    );
+    let rv_phi_iid = last_emitted_inst(&m, b_ys_hdr);
+    let ys_res = emit(
+        &mut m,
+        b_ys_hdr,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: del_next,
+            this: Some(del_it),
+            args: vec![rv_phi],
+        },
+    );
+    emit_void(&mut m, b_ys_hdr, Op::ThrowIfNotObject { value: ys_res });
+    let ys_done = emit(
+        &mut m,
+        b_ys_hdr,
+        Op::LoadProp {
+            object: ys_res,
+            name: s_done,
+        },
+    );
+    let ys_dc = emit(
+        &mut m,
+        b_ys_hdr,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: ys_done,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_ys_hdr,
+        Op::CondBranch {
+            cond: ys_dc,
+            true_dest: b_ys_done,
+            false_dest: b_ys_yield,
+        },
+    );
+    link(&mut m, b_ys_hdr, b_ys_done);
+    link(&mut m, b_ys_hdr, b_ys_yield);
+
+    let _ = load_undef(&mut m, b_ys_done);
+    emit_void(&mut m, b_ys_done, Op::Branch { dest: b_ys_after });
+    link(&mut m, b_ys_done, b_ys_after);
+
+    let y1 = emit(
+        &mut m,
+        b_ys_yield,
+        Op::SuspendGenerator {
+            genobj,
+            value: ys_res,
+        },
+    );
+    let inst_ys_y1 = last_emitted_inst(&m, b_ys_yield);
+    emit_void(&mut m, b_ys_yield, Op::Branch { dest: b_ys_ret_hdr });
+    link(&mut m, b_ys_yield, b_ys_ret_hdr);
+
+    let inner_phi = emit(
+        &mut m,
+        b_ys_ret_hdr,
+        Op::Phi {
+            entries: Vec::new(),
+        },
+    );
+    let inner_phi_iid = last_emitted_inst(&m, b_ys_ret_hdr);
+    let m_ys = emit(&mut m, b_ys_ret_hdr, Op::GetResumeMode { genobj });
+    let z_ys = load_number(&mut m, b_ys_ret_hdr, 0.0);
+    let neq_ys = emit(
+        &mut m,
+        b_ys_ret_hdr,
+        Op::Compare {
+            op: CmpOp::StrictNotEq,
+            lhs: m_ys,
+            rhs: z_ys,
+        },
+    );
+    let c_ys = emit(
+        &mut m,
+        b_ys_ret_hdr,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: neq_ys,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_ys_ret_hdr,
+        Op::CondBranch {
+            cond: c_ys,
+            true_dest: b_ys_next_mode,
+            false_dest: b_ys_ret_lookup,
+        },
+    );
+    link(&mut m, b_ys_ret_hdr, b_ys_next_mode);
+    link(&mut m, b_ys_ret_hdr, b_ys_ret_lookup);
+
+    let _ = load_undef(&mut m, b_ys_next_mode);
+    emit_void(&mut m, b_ys_next_mode, Op::Branch { dest: b_ys_hdr });
+    link(&mut m, b_ys_next_mode, b_ys_hdr);
+
+    let ret_m_raw = emit(
+        &mut m,
+        b_ys_ret_lookup,
+        Op::LoadProp {
+            object: del_it,
+            name: s_ret,
+        },
+    );
+    // Single-pred phi or directphi for `ret_m_phi` before `ret_m_phi === undefined`:
+    let b_ys_ret_disp = add_block(&mut m, f);
+    emit_void(
+        &mut m,
+        b_ys_ret_lookup,
+        Op::Branch {
+            dest: b_ys_ret_disp,
+        },
+    );
+    link(&mut m, b_ys_ret_lookup, b_ys_ret_disp);
+    let b_ys_ret_null = add_block(&mut m, f);
+    let null_v = load_const(&mut m, b_ys_ret_lookup, Const::Null);
+    let _ = null_v;
+    // Give `b_ys_ret_disp` a 2-pred nullish-coalesce phi so Stage-A emits `var ret_m_phi;`:
+    let u_ret_l = load_undef(&mut m, b_ys_ret_lookup);
+    let eq_ru = emit(
+        &mut m,
+        b_ys_ret_lookup,
+        Op::Compare {
+            op: CmpOp::StrictEq,
+            lhs: ret_m_raw,
+            rhs: u_ret_l,
+        },
+    );
+    let c_ru = emit(
+        &mut m,
+        b_ys_ret_lookup,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: eq_ru,
+        },
+    );
+    let rl_term = m.block_mut(b_ys_ret_lookup).unwrap().insts.remove(1);
+    m.inst_mut(rl_term).unwrap().op = Op::CondBranch {
+        cond: c_ru,
+        true_dest: b_ys_ret_null,
+        false_dest: b_ys_ret_disp,
+    };
+    m.block_mut(b_ys_ret_lookup).unwrap().insts.push(rl_term);
+    link(&mut m, b_ys_ret_lookup, b_ys_ret_null);
+    let u_from_null = load_undef(&mut m, b_ys_ret_null);
+    emit_void(
+        &mut m,
+        b_ys_ret_null,
+        Op::Branch {
+            dest: b_ys_ret_disp,
+        },
+    );
+    link(&mut m, b_ys_ret_null, b_ys_ret_disp);
+
+    let ret_m_phi = emit(
+        &mut m,
+        b_ys_ret_disp,
+        Op::Phi {
+            entries: vec![
+                phi_in(b_ys_ret_lookup, ret_m_raw),
+                phi_in(b_ys_ret_null, u_from_null),
+            ],
+        },
+    );
+    let u_rd = load_undef(&mut m, b_ys_ret_disp);
+    let eq_rd = emit(
+        &mut m,
+        b_ys_ret_disp,
+        Op::Compare {
+            op: CmpOp::StrictEq,
+            lhs: ret_m_phi,
+            rhs: u_rd,
+        },
+    );
+    let c_rd = emit(
+        &mut m,
+        b_ys_ret_disp,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: eq_rd,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_ys_ret_disp,
+        Op::CondBranch {
+            cond: c_rd,
+            true_dest: b_ys_ret_undef,
+            false_dest: b_ys_ret_call,
+        },
+    );
+    link(&mut m, b_ys_ret_disp, b_ys_ret_undef);
+    link(&mut m, b_ys_ret_disp, b_ys_ret_call);
+
+    // Both `.return()` exits run outer `IteratorClose(next_it)` (`<C>`), which `ForOf` absorbs!
+    let emit_outer_close = |m: &mut Module, b: BlockId| {
+        let _ = emit(m, b, Op::IteratorReturn { iterator: next_it });
+    };
+    emit_outer_close(&mut m, b_ys_ret_undef);
+    emit_void(
+        &mut m,
+        b_ys_ret_undef,
+        Op::Return {
+            value: Some(inner_phi),
+        },
+    );
+
+    let ret_r = emit(
+        &mut m,
+        b_ys_ret_call,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: ret_m_phi,
+            this: Some(del_it),
+            args: vec![inner_phi],
+        },
+    );
+    emit_void(&mut m, b_ys_ret_call, Op::ThrowIfNotObject { value: ret_r });
+    let done_r = emit(
+        &mut m,
+        b_ys_ret_call,
+        Op::LoadProp {
+            object: ret_r,
+            name: s_done,
+        },
+    );
+    let c_dr = emit(
+        &mut m,
+        b_ys_ret_call,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: done_r,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_ys_ret_call,
+        Op::CondBranch {
+            cond: c_dr,
+            true_dest: b_ys_ret_done,
+            false_dest: b_ys_ret_cont,
+        },
+    );
+    link(&mut m, b_ys_ret_call, b_ys_ret_done);
+    link(&mut m, b_ys_ret_call, b_ys_ret_cont);
+
+    let ret_v = emit(
+        &mut m,
+        b_ys_ret_done,
+        Op::LoadProp {
+            object: ret_r,
+            name: s_val,
+        },
+    );
+    emit_outer_close(&mut m, b_ys_ret_done);
+    emit_void(&mut m, b_ys_ret_done, Op::Return { value: Some(ret_v) });
+
+    let y3 = emit(
+        &mut m,
+        b_ys_ret_cont,
+        Op::SuspendGenerator {
+            genobj,
+            value: ret_r,
+        },
+    );
+    emit_void(&mut m, b_ys_ret_cont, Op::Branch { dest: b_ys_ret_hdr });
+    link(&mut m, b_ys_ret_cont, b_ys_ret_hdr);
+
+    // `.throw()` catch on `b_ys_yield` and `b_ys_ret_cont`:
+    let ys_exc = add_exception_param(&mut m, b_ys_throw_catch);
+    let thr_m = emit(
+        &mut m,
+        b_ys_throw_catch,
+        Op::LoadProp {
+            object: del_it,
+            name: s_thr,
+        },
+    );
+    let u_tc = load_undef(&mut m, b_ys_throw_catch);
+    let eq_tc = emit(
+        &mut m,
+        b_ys_throw_catch,
+        Op::Compare {
+            op: CmpOp::StrictEq,
+            lhs: thr_m,
+            rhs: u_tc,
+        },
+    );
+    let c_tc = emit(
+        &mut m,
+        b_ys_throw_catch,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: eq_tc,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_ys_throw_catch,
+        Op::CondBranch {
+            cond: c_tc,
+            true_dest: b_ys_throw_undef,
+            false_dest: b_ys_throw_call,
+        },
+    );
+    link(&mut m, b_ys_throw_catch, b_ys_throw_undef);
+    link(&mut m, b_ys_throw_catch, b_ys_throw_call);
+
+    let close_m = emit(
+        &mut m,
+        b_ys_throw_undef,
+        Op::LoadProp {
+            object: del_it,
+            name: s_ret,
+        },
+    );
+    let _ = emit(
+        &mut m,
+        b_ys_throw_undef,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: close_m,
+            this: Some(del_it),
+            args: Vec::new(),
+        },
+    );
+    let te_ctor = emit(
+        &mut m,
+        b_ys_throw_undef,
+        Op::TryGetGlobal {
+            name: s_te,
+            default: None,
+        },
+    );
+    let msg = load_str(&mut m, b_ys_throw_undef, "no throw");
+    let te_inst = emit(
+        &mut m,
+        b_ys_throw_undef,
+        Op::Call {
+            kind: CallKind::New,
+            callee: te_ctor,
+            this: None,
+            args: vec![msg],
+        },
+    );
+    emit_throw(&mut m, b_ys_throw_undef, te_inst);
+
+    let res_t = emit(
+        &mut m,
+        b_ys_throw_call,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: thr_m,
+            this: Some(del_it),
+            args: vec![ys_exc],
+        },
+    );
+    emit_void(
+        &mut m,
+        b_ys_throw_call,
+        Op::ThrowIfNotObject { value: res_t },
+    );
+    let done_t = emit(
+        &mut m,
+        b_ys_throw_call,
+        Op::LoadProp {
+            object: res_t,
+            name: s_done,
+        },
+    );
+    let c_dt = emit(
+        &mut m,
+        b_ys_throw_call,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: done_t,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_ys_throw_call,
+        Op::CondBranch {
+            cond: c_dt,
+            true_dest: b_ys_throw_done,
+            false_dest: b_ys_throw_cont,
+        },
+    );
+    link(&mut m, b_ys_throw_call, b_ys_throw_done);
+    link(&mut m, b_ys_throw_call, b_ys_throw_cont);
+
+    emit_void(&mut m, b_ys_throw_done, Op::Branch { dest: b_ys_after });
+    link(&mut m, b_ys_throw_done, b_ys_after);
+
+    let y2 = emit(
+        &mut m,
+        b_ys_throw_cont,
+        Op::SuspendGenerator {
+            genobj,
+            value: res_t,
+        },
+    );
+    emit_void(&mut m, b_ys_throw_cont, Op::Branch { dest: b_ys_ret_hdr });
+    link(&mut m, b_ys_throw_cont, b_ys_ret_hdr);
+
+    add_try(
+        &mut m,
+        f,
+        vec![b_ys_yield, b_ys_ret_cont],
+        b_ys_throw_catch,
+        ys_exc,
+    );
+
+    // Wire `rv_phi`, `inner_phi`, `out_phi`, and `it_phi`:
+    m.inst_mut(rv_phi_iid).unwrap().op = Op::Phi {
+        entries: vec![phi_in(b_ys_pre, u_rv0), phi_in(b_ys_next_mode, inner_phi)],
+    };
+    m.inst_mut(inner_phi_iid).unwrap().op = Op::Phi {
+        entries: vec![
+            phi_in(b_ys_yield, y1),
+            phi_in(b_ys_ret_cont, y3),
+            phi_in(b_ys_throw_cont, y2),
+        ],
+    };
+
+    let out_phi = emit(
+        &mut m,
+        b_ys_after,
+        Op::Phi {
+            entries: vec![phi_in(b_ys_done, ys_res), phi_in(b_ys_throw_done, res_t)],
+        },
+    );
+    let _ = emit(
+        &mut m,
+        b_ys_after,
+        Op::LoadProp {
+            object: out_phi,
+            name: s_val,
+        },
+    );
+    emit_void(&mut m, b_ys_after, Op::Branch { dest: b_for_hdr });
+    link(&mut m, b_ys_after, b_for_hdr);
+
+    m.inst_mut(it_phi_iid).unwrap().op = Op::Phi {
+        entries: vec![phi_in(b_for_pre, outer_it), phi_in(b_ys_after, next_it)],
+    };
+
+    // Outer `for..of` `IteratorClose` catch handler:
+    let for_exc = add_exception_param(&mut m, b_for_catch);
+    emit_outer_close(&mut m, b_for_catch);
+    emit_throw(&mut m, b_for_catch, for_exc);
+    let try_blocks_1 = vec![
+        b_ys_pre,
+        b_ys_hdr,
+        b_ys_done,
+        b_ys_yield,
+        b_ys_ret_hdr,
+        b_ys_next_mode,
+        b_ys_ret_lookup,
+        b_ys_ret_null,
+        b_ys_ret_disp,
+        b_ys_ret_undef,
+        b_ys_ret_call,
+        b_ys_ret_done,
+        b_ys_ret_cont,
+        b_ys_throw_catch,
+        b_ys_throw_undef,
+        b_ys_throw_call,
+        b_ys_throw_done,
+        b_ys_throw_cont,
+        b_ys_after,
+    ];
+    add_try(&mut m, f, try_blocks_1, b_for_catch, for_exc);
+
+    // 4. Post-`for..of` tail (`b_for_exit`): Hermes `try { yield p_fin; } finally { p_fin(); }`
+    //    followed by a final plain `yield p_tail;`!
+    let b_try_ret = add_block(&mut m, f);
+    let b_try_catch = add_block(&mut m, f);
+    let b_after_try = add_block(&mut m, f);
+    let b_last_ret = add_block(&mut m, f);
+    let b_done = add_block(&mut m, f);
+
+    let y_try = emit(
+        &mut m,
+        b_for_exit,
+        Op::SuspendGenerator {
+            genobj,
+            value: p_fin,
+        },
+    );
+    let inst_try_yield = last_emitted_inst(&m, b_for_exit);
+    let m_try = emit(&mut m, b_for_exit, Op::GetResumeMode { genobj });
+    let z_try = load_number(&mut m, b_for_exit, 0.0);
+    let eq_try = emit(
+        &mut m,
+        b_for_exit,
+        Op::Compare {
+            op: CmpOp::StrictEq,
+            lhs: m_try,
+            rhs: z_try,
+        },
+    );
+    let c_try = emit(
+        &mut m,
+        b_for_exit,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: eq_try,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_for_exit,
+        Op::CondBranch {
+            cond: c_try,
+            true_dest: b_try_ret,
+            false_dest: b_after_try,
+        },
+    );
+    link(&mut m, b_for_exit, b_try_ret);
+    link(&mut m, b_for_exit, b_after_try);
+
+    let _ = emit(
+        &mut m,
+        b_try_ret,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: p_fin,
+            this: None,
+            args: Vec::new(),
+        },
+    );
+    emit_void(&mut m, b_try_ret, Op::Return { value: Some(y_try) });
+
+    let try_exc = add_exception_param(&mut m, b_try_catch);
+    let _ = emit(
+        &mut m,
+        b_try_catch,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: p_fin,
+            this: None,
+            args: Vec::new(),
+        },
+    );
+    emit_throw(&mut m, b_try_catch, try_exc);
+    add_try(&mut m, f, vec![b_for_exit, b_try_ret], b_try_catch, try_exc);
+
+    // Normal completion `<F>` followed by final `yield p_tail;`:
+    let _ = emit(
+        &mut m,
+        b_after_try,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: p_fin,
+            this: None,
+            args: Vec::new(),
+        },
+    );
+    let y_last = emit(
+        &mut m,
+        b_after_try,
+        Op::SuspendGenerator {
+            genobj,
+            value: p_tail,
+        },
+    );
+    let inst_last_yield = last_emitted_inst(&m, b_after_try);
+    let m_last = emit(&mut m, b_after_try, Op::GetResumeMode { genobj });
+    let z_last = load_number(&mut m, b_after_try, 0.0);
+    let eq_last = emit(
+        &mut m,
+        b_after_try,
+        Op::Compare {
+            op: CmpOp::StrictEq,
+            lhs: m_last,
+            rhs: z_last,
+        },
+    );
+    let c_last = emit(
+        &mut m,
+        b_after_try,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: eq_last,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_after_try,
+        Op::CondBranch {
+            cond: c_last,
+            true_dest: b_last_ret,
+            false_dest: b_done,
+        },
+    );
+    link(&mut m, b_after_try, b_last_ret);
+    link(&mut m, b_after_try, b_done);
+    emit_void(
+        &mut m,
+        b_last_ret,
+        Op::Return {
+            value: Some(y_last),
+        },
+    );
+    let u_end = load_undef(&mut m, b_done);
+    emit_void(&mut m, b_done, Op::Return { value: Some(u_end) });
+
+    let vr = verify_module(&m);
+    assert!(vr.is_ok(), "verify_module failed: {:?}", vr.errors);
+
+    let dm = try_decompile_module(
+        &m,
+        &EmitOptions {
+            capture_anchors: true,
+            ..EmitOptions::default()
+        },
+    )
+    .expect("decompile with anchors");
+
+    assert!(
+        !dm.text.contains("hard-fallback")
+            && !dm.text.contains("CreateGenerator")
+            && !dm.text.contains("__ys_ret$"),
+        "expected zero fallbacks and absorbed ForOf IteratorClose in:\n{}",
+        dm.text
+    );
+    assert!(dm.text.contains("for (const "), "{}", dm.text);
+    assert!(dm.text.contains("yield* p2;"), "{}", dm.text);
+    assert!(
+        dm.text.contains("try {\n    yield p3;")
+            && dm.text.contains("  } finally {\n    p3();\n  }"),
+        "expected folded Hermes try/finally in:\n{}",
+        dm.text
+    );
+    assert!(dm.text.contains("  yield p4;\n"), "{}", dm.text);
+
+    // Verify `SourceAnchor` alignment across `ForOf` + `YieldStar` + subsequent plain `Yield`s!
+    assert!(
+        anchors_for_inst(&dm.anchors, inst_get_iter).any(|a| {
+            a.precision == AnchorPrecision::Folded
+                && a.target
+                    == AnchorTarget::Instruction {
+                        func: f,
+                        inst: inst_get_iter,
+                    }
+                && dm.text[a.text_span.start as usize..a.text_span.end as usize]
+                    .starts_with("for (")
+        }),
+        "ForOf must keep its GetIterator SourceAnchor: {:#?}",
+        dm.anchors
+    );
+    assert!(
+        anchors_for_inst(&dm.anchors, inst_ys_y1).any(|a| {
+            a.precision == AnchorPrecision::Folded
+                && dm.text[a.text_span.start as usize..a.text_span.end as usize]
+                    .starts_with("yield* p2")
+        }),
+        "Hermes YieldStar must resolve to its primary Op::Yield anchor: {:#?}",
+        dm.anchors
+    );
+    assert!(
+        anchors_for_inst(&dm.anchors, inst_try_yield).any(|a| {
+            dm.text[a.text_span.start as usize..a.text_span.end as usize].contains("yield p3")
+        }),
+        "subsequent in-try Yield must resolve to inst_try_yield: {:#?}",
+        dm.anchors
+    );
+    assert!(
+        anchors_for_inst(&dm.anchors, inst_last_yield).any(|a| {
+            dm.text[a.text_span.start as usize..a.text_span.end as usize].contains("yield p4")
+        }),
+        "final Yield must resolve to inst_last_yield: {:#?}",
+        dm.anchors
+    );
+}
+
+#[test]
+fn hermes_legacy_generator_two_nested_yield_stars_and_finally_stripped_yield_source_anchors() {
+    // Nested Hermes `yield*` + `for..of` + `try/finally` provenance regression (#147):
+    //   `try { yield* p1; } catch (e) { p2(e); }`
+    //   `for (const x of p3) { yield* p4; yield p5; }`
+    //   `try { yield p6; } finally { yield p7; }`
+    //   `yield p8;`
+    // Verifies:
+    // 1. Two `yield*` sites at different nesting depths (`try` vs `for..of`) resolve their
+    //    `SourceAnchor`s in exact Stage-C emission order (`[p1, p4]`, never swapped to `[p4, p1]`);
+    // 2. Neither Hermes `yield*` consumes `iter_insts`, so `for (const ... of p3)` retains
+    //    its exact `Op::GetIterator` anchor;
+    // 3. `fold_finally` stripping duplicated `yield p7` copies from the early `.return()` exit
+    //    and catch handler (#147) does not shift or desynchronize `yield p7` or `yield p8`!
+    use erek_decompile::anchor::anchors_for_inst;
+    use erek_decompile::{AnchorPrecision, AnchorTarget, try_decompile_module};
+    use erek_ir::{BlockId, Edge, EdgeKind, InstId};
+
+    let phi_in = |pred: BlockId, val: ValueId| -> PhiInput {
+        PhiInput::new(
+            Edge {
+                from: pred,
+                kind: EdgeKind::Normal,
+            },
+            val,
+        )
+    };
+    fn last_emitted_inst(m: &Module, b: BlockId) -> InstId {
+        *m.block(b).unwrap().insts.last().unwrap()
+    }
+
+    let mut m = mk_module();
+    let f = add_hermes_func(&mut m, "twoNestedYsGen", FunctionKind::Generator);
+    let _this = add_param(&mut m, f);
+    let p_del_a = add_param(&mut m, f); // p1
+    let p_catch_fn = add_param(&mut m, f); // p2
+    let p_xs = add_param(&mut m, f); // p3
+    let p_del_b = add_param(&mut m, f); // p4
+    let p_yc = add_param(&mut m, f); // p5
+    let p_yt = add_param(&mut m, f); // p6
+    let p_yf = add_param(&mut m, f); // p7
+    let p_yd = add_param(&mut m, f); // p8
+
+    let s_next = m.sym.intern("next");
+    let s_done = m.sym.intern("done");
+    let s_val = m.sym.intern("value");
+    let s_ret = m.sym.intern("return");
+    let s_thr = m.sym.intern("throw");
+    let s_sym = m.sym.intern("Symbol");
+    let s_iter = m.sym.intern("iterator");
+    let s_te = m.sym.intern("TypeError");
+
+    // Helper: emit a complete Hermes `v96` `yield* <delegate>` loop from `b_pre` to `b_after`,
+    // returning `(inst_primary_y1, all_site_blocks)`.
+    let emit_ys_site = |m: &mut Module,
+                        genobj: ValueId,
+                        delegate: ValueId,
+                        b_pre: BlockId,
+                        b_after: BlockId,
+                        outer_close_it: Option<ValueId>|
+     -> (InstId, Vec<BlockId>) {
+        let sym_g = emit(
+            m,
+            b_pre,
+            Op::TryGetGlobal {
+                name: s_sym,
+                default: None,
+            },
+        );
+        let sym_iter = emit(
+            m,
+            b_pre,
+            Op::LoadProp {
+                object: sym_g,
+                name: s_iter,
+            },
+        );
+        let del_fn = emit(
+            m,
+            b_pre,
+            Op::LoadPropDyn {
+                object: delegate,
+                key: sym_iter,
+            },
+        );
+        let del_it = emit(
+            m,
+            b_pre,
+            Op::Call {
+                kind: CallKind::Dynamic,
+                callee: del_fn,
+                this: Some(delegate),
+                args: Vec::new(),
+            },
+        );
+        emit_void(m, b_pre, Op::ThrowIfNotObject { value: del_it });
+        let del_next = emit(
+            m,
+            b_pre,
+            Op::LoadProp {
+                object: del_it,
+                name: s_next,
+            },
+        );
+        let u_rv0 = load_undef(m, b_pre);
+
+        let b_hdr = add_block(m, f);
+        let b_done = add_block(m, f);
+        let b_yield = add_block(m, f);
+        let b_ret_hdr = add_block(m, f);
+        let b_next_mode = add_block(m, f);
+        let b_ret_lookup = add_block(m, f);
+        let b_ret_undef = add_block(m, f);
+        let b_ret_call = add_block(m, f);
+        let b_ret_done = add_block(m, f);
+        let b_ret_cont = add_block(m, f);
+        let b_thr_catch = add_block(m, f);
+        let b_thr_undef = add_block(m, f);
+        let b_thr_call = add_block(m, f);
+        let b_thr_done = add_block(m, f);
+        let b_thr_cont = add_block(m, f);
+
+        emit_void(m, b_pre, Op::Branch { dest: b_hdr });
+        link(m, b_pre, b_hdr);
+
+        let rv_phi = emit(
+            m,
+            b_hdr,
+            Op::Phi {
+                entries: Vec::new(),
+            },
+        );
+        let rv_phi_iid = last_emitted_inst(m, b_hdr);
+        let ys_res = emit(
+            m,
+            b_hdr,
+            Op::Call {
+                kind: CallKind::Dynamic,
+                callee: del_next,
+                this: Some(del_it),
+                args: vec![rv_phi],
+            },
+        );
+        emit_void(m, b_hdr, Op::ThrowIfNotObject { value: ys_res });
+        let ys_done = emit(
+            m,
+            b_hdr,
+            Op::LoadProp {
+                object: ys_res,
+                name: s_done,
+            },
+        );
+        let ys_dc = emit(
+            m,
+            b_hdr,
+            Op::UnaryOp {
+                op: UnOp::IsTrue,
+                operand: ys_done,
+            },
+        );
+        emit_void(
+            m,
+            b_hdr,
+            Op::CondBranch {
+                cond: ys_dc,
+                true_dest: b_done,
+                false_dest: b_yield,
+            },
+        );
+        link(m, b_hdr, b_done);
+        link(m, b_hdr, b_yield);
+
+        let _ = load_undef(m, b_done);
+        emit_void(m, b_done, Op::Branch { dest: b_after });
+        link(m, b_done, b_after);
+
+        let y1 = emit(
+            m,
+            b_yield,
+            Op::SuspendGenerator {
+                genobj,
+                value: ys_res,
+            },
+        );
+        let inst_y1 = last_emitted_inst(m, b_yield);
+        emit_void(m, b_yield, Op::Branch { dest: b_ret_hdr });
+        link(m, b_yield, b_ret_hdr);
+
+        let inner_phi = emit(
+            m,
+            b_ret_hdr,
+            Op::Phi {
+                entries: Vec::new(),
+            },
+        );
+        let inner_phi_iid = last_emitted_inst(m, b_ret_hdr);
+        let m_ys = emit(m, b_ret_hdr, Op::GetResumeMode { genobj });
+        let z_ys = load_number(m, b_ret_hdr, 0.0);
+        let neq_ys = emit(
+            m,
+            b_ret_hdr,
+            Op::Compare {
+                op: CmpOp::StrictNotEq,
+                lhs: m_ys,
+                rhs: z_ys,
+            },
+        );
+        let c_ys = emit(
+            m,
+            b_ret_hdr,
+            Op::UnaryOp {
+                op: UnOp::IsTrue,
+                operand: neq_ys,
+            },
+        );
+        emit_void(
+            m,
+            b_ret_hdr,
+            Op::CondBranch {
+                cond: c_ys,
+                true_dest: b_next_mode,
+                false_dest: b_ret_lookup,
+            },
+        );
+        link(m, b_ret_hdr, b_next_mode);
+        link(m, b_ret_hdr, b_ret_lookup);
+
+        let _ = load_undef(m, b_next_mode);
+        emit_void(m, b_next_mode, Op::Branch { dest: b_hdr });
+        link(m, b_next_mode, b_hdr);
+
+        let ret_m_raw = emit(
+            m,
+            b_ret_lookup,
+            Op::LoadProp {
+                object: del_it,
+                name: s_ret,
+            },
+        );
+        let b_ret_null = add_block(m, f);
+        let b_ret_disp = add_block(m, f);
+        let u_rl = load_undef(m, b_ret_lookup);
+        let eq_rl = emit(
+            m,
+            b_ret_lookup,
+            Op::Compare {
+                op: CmpOp::StrictEq,
+                lhs: ret_m_raw,
+                rhs: u_rl,
+            },
+        );
+        let c_rl = emit(
+            m,
+            b_ret_lookup,
+            Op::UnaryOp {
+                op: UnOp::IsTrue,
+                operand: eq_rl,
+            },
+        );
+        emit_void(
+            m,
+            b_ret_lookup,
+            Op::CondBranch {
+                cond: c_rl,
+                true_dest: b_ret_null,
+                false_dest: b_ret_disp,
+            },
+        );
+        link(m, b_ret_lookup, b_ret_null);
+        link(m, b_ret_lookup, b_ret_disp);
+        let u_rn = load_undef(m, b_ret_null);
+        emit_void(m, b_ret_null, Op::Branch { dest: b_ret_disp });
+        link(m, b_ret_null, b_ret_disp);
+
+        let ret_m = emit(
+            m,
+            b_ret_disp,
+            Op::Phi {
+                entries: vec![phi_in(b_ret_lookup, ret_m_raw), phi_in(b_ret_null, u_rn)],
+            },
+        );
+        let u_rd = load_undef(m, b_ret_disp);
+        let eq_rd = emit(
+            m,
+            b_ret_disp,
+            Op::Compare {
+                op: CmpOp::StrictEq,
+                lhs: ret_m,
+                rhs: u_rd,
+            },
+        );
+        let c_rd = emit(
+            m,
+            b_ret_disp,
+            Op::UnaryOp {
+                op: UnOp::IsTrue,
+                operand: eq_rd,
+            },
+        );
+        emit_void(
+            m,
+            b_ret_disp,
+            Op::CondBranch {
+                cond: c_rd,
+                true_dest: b_ret_undef,
+                false_dest: b_ret_call,
+            },
+        );
+        link(m, b_ret_disp, b_ret_undef);
+        link(m, b_ret_disp, b_ret_call);
+
+        let emit_close = |m: &mut Module, b: BlockId| {
+            if let Some(oit) = outer_close_it {
+                let _ = emit(m, b, Op::IteratorReturn { iterator: oit });
+            }
+        };
+        emit_close(m, b_ret_undef);
+        emit_void(
+            m,
+            b_ret_undef,
+            Op::Return {
+                value: Some(inner_phi),
+            },
+        );
+
+        let ret_r = emit(
+            m,
+            b_ret_call,
+            Op::Call {
+                kind: CallKind::Dynamic,
+                callee: ret_m,
+                this: Some(del_it),
+                args: vec![inner_phi],
+            },
+        );
+        emit_void(m, b_ret_call, Op::ThrowIfNotObject { value: ret_r });
+        let done_r = emit(
+            m,
+            b_ret_call,
+            Op::LoadProp {
+                object: ret_r,
+                name: s_done,
+            },
+        );
+        let c_dr = emit(
+            m,
+            b_ret_call,
+            Op::UnaryOp {
+                op: UnOp::IsTrue,
+                operand: done_r,
+            },
+        );
+        emit_void(
+            m,
+            b_ret_call,
+            Op::CondBranch {
+                cond: c_dr,
+                true_dest: b_ret_done,
+                false_dest: b_ret_cont,
+            },
+        );
+        link(m, b_ret_call, b_ret_done);
+        link(m, b_ret_call, b_ret_cont);
+
+        let ret_v = emit(
+            m,
+            b_ret_done,
+            Op::LoadProp {
+                object: ret_r,
+                name: s_val,
+            },
+        );
+        emit_close(m, b_ret_done);
+        emit_void(m, b_ret_done, Op::Return { value: Some(ret_v) });
+
+        let y3 = emit(
+            m,
+            b_ret_cont,
+            Op::SuspendGenerator {
+                genobj,
+                value: ret_r,
+            },
+        );
+        emit_void(m, b_ret_cont, Op::Branch { dest: b_ret_hdr });
+        link(m, b_ret_cont, b_ret_hdr);
+
+        let ys_exc = add_exception_param(m, b_thr_catch);
+        let thr_m = emit(
+            m,
+            b_thr_catch,
+            Op::LoadProp {
+                object: del_it,
+                name: s_thr,
+            },
+        );
+        let u_tc = load_undef(m, b_thr_catch);
+        let eq_tc = emit(
+            m,
+            b_thr_catch,
+            Op::Compare {
+                op: CmpOp::StrictEq,
+                lhs: thr_m,
+                rhs: u_tc,
+            },
+        );
+        let c_tc = emit(
+            m,
+            b_thr_catch,
+            Op::UnaryOp {
+                op: UnOp::IsTrue,
+                operand: eq_tc,
+            },
+        );
+        emit_void(
+            m,
+            b_thr_catch,
+            Op::CondBranch {
+                cond: c_tc,
+                true_dest: b_thr_undef,
+                false_dest: b_thr_call,
+            },
+        );
+        link(m, b_thr_catch, b_thr_undef);
+        link(m, b_thr_catch, b_thr_call);
+
+        let close_m = emit(
+            m,
+            b_thr_undef,
+            Op::LoadProp {
+                object: del_it,
+                name: s_ret,
+            },
+        );
+        let _ = emit(
+            m,
+            b_thr_undef,
+            Op::Call {
+                kind: CallKind::Dynamic,
+                callee: close_m,
+                this: Some(del_it),
+                args: Vec::new(),
+            },
+        );
+        let te_ctor = emit(
+            m,
+            b_thr_undef,
+            Op::TryGetGlobal {
+                name: s_te,
+                default: None,
+            },
+        );
+        let msg = load_str(m, b_thr_undef, "no throw");
+        let te_inst = emit(
+            m,
+            b_thr_undef,
+            Op::Call {
+                kind: CallKind::New,
+                callee: te_ctor,
+                this: None,
+                args: vec![msg],
+            },
+        );
+        emit_throw(m, b_thr_undef, te_inst);
+
+        let res_t = emit(
+            m,
+            b_thr_call,
+            Op::Call {
+                kind: CallKind::Dynamic,
+                callee: thr_m,
+                this: Some(del_it),
+                args: vec![ys_exc],
+            },
+        );
+        emit_void(m, b_thr_call, Op::ThrowIfNotObject { value: res_t });
+        let done_t = emit(
+            m,
+            b_thr_call,
+            Op::LoadProp {
+                object: res_t,
+                name: s_done,
+            },
+        );
+        let c_dt = emit(
+            m,
+            b_thr_call,
+            Op::UnaryOp {
+                op: UnOp::IsTrue,
+                operand: done_t,
+            },
+        );
+        emit_void(
+            m,
+            b_thr_call,
+            Op::CondBranch {
+                cond: c_dt,
+                true_dest: b_thr_done,
+                false_dest: b_thr_cont,
+            },
+        );
+        link(m, b_thr_call, b_thr_done);
+        link(m, b_thr_call, b_thr_cont);
+
+        emit_void(m, b_thr_done, Op::Branch { dest: b_after });
+        link(m, b_thr_done, b_after);
+
+        let y2 = emit(
+            m,
+            b_thr_cont,
+            Op::SuspendGenerator {
+                genobj,
+                value: res_t,
+            },
+        );
+        emit_void(m, b_thr_cont, Op::Branch { dest: b_ret_hdr });
+        link(m, b_thr_cont, b_ret_hdr);
+
+        add_try(m, f, vec![b_yield, b_ret_cont], b_thr_catch, ys_exc);
+
+        m.inst_mut(rv_phi_iid).unwrap().op = Op::Phi {
+            entries: vec![phi_in(b_pre, u_rv0), phi_in(b_next_mode, inner_phi)],
+        };
+        m.inst_mut(inner_phi_iid).unwrap().op = Op::Phi {
+            entries: vec![
+                phi_in(b_yield, y1),
+                phi_in(b_ret_cont, y3),
+                phi_in(b_thr_cont, y2),
+            ],
+        };
+        let out_phi = emit(
+            m,
+            b_after,
+            Op::Phi {
+                entries: vec![phi_in(b_done, ys_res), phi_in(b_thr_done, res_t)],
+            },
+        );
+        let _ = emit(
+            m,
+            b_after,
+            Op::LoadProp {
+                object: out_phi,
+                name: s_val,
+            },
+        );
+        let all_blks = vec![
+            b_pre,
+            b_hdr,
+            b_done,
+            b_yield,
+            b_ret_hdr,
+            b_next_mode,
+            b_ret_lookup,
+            b_ret_null,
+            b_ret_disp,
+            b_ret_undef,
+            b_ret_call,
+            b_ret_done,
+            b_ret_cont,
+            b_thr_catch,
+            b_thr_undef,
+            b_thr_call,
+            b_thr_done,
+            b_thr_cont,
+            b_after,
+        ];
+        (inst_y1, all_blks)
+    };
+
+    // Helper: emit a Hermes guarded plain `yield <val>;` at the end of `b_cur`,
+    // branching to `b_next` on normal resume. Returns `(inst_yield, b_early_ret)`.
+    let emit_guarded_yield = |m: &mut Module,
+                              genobj: ValueId,
+                              val: ValueId,
+                              b_cur: BlockId,
+                              b_next: BlockId|
+     -> (InstId, BlockId) {
+        let b_ret = add_block(m, f);
+        let yv = emit(m, b_cur, Op::SuspendGenerator { genobj, value: val });
+        let iid = last_emitted_inst(m, b_cur);
+        let md = emit(m, b_cur, Op::GetResumeMode { genobj });
+        let z = load_number(m, b_cur, 0.0);
+        let eq = emit(
+            m,
+            b_cur,
+            Op::Compare {
+                op: CmpOp::StrictEq,
+                lhs: md,
+                rhs: z,
+            },
+        );
+        let c = emit(
+            m,
+            b_cur,
+            Op::UnaryOp {
+                op: UnOp::IsTrue,
+                operand: eq,
+            },
+        );
+        emit_void(
+            m,
+            b_cur,
+            Op::CondBranch {
+                cond: c,
+                true_dest: b_ret,
+                false_dest: b_next,
+            },
+        );
+        link(m, b_cur, b_ret);
+        link(m, b_cur, b_next);
+        emit_void(m, b_ret, Op::Return { value: Some(yv) });
+        (iid, b_ret)
+    };
+
+    // 1. Entry `.return()` guard:
+    let b_entry = entry_of(&m, f);
+    let b_entry_ret = add_block(&mut m, f);
+    let b_ys_a_pre = add_block(&mut m, f);
+    let func_self = load_undef(&mut m, b_entry);
+    let genobj = emit(&mut m, b_entry, Op::CreateGenerator { func: func_self });
+    let m0 = emit(&mut m, b_entry, Op::GetResumeMode { genobj });
+    let z0 = load_number(&mut m, b_entry, 0.0);
+    let eq0 = emit(
+        &mut m,
+        b_entry,
+        Op::Compare {
+            op: CmpOp::StrictEq,
+            lhs: m0,
+            rhs: z0,
+        },
+    );
+    let c0 = emit(
+        &mut m,
+        b_entry,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: eq0,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_entry,
+        Op::CondBranch {
+            cond: c0,
+            true_dest: b_entry_ret,
+            false_dest: b_ys_a_pre,
+        },
+    );
+    link(&mut m, b_entry, b_entry_ret);
+    link(&mut m, b_entry, b_ys_a_pre);
+    let u0 = load_undef(&mut m, b_entry_ret);
+    emit_void(&mut m, b_entry_ret, Op::Return { value: Some(u0) });
+
+    // 2. `try { yield* p_del_a; } catch (e) { p_catch_fn(e); }` -> `b_for_pre`:
+    let b_ys_a_after = add_block(&mut m, f);
+    let b_try_a_catch = add_block(&mut m, f);
+    let b_for_pre = add_block(&mut m, f);
+    let (inst_ys_a, ys_a_blocks) =
+        emit_ys_site(&mut m, genobj, p_del_a, b_ys_a_pre, b_ys_a_after, None);
+    emit_void(&mut m, b_ys_a_after, Op::Branch { dest: b_for_pre });
+    link(&mut m, b_ys_a_after, b_for_pre);
+
+    let exc_a = add_exception_param(&mut m, b_try_a_catch);
+    let ca_res = emit(
+        &mut m,
+        b_try_a_catch,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: p_catch_fn,
+            this: None,
+            args: vec![exc_a],
+        },
+    );
+    emit_void(
+        &mut m,
+        b_try_a_catch,
+        Op::Return {
+            value: Some(ca_res),
+        },
+    );
+    add_try(&mut m, f, ys_a_blocks, b_try_a_catch, exc_a);
+
+    // 3. `for (const x of p_xs) { p_catch_fn(x); yield* p_del_b; yield p_yc; }`:
+    let outer_it = emit(&mut m, b_for_pre, Op::GetIterator { obj: p_xs });
+    let inst_get_iter = last_emitted_inst(&m, b_for_pre);
+    let outer_next_m = emit(
+        &mut m,
+        b_for_pre,
+        Op::LoadProp {
+            object: outer_it,
+            name: s_next,
+        },
+    );
+    let b_for_hdr = add_block(&mut m, f);
+    emit_void(&mut m, b_for_pre, Op::Branch { dest: b_for_hdr });
+    link(&mut m, b_for_pre, b_for_hdr);
+
+    let b_for_done = add_block(&mut m, f);
+    let b_for_next = add_block(&mut m, f);
+    let b_for_join = add_block(&mut m, f);
+    let b_for_exit = add_block(&mut m, f);
+    let b_ys_b_pre = add_block(&mut m, f);
+    let b_ys_b_after = add_block(&mut m, f);
+    let b_for_back = add_block(&mut m, f);
+    let b_for_catch = add_block(&mut m, f);
+
+    let it_phi = emit(
+        &mut m,
+        b_for_hdr,
+        Op::Phi {
+            entries: Vec::new(),
+        },
+    );
+    let it_phi_iid = last_emitted_inst(&m, b_for_hdr);
+    let outer_res = emit(
+        &mut m,
+        b_for_hdr,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: outer_next_m,
+            this: Some(it_phi),
+            args: Vec::new(),
+        },
+    );
+    let outer_done = emit(
+        &mut m,
+        b_for_hdr,
+        Op::LoadProp {
+            object: outer_res,
+            name: s_done,
+        },
+    );
+    let outer_dc = emit(
+        &mut m,
+        b_for_hdr,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: outer_done,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_for_hdr,
+        Op::CondBranch {
+            cond: outer_dc,
+            true_dest: b_for_done,
+            false_dest: b_for_next,
+        },
+    );
+    link(&mut m, b_for_hdr, b_for_done);
+    link(&mut m, b_for_hdr, b_for_next);
+
+    let u_done = load_undef(&mut m, b_for_done);
+    emit_void(&mut m, b_for_done, Op::Branch { dest: b_for_join });
+    link(&mut m, b_for_done, b_for_join);
+
+    let outer_elem = emit(
+        &mut m,
+        b_for_next,
+        Op::LoadProp {
+            object: outer_res,
+            name: s_val,
+        },
+    );
+    emit_void(&mut m, b_for_next, Op::Branch { dest: b_for_join });
+    link(&mut m, b_for_next, b_for_join);
+
+    let val_phi = emit(
+        &mut m,
+        b_for_join,
+        Op::Phi {
+            entries: vec![phi_in(b_for_done, u_done), phi_in(b_for_next, outer_elem)],
+        },
+    );
+    let next_it = emit(
+        &mut m,
+        b_for_join,
+        Op::Phi {
+            entries: vec![phi_in(b_for_done, u_done), phi_in(b_for_next, it_phi)],
+        },
+    );
+    let u_chk = load_undef(&mut m, b_for_join);
+    let eq_exit = emit(
+        &mut m,
+        b_for_join,
+        Op::Compare {
+            op: CmpOp::StrictEq,
+            lhs: next_it,
+            rhs: u_chk,
+        },
+    );
+    let c_exit = emit(
+        &mut m,
+        b_for_join,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: eq_exit,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_for_join,
+        Op::CondBranch {
+            cond: c_exit,
+            true_dest: b_for_exit,
+            false_dest: b_ys_b_pre,
+        },
+    );
+    link(&mut m, b_for_join, b_for_exit);
+    link(&mut m, b_for_join, b_ys_b_pre);
+
+    let _ = emit(
+        &mut m,
+        b_ys_b_pre,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: p_catch_fn,
+            this: None,
+            args: vec![val_phi],
+        },
+    );
+    let (inst_ys_b, mut ys_b_blocks) = emit_ys_site(
+        &mut m,
+        genobj,
+        p_del_b,
+        b_ys_b_pre,
+        b_ys_b_after,
+        Some(next_it),
+    );
+    // Followed inside `for..of` by `yield p_yc;` (whose `.return()` arm closes `next_it`!):
+    let b_yc_ret = add_block(&mut m, f);
+    let y_c = emit(
+        &mut m,
+        b_ys_b_after,
+        Op::SuspendGenerator {
+            genobj,
+            value: p_yc,
+        },
+    );
+    let inst_yield_c = last_emitted_inst(&m, b_ys_b_after);
+    let m_yc = emit(&mut m, b_ys_b_after, Op::GetResumeMode { genobj });
+    let z_yc = load_number(&mut m, b_ys_b_after, 0.0);
+    let eq_yc = emit(
+        &mut m,
+        b_ys_b_after,
+        Op::Compare {
+            op: CmpOp::StrictEq,
+            lhs: m_yc,
+            rhs: z_yc,
+        },
+    );
+    let c_yc = emit(
+        &mut m,
+        b_ys_b_after,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: eq_yc,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_ys_b_after,
+        Op::CondBranch {
+            cond: c_yc,
+            true_dest: b_yc_ret,
+            false_dest: b_for_back,
+        },
+    );
+    link(&mut m, b_ys_b_after, b_yc_ret);
+    link(&mut m, b_ys_b_after, b_for_back);
+    emit_void(&mut m, b_yc_ret, Op::Return { value: Some(y_c) });
+
+    emit_void(&mut m, b_for_back, Op::Branch { dest: b_for_hdr });
+    link(&mut m, b_for_back, b_for_hdr);
+    m.inst_mut(it_phi_iid).unwrap().op = Op::Phi {
+        entries: vec![phi_in(b_for_pre, outer_it), phi_in(b_for_back, next_it)],
+    };
+
+    let for_exc = add_exception_param(&mut m, b_for_catch);
+    let _ = emit(
+        &mut m,
+        b_for_catch,
+        Op::IteratorReturn { iterator: next_it },
+    );
+    emit_throw(&mut m, b_for_catch, for_exc);
+    ys_b_blocks.push(b_yc_ret);
+    ys_b_blocks.push(b_for_back);
+    add_try(&mut m, f, ys_b_blocks, b_for_catch, for_exc);
+
+    // 4. `try { yield p_yt; } finally { yield p_yf; } yield p_yd;` (#147):
+    //    `yield p_yf` appears THREE times in IR (early `.return()` exit, catch handler,
+    //    and normal completion `b_after_fin`); `hbc_legacy_gen` strips the two duplicate
+    //    copies and leaves ONLY `b_after_fin`'s `yield p_yf` in `finally`!
+    let b_yt_early = add_block(&mut m, f);
+    let b_yt_catch = add_block(&mut m, f);
+    let b_yt_catch_rethrow = add_block(&mut m, f);
+    let b_after_fin = add_block(&mut m, f);
+    let b_tail_yd = add_block(&mut m, f);
+    let b_end = add_block(&mut m, f);
+
+    let y_t = emit(
+        &mut m,
+        b_for_exit,
+        Op::SuspendGenerator {
+            genobj,
+            value: p_yt,
+        },
+    );
+    let inst_yield_t = last_emitted_inst(&m, b_for_exit);
+    let m_yt = emit(&mut m, b_for_exit, Op::GetResumeMode { genobj });
+    let z_yt = load_number(&mut m, b_for_exit, 0.0);
+    let eq_yt = emit(
+        &mut m,
+        b_for_exit,
+        Op::Compare {
+            op: CmpOp::StrictEq,
+            lhs: m_yt,
+            rhs: z_yt,
+        },
+    );
+    let c_yt = emit(
+        &mut m,
+        b_for_exit,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: eq_yt,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_for_exit,
+        Op::CondBranch {
+            cond: c_yt,
+            true_dest: b_yt_early,
+            false_dest: b_after_fin,
+        },
+    );
+    link(&mut m, b_for_exit, b_yt_early);
+    link(&mut m, b_for_exit, b_after_fin);
+
+    // Early `.return()` exit runs duplicated `finally` (`yield p_yf`) then `return y_t;`:
+    let b_yt_early_after = add_block(&mut m, f);
+    let (inst_early_yf, b_yt_early_yf_ret) =
+        emit_guarded_yield(&mut m, genobj, p_yf, b_yt_early, b_yt_early_after);
+    emit_void(&mut m, b_yt_early_after, Op::Return { value: Some(y_t) });
+
+    // Catch handler runs `finally` (`yield p_yf`, moved into `Try.finally` by `hbc_legacy_gen`)
+    // then `throw yt_exc;`:
+    let yt_exc = add_exception_param(&mut m, b_yt_catch);
+    let (inst_catch_yf, _b_yt_catch_yf_ret) =
+        emit_guarded_yield(&mut m, genobj, p_yf, b_yt_catch, b_yt_catch_rethrow);
+    emit_throw(&mut m, b_yt_catch_rethrow, yt_exc);
+    add_try(
+        &mut m,
+        f,
+        vec![b_for_exit, b_yt_early, b_yt_early_yf_ret, b_yt_early_after],
+        b_yt_catch,
+        yt_exc,
+    );
+
+    // Normal completion duplicated `finally` (`yield p_yf`, stripped!) -> `b_tail_yd` (`yield p_yd`):
+    let (inst_norm_yf, _) = emit_guarded_yield(&mut m, genobj, p_yf, b_after_fin, b_tail_yd);
+    let (inst_yield_d, _) = emit_guarded_yield(&mut m, genobj, p_yd, b_tail_yd, b_end);
+    let u_end = load_undef(&mut m, b_end);
+    emit_void(&mut m, b_end, Op::Return { value: Some(u_end) });
+
+    let vr = verify_module(&m);
+    assert!(vr.is_ok(), "verify_module failed: {:?}", vr.errors);
+
+    let dm = try_decompile_module(
+        &m,
+        &EmitOptions {
+            capture_anchors: true,
+            ..EmitOptions::default()
+        },
+    )
+    .expect("decompile with anchors");
+
+    assert!(
+        !dm.text.contains("hard-fallback")
+            && !dm.text.contains("CreateGenerator")
+            && !dm.text.contains("__erek_ys_"),
+        "expected clean emission with zero leaked markers:\n{}",
+        dm.text
+    );
+    assert!(dm.text.contains("yield* p1;"), "{}", dm.text);
+    assert!(dm.text.contains("for (const "), "{}", dm.text);
+    assert!(dm.text.contains("yield* p4;"), "{}", dm.text);
+    assert!(dm.text.contains("yield p5;"), "{}", dm.text);
+    assert!(
+        dm.text.contains("try {\n    yield p6;")
+            && dm.text.contains("  } finally {\n    yield p7;\n  }"),
+        "expected folded Hermes try/finally containing yield p7:\n{}",
+        dm.text
+    );
+    assert!(dm.text.contains("  yield p8;\n"), "{}", dm.text);
+
+    // `yield* p1` (inside `try`) and `yield* p4` (inside `for..of`) MUST resolve (#147)
+    // to `inst_ys_a` and `inst_ys_b` respectively in Stage-C emission order!
+    assert!(
+        anchors_for_inst(&dm.anchors, inst_ys_a).any(|a| {
+            a.precision == AnchorPrecision::Folded
+                && a.target
+                    == AnchorTarget::Instruction {
+                        func: f,
+                        inst: inst_ys_a,
+                    }
+                && dm.text[a.text_span.start as usize..a.text_span.end as usize]
+                    .starts_with("yield* p1")
+        }),
+        "first nested yield* p1 must anchor to inst_ys_a (not swapped!): {:#?}\n{}",
+        dm.anchors,
+        dm.text
+    );
+    assert!(
+        anchors_for_inst(&dm.anchors, inst_get_iter).any(|a| {
+            a.precision == AnchorPrecision::Folded
+                && dm.text[a.text_span.start as usize..a.text_span.end as usize]
+                    .starts_with("for (")
+        }),
+        "ForOf must keep its GetIterator SourceAnchor: {:#?}",
+        dm.anchors
+    );
+    assert!(
+        anchors_for_inst(&dm.anchors, inst_ys_b).any(|a| {
+            a.precision == AnchorPrecision::Folded
+                && a.target
+                    == AnchorTarget::Instruction {
+                        func: f,
+                        inst: inst_ys_b,
+                    }
+                && dm.text[a.text_span.start as usize..a.text_span.end as usize]
+                    .starts_with("yield* p4")
+        }),
+        "second nested yield* p4 must anchor to inst_ys_b: {:#?}",
+        dm.anchors
+    );
+    assert!(
+        anchors_for_inst(&dm.anchors, inst_yield_c).any(|a| {
+            dm.text[a.text_span.start as usize..a.text_span.end as usize].contains("yield p5")
+        }),
+        "in-loop yield p5 must anchor to inst_yield_c: {:#?}",
+        dm.anchors
+    );
+    assert!(
+        anchors_for_inst(&dm.anchors, inst_yield_t).any(|a| {
+            dm.text[a.text_span.start as usize..a.text_span.end as usize].contains("yield p6")
+        }),
+        "in-try yield p6 must anchor to inst_yield_t: {:#?}",
+        dm.anchors
+    );
+    // After `finally` stripping eliminated the two duplicated `yield p7` copies (#147)
+    // (`inst_early_yf` and `inst_norm_yf`), the surviving `yield p7` in `finally`
+    // (`inst_catch_yf`) and trailing `yield p8` (`inst_yield_d`) MUST anchor to their
+    // own exact `InstId`s with zero queue drift!
+    assert_eq!(anchors_for_inst(&dm.anchors, inst_early_yf).count(), 0);
+    assert_eq!(anchors_for_inst(&dm.anchors, inst_norm_yf).count(), 0);
+    assert!(
+        anchors_for_inst(&dm.anchors, inst_catch_yf).any(|a| {
+            dm.text[a.text_span.start as usize..a.text_span.end as usize].contains("yield p7")
+        }),
+        "surviving finally yield p7 must anchor to inst_catch_yf: {:#?}",
+        dm.anchors
+    );
+    assert!(
+        anchors_for_inst(&dm.anchors, inst_yield_d).any(|a| {
+            dm.text[a.text_span.start as usize..a.text_span.end as usize].contains("yield p8")
+        }),
+        "trailing yield p8 must anchor to inst_yield_d (zero drift after finally stripping!): {:#?}",
+        dm.anchors
+    );
+}
+
+#[test]
+fn unfolded_manual_get_iterator_never_shifts_for_of_or_yield_star_source_anchors() {
+    use erek_decompile::anchor::{AnchorPrecision, AnchorTarget, anchors_for_inst};
+    use erek_decompile::emit::try_decompile_module;
+    use erek_ir::{Edge, EdgeKind};
+    let phi_in = |pred: BlockId, val: ValueId| -> PhiInput {
+        PhiInput::new(
+            Edge {
+                from: pred,
+                kind: EdgeKind::Normal,
+            },
+            val,
+        )
+    };
+
+    // Provenance queue alignment (#147):
+    // 1. `const manual_it = p1[Symbol.iterator](); manual_it.next();` (`Op::GetIterator` -> `inst_manual_iter`,
+    //    NOT folded into `for..of`!)
+    // 2. `for (const x of p2) { p3(x); yield* p4; yield p5; }`
+    //    - `p2` `Op::GetIterator` (`inst_for_of_iter`) MUST anchor `for (const ... of p2)`
+    //      (NOT shifted by `inst_manual_iter`!)
+    //    - `p4` `[Symbol.iterator]` `Op::SuspendGenerator` (`inst_ys`) MUST anchor `yield* p4`
+    //    - `p5` `Op::SuspendGenerator` (`inst_plain_yield`) MUST anchor `yield p5`!
+    let mut m = mk_module();
+    let f = add_hermes_func(
+        &mut m,
+        "genManualIterBeforeForOfAndYieldStar",
+        FunctionKind::Generator,
+    );
+    let _this = add_param(&mut m, f);
+    let p_manual = add_param(&mut m, f);
+    let p_xs = add_param(&mut m, f);
+    let p_sink = add_param(&mut m, f);
+    let p_del = add_param(&mut m, f);
+    let p_y = add_param(&mut m, f);
+
+    let s_sym = m.sym.intern("Symbol");
+    let s_iter = m.sym.intern("iterator");
+    let s_next = m.sym.intern("next");
+    let s_ret = m.sym.intern("return");
+    let s_thr = m.sym.intern("throw");
+    let s_done = m.sym.intern("done");
+    let s_val = m.sym.intern("value");
+    let s_te = m.sym.intern("TypeError");
+
+    let b_entry = entry_of(&m, f);
+    let b_entry_ret = add_block(&mut m, f);
+    let b_body = add_block(&mut m, f);
+
+    let func_self = load_undef(&mut m, b_entry);
+    let genobj = emit(&mut m, b_entry, Op::CreateGenerator { func: func_self });
+    let m0 = emit(&mut m, b_entry, Op::GetResumeMode { genobj });
+    let z0 = load_number(&mut m, b_entry, 0.0);
+    let eq0 = emit(
+        &mut m,
+        b_entry,
+        Op::Compare {
+            op: CmpOp::StrictEq,
+            lhs: m0,
+            rhs: z0,
+        },
+    );
+    let c0 = emit(
+        &mut m,
+        b_entry,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: eq0,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_entry,
+        Op::CondBranch {
+            cond: c0,
+            true_dest: b_entry_ret,
+            false_dest: b_body,
+        },
+    );
+    link(&mut m, b_entry, b_entry_ret);
+    link(&mut m, b_entry, b_body);
+    let u0 = load_undef(&mut m, b_entry_ret);
+    emit_void(&mut m, b_entry_ret, Op::Return { value: Some(u0) });
+
+    // Unfolded manual `Op::GetIterator` on `p_manual`:
+    let manual_it = emit(&mut m, b_body, Op::GetIterator { obj: p_manual });
+    let inst_manual_iter = {
+        let blk = m.block(b_body).unwrap();
+        *blk.insts.last().unwrap()
+    };
+    let manual_next = emit(
+        &mut m,
+        b_body,
+        Op::LoadProp {
+            object: manual_it,
+            name: s_next,
+        },
+    );
+    let manual_step = emit(
+        &mut m,
+        b_body,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: manual_next,
+            this: Some(manual_it),
+            args: Vec::new(),
+        },
+    );
+    let _ = emit(
+        &mut m,
+        b_body,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: p_sink,
+            this: None,
+            args: vec![manual_step],
+        },
+    );
+
+    // Folded `for (const x of p_xs)` using `Op::GetIterator`:
+    let outer_it = emit(&mut m, b_body, Op::GetIterator { obj: p_xs });
+    let inst_for_of_iter = {
+        let blk = m.block(b_body).unwrap();
+        *blk.insts.last().unwrap()
+    };
+    let outer_next_m = emit(
+        &mut m,
+        b_body,
+        Op::LoadProp {
+            object: outer_it,
+            name: s_next,
+        },
+    );
+    let b_for_hdr = add_block(&mut m, f);
+    emit_void(&mut m, b_body, Op::Branch { dest: b_for_hdr });
+    link(&mut m, b_body, b_for_hdr);
+
+    let b_for_done = add_block(&mut m, f);
+    let b_for_next = add_block(&mut m, f);
+    let b_for_join = add_block(&mut m, f);
+    let b_for_exit = add_block(&mut m, f);
+    let b_ys_pre = add_block(&mut m, f);
+    let b_ys_after = add_block(&mut m, f);
+    let b_for_back = add_block(&mut m, f);
+    let b_for_catch = add_block(&mut m, f);
+
+    let it_phi = emit(
+        &mut m,
+        b_for_hdr,
+        Op::Phi {
+            entries: Vec::new(),
+        },
+    );
+    let it_phi_iid = *m.block(b_for_hdr).unwrap().insts.last().unwrap();
+    let outer_res = emit(
+        &mut m,
+        b_for_hdr,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: outer_next_m,
+            this: Some(it_phi),
+            args: Vec::new(),
+        },
+    );
+    let outer_done = emit(
+        &mut m,
+        b_for_hdr,
+        Op::LoadProp {
+            object: outer_res,
+            name: s_done,
+        },
+    );
+    let outer_dc = emit(
+        &mut m,
+        b_for_hdr,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: outer_done,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_for_hdr,
+        Op::CondBranch {
+            cond: outer_dc,
+            true_dest: b_for_done,
+            false_dest: b_for_next,
+        },
+    );
+    link(&mut m, b_for_hdr, b_for_done);
+    link(&mut m, b_for_hdr, b_for_next);
+
+    let u_done = load_undef(&mut m, b_for_done);
+    emit_void(&mut m, b_for_done, Op::Branch { dest: b_for_join });
+    link(&mut m, b_for_done, b_for_join);
+
+    let outer_elem = emit(
+        &mut m,
+        b_for_next,
+        Op::LoadProp {
+            object: outer_res,
+            name: s_val,
+        },
+    );
+    emit_void(&mut m, b_for_next, Op::Branch { dest: b_for_join });
+    link(&mut m, b_for_next, b_for_join);
+
+    let val_phi = emit(
+        &mut m,
+        b_for_join,
+        Op::Phi {
+            entries: vec![phi_in(b_for_done, u_done), phi_in(b_for_next, outer_elem)],
+        },
+    );
+    let next_it = emit(
+        &mut m,
+        b_for_join,
+        Op::Phi {
+            entries: vec![phi_in(b_for_done, u_done), phi_in(b_for_next, it_phi)],
+        },
+    );
+    let u_chk = load_undef(&mut m, b_for_join);
+    let eq_exit = emit(
+        &mut m,
+        b_for_join,
+        Op::Compare {
+            op: CmpOp::StrictEq,
+            lhs: next_it,
+            rhs: u_chk,
+        },
+    );
+    let c_exit = emit(
+        &mut m,
+        b_for_join,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: eq_exit,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_for_join,
+        Op::CondBranch {
+            cond: c_exit,
+            true_dest: b_for_exit,
+            false_dest: b_ys_pre,
+        },
+    );
+    link(&mut m, b_for_join, b_for_exit);
+    link(&mut m, b_for_join, b_ys_pre);
+
+    // `yield* p_del` inside `for..of`:
+    let _ = emit(
+        &mut m,
+        b_ys_pre,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: p_sink,
+            this: None,
+            args: vec![val_phi],
+        },
+    );
+    let sym_g = emit(
+        &mut m,
+        b_ys_pre,
+        Op::TryGetGlobal {
+            name: s_sym,
+            default: None,
+        },
+    );
+    let sym_iter = emit(
+        &mut m,
+        b_ys_pre,
+        Op::LoadProp {
+            object: sym_g,
+            name: s_iter,
+        },
+    );
+    let del_fn = emit(
+        &mut m,
+        b_ys_pre,
+        Op::LoadPropDyn {
+            object: p_del,
+            key: sym_iter,
+        },
+    );
+    let del_it = emit(
+        &mut m,
+        b_ys_pre,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: del_fn,
+            this: Some(p_del),
+            args: Vec::new(),
+        },
+    );
+    emit_void(&mut m, b_ys_pre, Op::ThrowIfNotObject { value: del_it });
+    let del_next = emit(
+        &mut m,
+        b_ys_pre,
+        Op::LoadProp {
+            object: del_it,
+            name: s_next,
+        },
+    );
+    let u_rv0 = load_undef(&mut m, b_ys_pre);
+
+    let b_ys_hdr = add_block(&mut m, f);
+    let b_ys_done = add_block(&mut m, f);
+    let b_ys_yield = add_block(&mut m, f);
+    let b_ys_ret_hdr = add_block(&mut m, f);
+    let b_ys_next_mode = add_block(&mut m, f);
+    let b_ys_ret_lookup = add_block(&mut m, f);
+    let b_ys_ret_undef = add_block(&mut m, f);
+    let b_ys_ret_call = add_block(&mut m, f);
+    let b_ys_ret_done = add_block(&mut m, f);
+    let b_ys_ret_cont = add_block(&mut m, f);
+    let b_ys_thr_catch = add_block(&mut m, f);
+    let b_ys_thr_undef = add_block(&mut m, f);
+    let b_ys_thr_call = add_block(&mut m, f);
+    let b_ys_thr_done = add_block(&mut m, f);
+    let b_ys_thr_cont = add_block(&mut m, f);
+
+    emit_void(&mut m, b_ys_pre, Op::Branch { dest: b_ys_hdr });
+    link(&mut m, b_ys_pre, b_ys_hdr);
+
+    let rv_phi = emit(
+        &mut m,
+        b_ys_hdr,
+        Op::Phi {
+            entries: Vec::new(),
+        },
+    );
+    let rv_phi_iid = *m.block(b_ys_hdr).unwrap().insts.last().unwrap();
+    let ys_res = emit(
+        &mut m,
+        b_ys_hdr,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: del_next,
+            this: Some(del_it),
+            args: vec![rv_phi],
+        },
+    );
+    emit_void(&mut m, b_ys_hdr, Op::ThrowIfNotObject { value: ys_res });
+    let ys_done = emit(
+        &mut m,
+        b_ys_hdr,
+        Op::LoadProp {
+            object: ys_res,
+            name: s_done,
+        },
+    );
+    let ys_dc = emit(
+        &mut m,
+        b_ys_hdr,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: ys_done,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_ys_hdr,
+        Op::CondBranch {
+            cond: ys_dc,
+            true_dest: b_ys_done,
+            false_dest: b_ys_yield,
+        },
+    );
+    link(&mut m, b_ys_hdr, b_ys_done);
+    link(&mut m, b_ys_hdr, b_ys_yield);
+
+    emit_void(&mut m, b_ys_done, Op::Branch { dest: b_ys_after });
+    link(&mut m, b_ys_done, b_ys_after);
+
+    let y1 = emit(
+        &mut m,
+        b_ys_yield,
+        Op::SuspendGenerator {
+            genobj,
+            value: ys_res,
+        },
+    );
+    let inst_ys = *m.block(b_ys_yield).unwrap().insts.last().unwrap();
+    emit_void(&mut m, b_ys_yield, Op::Branch { dest: b_ys_ret_hdr });
+    link(&mut m, b_ys_yield, b_ys_ret_hdr);
+
+    let inner_phi = emit(
+        &mut m,
+        b_ys_ret_hdr,
+        Op::Phi {
+            entries: Vec::new(),
+        },
+    );
+    let inner_phi_iid = *m.block(b_ys_ret_hdr).unwrap().insts.last().unwrap();
+    let m_ys = emit(&mut m, b_ys_ret_hdr, Op::GetResumeMode { genobj });
+    let z_ys = load_number(&mut m, b_ys_ret_hdr, 0.0);
+    let neq_ys = emit(
+        &mut m,
+        b_ys_ret_hdr,
+        Op::Compare {
+            op: CmpOp::StrictNotEq,
+            lhs: m_ys,
+            rhs: z_ys,
+        },
+    );
+    let c_ys = emit(
+        &mut m,
+        b_ys_ret_hdr,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: neq_ys,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_ys_ret_hdr,
+        Op::CondBranch {
+            cond: c_ys,
+            true_dest: b_ys_next_mode,
+            false_dest: b_ys_ret_lookup,
+        },
+    );
+    link(&mut m, b_ys_ret_hdr, b_ys_next_mode);
+    link(&mut m, b_ys_ret_hdr, b_ys_ret_lookup);
+
+    emit_void(&mut m, b_ys_next_mode, Op::Branch { dest: b_ys_hdr });
+    link(&mut m, b_ys_next_mode, b_ys_hdr);
+
+    let ret_m_raw = emit(
+        &mut m,
+        b_ys_ret_lookup,
+        Op::LoadProp {
+            object: del_it,
+            name: s_ret,
+        },
+    );
+    let b_ys_ret_null = add_block(&mut m, f);
+    let b_ys_ret_disp = add_block(&mut m, f);
+    let u_rl = load_undef(&mut m, b_ys_ret_lookup);
+    let eq_rl = emit(
+        &mut m,
+        b_ys_ret_lookup,
+        Op::Compare {
+            op: CmpOp::StrictEq,
+            lhs: ret_m_raw,
+            rhs: u_rl,
+        },
+    );
+    let c_rl = emit(
+        &mut m,
+        b_ys_ret_lookup,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: eq_rl,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_ys_ret_lookup,
+        Op::CondBranch {
+            cond: c_rl,
+            true_dest: b_ys_ret_null,
+            false_dest: b_ys_ret_disp,
+        },
+    );
+    link(&mut m, b_ys_ret_lookup, b_ys_ret_null);
+    link(&mut m, b_ys_ret_lookup, b_ys_ret_disp);
+    let u_rn = load_undef(&mut m, b_ys_ret_null);
+    emit_void(
+        &mut m,
+        b_ys_ret_null,
+        Op::Branch {
+            dest: b_ys_ret_disp,
+        },
+    );
+    link(&mut m, b_ys_ret_null, b_ys_ret_disp);
+
+    let ret_m = emit(
+        &mut m,
+        b_ys_ret_disp,
+        Op::Phi {
+            entries: vec![
+                phi_in(b_ys_ret_lookup, ret_m_raw),
+                phi_in(b_ys_ret_null, u_rn),
+            ],
+        },
+    );
+    let u_rd = load_undef(&mut m, b_ys_ret_disp);
+    let eq_rd = emit(
+        &mut m,
+        b_ys_ret_disp,
+        Op::Compare {
+            op: CmpOp::StrictEq,
+            lhs: ret_m,
+            rhs: u_rd,
+        },
+    );
+    let c_rd = emit(
+        &mut m,
+        b_ys_ret_disp,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: eq_rd,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_ys_ret_disp,
+        Op::CondBranch {
+            cond: c_rd,
+            true_dest: b_ys_ret_undef,
+            false_dest: b_ys_ret_call,
+        },
+    );
+    link(&mut m, b_ys_ret_disp, b_ys_ret_undef);
+    link(&mut m, b_ys_ret_disp, b_ys_ret_call);
+
+    let emit_outer_close_3 = |m: &mut Module, b: BlockId| -> (BlockId, [BlockId; 2]) {
+        let cl_m = emit(
+            m,
+            b,
+            Op::LoadProp {
+                object: next_it,
+                name: s_ret,
+            },
+        );
+        let u_cl = load_undef(m, b);
+        let neq_cl = emit(
+            m,
+            b,
+            Op::Compare {
+                op: CmpOp::NotEq,
+                lhs: cl_m,
+                rhs: u_cl,
+            },
+        );
+        let c_cl = emit(
+            m,
+            b,
+            Op::UnaryOp {
+                op: UnOp::IsTrue,
+                operand: neq_cl,
+            },
+        );
+        let b_call = add_block(m, f);
+        let b_join = add_block(m, f);
+        emit_void(
+            m,
+            b,
+            Op::CondBranch {
+                cond: c_cl,
+                true_dest: b_call,
+                false_dest: b_join,
+            },
+        );
+        link(m, b, b_call);
+        link(m, b, b_join);
+        let _ = emit(
+            m,
+            b_call,
+            Op::Call {
+                kind: CallKind::Dynamic,
+                callee: cl_m,
+                this: Some(next_it),
+                args: Vec::new(),
+            },
+        );
+        emit_void(m, b_call, Op::Branch { dest: b_join });
+        link(m, b_call, b_join);
+        (b_join, [b_call, b_join])
+    };
+    let (b_ys_ret_undef_end, extra_ru_3) = emit_outer_close_3(&mut m, b_ys_ret_undef);
+    emit_void(
+        &mut m,
+        b_ys_ret_undef_end,
+        Op::Return {
+            value: Some(inner_phi),
+        },
+    );
+
+    let ret_r = emit(
+        &mut m,
+        b_ys_ret_call,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: ret_m,
+            this: Some(del_it),
+            args: vec![inner_phi],
+        },
+    );
+    emit_void(&mut m, b_ys_ret_call, Op::ThrowIfNotObject { value: ret_r });
+    let done_r = emit(
+        &mut m,
+        b_ys_ret_call,
+        Op::LoadProp {
+            object: ret_r,
+            name: s_done,
+        },
+    );
+    let c_dr = emit(
+        &mut m,
+        b_ys_ret_call,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: done_r,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_ys_ret_call,
+        Op::CondBranch {
+            cond: c_dr,
+            true_dest: b_ys_ret_done,
+            false_dest: b_ys_ret_cont,
+        },
+    );
+    link(&mut m, b_ys_ret_call, b_ys_ret_done);
+    link(&mut m, b_ys_ret_call, b_ys_ret_cont);
+
+    let ret_v = emit(
+        &mut m,
+        b_ys_ret_done,
+        Op::LoadProp {
+            object: ret_r,
+            name: s_val,
+        },
+    );
+    let (b_ys_ret_done_end, extra_rd_3) = emit_outer_close_3(&mut m, b_ys_ret_done);
+    emit_void(&mut m, b_ys_ret_done_end, Op::Return { value: Some(ret_v) });
+
+    let y3 = emit(
+        &mut m,
+        b_ys_ret_cont,
+        Op::SuspendGenerator {
+            genobj,
+            value: ret_r,
+        },
+    );
+    emit_void(&mut m, b_ys_ret_cont, Op::Branch { dest: b_ys_ret_hdr });
+    link(&mut m, b_ys_ret_cont, b_ys_ret_hdr);
+
+    let ys_exc = add_exception_param(&mut m, b_ys_thr_catch);
+    let thr_m = emit(
+        &mut m,
+        b_ys_thr_catch,
+        Op::LoadProp {
+            object: del_it,
+            name: s_thr,
+        },
+    );
+    let u_th = load_undef(&mut m, b_ys_thr_catch);
+    let eq_th = emit(
+        &mut m,
+        b_ys_thr_catch,
+        Op::Compare {
+            op: CmpOp::StrictEq,
+            lhs: thr_m,
+            rhs: u_th,
+        },
+    );
+    let c_th = emit(
+        &mut m,
+        b_ys_thr_catch,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: eq_th,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_ys_thr_catch,
+        Op::CondBranch {
+            cond: c_th,
+            true_dest: b_ys_thr_undef,
+            false_dest: b_ys_thr_call,
+        },
+    );
+    link(&mut m, b_ys_thr_catch, b_ys_thr_undef);
+    link(&mut m, b_ys_thr_catch, b_ys_thr_call);
+
+    let cl_m_t = emit(
+        &mut m,
+        b_ys_thr_undef,
+        Op::LoadProp {
+            object: del_it,
+            name: s_ret,
+        },
+    );
+    let _ = emit(
+        &mut m,
+        b_ys_thr_undef,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: cl_m_t,
+            this: Some(del_it),
+            args: Vec::new(),
+        },
+    );
+    let te_g = emit(
+        &mut m,
+        b_ys_thr_undef,
+        Op::TryGetGlobal {
+            name: s_te,
+            default: None,
+        },
+    );
+    let te_inst = emit(
+        &mut m,
+        b_ys_thr_undef,
+        Op::Call {
+            kind: CallKind::New,
+            callee: te_g,
+            this: None,
+            args: Vec::new(),
+        },
+    );
+    emit_throw(&mut m, b_ys_thr_undef, te_inst);
+
+    let res_t = emit(
+        &mut m,
+        b_ys_thr_call,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: thr_m,
+            this: Some(del_it),
+            args: vec![ys_exc],
+        },
+    );
+    emit_void(&mut m, b_ys_thr_call, Op::ThrowIfNotObject { value: res_t });
+    let done_t = emit(
+        &mut m,
+        b_ys_thr_call,
+        Op::LoadProp {
+            object: res_t,
+            name: s_done,
+        },
+    );
+    let c_dt = emit(
+        &mut m,
+        b_ys_thr_call,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: done_t,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_ys_thr_call,
+        Op::CondBranch {
+            cond: c_dt,
+            true_dest: b_ys_thr_done,
+            false_dest: b_ys_thr_cont,
+        },
+    );
+    link(&mut m, b_ys_thr_call, b_ys_thr_done);
+    link(&mut m, b_ys_thr_call, b_ys_thr_cont);
+
+    emit_void(&mut m, b_ys_thr_done, Op::Branch { dest: b_ys_after });
+    link(&mut m, b_ys_thr_done, b_ys_after);
+
+    let y2 = emit(
+        &mut m,
+        b_ys_thr_cont,
+        Op::SuspendGenerator {
+            genobj,
+            value: res_t,
+        },
+    );
+    emit_void(&mut m, b_ys_thr_cont, Op::Branch { dest: b_ys_ret_hdr });
+    link(&mut m, b_ys_thr_cont, b_ys_ret_hdr);
+
+    add_try(
+        &mut m,
+        f,
+        vec![b_ys_yield, b_ys_ret_cont],
+        b_ys_thr_catch,
+        ys_exc,
+    );
+
+    m.inst_mut(rv_phi_iid).unwrap().op = Op::Phi {
+        entries: vec![phi_in(b_ys_pre, u_rv0), phi_in(b_ys_next_mode, inner_phi)],
+    };
+    m.inst_mut(inner_phi_iid).unwrap().op = Op::Phi {
+        entries: vec![
+            phi_in(b_ys_yield, y1),
+            phi_in(b_ys_ret_cont, y3),
+            phi_in(b_ys_thr_cont, y2),
+        ],
+    };
+    let out_phi = emit(
+        &mut m,
+        b_ys_after,
+        Op::Phi {
+            entries: vec![phi_in(b_ys_done, ys_res), phi_in(b_ys_thr_done, res_t)],
+        },
+    );
+    let _ = emit(
+        &mut m,
+        b_ys_after,
+        Op::LoadProp {
+            object: out_phi,
+            name: s_val,
+        },
+    );
+
+    // Plain `yield p_y;` inside `for..of` after `yield* p_del`:
+    let b_py_ret = add_block(&mut m, f);
+    let py_res = emit(
+        &mut m,
+        b_ys_after,
+        Op::SuspendGenerator { genobj, value: p_y },
+    );
+    let inst_plain_yield = *m.block(b_ys_after).unwrap().insts.last().unwrap();
+    let m_py = emit(&mut m, b_ys_after, Op::GetResumeMode { genobj });
+    let z_py = load_number(&mut m, b_ys_after, 0.0);
+    let eq_py = emit(
+        &mut m,
+        b_ys_after,
+        Op::Compare {
+            op: CmpOp::StrictEq,
+            lhs: m_py,
+            rhs: z_py,
+        },
+    );
+    let c_py = emit(
+        &mut m,
+        b_ys_after,
+        Op::UnaryOp {
+            op: UnOp::IsTrue,
+            operand: eq_py,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_ys_after,
+        Op::CondBranch {
+            cond: c_py,
+            true_dest: b_py_ret,
+            false_dest: b_for_back,
+        },
+    );
+    link(&mut m, b_ys_after, b_py_ret);
+    link(&mut m, b_ys_after, b_for_back);
+
+    emit_void(
+        &mut m,
+        b_py_ret,
+        Op::Return {
+            value: Some(py_res),
+        },
+    );
+
+    emit_void(&mut m, b_for_back, Op::Branch { dest: b_for_hdr });
+    link(&mut m, b_for_back, b_for_hdr);
+    m.inst_mut(it_phi_iid).unwrap().op = Op::Phi {
+        entries: vec![phi_in(b_body, outer_it), phi_in(b_for_back, next_it)],
+    };
+
+    let for_exc = add_exception_param(&mut m, b_for_catch);
+    let (b_for_catch_end, _) = emit_outer_close_3(&mut m, b_for_catch);
+    emit_throw(&mut m, b_for_catch_end, for_exc);
+    let mut try_blocks_3 = vec![
+        b_ys_pre,
+        b_ys_hdr,
+        b_ys_done,
+        b_ys_yield,
+        b_ys_ret_hdr,
+        b_ys_next_mode,
+        b_ys_ret_lookup,
+        b_ys_ret_null,
+        b_ys_ret_disp,
+        b_ys_ret_undef,
+        b_ys_ret_call,
+        b_ys_ret_done,
+        b_ys_ret_cont,
+        b_ys_thr_catch,
+        b_ys_thr_undef,
+        b_ys_thr_call,
+        b_ys_thr_done,
+        b_ys_thr_cont,
+        b_ys_after,
+        b_py_ret,
+        b_for_back,
+    ];
+    try_blocks_3.extend(extra_ru_3);
+    try_blocks_3.extend(extra_rd_3);
+    add_try(&mut m, f, try_blocks_3, b_for_catch, for_exc);
+
+    let u_end = load_undef(&mut m, b_for_exit);
+    emit_void(&mut m, b_for_exit, Op::Return { value: Some(u_end) });
+
+    let vr = verify_module(&m);
+    assert!(vr.is_ok(), "verify_module failed: {:?}", vr.errors);
+    let dm = try_decompile_module(
+        &m,
+        &EmitOptions {
+            capture_anchors: true,
+            ..EmitOptions::default()
+        },
+    )
+    .expect("decompile with anchors");
+
+    assert!(
+        dm.text.contains("for (const ")
+            && dm.text.contains(" of p2)")
+            && dm.text.contains("yield* p4;"),
+        "expected folded for..of and yield*:\n{}",
+        dm.text
+    );
+    // `for (const ... of p2)` MUST anchor to `inst_for_of_iter` (NOT `inst_manual_iter`!):
+    assert!(
+        anchors_for_inst(&dm.anchors, inst_for_of_iter).any(|a| {
+            a.precision == AnchorPrecision::Folded
+                && a.target
+                    == AnchorTarget::Instruction {
+                        func: f,
+                        inst: inst_for_of_iter,
+                    }
+                && dm.text[a.text_span.start as usize..a.text_span.end as usize]
+                    .starts_with("for (")
+        }),
+        "ForOf must anchor to inst_for_of_iter even after unfolded manual GetIterator: {:#?}\n{}",
+        dm.anchors,
+        dm.text
+    );
+    assert!(
+        !anchors_for_inst(&dm.anchors, inst_manual_iter).any(|a| {
+            dm.text[a.text_span.start as usize..a.text_span.end as usize].starts_with("for (")
+        }),
+        "unfolded manual GetIterator must NEVER steal ForOf's SourceAnchor: {:#?}",
+        dm.anchors
+    );
+    assert!(
+        anchors_for_inst(&dm.anchors, inst_ys).any(|a| {
+            a.precision == AnchorPrecision::Folded
+                && dm.text[a.text_span.start as usize..a.text_span.end as usize]
+                    .starts_with("yield* p4")
+        }),
+        "yield* p4 must anchor to inst_ys: {:#?}",
+        dm.anchors
+    );
+    assert!(
+        anchors_for_inst(&dm.anchors, inst_plain_yield).any(|a| {
+            dm.text[a.text_span.start as usize..a.text_span.end as usize].contains("yield p5")
+        }),
+        "yield p5 must anchor to inst_plain_yield: {:#?}",
+        dm.anchors
+    );
+
+    // Negative test 1 (#147): replace `TypeError` in `b_ys_thr_undef` with a user global
+    // `CustomSideEffect` constructor — `verify_hbc_throw_catch` MUST reject folding `yield*`!
+    let mut m_bad = m.clone();
+    let s_custom = m_bad.sym.intern("CustomSideEffect");
+    for inst in &mut m_bad.insts {
+        if let Op::TryGetGlobal { name, .. } = &mut inst.op
+            && *name == s_te
+        {
+            *name = s_custom;
+        }
+    }
+    let dm_bad = decompile_module(&m_bad, &EmitOptions::default());
+    assert!(
+        !dm_bad.text.contains("yield* p4") && dm_bad.text.contains("new CustomSideEffect"),
+        "`throw new CustomSideEffect()` inside .throw() catch must NOT fold into yield* (#147):\n{}",
+        dm_bad.text
+    );
+
+    // Negative test 2 (#147): replace `thr_m === undefined` predicate with `p1 === undefined`
+    // (`if (userCond)`) — `is_hbc_protocol_cond_expr` MUST reject folding `yield*`!
+    let mut m_bad_cond = m.clone();
+    for inst in &mut m_bad_cond.insts {
+        if let Op::Compare { lhs, .. } = &mut inst.op
+            && *lhs == thr_m
+        {
+            *lhs = p_manual;
+        }
+    }
+    let dm_bad_cond = decompile_module(&m_bad_cond, &EmitOptions::default());
+    assert!(
+        !dm_bad_cond.text.contains("yield* p4"),
+        "arbitrary `if (userCond)` inside .throw() catch must NOT fold into yield* (#147):\n{}",
+        dm_bad_cond.text
+    );
+
+    // Negative test 3 (#147): external post-loop read `consumeDone(ys_done)` immediately
+    // after `out_phi.value` in `b_ys_after` MUST veto folding `yield*` so `ys_done`'s
+    // declaration is never folded away while leaving an undeclared `ys_done` reference!
+    let mut m_bad_done = m.clone();
+    let s_consume_done = m_bad_done.sym.intern("consumeDone");
+    let tail_after_val: Vec<_> = m_bad_done
+        .block_mut(b_ys_after)
+        .unwrap()
+        .insts
+        .drain(2..)
+        .collect();
+    let fn_consume = emit(
+        &mut m_bad_done,
+        b_ys_after,
+        Op::TryGetGlobal {
+            name: s_consume_done,
+            default: None,
+        },
+    );
+    let _ = emit(
+        &mut m_bad_done,
+        b_ys_after,
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: fn_consume,
+            this: None,
+            args: vec![ys_done],
+        },
+    );
+    m_bad_done
+        .block_mut(b_ys_after)
+        .unwrap()
+        .insts
+        .extend(tail_after_val);
+    let vr_bad_done = verify_module(&m_bad_done);
+    assert!(
+        vr_bad_done.is_ok(),
+        "verify_module failed on m_bad_done: {:?}",
+        vr_bad_done.errors
+    );
+    let dm_bad_done = decompile_module(&m_bad_done, &EmitOptions::default());
+    assert_eq!(
+        dm_bad_done.stats.folds.yield_star_sites, 0,
+        "external read of `ys_done` after Hermes yield* loop must veto yield* fold (#147):\n{}",
+        dm_bad_done.text
+    );
+    let consumed_arg = dm_bad_done
+        .text
+        .split_once("consumeDone(")
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(arg, _)| arg.trim())
+        .expect("expected consumeDone(<done_temp>) call in output");
+    assert!(
+        !dm_bad_done.text.contains("yield* p4")
+            && (dm_bad_done
+                .text
+                .contains(&format!("const {consumed_arg} ="))
+                || dm_bad_done.text.contains(&format!("let {consumed_arg}"))
+                || dm_bad_done.text.contains(&format!("var {consumed_arg}"))),
+        "expected unfolded delegation loop keeping `{consumed_arg}` declared for `consumeDone({consumed_arg})` (#147):\n{}",
+        dm_bad_done.text
+    );
+}

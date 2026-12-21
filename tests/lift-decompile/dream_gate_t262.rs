@@ -397,6 +397,7 @@ fn dream_gate_t262_oracle() {
 /// fixed GeneratorPrototype/throw/try-catch-within-catch (delisted) — 2677.
 /// #113 (`corpus-abc-v2`, 2026-12-04): widened `test262` via upstream
 /// `es2panda/test/test262harness.js` + `includes:` + `async` + `module`
-/// (`2,685` -> `3,533` rows): `3,500 / 3,533` pass; `33` documented rows
+/// (`2,685` -> `3,533` rows).
+/// #147 (2026-12-20): `3,533 / 3,533` pass (`100.00%`); `0` documented rows
 /// in `scripts/test262-dream-divergences.json`.
-const T262_PASS_FLOOR: usize = 3500;
+const T262_PASS_FLOOR: usize = 3533;

@@ -1450,3 +1450,584 @@ fn tower_handler_without_binding() {
         s.body
     );
 }
+
+/// Issue `#147` Part 3.1: nested `CutTryPlan` where inner `p` has an abrupt
+/// rethrow `CleanUp` handler (`rejoin_0 == None`) and outer `q` in `outer_chain`
+/// rejoins at the deferred join continuation (`rejoin_entry == Some(_)`).
+#[test]
+fn cut_try_abrupt_inner_cleanup_with_rejoining_outer_finally_hoists() {
+    let mut m = mk_module();
+    let f = add_func_named(&mut m, "nestedCutAbruptInner");
+    let b0 = entry_of(&m, f);
+    let _this = add_param(&mut m, f);
+    let p1 = add_param(&mut m, f);
+    let p2 = add_param(&mut m, f);
+    let t = add_block(&mut m, f);
+    let e = add_block(&mut m, f);
+    let j = add_block(&mut m, f);
+    let h_inner = add_block(&mut m, f);
+    let h_outer = add_block(&mut m, f);
+
+    // b0 -> t (abrupt throw) / e (falls to unprotected join `j`).
+    let c = istrue(&mut m, b0, p1);
+    cond_on(&mut m, b0, c, t, e);
+    emit_void(&mut m, t, Op::Throw { value: p2 });
+    call_p1(&mut m, e, p1);
+    emit_void(&mut m, e, Op::Branch { dest: j });
+    call_p1(&mut m, j, p2);
+    emit_void(&mut m, j, Op::Return { value: None });
+
+    // Inner handler `h_inner`: abrupt `CleanUp` rethrow (`rejoin_0 == None`).
+    let e_in = add_exception_param(&mut m, h_inner);
+    emit_void(&mut m, h_inner, Op::Throw { value: e_in });
+
+    // Outer handler `h_outer`: protects `b0..e` AND `h_inner`, and rejoins at `j`!
+    let e_out = add_exception_param(&mut m, h_outer);
+    call_p1(&mut m, h_outer, e_out);
+    emit_void(&mut m, h_outer, Op::Branch { dest: j });
+
+    link(&mut m, b0, t);
+    link(&mut m, b0, e);
+    link(&mut m, e, j);
+    link(&mut m, h_outer, j);
+
+    add_try(&mut m, f, vec![b0, t, e], h_inner, e_in);
+    m.func_mut(f).unwrap().try_regions.push(TryRegion {
+        protected: vec![b0, t, e, h_inner],
+        catches: vec![Catch {
+            handler: h_outer,
+            exception: e_out,
+            type_class: None,
+        }],
+    });
+    for blk in [b0, t, e, h_inner] {
+        link_exc(&mut m, blk, h_outer);
+    }
+
+    let s = structure(&m, f);
+    assert_eq!(
+        s.stats.try_join_hoists, 1,
+        "abrupt inner + rejoining outer CutTryPlan must hoist: {:?}",
+        s.stats
+    );
+    let mut all = Vec::new();
+    flat(&s.body, &mut all);
+    let try_count = all
+        .iter()
+        .filter(|n| matches!(n, SNode::Try { .. }))
+        .count();
+    assert_eq!(
+        try_count, 2,
+        "both inner and outer Try handlers must be preserved without duplication: {:?}",
+        s.body
+    );
+
+    // Verify exact nesting structure, handler identities, and single post-Try placement of `j`:
+    let Some(outer_pos) = s.body.iter().position(|n| matches!(n, SNode::Try { .. })) else {
+        panic!("expected top-level outer SNode::Try: {:?}", s.body);
+    };
+    let SNode::Try {
+        body: outer_body,
+        catches: outer_catches,
+        finally: None,
+        ..
+    } = &s.body[outer_pos]
+    else {
+        panic!(
+            "expected outer Try without finally: {:?}",
+            s.body[outer_pos]
+        );
+    };
+    assert_eq!(outer_catches.len(), 1);
+    // `h_outer` calls `p1(e_out)` (not `Throw`), whereas `h_inner` is an abrupt `Throw(e_in)`.
+    let mut outer_catch_nodes = Vec::new();
+    flat(&outer_catches[0].body, &mut outer_catch_nodes);
+    let outer_catch_has_call = outer_catch_nodes.iter().any(|n| match n {
+        SNode::Stmts(ls) => ls.iter().any(|l| {
+            matches!(
+                l,
+                erek_decompile::structure::Leaf::Raw(erek_decompile::recover::Stmt::Expr(
+                    erek_decompile::sugar::Expr::Call { .. }
+                ))
+            )
+        }),
+        _ => false,
+    });
+    assert!(
+        outer_catch_has_call,
+        "outer Try catch must be h_outer (with call): {outer_catches:?}"
+    );
+    let inner_try = outer_body
+        .iter()
+        .find_map(|n| match n {
+            SNode::Try { catches, .. } => Some(catches),
+            _ => None,
+        })
+        .expect("outer Try.body must wrap inner Try");
+    assert_eq!(inner_try.len(), 1);
+    let mut inner_catch_nodes = Vec::new();
+    flat(&inner_try[0].body, &mut inner_catch_nodes);
+    let inner_catch_is_throw = inner_catch_nodes.iter().any(|n| match n {
+        SNode::Stmts(ls) => ls.iter().any(|l| {
+            matches!(
+                l,
+                erek_decompile::structure::Leaf::Raw(erek_decompile::recover::Stmt::Throw(_))
+            )
+        }),
+        _ => false,
+    });
+    assert!(
+        inner_catch_is_throw,
+        "inner Try catch must be abrupt h_inner rethrow: {inner_try:?}"
+    );
+    // The deferred join block `j` (`call_p1(p2); return;`) must sit AFTER `s.body[outer_pos]`
+    // and execute `Return` exactly once in the structured AST.
+    let post_outer = &s.body[outer_pos + 1..];
+    let mut post_flat = Vec::new();
+    flat(post_outer, &mut post_flat);
+    let post_returns = post_flat
+        .iter()
+        .filter(|n| match n {
+            SNode::Stmts(ls) => ls.iter().any(|l| {
+                matches!(
+                    l,
+                    erek_decompile::structure::Leaf::Raw(erek_decompile::recover::Stmt::Return(_))
+                )
+            }),
+            _ => false,
+        })
+        .count();
+    let total_returns = all
+        .iter()
+        .filter(|n| match n {
+            SNode::Stmts(ls) => ls.iter().any(|l| {
+                matches!(
+                    l,
+                    erek_decompile::structure::Leaf::Raw(erek_decompile::recover::Stmt::Return(_))
+                )
+            }),
+            _ => false,
+        })
+        .count();
+    assert_eq!(
+        (post_returns, total_returns),
+        (1, 1),
+        "deferred join j must appear exactly once after outer Try: {:?}",
+        s.body
+    );
+}
+
+/// Coercive loose-equality prefix guard (#147): in `defer_prefix_phi_only` (`try_cut.rs`), a deferred
+/// try-path-only prefix terminator testing `p1 == 0` (`CmpOp::Eq` against a non-nullish
+/// primitive literal) invokes `ToPrimitive(p1)` when `p1` is an Object and CAN throw,
+/// so join hoisting must decline (`try_join_hoists == 0`), whereas `p1 == null` and
+/// `p1 === 0` cannot throw and hoist cleanly (`try_join_hoists == 1`).
+#[test]
+fn cut_try_defer_prefix_rejects_coercive_loose_eq_and_accepts_nullish_or_strict_eq() {
+    let build_prefix_cond_case = |op: erek_ir::op::CmpOp, lit: erek_ir::consts::Const| {
+        let mut m = mk_module();
+        let f = add_func_named(&mut m, "f");
+        let b0 = entry_of(&m, f);
+        let _this = add_param(&mut m, f);
+        let p1 = add_param(&mut m, f);
+        let p2 = add_param(&mut m, f);
+        let t = add_block(&mut m, f);
+        let e = add_block(&mut m, f);
+        let mid = add_block(&mut m, f);
+        let mid_t = add_block(&mut m, f);
+        let mid_f = add_block(&mut m, f);
+        let j = add_block(&mut m, f);
+        let h = add_block(&mut m, f);
+
+        let c = istrue(&mut m, b0, p1);
+        cond_on(&mut m, b0, c, t, e);
+        emit_void(&mut m, t, Op::Throw { value: p2 });
+        let tmp = call_p1(&mut m, e, p1);
+        emit_void(&mut m, e, Op::Branch { dest: mid });
+
+        // `mid` (unprotected prefix before rejoin `j`): pure phi/empty main stmts,
+        // branching on `tmp <op> <lit>` into two empty arms that merge into `j`.
+        let cid = m.consts.push(lit);
+        let rhs = emit(&mut m, mid, Op::LoadConst(cid));
+        let cmp_v = emit(&mut m, mid, Op::Compare { op, lhs: tmp, rhs });
+        cond_on(&mut m, mid, cmp_v, mid_t, mid_f);
+        emit_void(&mut m, mid_t, Op::Branch { dest: j });
+        emit_void(&mut m, mid_f, Op::Branch { dest: j });
+
+        call_p1(&mut m, j, p2);
+        emit_void(&mut m, j, Op::Return { value: None });
+
+        let exc = add_exception_param(&mut m, h);
+        call_p1(&mut m, h, exc);
+        emit_void(&mut m, h, Op::Branch { dest: j });
+
+        link(&mut m, b0, t);
+        link(&mut m, b0, e);
+        link(&mut m, e, mid);
+        link(&mut m, mid, mid_t);
+        link(&mut m, mid, mid_f);
+        link(&mut m, mid_t, j);
+        link(&mut m, mid_f, j);
+        link(&mut m, h, j);
+        add_try(&mut m, f, vec![b0, t, e], h, exc);
+        (m, f)
+    };
+
+    // Negative: `p1 == 0` (`ToPrimitive` can throw!) -> bail (`try_join_hoists == 0`).
+    let (m_bad, f_bad) =
+        build_prefix_cond_case(erek_ir::op::CmpOp::Eq, erek_ir::consts::Const::number(0.0));
+    assert_hoist_bailed(&structure(&m_bad, f_bad));
+
+    // Positive 1: `p1 == null` (nullish comparison never calls `ToPrimitive`) -> hoists!
+    let (m_null, f_null) =
+        build_prefix_cond_case(erek_ir::op::CmpOp::Eq, erek_ir::consts::Const::Null);
+    assert_eq!(
+        structure(&m_null, f_null).stats.try_join_hoists,
+        1,
+        "`p1 == null` prefix terminator cannot throw and must allow try_join_hoist"
+    );
+
+    // Positive 2: `p1 === 0` (strict equality never calls `ToPrimitive`) -> hoists!
+    let (m_strict, f_strict) = build_prefix_cond_case(
+        erek_ir::op::CmpOp::StrictEq,
+        erek_ir::consts::Const::number(0.0),
+    );
+    assert_eq!(
+        structure(&m_strict, f_strict).stats.try_join_hoists,
+        1,
+        "`p1 === 0` prefix terminator cannot throw and must allow try_join_hoist"
+    );
+}
+
+/// Shared nested catch handler (`aset.contains(&h)`) inside an outer catch `a`:
+/// when `tr` inside `a` jumps on normal completion directly to its own `.catchall`
+/// handler `h` (`es2abc --opt-level 2` `AsyncIteratorClose` rethrow continuation
+/// `v1 = v0; throw outer_e;`), `build_shims` retains `h`'s shim iff `approx_sets[&h]`
+/// is closed, acyclic, 100% abrupt (`throw` / `return`), `CatchBind`-independent,
+/// pure, and idempotent (`H ; H ≡ H`), and falls back to `"body unavailable"` on
+/// any violation (`x = x + 1`, reading `written_phis` in `PhiAssign` RHS, or reading
+/// `h`'s own `CatchBind`).
+#[test]
+fn shared_nested_abrupt_idempotent_catch_shim_retained_and_violations_rejected() {
+    let has_unavailable_honest = |body: &[SNode]| -> bool {
+        let mut all = Vec::new();
+        flat(body, &mut all);
+        all.iter().any(|n| {
+            matches!(
+                n,
+                SNode::Honest(msg) if msg.contains("body unavailable")
+            )
+        })
+    };
+
+    struct SharedNestedEnv {
+        b_inner: BlockId,
+        h_inner: BlockId,
+        outer_e: ValueId,
+        inner_e: ValueId,
+        v0: ValueId,
+    }
+
+    // Helper building an outer try `b0 -> h_outer`, where `h_outer` executes an
+    // inner `try { call(p1); jmp h_inner } catch (inner_e) { h_inner }`.
+    let build_shared_nested_fixture = |populate_h_inner: &dyn Fn(&mut Module, SharedNestedEnv)| {
+        let mut m = mk_module();
+        let f = add_func_named(&mut m, "sharedNestedHandler");
+        let b0 = entry_of(&m, f);
+        let _this = add_param(&mut m, f);
+        let p1 = add_param(&mut m, f);
+        let p2 = add_param(&mut m, f);
+
+        let h_outer = add_block(&mut m, f);
+        let b_inner = add_block(&mut m, f);
+        let h_inner = add_block(&mut m, f);
+
+        // b0 (protected by outer try): side-effect call then return.
+        call_p1(&mut m, b0, p1);
+        emit_void(&mut m, b0, Op::Return { value: None });
+
+        // h_outer: binds `outer_e`, enters `b_inner` (protected by inner try).
+        let outer_e = add_exception_param(&mut m, h_outer);
+        let v0 = emit(&mut m, h_outer, Op::Mov { src: p2 });
+        emit_void(&mut m, h_outer, Op::Branch { dest: b_inner });
+
+        // b_inner (protected by inner try): calls `p1`, then jumps on NORMAL
+        // completion directly to its own `.catchall` handler `h_inner`!
+        call_p1(&mut m, b_inner, p1);
+        emit_void(&mut m, b_inner, Op::Branch { dest: h_inner });
+
+        let inner_e = add_exception_param(&mut m, h_inner);
+        link(&mut m, h_outer, b_inner);
+        link(&mut m, b_inner, h_inner);
+        populate_h_inner(
+            &mut m,
+            SharedNestedEnv {
+                b_inner,
+                h_inner,
+                outer_e,
+                inner_e,
+                v0,
+            },
+        );
+
+        add_try(&mut m, f, vec![b0], h_outer, outer_e);
+        add_try(&mut m, f, vec![b_inner], h_inner, inner_e);
+        (m, f, h_inner)
+    };
+
+    // 1. Positive A: `v1 = v0; throw outer_e;` (with `Phi` on `h_inner` fed from
+    //    `b_inner` and exceptional edge, plus throwing `outer_e`).
+    {
+        let (m, f, h_inner) = build_shared_nested_fixture(&|m, env| {
+            let _phi = emit(
+                m,
+                env.h_inner,
+                Op::Phi {
+                    entries: vec![
+                        erek_ir::PhiInput::normal(env.b_inner, env.v0),
+                        erek_ir::PhiInput::exceptional(env.b_inner, env.v0),
+                    ],
+                },
+            );
+            emit_void(m, env.h_inner, Op::Throw { value: env.outer_e });
+        });
+        let rf = recover_func(&m, f);
+        let s = structure_func(&m, &rf);
+        assert!(
+            !has_unavailable_honest(&s.body),
+            "pure abrupt idempotent shared handler `v1 = v0; throw outer_e;` must receive its shim: {:?}",
+            s.body
+        );
+        // Verify the inner Try inside `h_outer`'s catch clause has `Throw` in its catch body.
+        let mut all = Vec::new();
+        flat(&s.body, &mut all);
+        let try_nodes: Vec<_> = all
+            .iter()
+            .filter_map(|n| match n {
+                SNode::Try { catches, .. } => Some(catches),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            try_nodes.len(),
+            2,
+            "expected outer + inner Try: {:?}",
+            s.body
+        );
+        let inner_catch_body = &try_nodes[1][0].body;
+        let mut inner_flat = Vec::new();
+        flat(inner_catch_body, &mut inner_flat);
+        assert!(
+            inner_flat.iter().any(|n| match n {
+                SNode::Stmts(ls) => ls.iter().any(|l| matches!(l, Leaf::Raw(Stmt::Throw(_)))),
+                _ => false,
+            }),
+            "inner catch shim for B{} must emit `throw outer_e;`: {inner_catch_body:?}",
+            h_inner.index()
+        );
+    }
+
+    // 2. Positive B: `v_tmp = outer_e; throw v_tmp;` (`written_phis` read by final `Throw`,
+    //    while `PhiAssign` RHS reads untouched outer invariant `outer_e ∉ written_phis`).
+    {
+        let (m, f, h_inner) = build_shared_nested_fixture(&|m, env| {
+            emit_void(m, env.h_inner, Op::Throw { value: env.outer_e });
+        });
+        let mut rf = recover_func(&m, f);
+        let outer_name = match &rf.blocks[1].stmts[0] {
+            Stmt::CatchBind { name } => name.clone(),
+            other => panic!("expected outer CatchBind: {other:?}"),
+        };
+        if let Some(blk) = rf.blocks.iter_mut().find(|b| b.block == h_inner) {
+            let bind = blk.stmts[0].clone();
+            blk.stmts = vec![
+                bind,
+                Stmt::Throw(Expr::Ident("v_tmp".to_string())),
+                Stmt::PhiAssign {
+                    target: "v_tmp".to_string(),
+                    value: Expr::Ident(outer_name),
+                    to: h_inner,
+                    exceptional: true,
+                },
+            ];
+        }
+        rf.blocks[0].stmts.insert(
+            0,
+            Stmt::PhiDecl {
+                name: "v_tmp".to_string(),
+                value_id: ValueId::new(900),
+            },
+        );
+        let s = structure_func(&m, &rf);
+        assert!(
+            !has_unavailable_honest(&s.body),
+            "idempotent `v_tmp = outer_e; throw v_tmp;` shared handler must receive its shim: {:?}",
+            s.body
+        );
+    }
+
+    // 3. Negative A: non-idempotent `x = x + 1` / reading `written_phis` in `PhiAssign` RHS
+    //    (`y = x; x = outer_e; throw y;`) -> MUST fall back to `"body unavailable"`.
+    {
+        let (m, f, h_inner) = build_shared_nested_fixture(&|m, env| {
+            emit_void(m, env.h_inner, Op::Throw { value: env.outer_e });
+        });
+        let mut rf = recover_func(&m, f);
+        let outer_name = match &rf.blocks[1].stmts[0] {
+            Stmt::CatchBind { name } => name.clone(),
+            other => panic!("expected outer CatchBind: {other:?}"),
+        };
+        rf.blocks[0].stmts.insert(
+            0,
+            Stmt::PhiDecl {
+                name: "x_phi".to_string(),
+                value_id: ValueId::new(901),
+            },
+        );
+        rf.blocks[0].stmts.insert(
+            1,
+            Stmt::PhiDecl {
+                name: "y_phi".to_string(),
+                value_id: ValueId::new(902),
+            },
+        );
+        // Case 3a: pure copy chain reading `x_phi ∈ written_phis` in `PhiAssign` RHS.
+        let mut rf_swap = rf.clone();
+        if let Some(blk) = rf_swap.blocks.iter_mut().find(|b| b.block == h_inner) {
+            let bind = blk.stmts[0].clone();
+            blk.stmts = vec![
+                bind,
+                Stmt::Throw(Expr::Ident("y_phi".to_string())),
+                Stmt::PhiAssign {
+                    target: "y_phi".to_string(),
+                    value: Expr::Ident("x_phi".to_string()),
+                    to: h_inner,
+                    exceptional: true,
+                },
+                Stmt::PhiAssign {
+                    target: "x_phi".to_string(),
+                    value: Expr::Ident(outer_name),
+                    to: h_inner,
+                    exceptional: true,
+                },
+            ];
+        }
+        let s_swap = structure_func(&m, &rf_swap);
+        assert!(
+            has_unavailable_honest(&s_swap.body),
+            "reading `written_phis` in `PhiAssign` RHS breaks `H ; H ≡ H` and must emit body unavailable: {:?}",
+            s_swap.body
+        );
+
+        // Case 3b: `x_phi = x_phi + 1; throw x_phi;` (`Expr::Binary` + self-mutation).
+        let mut rf_inc = rf;
+        if let Some(blk) = rf_inc.blocks.iter_mut().find(|b| b.block == h_inner) {
+            let bind = blk.stmts[0].clone();
+            blk.stmts = vec![
+                bind,
+                Stmt::Throw(Expr::Ident("x_phi".to_string())),
+                Stmt::PhiAssign {
+                    target: "x_phi".to_string(),
+                    value: Expr::Binary {
+                        op: erek_ir::op::BinOp::Add,
+                        left: Box::new(Expr::Ident("x_phi".to_string())),
+                        right: Box::new(Expr::Lit(Lit::Number(1.0_f64.to_bits()))),
+                    },
+                    to: h_inner,
+                    exceptional: true,
+                },
+            ];
+        }
+        let s_inc = structure_func(&m, &rf_inc);
+        assert!(
+            has_unavailable_honest(&s_inc.body),
+            "`x = x + 1` shared handler must emit body unavailable: {:?}",
+            s_inc.body
+        );
+    }
+
+    // 4. Negative B: shared handler reading its own `CatchBind` (`throw inner_e;`) ->
+    //    MUST fall back to `"body unavailable"`.
+    {
+        let (m, f, _) = build_shared_nested_fixture(&|m, env| {
+            emit_void(m, env.h_inner, Op::Throw { value: env.inner_e });
+        });
+        let s = structure(&m, f);
+        assert!(
+            has_unavailable_honest(&s.body),
+            "shared handler reading its own CatchBind (`throw inner_e`) must emit body unavailable: {:?}",
+            s.body
+        );
+    }
+
+    // 5. Negative C: partially overlapping `TryRegion` protecting `[b_outside_set, h_inner]`
+    //    (not wholly contained in `set`, yet intersecting `set`) -> MUST reject the shared
+    //    shim so duplicating `h_inner` cannot drop that `TryRegion`'s handler on `h_inner`'s `Throw` (#147).
+    {
+        let (mut m, f, h_inner) = build_shared_nested_fixture(&|m, env| {
+            emit_void(m, env.h_inner, Op::Throw { value: env.outer_e });
+        });
+        let b_outside = add_block(&mut m, f);
+        emit_void(&mut m, b_outside, Op::Return { value: None });
+        let h_partial = add_block(&mut m, f);
+        let partial_e = add_exception_param(&mut m, h_partial);
+        emit_void(&mut m, h_partial, Op::Return { value: None });
+        add_try(&mut m, f, vec![b_outside, h_inner], h_partial, partial_e);
+
+        let s = structure(&m, f);
+        assert!(
+            has_unavailable_honest(&s.body),
+            "partially overlapping TryRegion intersecting shared handler `set` must reject shared shim (#147): {:?}",
+            s.body
+        );
+    }
+
+    // 6. Negative D: multi-block shared handler `[h_inner -> h_sink]` where a `TryRegion`
+    //    protects `b_inner`, `h_outer`, and `h_inner` but NOT `h_sink` (partial overlap
+    //    on `set`) -> MUST reject so `h_sink` never gains a spurious enclosing handler!
+    {
+        let mut m = mk_module();
+        let f = add_func_named(&mut m, "sharedMultiBlockPartialTry");
+        let b0 = entry_of(&m, f);
+        let _this = add_param(&mut m, f);
+        let p1 = add_param(&mut m, f);
+
+        let h_outer = add_block(&mut m, f);
+        let b_inner = add_block(&mut m, f);
+        let h_inner = add_block(&mut m, f);
+        let h_sink = add_block(&mut m, f);
+        let h_top = add_block(&mut m, f);
+
+        call_p1(&mut m, b0, p1);
+        emit_void(&mut m, b0, Op::Return { value: None });
+
+        let outer_e = add_exception_param(&mut m, h_outer);
+        emit_void(&mut m, h_outer, Op::Branch { dest: b_inner });
+
+        call_p1(&mut m, b_inner, p1);
+        emit_void(&mut m, b_inner, Op::Branch { dest: h_inner });
+
+        let inner_e = add_exception_param(&mut m, h_inner);
+        emit_void(&mut m, h_inner, Op::Branch { dest: h_sink });
+        emit_void(&mut m, h_sink, Op::Throw { value: outer_e });
+
+        let top_e = add_exception_param(&mut m, h_top);
+        emit_void(&mut m, h_top, Op::Return { value: None });
+
+        link(&mut m, h_outer, b_inner);
+        link(&mut m, b_inner, h_inner);
+        link(&mut m, h_inner, h_sink);
+
+        // `h_top` protects `b0, h_outer, b_inner, h_inner` yet omits `h_sink`!
+        add_try(&mut m, f, vec![b0, h_outer, b_inner, h_inner], h_top, top_e);
+        add_try(&mut m, f, vec![b0], h_outer, outer_e);
+        add_try(&mut m, f, vec![b_inner], h_inner, inner_e);
+
+        let s = structure(&m, f);
+        assert!(
+            has_unavailable_honest(&s.body),
+            "TryRegion partially covering `[h_inner]` but omitting `[h_sink]` must reject shared shim (#147): {:?}",
+            s.body
+        );
+    }
+}

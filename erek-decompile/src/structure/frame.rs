@@ -1,5 +1,7 @@
 //! Structurer emission frames, `TryPlan` coverage memoization, and cut-split trees.
 
+use std::collections::BTreeMap;
+
 use super::*;
 
 /// What follows a region in emission order (for the clean-loop-form
@@ -109,6 +111,18 @@ pub(in crate::structure) struct ArmBody {
     pub(in crate::structure) done: String,
     /// The arm's blocks.
     pub(in crate::structure) slice: BTreeSet<BlockId>,
+}
+
+/// Active enclosing loop exit scope for handler-shim cut edges targeting an
+/// immediate post-loop continuation block (`break L$<header>;`, `#147`).
+#[derive(Clone, Debug)]
+pub(in crate::structure) struct ShimLoopScope {
+    /// Immediate post-loop continuation block reached by breaking this loop.
+    pub(in crate::structure) break_target: BlockId,
+    /// Candidate loop label (`L$<header.index()>`).
+    pub(in crate::structure) label: String,
+    /// Set to `true` when at least one handler-shim cut edge emits `break <label>;`.
+    pub(in crate::structure) used: bool,
 }
 
 /// An in-flight join hoist (d-P5, RC1): unprotected tail region nodes
@@ -286,6 +300,8 @@ pub(in crate::structure) struct Frame {
     pub(in crate::structure) cov_memo: HashMap<RegionId, Cov>,
     pub(in crate::structure) blocks_memo: HashMap<RegionId, BTreeSet<BlockId>>,
     pub(in crate::structure) plan_of_memo: HashMap<BlockId, Option<usize>>,
+    /// Lazy block -> sorted covering `plans` indices lookup (`#147`).
+    pub(in crate::structure) plans_by_block: Option<BTreeMap<BlockId, Vec<usize>>>,
     pub(in crate::structure) arm_scopes: Vec<ArmScope>,
     pub(in crate::structure) arm_bodies: Vec<ArmBody>,
     pub(in crate::structure) if_join_scopes: Vec<(BlockId, String)>,
@@ -354,6 +370,7 @@ impl Frame {
             cov_memo: HashMap::new(),
             blocks_memo: HashMap::new(),
             plan_of_memo: HashMap::new(),
+            plans_by_block: None,
             arm_scopes: Vec::new(),
             arm_bodies: Vec::new(),
             if_join_scopes: Vec::new(),
@@ -387,6 +404,22 @@ impl Frame {
             .find(|&i| self.plans[i].protected.contains(&b));
         self.plan_of_memo.insert(b, p);
         p
+    }
+
+    /// Sorted list of all `plans` indices whose `protected` set contains `b` (`#147`),
+    /// populated lazily once in `O(P log B)` where `P = sum |plan.protected|` and `B`
+    /// is the number of protected blocks (`Frame::plans` is immutable).
+    pub(in crate::structure) fn plans_covering_block(&mut self, b: BlockId) -> &[usize] {
+        let map = self.plans_by_block.get_or_insert_with(|| {
+            let mut m: BTreeMap<BlockId, Vec<usize>> = BTreeMap::new();
+            for (p_idx, plan) in self.plans.iter().enumerate() {
+                for &blk in &plan.protected {
+                    m.entry(blk).or_default().push(p_idx);
+                }
+            }
+            m
+        });
+        map.get(&b).map_or(&[], Vec::as_slice)
     }
 
     /// Every block of a region node (iterative post-order memoization).
