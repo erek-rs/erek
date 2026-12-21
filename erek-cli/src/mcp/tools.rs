@@ -3,7 +3,6 @@
 
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use erek::ErekError;
@@ -36,13 +35,56 @@ const MIN_SEARCH_SCAN_HITS: usize = 10_000;
 /// `erek_session` `action: "status"`.
 const STATUS_SNAPSHOT_MODULE_PREVIEW_LIMIT: usize = 8;
 
+/// Newly minted session handle produced by a successful mutating MCP tool call,
+/// tracked so batch execution can automatically release the resource if the
+/// serialized response itself overflows the remaining batch byte budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AllocatedHandle {
+    Snapshot(SnapshotId),
+    Scan(ScanId),
+    Job(JobId),
+}
+
+impl AllocatedHandle {
+    /// Release this newly minted handle from `session` so an unreturned batch
+    /// response never leaks an orphaned snapshot, scan, or background job
+    /// (including any `ScanId` produced by `Job(id)` when
+    /// `max_retained_terminal_jobs == 0` has already pruned `id`).
+    pub(crate) fn rollback(self, session: &Session) {
+        match self {
+            Self::Snapshot(id) => {
+                let _ = session.close_snapshot(id);
+            }
+            Self::Scan(id) => {
+                let _ = session.evict_scan(id);
+            }
+            Self::Job(id) => session.abort_and_evict_job(id),
+        }
+    }
+}
+
+/// Successful MCP tool output paired with any newly minted session handle.
+pub(crate) struct ToolSuccess {
+    pub(crate) structured: Value,
+    pub(crate) allocated: Option<AllocatedHandle>,
+}
+
+impl ToolSuccess {
+    pub(crate) const fn pure(structured: Value) -> Self {
+        Self {
+            structured,
+            allocated: None,
+        }
+    }
+}
+
 /// Outcome of dispatching a `tools/call` invocation.
 pub(crate) enum ToolCallOutcome {
     /// Unknown tool name or schema/deserialization mismatch -> JSON-RPC `-32602`.
     InvalidParams(String),
-    /// Valid tool invocation producing either `Ok(structured_value)` or a
+    /// Valid tool invocation producing either `Ok(ToolSuccess)` or a
     /// structured domain `Err(ErekError)` (`isError: true`).
-    DomainResult(Result<Value, ErekError>),
+    DomainResult(Result<ToolSuccess, ErekError>),
 }
 
 fn serialize_tool_value<T: Serialize>(val: &T) -> Result<Value, ErekError> {
@@ -53,6 +95,23 @@ fn serialize_tool_value<T: Serialize>(val: &T) -> Result<Value, ErekError> {
             format!("failed serializing MCP tool result: {e}"),
         )
     })
+}
+
+fn serialize_allocated_tool_value<T: Serialize>(
+    session: &Session,
+    val: &T,
+    allocated: AllocatedHandle,
+) -> Result<ToolSuccess, ErekError> {
+    match serialize_tool_value(val) {
+        Ok(structured) => Ok(ToolSuccess {
+            structured,
+            allocated: Some(allocated),
+        }),
+        Err(err) => {
+            allocated.rollback(session);
+            Err(err)
+        }
+    }
 }
 
 fn invalid_arg(msg: impl Into<String>) -> ErekError {
@@ -79,31 +138,41 @@ pub(crate) fn dispatch_tool(
             }
         },
         "erek_tree" => match serde_json::from_value::<TreeArgs>(arguments) {
-            Ok(args) => ToolCallOutcome::DomainResult(handle_tree(session, args)),
+            Ok(args) => {
+                ToolCallOutcome::DomainResult(handle_tree(session, args).map(ToolSuccess::pure))
+            }
             Err(e) => {
                 ToolCallOutcome::InvalidParams(format!("invalid arguments for erek_tree: {e}"))
             }
         },
         "erek_search" => match serde_json::from_value::<SearchArgs>(arguments) {
-            Ok(args) => ToolCallOutcome::DomainResult(handle_search(session, args)),
+            Ok(args) => {
+                ToolCallOutcome::DomainResult(handle_search(session, args).map(ToolSuccess::pure))
+            }
             Err(e) => {
                 ToolCallOutcome::InvalidParams(format!("invalid arguments for erek_search: {e}"))
             }
         },
         "erek_decompile" => match serde_json::from_value::<DecompileToolArgs>(arguments) {
-            Ok(args) => ToolCallOutcome::DomainResult(handle_decompile(session, args)),
+            Ok(args) => ToolCallOutcome::DomainResult(
+                handle_decompile(session, args).map(ToolSuccess::pure),
+            ),
             Err(e) => {
                 ToolCallOutcome::InvalidParams(format!("invalid arguments for erek_decompile: {e}"))
             }
         },
         "erek_inspect_ir" => match serde_json::from_value::<InspectIrArgs>(arguments) {
-            Ok(args) => ToolCallOutcome::DomainResult(handle_inspect_ir(session, args)),
+            Ok(args) => ToolCallOutcome::DomainResult(
+                handle_inspect_ir(session, args).map(ToolSuccess::pure),
+            ),
             Err(e) => ToolCallOutcome::InvalidParams(format!(
                 "invalid arguments for erek_inspect_ir: {e}"
             )),
         },
         "erek_xrefs" => match serde_json::from_value::<XrefsArgs>(arguments) {
-            Ok(args) => ToolCallOutcome::DomainResult(handle_xrefs(session, args)),
+            Ok(args) => {
+                ToolCallOutcome::DomainResult(handle_xrefs(session, args).map(ToolSuccess::pure))
+            }
             Err(e) => {
                 ToolCallOutcome::InvalidParams(format!("invalid arguments for erek_xrefs: {e}"))
             }
@@ -115,13 +184,17 @@ pub(crate) fn dispatch_tool(
             )),
         },
         "erek_job" => match serde_json::from_value::<JobArgs>(arguments) {
-            Ok(args) => ToolCallOutcome::DomainResult(handle_job(session, args)),
+            Ok(args) => {
+                ToolCallOutcome::DomainResult(handle_job(session, args).map(ToolSuccess::pure))
+            }
             Err(e) => {
                 ToolCallOutcome::InvalidParams(format!("invalid arguments for erek_job: {e}"))
             }
         },
         "erek_taint_trace" => match serde_json::from_value::<TaintTraceArgs>(arguments) {
-            Ok(args) => ToolCallOutcome::DomainResult(handle_taint_trace(session, args)),
+            Ok(args) => ToolCallOutcome::DomainResult(
+                handle_taint_trace(session, args).map(ToolSuccess::pure),
+            ),
             Err(e) => ToolCallOutcome::InvalidParams(format!(
                 "invalid arguments for erek_taint_trace: {e}"
             )),
@@ -206,9 +279,9 @@ fn build_paginated_snapshot_response(
     }
 }
 
-fn handle_open(session: &Session, args: OpenArgs) -> Result<Value, ErekError> {
+fn handle_open(session: &Session, args: OpenArgs) -> Result<ToolSuccess, ErekError> {
     let display_name_cache = match args.display_name_cache_path.as_deref() {
-        Some(p) => Some(Arc::new(erek::input::load_name_cache(Path::new(p))?)),
+        Some(p) => Some(session.load_name_cache(Path::new(p))?),
         None => None,
     };
     let opts = OpenOptions {
@@ -218,6 +291,7 @@ fn handle_open(session: &Session, args: OpenArgs) -> Result<Value, ErekError> {
         display_name_cache,
     };
     let summary = session.open_path(Path::new(&args.path), opts)?;
+    let allocated = AllocatedHandle::Snapshot(summary.snapshot);
     let resp = build_paginated_snapshot_response(
         None,
         summary,
@@ -225,7 +299,7 @@ fn handle_open(session: &Session, args: OpenArgs) -> Result<Value, ErekError> {
         args.module_limit,
         args.max_bytes,
     );
-    serialize_tool_value(&resp)
+    serialize_allocated_tool_value(session, &resp, allocated)
 }
 
 // ── 2. erek_session ───────────────────────────────────────────────────────────
@@ -334,7 +408,7 @@ fn compact_status_snapshot(summary: SnapshotSummary, mod_byte_cap: usize) -> Sta
     }
 }
 
-fn handle_session(session: &Session, args: SessionArgs) -> Result<Value, ErekError> {
+fn handle_session(session: &Session, args: SessionArgs) -> Result<ToolSuccess, ErekError> {
     match args.action {
         SessionAction::Status => {
             let max_b = clamp_max_bytes(args.max_bytes);
@@ -401,7 +475,7 @@ fn handle_session(session: &Session, args: SessionArgs) -> Result<Value, ErekErr
                 || scan_page.truncated
                 || job_page.truncated
                 || any_snap_mods_truncated;
-            serialize_tool_value(&resp)
+            serialize_tool_value(&resp).map(ToolSuccess::pure)
         }
         SessionAction::SnapshotSummary => {
             let snap_id = args.snapshot.ok_or_else(|| {
@@ -415,7 +489,7 @@ fn handle_session(session: &Session, args: SessionArgs) -> Result<Value, ErekErr
                 args.limit,
                 args.max_bytes,
             );
-            serialize_tool_value(&resp)
+            serialize_tool_value(&resp).map(ToolSuccess::pure)
         }
         SessionAction::CloseSnapshot => {
             let snap_id = args
@@ -429,14 +503,14 @@ fn handle_session(session: &Session, args: SessionArgs) -> Result<Value, ErekErr
                 memory: session.admission().snapshot(),
                 truncated: false,
             };
-            serialize_tool_value(&resp)
+            serialize_tool_value(&resp).map(ToolSuccess::pure)
         }
         SessionAction::SetDisplayNameCache => {
             let snap_id = args.snapshot.ok_or_else(|| {
                 invalid_arg("erek_session `set_display_name_cache` requires `snapshot`")
             })?;
             let nc = match args.name_cache_path.as_deref() {
-                Some(p) => Some(Arc::new(erek::input::load_name_cache(Path::new(p))?)),
+                Some(p) => Some(session.load_name_cache(Path::new(p))?),
                 None => None,
             };
             let summary = session.set_display_name_cache(snap_id, nc)?;
@@ -447,7 +521,7 @@ fn handle_session(session: &Session, args: SessionArgs) -> Result<Value, ErekErr
                 args.limit,
                 args.max_bytes,
             );
-            serialize_tool_value(&resp)
+            serialize_tool_value(&resp).map(ToolSuccess::pure)
         }
         SessionAction::DeriveRestoredSnapshot => {
             let snap_id = args.snapshot.ok_or_else(|| {
@@ -456,8 +530,9 @@ fn handle_session(session: &Session, args: SessionArgs) -> Result<Value, ErekErr
             let path = args.name_cache_path.as_deref().ok_or_else(|| {
                 invalid_arg("erek_session `derive_restored_snapshot` requires `name_cache_path`")
             })?;
-            let nc = erek::input::load_name_cache(Path::new(path))?;
+            let nc = session.load_name_cache(Path::new(path))?;
             let summary = session.derive_restored_snapshot(snap_id, &nc)?;
+            let allocated = AllocatedHandle::Snapshot(summary.snapshot);
             let resp = build_paginated_snapshot_response(
                 Some("derive_restored_snapshot"),
                 summary,
@@ -465,7 +540,7 @@ fn handle_session(session: &Session, args: SessionArgs) -> Result<Value, ErekErr
                 args.limit,
                 args.max_bytes,
             );
-            serialize_tool_value(&resp)
+            serialize_allocated_tool_value(session, &resp, allocated)
         }
         SessionAction::EvictScan => {
             let scan_id = args
@@ -479,7 +554,7 @@ fn handle_session(session: &Session, args: SessionArgs) -> Result<Value, ErekErr
                 memory: session.admission().snapshot(),
                 truncated: false,
             };
-            serialize_tool_value(&resp)
+            serialize_tool_value(&resp).map(ToolSuccess::pure)
         }
     }
 }
@@ -1485,7 +1560,10 @@ struct AsyncTaintScanResponse {
     truncated: bool,
 }
 
-fn build_taint_config(args: &TaintScanArgs) -> Result<erek::taint::TaintConfig, ErekError> {
+fn build_taint_config(
+    session: &Session,
+    args: &TaintScanArgs,
+) -> Result<erek::taint::TaintConfig, ErekError> {
     if args.config_toml.is_some() && args.config_path.is_some() {
         return Err(invalid_arg(
             "erek_taint_scan accepts at most one of `config_toml` or `config_path`",
@@ -1496,17 +1574,18 @@ fn build_taint_config(args: &TaintScanArgs) -> Result<erek::taint::TaintConfig, 
             "erek_taint_scan requires at least one of `preset`, `config_toml`, or `config_path`",
         ));
     }
-    let mut cfg = if let Some(path) = args.config_path.as_deref() {
-        erek::preset::load_taint_toml(Path::new(path))?
-    } else if let Some(toml_text) = args.config_toml.as_deref() {
-        erek::preset::parse_taint_toml(toml_text)?
+    let mut cfg = if let Some(toml_text) = args.config_toml.as_deref() {
+        let mut parsed = erek::preset::parse_taint_toml(toml_text)?;
+        if let Some(preset_name) = args.preset.as_deref() {
+            erek::preset::apply_preset_by_name(&mut parsed, preset_name)?;
+        }
+        parsed
     } else {
-        erek::taint::TaintConfig::default()
+        session.resolve_taint_config(
+            args.config_path.as_deref().map(Path::new),
+            args.preset.as_deref(),
+        )?
     };
-
-    if let Some(preset_name) = args.preset.as_deref() {
-        erek::preset::apply_preset_by_name(&mut cfg, preset_name)?;
-    }
     if let Some(rung) = args.alias_rung {
         if rung > 2 {
             return Err(invalid_arg(format!(
@@ -1530,8 +1609,8 @@ fn build_taint_config(args: &TaintScanArgs) -> Result<erek::taint::TaintConfig, 
     Ok(cfg)
 }
 
-fn handle_taint_scan(session: &Session, args: TaintScanArgs) -> Result<Value, ErekError> {
-    let cfg = build_taint_config(&args)?;
+fn handle_taint_scan(session: &Session, args: TaintScanArgs) -> Result<ToolSuccess, ErekError> {
+    let cfg = build_taint_config(session, &args)?;
     let mut req = TaintScanRequest::new(args.snapshot, cfg)
         .with_display_overlay(args.use_display_overlay.unwrap_or(true));
     if let Some(mod_idx) = args.module {
@@ -1540,19 +1619,37 @@ fn handle_taint_scan(session: &Session, args: TaintScanArgs) -> Result<Value, Er
 
     if args.async_job {
         let job_id = session.start_taint_job(req)?;
-        let job_status = session.job_status(job_id)?;
-        return serialize_tool_value(&AsyncTaintScanResponse {
-            job_status,
-            truncated: false,
-        });
+        let allocated = AllocatedHandle::Job(job_id);
+        let job_status = match session.job_status(job_id) {
+            Ok(st) => st,
+            Err(err) => {
+                allocated.rollback(session);
+                return Err(err);
+            }
+        };
+        return serialize_allocated_tool_value(
+            session,
+            &AsyncTaintScanResponse {
+                job_status,
+                truncated: false,
+            },
+            allocated,
+        );
     }
 
     let max_b = clamp_max_bytes(args.max_bytes);
     let finding_limit =
         clamp_nonzero_limit(args.finding_limit, DEFAULT_FINDING_LIMIT, MAX_FINDING_LIMIT);
     let summary = session.run_taint_scan(req)?;
+    let allocated = AllocatedHandle::Scan(summary.scan);
     let total_findings = summary.finding_count;
-    let raw_findings = session.scan_findings(summary.scan, 0, finding_limit)?;
+    let raw_findings = match session.scan_findings(summary.scan, 0, finding_limit) {
+        Ok(f) => f,
+        Err(err) => {
+            allocated.rollback(session);
+            return Err(err);
+        }
+    };
 
     let shell = SyncTaintScanResponse {
         summary,
@@ -1574,7 +1671,7 @@ fn handle_taint_scan(session: &Session, args: TaintScanArgs) -> Result<Value, Er
         truncated: has_more,
         ..shell
     };
-    serialize_tool_value(&resp)
+    serialize_allocated_tool_value(session, &resp, allocated)
 }
 
 // ── 9. erek_job ───────────────────────────────────────────────────────────────

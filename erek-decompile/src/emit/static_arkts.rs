@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
+use std::sync::Arc;
 
 use erek_ir::function::FunctionData;
 use erek_ir::id::{ClassId, FieldId, FuncId};
@@ -22,7 +23,7 @@ use crate::consts::{lit_of_static, render_pool_string, sym_str};
 use crate::emit::{
     BatchLimits, CountingWriter, DecompileExtension, DecompileStats, DecompiledModule, EmitOptions,
     EmittedParamsRet, Emitter, PreparedFunc, accumulate_decompile_stats, escaped_temps,
-    func_inst_weight, prepare_func_ex,
+    func_inst_weight, prepare_func_ex_with_static_names,
 };
 use crate::expr::{ArrayElem, Expr, Lit};
 use crate::folds::expr_children;
@@ -31,19 +32,57 @@ use crate::names::DecompileIndex;
 use crate::recover::{RecoveredFunc, Stmt};
 use crate::split::{PlannedSplitFile, RecordPathMap, SplitFile, SplitFileKind, SplitPathPolicy};
 use crate::static_folds::{
-    collect_class_and_element_classes, collect_ty_referenced_classes,
+    StaticGlobalGrouping, StaticImportOverrides, StaticMethodRole, StaticNameTable,
+    collect_class_and_element_classes, collect_paired_async_bridges, collect_ty_referenced_classes,
     format_static_async_return_ty, format_static_class_ty, format_static_heritage_class_ty,
     format_static_ty, is_internal_async_annotation_desc, is_internal_compiler_annotation_desc,
     is_static_async_func, is_static_global_class, is_static_partial_class,
-    is_stdlib_or_runtime_stripped_desc, sanitize_static_field_name, static_field_raw_name,
+    is_stdlib_or_runtime_stripped_desc, sanitize_overlay_regular_static_callable,
+    sanitize_static_field_name, sort_static_overload_fids, static_field_raw_name,
 };
 use crate::structure::{Leaf, SNode};
 
+pub(crate) fn build_single_static_name_table(
+    module: &Module,
+    index: &DecompileIndex,
+    prebuilt_direct_fields: Option<&HashSet<(ClassId, FieldId)>>,
+    opts: &EmitOptions,
+) -> Arc<StaticNameTable> {
+    build_single_static_name_table_with_classes(module, index, prebuilt_direct_fields, opts).1
+}
+
+pub(crate) fn build_single_static_name_table_with_classes(
+    module: &Module,
+    index: &DecompileIndex,
+    prebuilt_direct_fields: Option<&HashSet<(ClassId, FieldId)>>,
+    opts: &EmitOptions,
+) -> (Vec<ClassId>, Arc<StaticNameTable>) {
+    let unit_classes = collect_emittable_static_classes(module, opts, index);
+    let owned_fields;
+    let direct_fields = match prebuilt_direct_fields {
+        Some(df) => df,
+        None => {
+            owned_fields = collect_directly_accessed_fields(module, index);
+            &owned_fields
+        }
+    };
+    let table = Arc::new(StaticNameTable::build(
+        module,
+        Some(&index.static_lambdas),
+        opts.active_overlay(),
+        Some(direct_fields),
+        opts.is_forensic(),
+        StaticGlobalGrouping::SingleUnit(&unit_classes),
+    ));
+    (unit_classes, table)
+}
+
 /// Stream a `Dialect::StaticArkTS` module as typed ArkTS 1.2 source text to `out`.
-pub(crate) fn decompile_static_module_to_writer_capturing<W: Write>(
+pub(crate) fn decompile_static_module_to_writer_capturing_with_names<W: Write>(
     module: &Module,
     opts: &EmitOptions,
     prebuilt_index: Option<&DecompileIndex>,
+    prebuilt_static_names: Option<&Arc<StaticNameTable>>,
     limits: BatchLimits,
     raw_out: &mut W,
 ) -> std::io::Result<(
@@ -61,6 +100,17 @@ pub(crate) fn decompile_static_module_to_writer_capturing<W: Write>(
     };
     let unit_classes = collect_emittable_static_classes(module, opts, index);
     let direct_fields = collect_directly_accessed_fields(module, index);
+    let static_names = match prebuilt_static_names {
+        Some(names) => Arc::clone(names),
+        None => Arc::new(StaticNameTable::build(
+            module,
+            Some(&index.static_lambdas),
+            opts.active_overlay(),
+            Some(&direct_fields),
+            opts.is_forensic(),
+            StaticGlobalGrouping::SingleUnit(&unit_classes),
+        )),
+    };
 
     let mut out = CountingWriter {
         inner: raw_out,
@@ -73,12 +123,13 @@ pub(crate) fn decompile_static_module_to_writer_capturing<W: Write>(
         b"// Fallback honesty: `/* fallback Op \xe2\x80\xa6 */` marks unrecoverable ops; `/* elided \xe2\x80\xa6 */` marks deliberately dropped compiler guards.\n",
     )?;
 
-    let mut em = new_static_emitter(module, Some(index), opts);
+    let mut em = new_static_emitter(module, Some(index), opts, Arc::clone(&static_names));
     em.base_byte_offset = out.bytes_written + 1;
     let mut text = String::new();
     emit_static_compilation_unit(
         &mut em,
         index,
+        &static_names,
         &unit_classes,
         &direct_fields,
         None,
@@ -122,6 +173,11 @@ impl StaticSplitPlan {
     #[inline]
     pub(crate) fn direct_fields(&self) -> &HashSet<(ClassId, FieldId)> {
         &self.direct_fields
+    }
+
+    #[inline]
+    pub(crate) fn single_unit_classes(&self) -> Option<&[ClassId]> {
+        (self.units.len() == 1).then(|| self.units[0].classes.as_slice())
     }
 
     pub(crate) fn static_split_plan_approx_heap_bytes(&self) -> u64 {
@@ -271,10 +327,28 @@ pub(crate) fn build_static_split_plan_with_fields(
     }
 }
 
-pub(crate) fn render_static_split_entry(
+pub(crate) fn build_split_static_name_table(
     module: &Module,
     index: &DecompileIndex,
     plan: &StaticSplitPlan,
+    opts: &EmitOptions,
+) -> Arc<StaticNameTable> {
+    let unit_slices: Vec<&[ClassId]> = plan.units.iter().map(|u| u.classes.as_slice()).collect();
+    Arc::new(StaticNameTable::build(
+        module,
+        Some(&index.static_lambdas),
+        opts.active_overlay(),
+        Some(&plan.direct_fields),
+        opts.is_forensic(),
+        StaticGlobalGrouping::SplitUnits(&unit_slices),
+    ))
+}
+
+pub(crate) fn render_static_split_entry_with_names(
+    module: &Module,
+    index: &DecompileIndex,
+    plan: &StaticSplitPlan,
+    static_names: &Arc<StaticNameTable>,
     entry_index: usize,
     opts: &EmitOptions,
     limits: BatchLimits,
@@ -294,7 +368,7 @@ pub(crate) fn render_static_split_entry(
         ));
     }
 
-    let mut em = new_static_emitter(module, Some(index), opts);
+    let mut em = new_static_emitter(module, Some(index), opts, Arc::clone(static_names));
     em.base_byte_offset = full_text.len();
     let mut body_text = String::new();
     let split_ctx = StaticSplitImportCtx {
@@ -305,6 +379,7 @@ pub(crate) fn render_static_split_entry(
     emit_static_compilation_unit(
         &mut em,
         index,
+        static_names,
         &unit.classes,
         &plan.direct_fields,
         Some(&split_ctx),
@@ -330,11 +405,16 @@ pub(crate) fn render_static_split_entry(
 
 /// Partition and stream a `Dialect::StaticArkTS` module by package prefix into
 /// `.ets` files (`#68` §2).
-pub(crate) fn decompile_static_module_split_each_with_limits<F, E>(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal static split streamer threads prebuilt index, split plan, static name table, batch limits, file sink, and overflow slot"
+)]
+pub(crate) fn decompile_static_module_split_each_with_names<F, E>(
     module: &Module,
     opts: &EmitOptions,
     prebuilt_index: Option<&DecompileIndex>,
     prebuilt_plan: Option<&StaticSplitPlan>,
+    prebuilt_static_names: Option<&Arc<StaticNameTable>>,
     limits: BatchLimits,
     mut on_file: F,
     mut on_overflow: Option<&mut Option<AnchorOverflowError>>,
@@ -358,10 +438,22 @@ where
             &owned_plan
         }
     };
+    let static_names = match prebuilt_static_names {
+        Some(names) => Arc::clone(names),
+        None => build_split_static_name_table(module, index, plan, opts),
+    };
 
     let mut total_stats = DecompileStats::default();
     for unit_idx in 0..plan.units.len() {
-        match render_static_split_entry(module, index, plan, unit_idx, opts, limits) {
+        match render_static_split_entry_with_names(
+            module,
+            index,
+            plan,
+            &static_names,
+            unit_idx,
+            opts,
+            limits,
+        ) {
             Ok(Some(sf)) => {
                 accumulate_decompile_stats(&mut total_stats, &sf.stats);
                 on_file(sf)?;
@@ -376,9 +468,15 @@ where
                 }
                 let mut no_anchors = opts.clone();
                 no_anchors.capture_anchors = false;
-                if let Ok(Some(sf)) =
-                    render_static_split_entry(module, index, plan, unit_idx, &no_anchors, limits)
-                {
+                if let Ok(Some(sf)) = render_static_split_entry_with_names(
+                    module,
+                    index,
+                    plan,
+                    &static_names,
+                    unit_idx,
+                    &no_anchors,
+                    limits,
+                ) {
                     accumulate_decompile_stats(&mut total_stats, &sf.stats);
                     on_file(sf)?;
                 }
@@ -391,9 +489,10 @@ where
 
 /// Render one `FuncId` (and any inline folded lambda `body_func`s it owns)
 /// on demand under `Dialect::StaticArkTS` (`#148` `PreparedDecompile`).
-pub(crate) fn decompile_static_single_function(
+pub(crate) fn decompile_static_single_function_with_names(
     module: &Module,
     index: &DecompileIndex,
+    prebuilt_static_names: Option<&Arc<StaticNameTable>>,
     func: FuncId,
     opts: &EmitOptions,
 ) -> Result<DecompiledModule, AnchorOverflowError> {
@@ -430,16 +529,27 @@ pub(crate) fn decompile_static_single_function(
     }
 
     let is_global = is_static_global_class(module, fd.class_id);
-    let mut em = new_static_emitter(module, Some(index), opts);
+    let static_names = match prebuilt_static_names {
+        Some(names) => Arc::clone(names),
+        None => build_single_static_name_table(module, index, None, opts),
+    };
+    let mut em = new_static_emitter(module, Some(index), opts, Arc::clone(&static_names));
     for fid in roots {
         if let Some(cfd) = module.func(fid)
             && !cfd.is_external()
             && !cfd.is_bodyless()
         {
-            let top = fid == func && is_global;
             em.prepared.insert(
                 fid,
-                prepare_func_ex(module, Some(index), fid, top, opts, None),
+                prepare_func_ex_with_static_names(
+                    module,
+                    Some(index),
+                    fid,
+                    false,
+                    opts,
+                    Some(&static_names),
+                    None,
+                ),
             );
         }
     }
@@ -447,54 +557,37 @@ pub(crate) fn decompile_static_single_function(
     let mut text = String::new();
     let forensic = opts.is_forensic();
     if is_global {
-        let raw_name = resolve_static_method_raw_name(module, opts.active_overlay(), fd, func);
-        if fd.role == FuncRole::ModuleInit
-            || fd.role == FuncRole::ClassStaticInit
-            || raw_name == "<cctor>"
-        {
+        if StaticMethodRole::classify(module, fd, true) == StaticMethodRole::StaticInit {
             if !fd.is_bodyless() {
                 em.stats.functions += 1;
-                let (rf, mut body, cursor) = em.take_func_nodes_and_cursor(func, true);
+                let (rf, mut body, cursor) = em.take_func_nodes_and_cursor(func, false);
                 em.pending_ext_cursor = None;
                 strip_trailing_void_return(&mut body);
                 em.emit_prepared_static_body_with_cursor(func, &rf, &body, cursor, 0, &mut text);
             }
         } else {
             em.stats.functions += 1;
-            emit_static_annotations(module, &fd.annotations, forensic, "", &mut text);
-            let export_kw = if fd.modifiers.contains(Modifiers::PUBLIC) {
-                "export "
-            } else {
-                ""
-            };
-            let native_kw = if fd.modifiers.contains(Modifiers::NATIVE) {
-                "native "
-            } else {
-                ""
-            };
-            let unmangled = if !forensic {
-                raw_name.strip_prefix("%%async-").unwrap_or(&raw_name)
-            } else {
-                &raw_name
-            };
-            let fn_name = if is_legal_ident(unmangled) {
-                unmangled.to_string()
-            } else {
-                sanitize(unmangled)
-            };
+            emit_static_annotations(
+                module,
+                &fd.annotations,
+                Some(static_names.as_ref()),
+                forensic,
+                "",
+                &mut text,
+            );
             if fd.is_bodyless() || fd.modifiers.contains(Modifiers::NATIVE) {
-                let rf = crate::recover::recover_func_with_index(module, func, index);
-                let is_async = matches!(rf.kind, FunctionKind::Async | FunctionKind::AsyncArrow)
-                    || is_static_async_func(module, func);
-                let async_kw = if is_async { "async " } else { "" };
-                let EmittedParamsRet {
-                    params,
-                    ret_annotation: ret,
-                } = em.format_static_params_ret(&rf);
+                let (rf, _) = crate::recover::recover_func_ex_with_static_names(
+                    module,
+                    func,
+                    Some(index),
+                    opts.active_overlay(),
+                    Some(&static_names),
+                    None,
+                    false,
+                );
+                let header = format_static_global_callable_header(&em, fd, func, fd.modifiers, &rf);
                 let hdr_start = text.len();
-                text.push_str(&format!(
-                    "{export_kw}{async_kw}{native_kw}function {fn_name}({params}){ret};\n"
-                ));
+                text.push_str(&format!("{header};\n"));
                 em.record_anchor_in_buf(
                     &text,
                     hdr_start,
@@ -504,22 +597,16 @@ pub(crate) fn decompile_static_single_function(
                     true,
                 );
             } else {
-                let (rf, mut body, cursor) = em.take_func_nodes_and_cursor(func, true);
+                let (rf, mut body, cursor) = em.take_func_nodes_and_cursor(func, false);
                 em.pending_ext_cursor = None;
                 let is_async = matches!(rf.kind, FunctionKind::Async | FunctionKind::AsyncArrow)
                     || is_static_async_func(module, func);
                 if !is_async && is_void_static_func(module, func) {
                     strip_trailing_void_return(&mut body);
                 }
-                let async_kw = if is_async { "async " } else { "" };
-                let EmittedParamsRet {
-                    params,
-                    ret_annotation: ret,
-                } = em.format_static_params_ret(&rf);
+                let header = format_static_global_callable_header(&em, fd, func, fd.modifiers, &rf);
                 let hdr_start = text.len();
-                text.push_str(&format!(
-                    "{export_kw}{async_kw}{native_kw}function {fn_name}({params}){ret} {{\n"
-                ));
+                text.push_str(&format!("{header} {{\n"));
                 em.record_anchor_in_buf(
                     &text,
                     hdr_start,
@@ -533,8 +620,7 @@ pub(crate) fn decompile_static_single_function(
             }
         }
     } else {
-        let raw_name = sym_str(module, fd.name);
-        if fd.role == FuncRole::ClassStaticInit || raw_name == "<cctor>" {
+        if StaticMethodRole::classify(module, fd, false) == StaticMethodRole::StaticInit {
             if !fd.is_bodyless() {
                 em.stats.functions += 1;
                 em.stats.class_methods += 1;
@@ -631,61 +717,82 @@ fn new_static_emitter<'m>(
     module: &'m Module,
     index: Option<&'m DecompileIndex>,
     opts: &'m EmitOptions,
+    static_names: Arc<StaticNameTable>,
 ) -> Emitter<'m> {
-    Emitter::new_internal(module, index, opts, Dialect::StaticArkTS)
+    let mut em = Emitter::new_internal(module, index, opts, Dialect::StaticArkTS);
+    em.static_names = Some(static_names);
+    em
 }
 
-fn resolve_static_field_raw_name(
-    module: &Module,
-    overlay: Option<&erek_ir::SymbolOverlay>,
+fn resolve_emitted_static_field_ident(
+    em: &Emitter<'_>,
     cid: ClassId,
+    field_id: FieldId,
     fld_name: erek_ir::Sym,
+    in_interface: bool,
 ) -> String {
-    let raw = sym_str(module, fld_name);
-    if let Some(prop) = raw.strip_prefix("%%property-")
-        && !prop.is_empty()
+    if let Some(ident) = em
+        .static_names
+        .as_deref()
+        .and_then(|t| t.field_ident(cid, field_id))
     {
-        let resolved = crate::names::resolve_prop_str(overlay, cid, prop);
-        return format!("%%property-{resolved}");
+        return ident.to_string();
     }
-    crate::names::resolve_prop_str(overlay, cid, &raw)
+    let overlay = em.opts.active_overlay();
+    let raw = sym_str(em.module, fld_name);
+    let disp = match raw.strip_prefix("%%property-").filter(|p| !p.is_empty()) {
+        Some(prop) if in_interface => crate::names::resolve_prop_str(overlay, cid, prop),
+        Some(prop) => {
+            let resolved = crate::names::resolve_prop_str(overlay, cid, prop);
+            format!("%%property-{resolved}")
+        }
+        None => crate::names::resolve_prop_str(overlay, cid, &raw),
+    };
+    sanitize_static_field_name(&disp)
 }
 
-fn resolve_static_method_raw_name(
-    module: &Module,
-    overlay: Option<&erek_ir::SymbolOverlay>,
+fn resolve_emitted_static_func_ident(
+    em: &Emitter<'_>,
     fd: &FunctionData,
     fid: FuncId,
+    is_global: bool,
 ) -> String {
-    let raw = sym_str(module, fd.name);
-    if matches!(raw.as_str(), "<ctor>" | "<cctor>") {
-        return raw;
+    if let Some(ident) = em.static_names.as_deref().and_then(|t| t.func_ident(fid)) {
+        return ident.to_string();
     }
-    if let Some(leaf) = crate::names::overlay_func_leaf_name(overlay, fid) {
-        if raw.starts_with("%%async-") && !leaf.starts_with("%%async-") {
-            return format!("%%async-{leaf}");
+    let overlay = em.opts.active_overlay();
+    let forensic = em.opts.is_forensic();
+    match StaticMethodRole::classify(em.module, fd, is_global) {
+        StaticMethodRole::StaticInit => "<cctor>".to_string(),
+        StaticMethodRole::Constructor => "constructor".to_string(),
+        StaticMethodRole::Getter { raw_prop } | StaticMethodRole::Setter { raw_prop } => {
+            let resolved = crate::names::resolve_prop_str(overlay, fd.class_id, &raw_prop);
+            sanitize_static_field_name(&resolved)
         }
-        return leaf;
+        StaticMethodRole::Operator { raw_name } => raw_name,
+        StaticMethodRole::Regular {
+            raw_name,
+            raw_base,
+            has_async_prefix,
+        } => {
+            let orig_key = if !forensic { &raw_base } else { &raw_name };
+            if let Some(chosen) = crate::names::overlay_func_leaf_name(overlay, fid).or_else(|| {
+                overlay
+                    .and_then(|ov| ov.property_name_in_class(fd.class_id, &raw_base))
+                    .map(str::to_string)
+            }) {
+                if forensic && has_async_prefix && !chosen.starts_with("%%async-") {
+                    sanitize(&format!("%%async-{chosen}"))
+                } else {
+                    sanitize_overlay_regular_static_callable(&chosen)
+                }
+            } else if is_legal_ident(orig_key) {
+                orig_key.clone()
+            } else {
+                sanitize(orig_key)
+            }
+        }
     }
-    if let Some(prop) = raw.strip_prefix("%%get-")
-        && !prop.is_empty()
-    {
-        let resolved = crate::names::resolve_prop_str(overlay, fd.class_id, prop);
-        return format!("%%get-{resolved}");
-    }
-    if let Some(prop) = raw.strip_prefix("%%set-")
-        && !prop.is_empty()
-    {
-        let resolved = crate::names::resolve_prop_str(overlay, fd.class_id, prop);
-        return format!("%%set-{resolved}");
-    }
-    if let Some(base) = raw.strip_prefix("%%async-")
-        && !base.is_empty()
-    {
-        let resolved = crate::names::resolve_prop_str(overlay, fd.class_id, base);
-        return format!("%%async-{resolved}");
-    }
-    crate::names::resolve_prop_str(overlay, fd.class_id, &raw)
 }
 
 fn is_non_type_descriptor(desc: &str) -> bool {
@@ -805,6 +912,7 @@ fn collect_directly_accessed_fields(
 fn prepare_static_unit_funcs(
     module: &Module,
     index: &DecompileIndex,
+    static_names: &StaticNameTable,
     opts: &EmitOptions,
     classes: &[ClassId],
     limits: BatchLimits,
@@ -883,7 +991,15 @@ fn prepare_static_unit_funcs(
                 let f = batch[0];
                 vec![(
                     f,
-                    prepare_func_ex(module, Some(index), f, false, opts, None),
+                    prepare_func_ex_with_static_names(
+                        module,
+                        Some(index),
+                        f,
+                        false,
+                        opts,
+                        Some(static_names),
+                        None,
+                    ),
                 )]
             } else {
                 batch
@@ -891,7 +1007,15 @@ fn prepare_static_unit_funcs(
                     .map(|f| {
                         (
                             f,
-                            prepare_func_ex(module, Some(index), f, false, opts, None),
+                            prepare_func_ex_with_static_names(
+                                module,
+                                Some(index),
+                                f,
+                                false,
+                                opts,
+                                Some(static_names),
+                                None,
+                            ),
                         )
                     })
                     .collect()
@@ -900,9 +1024,14 @@ fn prepare_static_unit_funcs(
         .collect()
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "static compilation unit emitter threads emitter, index, legalized name table, unit classes, direct fields, split context, batch limits, and output buffer"
+)]
 fn emit_static_compilation_unit(
     em: &mut Emitter<'_>,
     index: &DecompileIndex,
+    static_names: &Arc<StaticNameTable>,
     unit_classes: &[ClassId],
     direct_fields: &HashSet<(ClassId, FieldId)>,
     split_ctx: Option<&StaticSplitImportCtx<'_>>,
@@ -911,19 +1040,32 @@ fn emit_static_compilation_unit(
 ) {
     let module = em.module;
     let unit_base = em.base_byte_offset;
-    for batch in prepare_static_unit_funcs(module, index, em.opts, unit_classes, limits) {
+
+    // 1. Plan deterministic `import` header (`N20`) and assign collision-free
+    //    unit-local import aliases (`import { x as x$1 }`) BEFORE Stage-A
+    //    preparation so recovery and type emission resolve identical bindings.
+    let (import_block, unit_static_names) = plan_static_unit_imports(
+        module,
+        index,
+        static_names,
+        unit_classes,
+        split_ctx,
+        em.opts.active_overlay(),
+        em.opts.is_forensic(),
+    );
+    em.static_names = Some(Arc::clone(&unit_static_names));
+
+    for batch in prepare_static_unit_funcs(
+        module,
+        index,
+        &unit_static_names,
+        em.opts,
+        unit_classes,
+        limits,
+    ) {
         em.prepared.extend(batch);
     }
 
-    // 1. Deterministic `import` header (`N20`).
-    let import_block = build_static_imports(
-        module,
-        index,
-        em.opts.active_overlay(),
-        unit_classes,
-        split_ctx,
-        em.opts.is_forensic(),
-    );
     if !import_block.is_empty() {
         out.push_str(&import_block);
     }
@@ -974,30 +1116,95 @@ fn emit_static_compilation_unit(
     }
 }
 
-// ── Deterministic `import` Collection (`N20`) ────────────────────────────────
+// ── Deterministic `import` Collection & Alias Disambiguation (`N20`) ─────────
 
-fn build_static_imports(
+#[derive(Default)]
+struct ImportedSymbolTargets {
+    classes: BTreeSet<ClassId>,
+    funcs: BTreeSet<FuncId>,
+    fields: BTreeSet<(ClassId, FieldId)>,
+}
+
+fn plan_static_unit_imports(
     module: &Module,
     index: &DecompileIndex,
-    overlay: Option<&erek_ir::SymbolOverlay>,
+    static_names: &Arc<StaticNameTable>,
     unit_classes: &[ClassId],
     split_ctx: Option<&StaticSplitImportCtx<'_>>,
+    active_overlay: Option<&erek_ir::SymbolOverlay>,
     forensic: bool,
-) -> String {
+) -> (String, Arc<StaticNameTable>) {
     let unit_set: HashSet<ClassId> = unit_classes.iter().copied().collect();
-    let mut desc_to_cid: HashMap<String, ClassId> = HashMap::with_capacity(module.classes.len());
-    for (ci, cls) in module.classes.iter().enumerate() {
-        let d = sym_str(module, cls.descriptor);
-        if !d.is_empty() {
-            desc_to_cid
-                .entry(d)
-                .or_insert_with(|| ClassId::new(ci as u32));
+    let mut unit_legal = Legalizer::new();
+
+    // Seed `unit_legal` with `U`'s own top-level declared identifiers so any
+    // colliding imported symbol is disambiguated (`import { x as x$1 }`).
+    for &cid in unit_classes {
+        let Some(cls) = module.class(cid) else {
+            continue;
+        };
+        if !is_static_global_class(module, cid) {
+            let cname = format_static_class_ty(module, cid);
+            if is_legal_ident(&cname) {
+                unit_legal.reserve(&cname);
+            }
+            continue;
+        }
+        for (fi, fld) in cls.fields.iter().enumerate() {
+            if fld.is_external() {
+                continue;
+            }
+            let field_id = FieldId::new(fi as u32);
+            let fname = static_names
+                .field_ident(cid, field_id)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    let raw = sym_str(module, fld.name);
+                    let disp = match raw.strip_prefix("%%property-").filter(|p| !p.is_empty()) {
+                        Some(prop) => {
+                            let resolved =
+                                crate::names::resolve_prop_str(active_overlay, cid, prop);
+                            format!("%%property-{resolved}")
+                        }
+                        None => crate::names::resolve_prop_str(active_overlay, cid, &raw),
+                    };
+                    sanitize_static_field_name(&disp)
+                });
+            if is_legal_ident(&fname) {
+                unit_legal.reserve(&fname);
+            }
+        }
+        let paired_async = collect_paired_async_bridges(module, &cls.methods);
+        for &fid in &cls.methods {
+            if index.static_lambdas.suppressed_helpers.contains(&fid)
+                || (!forensic && paired_async.suppressed_bridges.contains(&fid))
+            {
+                continue;
+            }
+            let Some(fd) = module.func(fid) else {
+                continue;
+            };
+            if fd.is_external()
+                || matches!(
+                    StaticMethodRole::classify(module, fd, true),
+                    StaticMethodRole::StaticInit | StaticMethodRole::Constructor
+                )
+            {
+                continue;
+            }
+            if let Some(fn_name) = static_names.func_ident(fid)
+                && is_legal_ident(fn_name)
+            {
+                unit_legal.reserve(fn_name);
+            }
         }
     }
 
+    let desc_to_cid = static_names.desc_to_cid();
+
     let mut ref_classes: BTreeSet<ClassId> = BTreeSet::new();
-    // `(global_owner_cid, imported_symbol_name)`
-    let mut ref_global_syms: BTreeSet<(ClassId, String)> = BTreeSet::new();
+    let mut ref_global_fields: BTreeSet<(ClassId, FieldId, String)> = BTreeSet::new();
+    let mut ref_global_funcs: BTreeSet<(ClassId, FuncId, String)> = BTreeSet::new();
 
     let mut funcs_to_scan: Vec<FuncId> = Vec::new();
     let mut seen_funcs: HashSet<FuncId> = HashSet::new();
@@ -1007,15 +1214,15 @@ fn build_static_imports(
             continue;
         };
         if let Some(scid) = cls.super_class {
-            collect_class_and_element_classes(module, scid, &desc_to_cid, &mut ref_classes);
+            collect_class_and_element_classes(module, scid, desc_to_cid, &mut ref_classes);
         }
         for &icid in &cls.interfaces {
-            collect_class_and_element_classes(module, icid, &desc_to_cid, &mut ref_classes);
+            collect_class_and_element_classes(module, icid, desc_to_cid, &mut ref_classes);
         }
         collect_annotation_classes(
             module,
             &cls.annotations,
-            &desc_to_cid,
+            desc_to_cid,
             forensic,
             &mut ref_classes,
         );
@@ -1024,11 +1231,11 @@ fn build_static_imports(
             if fld.is_external() {
                 continue;
             }
-            collect_ty_referenced_classes(module, &fld.ty, &desc_to_cid, &mut ref_classes);
+            collect_ty_referenced_classes(module, &fld.ty, desc_to_cid, &mut ref_classes);
             collect_annotation_classes(
                 module,
                 &fld.annotations,
-                &desc_to_cid,
+                desc_to_cid,
                 forensic,
                 &mut ref_classes,
             );
@@ -1054,22 +1261,22 @@ fn build_static_imports(
         collect_annotation_classes(
             module,
             &fd.annotations,
-            &desc_to_cid,
+            desc_to_cid,
             forensic,
             &mut ref_classes,
         );
         if let Some(sig) = &fd.sig {
             for pty in &sig.param_tys {
-                collect_ty_referenced_classes(module, pty, &desc_to_cid, &mut ref_classes);
+                collect_ty_referenced_classes(module, pty, desc_to_cid, &mut ref_classes);
             }
             if let Some(rty) = &sig.return_ty {
-                collect_ty_referenced_classes(module, rty, &desc_to_cid, &mut ref_classes);
+                collect_ty_referenced_classes(module, rty, desc_to_cid, &mut ref_classes);
             }
         }
         for tr in &fd.try_regions {
             for c in &tr.catches {
                 if let Some(tcid) = c.type_class {
-                    collect_class_and_element_classes(module, tcid, &desc_to_cid, &mut ref_classes);
+                    collect_class_and_element_classes(module, tcid, desc_to_cid, &mut ref_classes);
                 }
             }
         }
@@ -1087,7 +1294,7 @@ fn build_static_imports(
                             collect_class_and_element_classes(
                                 module,
                                 *target,
-                                &desc_to_cid,
+                                desc_to_cid,
                                 &mut ref_classes,
                             );
                         }
@@ -1101,7 +1308,7 @@ fn build_static_imports(
                         collect_class_and_element_classes(
                             module,
                             *target,
-                            &desc_to_cid,
+                            desc_to_cid,
                             &mut ref_classes,
                         );
                     }
@@ -1114,7 +1321,7 @@ fn build_static_imports(
                             collect_class_and_element_classes(
                                 module,
                                 *class,
-                                &desc_to_cid,
+                                desc_to_cid,
                                 &mut ref_classes,
                             );
                         }
@@ -1123,16 +1330,20 @@ fn build_static_imports(
                     | Op::StoreStaticField { class, field, .. } => {
                         if !unit_set.contains(class) {
                             if is_static_global_class(module, *class) {
-                                let raw = static_field_raw_name(module, *class, *field);
-                                let resolved =
-                                    crate::names::resolve_prop_str(overlay, *class, &raw);
-                                ref_global_syms
-                                    .insert((*class, sanitize_static_field_name(&resolved)));
+                                let fname = static_names
+                                    .field_ident(*class, *field)
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| {
+                                        sanitize_static_field_name(&static_field_raw_name(
+                                            module, *class, *field,
+                                        ))
+                                    });
+                                ref_global_fields.insert((*class, *field, fname));
                             } else {
                                 collect_class_and_element_classes(
                                     module,
                                     *class,
-                                    &desc_to_cid,
+                                    desc_to_cid,
                                     &mut ref_classes,
                                 );
                             }
@@ -1150,15 +1361,17 @@ fn build_static_imports(
                                 .contains(&cfd.class_id)
                         {
                             if is_static_global_class(module, cfd.class_id) {
-                                let raw =
-                                    resolve_static_method_raw_name(module, overlay, cfd, *callee);
-                                if !matches!(raw.as_str(), "<cctor>" | "<ctor>") {
-                                    let peeled = raw
-                                        .strip_prefix("%%get-")
-                                        .or_else(|| raw.strip_prefix("%%set-"))
-                                        .or_else(|| raw.strip_prefix("%%async-"))
-                                        .unwrap_or(&raw);
-                                    ref_global_syms.insert((cfd.class_id, sanitize(peeled)));
+                                let role = StaticMethodRole::classify(module, cfd, true);
+                                if !matches!(
+                                    role,
+                                    StaticMethodRole::StaticInit | StaticMethodRole::Constructor
+                                ) && let Some(ident) = static_names.func_ident(*callee)
+                                {
+                                    ref_global_funcs.insert((
+                                        cfd.class_id,
+                                        *callee,
+                                        ident.to_string(),
+                                    ));
                                 }
                             } else if cfd.modifiers.contains(Modifiers::STATIC)
                                 || cfd.kind == FunctionKind::Constructor
@@ -1166,7 +1379,7 @@ fn build_static_imports(
                                 collect_class_and_element_classes(
                                     module,
                                     cfd.class_id,
-                                    &desc_to_cid,
+                                    desc_to_cid,
                                     &mut ref_classes,
                                 );
                             }
@@ -1178,8 +1391,9 @@ fn build_static_imports(
         }
     }
 
-    // Group imported symbol names by resolved module specifier (`BTreeMap` -> `N20`).
-    let mut imports_by_spec: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // Group imported symbol targets by `(resolved_specifier, exported_ident)` (`BTreeMap` -> `N20`).
+    let mut imports_by_spec: BTreeMap<String, BTreeMap<String, ImportedSymbolTargets>> =
+        BTreeMap::new();
 
     for tcid in ref_classes {
         if unit_set.contains(&tcid)
@@ -1198,12 +1412,18 @@ fn build_static_imports(
         if let Some(spec) = resolve_import_spec_for_class(module, tcid, tcls, split_ctx) {
             let ident = format_static_class_ty(module, tcid);
             if is_legal_ident(&ident) {
-                imports_by_spec.entry(spec).or_default().insert(ident);
+                imports_by_spec
+                    .entry(spec)
+                    .or_default()
+                    .entry(ident)
+                    .or_default()
+                    .classes
+                    .insert(tcid);
             }
         }
     }
 
-    for (gcid, sym_name) in ref_global_syms {
+    for (gcid, field_id, sym_name) in ref_global_fields {
         if unit_set.contains(&gcid) || !is_legal_ident(&sym_name) {
             continue;
         }
@@ -1211,23 +1431,82 @@ fn build_static_imports(
             continue;
         };
         if let Some(spec) = resolve_import_spec_for_class(module, gcid, gcls, split_ctx) {
-            imports_by_spec.entry(spec).or_default().insert(sym_name);
+            imports_by_spec
+                .entry(spec)
+                .or_default()
+                .entry(sym_name)
+                .or_default()
+                .fields
+                .insert((gcid, field_id));
         }
     }
 
+    for (gcid, fid, sym_name) in ref_global_funcs {
+        if unit_set.contains(&gcid) || !is_legal_ident(&sym_name) {
+            continue;
+        }
+        let Some(gcls) = module.class(gcid) else {
+            continue;
+        };
+        if let Some(spec) = resolve_import_spec_for_class(module, gcid, gcls, split_ctx) {
+            imports_by_spec
+                .entry(spec)
+                .or_default()
+                .entry(sym_name)
+                .or_default()
+                .funcs
+                .insert(fid);
+        }
+    }
+
+    let mut overrides = StaticImportOverrides::default();
     let mut lines: Vec<String> = Vec::with_capacity(imports_by_spec.len());
     for (spec, syms) in imports_by_spec {
         if syms.is_empty() {
             continue;
         }
-        let joined: Vec<String> = syms.into_iter().collect();
+        let mut clauses: Vec<String> = Vec::with_capacity(syms.len());
+        for (exported_ident, targets) in syms {
+            let local_alias = if !unit_legal.is_taken(&exported_ident) {
+                unit_legal.reserve(&exported_ident);
+                exported_ident.clone()
+            } else {
+                unit_legal.mint(&exported_ident)
+            };
+            if local_alias != exported_ident {
+                for tcid in targets.classes {
+                    if let Some(tcls) = module.class(tcid) {
+                        let d = sym_str(module, tcls.descriptor);
+                        if !d.is_empty() {
+                            overrides.class_descs.insert(d, local_alias.clone());
+                        }
+                    }
+                    overrides.classes.insert(tcid, local_alias.clone());
+                }
+                for fid in targets.funcs {
+                    overrides.funcs.insert(fid, local_alias.clone());
+                }
+                for fld_key in targets.fields {
+                    overrides.fields.insert(fld_key, local_alias.clone());
+                }
+                clauses.push(format!("{exported_ident} as {local_alias}"));
+            } else {
+                clauses.push(exported_ident);
+            }
+        }
         let quoted_spec = render_pool_string(module, &spec);
         lines.push(format!(
             "import {{ {} }} from {quoted_spec};",
-            joined.join(", ")
+            clauses.join(", ")
         ));
     }
-    lines.join("\n")
+
+    let unit_static_names = if overrides.is_empty() {
+        Arc::clone(static_names)
+    } else {
+        Arc::new(static_names.with_import_overrides(overrides))
+    };
+    (lines.join("\n"), unit_static_names)
 }
 
 fn collect_annotation_classes(
@@ -1331,6 +1610,7 @@ fn relative_module_spec(from_rel: &str, to_rel: &str) -> String {
 fn emit_static_annotations(
     module: &Module,
     anns: &[Annotation],
+    static_names: Option<&StaticNameTable>,
     forensic: bool,
     pad: &str,
     out: &mut String,
@@ -1346,7 +1626,10 @@ fn emit_static_annotations(
         {
             continue;
         }
-        let name = format_static_class_ty(module, ann.class);
+        let name = match static_names {
+            Some(t) => t.format_class_ty(module, ann.class),
+            None => format_static_class_ty(module, ann.class),
+        };
         if ann.elements.is_empty() {
             out.push_str(&format!("{pad}@{name}\n"));
         } else if ann.elements.len() == 1 && sym_str(module, ann.elements[0].0) == "value" {
@@ -1360,7 +1643,7 @@ fn emit_static_annotations(
                     fnm.strip_prefix("%%property-").unwrap_or(&fnm) == "value"
                 })
                 .or_else(|| (non_ext_fields.len() == 1).then(|| non_ext_fields[0]));
-            let v = format_ann_value(module, &ann.elements[0].1, expected_fld);
+            let v = format_ann_value(module, static_names, &ann.elements[0].1, expected_fld);
             out.push_str(&format!("{pad}@{name}({v})\n"));
         } else {
             let elems: Vec<String> = ann
@@ -1377,7 +1660,10 @@ fn emit_static_annotations(
                     } else {
                         render_pool_string(module, &ks)
                     };
-                    format!("{key}: {}", format_ann_value(module, v, expected_fld))
+                    format!(
+                        "{key}: {}",
+                        format_ann_value(module, static_names, v, expected_fld)
+                    )
                 })
                 .collect();
             out.push_str(&format!("{pad}@{name}({{ {} }})\n", elems.join(", ")));
@@ -1385,7 +1671,12 @@ fn emit_static_annotations(
     }
 }
 
-fn format_ann_value(module: &Module, av: &AnnValue, expected_fld: Option<&FieldData>) -> String {
+fn format_ann_value(
+    module: &Module,
+    static_names: Option<&StaticNameTable>,
+    av: &AnnValue,
+    expected_fld: Option<&FieldData>,
+) -> String {
     let expected_ty = expected_fld.map(|f| &f.ty);
     match av {
         AnnValue::Const(cid) => {
@@ -1397,10 +1688,12 @@ fn format_ann_value(module: &Module, av: &AnnValue, expected_fld: Option<&FieldD
                 && let Some(erek_ir::ConstView::String(sym)) = module.consts.get(*cid)
                 && sym_str(module, sym).contains("%%annotation-")
             {
-                return format_field_const_init(module, fld).unwrap_or_else(|| "[]".to_string());
+                return format_field_const_init(module, static_names, fld)
+                    .unwrap_or_else(|| "[]".to_string());
             }
             if let Some(ty) = expected_ty
-                && let Some(enum_formatted) = format_expected_static_enum_const(module, ty, *cid)
+                && let Some(enum_formatted) =
+                    format_expected_static_enum_const(module, static_names, ty, *cid)
             {
                 return enum_formatted;
             }
@@ -1449,14 +1742,23 @@ fn format_ann_value(module: &Module, av: &AnnValue, expected_fld: Option<&FieldD
             crate::consts::render_const_static_child(module, *cid)
                 .unwrap_or_else(|| "undefined".to_string())
         }
-        AnnValue::Class(cid) => format_static_class_ty(module, *cid),
+        AnnValue::Class(cid) => match static_names {
+            Some(t) => t.format_class_ty(module, *cid),
+            None => format_static_class_ty(module, *cid),
+        },
         AnnValue::Field(cid, fid) => {
-            let raw = static_field_raw_name(module, *cid, *fid);
-            format!(
-                "{}.{}",
-                format_static_class_ty(module, *cid),
-                sanitize_static_field_name(&raw)
-            )
+            let owner = match static_names {
+                Some(t) => t.format_class_ty(module, *cid),
+                None => format_static_class_ty(module, *cid),
+            };
+            let fname = static_names
+                .and_then(|t| t.field_ident(*cid, *fid))
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    let raw = static_field_raw_name(module, *cid, *fid);
+                    sanitize_static_field_name(&raw)
+                });
+            format!("{owner}.{fname}")
         }
         AnnValue::Name(sym) => render_pool_string(module, &sym_str(module, *sym)),
     }
@@ -1501,14 +1803,20 @@ fn emit_static_normal_class(
     }
 
     let module = em.module;
-    let overlay = em.opts.active_overlay();
     let forensic = em.opts.is_forensic();
     let Some(cls) = module.class(cid) else {
         return;
     };
     em.stats.classes += 1;
-    let class_name = format_static_class_ty(module, cid);
-    emit_static_annotations(module, &cls.annotations, forensic, "", out);
+    let class_name = em.format_static_class_ty(cid);
+    emit_static_annotations(
+        module,
+        &cls.annotations,
+        em.static_names.as_deref(),
+        forensic,
+        "",
+        out,
+    );
 
     let export_kw = if cls.modifiers.contains(Modifiers::PUBLIC) {
         "export "
@@ -1543,7 +1851,7 @@ fn emit_static_normal_class(
                 .class(scid)
                 .is_none_or(|scls| sym_str(module, scls.descriptor) != "Lstd/core/Object;")
         })
-        .map(|scid| format!(" extends {}", format_static_class_ty(module, scid)))
+        .map(|scid| format!(" extends {}", em.format_static_class_ty(scid)))
         .unwrap_or_default();
 
     let impl_names: Vec<String> = cls
@@ -1554,7 +1862,7 @@ fn emit_static_normal_class(
                 .class(icid)
                 .is_none_or(|icls| sym_str(module, icls.descriptor) != "Lstd/core/Object;")
         })
-        .map(|&icid| format_static_heritage_class_ty(module, icid))
+        .map(|&icid| em.format_static_heritage_class_ty(icid))
         .collect();
     let implements_clause = if impl_names.is_empty() {
         String::new()
@@ -1568,18 +1876,17 @@ fn emit_static_normal_class(
 
     // Detect `0.1.0.7` `%%async-<base>` implementations paired with a sibling
     // bodyless `native <base>` bridge stub on the same class.
-    let (suppressed_async_bridges, async_vis_overrides) =
-        collect_paired_async_bridges(module, &cls.methods);
+    let paired_async = collect_paired_async_bridges(module, &cls.methods);
 
-    // Partition class methods into `<cctor>`, `<ctor>`s, and regular/accessor methods.
+    // Partition class methods strictly by raw IR structural roles (`W4-B2`).
     let mut cctor_fid: Option<FuncId> = None;
     let mut ctor_fids: Vec<FuncId> = Vec::new();
     let mut member_fids: Vec<FuncId> = Vec::new();
-    let mut accessor_props: HashSet<String> = HashSet::new();
+    let mut accessor_raw_props: HashSet<String> = HashSet::new();
 
     for &fid in &cls.methods {
         if index.static_lambdas.suppressed_helpers.contains(&fid)
-            || (!forensic && suppressed_async_bridges.contains(&fid))
+            || (!forensic && paired_async.suppressed_bridges.contains(&fid))
         {
             continue;
         }
@@ -1589,56 +1896,45 @@ fn emit_static_normal_class(
         if fd.is_external() {
             continue;
         }
-        let mname = resolve_static_method_raw_name(module, overlay, fd, fid);
-        if fd.role == FuncRole::ClassStaticInit || mname == "<cctor>" {
-            cctor_fid = Some(fid);
-        } else if fd.kind == FunctionKind::Constructor || mname == "<ctor>" {
-            ctor_fids.push(fid);
-        } else {
-            if let Some(prop) = mname
-                .strip_prefix("%%get-")
-                .or_else(|| mname.strip_prefix("%%set-"))
-                && !prop.is_empty()
-            {
-                accessor_props.insert(prop.to_string());
+        match StaticMethodRole::classify(module, fd, false) {
+            StaticMethodRole::StaticInit => {
+                cctor_fid = Some(fid);
             }
-            member_fids.push(fid);
+            StaticMethodRole::Constructor => {
+                ctor_fids.push(fid);
+            }
+            StaticMethodRole::Getter { raw_prop } | StaticMethodRole::Setter { raw_prop } => {
+                accessor_raw_props.insert(raw_prop);
+                member_fids.push(fid);
+            }
+            StaticMethodRole::Operator { .. } | StaticMethodRole::Regular { .. } => {
+                member_fids.push(fid);
+            }
         }
     }
     sort_static_overload_fids(module, &mut ctor_fids, forensic);
     sort_static_overload_fids(module, &mut member_fids, forensic);
 
-    let static_field_names: HashSet<String> = cls
-        .fields
-        .iter()
-        .filter(|f| !f.is_external() && f.modifiers.contains(Modifiers::STATIC))
-        .map(|f| {
-            sanitize_static_field_name(&resolve_static_field_raw_name(module, overlay, cid, f.name))
-        })
-        .collect();
-    let instance_field_names: HashSet<String> = cls
-        .fields
-        .iter()
-        .filter(|f| !f.is_external() && !f.modifiers.contains(Modifiers::STATIC))
-        .map(|f| {
-            sanitize_static_field_name(&resolve_static_field_raw_name(module, overlay, cid, f.name))
-        })
-        .collect();
-    let instance_field_allows_undef: HashMap<String, bool> = cls
-        .fields
-        .iter()
-        .filter(|f| !f.is_external() && !f.modifiers.contains(Modifiers::STATIC))
-        .map(|f| {
-            let fname = sanitize_static_field_name(&resolve_static_field_raw_name(
-                module, overlay, cid, f.name,
-            ));
-            let ty_s = format_static_ty(module, &f.ty);
+    let mut static_field_names: HashSet<String> = HashSet::new();
+    let mut instance_field_names: HashSet<String> = HashSet::new();
+    let mut instance_field_allows_undef: HashMap<String, bool> = HashMap::new();
+    for (fi, f) in cls.fields.iter().enumerate() {
+        if f.is_external() {
+            continue;
+        }
+        let fname =
+            resolve_emitted_static_field_ident(em, cid, FieldId::new(fi as u32), f.name, false);
+        if f.modifiers.contains(Modifiers::STATIC) {
+            static_field_names.insert(fname);
+        } else {
+            let ty_s = em.format_static_ty(&f.ty);
             let allows = ty_s == "Any"
                 || ty_s == "undefined"
                 || ty_s.split(" | ").any(|m| m.trim() == "undefined");
-            (fname, allows)
-        })
-        .collect();
+            instance_field_allows_undef.insert(fname.clone(), allows);
+            instance_field_names.insert(fname);
+        }
+    }
 
     // 1. Hoist leading constant/pure `<cctor>` static field stores; retain any
     //    remaining statements for `static { ... }`.
@@ -1701,23 +1997,26 @@ fn emit_static_normal_class(
             continue;
         }
         let field_id = FieldId::new(fi as u32);
-        let raw_fname = resolve_static_field_raw_name(module, overlay, cid, fld.name);
-        if let Some(prop) = raw_fname.strip_prefix("%%property-")
-            && accessor_props.contains(prop)
+        let raw_ir_fld = sym_str(module, fld.name);
+        if let Some(raw_prop) = raw_ir_fld.strip_prefix("%%property-")
+            && !raw_prop.is_empty()
+            && accessor_raw_props.contains(raw_prop)
             && !direct_fields.contains(&(cid, field_id))
         {
             continue;
         }
+        let emitted_fname = resolve_emitted_static_field_ident(em, cid, field_id, fld.name, false);
         if !fld.modifiers.contains(Modifiers::STATIC) {
-            emitted_instance_fields.insert(sanitize_static_field_name(&raw_fname));
+            emitted_instance_fields.insert(emitted_fname.clone());
         }
         emit_static_class_field(
             module,
             index,
+            em.static_names.as_deref(),
             cid,
             field_id,
             fld,
-            &raw_fname,
+            &emitted_fname,
             &hoisted_static_inits,
             &hoisted_instance_inits,
             forensic,
@@ -1802,7 +2101,7 @@ fn emit_static_normal_class(
             continue;
         };
         let vis_override = (!forensic)
-            .then(|| async_vis_overrides.get(&fid).copied())
+            .then(|| paired_async.vis_overrides.get(&fid).copied())
             .flatten();
         if fd.is_bodyless()
             || fd
@@ -1818,8 +2117,7 @@ fn emit_static_normal_class(
             if !forensic
                 && !fd.modifiers.contains(Modifiers::STATIC)
                 && is_synthetic_field_accessor_bridge(
-                    module,
-                    overlay,
+                    em,
                     fd,
                     fid,
                     &rf,
@@ -1861,7 +2159,6 @@ fn emit_static_interface(
     out: &mut String,
 ) {
     let module = em.module;
-    let overlay = em.opts.active_overlay();
     let forensic = em.opts.is_forensic();
     let kw = if cls.modifiers.contains(Modifiers::ANNOTATION) {
         "@interface"
@@ -1876,7 +2173,7 @@ fn emit_static_interface(
                 .class(icid)
                 .is_none_or(|icls| sym_str(module, icls.descriptor) != "Lstd/core/Object;")
         })
-        .map(|&icid| format_static_heritage_class_ty(module, icid))
+        .map(|&icid| em.format_static_heritage_class_ty(icid))
         .collect();
     let extends_clause = if bases.is_empty() {
         String::new()
@@ -1888,14 +2185,20 @@ fn emit_static_interface(
         "{export_kw}{kw} {interface_name}{extends_clause} {{\n"
     ));
 
-    for fld in &cls.fields {
+    for (fi, fld) in cls.fields.iter().enumerate() {
         if fld.is_external() {
             continue;
         }
-        emit_static_annotations(module, &fld.annotations, forensic, "  ", out);
-        let raw_name = resolve_static_field_raw_name(module, overlay, cid, fld.name);
+        emit_static_annotations(
+            module,
+            &fld.annotations,
+            em.static_names.as_deref(),
+            forensic,
+            "  ",
+            out,
+        );
         let fname =
-            sanitize_static_field_name(raw_name.strip_prefix("%%property-").unwrap_or(&raw_name));
+            resolve_emitted_static_field_ident(em, cid, FieldId::new(fi as u32), fld.name, true);
         let ro = if fld
             .modifiers
             .intersects(Modifiers::READONLY.union(Modifiers::FINAL))
@@ -1904,8 +2207,8 @@ fn emit_static_interface(
         } else {
             ""
         };
-        let ty_s = format_static_ty(module, &fld.ty);
-        if let Some(init_s) = format_field_const_init(module, fld) {
+        let ty_s = em.format_static_ty(&fld.ty);
+        if let Some(init_s) = format_field_const_init(module, em.static_names.as_deref(), fld) {
             out.push_str(&format!("  {ro}{fname}: {ty_s} = {init_s};\n"));
         } else {
             out.push_str(&format!("  {ro}{fname}: {ty_s};\n"));
@@ -1924,11 +2227,10 @@ fn emit_static_interface(
                 && !fd.is_external()
                 && !fd.is_bodyless()
                 && !fd.modifiers.contains(Modifiers::ABSTRACT)
-                && let Some(prop) =
-                    resolve_static_method_raw_name(module, overlay, fd, fid).strip_prefix("%%set-")
-                && !prop.is_empty()
+                && let StaticMethodRole::Setter { raw_prop } =
+                    StaticMethodRole::classify(module, fd, false)
             {
-                optional_prop_setters.insert(prop.to_string());
+                optional_prop_setters.insert(raw_prop);
                 suppressed_opt_accessors.insert(fid);
             }
         }
@@ -1944,18 +2246,20 @@ fn emit_static_interface(
         if fd.is_external() {
             continue;
         }
-        let mname = resolve_static_method_raw_name(module, overlay, fd, fid);
-        if matches!(mname.as_str(), "<ctor>" | "<cctor>") {
+        let role = StaticMethodRole::classify(module, fd, false);
+        if matches!(
+            role,
+            StaticMethodRole::StaticInit | StaticMethodRole::Constructor
+        ) {
             continue;
         }
         if !forensic
             && !fd.is_bodyless()
             && !fd.modifiers.contains(Modifiers::ABSTRACT)
-            && let Some(prop) = mname.strip_prefix("%%get-")
-            && !prop.is_empty()
+            && let StaticMethodRole::Getter { raw_prop } = &role
         {
-            let p = sanitize_static_field_name(prop);
-            let ro = if optional_prop_setters.contains(prop) {
+            let p = resolve_emitted_static_func_ident(em, fd, fid, false);
+            let ro = if optional_prop_setters.contains(raw_prop) {
                 ""
             } else {
                 "readonly "
@@ -1964,7 +2268,7 @@ fn emit_static_interface(
                 .sig
                 .as_ref()
                 .and_then(|s| s.return_ty.as_ref())
-                .map(|t| format_static_ty(module, t))
+                .map(|t| em.format_static_ty(t))
                 .unwrap_or_else(|| "Any".to_string());
             let clean_ty = ret_ty
                 .split(" | ")
@@ -1982,9 +2286,10 @@ fn emit_static_interface(
         }
         em.stats.functions += 1;
         em.stats.class_methods += 1;
-        let is_iface_accessor = mname.starts_with("%%get-")
-            || mname.starts_with("%%set-")
-            || matches!(fd.kind, FunctionKind::Getter | FunctionKind::Setter);
+        let is_iface_accessor = matches!(
+            role,
+            StaticMethodRole::Getter { .. } | StaticMethodRole::Setter { .. }
+        );
         if is_iface_accessor || fd.is_bodyless() || fd.modifiers.contains(Modifiers::ABSTRACT) {
             emit_static_bodyless_member(em, fd, fid, None, "  ", true, out);
         } else {
@@ -2007,6 +2312,7 @@ fn emit_static_interface(
 fn emit_static_class_field(
     module: &Module,
     index: &DecompileIndex,
+    static_names: Option<&StaticNameTable>,
     cid: ClassId,
     field_id: FieldId,
     fld: &FieldData,
@@ -2017,7 +2323,7 @@ fn emit_static_class_field(
     pad: &str,
     out: &mut String,
 ) {
-    emit_static_annotations(module, &fld.annotations, forensic, pad, out);
+    emit_static_annotations(module, &fld.annotations, static_names, forensic, pad, out);
     let fname = sanitize_static_field_name(raw_fname);
     let vis = if fld.modifiers.contains(Modifiers::PRIVATE) {
         "private "
@@ -2036,7 +2342,7 @@ fn emit_static_class_field(
     } else {
         ""
     };
-    let init_opt = format_field_const_init(module, fld).or_else(|| {
+    let init_opt = format_field_const_init(module, static_names, fld).or_else(|| {
         if is_static {
             hoisted_static_inits.get(&fname).cloned()
         } else {
@@ -2049,12 +2355,15 @@ fn emit_static_class_field(
         .contains(&(cid, field_id));
     let mut init_opt = init_opt;
     let is_ref = matches!(fld.ty, Ty::Static(StaticTy::Reference(_)));
+    let formatted_fld_ty = match static_names {
+        Some(t) => t.format_ty(module, &fld.ty),
+        None => format_static_ty(module, &fld.ty),
+    };
     if init_opt.is_none() && uninit_instance_field {
         if is_ref {
             init_opt = Some("undefined".to_string());
         } else {
-            let base_ty = format_static_ty(module, &fld.ty);
-            init_opt = default_static_init_for_ty(&base_ty, false);
+            init_opt = default_static_init_for_ty(&formatted_fld_ty, false);
         }
     }
     let add_null = index
@@ -2063,12 +2372,7 @@ fn emit_static_class_field(
         .contains(&(cid, field_id))
         || init_opt.as_deref() == Some("null");
     let add_undef = uninit_instance_field || init_opt.as_deref() == Some("undefined");
-    let ty_s = widen_static_ty_nullability(
-        format_static_ty(module, &fld.ty),
-        is_ref,
-        add_undef,
-        add_null,
-    );
+    let ty_s = widen_static_ty_nullability(formatted_fld_ty, is_ref, add_undef, add_null);
     if let Some(init_s) = init_opt {
         out.push_str(&format!(
             "{pad}{vis}{static_kw}{ro_kw}{fname}: {ty_s} = {init_s};\n"
@@ -2078,9 +2382,15 @@ fn emit_static_class_field(
     }
 }
 
-fn format_field_const_init(module: &Module, fld: &FieldData) -> Option<String> {
+fn format_field_const_init(
+    module: &Module,
+    static_names: Option<&StaticNameTable>,
+    fld: &FieldData,
+) -> Option<String> {
     let cid = fld.initial_value?;
-    if let Some(enum_formatted) = format_expected_static_enum_const(module, &fld.ty, cid) {
+    if let Some(enum_formatted) =
+        format_expected_static_enum_const(module, static_names, &fld.ty, cid)
+    {
         return Some(enum_formatted);
     }
     if matches!(fld.ty, Ty::Static(StaticTy::U1))
@@ -2124,7 +2434,7 @@ fn format_static_member_header(
     in_interface: bool,
 ) -> String {
     let module = em.module;
-    let raw_name = resolve_static_method_raw_name(module, em.opts.active_overlay(), fd, fid);
+    let role = StaticMethodRole::classify(module, fd, false);
     let eff_mods = vis_override.unwrap_or(fd.modifiers);
     let vis = if in_interface {
         ""
@@ -2135,7 +2445,7 @@ fn format_static_member_header(
     } else {
         ""
     };
-    let is_ctor = fd.kind == FunctionKind::Constructor || raw_name == "<ctor>";
+    let is_ctor = role == StaticMethodRole::Constructor;
     let static_kw = if !is_ctor && fd.modifiers.contains(Modifiers::STATIC) {
         "static "
     } else {
@@ -2160,40 +2470,19 @@ fn format_static_member_header(
     if is_ctor {
         return format!("{vis}constructor({params})");
     }
-    if let Some(prop) = raw_name.strip_prefix("%%get-")
-        && !prop.is_empty()
-    {
-        let p = sanitize_static_field_name(prop);
+    if matches!(role, StaticMethodRole::Getter { .. }) {
+        let p = resolve_emitted_static_func_ident(em, fd, fid, false);
         return format!("{vis}{static_kw}{abstract_kw}{native_kw}get {p}({params}){ret}");
     }
-    if fd.kind == FunctionKind::Getter {
-        let p = sanitize_static_field_name(&raw_name);
-        return format!("{vis}{static_kw}{abstract_kw}{native_kw}get {p}({params}){ret}");
-    }
-    if let Some(prop) = raw_name.strip_prefix("%%set-")
-        && !prop.is_empty()
-    {
-        let p = sanitize_static_field_name(prop);
-        return format!("{vis}{static_kw}{abstract_kw}{native_kw}set {p}({params})");
-    }
-    if fd.kind == FunctionKind::Setter {
-        let p = sanitize_static_field_name(&raw_name);
+    if matches!(role, StaticMethodRole::Setter { .. }) {
+        let p = resolve_emitted_static_func_ident(em, fd, fid, false);
         return format!("{vis}{static_kw}{abstract_kw}{native_kw}set {p}({params})");
     }
 
     let is_async = matches!(rf.kind, FunctionKind::Async | FunctionKind::AsyncArrow)
         || is_static_async_func(module, fid);
     let async_kw = if is_async { "async " } else { "" };
-    let unmangled = if !em.opts.is_forensic() {
-        raw_name.strip_prefix("%%async-").unwrap_or(&raw_name)
-    } else {
-        &raw_name
-    };
-    let clean_name = if is_legal_ident(unmangled) {
-        unmangled.to_string()
-    } else {
-        sanitize(unmangled)
-    };
+    let clean_name = resolve_emitted_static_func_ident(em, fd, fid, false);
     format!("{vis}{static_kw}{abstract_kw}{native_kw}{async_kw}{clean_name}({params}){ret}")
 }
 
@@ -2206,12 +2495,20 @@ fn emit_static_bodyless_member(
     in_interface: bool,
     out: &mut String,
 ) {
-    emit_static_annotations(em.module, &fd.annotations, em.opts.is_forensic(), pad, out);
-    let (rf, _) = crate::recover::recover_func_ex(
+    emit_static_annotations(
+        em.module,
+        &fd.annotations,
+        em.static_names.as_deref(),
+        em.opts.is_forensic(),
+        pad,
+        out,
+    );
+    let (rf, _) = crate::recover::recover_func_ex_with_static_names(
         em.module,
         fid,
         em.index,
         em.opts.active_overlay(),
+        em.static_names.as_deref(),
         None,
         false,
     );
@@ -2244,7 +2541,14 @@ fn emit_static_class_method_with_body(
     indent: usize,
     out: &mut String,
 ) {
-    emit_static_annotations(em.module, &fd.annotations, em.opts.is_forensic(), pad, out);
+    emit_static_annotations(
+        em.module,
+        &fd.annotations,
+        em.static_names.as_deref(),
+        em.opts.is_forensic(),
+        pad,
+        out,
+    );
     let header = format_static_member_header(em, fd, fid, vis_override, rf, false);
     let hdr_start = out.len();
     out.push_str(&format!("{pad}{header} {{\n"));
@@ -2277,14 +2581,13 @@ fn emit_static_global_class(
         return;
     };
 
-    let (suppressed_async_bridges, async_vis_overrides) =
-        collect_paired_async_bridges(module, &cls.methods);
+    let paired_async = collect_paired_async_bridges(module, &cls.methods);
 
     let mut init_fids: Vec<FuncId> = Vec::new();
     let mut fn_fids: Vec<FuncId> = Vec::new();
     for &fid in &cls.methods {
         if index.static_lambdas.suppressed_helpers.contains(&fid)
-            || (!forensic && suppressed_async_bridges.contains(&fid))
+            || (!forensic && paired_async.suppressed_bridges.contains(&fid))
         {
             continue;
         }
@@ -2294,11 +2597,7 @@ fn emit_static_global_class(
         if fd.is_external() {
             continue;
         }
-        let mname = sym_str(module, fd.name);
-        if fd.role == FuncRole::ModuleInit
-            || fd.role == FuncRole::ClassStaticInit
-            || mname == "<cctor>"
-        {
+        if StaticMethodRole::classify(module, fd, true) == StaticMethodRole::StaticInit {
             init_fids.push(fid);
         } else {
             fn_fids.push(fid);
@@ -2309,9 +2608,10 @@ fn emit_static_global_class(
     let global_field_names: HashSet<String> = cls
         .fields
         .iter()
-        .filter(|f| !f.is_external())
-        .map(|f| {
-            sanitize_static_field_name(&resolve_static_field_raw_name(module, overlay, cid, f.name))
+        .enumerate()
+        .filter(|(_, f)| !f.is_external())
+        .map(|(fi, f)| {
+            resolve_emitted_static_field_ident(em, cid, FieldId::new(fi as u32), f.name, false)
         })
         .collect();
 
@@ -2321,7 +2621,7 @@ fn emit_static_global_class(
     for ifid in init_fids {
         if module.func(ifid).is_some_and(|fd| !fd.is_bodyless()) {
             em.stats.functions += 1;
-            let (rf, mut ibody, icursor) = em.take_func_nodes_and_cursor(ifid, true);
+            let (rf, mut ibody, icursor) = em.take_func_nodes_and_cursor(ifid, false);
             em.pending_ext_cursor = None;
             strip_trailing_void_return(&mut ibody);
             hoist_global_field_inits(
@@ -2337,14 +2637,20 @@ fn emit_static_global_class(
     }
 
     // 1. Top-level `*ETSGLOBAL;` fields (`[export] let|const name: Ty [= init];`).
-    let mut global_legalizer = Legalizer::new();
     let mut emitted_any_field = false;
     for (fi, fld) in cls.fields.iter().enumerate() {
         if fld.is_external() {
             continue;
         }
         let field_id = FieldId::new(fi as u32);
-        emit_static_annotations(module, &fld.annotations, forensic, "", out);
+        emit_static_annotations(
+            module,
+            &fld.annotations,
+            em.static_names.as_deref(),
+            forensic,
+            "",
+            out,
+        );
         let export_kw = if fld.modifiers.contains(Modifiers::PUBLIC) {
             "export "
         } else {
@@ -2358,11 +2664,8 @@ fn emit_static_global_class(
         } else {
             "let"
         };
-        let fname = sanitize_static_field_name(&resolve_static_field_raw_name(
-            module, overlay, cid, fld.name,
-        ));
-        global_legalizer.reserve(&fname);
-        let mut init_opt = format_field_const_init(module, fld)
+        let fname = resolve_emitted_static_field_ident(em, cid, field_id, fld.name, false);
+        let mut init_opt = format_field_const_init(module, em.static_names.as_deref(), fld)
             .or_else(|| hoisted_global_inits.get(&fname).cloned());
         let opt_undef_global = index
             .static_lambdas
@@ -2378,12 +2681,8 @@ fn emit_static_global_class(
             .contains(&(cid, field_id))
             || init_opt.as_deref() == Some("null");
         let add_undef = opt_undef_global || init_opt.as_deref() == Some("undefined");
-        let ty_s = widen_static_ty_nullability(
-            format_static_ty(module, &fld.ty),
-            is_ref,
-            add_undef,
-            add_null,
-        );
+        let ty_s =
+            widen_static_ty_nullability(em.format_static_ty(&fld.ty), is_ref, add_undef, add_null);
         if let Some(init_s) = init_opt {
             out.push_str(&format!(
                 "{export_kw}{decl_kw} {fname}: {ty_s} = {init_s};\n"
@@ -2394,8 +2693,7 @@ fn emit_static_global_class(
         emitted_any_field = true;
     }
 
-    // 2. Top-level functions (`[export] [async] [native] function foo(...): Ret`).
-    let mut overload_names: HashMap<String, String> = HashMap::new();
+    // 2. Top-level functions and global accessors (`get` / `set` / `function`).
     for (idx_fn, fid) in fn_fids.into_iter().enumerate() {
         let Some(fd) = module.func(fid) else {
             continue;
@@ -2404,55 +2702,32 @@ fn emit_static_global_class(
             out.push('\n');
         }
         em.stats.functions += 1;
-        emit_static_annotations(module, &fd.annotations, forensic, "", out);
+        emit_static_annotations(
+            module,
+            &fd.annotations,
+            em.static_names.as_deref(),
+            forensic,
+            "",
+            out,
+        );
         let eff_mods = (!forensic)
-            .then(|| async_vis_overrides.get(&fid).copied())
+            .then(|| paired_async.vis_overrides.get(&fid).copied())
             .flatten()
             .unwrap_or(fd.modifiers);
-        let export_kw = if eff_mods.contains(Modifiers::PUBLIC) {
-            "export "
-        } else {
-            ""
-        };
-        let native_kw = if fd.modifiers.contains(Modifiers::NATIVE) {
-            "native "
-        } else {
-            ""
-        };
-        let orig_ir_name = sym_str(module, fd.name);
-        let orig_key = if !forensic {
-            orig_ir_name
-                .strip_prefix("%%async-")
-                .unwrap_or(&orig_ir_name)
-                .to_string()
-        } else {
-            orig_ir_name
-        };
-        let raw_name = resolve_static_method_raw_name(module, overlay, fd, fid);
-        let unmangled = if !forensic {
-            raw_name.strip_prefix("%%async-").unwrap_or(&raw_name)
-        } else {
-            &raw_name
-        };
-        let fn_name = overload_names
-            .entry(orig_key)
-            .or_insert_with(|| global_legalizer.mint(unmangled))
-            .clone();
 
         if fd.is_bodyless() || fd.modifiers.contains(Modifiers::NATIVE) {
-            let (rf, _) =
-                crate::recover::recover_func_ex(module, fid, em.index, overlay, None, false);
-            let is_async = matches!(rf.kind, FunctionKind::Async | FunctionKind::AsyncArrow)
-                || is_static_async_func(module, fid);
-            let async_kw = if is_async { "async " } else { "" };
-            let EmittedParamsRet {
-                params,
-                ret_annotation: ret,
-            } = em.format_static_params_ret(&rf);
+            let (rf, _) = crate::recover::recover_func_ex_with_static_names(
+                module,
+                fid,
+                em.index,
+                overlay,
+                em.static_names.as_deref(),
+                None,
+                false,
+            );
+            let header = format_static_global_callable_header(em, fd, fid, eff_mods, &rf);
             let hdr_start = out.len();
-            out.push_str(&format!(
-                "{export_kw}{async_kw}{native_kw}function {fn_name}({params}){ret};\n"
-            ));
+            out.push_str(&format!("{header};\n"));
             em.record_anchor_in_buf(
                 out,
                 hdr_start,
@@ -2462,22 +2737,16 @@ fn emit_static_global_class(
                 true,
             );
         } else {
-            let (rf, mut body, cursor) = em.take_func_nodes_and_cursor(fid, true);
+            let (rf, mut body, cursor) = em.take_func_nodes_and_cursor(fid, false);
             em.pending_ext_cursor = None;
             let is_async = matches!(rf.kind, FunctionKind::Async | FunctionKind::AsyncArrow)
                 || is_static_async_func(module, fid);
             if !is_async && is_void_static_func(module, fid) {
                 strip_trailing_void_return(&mut body);
             }
-            let async_kw = if is_async { "async " } else { "" };
-            let EmittedParamsRet {
-                params,
-                ret_annotation: ret,
-            } = em.format_static_params_ret(&rf);
+            let header = format_static_global_callable_header(em, fd, fid, eff_mods, &rf);
             let hdr_start = out.len();
-            out.push_str(&format!(
-                "{export_kw}{async_kw}{native_kw}function {fn_name}({params}){ret} {{\n"
-            ));
+            out.push_str(&format!("{header} {{\n"));
             em.record_anchor_in_buf(
                 out,
                 hdr_start,
@@ -2504,154 +2773,108 @@ fn emit_static_global_class(
     }
 }
 
+fn format_static_global_callable_header(
+    em: &Emitter<'_>,
+    fd: &FunctionData,
+    fid: FuncId,
+    eff_mods: Modifiers,
+    rf: &RecoveredFunc,
+) -> String {
+    let export_kw = if eff_mods.contains(Modifiers::PUBLIC) {
+        "export "
+    } else {
+        ""
+    };
+    let native_kw = if fd.modifiers.contains(Modifiers::NATIVE) {
+        "native "
+    } else {
+        ""
+    };
+    let fn_name = resolve_emitted_static_func_ident(em, fd, fid, true);
+    let EmittedParamsRet {
+        params,
+        ret_annotation: ret,
+    } = em.format_static_params_ret(rf);
+    match StaticMethodRole::classify(em.module, fd, true) {
+        StaticMethodRole::Getter { .. } => {
+            format!("{export_kw}{native_kw}get {fn_name}({params}){ret}")
+        }
+        StaticMethodRole::Setter { .. } => {
+            format!("{export_kw}{native_kw}set {fn_name}({params})")
+        }
+        _ => {
+            let is_async = matches!(rf.kind, FunctionKind::Async | FunctionKind::AsyncArrow)
+                || is_static_async_func(em.module, fid);
+            let async_kw = if is_async { "async " } else { "" };
+            format!("{export_kw}{async_kw}{native_kw}function {fn_name}({params}){ret}")
+        }
+    }
+}
+
 // ── Field Initializer Hoisting & Constructor Helpers ─────────────────────────
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum OverloadPlacement {
-    Instance,
-    Static,
-}
-
-impl OverloadPlacement {
-    #[inline]
-    fn from_modifiers(modifiers: Modifiers) -> Self {
-        if modifiers.contains(Modifiers::STATIC) {
-            Self::Static
-        } else {
-            Self::Instance
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct OverloadKey {
-    placement: OverloadPlacement,
-    name: String,
-}
-
-#[derive(Default)]
-struct OverloadGroup {
-    declarations: Vec<FuncId>,
-    implementations: Vec<FuncId>,
-}
-
-fn sort_static_overload_fids(module: &Module, fids: &mut [FuncId], forensic: bool) {
-    if forensic || fids.len() < 2 {
-        return;
-    }
-    // Within any overload set sharing `(placement, surface_name)`, place
-    // non-`VARARGS` overload declarations before `VARARGS` (`...rest`)
-    // overload implementations while preserving original relative order
-    // within each bucket (`W2323`).
-    let mut keys: HashMap<FuncId, OverloadKey> = HashMap::with_capacity(fids.len());
-    let mut group_buckets: HashMap<OverloadKey, OverloadGroup> = HashMap::new();
-    for &fid in fids.iter() {
-        let Some(fd) = module.func(fid) else {
-            continue;
-        };
-        let placement = OverloadPlacement::from_modifiers(fd.modifiers);
-        let raw = sym_str(module, fd.name);
-        let unmangled = raw.strip_prefix("%%async-").unwrap_or(&raw).to_string();
-        let is_varargs = fd.modifiers.contains(Modifiers::VARARGS);
-        let key = OverloadKey {
-            placement,
-            name: unmangled,
-        };
-        keys.insert(fid, key.clone());
-        let entry = group_buckets.entry(key).or_default();
-        if is_varargs {
-            entry.implementations.push(fid);
-        } else {
-            entry.declarations.push(fid);
-        }
-    }
-    let mut group_iters: HashMap<OverloadKey, std::vec::IntoIter<FuncId>> = group_buckets
-        .into_iter()
-        .filter(|(_, grp)| !grp.declarations.is_empty() && !grp.implementations.is_empty())
-        .map(|(k, mut grp)| {
-            grp.declarations.extend(grp.implementations);
-            (k, grp.declarations.into_iter())
-        })
-        .collect();
-    if group_iters.is_empty() {
-        return;
-    }
-    for slot in fids.iter_mut() {
-        if let Some(key) = keys.get(slot)
-            && let Some(it) = group_iters.get_mut(key)
-            && let Some(next_fid) = it.next()
-        {
-            *slot = next_fid;
-        }
-    }
-}
-
 fn is_synthetic_field_accessor_bridge(
-    module: &Module,
-    overlay: Option<&erek_ir::SymbolOverlay>,
+    em: &Emitter<'_>,
     fd: &FunctionData,
     fid: FuncId,
     rf: &RecoveredFunc,
     body: &[SNode],
     emitted_instance_fields: &HashSet<String>,
 ) -> bool {
-    let raw = resolve_static_method_raw_name(module, overlay, fd, fid);
-    if let Some(prop) = raw.strip_prefix("%%get-")
-        && !prop.is_empty()
-    {
-        let fname = sanitize_static_field_name(prop);
-        if !emitted_instance_fields.contains(&fname) {
-            return false;
+    match StaticMethodRole::classify(em.module, fd, false) {
+        StaticMethodRole::Getter { .. } => {
+            let fname = resolve_emitted_static_func_ident(em, fd, fid, false);
+            if !emitted_instance_fields.contains(&fname) {
+                return false;
+            }
+            matches!(
+                body,
+                [SNode::Stmts(leaves)]
+                    if matches!(
+                        leaves.as_slice(),
+                        [Leaf::Raw(Stmt::Return(Some(Expr::PropName { object, name, .. })))]
+                            if matches!(object.as_ref(), Expr::Ident(id) if id == "this")
+                                && name == &fname
+                    )
+            )
         }
-        return matches!(
-            body,
-            [SNode::Stmts(leaves)]
-                if matches!(
-                    leaves.as_slice(),
-                    [Leaf::Raw(Stmt::Return(Some(Expr::PropName { object, name, .. })))]
-                        if matches!(object.as_ref(), Expr::Ident(id) if id == "this")
-                            && name == &fname
-                )
-        );
-    }
-    if let Some(prop) = raw.strip_prefix("%%set-")
-        && !prop.is_empty()
-    {
-        let fname = sanitize_static_field_name(prop);
-        if !emitted_instance_fields.contains(&fname) {
-            return false;
+        StaticMethodRole::Setter { .. } => {
+            let fname = resolve_emitted_static_func_ident(em, fd, fid, false);
+            if !emitted_instance_fields.contains(&fname) {
+                return false;
+            }
+            let param_name = rf.params.get(rf.hidden_params).map(String::as_str);
+            matches!(
+                body,
+                [SNode::Stmts(leaves)]
+                    if matches!(
+                        leaves.as_slice(),
+                        [
+                            Leaf::Raw(Stmt::StoreProp { object, name, value, .. }),
+                            Leaf::Raw(Stmt::Return(None)),
+                        ]
+                        | [Leaf::Raw(Stmt::StoreProp { object, name, value, .. })]
+                            if matches!(object, Expr::Ident(id) if id == "this")
+                                && name == &fname
+                                && matches!(value, Expr::Ident(v) if param_name == Some(v.as_str()))
+                    )
+            )
         }
-        let param_name = rf.params.get(rf.hidden_params).map(String::as_str);
-        return matches!(
-            body,
-            [SNode::Stmts(leaves)]
-                if matches!(
-                    leaves.as_slice(),
-                    [
-                        Leaf::Raw(Stmt::StoreProp { object, name, value, .. }),
-                        Leaf::Raw(Stmt::Return(None)),
-                    ]
-                    | [Leaf::Raw(Stmt::StoreProp { object, name, value, .. })]
-                        if matches!(object, Expr::Ident(id) if id == "this")
-                            && name == &fname
-                            && matches!(value, Expr::Ident(v) if param_name == Some(v.as_str()))
-                )
-        );
+        _ => false,
     }
-    false
 }
 
 fn is_void_static_func(module: &Module, func_id: FuncId) -> bool {
     let Some(fd) = module.func(func_id) else {
         return false;
     };
-    let name = sym_str(module, fd.name);
-    if fd.kind == FunctionKind::Constructor
-        || fd.kind == FunctionKind::Setter
-        || name == "<ctor>"
-        || name == "<cctor>"
-        || name.starts_with("%%set-")
-    {
+    let is_glob = is_static_global_class(module, fd.class_id);
+    if matches!(
+        StaticMethodRole::classify(module, fd, is_glob),
+        StaticMethodRole::StaticInit
+            | StaticMethodRole::Constructor
+            | StaticMethodRole::Setter { .. }
+    ) {
         return true;
     }
     if is_static_async_func(module, func_id) {
@@ -2659,7 +2882,7 @@ fn is_void_static_func(module: &Module, func_id: FuncId) -> bool {
     }
     match fd.sig.as_ref().and_then(|s| s.return_ty.as_ref()) {
         Some(rty) => format_static_ty(module, rty) == "void",
-        None => infer_unannotated_return_static_ty(module, func_id) == "void",
+        None => infer_unannotated_return_static_ty(module, None, func_id) == "void",
     }
 }
 
@@ -2953,13 +3176,28 @@ impl<'m> Emitter<'m> {
     /// Format an [`erek_ir::Ty`] as its typed ArkTS 1.2 annotation (`#68` §3.3).
     #[must_use]
     pub fn format_static_ty(&self, ty: &Ty) -> String {
-        format_static_ty(self.module, ty)
+        match self.static_names.as_deref() {
+            Some(t) => t.format_ty(self.module, ty),
+            None => format_static_ty(self.module, ty),
+        }
     }
 
     /// Format a [`ClassId`] in `self.module.classes` as its ArkTS 1.2 type name.
     #[must_use]
     pub fn format_static_class_ty(&self, class_id: ClassId) -> String {
-        format_static_class_ty(self.module, class_id)
+        match self.static_names.as_deref() {
+            Some(t) => t.format_class_ty(self.module, class_id),
+            None => format_static_class_ty(self.module, class_id),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn format_static_heritage_class_ty(&self, class_id: ClassId) -> String {
+        match self.static_names.as_deref() {
+            Some(t) => t.format_heritage_class_ty(self.module, class_id),
+            None => format_static_heritage_class_ty(self.module, class_id),
+        }
     }
 
     /// Prepare (or consume from the batch cache) `func_id` and emit its
@@ -2988,8 +3226,13 @@ impl<'m> Emitter<'m> {
         let prev_kind = std::mem::replace(&mut self.current_kind, rf.kind);
         let prev_fb = std::mem::replace(&mut self.current_fn_has_fallback, false);
         let esc = escaped_temps(body);
-        let (hoisted_set, hoisted_decls) =
-            collect_static_hoisted_decls(self.module, func_id, body, &esc);
+        let (hoisted_set, hoisted_decls) = collect_static_hoisted_decls(
+            self.module,
+            self.static_names.as_deref(),
+            func_id,
+            body,
+            &esc,
+        );
         let prev_hoisted = std::mem::replace(&mut self.hoisted, hoisted_set);
 
         let pad = "  ".repeat(indent);
@@ -3073,13 +3316,22 @@ impl<'m> Emitter<'m> {
                 .min(sig.param_tys.len());
             let slice = &sig.param_tys[implicit..];
             let dbg_names = fd.debug.as_ref().map(|d| d.param_names.as_slice());
+            let is_glob = is_static_global_class(self.module, fd.class_id);
+            let is_glob_ext_accessor = is_glob
+                && implicit == 0
+                && match StaticMethodRole::classify(self.module, fd, true) {
+                    StaticMethodRole::Getter { .. } => slice.len() == 1,
+                    StaticMethodRole::Setter { .. } => slice.len() == 2,
+                    _ => false,
+                };
             let mut legal = Legalizer::new();
+            legal.reserve("this");
             slice
                 .iter()
                 .enumerate()
                 .map(|(i, ty)| {
                     let slot_idx = implicit + i;
-                    let pname = dbg_names
+                    let raw_dbg = dbg_names
                         .and_then(|dn| {
                             if dn.len() == sig.param_tys.len() {
                                 dn.get(slot_idx)
@@ -3087,8 +3339,18 @@ impl<'m> Emitter<'m> {
                                 dn.get(i)
                             }
                         })
-                        .map(|&s| legal.mint(&sym_str(self.module, s)))
-                        .unwrap_or_else(|| legal.mint(&format!("p{slot_idx}")));
+                        .map(|&s| sym_str(self.module, s));
+                    let pname = if implicit == 0
+                        && i == 0
+                        && fd.modifiers.contains(Modifiers::STATIC)
+                        && (raw_dbg.as_deref() == Some("this") || is_glob_ext_accessor)
+                    {
+                        "this".to_string()
+                    } else {
+                        raw_dbg
+                            .map(|s| legal.mint(&s))
+                            .unwrap_or_else(|| legal.mint(&format!("p{slot_idx}")))
+                    };
                     let add_undef = self.index.is_some_and(|idx| {
                         idx.static_lambdas
                             .optional_undef_params
@@ -3100,7 +3362,7 @@ impl<'m> Emitter<'m> {
                             .contains(&(rf.func, slot_idx))
                     });
                     let ty_s = widen_static_ty_nullability(
-                        format_static_ty(self.module, ty),
+                        self.format_static_ty(ty),
                         matches!(ty, Ty::Static(StaticTy::Reference(_))),
                         add_undef,
                         add_null,
@@ -3145,7 +3407,7 @@ impl<'m> Emitter<'m> {
                         ty_opt.is_some_and(|t| matches!(t, Ty::Static(StaticTy::Reference(_))));
                     let mut ty_s = match ty_opt {
                         Some(ty) => widen_static_ty_nullability(
-                            format_static_ty(self.module, ty),
+                            self.format_static_ty(ty),
                             is_ref,
                             add_undef,
                             add_null,
@@ -3173,8 +3435,13 @@ impl<'m> Emitter<'m> {
 
         let is_ctor = rf.kind == FunctionKind::Constructor
             || fd_opt.is_some_and(|fd| sym_str(self.module, fd.name) == "<ctor>");
-        let is_setter = rf.kind == FunctionKind::Setter
-            || fd_opt.is_some_and(|fd| sym_str(self.module, fd.name).starts_with("%%set-"));
+        let is_setter = fd_opt.map_or(rf.kind == FunctionKind::Setter, |fd| {
+            let is_glob = is_static_global_class(self.module, fd.class_id);
+            matches!(
+                StaticMethodRole::classify(self.module, fd, is_glob),
+                StaticMethodRole::Setter { .. }
+            )
+        });
         if is_ctor || is_setter {
             return EmittedParamsRet {
                 params,
@@ -3187,14 +3454,19 @@ impl<'m> Emitter<'m> {
         let ret_annotation = if force_void_ret {
             ": void".to_string()
         } else if is_async {
-            format!(
-                ": {}",
-                format_static_async_return_ty(
+            let ret_s = match self.static_names.as_deref() {
+                Some(t) => t.format_async_return_ty(
                     self.module,
                     rf.func,
                     sig_opt.and_then(|s| s.return_ty.as_ref()),
-                )
-            )
+                ),
+                None => format_static_async_return_ty(
+                    self.module,
+                    rf.func,
+                    sig_opt.and_then(|s| s.return_ty.as_ref()),
+                ),
+            };
+            format!(": {ret_s}")
         } else if let Some(rty) = sig_opt.and_then(|s| s.return_ty.as_ref()) {
             let add_undef = self
                 .index
@@ -3203,7 +3475,7 @@ impl<'m> Emitter<'m> {
                 .index
                 .is_some_and(|idx| idx.static_lambdas.nullable_returns.contains(&rf.func));
             let mut ty_s = widen_static_ty_nullability(
-                format_static_ty(self.module, rty),
+                self.format_static_ty(rty),
                 matches!(rty, Ty::Static(StaticTy::Reference(_))),
                 add_undef,
                 add_null,
@@ -3215,7 +3487,11 @@ impl<'m> Emitter<'m> {
         } else {
             format!(
                 ": {}",
-                infer_unannotated_return_static_ty(self.module, rf.func)
+                infer_unannotated_return_static_ty(
+                    self.module,
+                    self.static_names.as_deref(),
+                    rf.func,
+                )
             )
         };
 
@@ -3226,7 +3502,11 @@ impl<'m> Emitter<'m> {
     }
 }
 
-fn infer_unannotated_return_static_ty(module: &Module, func_id: FuncId) -> String {
+fn infer_unannotated_return_static_ty(
+    module: &Module,
+    static_names: Option<&StaticNameTable>,
+    func_id: FuncId,
+) -> String {
     let Some(fd) = module.func(func_id) else {
         return "void".to_string();
     };
@@ -3240,7 +3520,10 @@ fn infer_unannotated_return_static_ty(module: &Module, func_id: FuncId) -> Strin
                 && let Op::Return { value: Some(v) } = &inst.op
                 && let Some(val) = module.value(*v)
             {
-                let s = format_static_ty(module, &val.ty);
+                let s = match static_names {
+                    Some(t) => t.format_ty(module, &val.ty),
+                    None => format_static_ty(module, &val.ty),
+                };
                 if s != "void" && !tys.contains(&s) {
                     tys.push(s);
                 }
@@ -3254,62 +3537,6 @@ fn infer_unannotated_return_static_ty(module: &Module, func_id: FuncId) -> Strin
     } else {
         tys.join(" | ")
     }
-}
-
-struct NativeBridgeInfo {
-    func: FuncId,
-    modifiers: Modifiers,
-}
-
-fn collect_paired_async_bridges(
-    module: &Module,
-    methods: &[FuncId],
-) -> (HashSet<FuncId>, HashMap<FuncId, Modifiers>) {
-    let mut native_by_key: HashMap<OverloadKey, NativeBridgeInfo> = HashMap::new();
-    for &fid in methods {
-        if let Some(fd) = module.func(fid)
-            && !fd.is_external()
-            && fd.is_bodyless()
-            && fd.modifiers.contains(Modifiers::NATIVE)
-        {
-            let key = OverloadKey {
-                placement: OverloadPlacement::from_modifiers(fd.modifiers),
-                name: sym_str(module, fd.name),
-            };
-            native_by_key.insert(
-                key,
-                NativeBridgeInfo {
-                    func: fid,
-                    modifiers: fd.modifiers,
-                },
-            );
-        }
-    }
-    let mut suppressed_bridges: HashSet<FuncId> = HashSet::new();
-    let mut vis_overrides: HashMap<FuncId, Modifiers> = HashMap::new();
-    if native_by_key.is_empty() {
-        return (suppressed_bridges, vis_overrides);
-    }
-    for &fid in methods {
-        let Some(fd) = module.func(fid) else {
-            continue;
-        };
-        if fd.is_external() || fd.is_bodyless() {
-            continue;
-        }
-        let raw = sym_str(module, fd.name);
-        if let Some(base) = raw.strip_prefix("%%async-") {
-            let key = OverloadKey {
-                placement: OverloadPlacement::from_modifiers(fd.modifiers),
-                name: base.to_string(),
-            };
-            if let Some(bridge) = native_by_key.get(&key) {
-                suppressed_bridges.insert(bridge.func);
-                vis_overrides.insert(fid, bridge.modifiers);
-            }
-        }
-    }
-    (suppressed_bridges, vis_overrides)
 }
 
 /// Elide leading compiler-synthesized `this.<field> = undefined;` zero-init
@@ -3511,7 +3738,7 @@ impl InferredLocalTy {
         self.has_any |= other.has_any;
     }
 
-    fn merge_ir_ty(&mut self, module: &Module, ty: &Ty) {
+    fn merge_ir_ty(&mut self, module: &Module, static_names: Option<&StaticNameTable>, ty: &Ty) {
         let mut stack = vec![ty];
         while let Some(cur) = stack.pop() {
             match cur {
@@ -3523,7 +3750,10 @@ impl InferredLocalTy {
                     }
                 }
                 _ => {
-                    let formatted = format_static_ty(module, cur);
+                    let formatted = match static_names {
+                        Some(t) => t.format_ty(module, cur),
+                        None => format_static_ty(module, cur),
+                    };
                     for part in split_top_level_union_str(&formatted) {
                         self.add_ref(part.to_string());
                     }
@@ -3599,6 +3829,7 @@ fn split_top_level_union_str(s: &str) -> Vec<&str> {
 
 fn merge_expr_into_inferred(
     module: &Module,
+    static_names: Option<&StaticNameTable>,
     root: &Expr,
     self_name: &str,
     known: &HashMap<String, InferredLocalTy>,
@@ -3651,7 +3882,7 @@ fn merge_expr_into_inferred(
                         {
                             cur_dst.merge_other(other);
                         } else if let Some(val) = module.value(*value) {
-                            cur_dst.merge_ir_ty(module, &val.ty);
+                            cur_dst.merge_ir_ty(module, static_names, &val.ty);
                         }
                     }
                     Expr::Ident(name) => {
@@ -4025,6 +4256,7 @@ pub(crate) type StaticHoistedDecl = (String, Option<String>, Option<String>);
 /// attaching valid ArkTS 1.2 default initializers (`ESE0143` & `ESE0365`).
 pub(crate) fn collect_static_hoisted_decls(
     module: &Module,
+    static_names: Option<&StaticNameTable>,
     func_id: FuncId,
     body: &[SNode],
     escaped: &BTreeSet<String>,
@@ -4043,9 +4275,9 @@ pub(crate) fn collect_static_hoisted_decls(
         for (idx, &pvid) in fd.params.iter().enumerate() {
             let mut p_inf = InferredLocalTy::default();
             if let Some(pty) = sig_opt.and_then(|s| s.param_tys.get(idx)) {
-                p_inf.merge_ir_ty(module, pty);
+                p_inf.merge_ir_ty(module, static_names, pty);
             } else if let Some(val) = module.value(pvid) {
-                p_inf.merge_ir_ty(module, &val.ty);
+                p_inf.merge_ir_ty(module, static_names, &val.ty);
             }
             vid_to_name.insert(pvid, format!("$param${idx}"));
             known_tys.insert(format!("$param${idx}"), p_inf);
@@ -4152,7 +4384,7 @@ pub(crate) fn collect_static_hoisted_decls(
                 if is_i32_phi {
                     deferred_i32_phis.insert(name.clone());
                 } else {
-                    entry.merge_ir_ty(module, &val.ty);
+                    entry.merge_ir_ty(module, static_names, &val.ty);
                 }
             }
         }
@@ -4211,7 +4443,7 @@ pub(crate) fn collect_static_hoisted_decls(
                                         } else if !(is_deferred_phi
                                             && in_val.ty == Ty::Static(StaticTy::I32))
                                         {
-                                            next.merge_ir_ty(module, &in_val.ty);
+                                            next.merge_ir_ty(module, static_names, &in_val.ty);
                                         }
                                     }
                                     erek_ir::ValueDef::Inst(diid) => {
@@ -4233,13 +4465,17 @@ pub(crate) fn collect_static_hoisted_decls(
                                                     if is_deferred_phi
                                                         && in_val.ty
                                                             == Ty::Static(StaticTy::I32) => {}
-                                                _ => next.merge_ir_ty(module, &in_val.ty),
+                                                _ => next.merge_ir_ty(
+                                                    module,
+                                                    static_names,
+                                                    &in_val.ty,
+                                                ),
                                             }
                                         } else {
-                                            next.merge_ir_ty(module, &in_val.ty);
+                                            next.merge_ir_ty(module, static_names, &in_val.ty);
                                         }
                                     }
-                                    _ => next.merge_ir_ty(module, &in_val.ty),
+                                    _ => next.merge_ir_ty(module, static_names, &in_val.ty),
                                 }
                             }
                         }
@@ -4248,7 +4484,7 @@ pub(crate) fn collect_static_hoisted_decls(
             }
             if let Some(exprs) = rhs_exprs.get(name) {
                 for ex in exprs {
-                    merge_expr_into_inferred(module, ex, name, &known_tys, &mut next);
+                    merge_expr_into_inferred(module, static_names, ex, name, &known_tys, &mut next);
                 }
             }
             if deferred_i32_phis.contains(name) && next.scalar.is_none() && next.refs.is_empty() {
@@ -4269,7 +4505,7 @@ pub(crate) fn collect_static_hoisted_decls(
         let ty_s = known_tys
             .get(&h)
             .map(InferredLocalTy::finish_ty_str)
-            .or_else(|| infer_declared_temp_static_ty(module, body, &h))
+            .or_else(|| infer_declared_temp_static_ty(module, static_names, body, &h))
             .filter(|s| s != "void");
         let def_assigned = is_definitely_assigned_before_read(body, &h);
         let init_opt = ty_s
@@ -4283,6 +4519,7 @@ pub(crate) fn collect_static_hoisted_decls(
 
 pub(crate) fn infer_declared_temp_static_ty(
     module: &Module,
+    static_names: Option<&StaticNameTable>,
     body: &[SNode],
     target_name: &str,
 ) -> Option<String> {
@@ -4298,7 +4535,10 @@ pub(crate) fn infer_declared_temp_static_ty(
                             && name == target_name
                             && let Some(val) = module.value(*value_id)
                         {
-                            let s = format_static_ty(module, &val.ty);
+                            let s = match static_names {
+                                Some(t) => t.format_ty(module, &val.ty),
+                                None => format_static_ty(module, &val.ty),
+                            };
                             if s != "void" {
                                 return Some(s);
                             }
@@ -4702,6 +4942,7 @@ fn format_single_static_enum_const(
 
 fn format_expected_static_enum_const(
     module: &Module,
+    static_names: Option<&StaticNameTable>,
     expected_ty: &Ty,
     const_id: erek_ir::ConstId,
 ) -> Option<String> {
@@ -4709,7 +4950,10 @@ fn format_expected_static_enum_const(
         return None;
     };
     if let Some(members) = resolve_static_base_enum_members(module, *rcid) {
-        let enum_name = format_static_class_ty(module, *rcid);
+        let enum_name = match static_names {
+            Some(t) => t.format_class_ty(module, *rcid),
+            None => format_static_class_ty(module, *rcid),
+        };
         return format_single_static_enum_const(module, &enum_name, &members, const_id);
     }
     let rcls = module.class(*rcid)?;
@@ -4725,7 +4969,10 @@ fn format_expected_static_enum_const(
                     .is_some_and(|c| sym_str(module, c.descriptor) == elem_desc)
             })?;
         let members = resolve_static_base_enum_members(module, enum_cid)?;
-        let enum_name = format_static_class_ty(module, enum_cid);
+        let enum_name = match static_names {
+            Some(t) => t.format_class_ty(module, enum_cid),
+            None => format_static_class_ty(module, enum_cid),
+        };
         match module.consts.get(const_id)? {
             erek_ir::ConstView::ArrayLiteral(items)
             | erek_ir::ConstView::TypedArrayLiteral { items, .. } => {

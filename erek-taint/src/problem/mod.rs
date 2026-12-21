@@ -74,7 +74,7 @@ use erek_ir::{
     BlockId, ClassId, Dialect, FuncId, FuncRole, InstId, Modifiers, Module, Op, Sym, ValueId,
 };
 
-use crate::driver::{SinkSpec, SourceSpec, TaintConfig};
+use crate::driver::{CancelToken, ExecutionError, SinkSpec, SourceSpec, TaintConfig, check_cancel};
 use crate::fact::Fact;
 use crate::gap;
 pub(crate) use crate::names::effective_param_binding as param_binding;
@@ -1441,10 +1441,16 @@ impl<'m> TaintProblem<'m> {
     pub(crate) fn shrink_for_path_replay(
         &mut self,
         result: &erek_analysis::dataflow::ifds::IfdsResult<Fact>,
-    ) {
+        cancel: Option<&CancelToken>,
+    ) -> Result<(), ExecutionError> {
+        check_cancel(cancel)?;
+        let _ = result.try_has_any_fact_at(InstId::new(0))?;
         let mut reached = FuncBitSet::new(self.module.functions.len());
         let mut reached_list = Vec::new();
-        for &(target_node, _) in result.reached_node_facts() {
+        for (idx, &(target_node, _)) in result.reached_node_facts().iter().enumerate() {
+            if (idx & 1023) == 0 {
+                check_cancel(cancel)?;
+            }
             if let Some(inst) = self.module.inst(target_node)
                 && let Some(fid) = self.links.func_of_block(inst.block)
                 && reached.set(fid.index())
@@ -1452,7 +1458,10 @@ impl<'m> TaintProblem<'m> {
                 reached_list.push(fid);
             }
         }
-        for &(_, origin) in result.global_origins() {
+        for (idx, &(_, origin)) in result.global_origins().iter().enumerate() {
+            if (idx & 1023) == 0 {
+                check_cancel(cancel)?;
+            }
             if let Some(inst) = self.module.inst(origin.publisher)
                 && let Some(fid) = self.links.func_of_block(inst.block)
                 && reached.set(fid.index())
@@ -1462,6 +1471,7 @@ impl<'m> TaintProblem<'m> {
         }
         let zero = Fact::Zero;
         for fid in reached_list {
+            check_cancel(cancel)?;
             let Some(fd) = self.module.func(fid) else {
                 continue;
             };
@@ -1508,7 +1518,10 @@ impl<'m> TaintProblem<'m> {
                 }
             }
         }
-        for (iid, val) in self.reactive.replay_operand_pairs() {
+        for (idx, (iid, val)) in self.reactive.replay_operand_pairs().into_iter().enumerate() {
+            if (idx & 255) == 0 {
+                check_cancel(cancel)?;
+            }
             if let Some(inst) = self.module.inst(iid)
                 && self
                     .links
@@ -1602,6 +1615,8 @@ impl<'m> TaintProblem<'m> {
         self.active_funcs = FuncBitSet::default();
         self.zero_needed = FuncBitSet::default();
         *self.pending_user_call_insts.borrow_mut() = DetHashSet::default();
+        check_cancel(cancel)?;
+        Ok(())
     }
 
     /// Compute the sound `FuncBitSet` of functions reachable in `IfdsSolver` from

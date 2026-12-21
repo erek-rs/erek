@@ -22,6 +22,7 @@ erek-ir = { workspace = true }
 erek-analysis = { workspace = true, optional = true }
 erek-taint = { workspace = true, optional = true }
 erek-decompile = { workspace = true, optional = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]

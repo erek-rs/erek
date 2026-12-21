@@ -1,6 +1,6 @@
 {
   "schema": "erek-static-dream-divergences-v1",
-  "note": "Self-cleaning ledger for tests/static-pipeline (#69, #142 corpus-static-v2: 324 static fixtures = 323 runnable + 1 non-runnable ANI compile+verify fixture; 293/324 pass = 24/24 curated 100% + 269/300 upstream_runtime, 0 behavior-mismatch, 31 compile-error entries below, 0 disasm_entries across all 324 fixtures + etsstdlib.abc). Any unlisted failing fixture OR stale entry whose fixture starts passing fails the gate immediately.",
+  "note": "Self-cleaning ledger for tests/static-pipeline (#69, #142 corpus-static-v2: 324 static fixtures = 323 runnable + 1 non-runnable ANI compile+verify fixture; 294/324 pass = 24/24 curated 100% + 270/300 upstream_runtime, 0 behavior-mismatch, 30 compile-error entries below, 0 disasm_entries across all 324 fixtures + etsstdlib.abc). Any unlisted failing fixture OR stale entry whose fixture starts passing fails the gate immediately.",
   "disasm_entries": [],
   "dream_entries": [
     {
@@ -122,11 +122,6 @@
       "id": "upstream_runtime/UnionAsAndInstanceof",
       "class": "compile-error",
       "reason": "ets2panda erases union callable/type-narrowing branches to raw Object/undefined invocation targets without callable signature in source (ESE0127)"
-    },
-    {
-      "id": "upstream_runtime/ambient_accessor_receiver_import",
-      "class": "compile-error",
-      "reason": "ets2panda synthesizes top-level extension setter __set_valueNew with erased receiver/return signature metadata requiring explicit source type annotation (ESE71336)"
     },
     {
       "id": "upstream_runtime/array_interface",

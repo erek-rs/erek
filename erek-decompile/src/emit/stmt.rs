@@ -400,6 +400,7 @@ fn nodes_mention_ident_name(nodes: &[SNode], target: &str) -> bool {
 
 fn static_catch_type_names(
     module: &Module,
+    static_names: Option<&crate::static_folds::StaticNameTable>,
     clause: &crate::structure::CatchClause,
     is_trailing: bool,
 ) -> Option<Vec<String>> {
@@ -424,7 +425,10 @@ fn static_catch_type_names(
     }
     let mut parts = Vec::with_capacity(clause.type_classes.len());
     for &cid in &clause.type_classes {
-        let formatted = crate::static_folds::format_static_class_ty(module, cid);
+        let formatted = match static_names {
+            Some(t) => t.format_class_ty(module, cid),
+            None => crate::static_folds::format_static_class_ty(module, cid),
+        };
         if !parts.contains(&formatted) {
             parts.push(formatted);
         }
@@ -848,21 +852,23 @@ impl<'m> Emitter<'m> {
             Some(pre) if !pre.top_level => pre,
             Some(other) => {
                 self.prepared.insert(func, other);
-                prepare_func_ex(
+                prepare_func_ex_with_static_names(
                     self.module,
                     self.index,
                     func,
                     false,
                     self.opts,
+                    self.static_names.as_deref(),
                     self.split_mode_override,
                 )
             }
-            None => prepare_func_ex(
+            None => prepare_func_ex_with_static_names(
                 self.module,
                 self.index,
                 func,
                 false,
                 self.opts,
+                self.static_names.as_deref(),
                 self.split_mode_override,
             ),
         };
@@ -1963,7 +1969,8 @@ impl<'m> Emitter<'m> {
 
         let binding = clause.binding.clone().unwrap_or_else(|| "e".to_string());
         let is_last = idx + 1 == catches.len();
-        let type_names = static_catch_type_names(self.module, clause, is_last);
+        let type_names =
+            static_catch_type_names(self.module, self.static_names.as_deref(), clause, is_last);
 
         let emit_binding_alias = |body_indent: usize, out: &mut String| {
             let bpad = "  ".repeat(body_indent);
@@ -2438,7 +2445,7 @@ impl<'m> Emitter<'m> {
                     let ty_annot = self
                         .module
                         .value(*value_id)
-                        .map(|v| crate::static_folds::format_static_ty(self.module, &v.ty))
+                        .map(|v| self.format_static_ty(&v.ty))
                         .filter(|s| s != "void");
                     if let Some(ty_s) = ty_annot {
                         out.push_str(&format!("{pad}let {name}: {ty_s}; /* phi */\n"));

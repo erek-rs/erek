@@ -3,12 +3,17 @@
 //! `.hsp`, `.hqf`, `.app` + RNOH hybrid bundles), Android (`.apk`, `.aab`),
 //! iOS (`.ipa`), and generic ZIP containers.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
-use crate::common::{ZipEntry, build_zip, crc32, hermes_hbc_payload, panda_abc_payload};
+use crate::common::{
+    ZipEntry, build_zip, build_zip_ex, crc32, hermes_hbc_payload, panda_abc_payload, push_eocd,
+    w16, w32, zip64_eocd_and_locator,
+};
+use erek_pkg::zip::EntryMeta;
 use erek_pkg::{
-    BytecodeKind, Compression, ContainerKind, EntryData, Error, Limits, ManifestSummary,
-    ZipArchive, abc_modules, peek_abc_version, peek_hbc_version, pkg_modules,
+    BytecodeKind, Compression, ContainerKind, EntryData, Error, Limits, ManifestSummary, PkgModule,
+    StoredZipBuilder, ZipArchive, abc_modules, peek_abc_version, peek_hbc_version, pkg_modules,
     pkg_modules_with_limits,
 };
 
@@ -640,4 +645,630 @@ fn m1_streaming_prefix_peek_skips_oversized_assets_and_extracts_disguised_extens
     assert_eq!(modules[2].entry_name, "tiny_header.bin");
     assert_eq!(modules[2].kind, BytecodeKind::Hbc);
     assert_eq!(modules[2].data.as_slice(), minimal_8b_hbc.as_slice());
+}
+
+#[test]
+fn extract_bounded_preflights_nested_container_path_amplification_and_releases_transient_inner_state()
+ {
+    // 1. Nested `.app` containing a nested `.hap` with a 28 KiB filename and
+    //    32 tiny 16-byte `.abc` siblings:
+    //    raw archive + payloads are < 48 KiB, whereas 32 cloned `container_path`
+    //    strings exceed 896 KiB.
+    let tiny_abc = panda_abc_payload([12, 0, 6, 0], 0x11, 0);
+    assert_eq!(tiny_abc.len(), 16);
+
+    let mut inner_hap_builder = StoredZipBuilder::with_capacity(33);
+    inner_hap_builder
+        .add_file("module.json", STAGE_MODULE_JSON)
+        .expect("add module.json");
+    for idx in 0..32 {
+        inner_hap_builder
+            .add_file(&format!("ets/s{idx:02}.abc"), &tiny_abc)
+            .expect("add tiny abc sibling");
+    }
+    let inner_hap_bytes = inner_hap_builder.into_bytes().expect("finish inner .hap");
+
+    let long_hap_name = format!("{}.hap", "a".repeat(28 * 1024));
+    let app = build_zip(&[
+        ZipEntry::stored("pack.info", PACK_INFO),
+        ZipEntry::deflated(&long_hap_name, &inner_hap_bytes),
+    ])
+    .bytes;
+    assert!(
+        inner_hap_bytes.len() < 4 * 1024 && app.len() < 64 * 1024,
+        "compact nested .app must stay well below 128 KiB budget, got {} bytes",
+        app.len()
+    );
+
+    assert_eq!(
+        PkgModule::extract_bounded(&app, Limits::DEFAULT, 128 * 1024).unwrap_err(),
+        Error::WorkingMemoryLimit { limit: 128 * 1024 }
+    );
+
+    let extracted = PkgModule::extract_bounded(&app, Limits::DEFAULT, 2 * 1024 * 1024)
+        .expect("2 MiB working budget fits 32 cloned 28 KiB container_path chains");
+    assert_eq!(extracted.len(), 32);
+    let EntryData::Owned(first_manifest_arc) =
+        extracted[0].module_json.as_ref().expect("module.json")
+    else {
+        panic!("nested module.json must be Owned(Arc)");
+    };
+    for (idx, m) in extracted.iter().enumerate() {
+        assert_eq!(m.kind, BytecodeKind::Abc);
+        assert_eq!(m.container_kind, ContainerKind::HarmonyApp);
+        assert_eq!(m.entry_name, format!("ets/s{idx:02}.abc"));
+        assert_eq!(m.data.as_slice(), tiny_abc.as_slice());
+        assert_eq!(m.container_path, [long_hap_name.as_str()]);
+        let EntryData::Owned(sib_arc) = m.module_json.as_ref().expect("sibling module.json") else {
+            panic!("expected Owned(Arc)");
+        };
+        assert!(
+            Arc::ptr_eq(first_manifest_arc, sib_arc),
+            "shared manifest Arc must be allocated and charged once per container"
+        );
+    }
+
+    // 2. DEFLATE `InflateState` (~38 KiB) & lossy non-UTF-8 central-directory
+    //    names are preflighted before allocating, while top-level STORED
+    //    zero-copy extraction succeeds under a tight 4 KiB budget.
+    let stored_hap = build_zip(&[
+        ZipEntry::stored("module.json", STAGE_MODULE_JSON),
+        ZipEntry::stored("ets/modules.abc", &tiny_abc),
+    ])
+    .bytes;
+    let stored_mods = PkgModule::extract_bounded(&stored_hap, Limits::DEFAULT, 4 * 1024)
+        .expect("zero-copy STORED .hap fits 4 KiB working budget");
+    assert_eq!(stored_mods.len(), 1);
+    assert!(matches!(stored_mods[0].data, EntryData::Borrowed(_)));
+
+    let deflated_hap = build_zip(&[
+        ZipEntry::stored("module.json", STAGE_MODULE_JSON),
+        ZipEntry::deflated("ets/modules.abc", &tiny_abc),
+    ])
+    .bytes;
+    assert_eq!(
+        PkgModule::extract_bounded(&deflated_hap, Limits::DEFAULT, 4 * 1024).unwrap_err(),
+        Error::WorkingMemoryLimit { limit: 4 * 1024 }
+    );
+
+    let mut invalid_utf8_name_zip = StoredZipBuilder::new();
+    let bad_name = vec![0xFFu8; 2048]; // lossy expansion needs exact 6 KiB
+    invalid_utf8_name_zip.add_raw_entry(
+        &bad_name,
+        erek_pkg::zip::METHOD_STORED,
+        crc32(&tiny_abc),
+        tiny_abc.len() as u32,
+        &tiny_abc,
+    );
+    let bad_name_bytes = invalid_utf8_name_zip
+        .into_bytes()
+        .expect("raw non-utf8 zip");
+    assert_eq!(
+        PkgModule::extract_bounded(&bad_name_bytes, Limits::DEFAULT, 2 * 1024).unwrap_err(),
+        Error::WorkingMemoryLimit { limit: 2 * 1024 }
+    );
+
+    // 3. Transient `nested_bytes` + `inner_archive` central directories release
+    //    their working-memory charge at the end of each nested `.hap` iteration.
+    let mut seq_entries = vec![ZipEntry::stored("pack.info", PACK_INFO)];
+    let filler_asset = vec![0x5Au8; 24 * 1024];
+    for idx in 0..6 {
+        let sibling_hap = build_zip(&[
+            ZipEntry::stored("module.json", STAGE_MODULE_JSON),
+            ZipEntry::stored("resources/rawfile/asset.bin", &filler_asset),
+            ZipEntry::stored("ets/modules.abc", &tiny_abc),
+        ])
+        .bytes;
+        seq_entries.push(ZipEntry::deflated(&format!("mod_{idx}.hap"), &sibling_hap));
+    }
+    let seq_app = build_zip(&seq_entries).bytes;
+    // Cumulative uncompressed inner `.hap`s exceed 144 KiB, yet a 96 KiB working
+    // ceiling succeeds because each inner `.hap` buffer + CD drops before the next.
+    let seq_mods = PkgModule::extract_bounded(&seq_app, Limits::DEFAULT, 96 * 1024)
+        .expect("transient inner .hap buffers must release working_bytes per iteration");
+    assert_eq!(seq_mods.len(), 6);
+}
+
+#[test]
+fn estimate_working_bytes_matches_zip_open_errors_and_computes_exact_hap_and_app_estimates() {
+    let abc = panda_abc_payload([12, 0, 6, 0], 0x33, 240);
+    let entry_meta_sz = std::mem::size_of::<EntryMeta<'_>>() as u64;
+
+    // 1. Flat `.hap` with a directory entry (`ets/`, excluded from `entry_count`)
+    //    and a non-UTF-8 asset name (charged exact lossy byte length).
+    let non_utf8_name: &[u8] = b"res/\xFF\xF0\x90\x80/icon.bin";
+    let expected_lossy = String::from_utf8_lossy(non_utf8_name).len() as u64;
+    let mut hap_builder = StoredZipBuilder::new();
+    hap_builder
+        .add_raw_entry(b"ets/", erek_pkg::zip::METHOD_STORED, 0, 0, b"")
+        .add_file("module.json", STAGE_MODULE_JSON)
+        .expect("add module.json")
+        .add_file("ets/modules.abc", &abc)
+        .expect("add abc")
+        .add_raw_entry(
+            non_utf8_name,
+            erek_pkg::zip::METHOD_STORED,
+            crc32(b"icon"),
+            4,
+            b"icon",
+        );
+    let hap_bytes = hap_builder.into_bytes().expect("finish flat hap");
+
+    let per_mod = 512u64;
+    let expected_hap_cd = 4 * entry_meta_sz + expected_lossy;
+    let expected_hap_uncomp = (STAGE_MODULE_JSON.len() + abc.len() + 4) as u64;
+    // 3 non-directory entries (`module.json`, `ets/modules.abc`, `non_utf8_name`).
+    let expected_hap_est = expected_hap_cd + expected_hap_uncomp + 3 * per_mod;
+    assert_eq!(
+        PkgModule::estimate_working_bytes(&hap_bytes, per_mod),
+        Ok(expected_hap_est)
+    );
+
+    // 2. Nested `.app` (`HarmonyApp` -> `outer_cd + 3 * uncompressed + 4096 + per_mod`),
+    //    including a fake EOCD hidden inside the archive comment.
+    let fake_cd_offset = 0u32;
+    let fake_cd_size = 16u32;
+    let comment_len = 22 + 4;
+    let mut comment = Vec::new();
+    w32(&mut comment, 0x0605_4B50);
+    w16(&mut comment, 0);
+    w16(&mut comment, 0);
+    w16(&mut comment, 1);
+    w16(&mut comment, 1);
+    w32(&mut comment, fake_cd_size);
+    w32(&mut comment, fake_cd_offset);
+    w16(&mut comment, (comment_len - 22) as u16);
+    comment.extend_from_slice(b"TAIL");
+
+    let app_built = build_zip_ex(
+        &[
+            ZipEntry::stored("pack.info", PACK_INFO),
+            ZipEntry::deflated("entry.hap", &hap_bytes),
+        ],
+        &comment,
+        &[],
+    );
+    let expected_app_cd = 2 * entry_meta_sz;
+    let expected_app_uncomp = (PACK_INFO.len() + hap_bytes.len()) as u64;
+    let expected_app_est = expected_app_cd + 3 * expected_app_uncomp + 4096 + per_mod;
+    assert_eq!(
+        PkgModule::estimate_working_bytes(&app_built.bytes, per_mod),
+        Ok(expected_app_est)
+    );
+
+    // Empty archive obeys `.max(256)` floor.
+    let empty_zip = StoredZipBuilder::new().into_bytes().expect("empty zip");
+    assert_eq!(PkgModule::estimate_working_bytes(&empty_zip, 0), Ok(256));
+
+    // 3. Malformed, multi-disk, ZIP64 (EOCD sentinel, locator, entry sentinel),
+    //    truncated, and bad-CD archives fail identically to `ZipArchive::open`.
+    let mut multi_disk = hap_bytes.clone();
+    let eocd_pos = multi_disk.len() - 22;
+    multi_disk[eocd_pos + 4] = 1;
+
+    let mut zip64_eocd_count = hap_bytes.clone();
+    zip64_eocd_count[eocd_pos + 8..eocd_pos + 10].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    zip64_eocd_count[eocd_pos + 10..eocd_pos + 12].copy_from_slice(&0xFFFFu16.to_le_bytes());
+
+    let two_built = build_zip(&[ZipEntry::stored("a.bin", b"hello")]);
+    let mut zip64_locator = two_built.bytes[..two_built.eocd_offset].to_vec();
+    zip64_locator.extend_from_slice(&zip64_eocd_and_locator(
+        two_built.cd_offset as u64,
+        two_built.cd_size as u64,
+        1,
+        two_built.eocd_offset as u64,
+    ));
+    push_eocd(
+        &mut zip64_locator,
+        1,
+        two_built.cd_size as u32,
+        two_built.cd_offset as u32,
+        &[],
+    );
+
+    let mut zip64_entry_size = two_built.bytes.clone();
+    zip64_entry_size[two_built.cd_offset + 24..two_built.cd_offset + 28]
+        .copy_from_slice(&u32::MAX.to_le_bytes());
+
+    let mut bad_cd_sig = two_built.bytes.clone();
+    bad_cd_sig[two_built.cd_offset + 3] = 0x09;
+
+    let bad_inputs: &[&[u8]] = &[
+        b"",
+        b"not a zip",
+        &hap_bytes[..hap_bytes.len() - 5],
+        &multi_disk,
+        &zip64_eocd_count,
+        &zip64_locator,
+        &zip64_entry_size,
+        &bad_cd_sig,
+    ];
+    for (idx, &raw) in bad_inputs.iter().enumerate() {
+        assert_eq!(
+            PkgModule::estimate_working_bytes(raw, per_mod).unwrap_err(),
+            ZipArchive::open(raw).unwrap_err(),
+            "error mismatch on bad archive #{idx}"
+        );
+    }
+}
+
+#[test]
+fn streaming_deflate_enforces_2x_arc_peak_concise_errors_and_exact_lossy_utf8_names() {
+    // 1. A 64 KiB DEFLATE `.abc` payload has Phase-2 `Arc::from(Vec)` peak
+    //    `2 * 64 KiB + 24` (> 128 KiB), exceeding Phase-1 `64 KiB + ~38 KiB`:
+    //    120 KiB (> Phase-1 peak, < Phase-2 peak) must reject with
+    //    `Error::WorkingMemoryLimit`, while 160 KiB succeeds.
+    let abc_64k = panda_abc_payload([12, 0, 6, 0], 0x5C, 64 * 1024 - 16);
+    assert_eq!(abc_64k.len(), 64 * 1024);
+    let hap_64k = build_zip(&[
+        ZipEntry::stored("module.json", STAGE_MODULE_JSON),
+        ZipEntry::deflated("ets/modules.abc", &abc_64k),
+    ])
+    .bytes;
+    assert_eq!(
+        PkgModule::extract_bounded(&hap_64k, Limits::DEFAULT, 120 * 1024).unwrap_err(),
+        Error::WorkingMemoryLimit { limit: 120 * 1024 }
+    );
+    let ok_64k = PkgModule::extract_bounded(&hap_64k, Limits::DEFAULT, 160 * 1024)
+        .expect("160 KiB covers 2 * 64 KiB + overhead");
+    assert_eq!(ok_64k.len(), 1);
+    assert_eq!(ok_64k[0].data.as_slice(), abc_64k.as_slice());
+
+    // 2. Corrupt, truncated, under-sized, and over-sized DEFLATE streams with
+    //    large declared `uncompressed_size` emit concise `< 64`-byte reasons
+    //    (never dumping megabytes of partial decompressed bytes).
+    let big_plain: Vec<u8> = (0..(128 * 1024))
+        .map(|i| ((i * 31 + 7) % 251) as u8)
+        .collect();
+    let valid_compressed = miniz_oxide::deflate::compress_to_vec(&big_plain, 6);
+
+    // 2a. Truncated mid-stream after inflating tens of KiB.
+    let truncated_stream = &valid_compressed[..valid_compressed.len() / 2];
+    // 2b. Corrupted final block header / Huffman bits after a valid prefix.
+    let mut corrupted_tail = valid_compressed.clone();
+    let mid = corrupted_tail.len() / 2;
+    for b in &mut corrupted_tail[mid..mid + 16] {
+        *b = 0xFF;
+    }
+
+    let mut bad_deflate_zip = StoredZipBuilder::new();
+    bad_deflate_zip
+        .add_raw_entry(
+            b"truncated.abc",
+            erek_pkg::zip::METHOD_DEFLATE,
+            crc32(&big_plain),
+            big_plain.len() as u32,
+            truncated_stream,
+        )
+        .add_raw_entry(
+            b"corrupt.abc",
+            erek_pkg::zip::METHOD_DEFLATE,
+            crc32(&big_plain),
+            big_plain.len() as u32,
+            &corrupted_tail,
+        )
+        // 2c. Stream inflates to MORE bytes (`128 KiB`) than declared (`1024` bytes).
+        .add_raw_entry(
+            b"overlong.abc",
+            erek_pkg::zip::METHOD_DEFLATE,
+            crc32(&big_plain),
+            1024,
+            &valid_compressed,
+        )
+        // 2d. Stream inflates to FEWER bytes (`64 KiB`) than declared (`128 KiB`).
+        .add_raw_entry(
+            b"undershort.abc",
+            erek_pkg::zip::METHOD_DEFLATE,
+            crc32(&big_plain[..64 * 1024]),
+            big_plain.len() as u32,
+            &miniz_oxide::deflate::compress_to_vec(&big_plain[..64 * 1024], 6),
+        )
+        // 2e. Valid 0-byte empty DEFLATE stream (`uncompressed_size == 0`).
+        .add_raw_entry(
+            b"empty_deflate.bin",
+            erek_pkg::zip::METHOD_DEFLATE,
+            crc32(b""),
+            0,
+            &miniz_oxide::deflate::compress_to_vec(b"", 6),
+        )
+        // 2f. Non-empty DEFLATE stream claiming `uncompressed_size == 0`.
+        .add_raw_entry(
+            b"spoofed_zero.bin",
+            erek_pkg::zip::METHOD_DEFLATE,
+            0,
+            0,
+            &miniz_oxide::deflate::compress_to_vec(b"non-empty", 6),
+        );
+    let bad_zip_bytes = bad_deflate_zip
+        .into_bytes()
+        .expect("serialize raw deflate zip");
+    let bad_archive = ZipArchive::open(&bad_zip_bytes).expect("open raw deflate zip");
+
+    for entry_name in [
+        "truncated.abc",
+        "corrupt.abc",
+        "overlong.abc",
+        "undershort.abc",
+        "spoofed_zero.bin",
+    ] {
+        let err = bad_archive
+            .read(entry_name)
+            .expect_err("invalid DEFLATE stream must fail");
+        match err {
+            Error::Inflate { name, reason } => {
+                assert_eq!(name, entry_name);
+                assert!(
+                    reason.len() < 64,
+                    "Inflate reason for {entry_name} must be < 64 bytes, got {} bytes: {reason:?}",
+                    reason.len()
+                );
+            }
+            other => panic!("expected Error::Inflate for {entry_name}, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        bad_archive
+            .read("empty_deflate.bin")
+            .expect("valid 0-byte DEFLATE stream")
+            .as_slice(),
+        b""
+    );
+
+    // 3. Non-UTF-8 central-directory entry names match `String::from_utf8_lossy`
+    //    byte-for-byte with exact `String` capacity (`capacity() == len()`).
+    let raw_names: &[&[u8]] = &[
+        b"ets/\xFF/a.abc",
+        b"\x80\x81\xFE\xFF",
+        b"prefix_\xC0\xAF_overlong_\xE0\x80\xAF_end",
+        b"incomplete_2_\xC2",
+        b"incomplete_3_\xE0\xA0_mid_\xE4\xB8\xAD\xE6\x96\x87_\xF0\x90\x80",
+        b"mixed_\xED\xA0\x80_surrogate_\xF0\x9F\x9A\x80_\xFF",
+    ];
+    let mut lossy_builder = StoredZipBuilder::new();
+    for &raw_name in raw_names {
+        lossy_builder.add_raw_entry(raw_name, erek_pkg::zip::METHOD_STORED, 0, 0, b"");
+    }
+    let lossy_zip = lossy_builder.into_bytes().expect("lossy zip");
+    let lossy_archive = ZipArchive::open(&lossy_zip).expect("open lossy zip");
+    assert_eq!(lossy_archive.len(), raw_names.len());
+    let mut total_exact_lossy = 0u64;
+    for (idx, &raw_name) in raw_names.iter().enumerate() {
+        let meta = lossy_archive.entry_at(idx).expect("entry");
+        let expected = String::from_utf8_lossy(raw_name);
+        assert_eq!(meta.name.as_ref(), expected.as_ref());
+        let Cow::Owned(ref owned_str) = meta.name else {
+            panic!("invalid UTF-8 entry #{idx} must be Cow::Owned");
+        };
+        assert_eq!(
+            owned_str.capacity(),
+            owned_str.len(),
+            "lossy entry #{idx} must allocate exact capacity without doubling overshoot"
+        );
+        total_exact_lossy += owned_str.len() as u64;
+    }
+
+    let exact_cd_budget = (raw_names.len() as u64) * (std::mem::size_of::<EntryMeta<'_>>() as u64)
+        + total_exact_lossy;
+    assert_eq!(
+        PkgModule::extract_bounded(&lossy_zip, Limits::DEFAULT, exact_cd_budget - 1).unwrap_err(),
+        Error::WorkingMemoryLimit {
+            limit: exact_cd_budget - 1,
+        }
+    );
+    assert_eq!(
+        PkgModule::extract_bounded(&lossy_zip, Limits::DEFAULT, exact_cd_budget).unwrap_err(),
+        Error::NoBytecodeEntry
+    );
+}
+
+#[test]
+fn eocd_selection_is_budget_independent_and_long_error_names_respect_working_budget() {
+    let tiny_abc = panda_abc_payload([12, 0, 6, 0], 0x2A, 0);
+    assert_eq!(tiny_abc.len(), 16);
+
+    // 1a. Malformed position-consistent fake EOCD *after* the real EOCD in the
+    //     archive comment must never mask `Error::WorkingMemoryLimit` with
+    //     `Error::BadCentralDirectory`.
+    let mut sixteen_entries = vec![ZipEntry::stored("module.json", STAGE_MODULE_JSON)];
+    for idx in 0..15 {
+        sixteen_entries.push(ZipEntry::stored(&format!("ets/m{idx:02}.abc"), &tiny_abc));
+    }
+    let comment_len = 22 + 4;
+    let mut trailing_fake_eocd_comment = Vec::new();
+    w32(&mut trailing_fake_eocd_comment, 0x0605_4B50);
+    w16(&mut trailing_fake_eocd_comment, 0);
+    w16(&mut trailing_fake_eocd_comment, 0);
+    w16(&mut trailing_fake_eocd_comment, 1);
+    w16(&mut trailing_fake_eocd_comment, 1);
+    w32(&mut trailing_fake_eocd_comment, 16); // invalid 16-byte CD size for 1 entry
+    w32(&mut trailing_fake_eocd_comment, 0);
+    w16(&mut trailing_fake_eocd_comment, (comment_len - 22) as u16);
+    trailing_fake_eocd_comment.extend_from_slice(b"PAD!");
+
+    let with_trailing_fake = build_zip_ex(&sixteen_entries, &trailing_fake_eocd_comment, &[]);
+    assert_eq!(
+        PkgModule::extract_bounded(&with_trailing_fake.bytes, Limits::DEFAULT, 128).unwrap_err(),
+        Error::WorkingMemoryLimit { limit: 128 }
+    );
+    assert_eq!(
+        PkgModule::extract_bounded(&with_trailing_fake.bytes, Limits::DEFAULT, 64 * 1024)
+            .expect("ample budget extracts all 15 modules")
+            .len(),
+        15
+    );
+
+    // 1b. Structurally valid 0-entry fake EOCD *before* the real central
+    //     directory (in the signing-block region, with `comment_len` reaching
+    //     EOF) must never take over when the real EOCD exceeds `max_working_bytes`.
+    let base_built = build_zip(&sixteen_entries);
+    let fake_empty_comment_len = u16::try_from(base_built.cd_size + 22).expect("fits u16");
+    let mut earlier_empty_eocd = Vec::with_capacity(22);
+    w32(&mut earlier_empty_eocd, 0x0605_4B50);
+    w16(&mut earlier_empty_eocd, 0);
+    w16(&mut earlier_empty_eocd, 0);
+    w16(&mut earlier_empty_eocd, 0);
+    w16(&mut earlier_empty_eocd, 0);
+    w32(&mut earlier_empty_eocd, 0);
+    w32(&mut earlier_empty_eocd, 0);
+    w16(&mut earlier_empty_eocd, fake_empty_comment_len);
+
+    let with_earlier_empty_eocd = build_zip_ex(&sixteen_entries, &[], &earlier_empty_eocd);
+    assert_eq!(
+        PkgModule::extract_bounded(&with_earlier_empty_eocd.bytes, Limits::DEFAULT, 128)
+            .unwrap_err(),
+        Error::WorkingMemoryLimit { limit: 128 }
+    );
+    assert_eq!(
+        PkgModule::extract_bounded(&with_earlier_empty_eocd.bytes, Limits::DEFAULT, 64 * 1024)
+            .expect("ample budget still opens real 16-entry CD")
+            .len(),
+        15
+    );
+
+    // 2. Borrowed 16 KiB UTF-8 entry name failing `Encrypted`, `Inflate`,
+    //    `CrcMismatch`, `UnsupportedMethod`, or `EntryTooLarge` under a 4 KiB
+    //    budget returns `Error::WorkingMemoryLimit { limit: 4096 }` without
+    //    cloning the 16 KiB name, and returns the full typed error under 128 KiB.
+    let long_utf8_name = format!("{}.abc", "e".repeat(16 * 1024));
+
+    let encrypted_zip = build_zip(&[
+        ZipEntry::stored("module.json", STAGE_MODULE_JSON),
+        ZipEntry::stored(&long_utf8_name, &tiny_abc).with_flags(0x1),
+    ])
+    .bytes;
+    assert_eq!(
+        PkgModule::extract_bounded(&encrypted_zip, Limits::DEFAULT, 4096).unwrap_err(),
+        Error::WorkingMemoryLimit { limit: 4096 }
+    );
+    assert_eq!(
+        PkgModule::extract_bounded(&encrypted_zip, Limits::DEFAULT, 128 * 1024).unwrap_err(),
+        Error::Encrypted {
+            name: long_utf8_name.clone(),
+        }
+    );
+
+    // Corrupt DEFLATE stream (fails in `peek_entry_prefix_with_working_budget`
+    // both before `InflateState` under 4 KiB and *after* `InflateState` runs +
+    // `drop(state)` under 48 KiB with a 52 KiB diagnostic name) AND corrupt
+    // tail after valid magic prefix (fails in `read_entry_with_working_budget`).
+    let make_corrupt_peek = |entry_name: &str| {
+        let mut b = StoredZipBuilder::new();
+        b.add_file("module.json", STAGE_MODULE_JSON)
+            .expect("add module.json")
+            .add_raw_entry(
+                entry_name.as_bytes(),
+                erek_pkg::zip::METHOD_DEFLATE,
+                0,
+                64,
+                b"\xFF\xFF\xFF\xFF",
+            );
+        b.into_bytes().expect("serialize corrupt peek zip")
+    };
+    let corrupt_peek_zip = make_corrupt_peek(&long_utf8_name);
+    assert_eq!(
+        PkgModule::extract_bounded(&corrupt_peek_zip, Limits::DEFAULT, 4096).unwrap_err(),
+        Error::WorkingMemoryLimit { limit: 4096 }
+    );
+    assert!(matches!(
+        PkgModule::extract_bounded(&corrupt_peek_zip, Limits::DEFAULT, 128 * 1024),
+        Err(Error::Inflate { ref name, .. }) if name == &long_utf8_name
+    ));
+
+    let name_52k = format!("{}.abc", "p".repeat(52 * 1024));
+    let corrupt_peek_52k_zip = make_corrupt_peek(&name_52k);
+    assert_eq!(
+        PkgModule::extract_bounded(&corrupt_peek_52k_zip, Limits::DEFAULT, 48 * 1024).unwrap_err(),
+        Error::WorkingMemoryLimit { limit: 48 * 1024 }
+    );
+    assert!(matches!(
+        PkgModule::extract_bounded(&corrupt_peek_52k_zip, Limits::DEFAULT, 64 * 1024),
+        Err(Error::Inflate { ref name, .. }) if name == &name_52k
+    ));
+
+    let valid_deflated_abc = miniz_oxide::deflate::compress_to_vec(&tiny_abc, 6);
+    let name_32k = format!("{}.abc", "d".repeat(32 * 1024));
+    let name_48k = format!("{}.abc", "f".repeat(48 * 1024));
+    let make_undershort = |entry_name: &str| {
+        let mut b = StoredZipBuilder::new();
+        b.add_file("module.json", STAGE_MODULE_JSON)
+            .expect("add module.json")
+            .add_raw_entry(
+                entry_name.as_bytes(),
+                erek_pkg::zip::METHOD_DEFLATE,
+                crc32(&tiny_abc),
+                64, // inflates to 16 B (`PANDA\0\0\0` passes peek), fails `16 != CD 64` in `read_entry`
+                &valid_deflated_abc,
+            );
+        b.into_bytes().expect("serialize undershort zip")
+    };
+    let undershort_32k = make_undershort(&name_32k);
+    let undershort_48k = make_undershort(&name_48k);
+    // Under a 44 KiB budget, `InflateState` (~38 KiB) fits during `peek` and
+    // `read_entry`, and dropping `state` + `inflated` before diagnostic
+    // construction allows the 32 KiB error name to fit (`<= 44 KiB`) while the
+    // 48 KiB error name is rejected by `inflate_err_bounded`!
+    assert!(matches!(
+        PkgModule::extract_bounded(&undershort_32k, Limits::DEFAULT, 44 * 1024),
+        Err(Error::Inflate { ref name, ref reason })
+            if name == &name_32k && reason == "inflated size 16 != CD 64"
+    ));
+    assert_eq!(
+        PkgModule::extract_bounded(&undershort_48k, Limits::DEFAULT, 44 * 1024).unwrap_err(),
+        Error::WorkingMemoryLimit { limit: 44 * 1024 }
+    );
+
+    let bad_crc_zip = build_zip(&[
+        ZipEntry::stored("module.json", STAGE_MODULE_JSON),
+        ZipEntry::stored(&long_utf8_name, &tiny_abc).with_crc(0xDEAD_BEEF),
+    ])
+    .bytes;
+    assert_eq!(
+        PkgModule::extract_bounded(&bad_crc_zip, Limits::DEFAULT, 4096).unwrap_err(),
+        Error::WorkingMemoryLimit { limit: 4096 }
+    );
+    assert_eq!(
+        PkgModule::extract_bounded(&bad_crc_zip, Limits::DEFAULT, 128 * 1024).unwrap_err(),
+        Error::CrcMismatch {
+            name: long_utf8_name.clone(),
+            expected: 0xDEAD_BEEF,
+            actual: crc32(&tiny_abc),
+        }
+    );
+
+    let bad_method_zip = build_zip(&[
+        ZipEntry::stored("module.json", STAGE_MODULE_JSON),
+        ZipEntry::raw(&long_utf8_name, &tiny_abc, 99),
+    ])
+    .bytes;
+    assert_eq!(
+        PkgModule::extract_bounded(&bad_method_zip, Limits::DEFAULT, 4096).unwrap_err(),
+        Error::WorkingMemoryLimit { limit: 4096 }
+    );
+    assert_eq!(
+        PkgModule::extract_bounded(&bad_method_zip, Limits::DEFAULT, 128 * 1024).unwrap_err(),
+        Error::UnsupportedMethod {
+            name: long_utf8_name.clone(),
+            method: 99,
+        }
+    );
+
+    let small_payload_limits = Limits {
+        max_entry_bytes: 8,
+        max_total_bytes: 8,
+    };
+    let ok_crc_zip = build_zip(&[
+        ZipEntry::stored("module.json", STAGE_MODULE_JSON),
+        ZipEntry::stored(&long_utf8_name, &tiny_abc),
+    ])
+    .bytes;
+    assert_eq!(
+        PkgModule::extract_bounded(&ok_crc_zip, small_payload_limits, 4096).unwrap_err(),
+        Error::WorkingMemoryLimit { limit: 4096 }
+    );
+    assert_eq!(
+        PkgModule::extract_bounded(&ok_crc_zip, small_payload_limits, 128 * 1024).unwrap_err(),
+        Error::EntryTooLarge {
+            name: long_utf8_name,
+        }
+    );
 }

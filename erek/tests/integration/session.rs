@@ -1063,3 +1063,598 @@ fn gui_selection_and_taint_trace_to_editor_anchor_contract_across_split_and_over
         .expect("close snapshot");
     assert_eq!(session.status().memory.reserved_bytes, 0);
 }
+
+#[test]
+fn session_name_cache_accounting_shared_ownership_and_terminal_job_eviction() {
+    let abc = build_foldable_abc();
+
+    let session = Session::with_config(
+        SessionConfig::new()
+            .with_pool(PoolConfig::new().with_jobs(Some(2)))
+            .with_max_retained_terminal_jobs(2),
+    );
+    let snap1 = session
+        .open_bytes(&abc, "fold1.abc", OpenOptions::new())
+        .expect("open snap1");
+    let snap2 = session
+        .open_bytes(&abc, "fold2.abc", OpenOptions::new())
+        .expect("open snap2");
+    let base_reserved = session.status().memory.reserved_bytes;
+
+    // 1. W5-B1: Attaching a populated `NameCache` with ZERO matching symbols on `fold.abc`
+    //    must still charge `NameCache::approx_heap_bytes()` to `Session::admission()`.
+    let unmatched_nc = Arc::new(
+        NameCache::from_json_str(
+            r##"{
+                "entryPackageInfo": "unmatched|1.0.0",
+                "PropertyCache": {
+                    "unmatchedPropertyAlpha": "zz1",
+                    "unmatchedPropertyBeta": "zz2"
+                },
+                "entry/src/main/ets/unmatched/File.ets": {
+                    "obfName": "entry/src/main/ets/x/y.ets",
+                    "IdentifierCache": { "#unmatchedFn": "q9" },
+                    "MemberMethodCache": {}
+                }
+            }"##,
+        )
+        .expect("parse unmatched NameCache"),
+    );
+    assert!(unmatched_nc.approx_heap_bytes() > 0);
+    let after_ov1 = session
+        .set_display_name_cache(snap1.snapshot, Some(Arc::clone(&unmatched_nc)))
+        .expect("attach unmatched NameCache to snap1");
+    assert!(after_ov1.has_display_overlay);
+    let reserved_one_nc = session.status().memory.reserved_bytes;
+    assert!(
+        reserved_one_nc >= base_reserved + unmatched_nc.approx_heap_bytes(),
+        "non-matching retained NameCache must still reserve its heap bytes ({reserved_one_nc} vs base {base_reserved})"
+    );
+
+    // 2. Shared `Arc<NameCache>` attached to `snap2` charges per-snapshot view overhead only,
+    //    without double-charging the shared `NameCache` heap tables.
+    let _after_ov2 = session
+        .set_display_name_cache(snap2.snapshot, Some(Arc::clone(&unmatched_nc)))
+        .expect("attach shared NameCache to snap2");
+    let reserved_shared_nc = session.status().memory.reserved_bytes;
+    let delta_second_attach = reserved_shared_nc.saturating_sub(reserved_one_nc);
+    assert!(
+        delta_second_attach < unmatched_nc.approx_heap_bytes(),
+        "shared Arc<NameCache> must not double-charge NameCache heap ({delta_second_attach} vs {})",
+        unmatched_nc.approx_heap_bytes()
+    );
+
+    // 3. Clearing `snap1`'s overlay keeps the shared `NameCache` reservation alive while `snap2`
+    //    still retains it; replacing `snap2`'s overlay and then clearing/closing returns cleanly.
+    session
+        .set_display_name_cache(snap1.snapshot, None)
+        .expect("clear snap1 overlay");
+    assert!(
+        session.status().memory.reserved_bytes >= base_reserved + unmatched_nc.approx_heap_bytes()
+    );
+    let replacement_nc = Arc::new(
+        NameCache::from_json_str(
+            r#"{"entryPackageInfo":"rep|1.0.0","PropertyCache":{"otherProp":"k1"}}"#,
+        )
+        .expect("parse replacement NameCache"),
+    );
+    session
+        .set_display_name_cache(snap2.snapshot, Some(replacement_nc))
+        .expect("replace snap2 overlay");
+    session
+        .set_display_name_cache(snap2.snapshot, None)
+        .expect("clear snap2 overlay");
+    assert_eq!(session.status().memory.reserved_bytes, base_reserved);
+
+    // 4. Unsuccessful overlay update on a tight session preserves the existing snapshot & accounting.
+    let tight = Session::with_config(
+        SessionConfig::new()
+            .with_soft_memory_budget_bytes(base_reserved)
+            .with_pool(PoolConfig::new().with_jobs(Some(1))),
+    );
+    let tight_snap = tight
+        .open_bytes(&abc, "tight.abc", OpenOptions::new())
+        .expect("open tight.abc");
+    let tight_before = tight.status().memory.reserved_bytes;
+    let ov_err = tight
+        .set_display_name_cache(tight_snap.snapshot, Some(Arc::clone(&unmatched_nc)))
+        .unwrap_err();
+    assert_eq!(ov_err.code(), ErrorCode::AdmissionRejected);
+    assert_eq!(tight.status().memory.reserved_bytes, tight_before);
+    tight
+        .close_snapshot(tight_snap.snapshot)
+        .expect("close tight_snap");
+    assert_eq!(tight.status().memory.reserved_bytes, 0);
+
+    // 5. W5-M3: Automatic FIFO eviction of terminal jobs beyond `max_retained_terminal_jobs == 2`
+    //    evicts the oldest finished job (`StaleHandle`) and releases its `JobEntry` reservation.
+    let cfg = preset::parse_taint_toml(
+        "[[sources]]\nkind = \"global_load\"\nname = \"SRC\"\n\
+         [[sinks]]\nkind = \"call\"\nname = \"SINK\"\n",
+    )
+    .expect("parse taint toml");
+    let mut job_ids = Vec::new();
+    let mut scan_ids = Vec::new();
+    for _ in 0..4 {
+        let jid = session
+            .start_taint_job(TaintScanRequest::new(snap1.snapshot, cfg.clone()))
+            .expect("start_taint_job");
+        let summary = session.wait_job(jid).expect("wait_job");
+        job_ids.push(jid);
+        scan_ids.push(summary.scan);
+    }
+    let st = session.status();
+    assert!(
+        st.total_jobs <= 2,
+        "expected terminal job cap <= 2, got {}",
+        st.total_jobs
+    );
+    assert_eq!(
+        session.job_status(job_ids[0]).unwrap_err().code(),
+        ErrorCode::StaleHandle
+    );
+    for &jid in &job_ids {
+        let _ = session.evict_job(jid);
+    }
+    for sid in scan_ids {
+        session.evict_scan(sid).expect("evict_scan");
+    }
+
+    // 6. W5-M1: Pool initialization errors preserve original `ErrorStage::Config` + `InvalidArgument`.
+    let bad_pool_sess =
+        Session::with_config(SessionConfig::new().with_pool(PoolConfig::new().with_jobs(Some(0))));
+    let pool_err = bad_pool_sess
+        .set_display_name_cache(snap1.snapshot, None)
+        .unwrap_err();
+    // Note: `snap1` belongs to `session`, so `bad_pool_sess` rejects unknown handle; verify `open_bytes`
+    // and direct `PoolConfig::build_pool` preserve stage/code too:
+    assert_eq!(pool_err.code(), ErrorCode::UnknownHandle);
+    let open_zero_err = bad_pool_sess
+        .open_bytes(&abc, "fold.abc", OpenOptions::new())
+        .unwrap_err();
+    assert_eq!(open_zero_err.stage(), ErrorStage::Config);
+    assert_eq!(open_zero_err.code(), ErrorCode::InvalidArgument);
+
+    session.close_snapshot(snap1.snapshot).expect("close snap1");
+    session.close_snapshot(snap2.snapshot).expect("close snap2");
+    assert_eq!(session.status().memory.reserved_bytes, 0);
+}
+
+#[test]
+fn session_zero_terminal_job_cap_bounded_failed_diag_and_container_pre_reservation() {
+    let abc = build_foldable_abc();
+
+    // 1. `max_retained_terminal_jobs == 0`: scheduling-independent verification whether
+    //    `wait_job` enters `lookup_job` before or after the worker thread prunes `jid`,
+    //    plus `abort_and_evict_job` reaping the produced `ScanId` even after `jid` is pruned.
+    let zero_cap_session = Session::with_config(
+        SessionConfig::new()
+            .with_pool(PoolConfig::new().with_jobs(Some(1)))
+            .with_max_retained_terminal_jobs(0),
+    );
+    let snap = zero_cap_session
+        .open_bytes(&abc, "zero_cap.abc", OpenOptions::new())
+        .expect("open zero_cap.abc");
+    let cfg = preset::parse_taint_toml(
+        "[[sources]]\nkind = \"global_load\"\nname = \"SRC\"\n\
+         [[sinks]]\nkind = \"call\"\nname = \"SINK\"\n",
+    )
+    .expect("parse taint toml");
+    let jid = zero_cap_session
+        .start_taint_job(TaintScanRequest::new(snap.snapshot, cfg.clone()))
+        .expect("start_taint_job");
+    match zero_cap_session.wait_job(jid) {
+        Ok(summary) => {
+            assert_eq!(
+                zero_cap_session.status().total_jobs,
+                0,
+                "cap == 0 must prune completed job entry before waking waiters"
+            );
+            assert_eq!(
+                zero_cap_session.job_status(jid).unwrap_err().code(),
+                ErrorCode::StaleHandle
+            );
+            zero_cap_session
+                .evict_scan(summary.scan)
+                .expect("evict scan");
+        }
+        Err(err) => {
+            // Worker completed and pruned `jid` before `wait_job` acquired `Arc<JobEntry>`.
+            assert_eq!(err.code(), ErrorCode::StaleHandle);
+            assert_eq!(zero_cap_session.status().total_jobs, 0);
+            let scans = zero_cap_session.status().scans;
+            assert_eq!(scans.len(), 1);
+            zero_cap_session.evict_scan(scans[0]).expect("evict scan");
+        }
+    }
+
+    // Verify `abort_and_evict_job` reaps a job's produced `ScanId` even after `cap == 0`
+    // has already pruned `JobId` from `reg.jobs` (`W5-B2/M3`).
+    let jid2 = zero_cap_session
+        .start_taint_job(TaintScanRequest::new(snap.snapshot, cfg))
+        .expect("start_taint_job 2");
+    let _ = zero_cap_session.wait_job(jid2);
+    assert_eq!(zero_cap_session.status().total_jobs, 0);
+    assert_eq!(zero_cap_session.status().live_scans, 1);
+    zero_cap_session.abort_and_evict_job(jid2);
+    assert_eq!(
+        zero_cap_session.status().live_scans,
+        0,
+        "abort_and_evict_job must reap scan via origin_job even after JobId was pruned"
+    );
+    zero_cap_session
+        .close_snapshot(snap.snapshot)
+        .expect("close snap");
+    assert_eq!(zero_cap_session.status().memory.reserved_bytes, 0);
+
+    // 2. Failed background job under a 100%-saturated soft budget bounds its terminal
+    //    `Diagnostic` within the upfront `JobEntry` reservation (zero uncharged bytes)
+    //    and releases cleanly back to `0`.
+    let saturated_session =
+        Session::with_config(SessionConfig::new().with_pool(PoolConfig::new().with_jobs(Some(1))));
+    let sat_snap = saturated_session
+        .open_bytes(&abc, "sat.abc", OpenOptions::new())
+        .expect("open sat.abc");
+    let bad_cfg = erek::taint::TaintConfig {
+        alias_rung: 99,
+        ..erek::taint::TaintConfig::default()
+    };
+    let avail_before_job = saturated_session.admission().available_bytes();
+    // Leave exact room for `JobEntry` upfront reservation (`1024` bytes), saturating the rest.
+    let filler_bytes = avail_before_job.saturating_sub(1024);
+    let filler = saturated_session
+        .admission()
+        .try_reserve(filler_bytes, ErrorStage::Session, "test_saturate")
+        .expect("reserve filler");
+    let failed_job = saturated_session
+        .start_taint_job(TaintScanRequest::new(sat_snap.snapshot, bad_cfg))
+        .expect("start failing job at exact JobEntry headroom");
+    let wait_err = saturated_session
+        .wait_job(failed_job)
+        .expect_err("alias_rung 99 must fail");
+    assert_eq!(wait_err.code(), ErrorCode::InvalidConfig);
+    assert!(
+        saturated_session.status().memory.reserved_bytes
+            <= saturated_session.admission().soft_budget_bytes()
+    );
+    drop(filler);
+    saturated_session
+        .evict_job(failed_job)
+        .expect("evict failed_job");
+    saturated_session
+        .close_snapshot(sat_snap.snapshot)
+        .expect("close sat_snap");
+    assert_eq!(saturated_session.status().memory.reserved_bytes, 0);
+
+    // 3. Container pre-reservation rejects oversized archives from central-directory
+    //    uncompressed sizes before payload inflation and leaks zero reserved bytes.
+    let mut zip = erek::pkg::StoredZipBuilder::new();
+    zip.add_file("ets/modules.abc", &abc).unwrap();
+    let hap_bytes = zip.finish().unwrap();
+    let tiny_container_sess = Session::with_config(
+        SessionConfig::new()
+            .with_soft_memory_budget_bytes((hap_bytes.len() as u64) + 64)
+            .with_pool(PoolConfig::new().with_jobs(Some(1))),
+    );
+    let rej = tiny_container_sess
+        .open_bytes(&hap_bytes, "tiny.hap", OpenOptions::new())
+        .expect_err("container unpacked payload exceeds remaining 64 bytes");
+    assert_eq!(rej.code(), ErrorCode::AdmissionRejected);
+    assert_eq!(tiny_container_sess.status().memory.reserved_bytes, 0);
+
+    // 4. Multi-module `.hap` shares one `Arc<[u8]>` `module.json` across all sibling
+    //    `InputModule`s and charges the manifest once (rather than `N * manifest_len`).
+    let mut big_manifest = String::from(r#"{"module":{"name":"entry","type":"entry","metadata":""#);
+    big_manifest.push_str(&"M".repeat(64 * 1024));
+    big_manifest.push_str(r#""}}"#);
+    let mut multi_zip = erek::pkg::StoredZipBuilder::new();
+    multi_zip
+        .add_file("module.json", big_manifest.as_bytes())
+        .unwrap();
+    for idx in 0..8 {
+        multi_zip
+            .add_file(&format!("ets/mod_{idx}.abc"), &abc)
+            .unwrap();
+    }
+    let multi_hap = multi_zip.finish().unwrap();
+    let unpacked_mods =
+        erek::input::load_bytes(&multi_hap, "multi.hap", erek::input::ModuleSelection::All)
+            .expect("load multi.hap");
+    assert_eq!(unpacked_mods.len(), 8);
+    let first_mj = unpacked_mods[0].module_json.as_ref().expect("module_json");
+    for m in &unpacked_mods[1..] {
+        assert!(
+            Arc::ptr_eq(first_mj, m.module_json.as_ref().expect("module_json")),
+            "sibling modules unpacked from one container must share a single Arc<[u8]> manifest"
+        );
+    }
+    // Budget `384 KiB` easily holds `multi_hap` (~70 KiB) + 1 shared `64 KiB` manifest + 8 tiny modules,
+    // whereas 8 duplicated `64 KiB` manifests (`512 KiB`) would have exceeded `384 KiB`.
+    let shared_manifest_sess = Session::with_config(
+        SessionConfig::new()
+            .with_soft_memory_budget_bytes(384 * 1024)
+            .with_pool(PoolConfig::new().with_jobs(Some(1))),
+    );
+    let multi_snap = shared_manifest_sess
+        .open_bytes(&multi_hap, "multi.hap", OpenOptions::new())
+        .expect("shared Arc<[u8]> manifest must fit within 384 KiB budget");
+    assert_eq!(multi_snap.modules.len(), 8);
+    shared_manifest_sess
+        .close_snapshot(multi_snap.snapshot)
+        .expect("close multi_snap");
+    assert_eq!(shared_manifest_sess.status().memory.reserved_bytes, 0);
+
+    // 5. `Session::load_name_cache` enforces `from_json_slice_with_max_heap_bytes` during
+    //    `entryPackageInfo` prefix expansion, rejecting `< 16 KiB` JSON bombs that expand
+    //    past a `128 KiB` soft budget with `ErrorCode::AdmissionRejected` before overshoot.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "erek_session_nc_bound_{}_{}",
+        std::process::id(),
+        snap.snapshot.raw()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    let nc_path = tmp_dir.join("amplified_name_cache.json");
+    let long_pkg = "pkg/".repeat(1024); // 4 KiB package prefix
+    let mut nc_json = format!(r#"{{"entryPackageInfo":"{long_pkg}|1.0.0""#);
+    for i in 0..160 {
+        nc_json.push_str(&format!(r#","ets/f{i}.ets":{{"obfName":"ets/a{i}.ets"}}"#));
+    }
+    nc_json.push('}');
+    assert!(nc_json.len() < 16 * 1024);
+    std::fs::write(&nc_path, nc_json.as_bytes()).expect("write amplified nameCache.json");
+
+    let tight_nc_sess = Session::with_config(
+        SessionConfig::new()
+            .with_soft_memory_budget_bytes(128 * 1024)
+            .with_pool(PoolConfig::new().with_jobs(Some(1))),
+    );
+    let nc_err = tight_nc_sess.load_name_cache(&nc_path).expect_err(
+        "prefix-amplified NameCache (>1.5 MiB expanded) must reject under 128 KiB budget",
+    );
+    assert_eq!(nc_err.code(), ErrorCode::AdmissionRejected);
+    assert_eq!(tight_nc_sess.status().memory.reserved_bytes, 0);
+    assert!(
+        tight_nc_sess.status().memory.peak_reserved_bytes <= 128 * 1024,
+        "peak reserved bytes must never exceed 128 KiB soft budget"
+    );
+
+    let ample_nc_sess = Session::with_config(
+        SessionConfig::new()
+            .with_soft_memory_budget_bytes(16 * 1024 * 1024)
+            .with_pool(PoolConfig::new().with_jobs(Some(1))),
+    );
+    let loaded_nc = ample_nc_sess
+        .load_name_cache(&nc_path)
+        .expect("ample budget loads amplified NameCache cleanly");
+    assert!(loaded_nc.approx_heap_bytes() > 512 * 1024);
+    assert_eq!(ample_nc_sess.status().memory.reserved_bytes, 0);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 6. Manifest-derived module-name amplification (`O(siblings * manifest.name.len())`
+    //    staged names + `used_keys`) is budgeted against `AdmissionController` before
+    //    allocating across sibling modules, even under `ModuleSelection::Named`.
+    let huge_mod_name = "Module_".repeat(4096); // 28 KiB module name inside a ~29 KiB manifest
+    let name_amp_manifest = format!(r#"{{"module":{{"name":"{huge_mod_name}","type":"entry"}}}}"#);
+    let mut name_amp_zip = erek::pkg::StoredZipBuilder::new();
+    name_amp_zip
+        .add_file("module.json", name_amp_manifest.as_bytes())
+        .unwrap();
+    for idx in 0..24 {
+        name_amp_zip
+            .add_file(&format!("ets/s_{idx}.abc"), &abc)
+            .unwrap();
+    }
+    let name_amp_hap = name_amp_zip.finish().unwrap();
+    // Raw archive is < 45 KiB, but 24 sibling disambiguated names + `used_keys` exceed `1.3 MiB`.
+    assert!(name_amp_hap.len() < 48 * 1024);
+    let tight_name_amp_sess = Session::with_config(
+        SessionConfig::new()
+            .with_soft_memory_budget_bytes(256 * 1024)
+            .with_pool(PoolConfig::new().with_jobs(Some(1))),
+    );
+    let name_amp_err = tight_name_amp_sess
+        .open_bytes(
+            &name_amp_hap,
+            "name_amp.hap",
+            OpenOptions {
+                module: Some("nonexistent".to_owned()),
+                ..OpenOptions::new()
+            },
+        )
+        .expect_err(
+            "manifest-name staging amplification (>1.3 MiB) must reject under 256 KiB budget",
+        );
+    assert_eq!(name_amp_err.code(), ErrorCode::AdmissionRejected);
+    assert_eq!(tight_name_amp_sess.status().memory.reserved_bytes, 0);
+
+    // 7. Nested `.app` `container_path` amplification (`O(siblings * nested_hap_name.len())`
+    //    cloned inside `erek_pkg::PkgModule::extract_bounded`) and manifest
+    //    `staticDepModuleInfos` dependency-array parsing are bounded prior to allocation.
+    let mut inner_hap_zip = erek::pkg::StoredZipBuilder::new();
+    let mut dep_manifest =
+        String::from(r#"{"module":{"name":"nested_entry","type":"entry","staticDepModuleInfos":["#);
+    for idx in 0..400 {
+        if idx > 0 {
+            dep_manifest.push(',');
+        }
+        dep_manifest.push_str(&format!(r#""dep_module_{idx:04}_shared_static_library""#));
+    }
+    dep_manifest.push_str("]}}");
+    inner_hap_zip
+        .add_file("module.json", dep_manifest.as_bytes())
+        .unwrap();
+    for idx in 0..32 {
+        inner_hap_zip
+            .add_file(&format!("ets/d{idx:03}/index.abc"), &abc)
+            .unwrap();
+    }
+    let inner_hap_bytes = inner_hap_zip.finish().unwrap();
+    let long_nested_hap_name = format!("{}.hap", "nested_pkg_".repeat(2500)); // ~27.5 KiB filename
+    let mut outer_app_zip = erek::pkg::StoredZipBuilder::new();
+    outer_app_zip
+        .add_file("pack.info", br#"{"summary":{"modules":[]}}"#)
+        .unwrap();
+    outer_app_zip
+        .add_file(&long_nested_hap_name, &inner_hap_bytes)
+        .unwrap();
+    let outer_app_bytes = outer_app_zip.finish().unwrap();
+    let tight_app_sess = Session::with_config(
+        SessionConfig::new()
+            .with_soft_memory_budget_bytes(384 * 1024)
+            .with_pool(PoolConfig::new().with_jobs(Some(1))),
+    );
+    let app_err = tight_app_sess
+        .open_bytes(
+            &outer_app_bytes,
+            "nested_amp.app",
+            OpenOptions {
+                module: Some("nested_entry__index31".to_owned()),
+                ..OpenOptions::new()
+            },
+        )
+        .expect_err("32 * 27.5 KiB nested container_path clones (>880 KiB) must reject pre-allocation under 384 KiB budget");
+    assert_eq!(app_err.code(), ErrorCode::AdmissionRejected);
+    assert_eq!(tight_app_sess.status().memory.reserved_bytes, 0);
+
+    // Under an ample budget, all 32 same-stem `ets/d*/index.abc` siblings resolve
+    // deterministically via the `O(M log M)` collision suffix cursor (`nested_entry`,
+    // `nested_entry__index`, `nested_entry__index2` .. `nested_entry__index31`).
+    let ample_app_sess = Session::with_config(
+        SessionConfig::new()
+            .with_soft_memory_budget_bytes(16 * 1024 * 1024)
+            .with_pool(PoolConfig::new().with_jobs(Some(1))),
+    );
+    let selected_snap = ample_app_sess
+        .open_bytes(
+            &outer_app_bytes,
+            "nested_amp.app",
+            OpenOptions {
+                module: Some("nested_entry__index31".to_owned()),
+                ..OpenOptions::new()
+            },
+        )
+        .expect("ample budget opens disambiguated sibling nested_entry__index31 cleanly");
+    assert_eq!(selected_snap.modules.len(), 1);
+    assert_eq!(selected_snap.modules[0].name, "nested_entry__index31");
+    ample_app_sess
+        .close_snapshot(selected_snap.snapshot)
+        .expect("close selected_snap");
+    assert_eq!(ample_app_sess.status().memory.reserved_bytes, 0);
+
+    // 8. Peak-only collision probe accounting & monotonic suffix cursor: 128 same-stem
+    //    siblings (`ets/d000/index.abc`..`ets/d127/index.abc`) plus a pre-seeded
+    //    `ets/pre/index2.abc` collision unpack cleanly under a tight `256 KiB` soft budget
+    //    (whereas cumulative quadratic probe charging `128 * 127 / 2 * 48 = 390,144 B (~381 KiB)`
+    //    would have rejected with `AdmissionRejected`), skipping `cur_entry__index2`
+    //    via the advancing cursor and assigning `cur_entry__index129` to the last sibling.
+    let mut cursor_zip = erek::pkg::StoredZipBuilder::new();
+    cursor_zip
+        .add_file(
+            "module.json",
+            br#"{"module":{"name":"cur_entry","type":"entry"}}"#,
+        )
+        .unwrap();
+    cursor_zip.add_file("ets/modules.abc", &abc).unwrap();
+    cursor_zip.add_file("ets/pre/index2.abc", &abc).unwrap();
+    for idx in 0..128 {
+        cursor_zip
+            .add_file(&format!("ets/d{idx:03}/index.abc"), &abc)
+            .unwrap();
+    }
+    let cursor_hap = cursor_zip.finish().unwrap();
+    let tight_cursor_sess = Session::with_config(
+        SessionConfig::new()
+            .with_soft_memory_budget_bytes(256 * 1024)
+            .with_pool(PoolConfig::new().with_jobs(Some(1))),
+    );
+    let cursor_snap = tight_cursor_sess
+        .open_bytes(
+            &cursor_hap,
+            "cursor_tight.hap",
+            OpenOptions {
+                module: Some("cur_entry__index129".to_owned()),
+                ..OpenOptions::new()
+            },
+        )
+        .expect("peak-only probe accounting must fit 130 colliding siblings within 256 KiB");
+    assert_eq!(cursor_snap.modules.len(), 1);
+    assert_eq!(cursor_snap.modules[0].name, "cur_entry__index129");
+    tight_cursor_sess
+        .close_snapshot(cursor_snap.snapshot)
+        .expect("close cursor_snap");
+    assert_eq!(tight_cursor_sess.status().memory.reserved_bytes, 0);
+
+    // 9. Bounded `ModuleSelection::Named` Debug-escaped selector diagnostics & bounded
+    //    `erek_pkg::Error` wrapper messages:
+    //    (a) A 4 KiB `\x01` control-char selector (which would expand > 20 KiB under
+    //        unbounded `{want:?}`) stays bounded within a single <= 1,792-byte buffer.
+    let ctrl_selector = "\x01".repeat(4096);
+    let sel_err = tight_cursor_sess
+        .open_bytes(
+            &cursor_hap,
+            "ctrl_sel.hap",
+            OpenOptions {
+                module: Some(ctrl_selector),
+                ..OpenOptions::new()
+            },
+        )
+        .expect_err("missing control-char module selector must return ModuleSelection");
+    assert_eq!(sel_err.code(), ErrorCode::ModuleSelection);
+    assert!(
+        sel_err.message().len() <= 1792,
+        "selection diagnostic message must be bounded <= 1792 B, got {} B",
+        sel_err.message().len()
+    );
+    assert_eq!(tight_cursor_sess.status().memory.reserved_bytes, 0);
+
+    //    (b) An unsupported-method ZIP entry carrying a 16 KiB borrowed UTF-8 filename wraps
+    //        into a <= 384-byte outer `ContainerFormat` message (retaining the full inner
+    //        `erek_pkg::Error::UnsupportedMethod` in `err.source()` without duplicating 16 KiB)
+    //        and rejects with `AdmissionRejected` when soft budget cannot hold the source.
+    let long_enc_name = format!("ets/{}.abc", "e".repeat(16 * 1024));
+    let mut enc_zip = erek::pkg::StoredZipBuilder::new();
+    enc_zip.add_raw_entry(
+        long_enc_name.as_bytes(),
+        99, // unsupported compression method
+        0,
+        abc.len() as u32,
+        &abc,
+    );
+    let enc_hap = enc_zip.finish().unwrap();
+    // `enc_hap` itself is ~32.5 KiB (16 KiB local-header name + 16 KiB CD name).
+    // Under a 44 KiB budget (~11.5 KiB remaining after `open_bytes`), cloning even 1x
+    // 16 KiB diagnostic name exceeds the budget and rejects cleanly with `AdmissionRejected`;
+    // under a 56 KiB budget (~23.5 KiB remaining — large enough for 1x 16 KiB `#[source]`
+    // name + <= 384 B wrapper, strictly smaller than 2x 16 KiB = 32 KiB duplication!),
+    // `open_bytes` returns `ContainerFormat` with `#[source]` intact.
+    let tight_enc_sess = Session::with_config(
+        SessionConfig::new()
+            .with_soft_memory_budget_bytes(44 * 1024)
+            .with_pool(PoolConfig::new().with_jobs(Some(1))),
+    );
+    let enc_tight_err = tight_enc_sess
+        .open_bytes(&enc_hap, "enc_16k.hap", OpenOptions::new())
+        .expect_err("32.5 KiB archive + 16 KiB diagnostic name exceeds 44 KiB total");
+    assert_eq!(enc_tight_err.code(), ErrorCode::AdmissionRejected);
+    assert_eq!(tight_enc_sess.status().memory.reserved_bytes, 0);
+
+    let fit_enc_sess = Session::with_config(
+        SessionConfig::new()
+            .with_soft_memory_budget_bytes(56 * 1024)
+            .with_pool(PoolConfig::new().with_jobs(Some(1))),
+    );
+    let enc_fit_err = fit_enc_sess
+        .open_bytes(&enc_hap, "enc_16k.hap", OpenOptions::new())
+        .expect_err("unsupported entry must fail with ContainerFormat when budget fits 1x name");
+    assert_eq!(enc_fit_err.code(), ErrorCode::ContainerFormat);
+    assert!(
+        enc_fit_err.message().len() <= 384,
+        "outer wrapper message must not duplicate 16 KiB entry name: got {} B",
+        enc_fit_err.message().len()
+    );
+    assert!(
+        std::error::Error::source(&enc_fit_err).is_some(),
+        "inner erek_pkg::Error::UnsupportedMethod must remain attached via #[source]"
+    );
+    assert_eq!(fit_enc_sess.status().memory.reserved_bytes, 0);
+}

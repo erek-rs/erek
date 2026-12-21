@@ -2951,3 +2951,2785 @@ fn prepared_decompile_replan_split_static_arkts_overlay_stability_and_mismatch_f
         .expect("entry 0");
     assert_eq!(got_other, expected_other.files[0]);
 }
+
+// ── 4. Wave 4 Audit Remediations (`W4-B1`, `W4-B2`) ──────────────────────────
+
+#[test]
+fn symbol_overlay_colliding_static_functions_and_methods_route_calls_to_disambiguated_declarations()
+{
+    let mut m = Module::with_dialect(Dialect::StaticArkTS);
+
+    let make_class = |m: &mut Module, desc: &str, short: &str, role: ClassRole| -> ClassId {
+        let cid = ClassId::new(m.classes.len() as u32);
+        let d_sym = m.sym.intern(desc);
+        let n_sym = m.sym.intern(short);
+        let mut cls = ClassData::new(d_sym, n_sym);
+        cls.role = role;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC;
+        m.classes.push(cls);
+        cid
+    };
+
+    let str_cid = {
+        let cid = ClassId::new(m.classes.len() as u32);
+        let d_sym = m.sym.intern("Lstd/core/String;");
+        let n_sym = m.sym.intern("String");
+        let mut cls = ClassData::new(d_sym, n_sym);
+        cls.role = ClassRole::Normal;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC | Modifiers::EXTERNAL;
+        m.classes.push(cls);
+        cid
+    };
+
+    let net_glob = make_class(
+        &mut m,
+        "Lpkg/net/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+    );
+    let client_cls = make_class(&mut m, "Lpkg/net/Client;", "Client", ClassRole::Normal);
+    let app_glob = make_class(
+        &mut m,
+        "Lpkg/app/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+    );
+
+    let i32_ty = Ty::Static(StaticTy::I32);
+    let str_ty = Ty::Static(StaticTy::Reference(str_cid));
+    let client_ty = Ty::Static(StaticTy::Reference(client_cls));
+
+    let add_static_fn = |m: &mut Module,
+                         cid: ClassId,
+                         name: &str,
+                         is_static: bool,
+                         param_tys: Vec<Ty>,
+                         param_names: &[&str],
+                         ret_ty: Ty|
+     -> (FuncId, BlockId, Vec<ValueId>) {
+        let sym = m.sym.intern(name);
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut mods = Modifiers::PUBLIC;
+        if is_static {
+            mods |= Modifiers::STATIC;
+        }
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            cid,
+            sym,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            mods,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(is_static);
+        fd.sig = Some(Signature {
+            return_ty: Some(ret_ty),
+            param_tys: param_tys.clone(),
+        });
+        fd.debug = Some(DebugData {
+            param_names: param_names.iter().map(|s| m.sym.intern(s)).collect(),
+            ..DebugData::default()
+        });
+        let mut p_vids = Vec::with_capacity(param_tys.len());
+        for (i, ty) in param_tys.into_iter().enumerate() {
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(i as u16),
+                ty,
+            });
+            p_vids.push(vid);
+        }
+        fd.params = p_vids.clone();
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[cid.index()].methods.push(fid);
+        (fid, bid, p_vids)
+    };
+
+    let const_i32 = |m: &mut Module, b: BlockId, v: i32| -> ValueId {
+        let c = m.consts.push(Const::Int32(v as u32));
+        emit_val_with_id(m, b, Op::LoadConst(c), Ty::Static(StaticTy::I32)).1
+    };
+
+    // Two distinct top-level functions `raw_a` and `raw_b` that will BOTH be
+    // overridden to `"fetch"` in `SymbolOverlay`.
+    let (f_fetch_a, b_fa, p_fa) = add_static_fn(
+        &mut m,
+        net_glob,
+        "raw_a",
+        true,
+        vec![i32_ty.clone()],
+        &["x"],
+        i32_ty.clone(),
+    );
+    let c1 = const_i32(&mut m, b_fa, 1);
+    let r_fa = emit_val_with_id(
+        &mut m,
+        b_fa,
+        Op::StaticBinary {
+            op: StaticBinOp::Add,
+            ty: StaticScalarTy::I32,
+            lhs: p_fa[0],
+            rhs: c1,
+        },
+        i32_ty.clone(),
+    )
+    .1;
+    let _ = emit_void_with_id(&mut m, b_fa, Op::Return { value: Some(r_fa) });
+
+    let (f_fetch_b, b_fb, p_fb) = add_static_fn(
+        &mut m,
+        net_glob,
+        "raw_b",
+        true,
+        vec![i32_ty.clone()],
+        &["x"],
+        i32_ty.clone(),
+    );
+    let c2 = const_i32(&mut m, b_fb, 2);
+    let r_fb = emit_val_with_id(
+        &mut m,
+        b_fb,
+        Op::StaticBinary {
+            op: StaticBinOp::Add,
+            ty: StaticScalarTy::I32,
+            lhs: p_fb[0],
+            rhs: c2,
+        },
+        i32_ty.clone(),
+    )
+    .1;
+    let _ = emit_void_with_id(&mut m, b_fb, Op::Return { value: Some(r_fb) });
+
+    // Legitimate ArkTS 1.2 overload pair sharing raw IR name `"parse"` with
+    // distinct parameter signatures (`(int): int` and `(string): int`):
+    // must NOT be split into `parse$1`!
+    let (f_parse_int, b_pi, p_pi) = add_static_fn(
+        &mut m,
+        net_glob,
+        "parse",
+        true,
+        vec![i32_ty.clone()],
+        &["n"],
+        i32_ty.clone(),
+    );
+    let _ = emit_void_with_id(
+        &mut m,
+        b_pi,
+        Op::Return {
+            value: Some(p_pi[0]),
+        },
+    );
+
+    let (f_parse_str, b_ps, _p_ps) = add_static_fn(
+        &mut m,
+        net_glob,
+        "parse",
+        true,
+        vec![str_ty.clone()],
+        &["s"],
+        i32_ty.clone(),
+    );
+    let c0 = const_i32(&mut m, b_ps, 0);
+    let _ = emit_void_with_id(&mut m, b_ps, Op::Return { value: Some(c0) });
+
+    // Class `Client` with two instance methods `m0, m1` both overridden to `"send"`
+    // and two static methods `s0, s1` both overridden to `"ping"`.
+    let (m_send_a, b_ma, p_ma) = add_static_fn(
+        &mut m,
+        client_cls,
+        "m0",
+        false,
+        vec![client_ty.clone(), i32_ty.clone()],
+        &["this", "v"],
+        i32_ty.clone(),
+    );
+    let _ = emit_void_with_id(
+        &mut m,
+        b_ma,
+        Op::Return {
+            value: Some(p_ma[1]),
+        },
+    );
+
+    let (m_send_b, b_mb, p_mb) = add_static_fn(
+        &mut m,
+        client_cls,
+        "m1",
+        false,
+        vec![client_ty.clone(), i32_ty.clone()],
+        &["this", "v"],
+        i32_ty.clone(),
+    );
+    let _ = emit_void_with_id(
+        &mut m,
+        b_mb,
+        Op::Return {
+            value: Some(p_mb[1]),
+        },
+    );
+
+    let (m_ping_a, b_sa, p_sa) = add_static_fn(
+        &mut m,
+        client_cls,
+        "s0",
+        true,
+        vec![i32_ty.clone()],
+        &["v"],
+        i32_ty.clone(),
+    );
+    let _ = emit_void_with_id(
+        &mut m,
+        b_sa,
+        Op::Return {
+            value: Some(p_sa[0]),
+        },
+    );
+
+    let (m_ping_b, b_sb, p_sb) = add_static_fn(
+        &mut m,
+        client_cls,
+        "s1",
+        true,
+        vec![i32_ty.clone()],
+        &["v"],
+        i32_ty.clone(),
+    );
+    let _ = emit_void_with_id(
+        &mut m,
+        b_sb,
+        Op::Return {
+            value: Some(p_sb[0]),
+        },
+    );
+
+    // Caller in `Lpkg/app/ETSGLOBAL;` invoking all 8 functions/methods.
+    let (_f_caller, b_call, p_call) = add_static_fn(
+        &mut m,
+        app_glob,
+        "runAll",
+        true,
+        vec![client_ty, str_ty],
+        &["client", "label"],
+        i32_ty.clone(),
+    );
+    let a10 = const_i32(&mut m, b_call, 10);
+    let a20 = const_i32(&mut m, b_call, 20);
+    let a30 = const_i32(&mut m, b_call, 30);
+    let a1 = const_i32(&mut m, b_call, 1);
+    let a2 = const_i32(&mut m, b_call, 2);
+    let a3 = const_i32(&mut m, b_call, 3);
+    let a4 = const_i32(&mut m, b_call, 4);
+
+    let v1 = emit_val_with_id(
+        &mut m,
+        b_call,
+        Op::CallStatic {
+            callee: f_fetch_a,
+            args: Box::new([a10]),
+        },
+        i32_ty.clone(),
+    )
+    .1;
+    let v2 = emit_val_with_id(
+        &mut m,
+        b_call,
+        Op::CallStatic {
+            callee: f_fetch_b,
+            args: Box::new([a20]),
+        },
+        i32_ty.clone(),
+    )
+    .1;
+    let v3 = emit_val_with_id(
+        &mut m,
+        b_call,
+        Op::CallStatic {
+            callee: f_parse_int,
+            args: Box::new([a30]),
+        },
+        i32_ty.clone(),
+    )
+    .1;
+    let v4 = emit_val_with_id(
+        &mut m,
+        b_call,
+        Op::CallStatic {
+            callee: f_parse_str,
+            args: Box::new([p_call[1]]),
+        },
+        i32_ty.clone(),
+    )
+    .1;
+    let v5 = emit_val_with_id(
+        &mut m,
+        b_call,
+        Op::CallVirt {
+            callee: m_send_a,
+            receiver: p_call[0],
+            args: Box::new([a1]),
+        },
+        i32_ty.clone(),
+    )
+    .1;
+    let v6 = emit_val_with_id(
+        &mut m,
+        b_call,
+        Op::CallVirt {
+            callee: m_send_b,
+            receiver: p_call[0],
+            args: Box::new([a2]),
+        },
+        i32_ty.clone(),
+    )
+    .1;
+    let v7 = emit_val_with_id(
+        &mut m,
+        b_call,
+        Op::CallStatic {
+            callee: m_ping_a,
+            args: Box::new([a3]),
+        },
+        i32_ty.clone(),
+    )
+    .1;
+    let v8 = emit_val_with_id(
+        &mut m,
+        b_call,
+        Op::CallStatic {
+            callee: m_ping_b,
+            args: Box::new([a4]),
+        },
+        i32_ty.clone(),
+    )
+    .1;
+
+    let mut acc = v1;
+    for term in [v2, v3, v4, v5, v6, v7, v8] {
+        acc = emit_val_with_id(
+            &mut m,
+            b_call,
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: acc,
+                rhs: term,
+            },
+            i32_ty.clone(),
+        )
+        .1;
+    }
+    let _ = emit_void_with_id(&mut m, b_call, Op::Return { value: Some(acc) });
+
+    let mut fn_overrides = vec![FunctionSymbolOverride::default(); m.functions.len()];
+    fn_overrides[f_fetch_a.index()] = FunctionSymbolOverride::new(None, Some("fetch".to_owned()));
+    fn_overrides[f_fetch_b.index()] = FunctionSymbolOverride::new(None, Some("fetch".to_owned()));
+    fn_overrides[m_send_a.index()] = FunctionSymbolOverride::new(None, Some("send".to_owned()));
+    fn_overrides[m_send_b.index()] = FunctionSymbolOverride::new(None, Some("send".to_owned()));
+    fn_overrides[m_ping_a.index()] = FunctionSymbolOverride::new(None, Some("ping".to_owned()));
+    fn_overrides[m_ping_b.index()] = FunctionSymbolOverride::new(None, Some("ping".to_owned()));
+
+    let overlay = Arc::new(SymbolOverlay::from_parts(SymbolOverlayParts {
+        covered_classes: vec![false, true, true, true],
+        functions: fn_overrides,
+        ..SymbolOverlayParts::default()
+    }));
+    let opts = EmitOptions {
+        symbol_overlay: Some(overlay),
+        ..EmitOptions::default()
+    };
+
+    // 1. Single-file emission: declarations and call sites agree 100%, and
+    //    legitimate `parse` overloads stay unified.
+    let single = decompile_module(&m, &opts);
+    assert!(
+        single.text.contains("export function fetch(x: int): int")
+            && single.text.contains("export function fetch$1(x: int): int"),
+        "expected disambiguated `fetch` and `fetch$1` declarations in:\n{}",
+        single.text
+    );
+    assert!(
+        single.text.contains("export function parse(n: int): int")
+            && single
+                .text
+                .contains("export function parse(s: string): int")
+            && !single.text.contains("function parse$1")
+            && !single.text.contains("parse$1("),
+        "legitimate ArkTS 1.2 overloads must stay unified in:\n{}",
+        single.text
+    );
+    assert!(
+        single.text.contains("fetch(10)")
+            && single.text.contains("fetch$1(20)")
+            && !single.text.contains("fetch(20)")
+            && !single.text.contains("const fetch =")
+            && !single.text.contains("const fetch$1 ="),
+        "call to second function must target `fetch$1(20)` without TDZ temp shadowing in:\n{}",
+        single.text
+    );
+    assert!(
+        single.text.contains("send(v: int): int")
+            && single.text.contains("send$1(v: int): int")
+            && single.text.contains("static ping(v: int): int")
+            && single.text.contains("static ping$1(v: int): int")
+            && single.text.contains("client.send(1)")
+            && single.text.contains("client.send$1(2)")
+            && single.text.contains("Client.ping(3)")
+            && single.text.contains("Client.ping$1(4)"),
+        "class instance/static method collisions must disambiguate declarations and calls in:\n{}",
+        single.text
+    );
+
+    // 2. `PreparedDecompile::decompile_function` on `f_fetch_b` emits `fetch$1`.
+    let prep = PreparedDecompile::new(&m, &opts);
+    let fn_b_only = prep
+        .decompile_function(&m, f_fetch_b, &opts)
+        .expect("single fn b");
+    assert!(
+        fn_b_only
+            .text
+            .contains("export function fetch$1(x: int): int"),
+        "PreparedDecompile::decompile_function must preserve disambiguated `fetch$1` in:\n{}",
+        fn_b_only.text
+    );
+
+    // 3. `--split-modules`: `pkg/app.ets` imports `{ Client, fetch, fetch$1, parse }`
+    //    and calls `fetch$1(20)`.
+    let split = decompile_module_split(&m, &opts);
+    assert_eq!(split.files.len(), 2);
+    let net_file = split
+        .files
+        .iter()
+        .find(|f| f.rel_path == "pkg/net.ets")
+        .expect("pkg/net.ets");
+    let app_file = split
+        .files
+        .iter()
+        .find(|f| f.rel_path == "pkg/app.ets")
+        .expect("pkg/app.ets");
+    assert!(
+        net_file.text.contains("export function fetch(x: int): int")
+            && net_file
+                .text
+                .contains("export function fetch$1(x: int): int"),
+        "unexpected pkg/net.ets:\n{}",
+        net_file.text
+    );
+    assert!(
+        app_file
+            .text
+            .contains("import { Client, fetch, fetch$1, parse } from \"./net\";")
+            && app_file.text.contains("fetch(10)")
+            && app_file.text.contains("fetch$1(20)")
+            && !app_file.text.contains("fetch(20)"),
+        "cross-unit split imports and calls must route to `fetch$1` in:\n{}",
+        app_file.text
+    );
+}
+
+#[test]
+fn symbol_overlay_reserved_structural_tokens_never_displace_cctor_ctor_or_turn_methods_into_accessors()
+ {
+    let mut m = Module::with_dialect(Dialect::StaticArkTS);
+
+    let vault_cls = {
+        let cid = ClassId::new(m.classes.len() as u32);
+        let d_sym = m.sym.intern("Lpkg/Vault;");
+        let n_sym = m.sym.intern("Vault");
+        let mut cls = ClassData::new(d_sym, n_sym);
+        cls.role = ClassRole::Normal;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC;
+        let f_sym = m.sym.intern("state");
+        cls.fields.push(FieldData {
+            name: f_sym,
+            ty: Ty::Static(StaticTy::I32),
+            modifiers: Modifiers::PUBLIC | Modifiers::STATIC,
+            initial_value: None,
+            annotations: Vec::new(),
+        });
+        m.classes.push(cls);
+        cid
+    };
+    let glob_cls = {
+        let cid = ClassId::new(m.classes.len() as u32);
+        let d_sym = m.sym.intern("Lpkg/ETSGLOBAL;");
+        let n_sym = m.sym.intern("ETSGLOBAL");
+        let mut cls = ClassData::new(d_sym, n_sym);
+        cls.role = ClassRole::Global;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC;
+        m.classes.push(cls);
+        cid
+    };
+
+    let i32_ty = Ty::Static(StaticTy::I32);
+    let void_ty = Ty::Static(StaticTy::Void);
+    let vault_ty = Ty::Static(StaticTy::Reference(vault_cls));
+
+    let const_i32 = |m: &mut Module, b: BlockId, v: i32| -> ValueId {
+        let c = m.consts.push(Const::Int32(v as u32));
+        emit_val_with_id(m, b, Op::LoadConst(c), Ty::Static(StaticTy::I32)).1
+    };
+
+    // Helper called inside `<cctor>` so `<cctor>` retains an executable statement
+    // for `static { ... }` rather than hoisting a pure constant literal.
+    let f_seed_helper = {
+        let sym = m.sym.intern("computeInitialState");
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            glob_cls,
+            sym,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(true);
+        fd.sig = Some(Signature {
+            return_ty: Some(i32_ty.clone()),
+            param_tys: Vec::new(),
+        });
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[glob_cls.index()].methods.push(fid);
+        let k77 = const_i32(&mut m, bid, 77);
+        let _ = emit_void_with_id(&mut m, bid, Op::Return { value: Some(k77) });
+        fid
+    };
+
+    // 1. Real `<cctor>` (`FuncRole::ClassStaticInit`) calling `computeInitialState()`.
+    {
+        let sym = m.sym.intern("<cctor>");
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            vault_cls,
+            sym,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            Modifiers::STATIC,
+        );
+        fd.role = FuncRole::ClassStaticInit;
+        fd.frame_abi = FrameAbi::for_static_arkts(true);
+        fd.sig = Some(Signature {
+            return_ty: Some(void_ty.clone()),
+            param_tys: Vec::new(),
+        });
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[vault_cls.index()].methods.push(fid);
+
+        let init_v = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::CallStatic {
+                callee: f_seed_helper,
+                args: Box::new([]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let _ = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::CallStatic {
+                callee: f_seed_helper,
+                args: Box::new([]),
+            },
+            i32_ty.clone(),
+        );
+        let _ = emit_void_with_id(
+            &mut m,
+            bid,
+            Op::StoreStaticField {
+                class: vault_cls,
+                field: FieldId::new(0),
+                val: init_v,
+            },
+        );
+        let _ = emit_void_with_id(&mut m, bid, Op::Return { value: None });
+    }
+
+    // 2. Real `<ctor>` (`FunctionKind::Constructor`).
+    {
+        let sym = m.sym.intern("<ctor>");
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            vault_cls,
+            sym,
+            FunctionKind::Constructor,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(false);
+        fd.sig = Some(Signature {
+            return_ty: Some(void_ty.clone()),
+            param_tys: vec![vault_ty.clone(), i32_ty.clone()],
+        });
+        fd.debug = Some(DebugData {
+            param_names: vec![m.sym.intern("this"), m.sym.intern("seed")],
+            ..DebugData::default()
+        });
+        let p_this = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Param(0),
+            ty: vault_ty.clone(),
+        });
+        let p_seed = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Param(1),
+            ty: i32_ty.clone(),
+        });
+        fd.params = vec![p_this, p_seed];
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[vault_cls.index()].methods.push(fid);
+        let _ = emit_void_with_id(
+            &mut m,
+            bid,
+            Op::StoreStaticField {
+                class: vault_cls,
+                field: FieldId::new(0),
+                val: p_seed,
+            },
+        );
+        let _ = emit_void_with_id(&mut m, bid, Op::Return { value: None });
+    }
+
+    let add_ordinary_method =
+        |m: &mut Module, raw_name: &str, extra_i32_arg: bool, ret_val: i32| -> FuncId {
+            let sym = m.sym.intern(raw_name);
+            let fid = FuncId::new(m.functions.len() as u32);
+            let mut fd = FunctionData::with_dialect_and_modifiers(
+                vault_cls,
+                sym,
+                FunctionKind::Function,
+                Dialect::StaticArkTS,
+                Modifiers::PUBLIC,
+            );
+            fd.frame_abi = FrameAbi::for_static_arkts(false);
+            let mut param_tys = vec![vault_ty.clone()];
+            let mut pnames = vec![m.sym.intern("this")];
+            let p0 = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(0),
+                ty: vault_ty.clone(),
+            });
+            let mut params = vec![p0];
+            if extra_i32_arg {
+                param_tys.push(i32_ty.clone());
+                pnames.push(m.sym.intern("idx"));
+                let p1 = ValueId::new(m.values.len() as u32);
+                m.values.push(Value {
+                    def: ValueDef::Param(1),
+                    ty: i32_ty.clone(),
+                });
+                params.push(p1);
+            }
+            fd.sig = Some(Signature {
+                return_ty: Some(i32_ty.clone()),
+                param_tys,
+            });
+            fd.debug = Some(DebugData {
+                param_names: pnames,
+                ..DebugData::default()
+            });
+            fd.params = params;
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            fd.blocks.push(bid);
+            m.functions.push(fd);
+            m.classes[vault_cls.index()].methods.push(fid);
+            let k = const_i32(m, bid, ret_val);
+            let _ = emit_void_with_id(m, bid, Op::Return { value: Some(k) });
+            fid
+        };
+
+    // Ordinary methods placed AFTER `<cctor>` / `<ctor>` in `Vault.methods` and
+    // maliciously/corruptly overridden to structural tokens in `SymbolOverlay`.
+    let m_fake_cctor = add_ordinary_method(&mut m, "ord0", false, 101);
+    let m_fake_ctor = add_ordinary_method(&mut m, "ord1", false, 102);
+    let m_fake_constructor = add_ordinary_method(&mut m, "ord2", false, 103);
+    let m_fake_getter = add_ordinary_method(&mut m, "ord3", false, 104);
+    let m_fake_op = add_ordinary_method(&mut m, "ord4", true, 105);
+
+    // Ordinary global 0-arg function overridden to `"%%get-globalSecret"`.
+    let g_fake_getter = {
+        let sym = m.sym.intern("ord_global");
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            glob_cls,
+            sym,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(true);
+        fd.sig = Some(Signature {
+            return_ty: Some(i32_ty.clone()),
+            param_tys: Vec::new(),
+        });
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[glob_cls.index()].methods.push(fid);
+        let k9 = const_i32(&mut m, bid, 909);
+        let _ = emit_void_with_id(&mut m, bid, Op::Return { value: Some(k9) });
+        fid
+    };
+
+    // Caller invoking all overridden ordinary methods via both `CallStatic` and `CallVirt`.
+    {
+        let sym = m.sym.intern("exerciseVault");
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            glob_cls,
+            sym,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(true);
+        fd.sig = Some(Signature {
+            return_ty: Some(i32_ty.clone()),
+            param_tys: vec![vault_ty.clone()],
+        });
+        fd.debug = Some(DebugData {
+            param_names: vec![m.sym.intern("v")],
+            ..DebugData::default()
+        });
+        let pv = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Param(0),
+            ty: vault_ty,
+        });
+        fd.params = vec![pv];
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[glob_cls.index()].methods.push(fid);
+
+        let c0 = const_i32(&mut m, bid, 0);
+        let r0 = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::CallVirt {
+                callee: m_fake_cctor,
+                receiver: pv,
+                args: Box::new([]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let r1 = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::CallStatic {
+                callee: m_fake_ctor,
+                args: Box::new([pv]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let r2 = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::CallVirt {
+                callee: m_fake_constructor,
+                receiver: pv,
+                args: Box::new([]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let r3s = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::CallStatic {
+                callee: m_fake_getter,
+                args: Box::new([pv]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let r3v = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::CallVirt {
+                callee: m_fake_getter,
+                receiver: pv,
+                args: Box::new([]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let r4 = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::CallVirt {
+                callee: m_fake_op,
+                receiver: pv,
+                args: Box::new([c0]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let r5 = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::CallStatic {
+                callee: g_fake_getter,
+                args: Box::new([]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+
+        let mut sum = r0;
+        for part in [r1, r2, r3s, r3v, r4, r5] {
+            sum = emit_val_with_id(
+                &mut m,
+                bid,
+                Op::StaticBinary {
+                    op: StaticBinOp::Add,
+                    ty: StaticScalarTy::I32,
+                    lhs: sum,
+                    rhs: part,
+                },
+                i32_ty.clone(),
+            )
+            .1;
+        }
+        let _ = emit_void_with_id(&mut m, bid, Op::Return { value: Some(sum) });
+    }
+
+    let mut fn_overrides = vec![FunctionSymbolOverride::default(); m.functions.len()];
+    fn_overrides[m_fake_cctor.index()] =
+        FunctionSymbolOverride::new(None, Some("<cctor>".to_owned()));
+    fn_overrides[m_fake_ctor.index()] =
+        FunctionSymbolOverride::new(None, Some("<ctor>".to_owned()));
+    fn_overrides[m_fake_constructor.index()] =
+        FunctionSymbolOverride::new(None, Some("constructor".to_owned()));
+    fn_overrides[m_fake_getter.index()] =
+        FunctionSymbolOverride::new(None, Some("%%get-secret".to_owned()));
+    fn_overrides[m_fake_op.index()] = FunctionSymbolOverride::new(None, Some("$_get".to_owned()));
+    fn_overrides[g_fake_getter.index()] =
+        FunctionSymbolOverride::new(None, Some("%%get-globalSecret".to_owned()));
+
+    let overlay = Arc::new(SymbolOverlay::from_parts(SymbolOverlayParts {
+        covered_classes: vec![true, true],
+        functions: fn_overrides,
+        ..SymbolOverlayParts::default()
+    }));
+    let dm = decompile_module(
+        &m,
+        &EmitOptions {
+            symbol_overlay: Some(overlay),
+            ..EmitOptions::default()
+        },
+    );
+
+    // (a) Real `<cctor>` is NOT displaced by `m_fake_cctor` and emits `static { ... }`
+    //     referencing `computeInitialState()`, while `m_fake_cctor` emits as `_cctor_()`.
+    assert!(
+        dm.text.contains("  static {\n")
+            && dm.text.contains("computeInitialState();")
+            && dm.text.contains("Vault.state =")
+            && dm.text.contains("_cctor_(): int")
+            && !dm.text.contains("return 101;\n  }\n  constructor"),
+        "ordinary method overridden to `<cctor>` must not displace real `<cctor>` or emit as `static {{}}` in:\n{}",
+        dm.text
+    );
+
+    // (b) Only the real `<ctor>` emits as `constructor(...)`; `"<ctor>"` and `"constructor"`
+    //     overrides on ordinary methods emit as `_ctor_()` and `constructor_()`.
+    assert_eq!(
+        dm.text.matches("constructor(").count(),
+        1,
+        "expected exactly one `constructor(` header in:\n{}",
+        dm.text
+    );
+    assert!(
+        dm.text.contains("constructor(seed: int)")
+            && dm.text.contains("_ctor_(): int")
+            && dm.text.contains("constructor_(): int")
+            && dm.text.contains("v._cctor_()")
+            && dm.text.contains("v._ctor_()")
+            && dm.text.contains("v.constructor_()"),
+        "expected legalized ordinary method declarations and calls in:\n{}",
+        dm.text
+    );
+
+    // (c) `"%%get-secret"` and `"%%get-globalSecret"` overrides on ordinary methods/functions
+    //     are NOT turned into getters or property accesses!
+    assert!(
+        !dm.text.contains("get secret(")
+            && !dm.text.contains("v.secret")
+            && dm.text.contains("__get_secret(): int")
+            && dm.text.contains("v.__get_secret()")
+            && dm
+                .text
+                .contains("export function __get_globalSecret(): int")
+            && dm.text.contains("__get_globalSecret()"),
+        "ordinary method/function overridden to `%%get-*` must remain a method/function call in:\n{}",
+        dm.text
+    );
+
+    // (d) `"$_get"` override on an ordinary method is NOT turned into `v[0]` indexing!
+    assert!(
+        dm.text.contains("$_get_(idx: int): int")
+            && dm.text.contains("v.$_get_(0)")
+            && !dm.text.contains("v[0]"),
+        "ordinary method overridden to `$_get` must not turn into index access in:\n{}",
+        dm.text
+    );
+}
+
+#[test]
+fn static_arkts_param_does_not_shadow_overlay_renamed_callee_or_lambda_callee() {
+    use erek_ir::consts::Const;
+    use erek_ir::frame::FrameAbi;
+    use erek_ir::function::{Block, DebugData, FunctionData, Value, ValueDef};
+    use erek_ir::id::{BlockId, ClassId, FieldId, FuncId, ValueId};
+    use erek_ir::module::{
+        ClassData, ClassRole, Dialect, FieldData, FunctionKind, Modifiers, Signature, SourceLang,
+    };
+    use erek_ir::op::{Op, StaticBinOp, StaticScalarTy};
+    use erek_ir::symbol::{FunctionSymbolOverride, SymbolOverlayParts};
+    use erek_ir::ty::{StaticTy, Ty};
+
+    let mut m = Module::with_dialect(Dialect::StaticArkTS);
+    let i32_ty = Ty::Static(StaticTy::I32);
+
+    let glob_cid = {
+        let dsym = m.sym.intern("Lpkg/ETSGLOBAL;");
+        let nsym = m.sym.intern("ETSGLOBAL");
+        let cid = ClassId::new(0);
+        let mut cls = ClassData::new(dsym, nsym);
+        cls.role = ClassRole::Global;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC;
+        m.classes.push(cls);
+        cid
+    };
+
+    let fn1_cid = {
+        let dsym = m.sym.intern("Lstd/core/Function1;");
+        let nsym = m.sym.intern("Function1");
+        let cid = ClassId::new(m.classes.len() as u32);
+        let mut cls = ClassData::new(dsym, nsym);
+        cls.role = ClassRole::Normal;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers =
+            Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT | Modifiers::EXTERNAL;
+        m.classes.push(cls);
+        cid
+    };
+    let fn1_ty = Ty::Static(StaticTy::Reference(fn1_cid));
+
+    // Synthetic lambda carrier class `Lpkg/ETSGLOBAL$lambda$invoke$0;` capturing one `int` field.
+    let lam_cid = {
+        let dsym = m.sym.intern("Lpkg/ETSGLOBAL$lambda$invoke$0;");
+        let nsym = m.sym.intern("ETSGLOBAL$lambda$invoke$0");
+        let cid = ClassId::new(m.classes.len() as u32);
+        let mut cls = ClassData::new(dsym, nsym);
+        cls.role = ClassRole::Normal;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC;
+        cls.interfaces = vec![fn1_cid];
+        let cap_sym = m.sym.intern("field0");
+        cls.fields.push(FieldData {
+            name: cap_sym,
+            ty: i32_ty.clone(),
+            modifiers: Modifiers::PRIVATE,
+            initial_value: None,
+            annotations: Vec::new(),
+        });
+        m.classes.push(cls);
+        cid
+    };
+    let lam_ty = Ty::Static(StaticTy::Reference(lam_cid));
+
+    let add_fn = |m: &mut Module,
+                  cid: ClassId,
+                  name: &str,
+                  kind: FunctionKind,
+                  is_static: bool,
+                  param_tys: Vec<Ty>,
+                  param_names: &[&str],
+                  ret_ty: Option<Ty>|
+     -> (FuncId, BlockId, Vec<ValueId>) {
+        let fsym = m.sym.intern(name);
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut mods = Modifiers::PUBLIC;
+        if is_static {
+            mods |= Modifiers::STATIC;
+        }
+        let mut fd =
+            FunctionData::with_dialect_and_modifiers(cid, fsym, kind, Dialect::StaticArkTS, mods);
+        fd.frame_abi = FrameAbi::for_static_arkts(is_static);
+        fd.sig = Some(Signature {
+            return_ty: ret_ty,
+            param_tys: param_tys.clone(),
+        });
+        fd.debug = Some(DebugData {
+            param_names: param_names.iter().map(|s| m.sym.intern(s)).collect(),
+            ..DebugData::default()
+        });
+        let mut pv = Vec::with_capacity(param_tys.len());
+        for (idx, ty) in param_tys.into_iter().enumerate() {
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(idx as u16),
+                ty,
+            });
+            pv.push(vid);
+        }
+        fd.params = pv.clone();
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[cid.index()].methods.push(fid);
+        (fid, bid, pv)
+    };
+
+    // `raw_target(x: int): int` -> will be renamed `"fetch"` by `SymbolOverlay`.
+    let (f_raw_target, b_rt, p_rt) = add_fn(
+        &mut m,
+        glob_cid,
+        "raw_target",
+        FunctionKind::Function,
+        true,
+        vec![i32_ty.clone()],
+        &["x"],
+        Some(i32_ty.clone()),
+    );
+    {
+        let c1 = m.consts.push(Const::Int32(1));
+        let v1 = emit_val_with_id(&mut m, b_rt, Op::LoadConst(c1), i32_ty.clone()).1;
+        let sum = emit_val_with_id(
+            &mut m,
+            b_rt,
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: p_rt[0],
+                rhs: v1,
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let _ = emit_void_with_id(&mut m, b_rt, Op::Return { value: Some(sum) });
+    }
+
+    // `raw_helper(x: int): int` -> will be renamed `"transform"` by `SymbolOverlay` and
+    // called ONLY inside `caller`'s inline folded lambda!
+    let (f_raw_helper, b_rh, p_rh) = add_fn(
+        &mut m,
+        glob_cid,
+        "raw_helper",
+        FunctionKind::Function,
+        true,
+        vec![i32_ty.clone()],
+        &["x"],
+        Some(i32_ty.clone()),
+    );
+    let _ = emit_void_with_id(
+        &mut m,
+        b_rh,
+        Op::Return {
+            value: Some(p_rh[0]),
+        },
+    );
+
+    // `runCb(cb, v: int): int` helper taking `std.core.Function1` so the lambda carrier folds inline.
+    let (f_run_cb, b_rc, p_rc) = add_fn(
+        &mut m,
+        glob_cid,
+        "runCb",
+        FunctionKind::Function,
+        true,
+        vec![fn1_ty, i32_ty.clone()],
+        &["cb", "v"],
+        Some(i32_ty.clone()),
+    );
+    let _ = emit_void_with_id(
+        &mut m,
+        b_rc,
+        Op::Return {
+            value: Some(p_rc[1]),
+        },
+    );
+
+    // Lambda `<ctor>(this, cap0: int): void` storing `this.field0 = cap0`.
+    let (f_lam_ctor, b_lctor, p_lctor) = add_fn(
+        &mut m,
+        lam_cid,
+        "<ctor>",
+        FunctionKind::Constructor,
+        false,
+        vec![lam_ty.clone(), i32_ty.clone()],
+        &["this", "cap0"],
+        None,
+    );
+    let _ = emit_void_with_id(
+        &mut m,
+        b_lctor,
+        Op::StoreField {
+            obj: p_lctor[0],
+            class: lam_cid,
+            field: FieldId::new(0),
+            val: p_lctor[1],
+        },
+    );
+    let _ = emit_void_with_id(&mut m, b_lctor, Op::Return { value: None });
+
+    // Lambda `invoke0(this, y: int): int` returning `raw_helper(this.field0 + y)`.
+    let (_f_lam_invoke, b_linv, p_linv) = add_fn(
+        &mut m,
+        lam_cid,
+        "invoke0",
+        FunctionKind::Function,
+        false,
+        vec![lam_ty.clone(), i32_ty.clone()],
+        &["this", "y"],
+        Some(i32_ty.clone()),
+    );
+    {
+        let cap = emit_val_with_id(
+            &mut m,
+            b_linv,
+            Op::LoadField {
+                obj: p_linv[0],
+                class: lam_cid,
+                field: FieldId::new(0),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let sum = emit_val_with_id(
+            &mut m,
+            b_linv,
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: cap,
+                rhs: p_linv[1],
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let res = emit_val_with_id(
+            &mut m,
+            b_linv,
+            Op::CallStatic {
+                callee: f_raw_helper,
+                args: Box::new([sum]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let _ = emit_void_with_id(&mut m, b_linv, Op::Return { value: Some(res) });
+    }
+
+    // `caller(fetch: int, transform: int): int`:
+    // Both debug parameter names collide with `SymbolOverlay`-renamed callees
+    // (`fetch` called directly; `transform` called inside the inline closure!).
+    let (f_caller, b_call, p_call) = add_fn(
+        &mut m,
+        glob_cid,
+        "caller",
+        FunctionKind::Function,
+        true,
+        vec![i32_ty.clone(), i32_ty.clone()],
+        &["fetch", "transform"],
+        Some(i32_ty.clone()),
+    );
+    {
+        let direct = emit_val_with_id(
+            &mut m,
+            b_call,
+            Op::CallStatic {
+                callee: f_raw_target,
+                args: Box::new([p_call[0]]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let lam_obj = emit_val_with_id(&mut m, b_call, Op::NewObject { class: lam_cid }, lam_ty).1;
+        let _ = emit_val_with_id(
+            &mut m,
+            b_call,
+            Op::CallStatic {
+                callee: f_lam_ctor,
+                args: Box::new([lam_obj, p_call[1]]),
+            },
+            Ty::Static(StaticTy::Void),
+        );
+        let via_lam = emit_val_with_id(
+            &mut m,
+            b_call,
+            Op::CallStatic {
+                callee: f_run_cb,
+                args: Box::new([lam_obj, direct]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let _ = emit_void_with_id(
+            &mut m,
+            b_call,
+            Op::Return {
+                value: Some(via_lam),
+            },
+        );
+    }
+
+    let mut fn_overrides = vec![FunctionSymbolOverride::default(); m.functions.len()];
+    fn_overrides[f_raw_target.index()] =
+        FunctionSymbolOverride::new(None, Some("fetch".to_owned()));
+    fn_overrides[f_raw_helper.index()] =
+        FunctionSymbolOverride::new(None, Some("transform".to_owned()));
+
+    let overlay = Arc::new(SymbolOverlay::from_parts(SymbolOverlayParts {
+        covered_classes: vec![true, false, false],
+        functions: fn_overrides,
+        ..SymbolOverlayParts::default()
+    }));
+    let arc_m = Arc::new(m);
+    let opts = EmitOptions {
+        symbol_overlay: Some(overlay),
+        ..EmitOptions::default()
+    };
+
+    let dm = decompile_module(&arc_m, &opts);
+    // Parameters `fetch` and `transform` MUST be disambiguated to `fetch$1` and `transform$1`
+    // while `fetch(fetch$1)` and `transform(transform$1 + y)` invoke the static functions!
+    assert!(
+        dm.text
+            .contains("export function caller(fetch$1: int, transform$1: int): int")
+            && dm.text.contains("fetch(fetch$1)")
+            && dm.text.contains("transform(transform$1 + y)"),
+        "expected parameters disambiguated (`fetch$1`, `transform$1`) without shadowing callees in:\n{}",
+        dm.text
+    );
+
+    let prep = PreparedDecompile::from_arc(Arc::clone(&arc_m), &opts);
+    let single_caller = prep
+        .decompile_function(&arc_m, f_caller, &opts)
+        .expect("single caller decompile");
+    assert!(
+        single_caller
+            .text
+            .contains("export function caller(fetch$1: int, transform$1: int): int")
+            && single_caller.text.contains("fetch(fetch$1)")
+            && single_caller.text.contains("transform(transform$1 + y)"),
+        "PreparedDecompile::decompile_function must preserve parameter-vs-callee disambiguation:\n{}",
+        single_caller.text
+    );
+}
+
+#[test]
+fn static_arkts_split_modules_disambiguates_colliding_cross_unit_imports_and_local_decls() {
+    use erek_decompile::split::decompile_module_split;
+    use erek_ir::frame::FrameAbi;
+    use erek_ir::function::{Block, DebugData, FunctionData, Value, ValueDef};
+    use erek_ir::id::{BlockId, ClassId, FieldId, FuncId, ValueId};
+    use erek_ir::module::{
+        ClassData, ClassRole, Dialect, FieldData, FunctionKind, Modifiers, Signature, SourceLang,
+    };
+    use erek_ir::op::{Op, StaticBinOp, StaticScalarTy};
+    use erek_ir::symbol::{FunctionSymbolOverride, SymbolOverlayParts};
+    use erek_ir::ty::{StaticTy, Ty};
+    use std::collections::BTreeMap;
+
+    // Three static ArkTS packages (`pkgA`, `pkgB`, `pkgC`):
+    // - `pkgA` exports `class Box`, global `let LIMIT: int`, and `export function fetch(x: int): int`
+    // - `pkgB` exports `class Box`, global `let LIMIT: int`, and `export function fetch(x: int): int`
+    // - `pkgC` declares its OWN `class Box`, global `let LIMIT: int`, and `export function fetch(x: int): int`,
+    //   PLUS `export function runAll(fetch: int): int` calling all three `fetch` functions, reading all
+    //   three `LIMIT` globals, and instantiating all three `Box` classes!
+    let mut m = Module::with_dialect(Dialect::StaticArkTS);
+    let i32_ty = Ty::Static(StaticTy::I32);
+
+    let make_unit = |m: &mut Module,
+                     pkg: &str,
+                     raw_fn: &str,
+                     raw_field: &str|
+     -> (ClassId, ClassId, FuncId, FuncId) {
+        let g_desc = format!("L{pkg}/ETSGLOBAL;");
+        let g_dsym = m.sym.intern(&g_desc);
+        let g_nsym = m.sym.intern("ETSGLOBAL");
+        let g_cid = ClassId::new(m.classes.len() as u32);
+        let mut g_cls = ClassData::new(g_dsym, g_nsym);
+        g_cls.role = ClassRole::Global;
+        g_cls.source_lang = SourceLang::ArkTS;
+        g_cls.modifiers = Modifiers::PUBLIC;
+        let f_sym = m.sym.intern(raw_field);
+        g_cls.fields.push(FieldData {
+            name: f_sym,
+            ty: i32_ty.clone(),
+            modifiers: Modifiers::PUBLIC | Modifiers::STATIC,
+            initial_value: None,
+            annotations: Vec::new(),
+        });
+        m.classes.push(g_cls);
+
+        let b_desc = format!("L{pkg}/Box;");
+        let b_dsym = m.sym.intern(&b_desc);
+        let b_nsym = m.sym.intern("Box");
+        let b_cid = ClassId::new(m.classes.len() as u32);
+        let mut b_cls = ClassData::new(b_dsym, b_nsym);
+        b_cls.role = ClassRole::Normal;
+        b_cls.source_lang = SourceLang::ArkTS;
+        b_cls.modifiers = Modifiers::PUBLIC;
+        let v_sym = m.sym.intern("val");
+        b_cls.fields.push(FieldData {
+            name: v_sym,
+            ty: i32_ty.clone(),
+            modifiers: Modifiers::PUBLIC,
+            initial_value: None,
+            annotations: Vec::new(),
+        });
+        m.classes.push(b_cls);
+
+        let b_ty = Ty::Static(StaticTy::Reference(b_cid));
+        // `Box::<ctor>(this, v: int): void`
+        let ctor_sym = m.sym.intern("<ctor>");
+        let ctor_fid = FuncId::new(m.functions.len() as u32);
+        let mut ctor_fd = FunctionData::with_dialect_and_modifiers(
+            b_cid,
+            ctor_sym,
+            FunctionKind::Constructor,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC,
+        );
+        ctor_fd.frame_abi = FrameAbi::for_static_arkts(false);
+        ctor_fd.sig = Some(Signature {
+            return_ty: None,
+            param_tys: vec![b_ty.clone(), i32_ty.clone()],
+        });
+        let p_this = m.sym.intern("this");
+        let p_v = m.sym.intern("v");
+        ctor_fd.debug = Some(DebugData {
+            param_names: vec![p_this, p_v],
+            ..DebugData::default()
+        });
+        let mut ctor_p = Vec::new();
+        for (idx, ty) in [b_ty, i32_ty.clone()].into_iter().enumerate() {
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(idx as u16),
+                ty,
+            });
+            ctor_p.push(vid);
+        }
+        ctor_fd.params = ctor_p.clone();
+        let ctor_bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        ctor_fd.blocks.push(ctor_bid);
+        m.functions.push(ctor_fd);
+        m.classes[b_cid.index()].methods.push(ctor_fid);
+        let _ = emit_void_with_id(
+            m,
+            ctor_bid,
+            Op::StoreField {
+                obj: ctor_p[0],
+                class: b_cid,
+                field: FieldId::new(0),
+                val: ctor_p[1],
+            },
+        );
+        let _ = emit_void_with_id(m, ctor_bid, Op::Return { value: None });
+
+        // Global function `raw_fn(x: int): int`
+        let fn_sym = m.sym.intern(raw_fn);
+        let fn_fid = FuncId::new(m.functions.len() as u32);
+        let mut fn_fd = FunctionData::with_dialect_and_modifiers(
+            g_cid,
+            fn_sym,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+        );
+        fn_fd.frame_abi = FrameAbi::for_static_arkts(true);
+        fn_fd.sig = Some(Signature {
+            return_ty: Some(i32_ty.clone()),
+            param_tys: vec![i32_ty.clone()],
+        });
+        let p_x = m.sym.intern("x");
+        fn_fd.debug = Some(DebugData {
+            param_names: vec![p_x],
+            ..DebugData::default()
+        });
+        let x_vid = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Param(0),
+            ty: i32_ty.clone(),
+        });
+        fn_fd.params.push(x_vid);
+        let fn_bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fn_fd.blocks.push(fn_bid);
+        m.functions.push(fn_fd);
+        m.classes[g_cid.index()].methods.push(fn_fid);
+        let _ = emit_void_with_id(m, fn_bid, Op::Return { value: Some(x_vid) });
+
+        (g_cid, b_cid, ctor_fid, fn_fid)
+    };
+
+    let (glob_a, box_a, ctor_a, fn_a) = make_unit(&mut m, "pkgA", "raw_fetch_a", "raw_lim_a");
+    let (glob_b, box_b, ctor_b, fn_b) = make_unit(&mut m, "pkgB", "raw_fetch_b", "raw_lim_b");
+    let (glob_c, box_c, ctor_c, fn_c) = make_unit(&mut m, "pkgC", "fetch", "LIMIT");
+
+    // Add `runAll(fetch: int, aBox: pkgA.Box, bBox: pkgB.Box, cBox: pkgC.Box): int` in `pkgC`.
+    {
+        let ty_ba = Ty::Static(StaticTy::Reference(box_a));
+        let ty_bb = Ty::Static(StaticTy::Reference(box_b));
+        let ty_bc = Ty::Static(StaticTy::Reference(box_c));
+        let fsym = m.sym.intern("runAll");
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            glob_c,
+            fsym,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(true);
+        let param_tys = vec![i32_ty.clone(), ty_ba.clone(), ty_bb.clone(), ty_bc.clone()];
+        fd.sig = Some(Signature {
+            return_ty: Some(i32_ty.clone()),
+            param_tys: param_tys.clone(),
+        });
+        fd.debug = Some(DebugData {
+            param_names: ["fetch", "aBox", "bBox", "cBox"]
+                .iter()
+                .map(|s| m.sym.intern(s))
+                .collect(),
+            ..DebugData::default()
+        });
+        let mut pv = Vec::new();
+        for (idx, ty) in param_tys.into_iter().enumerate() {
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(idx as u16),
+                ty,
+            });
+            pv.push(vid);
+        }
+        fd.params = pv.clone();
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[glob_c.index()].methods.push(fid);
+
+        let lim_a = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::LoadStaticField {
+                class: glob_a,
+                field: FieldId::new(0),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let lim_b = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::LoadStaticField {
+                class: glob_b,
+                field: FieldId::new(0),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let lim_c = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::LoadStaticField {
+                class: glob_c,
+                field: FieldId::new(0),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+
+        let new_a = emit_val_with_id(&mut m, bid, Op::NewObject { class: box_a }, ty_ba).1;
+        let _ = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::CallStatic {
+                callee: ctor_a,
+                args: Box::new([new_a, lim_a]),
+            },
+            Ty::Static(StaticTy::Void),
+        );
+        let new_b = emit_val_with_id(&mut m, bid, Op::NewObject { class: box_b }, ty_bb).1;
+        let _ = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::CallStatic {
+                callee: ctor_b,
+                args: Box::new([new_b, lim_b]),
+            },
+            Ty::Static(StaticTy::Void),
+        );
+        let new_c = emit_val_with_id(&mut m, bid, Op::NewObject { class: box_c }, ty_bc).1;
+        let _ = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::CallStatic {
+                callee: ctor_c,
+                args: Box::new([new_c, lim_c]),
+            },
+            Ty::Static(StaticTy::Void),
+        );
+
+        let va = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::LoadField {
+                obj: new_a,
+                class: box_a,
+                field: FieldId::new(0),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let vb = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::LoadField {
+                obj: new_b,
+                class: box_b,
+                field: FieldId::new(0),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let vc = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::LoadField {
+                obj: new_c,
+                class: box_c,
+                field: FieldId::new(0),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+
+        let ca = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::CallStatic {
+                callee: fn_a,
+                args: Box::new([va]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let cb = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::CallStatic {
+                callee: fn_b,
+                args: Box::new([vb]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let cc = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::CallStatic {
+                callee: fn_c,
+                args: Box::new([vc]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+
+        let mut acc = pv[0];
+        for term in [ca, cb, cc] {
+            acc = emit_val_with_id(
+                &mut m,
+                bid,
+                Op::StaticBinary {
+                    op: StaticBinOp::Add,
+                    ty: StaticScalarTy::I32,
+                    lhs: acc,
+                    rhs: term,
+                },
+                i32_ty.clone(),
+            )
+            .1;
+        }
+        let _ = emit_void_with_id(&mut m, bid, Op::Return { value: Some(acc) });
+    }
+
+    // `SymbolOverlay` renames `pkgA` and `pkgB`'s exported functions to `"fetch"`
+    // and their exported global fields to `"LIMIT"`, colliding with each other AND `pkgC`!
+    let mut fn_overrides = vec![FunctionSymbolOverride::default(); m.functions.len()];
+    fn_overrides[fn_a.index()] = FunctionSymbolOverride::new(None, Some("fetch".to_owned()));
+    fn_overrides[fn_b.index()] = FunctionSymbolOverride::new(None, Some("fetch".to_owned()));
+
+    let properties = BTreeMap::from([
+        ("raw_lim_a".to_owned(), "LIMIT".to_owned()),
+        ("raw_lim_b".to_owned(), "LIMIT".to_owned()),
+    ]);
+
+    let overlay = Arc::new(SymbolOverlay::from_parts(SymbolOverlayParts {
+        covered_classes: vec![true; m.classes.len()],
+        functions: fn_overrides,
+        properties,
+        ..SymbolOverlayParts::default()
+    }));
+    let arc_m = Arc::new(m);
+    let opts = EmitOptions {
+        symbol_overlay: Some(overlay),
+        ..EmitOptions::default()
+    };
+
+    let split = decompile_module_split(&arc_m, &opts);
+    assert_eq!(split.files.len(), 3);
+    let file_a = split
+        .files
+        .iter()
+        .find(|f| f.rel_path == "pkgA.ets")
+        .expect("pkgA.ets");
+    let file_b = split
+        .files
+        .iter()
+        .find(|f| f.rel_path == "pkgB.ets")
+        .expect("pkgB.ets");
+    let file_c = split
+        .files
+        .iter()
+        .find(|f| f.rel_path == "pkgC.ets")
+        .expect("pkgC.ets");
+
+    // Both `pkgA.ets` and `pkgB.ets` export their own clean `fetch`, `LIMIT`, and `Box`:
+    assert!(
+        file_a.text.contains("export class Box")
+            && file_a.text.contains("export let LIMIT: int")
+            && file_a.text.contains("export function fetch(x: int): int"),
+        "unexpected pkgA.ets:\n{}",
+        file_a.text
+    );
+    assert!(
+        file_b.text.contains("export class Box")
+            && file_b.text.contains("export let LIMIT: int")
+            && file_b.text.contains("export function fetch(x: int): int"),
+        "unexpected pkgB.ets:\n{}",
+        file_b.text
+    );
+
+    // `pkgC.ets` declares its own `Box`, `LIMIT`, and `fetch`, aliases imports from
+    // `./pkgA` (`Box as Box$1, LIMIT as LIMIT$1, fetch as fetch$1`) and `./pkgB`
+    // (`Box as Box$2, LIMIT as LIMIT$2, fetch as fetch$2`), disambiguates `runAll`'s
+    // parameter `fetch` to `fetch$3` (avoiding `fetch`, `fetch$1`, `fetch$2`), and
+    // uses the aliased class/field/function identifiers everywhere!
+    assert!(
+        file_c.text.contains(
+            "import { Box as Box$1, LIMIT as LIMIT$1, fetch as fetch$1 } from \"./pkgA\";"
+        ) && file_c.text.contains(
+            "import { Box as Box$2, LIMIT as LIMIT$2, fetch as fetch$2 } from \"./pkgB\";"
+        ) && file_c.text.contains("export class Box")
+            && file_c.text.contains("export let LIMIT: int")
+            && file_c.text.contains("export function fetch(x: int): int")
+            && file_c.text.contains(
+                "export function runAll(fetch$3: int, aBox: Box$1, bBox: Box$2, cBox: Box): int"
+            )
+            && file_c.text.contains("= LIMIT$1;")
+            && file_c.text.contains("= LIMIT$2;")
+            && file_c.text.contains("= LIMIT;")
+            && file_c.text.contains("new Box$1(")
+            && file_c.text.contains("new Box$2(")
+            && file_c.text.contains("new Box(")
+            && file_c.text.contains("fetch$1(")
+            && file_c.text.contains("fetch$2(")
+            && file_c.text.contains("fetch("),
+        "unexpected pkgC.ets:\n{}",
+        file_c.text
+    );
+
+    // Verify `PreparedDecompile::from_arc` `decompile_split_entry` produces bit-exact output:
+    let prep = PreparedDecompile::from_arc(Arc::clone(&arc_m), &opts);
+    for (idx, expected) in split.files.iter().enumerate() {
+        let got = prep
+            .decompile_split_entry(&arc_m, idx, &opts)
+            .expect("split entry ok")
+            .expect("split entry present");
+        assert_eq!(&got, expected);
+    }
+}
+
+#[test]
+fn static_arkts_function_kind_setter_without_raw_prefix_recovers_property_assignment() {
+    use erek_ir::consts::Const;
+    use erek_ir::frame::FrameAbi;
+    use erek_ir::function::{Block, DebugData, FunctionData, Value, ValueDef};
+    use erek_ir::id::{BlockId, ClassId, FieldId, FuncId, ValueId};
+    use erek_ir::module::{
+        ClassData, ClassRole, Dialect, FieldData, FunctionKind, Modifiers, Signature, SourceLang,
+    };
+    use erek_ir::op::{Op, StaticBinOp, StaticScalarTy};
+    use erek_ir::ty::{StaticTy, Ty};
+
+    let mut m = Module::with_dialect(Dialect::StaticArkTS);
+    let i32_ty = Ty::Static(StaticTy::I32);
+
+    let counter_cid = {
+        let dsym = m.sym.intern("Lpkg/Counter;");
+        let nsym = m.sym.intern("Counter");
+        let cid = ClassId::new(0);
+        let mut cls = ClassData::new(dsym, nsym);
+        cls.role = ClassRole::Normal;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC;
+        let fsym = m.sym.intern("_val");
+        cls.fields.push(FieldData {
+            name: fsym,
+            ty: i32_ty.clone(),
+            modifiers: Modifiers::PRIVATE,
+            initial_value: None,
+            annotations: Vec::new(),
+        });
+        m.classes.push(cls);
+        cid
+    };
+    let counter_ty = Ty::Static(StaticTy::Reference(counter_cid));
+
+    let glob_cid = {
+        let dsym = m.sym.intern("Lpkg/ETSGLOBAL;");
+        let nsym = m.sym.intern("ETSGLOBAL");
+        let cid = ClassId::new(1);
+        let mut cls = ClassData::new(dsym, nsym);
+        cls.role = ClassRole::Global;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC;
+        m.classes.push(cls);
+        cid
+    };
+
+    // `FunctionKind::Getter` with ordinary raw name `"count"` (no `"%%get-"` prefix).
+    let f_getter = {
+        let fsym = m.sym.intern("count");
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            counter_cid,
+            fsym,
+            FunctionKind::Getter,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(false);
+        fd.sig = Some(Signature {
+            return_ty: Some(i32_ty.clone()),
+            param_tys: vec![counter_ty.clone()],
+        });
+        let p_this = m.sym.intern("this");
+        fd.debug = Some(DebugData {
+            param_names: vec![p_this],
+            ..DebugData::default()
+        });
+        let vid = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Param(0),
+            ty: counter_ty.clone(),
+        });
+        fd.params.push(vid);
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[counter_cid.index()].methods.push(fid);
+
+        let cur = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::LoadField {
+                obj: vid,
+                class: counter_cid,
+                field: FieldId::new(0),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let _ = emit_void_with_id(&mut m, bid, Op::Return { value: Some(cur) });
+        fid
+    };
+
+    // `FunctionKind::Setter` with ordinary raw name `"count"` (no `"%%set-"` prefix!).
+    let f_setter = {
+        let fsym = m.sym.intern("count");
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            counter_cid,
+            fsym,
+            FunctionKind::Setter,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(false);
+        fd.sig = Some(Signature {
+            return_ty: None,
+            param_tys: vec![counter_ty.clone(), i32_ty.clone()],
+        });
+        let p_this = m.sym.intern("this");
+        let p_v = m.sym.intern("v");
+        fd.debug = Some(DebugData {
+            param_names: vec![p_this, p_v],
+            ..DebugData::default()
+        });
+        let mut pv = Vec::new();
+        for (idx, ty) in [counter_ty.clone(), i32_ty.clone()].into_iter().enumerate() {
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(idx as u16),
+                ty,
+            });
+            pv.push(vid);
+        }
+        fd.params = pv.clone();
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[counter_cid.index()].methods.push(fid);
+
+        let _ = emit_void_with_id(
+            &mut m,
+            bid,
+            Op::StoreField {
+                obj: pv[0],
+                class: counter_cid,
+                field: FieldId::new(0),
+                val: pv[1],
+            },
+        );
+        let _ = emit_void_with_id(&mut m, bid, Op::Return { value: None });
+        fid
+    };
+
+    // `update(c: Counter, v: int): int` invoking `f_setter` via BOTH `Op::CallVirt` and `Op::CallStatic`.
+    {
+        let fsym = m.sym.intern("update");
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            glob_cid,
+            fsym,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(true);
+        fd.sig = Some(Signature {
+            return_ty: Some(i32_ty.clone()),
+            param_tys: vec![counter_ty.clone(), i32_ty.clone()],
+        });
+        let p_c = m.sym.intern("c");
+        let p_v = m.sym.intern("v");
+        fd.debug = Some(DebugData {
+            param_names: vec![p_c, p_v],
+            ..DebugData::default()
+        });
+        let mut pv = Vec::new();
+        for (idx, ty) in [counter_ty, i32_ty.clone()].into_iter().enumerate() {
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(idx as u16),
+                ty,
+            });
+            pv.push(vid);
+        }
+        fd.params = pv.clone();
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[glob_cid.index()].methods.push(fid);
+
+        let _ = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::CallVirt {
+                callee: f_setter,
+                receiver: pv[0],
+                args: Box::new([pv[1]]),
+            },
+            Ty::Static(StaticTy::Void),
+        );
+        let c1 = m.consts.push(Const::Int32(1));
+        let v1 = emit_val_with_id(&mut m, bid, Op::LoadConst(c1), i32_ty.clone()).1;
+        let plus1 = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: pv[1],
+                rhs: v1,
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let _ = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::CallStatic {
+                callee: f_setter,
+                args: Box::new([pv[0], plus1]),
+            },
+            Ty::Static(StaticTy::Void),
+        );
+        let got = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::CallVirt {
+                callee: f_getter,
+                receiver: pv[0],
+                args: Box::new([]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let _ = emit_void_with_id(&mut m, bid, Op::Return { value: Some(got) });
+    }
+
+    let dm = decompile_module(&m, &EmitOptions::default());
+    assert!(
+        dm.text.contains("get count(): int")
+            && dm.text.contains("set count(v: int)")
+            && dm.text.contains("c.count = v;")
+            && dm.text.contains("c.count = v + 1;")
+            && dm.text.contains("return c.count;")
+            && !dm.text.contains("c.count("),
+        "FunctionKind::Setter without raw `%%set-` prefix must recover property assignment in:\n{}",
+        dm.text
+    );
+}
+
+#[test]
+fn static_arkts_global_etsglobal_accessors_declaration_and_call_site_parity() {
+    let mut m = Module::with_dialect(Dialect::StaticArkTS);
+    let i32_ty = Ty::Static(StaticTy::I32);
+    let void_ty = Ty::Static(StaticTy::Void);
+
+    // Receiver class `Box` for top-level receiver-extension `get`/`set` accessors.
+    let box_cid = {
+        let dsym = m.sym.intern("Lpkg/Box;");
+        let nsym = m.sym.intern("Box");
+        let cid = ClassId::new(m.classes.len() as u32);
+        let mut cls = ClassData::new(dsym, nsym);
+        cls.role = ClassRole::Normal;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC;
+        let fsym = m.sym.intern("n");
+        cls.fields.push(FieldData {
+            name: fsym,
+            ty: i32_ty.clone(),
+            modifiers: Modifiers::PUBLIC,
+            initial_value: None,
+            annotations: Vec::new(),
+        });
+        m.classes.push(cls);
+        cid
+    };
+    let box_ty = Ty::Static(StaticTy::Reference(box_cid));
+
+    let glob_cid = {
+        let dsym = m.sym.intern("Lpkg/ETSGLOBAL;");
+        let nsym = m.sym.intern("ETSGLOBAL");
+        let cid = ClassId::new(m.classes.len() as u32);
+        let mut cls = ClassData::new(dsym, nsym);
+        cls.role = ClassRole::Global;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC;
+        // Backing fields `_theme` (0), `_quota` (1), and top-level field `status` (2).
+        for fname in ["_theme", "_quota", "status"] {
+            let fsym = m.sym.intern(fname);
+            cls.fields.push(FieldData {
+                name: fsym,
+                ty: i32_ty.clone(),
+                modifiers: Modifiers::PUBLIC | Modifiers::STATIC,
+                initial_value: None,
+                annotations: Vec::new(),
+            });
+        }
+        m.classes.push(cls);
+        cid
+    };
+
+    let add_glob_fn = |m: &mut Module,
+                       raw_name: &str,
+                       kind: FunctionKind,
+                       param_specs: &[(&str, Ty)],
+                       ret_ty: Option<Ty>|
+     -> (FuncId, BlockId, Vec<ValueId>) {
+        let fsym = m.sym.intern(raw_name);
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            glob_cid,
+            fsym,
+            kind,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(true);
+        fd.sig = Some(Signature {
+            return_ty: ret_ty,
+            param_tys: param_specs.iter().map(|(_, t)| t.clone()).collect(),
+        });
+        let pnames: Vec<_> = param_specs.iter().map(|(n, _)| m.sym.intern(n)).collect();
+        fd.debug = Some(DebugData {
+            param_names: pnames,
+            ..DebugData::default()
+        });
+        let mut pv = Vec::with_capacity(param_specs.len());
+        for (idx, (_, ty)) in param_specs.iter().enumerate() {
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(idx as u16),
+                ty: ty.clone(),
+            });
+            pv.push(vid);
+        }
+        fd.params = pv.clone();
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[glob_cid.index()].methods.push(fid);
+        (fid, bid, pv)
+    };
+
+    // 1) `%%get-theme` (`0`-param) + `%%set-theme` (`1`-param).
+    let (f_get_theme, b_gt, _) = add_glob_fn(
+        &mut m,
+        "%%get-theme",
+        FunctionKind::Function,
+        &[],
+        Some(i32_ty.clone()),
+    );
+    {
+        let cur = emit_val_with_id(
+            &mut m,
+            b_gt,
+            Op::LoadStaticField {
+                class: glob_cid,
+                field: FieldId::new(0),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let _ = emit_void_with_id(&mut m, b_gt, Op::Return { value: Some(cur) });
+    }
+    let (f_set_theme, b_st, p_st) = add_glob_fn(
+        &mut m,
+        "%%set-theme",
+        FunctionKind::Function,
+        &[("v", i32_ty.clone())],
+        None,
+    );
+    {
+        let _ = emit_void_with_id(
+            &mut m,
+            b_st,
+            Op::StoreStaticField {
+                class: glob_cid,
+                field: FieldId::new(0),
+                val: p_st[0],
+            },
+        );
+        let _ = emit_void_with_id(&mut m, b_st, Op::Return { value: None });
+    }
+
+    // 2) Ordinary-named (`"quota"`) `FunctionKind::Getter` (`0`-param) + `Setter` (`1`-param).
+    let (f_get_quota, b_gq, _) = add_glob_fn(
+        &mut m,
+        "quota",
+        FunctionKind::Getter,
+        &[],
+        Some(i32_ty.clone()),
+    );
+    {
+        let cur = emit_val_with_id(
+            &mut m,
+            b_gq,
+            Op::LoadStaticField {
+                class: glob_cid,
+                field: FieldId::new(1),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let _ = emit_void_with_id(&mut m, b_gq, Op::Return { value: Some(cur) });
+    }
+    let (f_set_quota, b_sq, p_sq) = add_glob_fn(
+        &mut m,
+        "quota",
+        FunctionKind::Setter,
+        &[("v", i32_ty.clone())],
+        None,
+    );
+    {
+        let _ = emit_void_with_id(
+            &mut m,
+            b_sq,
+            Op::StoreStaticField {
+                class: glob_cid,
+                field: FieldId::new(1),
+                val: p_sq[0],
+            },
+        );
+        let _ = emit_void_with_id(&mut m, b_sq, Op::Return { value: None });
+    }
+
+    // 3) Receiver-extension `1`-param global `Getter` (`get scaled(this: Box): int`)
+    //    and `2`-param global `Setter` (`set scaled(this: Box, v: int)`).
+    let (f_get_ext, b_ge, p_ge) = add_glob_fn(
+        &mut m,
+        "%%get-scaled",
+        FunctionKind::Getter,
+        &[("this", box_ty.clone())],
+        Some(i32_ty.clone()),
+    );
+    {
+        let cur = emit_val_with_id(
+            &mut m,
+            b_ge,
+            Op::LoadField {
+                obj: p_ge[0],
+                class: box_cid,
+                field: FieldId::new(0),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let _ = emit_void_with_id(&mut m, b_ge, Op::Return { value: Some(cur) });
+    }
+    let (f_set_ext, b_se, p_se) = add_glob_fn(
+        &mut m,
+        "%%set-scaled",
+        FunctionKind::Setter,
+        &[("this", box_ty.clone()), ("v", i32_ty.clone())],
+        None,
+    );
+    {
+        let _ = emit_void_with_id(
+            &mut m,
+            b_se,
+            Op::StoreField {
+                obj: p_se[0],
+                class: box_cid,
+                field: FieldId::new(0),
+                val: p_se[1],
+            },
+        );
+        let _ = emit_void_with_id(&mut m, b_se, Op::Return { value: None });
+    }
+
+    // 4) Collision pair: `%%get-raw_stat` + `%%set-raw_stat` AND regular function `fn_stat`,
+    //    all renamed to `"status"` via `SymbolOverlay` while global field `status` already exists!
+    let (f_get_coll, b_gc, _) = add_glob_fn(
+        &mut m,
+        "%%get-raw_stat",
+        FunctionKind::Getter,
+        &[],
+        Some(i32_ty.clone()),
+    );
+    {
+        let cur = emit_val_with_id(
+            &mut m,
+            b_gc,
+            Op::LoadStaticField {
+                class: glob_cid,
+                field: FieldId::new(2),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let _ = emit_void_with_id(&mut m, b_gc, Op::Return { value: Some(cur) });
+    }
+    let (f_set_coll, b_sc, p_sc) = add_glob_fn(
+        &mut m,
+        "%%set-raw_stat",
+        FunctionKind::Setter,
+        &[("v", i32_ty.clone())],
+        None,
+    );
+    {
+        let _ = emit_void_with_id(
+            &mut m,
+            b_sc,
+            Op::StoreStaticField {
+                class: glob_cid,
+                field: FieldId::new(2),
+                val: p_sc[0],
+            },
+        );
+        let _ = emit_void_with_id(&mut m, b_sc, Op::Return { value: None });
+    }
+    let (f_reg_coll, b_rc, _) = add_glob_fn(
+        &mut m,
+        "fn_stat",
+        FunctionKind::Function,
+        &[],
+        Some(i32_ty.clone()),
+    );
+    {
+        let c9 = m.consts.push(Const::Int32(9));
+        let v9 = emit_val_with_id(&mut m, b_rc, Op::LoadConst(c9), i32_ty.clone()).1;
+        let _ = emit_void_with_id(&mut m, b_rc, Op::Return { value: Some(v9) });
+    }
+
+    // 5) Out-of-arity global `FunctionKind::Getter` (`2` params) and `Setter` (`0` and `3` params):
+    //    must degrade to `Regular` (`export function ...`) at BOTH declaration and call sites!
+    let (f_bad_get, b_bg, p_bg) = add_glob_fn(
+        &mut m,
+        "badGet",
+        FunctionKind::Getter,
+        &[("a", i32_ty.clone()), ("b", i32_ty.clone())],
+        Some(i32_ty.clone()),
+    );
+    {
+        let sum = emit_val_with_id(
+            &mut m,
+            b_bg,
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: p_bg[0],
+                rhs: p_bg[1],
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let _ = emit_void_with_id(&mut m, b_bg, Op::Return { value: Some(sum) });
+    }
+    let (f_bad_set0, b_bs0, _) = add_glob_fn(
+        &mut m,
+        "badSet0",
+        FunctionKind::Setter,
+        &[],
+        Some(void_ty.clone()),
+    );
+    {
+        let _ = emit_void_with_id(&mut m, b_bs0, Op::Return { value: None });
+    }
+    let (f_bad_set3, b_bs3, _) = add_glob_fn(
+        &mut m,
+        "badSet3",
+        FunctionKind::Setter,
+        &[
+            ("a", i32_ty.clone()),
+            ("b", i32_ty.clone()),
+            ("c", i32_ty.clone()),
+        ],
+        Some(void_ty.clone()),
+    );
+    {
+        let _ = emit_void_with_id(&mut m, b_bs3, Op::Return { value: None });
+    }
+
+    // 6) Caller `exercise(box: Box, x: int): int` invoking every accessor and fallback callable.
+    let (f_caller, b_call, p_call) = add_glob_fn(
+        &mut m,
+        "exercise",
+        FunctionKind::Function,
+        &[("b", box_ty), ("x", i32_ty.clone())],
+        Some(i32_ty.clone()),
+    );
+    {
+        let _ = emit_val_with_id(
+            &mut m,
+            b_call,
+            Op::CallStatic {
+                callee: f_set_theme,
+                args: Box::new([p_call[1]]),
+            },
+            void_ty.clone(),
+        );
+        let _ = emit_val_with_id(
+            &mut m,
+            b_call,
+            Op::CallStatic {
+                callee: f_set_quota,
+                args: Box::new([p_call[1]]),
+            },
+            void_ty.clone(),
+        );
+        let _ = emit_val_with_id(
+            &mut m,
+            b_call,
+            Op::CallStatic {
+                callee: f_set_ext,
+                args: Box::new([p_call[0], p_call[1]]),
+            },
+            void_ty.clone(),
+        );
+        let _ = emit_val_with_id(
+            &mut m,
+            b_call,
+            Op::CallStatic {
+                callee: f_set_coll,
+                args: Box::new([p_call[1]]),
+            },
+            void_ty.clone(),
+        );
+        let _ = emit_val_with_id(
+            &mut m,
+            b_call,
+            Op::CallStatic {
+                callee: f_bad_set0,
+                args: Box::new([]),
+            },
+            void_ty.clone(),
+        );
+        let _ = emit_val_with_id(
+            &mut m,
+            b_call,
+            Op::CallStatic {
+                callee: f_bad_set3,
+                args: Box::new([p_call[1], p_call[1], p_call[1]]),
+            },
+            void_ty,
+        );
+
+        let v_t = emit_val_with_id(
+            &mut m,
+            b_call,
+            Op::CallStatic {
+                callee: f_get_theme,
+                args: Box::new([]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let v_q = emit_val_with_id(
+            &mut m,
+            b_call,
+            Op::CallStatic {
+                callee: f_get_quota,
+                args: Box::new([]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let v_e = emit_val_with_id(
+            &mut m,
+            b_call,
+            Op::CallStatic {
+                callee: f_get_ext,
+                args: Box::new([p_call[0]]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let v_c = emit_val_with_id(
+            &mut m,
+            b_call,
+            Op::CallStatic {
+                callee: f_get_coll,
+                args: Box::new([]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let v_rc = emit_val_with_id(
+            &mut m,
+            b_call,
+            Op::CallStatic {
+                callee: f_reg_coll,
+                args: Box::new([]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let v_bg = emit_val_with_id(
+            &mut m,
+            b_call,
+            Op::CallStatic {
+                callee: f_bad_get,
+                args: Box::new([v_t, v_q]),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let mut acc = v_e;
+        for term in [v_c, v_rc, v_bg] {
+            acc = emit_val_with_id(
+                &mut m,
+                b_call,
+                Op::StaticBinary {
+                    op: StaticBinOp::Add,
+                    ty: StaticScalarTy::I32,
+                    lhs: acc,
+                    rhs: term,
+                },
+                i32_ty.clone(),
+            )
+            .1;
+        }
+        let _ = emit_void_with_id(&mut m, b_call, Op::Return { value: Some(acc) });
+    }
+
+    let mut fn_overrides = vec![FunctionSymbolOverride::default(); m.functions.len()];
+    fn_overrides[f_reg_coll.index()] = FunctionSymbolOverride::new(None, Some("status".to_owned()));
+    let overlay = Arc::new(SymbolOverlay::from_parts(SymbolOverlayParts {
+        covered_classes: vec![true; m.classes.len()],
+        functions: fn_overrides,
+        properties: BTreeMap::from([("raw_stat".to_owned(), "status".to_owned())]),
+        ..SymbolOverlayParts::default()
+    }));
+    let opts = EmitOptions {
+        symbol_overlay: Some(overlay),
+        ..EmitOptions::default()
+    };
+
+    let arc_m = Arc::new(m);
+    let dm = decompile_module(&arc_m, &opts);
+
+    // Declarations:
+    assert!(
+        dm.text.contains("export get theme(): int {")
+            && dm.text.contains("export set theme(v: int) {")
+            && dm.text.contains("export get quota(): int {")
+            && dm.text.contains("export set quota(v: int) {")
+            && dm
+                .text
+                .contains("export get scaled(this: Box): int {\n  return this.n;\n}")
+            && dm
+                .text
+                .contains("export set scaled(this: Box, v: int) {\n  this.n = v;\n}")
+            && dm.text.contains("export let status: int;")
+            && dm.text.contains("export get status$1(): int {")
+            && dm.text.contains("export set status$1(v: int) {")
+            && dm.text.contains("export function status$2(): int {")
+            && dm
+                .text
+                .contains("export function badGet(a: int, b: int): int {")
+            && dm.text.contains("export function badSet0(): void {")
+            && dm
+                .text
+                .contains("export function badSet3(a: int, b: int, c: int): void {"),
+        "unexpected global accessor/fallback declarations in:\n{}",
+        dm.text
+    );
+    assert!(
+        !dm.text.contains("set theme(v: int):")
+            && !dm.text.contains("set quota(v: int):")
+            && !dm.text.contains("set scaled(this: Box, v: int):"),
+        "global setters must omit `: void` return annotation in:\n{}",
+        dm.text
+    );
+
+    // Call sites inside `exercise` (must NOT turn `theme = x;` into `let theme = x;`!):
+    assert!(
+        dm.text.contains("  theme = x;\n")
+            && dm.text.contains("  quota = x;\n")
+            && dm.text.contains("  b.scaled = x;\n")
+            && dm.text.contains("  status$1 = x;\n")
+            && dm.text.contains("  badSet0();\n")
+            && dm.text.contains("  badSet3(x, x, x);\n")
+            && dm.text.contains("= theme;\n")
+            && dm.text.contains("= quota;\n")
+            && dm.text.contains("= b.scaled;\n")
+            && dm.text.contains("= status$1;\n")
+            && dm.text.contains("= status$2();\n")
+            && dm.text.contains("= badGet(theme$1, quota$1);\n")
+            && !dm.text.contains("let theme =")
+            && !dm.text.contains("let quota ="),
+        "unexpected global accessor/fallback call sites in:\n{}",
+        dm.text
+    );
+
+    // `PreparedDecompile::decompile_function` parity on individual global accessors & caller:
+    let prep = PreparedDecompile::from_arc(Arc::clone(&arc_m), &opts);
+    let get_single = prep
+        .decompile_function(&arc_m, f_get_ext, &opts)
+        .expect("single global ext getter");
+    assert!(
+        get_single
+            .text
+            .contains("export get scaled(this: Box): int {\n  return this.n;\n}"),
+        "single-function global getter mismatch:\n{}",
+        get_single.text
+    );
+    let set_single = prep
+        .decompile_function(&arc_m, f_set_coll, &opts)
+        .expect("single global setter");
+    assert!(
+        set_single.text.contains("export set status$1(v: int) {"),
+        "single-function global setter mismatch:\n{}",
+        set_single.text
+    );
+    let caller_single = prep
+        .decompile_function(&arc_m, f_caller, &opts)
+        .expect("single caller");
+    assert!(
+        caller_single.text.contains("  theme = x;\n")
+            && caller_single.text.contains("  b.scaled = x;\n")
+            && caller_single.text.contains("= b.scaled;\n")
+            && caller_single.text.contains("= status$2();\n")
+            && caller_single.text.contains("= badGet(theme$1, quota$1);\n"),
+        "single-function caller mismatch:\n{}",
+        caller_single.text
+    );
+}
+
+#[test]
+fn static_global_extension_accessors_force_this_receiver_despite_non_this_debug_param_names() {
+    // Astra-v3-MINOR-B5 regression:
+    // Top-level `*ETSGLOBAL;` extension getters (`1` formal parameter) and setters
+    // (`2` formal parameters) must unconditionally bind parameter `0` to `"this"`
+    // in BOTH `Recover` parameter minting (bodyful declarations & body `this.n`
+    // references) AND bodyless `native`/`declare` header formatting, even when
+    // `FunctionData::debug` supplies non-`this` names like `["recv", "val"]`.
+    let mut m = Module::with_dialect(Dialect::StaticArkTS);
+    let i32_ty = Ty::Static(StaticTy::I32);
+    let void_ty = Ty::Static(StaticTy::Void);
+
+    let box_cid = {
+        let dsym = m.sym.intern("Lpkg/Box;");
+        let nsym = m.sym.intern("Box");
+        let cid = ClassId::new(m.classes.len() as u32);
+        let mut cls = ClassData::new(dsym, nsym);
+        cls.role = ClassRole::Normal;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC;
+        let fsym = m.sym.intern("n");
+        cls.fields.push(FieldData {
+            name: fsym,
+            ty: i32_ty.clone(),
+            modifiers: Modifiers::PUBLIC,
+            initial_value: None,
+            annotations: Vec::new(),
+        });
+        m.classes.push(cls);
+        cid
+    };
+    let box_ty = Ty::Static(StaticTy::Reference(box_cid));
+
+    let glob_cid = {
+        let dsym = m.sym.intern("Lpkg/ETSGLOBAL;");
+        let nsym = m.sym.intern("ETSGLOBAL");
+        let cid = ClassId::new(m.classes.len() as u32);
+        let mut cls = ClassData::new(dsym, nsym);
+        cls.role = ClassRole::Global;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC;
+        m.classes.push(cls);
+        cid
+    };
+
+    // Bodyful global extension getter & setter with debug `param_names = ["recv"]`
+    // and `["recv", "val"]`:
+    let f_get_body = {
+        let fsym = m.sym.intern("%%get-extVal");
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            glob_cid,
+            fsym,
+            FunctionKind::Getter,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(true);
+        fd.sig = Some(Signature {
+            return_ty: Some(i32_ty.clone()),
+            param_tys: vec![box_ty.clone()],
+        });
+        fd.debug = Some(DebugData {
+            param_names: vec![m.sym.intern("recv")],
+            ..DebugData::default()
+        });
+        let p_recv = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Param(0),
+            ty: box_ty.clone(),
+        });
+        fd.params = vec![p_recv];
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[glob_cid.index()].methods.push(fid);
+
+        let cur = emit_val_with_id(
+            &mut m,
+            bid,
+            Op::LoadField {
+                obj: p_recv,
+                class: box_cid,
+                field: FieldId::new(0),
+            },
+            i32_ty.clone(),
+        )
+        .1;
+        let _ = emit_void_with_id(&mut m, bid, Op::Return { value: Some(cur) });
+        fid
+    };
+
+    let f_set_body = {
+        let fsym = m.sym.intern("%%set-extVal");
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            glob_cid,
+            fsym,
+            FunctionKind::Setter,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(true);
+        fd.sig = Some(Signature {
+            return_ty: Some(void_ty.clone()),
+            param_tys: vec![box_ty.clone(), i32_ty.clone()],
+        });
+        fd.debug = Some(DebugData {
+            param_names: vec![m.sym.intern("recv"), m.sym.intern("val")],
+            ..DebugData::default()
+        });
+        let p_recv = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Param(0),
+            ty: box_ty.clone(),
+        });
+        let p_val = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Param(1),
+            ty: i32_ty.clone(),
+        });
+        fd.params = vec![p_recv, p_val];
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[glob_cid.index()].methods.push(fid);
+
+        let _ = emit_void_with_id(
+            &mut m,
+            bid,
+            Op::StoreField {
+                obj: p_recv,
+                class: box_cid,
+                field: FieldId::new(0),
+                val: p_val,
+            },
+        );
+        let _ = emit_void_with_id(&mut m, bid, Op::Return { value: None });
+        fid
+    };
+
+    // Bodyless `native` global extension getter & setter (`fd.params = []`,
+    // `fd.blocks = []`) with debug `param_names = ["recv"]` and `["recv", "val"]`:
+    let f_get_native = {
+        let fsym = m.sym.intern("%%get-nativeExt");
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            glob_cid,
+            fsym,
+            FunctionKind::Getter,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::NATIVE,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(true);
+        fd.sig = Some(Signature {
+            return_ty: Some(i32_ty.clone()),
+            param_tys: vec![box_ty.clone()],
+        });
+        fd.debug = Some(DebugData {
+            param_names: vec![m.sym.intern("recv")],
+            ..DebugData::default()
+        });
+        m.functions.push(fd);
+        m.classes[glob_cid.index()].methods.push(fid);
+        fid
+    };
+
+    let f_set_native = {
+        let fsym = m.sym.intern("%%set-nativeExt");
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            glob_cid,
+            fsym,
+            FunctionKind::Setter,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::NATIVE,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(true);
+        fd.sig = Some(Signature {
+            return_ty: Some(void_ty),
+            param_tys: vec![box_ty, i32_ty],
+        });
+        fd.debug = Some(DebugData {
+            param_names: vec![m.sym.intern("recv"), m.sym.intern("val")],
+            ..DebugData::default()
+        });
+        m.functions.push(fd);
+        m.classes[glob_cid.index()].methods.push(fid);
+        fid
+    };
+
+    let arc_m = Arc::new(m);
+    let opts = EmitOptions::default();
+    let dm = decompile_module(&arc_m, &opts);
+
+    assert!(
+        dm.text
+            .contains("export get extVal(this: Box): int {\n  return this.n;\n}")
+            && dm
+                .text
+                .contains("export set extVal(this: Box, val: int) {\n  this.n = val;\n}")
+            && dm
+                .text
+                .contains("export native get nativeExt(this: Box): int;")
+            && dm
+                .text
+                .contains("export native set nativeExt(this: Box, val: int);")
+            && !dm.text.contains("recv"),
+        "expected `this` receiver in global extension accessor headers & bodies despite debug `recv`:\n{}",
+        dm.text
+    );
+
+    let prep = PreparedDecompile::from_arc(Arc::clone(&arc_m), &opts);
+    for (fid, expected) in [
+        (
+            f_get_body,
+            "export get extVal(this: Box): int {\n  return this.n;\n}",
+        ),
+        (
+            f_set_body,
+            "export set extVal(this: Box, val: int) {\n  this.n = val;\n}",
+        ),
+        (f_get_native, "export native get nativeExt(this: Box): int;"),
+        (
+            f_set_native,
+            "export native set nativeExt(this: Box, val: int);",
+        ),
+    ] {
+        let single = prep
+            .decompile_function(&arc_m, fid, &opts)
+            .expect("single global extension accessor");
+        assert!(
+            single.text.contains(expected) && !single.text.contains("recv"),
+            "single-function global extension accessor mismatch for {fid:?}:\n{}",
+            single.text
+        );
+    }
+}

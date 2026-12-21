@@ -80,10 +80,12 @@ use query::{
     build_function_ir_view, build_function_xrefs, build_module_tree, build_snapshot_summary,
     execute_search, render_document, render_function,
 };
-use snapshot::{DisplayOverlaySet, Snapshot, SnapshotModule};
+use snapshot::{DisplayOverlaySet, RetainedNameCacheTable, Snapshot, SnapshotModule};
 
 /// Default cap on simultaneously running background taint threads (`4`).
 pub const DEFAULT_MAX_CONCURRENT_JOBS: usize = 4;
+
+const DEFAULT_MAX_RETAINED_TERMINAL_JOBS: usize = 64;
 
 /// Session-wide memory, worker-pool, and default lift configuration (`#148`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +96,15 @@ pub struct SessionConfig {
     pub pool: PoolConfig,
     /// Maximum simultaneously running background taint jobs (`DEFAULT_MAX_CONCURRENT_JOBS` by default).
     pub max_concurrent_jobs: usize,
+    /// Maximum completed/cancelled/failed [`JobId`] entries retained in the job
+    /// registry before automatic completion-order FIFO eviction (`64` by default).
+    ///
+    /// Evicting a completed [`JobId`] releases its job-status record (so later
+    /// [`Session::job_status`] / [`Session::wait_job`] queries on that `JobId`
+    /// return [`ErrorCode::StaleHandle`]) while leaving any produced [`ScanId`]
+    /// intact in [`SessionStatus::scans`] until [`Session::evict_scan`] or
+    /// [`Session::abort_and_evict_job`].
+    pub max_retained_terminal_jobs: usize,
     /// Capture `InstId -> BytecodeSpan` provenance by default on [`Session::open_path`] / [`Session::open_bytes`].
     pub capture_bytecode_spans: bool,
     /// Default decode/lift recovery policy (`Strict` by default).
@@ -106,6 +117,7 @@ impl Default for SessionConfig {
             soft_memory_budget_bytes: DEFAULT_SOFT_MEMORY_BUDGET_BYTES,
             pool: PoolConfig::default(),
             max_concurrent_jobs: DEFAULT_MAX_CONCURRENT_JOBS,
+            max_retained_terminal_jobs: DEFAULT_MAX_RETAINED_TERMINAL_JOBS,
             capture_bytecode_spans: true,
             recovery: RecoveryPolicy::Strict,
         }
@@ -137,6 +149,17 @@ impl SessionConfig {
     #[must_use]
     pub const fn with_max_concurrent_jobs(mut self, max_concurrent_jobs: usize) -> Self {
         self.max_concurrent_jobs = max_concurrent_jobs;
+        self
+    }
+
+    /// Override `max_retained_terminal_jobs` (automatic FIFO cap on completed,
+    /// cancelled, or failed job status records).
+    #[must_use]
+    pub const fn with_max_retained_terminal_jobs(
+        mut self,
+        max_retained_terminal_jobs: usize,
+    ) -> Self {
+        self.max_retained_terminal_jobs = max_retained_terminal_jobs;
         self
     }
 }
@@ -198,9 +221,37 @@ struct SessionRegistry {
     snapshot_seq: HandleSeq,
     job_seq: HandleSeq,
     scan_seq: HandleSeq,
+    job_completed_seq: u64,
     snapshots: BTreeMap<SnapshotId, SnapshotSlot>,
     scans: BTreeMap<ScanId, Arc<ScanRecord>>,
     jobs: BTreeMap<JobId, Arc<JobEntry>>,
+}
+
+impl SessionRegistry {
+    fn prune_terminal_jobs_locked(&mut self, cap: usize) -> Vec<Arc<JobEntry>> {
+        let mut terminal: Vec<(u64, JobId)> = self
+            .jobs
+            .iter()
+            .filter_map(|(&id, j)| j.completed_seq().map(|seq| (seq, id)))
+            .collect();
+        if terminal.len() <= cap {
+            return Vec::new();
+        }
+        terminal.sort_unstable();
+        let remove_count = terminal.len() - cap;
+        let mut evicted = Vec::with_capacity(remove_count);
+        for (_, old_id) in terminal.into_iter().take(remove_count) {
+            if let Some(removed) = self.jobs.remove(&old_id) {
+                // Release the job's reservation atomically with registry removal
+                // while holding `registry` so concurrent observers (`status`,
+                // `abort_and_evict_job`) never observe an absent job whose
+                // reservation is still held (`#148` W5-B2/M3).
+                drop(removed.take_reservation());
+                evicted.push(removed);
+            }
+        }
+        evicted
+    }
 }
 
 enum RenderLookup {
@@ -215,7 +266,8 @@ enum RenderLookup {
 struct SessionInner {
     config: SessionConfig,
     admission: AdmissionController,
-    pool: OnceLock<std::result::Result<rayon::ThreadPool, String>>,
+    retained_ncs: RetainedNameCacheTable,
+    pool: OnceLock<std::result::Result<rayon::ThreadPool, crate::observer::CachedPoolInitError>>,
     registry: Mutex<SessionRegistry>,
 }
 
@@ -230,10 +282,33 @@ impl SessionInner {
         let pool_cfg = self.config.pool;
         let pool = self
             .pool
-            .get_or_init(|| pool_cfg.build_pool().map_err(|e| e.to_string()))
+            .get_or_init(|| pool_cfg.build_pool_preserve_cause())
             .as_ref()
-            .map_err(|msg| ErekError::new(ErrorStage::Session, ErrorCode::Internal, msg.clone()))?;
+            .map_err(crate::observer::CachedPoolInitError::to_erek_error)?;
         pool.install(op)
+    }
+
+    fn prune_terminal_jobs(&self) {
+        let cap = self.config.max_retained_terminal_jobs;
+        let evicted = {
+            let mut reg = lock_registry(&self.registry);
+            reg.prune_terminal_jobs_locked(cap)
+        };
+        drop(evicted);
+    }
+
+    fn complete_and_prune_job(&self, entry: &Arc<JobEntry>, next: JobTerminalState) {
+        let prepared = entry.prepare_terminal_reservation(next);
+        let cap = self.config.max_retained_terminal_jobs;
+        let evicted = {
+            let mut reg = lock_registry(&self.registry);
+            reg.job_completed_seq = reg.job_completed_seq.saturating_add(1).max(1);
+            let seq = reg.job_completed_seq;
+            entry.set_terminal_with_seq(prepared, seq);
+            reg.prune_terminal_jobs_locked(cap)
+        };
+        drop(evicted);
+        entry.notify_waiters();
     }
 
     fn lookup_snapshot(&self, id: SnapshotId) -> Result<(Arc<Snapshot>, Arc<DisplayOverlaySet>)> {
@@ -444,11 +519,13 @@ impl Session {
             inner: Arc::new(SessionInner {
                 config,
                 admission,
+                retained_ncs: RetainedNameCacheTable::default(),
                 pool: OnceLock::new(),
                 registry: Mutex::new(SessionRegistry {
                     snapshot_seq: HandleSeq::new(nonce),
                     job_seq: HandleSeq::new(nonce),
                     scan_seq: HandleSeq::new(nonce),
+                    job_completed_seq: 0,
                     snapshots: BTreeMap::new(),
                     scans: BTreeMap::new(),
                     jobs: BTreeMap::new(),
@@ -466,8 +543,8 @@ impl Session {
     /// Return a point-in-time [`SessionStatus`] across memory, snapshots, scans, and jobs.
     #[must_use]
     pub fn status(&self) -> SessionStatus {
-        let memory = self.inner.admission.snapshot();
         let reg = lock_registry(&self.inner.registry);
+        let memory = self.inner.admission.snapshot();
         let live_snapshots = reg.snapshots.len();
         let live_scans = reg.scans.len();
         let total_jobs = reg.jobs.len();
@@ -503,7 +580,8 @@ impl Session {
     /// Open a bare `.abc` / `.hbc` file or multi-module `.hap` / `.hsp` / `.app` /
     /// `.apk` / `.aab` / `.ipa` container from `path`, lifting all selected
     /// modules into an immutable [`SnapshotSummary`] and eagerly dropping raw
-    /// bytecode buffers.
+    /// bytecode buffers while keeping every in-flight input buffer continuously
+    /// accounted against [`Self::admission`].
     pub fn open_path(&self, path: &Path, opts: OpenOptions) -> Result<SnapshotSummary> {
         if self.inner.config.pool.jobs == Some(0) {
             return Err(ErekError::new(
@@ -512,30 +590,56 @@ impl Session {
                 "jobs must be at least 1",
             ));
         }
-        let file_len = std::fs::metadata(path)
-            .map_err(|e| {
-                ErekError::new(
-                    ErrorStage::Input,
-                    ErrorCode::InputIo,
-                    format!("cannot read {}: {e}", path.display()),
-                )
-                .with_source(e)
-            })?
-            .len();
         self.inner.reclaim_all_render_caches();
-        let raw_guard = self.inner.admission.try_reserve(
-            file_len.max(1),
+        let source_name = path.display().to_string();
+        let (raw_bytes, mut raw_guard) = input::read_file_bounded_by_admission(
+            path,
+            &self.inner.admission,
             ErrorStage::Session,
-            &format!("read:{}", path.display()),
+            &format!("read:{source_name}"),
         )?;
         let selection = match opts.module.as_deref() {
             Some(name) => ModuleSelection::Named(name),
             None => ModuleSelection::All,
         };
-        let inputs = input::load(path, selection)?;
-        drop(raw_guard);
-        let source_name = path.display().to_string();
-        self.ingest_inputs(inputs, source_name, opts)
+        let (inputs, pending_guard) = if input::is_container(&raw_bytes) {
+            let (inputs, expanded_guard) = input::unpack_container_bounded_by_admission(
+                &raw_bytes,
+                &source_name,
+                selection,
+                &self.inner.admission,
+                ErrorStage::Session,
+            )?;
+            drop(raw_bytes);
+            drop(raw_guard);
+            (inputs, expanded_guard)
+        } else {
+            let sel_overhead = if matches!(selection, ModuleSelection::All) {
+                256u64
+            } else {
+                input::SELECTION_DIAG_PEAK_BYTES.saturating_add(256)
+            };
+            let copy_peak = raw_guard
+                .bytes()
+                .saturating_add(raw_bytes.len() as u64)
+                .saturating_add(sel_overhead)
+                .saturating_add((source_name.len() as u64).saturating_mul(2))
+                .max(1);
+            raw_guard.try_resize(
+                copy_peak,
+                ErrorStage::Session,
+                &format!("pending_inputs:{source_name}"),
+            )?;
+            let inputs = input::wrap_owned_bare_module(raw_bytes, &source_name, selection)?;
+            let mod_bytes = input::approx_input_modules_bytes(&inputs);
+            raw_guard.try_resize(
+                mod_bytes,
+                ErrorStage::Session,
+                &format!("pending_inputs:{source_name}"),
+            )?;
+            (inputs, raw_guard)
+        };
+        self.ingest_inputs(inputs, pending_guard, source_name, opts)
     }
 
     /// In-memory twin of [`Self::open_path`], lifting `bytes` into an immutable
@@ -554,7 +658,7 @@ impl Session {
             ));
         }
         self.inner.reclaim_all_render_caches();
-        let raw_guard = self.inner.admission.try_reserve(
+        let caller_guard = self.inner.admission.try_reserve(
             (bytes.len() as u64).max(1),
             ErrorStage::Session,
             &format!("open_bytes:{source_name}"),
@@ -563,14 +667,164 @@ impl Session {
             Some(name) => ModuleSelection::Named(name),
             None => ModuleSelection::All,
         };
-        let inputs = input::load_bytes(bytes, source_name, selection)?;
+        let (inputs, pending_guard) = if input::is_container(bytes) {
+            let (inputs, expanded_guard) = input::unpack_container_bounded_by_admission(
+                bytes,
+                source_name,
+                selection,
+                &self.inner.admission,
+                ErrorStage::Session,
+            )?;
+            drop(caller_guard);
+            (inputs, expanded_guard)
+        } else {
+            let sel_overhead = if matches!(selection, ModuleSelection::All) {
+                256u64
+            } else {
+                input::SELECTION_DIAG_PEAK_BYTES.saturating_add(256)
+            };
+            let bare_est = (bytes.len() as u64)
+                .saturating_add(sel_overhead)
+                .saturating_add((source_name.len() as u64).saturating_mul(2))
+                .max(1);
+            let mut expanded_guard = self.inner.admission.try_reserve(
+                bare_est,
+                ErrorStage::Session,
+                &format!("pending_inputs:{source_name}"),
+            )?;
+            let inputs = input::wrap_borrowed_bare_module(bytes, source_name, selection)?;
+            let expanded_bytes = input::approx_input_modules_bytes(&inputs);
+            expanded_guard.try_resize(
+                expanded_bytes,
+                ErrorStage::Session,
+                &format!("pending_inputs:{source_name}"),
+            )?;
+            drop(caller_guard);
+            (inputs, expanded_guard)
+        };
+        self.ingest_inputs(inputs, pending_guard, source_name.to_owned(), opts)
+    }
+
+    /// Read and parse an OpenHarmony `arkguard` `nameCache.json` file from `path`
+    /// while bounding both the raw JSON buffer and streaming [`erek_model_ohos::NameCache`]
+    /// construction + path-index expansion strictly beneath [`Self::admission`]
+    /// (`#148` W5-B3/M4).
+    ///
+    /// Parsing uses [`erek_model_ohos::NameCache::from_json_slice_with_max_heap_bytes`]
+    /// inside an admission-backed reservation loop (zero intermediate `serde_json::Value`
+    /// DOM tree and zero uncharged expansion overshoot). Both the raw file reservation
+    /// and transient parse reservation are released when returning the standalone
+    /// caller-owned [`Arc<erek_model_ohos::NameCache>`]; attaching that `Arc` to one
+    /// or more snapshots via [`OpenOptions::display_name_cache`] or
+    /// [`Self::set_display_name_cache`] then retains and deduplicates its resident
+    /// footprint inside [`Self::admission`].
+    pub fn load_name_cache(&self, path: &Path) -> Result<Arc<erek_model_ohos::NameCache>> {
+        self.inner.reclaim_all_render_caches();
+        let (bytes, raw_guard) = input::read_file_bounded_by_admission(
+            path,
+            &self.inner.admission,
+            ErrorStage::Session,
+            &format!("read_name_cache:{}", path.display()),
+        )?;
+        let parse_label = format!("parse_name_cache:{}", path.display());
+        let struct_bytes = (std::mem::size_of::<erek_model_ohos::NameCache>() as u64).max(1);
+        let min_parse_bytes = (bytes.len() as u64).max(256).saturating_add(struct_bytes);
+        let preferred_parse_bytes = (bytes.len() as u64)
+            .saturating_mul(4)
+            .max(256)
+            .saturating_add(struct_bytes);
+        let mut parsed_guard = match self.inner.admission.try_reserve(
+            preferred_parse_bytes,
+            ErrorStage::Session,
+            &parse_label,
+        ) {
+            Ok(g) => g,
+            Err(_) => self.inner.admission.try_reserve(
+                min_parse_bytes,
+                ErrorStage::Session,
+                &parse_label,
+            )?,
+        };
+
+        let nc = loop {
+            let max_heap = parsed_guard.bytes().saturating_sub(struct_bytes);
+            match erek_model_ohos::NameCache::from_json_slice_with_max_heap_bytes(&bytes, max_heap)
+            {
+                Ok(nc) => break nc,
+                Err(e) if e.is_memory_limit() => {
+                    let next_bytes = parsed_guard
+                        .bytes()
+                        .saturating_mul(2)
+                        .max(parsed_guard.bytes().saturating_add(4096));
+                    parsed_guard.try_resize(next_bytes, ErrorStage::Session, &parse_label)?;
+                }
+                Err(e) => {
+                    return Err(ErekError::new(
+                        ErrorStage::Config,
+                        ErrorCode::InvalidConfig,
+                        format!("{}: {e}", path.display()),
+                    )
+                    .with_source(e));
+                }
+            }
+        };
+
+        drop(bytes);
         drop(raw_guard);
-        self.ingest_inputs(inputs, source_name.to_owned(), opts)
+        drop(parsed_guard);
+        Ok(Arc::new(nc))
+    }
+
+    /// Read and resolve an optional `taint.toml` configuration file and/or named
+    /// preset (`"ohos"`, `"rn"`, `"rnoh"`) while charging raw TOML file reads
+    /// against [`Self::admission`].
+    pub fn resolve_taint_config(
+        &self,
+        config_path: Option<&Path>,
+        preset: Option<&str>,
+    ) -> Result<erek_taint::TaintConfig> {
+        let mut cfg = match config_path {
+            Some(path) => {
+                self.inner.reclaim_all_render_caches();
+                let (bytes, raw_guard) = input::read_file_bounded_by_admission(
+                    path,
+                    &self.inner.admission,
+                    ErrorStage::Session,
+                    &format!("read_taint_toml:{}", path.display()),
+                )?;
+                let text = std::str::from_utf8(&bytes).map_err(|e| {
+                    let io_err = std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+                    ErekError::new(
+                        ErrorStage::Input,
+                        ErrorCode::InputIo,
+                        format!("cannot read {}: {io_err}", path.display()),
+                    )
+                    .with_source(io_err)
+                })?;
+                let parsed = crate::preset::parse_taint_toml(text).map_err(|e| {
+                    let msg = format!("{}: {}", path.display(), e.message());
+                    let diag = e.to_diagnostic();
+                    ErekError::from_diagnostic(crate::error::Diagnostic {
+                        message: msg,
+                        ..diag
+                    })
+                })?;
+                drop(bytes);
+                drop(raw_guard);
+                parsed
+            }
+            None => erek_taint::TaintConfig::default(),
+        };
+        if let Some(name) = preset {
+            crate::preset::apply_preset_by_name(&mut cfg, name)?;
+        }
+        Ok(cfg)
     }
 
     fn ingest_inputs(
         &self,
         inputs: Vec<InputModule>,
+        mut pending_guard: MemoryReservation,
         source_name: String,
         opts: OpenOptions,
     ) -> Result<SnapshotSummary> {
@@ -596,18 +850,65 @@ impl Session {
             .unwrap_or(self.inner.config.capture_bytecode_spans);
         let admission = self.inner.admission.clone();
         let initial_nc = opts.display_name_cache;
+        let inner_ref = &self.inner;
 
         let (modules, overlay, next_epoch) = self.inner.install_in_pool(move || {
+            struct SharedManifestRes {
+                _data: Arc<[u8]>,
+                res: Arc<MemoryReservation>,
+            }
+            let mut remaining_pending = pending_guard.bytes();
             let mut lifted_mods = Vec::with_capacity(inputs.len());
+            let mut shared_json_res_table: BTreeMap<(usize, usize), SharedManifestRes> =
+                BTreeMap::new();
             for input_mod in inputs {
-                let sm =
-                    SnapshotModule::lift_and_index(input_mod, recovery, capture_spans, &admission)?;
+                let unshared_mod_bytes = input::approx_input_module_unshared_bytes(&input_mod);
+                let (pre_json_res, json_release_bytes) = match &input_mod.module_json {
+                    Some(mj) if !mj.is_empty() => {
+                        let key = (mj.as_ptr() as usize, mj.len());
+                        if let Some(existing) = shared_json_res_table.get(&key) {
+                            (Some(Arc::clone(&existing.res)), 0u64)
+                        } else {
+                            let res = Arc::new(admission.try_reserve(
+                                mj.len() as u64,
+                                ErrorStage::Session,
+                                &format!("manifest:{}", input_mod.name),
+                            )?);
+                            shared_json_res_table.insert(
+                                key,
+                                SharedManifestRes {
+                                    _data: Arc::clone(mj),
+                                    res: Arc::clone(&res),
+                                },
+                            );
+                            (Some(res), mj.len() as u64)
+                        }
+                    }
+                    _ => (None, 0u64),
+                };
+                let sm = SnapshotModule::lift_and_index(
+                    input_mod,
+                    recovery,
+                    capture_spans,
+                    pre_json_res,
+                    &admission,
+                )?;
+                remaining_pending = remaining_pending
+                    .saturating_sub(unshared_mod_bytes.saturating_add(json_release_bytes));
+                pending_guard.shrink_to(remaining_pending);
                 lifted_mods.push(sm);
             }
+            drop(pending_guard);
             let boxed = lifted_mods.into_boxed_slice();
             let (ov, next_ep) = match initial_nc {
                 Some(nc) => (
-                    DisplayOverlaySet::build(1, &boxed, Some(nc), &admission)?,
+                    DisplayOverlaySet::build(
+                        1,
+                        &boxed,
+                        Some(nc),
+                        &inner_ref.retained_ncs,
+                        &admission,
+                    )?,
                     2,
                 ),
                 None => (DisplayOverlaySet::base(&boxed), 1),
@@ -691,8 +992,15 @@ impl Session {
         self.inner.reclaim_all_render_caches();
         let admission = self.inner.admission.clone();
         let snap_for_build = Arc::clone(&snap);
+        let inner_ref = &self.inner;
         let new_overlay = self.inner.install_in_pool(move || {
-            DisplayOverlaySet::build(epoch, &snap_for_build.modules, name_cache, &admission)
+            DisplayOverlaySet::build(
+                epoch,
+                &snap_for_build.modules,
+                name_cache,
+                &inner_ref.retained_ncs,
+                &admission,
+            )
         })?;
 
         let (old_overlay, stale_renders) = {
@@ -939,7 +1247,7 @@ impl Session {
         let record = {
             let mut reg = lock_registry(&self.inner.registry);
             let scan_id = ScanId(reg.scan_seq.mint("scan")?);
-            let rec = pending.into_scan_record(scan_id);
+            let rec = pending.into_scan_record(scan_id, None);
             reg.scans.insert(scan_id, Arc::clone(&rec));
             rec
         };
@@ -959,6 +1267,7 @@ impl Session {
         }
         let (snap, overlay) = self.inner.lookup_snapshot(req.snapshot)?;
         let job_cancel = req.config.cancel.clone().unwrap_or_default();
+        self.inner.prune_terminal_jobs();
         let (job_id, entry) = {
             let mut reg = lock_registry(&self.inner.registry);
             let running = reg
@@ -976,15 +1285,19 @@ impl Session {
                 ));
             }
             let job_id = JobId(reg.job_seq.mint("job")?);
-            let entry = JobEntry::new(job_id, req.snapshot, job_cancel);
+            let entry = JobEntry::try_new(job_id, req.snapshot, job_cancel, &self.inner.admission)?;
             reg.jobs.insert(job_id, Arc::clone(&entry));
             (job_id, entry)
         };
 
         let worker_cancel = entry.cancel.clone();
         let inner = Arc::clone(&self.inner);
-        let guard = WorkerFinishGuard::new(Arc::clone(&entry));
+        let inner_for_guard = Arc::clone(&self.inner);
+        let guard = WorkerFinishGuard::new(Arc::clone(&entry), move |ent, term| {
+            inner_for_guard.complete_and_prune_job(ent, term);
+        });
         let stack_bytes = self.inner.config.pool.stack_size_bytes;
+        let origin_job_id = job_id;
 
         let spawn_res = std::thread::Builder::new()
             .name(format!("erek-taint-{}", job_id.0.get() as u32))
@@ -1005,7 +1318,7 @@ impl Session {
                         let finish_res = (|| -> Result<TaintScanSummary> {
                             let mut reg = lock_registry(&inner.registry);
                             let scan_id = ScanId(reg.scan_seq.mint("scan")?);
-                            let record = pending.into_scan_record(scan_id);
+                            let record = pending.into_scan_record(scan_id, Some(origin_job_id));
                             let summary = record.summary.clone();
                             reg.scans.insert(scan_id, record);
                             Ok(summary)
@@ -1027,8 +1340,15 @@ impl Session {
             });
 
         if let Err(io_err) = spawn_res {
-            let mut reg = lock_registry(&self.inner.registry);
-            reg.jobs.remove(&job_id);
+            let removed = {
+                let mut reg = lock_registry(&self.inner.registry);
+                let rj = reg.jobs.remove(&job_id);
+                if let Some(ref e) = rj {
+                    drop(e.take_reservation());
+                }
+                rj
+            };
+            drop(removed);
             return Err(ErekError::new(
                 ErrorStage::Session,
                 ErrorCode::Internal,
@@ -1041,6 +1361,11 @@ impl Session {
     }
 
     /// Poll the current [`JobStatus`] of `job` without blocking (`erek_job`).
+    ///
+    /// Returns [`ErrorCode::StaleHandle`] if `job` has already been evicted via
+    /// [`Self::evict_job`] or automatic [`SessionConfig::max_retained_terminal_jobs`]
+    /// completion-order pruning (any completed [`ScanId`] remains accessible in
+    /// [`SessionStatus::scans`]).
     pub fn job_status(&self, job: JobId) -> Result<JobStatus> {
         let entry = self.inner.lookup_job(job)?;
         Ok(entry.status())
@@ -1061,6 +1386,8 @@ impl Session {
     /// Block the calling thread on a [`std::sync::Condvar`] until `job` finishes, returning
     /// its [`TaintScanSummary`] or an [`ErrorCode::Cancelled`] / failure [`ErekError`].
     ///
+    /// Returns [`ErrorCode::StaleHandle`] if `job` was already pruned from the
+    /// job registry before `wait_job` was called (see [`SessionConfig::max_retained_terminal_jobs`]).
     /// Callers must invoke `wait_job` from outside this session's worker pool.
     pub fn wait_job(&self, job: JobId) -> Result<TaintScanSummary> {
         let entry = self.inner.lookup_job(job)?;
@@ -1081,24 +1408,72 @@ impl Session {
     /// Remove a finished (`Completed`, `Cancelled`, or `Failed`) job entry from
     /// the job registry (`Running` jobs must be cancelled and awaited first).
     pub fn evict_job(&self, job: JobId) -> Result<()> {
-        let mut reg = lock_registry(&self.inner.registry);
-        let Some(entry) = reg.jobs.get(&job) else {
-            let code = reg.job_seq.classify_absent(job.raw());
-            return Err(ErekError::new(
-                ErrorStage::Session,
-                code,
-                format!("job handle {job} is {}", handle_code_desc(code)),
-            ));
+        let removed = {
+            let mut reg = lock_registry(&self.inner.registry);
+            let Some(entry) = reg.jobs.get(&job) else {
+                let code = reg.job_seq.classify_absent(job.raw());
+                return Err(ErekError::new(
+                    ErrorStage::Session,
+                    code,
+                    format!("job handle {job} is {}", handle_code_desc(code)),
+                ));
+            };
+            if matches!(entry.status(), JobStatus::Running { .. }) {
+                return Err(ErekError::new(
+                    ErrorStage::Session,
+                    ErrorCode::InvalidArgument,
+                    format!("cannot evict running job {job}; cancel and wait first"),
+                ));
+            }
+            let rj = reg.jobs.remove(&job);
+            if let Some(ref entry) = rj {
+                drop(entry.take_reservation());
+            }
+            rj
         };
-        if matches!(entry.status(), JobStatus::Running { .. }) {
-            return Err(ErekError::new(
-                ErrorStage::Session,
-                ErrorCode::InvalidArgument,
-                format!("cannot evict running job {job}; cancel and wait first"),
-            ));
-        }
-        reg.jobs.remove(&job);
+        drop(removed);
         Ok(())
+    }
+
+    /// Cooperatively cancel `job`, await worker termination if still running,
+    /// remove `job` from the job registry, and evict any [`ScanId`] produced
+    /// by `job` — even if automatic `max_retained_terminal_jobs` pruning has
+    /// already evicted `job` from the job table (`#148` W5-B2/M3).
+    ///
+    /// Callers must invoke `abort_and_evict_job` from outside this session's
+    /// worker pool.
+    pub fn abort_and_evict_job(&self, job: JobId) {
+        let entry_opt = {
+            let reg = lock_registry(&self.inner.registry);
+            reg.jobs.get(&job).cloned()
+        };
+        if let Some(ref entry) = entry_opt {
+            entry.cancel.cancel();
+            let _ = entry.wait();
+        }
+        let (removed_job, removed_scans) = {
+            let mut reg = lock_registry(&self.inner.registry);
+            let rj = reg.jobs.remove(&job);
+            if let Some(ref entry) = entry_opt {
+                drop(entry.take_reservation());
+            }
+            if let Some(ref entry) = rj {
+                drop(entry.take_reservation());
+            }
+            let matching_scan_ids: Vec<ScanId> = reg
+                .scans
+                .iter()
+                .filter_map(|(&sid, rec)| (rec.origin_job == Some(job)).then_some(sid))
+                .collect();
+            let mut rs = Vec::with_capacity(matching_scan_ids.len());
+            for sid in matching_scan_ids {
+                if let Some(rec) = reg.scans.remove(&sid) {
+                    rs.push(rec);
+                }
+            }
+            (rj, rs)
+        };
+        drop((entry_opt, removed_job, removed_scans));
     }
 
     /// Return the [`TaintScanSummary`] of a retained [`ScanId`].

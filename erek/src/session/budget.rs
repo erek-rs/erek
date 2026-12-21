@@ -103,6 +103,13 @@ impl AdmissionController {
         lock_state(&self.inner).reserved_bytes
     }
 
+    /// Remaining unreserved headroom (`soft_budget_bytes.saturating_sub(reserved_bytes)`).
+    #[must_use]
+    pub fn available_bytes(&self) -> u64 {
+        let state = lock_state(&self.inner);
+        state.soft_budget_bytes.saturating_sub(state.reserved_bytes)
+    }
+
     /// Attempt to reserve `bytes` for `purpose`, rejecting immediately with
     /// [`ErrorCode::AdmissionRejected`] when `reserved_bytes + bytes > soft_budget_bytes`.
     pub fn try_reserve(

@@ -58,7 +58,9 @@ use crate::folds;
 pub use crate::folds::FoldStats;
 use crate::legalize::{Legalizer, is_legal_ident, sanitize};
 use crate::names::DecompileIndex;
-use crate::recover::{RecoveredFunc, Stmt, recover_func_ex, recover_func_with_index};
+use crate::recover::{
+    RecoveredFunc, Stmt, recover_func_ex_with_static_names, recover_func_with_index,
+};
 pub use crate::structure::StructStats;
 use crate::structure::{Leaf, SNode, structure_func_with_order};
 
@@ -548,10 +550,17 @@ pub fn try_decompile_module(
     try_decompile_module_with_prebuilt(module, options, None, BatchLimits::default())
 }
 
+pub(crate) type PrebuiltModuleTables<'a> = (
+    &'a DecompileIndex,
+    &'a BTreeSet<FuncId>,
+    &'a [u32],
+    Option<&'a std::sync::Arc<crate::static_folds::StaticNameTable>>,
+);
+
 pub(crate) fn try_decompile_module_with_prebuilt(
     module: &Module,
     options: &EmitOptions,
-    prebuilt: Option<(&DecompileIndex, &BTreeSet<FuncId>, &[u32])>,
+    prebuilt: Option<PrebuiltModuleTables<'_>>,
     limits: BatchLimits,
 ) -> Result<DecompiledModule, crate::anchor::AnchorOverflowError> {
     let mut buf = Vec::new();
@@ -633,7 +642,7 @@ pub(crate) fn decompile_module_to_writer_with_limits<W: Write>(
 pub(crate) fn decompile_module_to_writer_capturing<W: Write>(
     module: &Module,
     opts: &EmitOptions,
-    prebuilt: Option<(&DecompileIndex, &BTreeSet<FuncId>, &[u32])>,
+    prebuilt: Option<PrebuiltModuleTables<'_>>,
     limits: BatchLimits,
     raw_out: &mut W,
 ) -> std::io::Result<(
@@ -642,10 +651,11 @@ pub(crate) fn decompile_module_to_writer_capturing<W: Write>(
     Option<usize>,
 )> {
     if module.dialect == erek_ir::Dialect::StaticArkTS {
-        return static_arkts::decompile_static_module_to_writer_capturing(
+        return static_arkts::decompile_static_module_to_writer_capturing_with_names(
             module,
             opts,
-            prebuilt.map(|(idx, _, _)| idx),
+            prebuilt.map(|(idx, _, _, _)| idx),
+            prebuilt.and_then(|(_, _, _, sn)| sn),
             limits,
             raw_out,
         );
@@ -661,18 +671,40 @@ pub(crate) fn decompile_module_to_writer_capturing<W: Write>(
     let owned_index;
     let owned_consumed;
     let owned_weights;
-    let (index, consumed, inst_weights): (&DecompileIndex, &BTreeSet<FuncId>, &[u32]) =
-        match prebuilt {
-            Some(triple) => triple,
-            None => {
-                owned_index = DecompileIndex::build(module);
-                owned_consumed = consumed_functions_cached(module, &owned_index.const_method_refs);
-                owned_weights = precompute_func_inst_weights(module);
-                (&owned_index, &owned_consumed, &owned_weights)
+    let (index, consumed, inst_weights, prebuilt_static_names) = match prebuilt {
+        Some(quad) => quad,
+        None => {
+            owned_index = DecompileIndex::build(module);
+            owned_consumed = consumed_functions_cached(module, &owned_index.const_method_refs);
+            owned_weights = precompute_func_inst_weights(module);
+            (
+                &owned_index,
+                &owned_consumed,
+                owned_weights.as_slice(),
+                None,
+            )
+        }
+    };
+    let mixed_static_names: Option<std::sync::Arc<crate::static_folds::StaticNameTable>> =
+        match prebuilt_static_names {
+            Some(sn) => Some(std::sync::Arc::clone(sn)),
+            None if crate::static_folds::StaticNameTable::module_has_any_static_func(module) => {
+                Some(std::sync::Arc::new(
+                    crate::static_folds::StaticNameTable::build(
+                        module,
+                        Some(&index.static_lambdas),
+                        opts.active_overlay(),
+                        None,
+                        opts.is_forensic(),
+                        crate::static_folds::StaticGlobalGrouping::PerClass,
+                    ),
+                ))
             }
+            None => None,
         };
 
     let mut em = Emitter::new_internal(module, Some(index), opts, module.dialect);
+    em.static_names = mixed_static_names.clone();
     out.write_all("// Decompiled by erek-decompile (erek) — Stage B + emission v1.\n".as_bytes())?;
     out.write_all(
         "// Fallback honesty: `/* fallback Op … */` marks unrecoverable ops; `/* elided … */` marks deliberately dropped compiler guards.\n"
@@ -861,23 +893,33 @@ pub(crate) fn decompile_module_to_writer_capturing<W: Write>(
                 let f = tree_vec[0];
                 vec![(
                     f,
-                    prepare_func_ex(
+                    prepare_func_ex_with_static_names(
                         module,
                         Some(index),
                         f,
                         !consumed.contains(&f),
                         opts,
+                        mixed_static_names.as_deref(),
                         Some(false),
                     ),
                 )]
             } else {
+                let sn_ref = mixed_static_names.as_deref();
                 tree_vec
                     .into_par_iter()
                     .map(|fid| {
                         let top_level = !consumed.contains(&fid);
                         (
                             fid,
-                            prepare_func_ex(module, Some(index), fid, top_level, opts, Some(false)),
+                            prepare_func_ex_with_static_names(
+                                module,
+                                Some(index),
+                                fid,
+                                top_level,
+                                opts,
+                                sn_ref,
+                                Some(false),
+                            ),
                         )
                     })
                     .collect()
@@ -990,13 +1032,22 @@ pub(crate) fn decompile_module_to_writer_capturing<W: Write>(
             to_prepare.push(fid);
         }
         if !to_prepare.is_empty() {
+            let sn_ref = mixed_static_names.as_deref();
             let prepared_batch: Vec<(FuncId, PreparedFunc)> = to_prepare
                 .into_par_iter()
                 .map(|fid| {
                     let top_level = !consumed.contains(&fid);
                     (
                         fid,
-                        prepare_func_ex(module, Some(index), fid, top_level, opts, Some(false)),
+                        prepare_func_ex_with_static_names(
+                            module,
+                            Some(index),
+                            fid,
+                            top_level,
+                            opts,
+                            sn_ref,
+                            Some(false),
+                        ),
                     )
                 })
                 .collect();
@@ -1038,7 +1089,7 @@ pub(crate) fn decompile_module_to_writer_capturing<W: Write>(
                 continue;
             }
             let emitted = em.emit_top_level_function(f, &mut fn_buf);
-            if opts.call_entry && (is_module_init || emitted.raw_name == "func_main_0") {
+            if opts.call_entry && is_module_init {
                 entry_call = Some(emitted.emitted_name);
             }
             if opts.has_sugar_extension() {
@@ -1806,6 +1857,8 @@ pub struct Emitter<'m> {
     /// Stack of header byte offsets pushed by `PrintTask::MarkInlineHeader` immediately
     /// before class/method/constructor headers.
     pub(crate) pending_inline_header_starts: Vec<usize>,
+    /// Precomputed `Dialect::StaticArkTS` legalized identifier table (`W4-B1`, `W4-B2`).
+    pub(crate) static_names: Option<std::sync::Arc<crate::static_folds::StaticNameTable>>,
 }
 
 /// Precomputed per-function Stage A → Stage B → desugar-folds bundle.
@@ -2098,6 +2151,9 @@ fn finish_prepare(
     }
     folds::ensure_all_phi_assign_targets_declared(&mut structured.body, &rf.params);
     folds::scope_fold(&mut structured.body, &rf.params, &mut fstats);
+    let is_static_dialect = module
+        .func(rf.func)
+        .is_some_and(|fd| module.func_dialect(fd) == erek_ir::Dialect::StaticArkTS);
     let is_strict_or_hermes = module.func(rf.func).is_some_and(|fd| {
         fd.modifiers.contains(erek_ir::Modifiers::STRICT)
             || fd.frame_abi == erek_ir::FrameAbi::HERMES_DEFAULT
@@ -2109,7 +2165,7 @@ fn finish_prepare(
             .iter()
             .any(|i| matches!(i.op, Op::LoadGlobalObject)),
     };
-    let allow_lex_global_let = top_level && !is_strict_or_hermes;
+    let allow_lex_global_let = top_level && !is_static_dialect && !is_strict_or_hermes;
     let allow_var_global_let = allow_lex_global_let && !has_global_obj;
     folds::late_decl_fold_with_var_global(
         &mut structured.body,
@@ -2153,6 +2209,7 @@ pub(crate) fn prepare_func_only(
     prepare_func_ex(module, index, func, top_level, &default_opts, None)
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_func_ex(
     module: &Module,
     index: Option<&DecompileIndex>,
@@ -2161,13 +2218,34 @@ pub(crate) fn prepare_func_ex(
     opts: &EmitOptions,
     split_mode_override: Option<bool>,
 ) -> PreparedFunc {
+    prepare_func_ex_with_static_names(
+        module,
+        index,
+        func,
+        top_level,
+        opts,
+        None,
+        split_mode_override,
+    )
+}
+
+pub(crate) fn prepare_func_ex_with_static_names(
+    module: &Module,
+    index: Option<&DecompileIndex>,
+    func: FuncId,
+    top_level: bool,
+    opts: &EmitOptions,
+    static_names: Option<&crate::static_folds::StaticNameTable>,
+    split_mode_override: Option<bool>,
+) -> PreparedFunc {
     #[cfg(test)]
     prepare_count_tracker::record(module, func, top_level);
-    let (rf, prov) = recover_func_ex(
+    let (rf, prov) = recover_func_ex_with_static_names(
         module,
         func,
         index,
         opts.active_overlay(),
+        static_names,
         split_mode_override,
         opts.capture_anchors,
     );
@@ -2212,6 +2290,7 @@ impl<'m> Emitter<'m> {
             anchor_overflow: None,
             anchor_capture_paused: 0,
             pending_inline_header_starts: Vec::new(),
+            static_names: None,
         }
     }
 
@@ -2497,12 +2576,13 @@ impl<'m> Emitter<'m> {
     /// Inspect (or prepare on-demand) `func` without consuming its batch slot.
     pub fn peek_prepared(&mut self, func: FuncId, top_level: bool) -> Cow<'_, PreparedFunc> {
         if !self.prepared.contains_key(&func) {
-            let pre = prepare_func_ex(
+            let pre = prepare_func_ex_with_static_names(
                 self.module,
                 self.index,
                 func,
                 top_level,
                 self.opts,
+                self.static_names.as_deref(),
                 self.split_mode_override,
             );
             self.prepared.insert(func, pre);
@@ -2519,12 +2599,13 @@ impl<'m> Emitter<'m> {
             }
             return Cow::Borrowed(p);
         }
-        let mut owned = prepare_func_ex(
+        let mut owned = prepare_func_ex_with_static_names(
             self.module,
             self.index,
             func,
             top_level,
             self.opts,
+            self.static_names.as_deref(),
             self.split_mode_override,
         );
         if let Some(ctx) = &self.split_rewrite {
@@ -2556,21 +2637,23 @@ impl<'m> Emitter<'m> {
             Some(pre) if pre.top_level == top_level => pre,
             Some(other) => {
                 self.prepared.insert(func, other);
-                prepare_func_ex(
+                prepare_func_ex_with_static_names(
                     self.module,
                     self.index,
                     func,
                     top_level,
                     self.opts,
+                    self.static_names.as_deref(),
                     self.split_mode_override,
                 )
             }
-            None => prepare_func_ex(
+            None => prepare_func_ex_with_static_names(
                 self.module,
                 self.index,
                 func,
                 top_level,
                 self.opts,
+                self.static_names.as_deref(),
                 self.split_mode_override,
             ),
         };

@@ -36,21 +36,33 @@ use erek_ir::module::{
 };
 use erek_ir::op::{Op, PropKey, SuperKey};
 use erek_ir::{Value, ValueDef};
-use serde_json::Value as JsonValue;
+use serde::Deserializer as _;
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 
 use crate::ohmurl::OhmUrl;
 
-/// Error returned when parsing a malformed or schema-invalid `arkguard`
-/// `nameCache.json` payload.
+/// Error returned when parsing a malformed, schema-invalid, or over-budget
+/// `arkguard` `nameCache.json` payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NameCacheError {
     message: String,
+    memory_limit: bool,
 }
 
 impl NameCacheError {
     fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            memory_limit: false,
+        }
+    }
+
+    fn memory_limit(max_heap_bytes: u64) -> Self {
+        Self {
+            message: format!(
+                "nameCache estimated heap footprint exceeds max_heap_bytes limit ({max_heap_bytes} B)"
+            ),
+            memory_limit: true,
         }
     }
 
@@ -58,6 +70,13 @@ impl NameCacheError {
     #[must_use]
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// Return `true` iff parsing or path-index expansion aborted because the
+    /// estimated [`NameCache`] heap footprint exceeded `max_heap_bytes`.
+    #[must_use]
+    pub const fn is_memory_limit(&self) -> bool {
+        self.memory_limit
     }
 }
 
@@ -138,22 +157,49 @@ pub struct NameCache {
     file_seg_candidates: BTreeMap<String, BTreeSet<String>>,
     resolved_file_segs: BTreeMap<String, String>,
     files: Vec<FileCacheEntry>,
-    path_index: BTreeMap<String, Option<usize>>,
+    path_index: BTreeMap<PathKey, Option<usize>>,
 }
 
 impl NameCache {
     /// Parse an `arkguard` `nameCache.json` document from a UTF-8 JSON string.
     pub fn from_json_str(json: &str) -> Result<Self, NameCacheError> {
-        let root: JsonValue = serde_json::from_str(json)
-            .map_err(|e| NameCacheError::new(format!("invalid nameCache JSON: {e}")))?;
-        Self::from_json_value(root)
+        Self::from_json_str_with_max_heap_bytes(json, u64::MAX)
     }
 
     /// Parse an `arkguard` `nameCache.json` document from a raw UTF-8 byte slice.
     pub fn from_json_slice(bytes: &[u8]) -> Result<Self, NameCacheError> {
-        let root: JsonValue = serde_json::from_slice(bytes)
-            .map_err(|e| NameCacheError::new(format!("invalid nameCache JSON: {e}")))?;
-        Self::from_json_value(root)
+        Self::from_json_slice_with_max_heap_bytes(bytes, u64::MAX)
+    }
+
+    /// Parse an `arkguard` `nameCache.json` document from a UTF-8 JSON string while
+    /// enforcing an upper bound `max_heap_bytes` on the estimated [`NameCache`]
+    /// heap footprint throughout streaming deserialization and record-path expansion.
+    ///
+    /// Aborts early with [`NameCacheError::is_memory_limit`] set to `true` whenever
+    /// incremental structures or the final [`NameCache::approx_heap_bytes`] exceed
+    /// `max_heap_bytes`.
+    pub fn from_json_str_with_max_heap_bytes(
+        json: &str,
+        max_heap_bytes: u64,
+    ) -> Result<Self, NameCacheError> {
+        let mut de = serde_json::Deserializer::from_str(json);
+        Self::from_streaming_deserializer(&mut de, max_heap_bytes)
+    }
+
+    /// Parse an `arkguard` `nameCache.json` document from a raw UTF-8 byte slice
+    /// while enforcing an upper bound `max_heap_bytes` on the estimated
+    /// [`NameCache`] heap footprint throughout streaming deserialization and
+    /// record-path expansion.
+    ///
+    /// Aborts early with [`NameCacheError::is_memory_limit`] set to `true` whenever
+    /// incremental structures or the final [`NameCache::approx_heap_bytes`] exceed
+    /// `max_heap_bytes`.
+    pub fn from_json_slice_with_max_heap_bytes(
+        bytes: &[u8],
+        max_heap_bytes: u64,
+    ) -> Result<Self, NameCacheError> {
+        let mut de = serde_json::Deserializer::from_slice(bytes);
+        Self::from_streaming_deserializer(&mut de, max_heap_bytes)
     }
 
     /// Return `true` when this cache carries no per-file entries, property
@@ -175,6 +221,55 @@ impl NameCache {
     #[must_use]
     pub fn entry_package_info(&self) -> Option<&str> {
         self.entry_package_info.as_deref()
+    }
+
+    /// Approximate dynamically allocated heap footprint of this [`NameCache`] in bytes.
+    ///
+    /// Returns `0` for an empty [`NameCache::default()`] (or `{}`) and sums the
+    /// allocated capacities of all internal metadata strings, `PropertyCache`
+    /// candidate and resolved maps, `FileNameCache` segment candidate and
+    /// resolved maps, per-file `IdentifierCache` and `MemberMethodCache` entries
+    /// and obfuscated-name lookup indices, and the expanded record-path index
+    /// using 32-bit-safe saturating `u64` arithmetic.
+    #[must_use]
+    pub fn approx_heap_bytes(&self) -> u64 {
+        let Self {
+            compile_sdk_version,
+            entry_package_info,
+            entry_pkg_prefix,
+            prop_candidates,
+            resolved_props,
+            file_seg_candidates,
+            resolved_file_segs,
+            files,
+            path_index,
+        } = self;
+
+        opt_string_heap_bytes(compile_sdk_version)
+            .saturating_add(opt_string_heap_bytes(entry_package_info))
+            .saturating_add(opt_string_heap_bytes(entry_pkg_prefix))
+            .saturating_add(btreemap_heap_bytes(
+                prop_candidates,
+                string_heap_bytes,
+                string_btreeset_heap_bytes,
+            ))
+            .saturating_add(btreemap_heap_bytes(
+                resolved_props,
+                string_heap_bytes,
+                string_heap_bytes,
+            ))
+            .saturating_add(btreemap_heap_bytes(
+                file_seg_candidates,
+                string_heap_bytes,
+                string_btreeset_heap_bytes,
+            ))
+            .saturating_add(btreemap_heap_bytes(
+                resolved_file_segs,
+                string_heap_bytes,
+                string_heap_bytes,
+            ))
+            .saturating_add(vec_heap_bytes(files, file_cache_entry_heap_bytes))
+            .saturating_add(btreemap_heap_bytes(path_index, path_key_heap_bytes, |_| 0))
     }
 
     /// Symbolicate an obfuscated property or method key via global
@@ -224,134 +319,114 @@ impl NameCache {
 }
 
 impl NameCache {
-    fn from_json_value(root: JsonValue) -> Result<Self, NameCacheError> {
-        let JsonValue::Object(raw_root) = root else {
-            return Err(NameCacheError::new(
-                "nameCache.json root must be a JSON object",
-            ));
+    fn from_streaming_deserializer<'de, R: serde_json::de::Read<'de>>(
+        de: &mut serde_json::Deserializer<R>,
+        max_heap_bytes: u64,
+    ) -> Result<Self, NameCacheError> {
+        let mut state = StreamParseState {
+            cache: Self::default(),
+            budget: BudgetTracker::new(max_heap_bytes),
+            abort_err: None,
         };
 
-        let sorted_root: BTreeMap<String, JsonValue> = raw_root.into_iter().collect();
-        let mut cache = Self::default();
-
-        for (top_key, top_val) in sorted_root {
-            match top_key.as_str() {
-                "compileSdkVersion" => match top_val {
-                    JsonValue::String(s) => cache.compile_sdk_version = Some(s),
-                    JsonValue::Null => cache.compile_sdk_version = None,
-                    _ => {
-                        return Err(NameCacheError::new(
-                            "compileSdkVersion must be a string or null",
-                        ));
-                    }
-                },
-                "entryPackageInfo" => match top_val {
-                    JsonValue::String(s) => {
-                        let pkg = s
-                            .split('|')
-                            .next()
-                            .map(normalize_rel_path)
-                            .filter(|p| !p.is_empty());
-                        cache.entry_pkg_prefix = pkg;
-                        cache.entry_package_info = Some(s);
-                    }
-                    JsonValue::Null => {
-                        cache.entry_package_info = None;
-                        cache.entry_pkg_prefix = None;
-                    }
-                    _ => {
-                        return Err(NameCacheError::new(
-                            "entryPackageInfo must be a string or null",
-                        ));
-                    }
-                },
-                "PropertyCache" => {
-                    let pairs = parse_string_object(&top_val, "PropertyCache")?;
-                    for (orig, obf) in pairs {
-                        if !orig.is_empty() && !obf.is_empty() {
-                            cache.prop_candidates.entry(obf).or_default().insert(orig);
-                        }
-                    }
-                }
-                "FileNameCache" => {
-                    let pairs = parse_string_object(&top_val, "FileNameCache")?;
-                    for (orig, obf) in pairs {
-                        let orig_norm = normalize_rel_path(&orig);
-                        let obf_norm = normalize_rel_path(&obf);
-                        let orig_stem = strip_source_ext(&orig_norm).to_string();
-                        let obf_stem = strip_source_ext(&obf_norm).to_string();
-                        if !orig_stem.is_empty() && !obf_stem.is_empty() {
-                            cache
-                                .file_seg_candidates
-                                .entry(obf_stem)
-                                .or_default()
-                                .insert(orig_stem);
-                        }
-                    }
-                }
-                _ => match top_val {
-                    JsonValue::Object(file_map) => {
-                        let entry = parse_file_entry(&top_key, file_map)?;
-                        cache.files.push(entry);
-                    }
-                    JsonValue::String(_) | JsonValue::Null => {}
-                    JsonValue::Array(_) | JsonValue::Bool(_) | JsonValue::Number(_) => {
-                        return Err(NameCacheError::new(format!(
-                            "unexpected non-object top-level entry {top_key:?}"
-                        )));
-                    }
-                },
+        if let Err(serde_err) = de.deserialize_any(RootVisitor { state: &mut state }) {
+            if let Some(err) = state.abort_err.take() {
+                return Err(err);
             }
+            return Err(NameCacheError::new(format!(
+                "invalid nameCache JSON: {serde_err}"
+            )));
+        }
+        if let Err(serde_err) = de.end() {
+            return Err(NameCacheError::new(format!(
+                "invalid nameCache JSON: {serde_err}"
+            )));
         }
 
-        cache
-            .files
-            .sort_by(|a, b| (&a.orig_path, &a.obf_name).cmp(&(&b.orig_path, &b.obf_name)));
+        let StreamParseState {
+            mut cache,
+            mut budget,
+            abort_err: _,
+        } = state;
 
-        // Also feed aligned per-segment stems from `obfName` <-> `orig_path` into
+        cache.finalize_parsed(&mut budget, max_heap_bytes)?;
+        debug_assert_eq!(
+            budget.used,
+            cache.approx_heap_bytes(),
+            "BudgetTracker must match NameCache::approx_heap_bytes() exactly"
+        );
+        Ok(cache)
+    }
+
+    fn finalize_parsed(
+        &mut self,
+        budget: &mut BudgetTracker,
+        max_heap_bytes: u64,
+    ) -> Result<(), NameCacheError> {
+        self.files.sort_unstable_by(|a, b| {
+            (&a.orig_path, &a.obf_name)
+                .cmp(&(&b.orig_path, &b.obf_name))
+                .then_with(|| compare_file_entries_tiebreak(a, b))
+        });
+
+        // Feed aligned per-segment stems from `obfName` <-> `orig_path` into
         // `file_seg_candidates` (recording identity pairs too so collisions never
         // overwrite un-obfuscated segment names).
-        for file in &cache.files {
-            if let Some(obf_path) = &file.obf_name {
-                let orig_segs: Vec<&str> = file.orig_path.split('/').collect();
-                let obf_segs: Vec<&str> = obf_path.split('/').collect();
-                if orig_segs.len() == obf_segs.len() {
-                    for (o_seg, b_seg) in orig_segs.iter().zip(obf_segs.iter()) {
-                        let o_stem = strip_source_ext(o_seg);
-                        let b_stem = strip_source_ext(b_seg);
-                        if !o_stem.is_empty() && !b_stem.is_empty() {
-                            cache
-                                .file_seg_candidates
-                                .entry(b_stem.to_string())
-                                .or_default()
-                                .insert(o_stem.to_string());
-                        }
+        for file in &self.files {
+            if let Some(obf_path) = &file.obf_name
+                && file.orig_path.bytes().filter(|&b| b == b'/').count()
+                    == obf_path.bytes().filter(|&b| b == b'/').count()
+            {
+                for (o_seg, b_seg) in file.orig_path.split('/').zip(obf_path.split('/')) {
+                    let o_stem = strip_source_ext(o_seg);
+                    let b_stem = strip_source_ext(b_seg);
+                    if !o_stem.is_empty() && !b_stem.is_empty() {
+                        insert_btreemap_btreeset_str_bounded(
+                            &mut self.file_seg_candidates,
+                            b_stem,
+                            o_stem,
+                            budget,
+                        )?;
                     }
                 }
             }
         }
 
-        for (obf, origs) in &cache.prop_candidates {
+        for (obf, origs) in &self.prop_candidates {
             if origs.len() == 1
                 && let Some(orig) = origs.iter().next()
                 && orig != obf
                 && !orig.is_empty()
             {
-                cache.resolved_props.insert(obf.clone(), orig.clone());
+                insert_btreemap_plain_str_bounded(
+                    &mut self.resolved_props,
+                    obf.as_str(),
+                    orig.as_str(),
+                    budget,
+                )?;
             }
         }
-        for (obf, origs) in &cache.file_seg_candidates {
+        for (obf, origs) in &self.file_seg_candidates {
             if origs.len() == 1
                 && let Some(orig) = origs.iter().next()
                 && orig != obf
                 && !orig.is_empty()
             {
-                cache.resolved_file_segs.insert(obf.clone(), orig.clone());
+                insert_btreemap_plain_str_bounded(
+                    &mut self.resolved_file_segs,
+                    obf.as_str(),
+                    orig.as_str(),
+                    budget,
+                )?;
             }
         }
 
-        cache.rebuild_path_index();
-        Ok(cache)
+        self.rebuild_path_index_bounded(budget)?;
+
+        if self.approx_heap_bytes() > max_heap_bytes {
+            return Err(NameCacheError::memory_limit(max_heap_bytes));
+        }
+        Ok(())
     }
 
     fn effective_entry_pkg(&self) -> Option<&str> {
@@ -376,20 +451,24 @@ impl NameCache {
         shared
     }
 
-    fn rebuild_path_index(&mut self) {
-        let mut index: BTreeMap<String, Option<usize>> = BTreeMap::new();
+    fn rebuild_path_index_bounded(
+        &mut self,
+        budget: &mut BudgetTracker,
+    ) -> Result<(), NameCacheError> {
+        let mut index: BTreeMap<PathKey, Option<usize>> = BTreeMap::new();
         let entry_pkg = self.effective_entry_pkg();
         for (idx, file) in self.files.iter().enumerate() {
-            for key in expand_path_variants(&file.orig_path, entry_pkg) {
-                insert_non_colliding(&mut index, key, idx);
-            }
+            expand_path_variants_bounded(&file.orig_path, entry_pkg, budget, |parts, budget| {
+                insert_path_parts_non_colliding_bounded(&mut index, parts, idx, budget)
+            })?;
             if let Some(obf) = &file.obf_name {
-                for key in expand_path_variants(obf, entry_pkg) {
-                    insert_non_colliding(&mut index, key, idx);
-                }
+                expand_path_variants_bounded(obf, entry_pkg, budget, |parts, budget| {
+                    insert_path_parts_non_colliding_bounded(&mut index, parts, idx, budget)
+                })?;
             }
         }
         self.path_index = index;
+        Ok(())
     }
 
     fn build_record_path_tables(&self) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
@@ -522,139 +601,1809 @@ impl NameCache {
     }
 }
 
-fn parse_string_object(
-    val: &JsonValue,
-    section: &str,
-) -> Result<BTreeMap<String, String>, NameCacheError> {
-    let JsonValue::Object(map) = val else {
-        return Err(NameCacheError::new(format!(
-            "{section} must be a JSON object of string values"
-        )));
-    };
-    let mut out = BTreeMap::new();
-    for (k, v) in map {
-        let JsonValue::String(s) = v else {
-            return Err(NameCacheError::new(format!(
-                "{section} entry {k:?} must have a string value"
-            )));
-        };
-        out.insert(k.clone(), s.clone());
-    }
-    Ok(out)
+const TRANSIENT_JSON_TOKEN_HEADROOM: u64 = 1024;
+
+#[derive(Clone, Copy, Debug)]
+struct BudgetTracker {
+    used: u64,
+    limit: u64,
 }
 
-fn parse_file_entry(
-    raw_orig_path: &str,
-    raw_map: serde_json::Map<String, JsonValue>,
-) -> Result<FileCacheEntry, NameCacheError> {
-    let orig_path = normalize_rel_path(raw_orig_path);
-    if orig_path.is_empty() {
-        return Err(NameCacheError::new("file entry path must not be empty"));
+impl BudgetTracker {
+    const fn new(limit: u64) -> Self {
+        Self { used: 0, limit }
     }
-    let sorted_map: BTreeMap<String, JsonValue> = raw_map.into_iter().collect();
-    let mut entry = FileCacheEntry {
-        orig_path,
-        ..FileCacheEntry::default()
-    };
 
-    for (field, val) in sorted_map {
-        match field.as_str() {
-            "obfName" => match val {
-                JsonValue::String(s) => {
-                    let norm = normalize_rel_path(&s);
-                    if !norm.is_empty() {
-                        entry.obf_name = Some(norm);
-                    }
-                }
-                JsonValue::Null => entry.obf_name = None,
-                _ => {
-                    return Err(NameCacheError::new(format!(
-                        "obfName in {raw_orig_path:?} must be a string or null"
-                    )));
-                }
-            },
-            "IdentifierCache" => {
-                let pairs = parse_string_object(&val, "IdentifierCache")?;
-                populate_scoped_items(
-                    pairs,
-                    &mut entry.identifiers,
-                    &mut entry.ident_by_obf,
-                    Some(&mut entry.top_ident_origs_by_obf),
-                );
-            }
-            "MemberMethodCache" => {
-                let pairs = parse_string_object(&val, "MemberMethodCache")?;
-                populate_scoped_items(
-                    pairs,
-                    &mut entry.member_methods,
-                    &mut entry.method_by_obf,
-                    None,
-                );
-            }
-            _ => match val {
-                JsonValue::String(_) | JsonValue::Null => {}
-                _ => {
-                    return Err(NameCacheError::new(format!(
-                        "invalid field {field:?} in file entry {raw_orig_path:?}"
-                    )));
-                }
-            },
+    #[inline]
+    const fn remaining(&self) -> u64 {
+        self.limit.saturating_sub(self.used)
+    }
+
+    #[inline]
+    fn ensure_can_add(&self, delta: u64) -> Result<(), NameCacheError> {
+        match self.used.checked_add(delta) {
+            Some(next) if next <= self.limit => Ok(()),
+            _ => Err(NameCacheError::memory_limit(self.limit)),
         }
     }
 
-    Ok(entry)
+    #[inline]
+    fn ensure_transient_token(&self, token_bytes: u64) -> Result<(), NameCacheError> {
+        let cap = self
+            .remaining()
+            .saturating_add(TRANSIENT_JSON_TOKEN_HEADROOM);
+        if token_bytes <= cap {
+            Ok(())
+        } else {
+            Err(NameCacheError::memory_limit(self.limit))
+        }
+    }
+
+    #[inline]
+    fn try_add(&mut self, delta: u64) -> Result<(), NameCacheError> {
+        self.ensure_can_add(delta)?;
+        self.used = self.used.saturating_add(delta);
+        Ok(())
+    }
+
+    #[inline]
+    fn sub(&mut self, delta: u64) {
+        self.used = self.used.saturating_sub(delta);
+    }
 }
 
-fn populate_scoped_items(
-    pairs: BTreeMap<String, String>,
+#[inline]
+const fn btreeset_slot_bytes<T>() -> u64 {
+    (std::mem::size_of::<T>() as u64).saturating_add(std::mem::size_of::<usize>() as u64)
+}
+
+#[inline]
+fn btreeset_node_bytes<T>(len: usize) -> u64 {
+    if len == 0 {
+        0
+    } else {
+        (len.max(11) as u64).saturating_mul(btreeset_slot_bytes::<T>())
+    }
+}
+
+#[inline]
+fn btreeset_insert_new_node_delta<T>(old_len: usize) -> u64 {
+    btreeset_node_bytes::<T>(old_len.saturating_add(1))
+        .saturating_sub(btreeset_node_bytes::<T>(old_len))
+}
+
+#[inline]
+const fn btreemap_entry_bytes<K, V>() -> u64 {
+    (std::mem::size_of::<K>() as u64)
+        .saturating_add(std::mem::size_of::<V>() as u64)
+        .saturating_add(std::mem::size_of::<usize>() as u64)
+}
+
+#[inline]
+fn btreemap_node_bytes<K, V>(len: usize) -> u64 {
+    if len == 0 {
+        0
+    } else {
+        (len.max(11) as u64).saturating_mul(btreemap_entry_bytes::<K, V>())
+    }
+}
+
+#[inline]
+fn btreemap_insert_new_node_delta<K, V>(old_len: usize) -> u64 {
+    btreemap_node_bytes::<K, V>(old_len.saturating_add(1))
+        .saturating_sub(btreemap_node_bytes::<K, V>(old_len))
+}
+
+fn push_vec_bounded<T>(
+    v: &mut Vec<T>,
+    elem: T,
+    elem_bytes: u64,
+    budget: &mut BudgetTracker,
+) -> Result<(), NameCacheError> {
+    let elem_size = std::mem::size_of::<T>() as u64;
+    let old_cap = v.capacity();
+    if v.len() == old_cap && elem_size > 0 {
+        let grow = if old_cap < 4 { 4 - old_cap } else { old_cap };
+        let planned_buf_delta = (grow as u64).saturating_mul(elem_size);
+        budget.ensure_can_add(planned_buf_delta.saturating_add(elem_bytes))?;
+        v.try_reserve_exact(grow)
+            .map_err(|_| NameCacheError::memory_limit(budget.limit))?;
+        let actual_buf_delta = ((v.capacity() - old_cap) as u64).saturating_mul(elem_size);
+        budget.try_add(actual_buf_delta.saturating_add(elem_bytes))?;
+    } else {
+        budget.try_add(elem_bytes)?;
+    }
+    v.push(elem);
+    Ok(())
+}
+
+fn insert_btreemap_btreeset_owned_bounded(
+    map: &mut BTreeMap<String, BTreeSet<String>>,
+    key: String,
+    val: String,
+    budget: &mut BudgetTracker,
+) -> Result<(), NameCacheError> {
+    if let Some(set) = map.get_mut(&key) {
+        if set.contains(&val) {
+            return Ok(());
+        }
+        let delta = btreeset_insert_new_node_delta::<String>(set.len())
+            .saturating_add(string_heap_bytes(&val));
+        budget.try_add(delta)?;
+        set.insert(val);
+        Ok(())
+    } else {
+        let map_delta = btreemap_insert_new_node_delta::<String, BTreeSet<String>>(map.len());
+        let set_delta =
+            btreeset_insert_new_node_delta::<String>(0).saturating_add(string_heap_bytes(&val));
+        let delta = map_delta
+            .saturating_add(string_heap_bytes(&key))
+            .saturating_add(set_delta);
+        budget.try_add(delta)?;
+        let mut set = BTreeSet::new();
+        set.insert(val);
+        map.insert(key, set);
+        Ok(())
+    }
+}
+
+fn insert_btreemap_btreeset_str_bounded(
+    map: &mut BTreeMap<String, BTreeSet<String>>,
+    key: &str,
+    val: &str,
+    budget: &mut BudgetTracker,
+) -> Result<(), NameCacheError> {
+    if let Some(set) = map.get_mut(key) {
+        if set.contains(val) {
+            return Ok(());
+        }
+        let set_node_delta = btreeset_insert_new_node_delta::<String>(set.len());
+        budget.ensure_can_add(set_node_delta.saturating_add(val.len() as u64))?;
+        let owned_val = val.to_owned();
+        let actual_delta = set_node_delta.saturating_add(string_heap_bytes(&owned_val));
+        budget.try_add(actual_delta)?;
+        set.insert(owned_val);
+        Ok(())
+    } else {
+        let map_delta = btreemap_insert_new_node_delta::<String, BTreeSet<String>>(map.len());
+        let set_node_delta = btreeset_insert_new_node_delta::<String>(0);
+        let min_delta = map_delta
+            .saturating_add(set_node_delta)
+            .saturating_add(key.len() as u64)
+            .saturating_add(val.len() as u64);
+        budget.ensure_can_add(min_delta)?;
+        let owned_key = key.to_owned();
+        let owned_val = val.to_owned();
+        let actual_delta = map_delta
+            .saturating_add(set_node_delta)
+            .saturating_add(string_heap_bytes(&owned_key))
+            .saturating_add(string_heap_bytes(&owned_val));
+        budget.try_add(actual_delta)?;
+        let mut set = BTreeSet::new();
+        set.insert(owned_val);
+        map.insert(owned_key, set);
+        Ok(())
+    }
+}
+
+fn insert_btreemap_plain_str_bounded(
+    map: &mut BTreeMap<String, String>,
+    key: &str,
+    val: &str,
+    budget: &mut BudgetTracker,
+) -> Result<(), NameCacheError> {
+    if let Some(existing) = map.get_mut(key) {
+        let old_cap = string_heap_bytes(existing);
+        if (val.len() as u64) > old_cap {
+            budget.ensure_can_add((val.len() as u64) - old_cap)?;
+        }
+        let owned_val = val.to_owned();
+        let new_cap = string_heap_bytes(&owned_val);
+        if new_cap >= old_cap {
+            budget.try_add(new_cap - old_cap)?;
+        } else {
+            budget.sub(old_cap - new_cap);
+        }
+        *existing = owned_val;
+        Ok(())
+    } else {
+        let node_delta = btreemap_insert_new_node_delta::<String, String>(map.len());
+        let min_delta = node_delta
+            .saturating_add(key.len() as u64)
+            .saturating_add(val.len() as u64);
+        budget.ensure_can_add(min_delta)?;
+        let owned_key = key.to_owned();
+        let owned_val = val.to_owned();
+        let actual_delta = node_delta
+            .saturating_add(string_heap_bytes(&owned_key))
+            .saturating_add(string_heap_bytes(&owned_val));
+        budget.try_add(actual_delta)?;
+        map.insert(owned_key, owned_val);
+        Ok(())
+    }
+}
+
+fn insert_by_obf_bounded(
+    by_obf: &mut BTreeMap<String, Vec<usize>>,
+    obf: &str,
+    idx: usize,
+    budget: &mut BudgetTracker,
+) -> Result<(), NameCacheError> {
+    if let Some(indices) = by_obf.get_mut(obf) {
+        push_vec_bounded(indices, idx, 0, budget)
+    } else {
+        let node_delta = btreemap_insert_new_node_delta::<String, Vec<usize>>(by_obf.len());
+        let min_delta = node_delta
+            .saturating_add(obf.len() as u64)
+            .saturating_add(std::mem::size_of::<usize>() as u64);
+        budget.ensure_can_add(min_delta)?;
+        let key = obf.to_owned();
+        let val = vec![idx];
+        let actual_delta = node_delta
+            .saturating_add(string_heap_bytes(&key))
+            .saturating_add(vec_plain_heap_bytes(&val));
+        budget.try_add(actual_delta)?;
+        by_obf.insert(key, val);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PathKey(String);
+
+#[inline]
+fn path_key_heap_bytes(key: &PathKey) -> u64 {
+    string_heap_bytes(&key.0)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PathParts<'a>([&'a str; 3]);
+
+impl<'a> PathParts<'a> {
+    #[inline]
+    fn len(self) -> usize {
+        self.0[0].len() + self.0[1].len() + self.0[2].len()
+    }
+
+    #[inline]
+    fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    fn strip_suffix(mut self, suffix: &str) -> Option<Self> {
+        let mut rem = suffix;
+        let mut idx = 3;
+        while idx > 0 && !rem.is_empty() {
+            idx -= 1;
+            let seg = self.0[idx];
+            if seg.is_empty() {
+                continue;
+            }
+            if seg.len() >= rem.len() {
+                let stripped = seg.strip_suffix(rem)?;
+                self.0[idx] = stripped;
+                return Some(self);
+            }
+            let tail_part = &rem[rem.len() - seg.len()..];
+            if seg != tail_part {
+                return None;
+            }
+            self.0[idx] = "";
+            rem = &rem[..rem.len() - seg.len()];
+        }
+        rem.is_empty().then_some(self)
+    }
+
+    fn strip_source_ext(self) -> Self {
+        let total = self.len();
+        for ext in [
+            ".d.ets", ".d.ts", ".ets", ".tsx", ".ts", ".mjs", ".cjs", ".jsx", ".js", ".json",
+        ] {
+            if total > ext.len()
+                && let Some(stem) = self.strip_suffix(ext)
+            {
+                return stem;
+            }
+        }
+        self
+    }
+
+    fn to_owned_string(self) -> String {
+        let mut out = String::with_capacity(self.len());
+        out.push_str(self.0[0]);
+        out.push_str(self.0[1]);
+        out.push_str(self.0[2]);
+        out
+    }
+}
+
+trait PathLookup {
+    fn path_segments(&self) -> [&str; 3];
+}
+
+impl PathLookup for PathKey {
+    #[inline]
+    fn path_segments(&self) -> [&str; 3] {
+        [self.0.as_str(), "", ""]
+    }
+}
+
+impl PathLookup for PathParts<'_> {
+    #[inline]
+    fn path_segments(&self) -> [&str; 3] {
+        self.0
+    }
+}
+
+fn cmp_path_segments(lhs: [&str; 3], rhs: [&str; 3]) -> std::cmp::Ordering {
+    let mut li = 0usize;
+    let mut loff = 0usize;
+    let mut ri = 0usize;
+    let mut roff = 0usize;
+
+    loop {
+        while li < 3 && loff >= lhs[li].len() {
+            li += 1;
+            loff = 0;
+        }
+        while ri < 3 && roff >= rhs[ri].len() {
+            ri += 1;
+            roff = 0;
+        }
+        if li >= 3 || ri >= 3 {
+            return (li < 3).cmp(&(ri < 3));
+        }
+        let lrem = &lhs[li].as_bytes()[loff..];
+        let rrem = &rhs[ri].as_bytes()[roff..];
+        let step = lrem.len().min(rrem.len());
+        let ord = lrem[..step].cmp(&rrem[..step]);
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+        loff += step;
+        roff += step;
+    }
+}
+
+impl PartialEq for PathParts<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && cmp_path_segments(self.0, other.0) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for PathParts<'_> {}
+
+impl PartialEq for dyn PathLookup + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        cmp_path_segments(self.path_segments(), other.path_segments()) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for dyn PathLookup + '_ {}
+
+impl PartialOrd for dyn PathLookup + '_ {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn PathLookup + '_ {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        cmp_path_segments(self.path_segments(), other.path_segments())
+    }
+}
+
+impl std::borrow::Borrow<str> for PathKey {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl std::borrow::Borrow<String> for PathKey {
+    #[inline]
+    fn borrow(&self) -> &String {
+        &self.0
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn PathLookup + 'a> for PathKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn PathLookup + 'a) {
+        self
+    }
+}
+
+fn insert_path_parts_non_colliding_bounded(
+    index: &mut BTreeMap<PathKey, Option<usize>>,
+    parts: PathParts<'_>,
+    file_idx: usize,
+    budget: &mut BudgetTracker,
+) -> Result<(), NameCacheError> {
+    match index.get_mut(&parts as &dyn PathLookup) {
+        None => {
+            let node_delta = btreemap_insert_new_node_delta::<PathKey, Option<usize>>(index.len());
+            let min_delta = node_delta.saturating_add(parts.len() as u64);
+            budget.ensure_can_add(min_delta)?;
+            let key = parts.to_owned_string();
+            let actual_delta = node_delta.saturating_add(string_heap_bytes(&key));
+            budget.try_add(actual_delta)?;
+            index.insert(PathKey(key), Some(file_idx));
+        }
+        Some(Some(existing)) if *existing == file_idx => {}
+        Some(slot) => {
+            *slot = None;
+        }
+    }
+    Ok(())
+}
+
+fn compare_scoped_items(a: &[ScopedCacheItem], b: &[ScopedCacheItem]) -> std::cmp::Ordering {
+    for (lhs, rhs) in a.iter().zip(b.iter()) {
+        let ord = (&lhs.scopes, &lhs.orig, &lhs.obf, &lhs.lines).cmp(&(
+            &rhs.scopes,
+            &rhs.orig,
+            &rhs.obf,
+            &rhs.lines,
+        ));
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn compare_file_entries_tiebreak(a: &FileCacheEntry, b: &FileCacheEntry) -> std::cmp::Ordering {
+    compare_scoped_items(&a.identifiers, &b.identifiers)
+        .then_with(|| compare_scoped_items(&a.member_methods, &b.member_methods))
+}
+
+struct StreamParseState {
+    cache: NameCache,
+    budget: BudgetTracker,
+    abort_err: Option<NameCacheError>,
+}
+
+impl StreamParseState {
+    fn abort<T, E: de::Error>(&mut self, err: NameCacheError) -> Result<T, E> {
+        self.abort_err = Some(err);
+        Err(E::custom("nameCache parse aborted"))
+    }
+}
+
+enum RootKey {
+    CompileSdkVersion,
+    EntryPackageInfo,
+    PropertyCache,
+    FileNameCache,
+    Other(String),
+}
+
+struct RootKeySeed<'a> {
+    state: &'a mut StreamParseState,
+}
+
+impl<'de> DeserializeSeed<'de> for RootKeySeed<'_> {
+    type Value = RootKey;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RootKeySeed<'_> {
+    type Value = RootKey;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a top-level nameCache JSON key")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        match v {
+            "compileSdkVersion" => Ok(RootKey::CompileSdkVersion),
+            "entryPackageInfo" => Ok(RootKey::EntryPackageInfo),
+            "PropertyCache" => Ok(RootKey::PropertyCache),
+            "FileNameCache" => Ok(RootKey::FileNameCache),
+            _ => {
+                if let Err(err) = self.state.budget.ensure_transient_token(v.len() as u64) {
+                    return self.state.abort(err);
+                }
+                Ok(RootKey::Other(v.to_owned()))
+            }
+        }
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        match v.as_str() {
+            "compileSdkVersion" => Ok(RootKey::CompileSdkVersion),
+            "entryPackageInfo" => Ok(RootKey::EntryPackageInfo),
+            "PropertyCache" => Ok(RootKey::PropertyCache),
+            "FileNameCache" => Ok(RootKey::FileNameCache),
+            _ => {
+                if let Err(err) = self
+                    .state
+                    .budget
+                    .ensure_transient_token(string_heap_bytes(&v))
+                {
+                    return self.state.abort(err);
+                }
+                Ok(RootKey::Other(v))
+            }
+        }
+    }
+}
+
+enum FileFieldKey {
+    ObfName,
+    IdentifierCache,
+    MemberMethodCache,
+    Other(String),
+}
+
+struct FileFieldKeySeed<'a> {
+    state: &'a mut StreamParseState,
+}
+
+impl<'de> DeserializeSeed<'de> for FileFieldKeySeed<'_> {
+    type Value = FileFieldKey;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for FileFieldKeySeed<'_> {
+    type Value = FileFieldKey;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a file entry field name")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        match v {
+            "obfName" => Ok(FileFieldKey::ObfName),
+            "IdentifierCache" => Ok(FileFieldKey::IdentifierCache),
+            "MemberMethodCache" => Ok(FileFieldKey::MemberMethodCache),
+            _ => {
+                if let Err(err) = self.state.budget.ensure_transient_token(v.len() as u64) {
+                    return self.state.abort(err);
+                }
+                Ok(FileFieldKey::Other(v.to_owned()))
+            }
+        }
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        match v.as_str() {
+            "obfName" => Ok(FileFieldKey::ObfName),
+            "IdentifierCache" => Ok(FileFieldKey::IdentifierCache),
+            "MemberMethodCache" => Ok(FileFieldKey::MemberMethodCache),
+            _ => {
+                if let Err(err) = self
+                    .state
+                    .budget
+                    .ensure_transient_token(string_heap_bytes(&v))
+                {
+                    return self.state.abort(err);
+                }
+                Ok(FileFieldKey::Other(v))
+            }
+        }
+    }
+}
+
+struct MapKeySeed<'a> {
+    state: &'a mut StreamParseState,
+}
+
+impl<'de> DeserializeSeed<'de> for MapKeySeed<'_> {
+    type Value = String;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for MapKeySeed<'_> {
+    type Value = String;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string map key")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        if let Err(err) = self.state.budget.ensure_transient_token(v.len() as u64) {
+            return self.state.abort(err);
+        }
+        Ok(v.to_owned())
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        if let Err(err) = self
+            .state
+            .budget
+            .ensure_transient_token(string_heap_bytes(&v))
+        {
+            return self.state.abort(err);
+        }
+        Ok(v)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NullableContext<'a> {
+    CompileSdkVersion,
+    EntryPackageInfo,
+    ObfName(&'a str),
+}
+
+impl NullableContext<'_> {
+    fn error_message(self) -> String {
+        match self {
+            Self::CompileSdkVersion => "compileSdkVersion must be a string or null".to_owned(),
+            Self::EntryPackageInfo => "entryPackageInfo must be a string or null".to_owned(),
+            Self::ObfName(raw_orig_path) => {
+                format!("obfName in {raw_orig_path:?} must be a string or null")
+            }
+        }
+    }
+}
+
+struct NullableStringSeed<'a> {
+    ctx: NullableContext<'a>,
+    state: &'a mut StreamParseState,
+}
+
+impl NullableStringSeed<'_> {
+    fn reject<E: de::Error>(self) -> Result<Option<String>, E> {
+        let msg = self.ctx.error_message();
+        self.state.abort(NameCacheError::new(msg))
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for NullableStringSeed<'_> {
+    type Value = Option<String>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NullableStringSeed<'_> {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string or null")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        if let Err(err) = self.state.budget.ensure_transient_token(v.len() as u64) {
+            return self.state.abort(err);
+        }
+        Ok(Some(v.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        if let Err(err) = self
+            .state
+            .budget
+            .ensure_transient_token(string_heap_bytes(&v))
+        {
+            return self.state.abort(err);
+        }
+        Ok(Some(v))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_i128<E: de::Error>(self, _: i128) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_u128<E: de::Error>(self, _: u128) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+        self.reject()
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+        self.reject()
+    }
+}
+
+struct StringValueSeed<'a> {
+    section: &'static str,
+    key: &'a str,
+    state: &'a mut StreamParseState,
+}
+
+impl StringValueSeed<'_> {
+    fn reject<E: de::Error>(self) -> Result<String, E> {
+        let msg = format!(
+            "{} entry {:?} must have a string value",
+            self.section, self.key
+        );
+        self.state.abort(NameCacheError::new(msg))
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for StringValueSeed<'_> {
+    type Value = String;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for StringValueSeed<'_> {
+    type Value = String;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string value")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        if let Err(err) = self.state.budget.ensure_transient_token(v.len() as u64) {
+            return self.state.abort(err);
+        }
+        Ok(v.to_owned())
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        if let Err(err) = self
+            .state
+            .budget
+            .ensure_transient_token(string_heap_bytes(&v))
+        {
+            return self.state.abort(err);
+        }
+        Ok(v)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_i128<E: de::Error>(self, _: i128) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_u128<E: de::Error>(self, _: u128) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+        self.reject()
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+        self.reject()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CandidateSectionKind {
+    PropertyCache,
+    FileNameCache,
+}
+
+impl CandidateSectionKind {
+    const fn section_name(self) -> &'static str {
+        match self {
+            Self::PropertyCache => "PropertyCache",
+            Self::FileNameCache => "FileNameCache",
+        }
+    }
+}
+
+struct CandidateMapSeed<'a> {
+    kind: CandidateSectionKind,
+    state: &'a mut StreamParseState,
+}
+
+impl CandidateMapSeed<'_> {
+    fn reject<E: de::Error>(self) -> Result<(), E> {
+        let msg = format!(
+            "{} must be a JSON object of string values",
+            self.kind.section_name()
+        );
+        self.state.abort(NameCacheError::new(msg))
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for CandidateMapSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for CandidateMapSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object of string values")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let section = self.kind.section_name();
+        match self.kind {
+            CandidateSectionKind::PropertyCache => {
+                if !self.state.cache.prop_candidates.is_empty() {
+                    let prev = btreemap_heap_bytes(
+                        &self.state.cache.prop_candidates,
+                        string_heap_bytes,
+                        string_btreeset_heap_bytes,
+                    );
+                    self.state.budget.sub(prev);
+                    self.state.cache.prop_candidates.clear();
+                }
+                while let Some(orig) = map.next_key_seed(MapKeySeed {
+                    state: &mut *self.state,
+                })? {
+                    let obf = map.next_value_seed(StringValueSeed {
+                        section,
+                        key: &orig,
+                        state: &mut *self.state,
+                    })?;
+                    if !orig.is_empty()
+                        && !obf.is_empty()
+                        && let Err(err) = insert_btreemap_btreeset_owned_bounded(
+                            &mut self.state.cache.prop_candidates,
+                            obf,
+                            orig,
+                            &mut self.state.budget,
+                        )
+                    {
+                        return self.state.abort(err);
+                    }
+                }
+            }
+            CandidateSectionKind::FileNameCache => {
+                if !self.state.cache.file_seg_candidates.is_empty() {
+                    let prev = btreemap_heap_bytes(
+                        &self.state.cache.file_seg_candidates,
+                        string_heap_bytes,
+                        string_btreeset_heap_bytes,
+                    );
+                    self.state.budget.sub(prev);
+                    self.state.cache.file_seg_candidates.clear();
+                }
+                while let Some(orig) = map.next_key_seed(MapKeySeed {
+                    state: &mut *self.state,
+                })? {
+                    let obf = map.next_value_seed(StringValueSeed {
+                        section,
+                        key: &orig,
+                        state: &mut *self.state,
+                    })?;
+                    let orig_norm = normalize_rel_path_cow(&orig);
+                    let obf_norm = normalize_rel_path_cow(&obf);
+                    let orig_stem = strip_source_ext(&orig_norm);
+                    let obf_stem = strip_source_ext(&obf_norm);
+                    if !orig_stem.is_empty()
+                        && !obf_stem.is_empty()
+                        && let Err(err) = insert_btreemap_btreeset_str_bounded(
+                            &mut self.state.cache.file_seg_candidates,
+                            obf_stem,
+                            orig_stem,
+                            &mut self.state.budget,
+                        )
+                    {
+                        return self.state.abort(err);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_i128<E: de::Error>(self, _: i128) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_u128<E: de::Error>(self, _: u128) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_string<E: de::Error>(self, _: String) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+        self.reject()
+    }
+}
+
+struct ScopedPairsSeed<'a> {
+    section: &'static str,
+    state: &'a mut StreamParseState,
+}
+
+impl ScopedPairsSeed<'_> {
+    fn reject<E: de::Error>(self) -> Result<(BTreeMap<String, String>, u64), E> {
+        let msg = format!("{} must be a JSON object of string values", self.section);
+        self.state.abort(NameCacheError::new(msg))
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for ScopedPairsSeed<'_> {
+    type Value = (BTreeMap<String, String>, u64);
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ScopedPairsSeed<'_> {
+    type Value = (BTreeMap<String, String>, u64);
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object of string values")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut pairs: BTreeMap<String, String> = BTreeMap::new();
+        let mut pairs_charged = 0u64;
+
+        while let Some(raw_key) = map.next_key_seed(MapKeySeed {
+            state: &mut *self.state,
+        })? {
+            let obf = map.next_value_seed(StringValueSeed {
+                section: self.section,
+                key: &raw_key,
+                state: &mut *self.state,
+            })?;
+            if obf.is_empty() {
+                let old_nodes = btreemap_node_bytes::<String, String>(pairs.len());
+                if let Some((removed_k, removed_v)) = pairs.remove_entry(&raw_key) {
+                    let new_nodes = btreemap_node_bytes::<String, String>(pairs.len());
+                    let released = (old_nodes - new_nodes)
+                        .saturating_add(string_heap_bytes(&removed_k))
+                        .saturating_add(string_heap_bytes(&removed_v));
+                    pairs_charged = pairs_charged.saturating_sub(released);
+                    self.state.budget.sub(released);
+                }
+                continue;
+            }
+            if !is_valid_scoped_key(&raw_key) {
+                continue;
+            }
+
+            if let Some(existing_obf) = pairs.get_mut(&raw_key) {
+                let old_cap = string_heap_bytes(existing_obf);
+                let new_cap = string_heap_bytes(&obf);
+                if new_cap >= old_cap {
+                    let diff = new_cap - old_cap;
+                    if let Err(err) = self.state.budget.try_add(diff) {
+                        self.state.budget.sub(pairs_charged);
+                        return self.state.abort(err);
+                    }
+                    pairs_charged = pairs_charged.saturating_add(diff);
+                } else {
+                    let diff = old_cap - new_cap;
+                    pairs_charged = pairs_charged.saturating_sub(diff);
+                    self.state.budget.sub(diff);
+                }
+                *existing_obf = obf;
+            } else {
+                let node_delta = btreemap_insert_new_node_delta::<String, String>(pairs.len());
+                let delta = node_delta
+                    .saturating_add(string_heap_bytes(&raw_key))
+                    .saturating_add(string_heap_bytes(&obf));
+                if let Err(err) = self.state.budget.try_add(delta) {
+                    self.state.budget.sub(pairs_charged);
+                    return self.state.abort(err);
+                }
+                pairs_charged = pairs_charged.saturating_add(delta);
+                pairs.insert(raw_key, obf);
+            }
+        }
+
+        Ok((pairs, pairs_charged))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_i128<E: de::Error>(self, _: i128) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_u128<E: de::Error>(self, _: u128) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_string<E: de::Error>(self, _: String) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+        self.reject()
+    }
+}
+
+struct UnknownFileFieldSeed<'a> {
+    raw_orig_path: &'a str,
+    field: &'a str,
+    state: &'a mut StreamParseState,
+}
+
+impl UnknownFileFieldSeed<'_> {
+    fn reject<E: de::Error>(self) -> Result<(), E> {
+        let msg = format!(
+            "invalid field {:?} in file entry {:?}",
+            self.field, self.raw_orig_path
+        );
+        self.state.abort(NameCacheError::new(msg))
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for UnknownFileFieldSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for UnknownFileFieldSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string or null metadata field")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        if let Err(err) = self.state.budget.ensure_transient_token(v.len() as u64) {
+            return self.state.abort(err);
+        }
+        Ok(())
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        if let Err(err) = self
+            .state
+            .budget
+            .ensure_transient_token(string_heap_bytes(&v))
+        {
+            return self.state.abort(err);
+        }
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_i128<E: de::Error>(self, _: i128) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_u128<E: de::Error>(self, _: u128) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+        self.reject()
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+        self.reject()
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+        self.reject()
+    }
+}
+
+struct TopEntrySeed<'a> {
+    top_key: &'a str,
+    state: &'a mut StreamParseState,
+}
+
+impl TopEntrySeed<'_> {
+    fn reject_non_object<E: de::Error>(self) -> Result<(), E> {
+        let msg = format!("unexpected non-object top-level entry {:?}", self.top_key);
+        self.state.abort(NameCacheError::new(msg))
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for TopEntrySeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for TopEntrySeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a file entry object, string, or null")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        if let Err(err) = self.state.budget.ensure_transient_token(v.len() as u64) {
+            return self.state.abort(err);
+        }
+        Ok(())
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        if let Err(err) = self
+            .state
+            .budget
+            .ensure_transient_token(string_heap_bytes(&v))
+        {
+            return self.state.abort(err);
+        }
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(())
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        self.reject_non_object()
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        self.reject_non_object()
+    }
+
+    fn visit_i128<E: de::Error>(self, _: i128) -> Result<Self::Value, E> {
+        self.reject_non_object()
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        self.reject_non_object()
+    }
+
+    fn visit_u128<E: de::Error>(self, _: u128) -> Result<Self::Value, E> {
+        self.reject_non_object()
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        self.reject_non_object()
+    }
+
+    fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+        self.reject_non_object()
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+        self.reject_non_object()
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let orig_cow = normalize_rel_path_cow(self.top_key);
+        if orig_cow.is_empty() {
+            return self
+                .state
+                .abort(NameCacheError::new("file entry path must not be empty"));
+        }
+        if let Err(err) = self.state.budget.ensure_can_add(orig_cow.len() as u64) {
+            return self.state.abort(err);
+        }
+        let orig_path = orig_cow.into_owned();
+        let orig_path_bytes = string_heap_bytes(&orig_path);
+        if let Err(err) = self.state.budget.try_add(orig_path_bytes) {
+            return self.state.abort(err);
+        }
+
+        let mut entry = FileCacheEntry {
+            orig_path,
+            ..FileCacheEntry::default()
+        };
+
+        while let Some(field_key) = map.next_key_seed(FileFieldKeySeed {
+            state: &mut *self.state,
+        })? {
+            match field_key {
+                FileFieldKey::ObfName => {
+                    let prev_obf_bytes = opt_string_heap_bytes(&entry.obf_name);
+                    self.state.budget.sub(prev_obf_bytes);
+                    entry.obf_name = None;
+
+                    let maybe_s = map.next_value_seed(NullableStringSeed {
+                        ctx: NullableContext::ObfName(self.top_key),
+                        state: &mut *self.state,
+                    })?;
+                    if let Some(s) = maybe_s {
+                        let norm_cow = normalize_rel_path_cow(&s);
+                        if !norm_cow.is_empty() {
+                            if matches!(norm_cow, std::borrow::Cow::Borrowed(b) if b.len() == s.len())
+                            {
+                                if let Err(err) = self.state.budget.try_add(string_heap_bytes(&s)) {
+                                    return self.state.abort(err);
+                                }
+                                entry.obf_name = Some(s);
+                            } else {
+                                if let Err(err) =
+                                    self.state.budget.ensure_can_add(norm_cow.len() as u64)
+                                {
+                                    return self.state.abort(err);
+                                }
+                                let norm = norm_cow.into_owned();
+                                drop(s);
+                                if let Err(err) =
+                                    self.state.budget.try_add(string_heap_bytes(&norm))
+                                {
+                                    return self.state.abort(err);
+                                }
+                                entry.obf_name = Some(norm);
+                            }
+                        }
+                    }
+                }
+                FileFieldKey::IdentifierCache => {
+                    if !entry.identifiers.is_empty() {
+                        let old_bytes =
+                            vec_heap_bytes(&entry.identifiers, scoped_cache_item_heap_bytes)
+                                .saturating_add(btreemap_heap_bytes(
+                                    &entry.ident_by_obf,
+                                    string_heap_bytes,
+                                    vec_plain_heap_bytes,
+                                ))
+                                .saturating_add(btreemap_heap_bytes(
+                                    &entry.top_ident_origs_by_obf,
+                                    string_heap_bytes,
+                                    string_btreeset_heap_bytes,
+                                ));
+                        self.state.budget.sub(old_bytes);
+                        entry.identifiers = Vec::new();
+                        entry.ident_by_obf.clear();
+                        entry.top_ident_origs_by_obf.clear();
+                    }
+                    let (pairs, pairs_charged) = map.next_value_seed(ScopedPairsSeed {
+                        section: "IdentifierCache",
+                        state: &mut *self.state,
+                    })?;
+                    if let Err(err) = populate_scoped_items_bounded(
+                        pairs,
+                        pairs_charged,
+                        &mut entry.identifiers,
+                        &mut entry.ident_by_obf,
+                        Some(&mut entry.top_ident_origs_by_obf),
+                        &mut self.state.budget,
+                    ) {
+                        return self.state.abort(err);
+                    }
+                }
+                FileFieldKey::MemberMethodCache => {
+                    if !entry.member_methods.is_empty() {
+                        let old_bytes =
+                            vec_heap_bytes(&entry.member_methods, scoped_cache_item_heap_bytes)
+                                .saturating_add(btreemap_heap_bytes(
+                                    &entry.method_by_obf,
+                                    string_heap_bytes,
+                                    vec_plain_heap_bytes,
+                                ));
+                        self.state.budget.sub(old_bytes);
+                        entry.member_methods = Vec::new();
+                        entry.method_by_obf.clear();
+                    }
+                    let (pairs, pairs_charged) = map.next_value_seed(ScopedPairsSeed {
+                        section: "MemberMethodCache",
+                        state: &mut *self.state,
+                    })?;
+                    if let Err(err) = populate_scoped_items_bounded(
+                        pairs,
+                        pairs_charged,
+                        &mut entry.member_methods,
+                        &mut entry.method_by_obf,
+                        None,
+                        &mut self.state.budget,
+                    ) {
+                        return self.state.abort(err);
+                    }
+                }
+                FileFieldKey::Other(field) => {
+                    map.next_value_seed(UnknownFileFieldSeed {
+                        raw_orig_path: self.top_key,
+                        field: &field,
+                        state: &mut *self.state,
+                    })?;
+                }
+            }
+        }
+
+        // `entry`'s internal heap bytes are already charged in `self.state.budget`;
+        // charge only the outer `Vec<FileCacheEntry>` slot growth here.
+        if let Err(err) = push_vec_bounded(
+            &mut self.state.cache.files,
+            entry,
+            0,
+            &mut self.state.budget,
+        ) {
+            return self.state.abort(err);
+        }
+        Ok(())
+    }
+}
+
+struct RootVisitor<'a> {
+    state: &'a mut StreamParseState,
+}
+
+impl RootVisitor<'_> {
+    fn reject_non_object<E: de::Error>(self) -> Result<(), E> {
+        self.state.abort(NameCacheError::new(
+            "nameCache.json root must be a JSON object",
+        ))
+    }
+}
+
+impl<'de> Visitor<'de> for RootVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a nameCache.json root object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while let Some(root_key) = map.next_key_seed(RootKeySeed {
+            state: &mut *self.state,
+        })? {
+            match root_key {
+                RootKey::CompileSdkVersion => {
+                    let prev = opt_string_heap_bytes(&self.state.cache.compile_sdk_version);
+                    self.state.budget.sub(prev);
+                    self.state.cache.compile_sdk_version = None;
+
+                    let val = map.next_value_seed(NullableStringSeed {
+                        ctx: NullableContext::CompileSdkVersion,
+                        state: &mut *self.state,
+                    })?;
+                    if let Some(s) = val {
+                        if let Err(err) = self.state.budget.try_add(string_heap_bytes(&s)) {
+                            return self.state.abort(err);
+                        }
+                        self.state.cache.compile_sdk_version = Some(s);
+                    }
+                }
+                RootKey::EntryPackageInfo => {
+                    let prev = opt_string_heap_bytes(&self.state.cache.entry_package_info)
+                        .saturating_add(opt_string_heap_bytes(&self.state.cache.entry_pkg_prefix));
+                    self.state.budget.sub(prev);
+                    self.state.cache.entry_package_info = None;
+                    self.state.cache.entry_pkg_prefix = None;
+
+                    let val = map.next_value_seed(NullableStringSeed {
+                        ctx: NullableContext::EntryPackageInfo,
+                        state: &mut *self.state,
+                    })?;
+                    if let Some(s) = val {
+                        let s_bytes = string_heap_bytes(&s);
+                        if let Err(err) = self.state.budget.try_add(s_bytes) {
+                            return self.state.abort(err);
+                        }
+                        let raw_pkg = s.split('|').next().unwrap_or("");
+                        if raw_pkg.contains('\\')
+                            && let Err(err) = self
+                                .state
+                                .budget
+                                .ensure_transient_token(raw_pkg.len() as u64)
+                        {
+                            return self.state.abort(err);
+                        }
+                        let pkg_cow = normalize_rel_path_cow(raw_pkg);
+                        let pkg = if pkg_cow.is_empty() {
+                            None
+                        } else {
+                            if let Err(err) = self.state.budget.ensure_can_add(pkg_cow.len() as u64)
+                            {
+                                return self.state.abort(err);
+                            }
+                            let owned_pkg = pkg_cow.into_owned();
+                            if let Err(err) =
+                                self.state.budget.try_add(string_heap_bytes(&owned_pkg))
+                            {
+                                return self.state.abort(err);
+                            }
+                            Some(owned_pkg)
+                        };
+                        self.state.cache.entry_pkg_prefix = pkg;
+                        self.state.cache.entry_package_info = Some(s);
+                    }
+                }
+                RootKey::PropertyCache => {
+                    map.next_value_seed(CandidateMapSeed {
+                        kind: CandidateSectionKind::PropertyCache,
+                        state: &mut *self.state,
+                    })?;
+                }
+                RootKey::FileNameCache => {
+                    map.next_value_seed(CandidateMapSeed {
+                        kind: CandidateSectionKind::FileNameCache,
+                        state: &mut *self.state,
+                    })?;
+                }
+                RootKey::Other(top_key) => {
+                    map.next_value_seed(TopEntrySeed {
+                        top_key: &top_key,
+                        state: &mut *self.state,
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.reject_non_object()
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.reject_non_object()
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        self.reject_non_object()
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        self.reject_non_object()
+    }
+
+    fn visit_i128<E: de::Error>(self, _: i128) -> Result<Self::Value, E> {
+        self.reject_non_object()
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        self.reject_non_object()
+    }
+
+    fn visit_u128<E: de::Error>(self, _: u128) -> Result<Self::Value, E> {
+        self.reject_non_object()
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        self.reject_non_object()
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        self.reject_non_object()
+    }
+
+    fn visit_string<E: de::Error>(self, _: String) -> Result<Self::Value, E> {
+        self.reject_non_object()
+    }
+
+    fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<Self::Value, E> {
+        self.reject_non_object()
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+        self.reject_non_object()
+    }
+}
+
+fn populate_scoped_items_bounded(
+    mut pairs: BTreeMap<String, String>,
+    mut remaining_pairs_charged: u64,
     items: &mut Vec<ScopedCacheItem>,
     by_obf: &mut BTreeMap<String, Vec<usize>>,
     mut top_origs: Option<&mut BTreeMap<String, BTreeSet<String>>>,
-) {
-    for (raw_key, obf) in pairs {
+    budget: &mut BudgetTracker,
+) -> Result<(), NameCacheError> {
+    let mut cur_node_bytes = btreemap_node_bytes::<String, String>(pairs.len());
+
+    while let Some((raw_key, obf)) = pairs.pop_first() {
+        let next_node_bytes = btreemap_node_bytes::<String, String>(pairs.len());
+        let node_released = cur_node_bytes - next_node_bytes;
+        cur_node_bytes = next_node_bytes;
+        remaining_pairs_charged = remaining_pairs_charged.saturating_sub(node_released);
+        budget.sub(node_released);
+
+        let raw_key_bytes = string_heap_bytes(&raw_key);
+        let obf_bytes = string_heap_bytes(&obf);
+        let pair_str_bytes = raw_key_bytes.saturating_add(obf_bytes);
+
         if obf.is_empty() {
+            remaining_pairs_charged = remaining_pairs_charged.saturating_sub(pair_str_bytes);
+            budget.sub(pair_str_bytes);
             continue;
         }
-        let Some((scopes, orig, lines)) = parse_scoped_key(&raw_key) else {
-            continue;
+
+        // Preflight and allocate `scopes` + `orig` while `raw_key` and `obf`
+        // remain charged in `budget`.
+        let parsed = match parse_scoped_key_bounded(&raw_key, budget) {
+            Ok(Some(parsed)) => parsed,
+            Ok(None) => {
+                remaining_pairs_charged = remaining_pairs_charged.saturating_sub(pair_str_bytes);
+                budget.sub(pair_str_bytes);
+                continue;
+            }
+            Err(err) => {
+                budget.sub(remaining_pairs_charged);
+                return Err(err);
+            }
         };
+
+        drop(raw_key);
+        remaining_pairs_charged = remaining_pairs_charged.saturating_sub(pair_str_bytes);
+        budget.sub(raw_key_bytes);
+
+        let (scopes, orig, lines) = parsed;
         let idx = items.len();
         if scopes.is_empty()
             && let Some(top_map) = top_origs.as_deref_mut()
+            && let Err(err) =
+                insert_btreemap_btreeset_str_bounded(top_map, obf.as_str(), orig.as_str(), budget)
         {
-            top_map.entry(obf.clone()).or_default().insert(orig.clone());
+            let item_charged = vec_heap_bytes(&scopes, string_heap_bytes)
+                .saturating_add(string_heap_bytes(&orig))
+                .saturating_add(obf_bytes);
+            budget.sub(remaining_pairs_charged.saturating_add(item_charged));
+            return Err(err);
         }
-        by_obf.entry(obf.clone()).or_default().push(idx);
-        items.push(ScopedCacheItem {
+        if let Err(err) = insert_by_obf_bounded(by_obf, obf.as_str(), idx, budget) {
+            let item_charged = vec_heap_bytes(&scopes, string_heap_bytes)
+                .saturating_add(string_heap_bytes(&orig))
+                .saturating_add(obf_bytes);
+            budget.sub(remaining_pairs_charged.saturating_add(item_charged));
+            return Err(err);
+        }
+        let item = ScopedCacheItem {
             scopes,
             orig,
             obf,
             lines,
-        });
+        };
+        let item_charged = scoped_cache_item_heap_bytes(&item);
+        if let Err(err) = push_vec_bounded(items, item, 0, budget) {
+            budget.sub(remaining_pairs_charged.saturating_add(item_charged));
+            return Err(err);
+        }
     }
+
+    if remaining_pairs_charged > 0 {
+        budget.sub(remaining_pairs_charged);
+    }
+    Ok(())
 }
 
 type ParsedScopedKey = (Vec<String>, String, Option<(u32, u32)>);
 
-fn parse_scoped_key(raw_key: &str) -> Option<ParsedScopedKey> {
+fn is_valid_scoped_key(raw_key: &str) -> bool {
+    let (scoped_part, _) = split_trailing_line_range(raw_key);
+    let trimmed = scoped_part.strip_prefix('#').unwrap_or(scoped_part);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let raw_leaf = trimmed.rsplit('#').next().unwrap_or("");
+    let orig = strip_arkguard_dup_suffix(raw_leaf);
+    !is_skipped_orig_ident(orig)
+}
+
+fn parse_scoped_key_bounded(
+    raw_key: &str,
+    budget: &mut BudgetTracker,
+) -> Result<Option<ParsedScopedKey>, NameCacheError> {
     let (scoped_part, lines) = split_trailing_line_range(raw_key);
     let trimmed = scoped_part.strip_prefix('#').unwrap_or(scoped_part);
     if trimmed.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let raw_segs: Vec<&str> = trimmed.split('#').collect();
-    let raw_leaf = raw_segs.last().copied().unwrap_or("");
-    let orig = strip_arkguard_dup_suffix(raw_leaf);
-    if is_skipped_orig_ident(orig) {
-        return None;
+    let (scopes_prefix, raw_leaf) = match trimmed.rsplit_once('#') {
+        Some((prefix, leaf)) => (Some(prefix), leaf),
+        None => (None, trimmed),
+    };
+    let orig_str = strip_arkguard_dup_suffix(raw_leaf);
+    if is_skipped_orig_ident(orig_str) {
+        return Ok(None);
     }
-    let scopes: Vec<String> = raw_segs[..raw_segs.len().saturating_sub(1)]
-        .iter()
-        .copied()
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect();
-    Some((scopes, orig.to_string(), lines))
+
+    let mut scope_count = 0usize;
+    let mut scope_str_bytes = 0u64;
+    if let Some(prefix) = scopes_prefix {
+        for seg in prefix.split('#') {
+            if !seg.is_empty() {
+                scope_count += 1;
+                scope_str_bytes = scope_str_bytes.saturating_add(seg.len() as u64);
+            }
+        }
+    }
+
+    let scopes_vec_bytes =
+        (scope_count as u64).saturating_mul(std::mem::size_of::<String>() as u64);
+    let pre_charge = scopes_vec_bytes
+        .saturating_add(scope_str_bytes)
+        .saturating_add(orig_str.len() as u64);
+    budget.ensure_can_add(pre_charge)?;
+
+    let mut scopes = Vec::new();
+    if scope_count > 0 {
+        scopes
+            .try_reserve_exact(scope_count)
+            .map_err(|_| NameCacheError::memory_limit(budget.limit))?;
+        if let Some(prefix) = scopes_prefix {
+            for seg in prefix.split('#') {
+                if !seg.is_empty() {
+                    scopes.push(String::from(seg));
+                }
+            }
+        }
+    }
+    let orig = String::from(orig_str);
+    let actual_charge =
+        vec_heap_bytes(&scopes, string_heap_bytes).saturating_add(string_heap_bytes(&orig));
+    budget.try_add(actual_charge)?;
+
+    Ok(Some((scopes, orig, lines)))
 }
 
 fn split_trailing_line_range(raw: &str) -> (&str, Option<(u32, u32)>) {
@@ -697,13 +2446,8 @@ fn is_reserved_prop_name(s: &str) -> bool {
     )
 }
 
-fn normalize_rel_path(raw: &str) -> String {
-    let replaced = if raw.contains('\\') {
-        raw.replace('\\', "/")
-    } else {
-        raw.to_string()
-    };
-    let mut s = replaced.trim();
+fn strip_leading_rel_slashes(mut s: &str) -> &str {
+    s = s.trim();
     loop {
         if let Some(rest) = s.strip_prefix("./") {
             s = rest;
@@ -713,7 +2457,25 @@ fn normalize_rel_path(raw: &str) -> String {
             break;
         }
     }
-    s.to_string()
+    s
+}
+
+fn normalize_rel_path_cow(raw: &str) -> std::borrow::Cow<'_, str> {
+    if raw.contains('\\') {
+        let replaced = raw.replace('\\', "/");
+        let stripped = strip_leading_rel_slashes(&replaced);
+        if stripped.len() == replaced.len() {
+            std::borrow::Cow::Owned(replaced)
+        } else {
+            std::borrow::Cow::Owned(stripped.to_owned())
+        }
+    } else {
+        std::borrow::Cow::Borrowed(strip_leading_rel_slashes(raw))
+    }
+}
+
+fn normalize_rel_path(raw: &str) -> String {
+    normalize_rel_path_cow(raw).into_owned()
 }
 
 fn strip_source_ext(path: &str) -> &str {
@@ -756,77 +2518,122 @@ fn extract_module_prefix(path: &str) -> Option<&str> {
     None
 }
 
-fn expand_path_variants(raw_path: &str, entry_pkg: Option<&str>) -> Vec<String> {
-    let p = normalize_rel_path(raw_path);
-    if p.is_empty() {
-        return Vec::new();
+#[inline]
+fn has_dir_prefix(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn for_each_path_variant_parts<'a, E>(
+    norm_path: &'a str,
+    entry_pkg: Option<&'a str>,
+    mut visit: impl FnMut(PathParts<'a>) -> Result<(), E>,
+) -> Result<(), E> {
+    if norm_path.is_empty() {
+        return Ok(());
     }
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut push_pair = |cand: String| {
+    let mut seen = [PathParts(["", "", ""]); 16];
+    let mut seen_len = 0usize;
+    let mut push_pair = |cand: PathParts<'a>| -> Result<(), E> {
         if cand.is_empty() {
-            return;
+            return Ok(());
         }
-        let no_ext = strip_source_ext(&cand).to_string();
-        if seen.insert(cand.clone()) {
-            out.push(cand);
+        let no_ext = cand.strip_source_ext();
+        if !seen[..seen_len].contains(&cand) {
+            if let Some(slot) = seen.get_mut(seen_len) {
+                *slot = cand;
+                seen_len += 1;
+            }
+            visit(cand)?;
         }
-        if !no_ext.is_empty() && seen.insert(no_ext.clone()) {
-            out.push(no_ext);
+        if !no_ext.is_empty() && !seen[..seen_len].contains(&no_ext) {
+            if let Some(slot) = seen.get_mut(seen_len) {
+                *slot = no_ext;
+                seen_len += 1;
+            }
+            visit(no_ext)?;
         }
+        Ok(())
     };
 
-    push_pair(p.clone());
+    push_pair(PathParts([norm_path, "", ""]))?;
 
-    if let Some((mod_name, rest)) = p.split_once("/src/main/")
+    if let Some((mod_name, rest)) = norm_path.split_once("/src/main/")
         && !mod_name.is_empty()
         && !mod_name.contains('/')
     {
-        push_pair(format!("{mod_name}/{rest}"));
-    } else if let Some((mod_name, rest)) = p.split_once('/')
+        push_pair(PathParts([mod_name, "/", rest]))?;
+    } else if let Some((mod_name, rest)) = norm_path.split_once('/')
         && !mod_name.is_empty()
         && mod_name != "src"
         && mod_name != "ets"
         && rest.starts_with("ets/")
     {
-        push_pair(format!("{mod_name}/src/main/{rest}"));
+        push_pair(PathParts([mod_name, "/src/main/", rest]))?;
     }
 
     if let Some(pkg) = entry_pkg.filter(|s| !s.is_empty()) {
-        if let Some(after_sm) = p.strip_prefix("src/main/") {
-            push_pair(format!("{pkg}/{p}"));
-            push_pair(format!("{pkg}/{after_sm}"));
-        } else if p.starts_with("ets/") {
-            push_pair(format!("{pkg}/{p}"));
-            push_pair(format!("{pkg}/src/main/{p}"));
-        } else if !p.starts_with(&format!("{pkg}/"))
-            && !p.contains("/src/main/")
-            && !p.contains("/ets/")
-            && !p.starts_with("oh_modules/")
-            && !p.starts_with("pkg_modules/")
+        if let Some(after_sm) = norm_path.strip_prefix("src/main/") {
+            push_pair(PathParts([pkg, "/", norm_path]))?;
+            push_pair(PathParts([pkg, "/", after_sm]))?;
+        } else if norm_path.starts_with("ets/") {
+            push_pair(PathParts([pkg, "/", norm_path]))?;
+            push_pair(PathParts([pkg, "/src/main/", norm_path]))?;
+        } else if !has_dir_prefix(norm_path, pkg)
+            && !norm_path.contains("/src/main/")
+            && !norm_path.contains("/ets/")
+            && !norm_path.starts_with("oh_modules/")
+            && !norm_path.starts_with("pkg_modules/")
         {
-            push_pair(format!("{pkg}/src/main/ets/{p}"));
-            push_pair(format!("{pkg}/ets/{p}"));
+            push_pair(PathParts([pkg, "/src/main/ets/", norm_path]))?;
+            push_pair(PathParts([pkg, "/ets/", norm_path]))?;
         }
     }
 
-    if let Some((mod_prefix, after_sme)) = p.split_once("/src/main/ets/") {
+    if let Some((mod_prefix, after_sme)) = norm_path.split_once("/src/main/ets/") {
         if !mod_prefix.contains('/') && entry_pkg.is_some_and(|pkg| pkg == mod_prefix) {
-            push_pair(format!("src/main/ets/{after_sme}"));
-            push_pair(format!("ets/{after_sme}"));
+            push_pair(PathParts(["src/main/ets/", after_sme, ""]))?;
+            push_pair(PathParts(["ets/", after_sme, ""]))?;
         }
-    } else if let Some(after_sme) = p.strip_prefix("src/main/ets/") {
-        push_pair(format!("ets/{after_sme}"));
-    } else if let Some(after_ets) = p.strip_prefix("ets/") {
-        push_pair(format!("src/main/ets/{after_ets}"));
-    } else if let Some((mod_prefix, after_ets)) = p.split_once("/ets/")
+    } else if let Some(after_sme) = norm_path.strip_prefix("src/main/ets/") {
+        push_pair(PathParts(["ets/", after_sme, ""]))?;
+    } else if let Some(after_ets) = norm_path.strip_prefix("ets/") {
+        push_pair(PathParts(["src/main/ets/", after_ets, ""]))?;
+    } else if let Some((mod_prefix, after_ets)) = norm_path.split_once("/ets/")
         && !mod_prefix.contains('/')
         && entry_pkg.is_some_and(|pkg| pkg == mod_prefix)
     {
-        push_pair(format!("src/main/ets/{after_ets}"));
-        push_pair(format!("ets/{after_ets}"));
+        push_pair(PathParts(["src/main/ets/", after_ets, ""]))?;
+        push_pair(PathParts(["ets/", after_ets, ""]))?;
     }
 
+    Ok(())
+}
+
+fn expand_path_variants_bounded(
+    raw_path: &str,
+    entry_pkg: Option<&str>,
+    budget: &mut BudgetTracker,
+    mut on_variant: impl FnMut(PathParts<'_>, &mut BudgetTracker) -> Result<(), NameCacheError>,
+) -> Result<(), NameCacheError> {
+    if raw_path.contains('\\') {
+        budget.ensure_transient_token(raw_path.len() as u64)?;
+    }
+    let norm = normalize_rel_path_cow(raw_path);
+    for_each_path_variant_parts(norm.as_ref(), entry_pkg, |parts| on_variant(parts, budget))
+}
+
+fn expand_path_variants(raw_path: &str, entry_pkg: Option<&str>) -> Vec<String> {
+    let norm = normalize_rel_path_cow(raw_path);
+    let mut out = Vec::new();
+    let Ok(()) = for_each_path_variant_parts::<std::convert::Infallible>(
+        norm.as_ref(),
+        entry_pkg,
+        |parts| {
+            out.push(parts.to_owned_string());
+            Ok(())
+        },
+    );
     out
 }
 
@@ -1049,7 +2856,7 @@ impl NameCache {
 
         for src in raw_sources {
             for cand in self.extract_lookup_candidates(src) {
-                if let Some(Some(file_idx)) = self.path_index.get(&cand) {
+                if let Some(Some(file_idx)) = self.path_index.get(cand.as_str()) {
                     return Some(*file_idx);
                 }
             }
@@ -3178,5 +4985,233 @@ fn read_string_value_operand(
             ))
         }
         _ => None,
+    }
+}
+
+#[inline]
+fn string_heap_bytes(s: &String) -> u64 {
+    s.capacity() as u64
+}
+
+#[inline]
+fn opt_string_heap_bytes(s: &Option<String>) -> u64 {
+    s.as_ref().map_or(0, string_heap_bytes)
+}
+
+#[inline]
+fn vec_plain_heap_bytes<T>(v: &Vec<T>) -> u64 {
+    (v.capacity() as u64).saturating_mul(std::mem::size_of::<T>() as u64)
+}
+
+fn vec_heap_bytes<T>(v: &Vec<T>, mut elem_extra: impl FnMut(&T) -> u64) -> u64 {
+    let mut acc = vec_plain_heap_bytes(v);
+    for item in v {
+        acc = acc.saturating_add(elem_extra(item));
+    }
+    acc
+}
+
+fn btreeset_heap_bytes<T>(set: &BTreeSet<T>, mut elem_extra: impl FnMut(&T) -> u64) -> u64 {
+    if set.is_empty() {
+        return 0;
+    }
+    let slot_bytes =
+        (std::mem::size_of::<T>() as u64).saturating_add(std::mem::size_of::<usize>() as u64);
+    let mut acc = (set.len().max(11) as u64).saturating_mul(slot_bytes);
+    for item in set {
+        acc = acc.saturating_add(elem_extra(item));
+    }
+    acc
+}
+
+#[inline]
+fn string_btreeset_heap_bytes(set: &BTreeSet<String>) -> u64 {
+    btreeset_heap_bytes(set, string_heap_bytes)
+}
+
+fn btreemap_heap_bytes<K, V>(
+    map: &BTreeMap<K, V>,
+    mut key_extra: impl FnMut(&K) -> u64,
+    mut val_extra: impl FnMut(&V) -> u64,
+) -> u64 {
+    if map.is_empty() {
+        return 0;
+    }
+    let entry_bytes = (std::mem::size_of::<K>() as u64)
+        .saturating_add(std::mem::size_of::<V>() as u64)
+        .saturating_add(std::mem::size_of::<usize>() as u64);
+    let mut acc = (map.len().max(11) as u64).saturating_mul(entry_bytes);
+    for (k, v) in map {
+        acc = acc
+            .saturating_add(key_extra(k))
+            .saturating_add(val_extra(v));
+    }
+    acc
+}
+
+fn scoped_cache_item_heap_bytes(item: &ScopedCacheItem) -> u64 {
+    let ScopedCacheItem {
+        scopes,
+        orig,
+        obf,
+        lines: _,
+    } = item;
+
+    vec_heap_bytes(scopes, string_heap_bytes)
+        .saturating_add(string_heap_bytes(orig))
+        .saturating_add(string_heap_bytes(obf))
+}
+
+fn file_cache_entry_heap_bytes(entry: &FileCacheEntry) -> u64 {
+    let FileCacheEntry {
+        orig_path,
+        obf_name,
+        identifiers,
+        member_methods,
+        ident_by_obf,
+        method_by_obf,
+        top_ident_origs_by_obf,
+    } = entry;
+
+    string_heap_bytes(orig_path)
+        .saturating_add(opt_string_heap_bytes(obf_name))
+        .saturating_add(vec_heap_bytes(identifiers, scoped_cache_item_heap_bytes))
+        .saturating_add(vec_heap_bytes(member_methods, scoped_cache_item_heap_bytes))
+        .saturating_add(btreemap_heap_bytes(
+            ident_by_obf,
+            string_heap_bytes,
+            vec_plain_heap_bytes,
+        ))
+        .saturating_add(btreemap_heap_bytes(
+            method_by_obf,
+            string_heap_bytes,
+            vec_plain_heap_bytes,
+        ))
+        .saturating_add(btreemap_heap_bytes(
+            top_ident_origs_by_obf,
+            string_heap_bytes,
+            string_btreeset_heap_bytes,
+        ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use super::NameCache;
+
+    fn build_synthetic_name_cache_json(count: usize) -> String {
+        let mut json = String::new();
+        json.push_str(
+            r#"{"compileSdkVersion":"5.0.0.71","entryPackageInfo":"entry|1.0.0","PropertyCache":{"#,
+        );
+        for i in 0..count {
+            if i > 0 {
+                json.push(',');
+            }
+            let _ = write!(json, r#""secretProperty_{i}":"p{i}""#);
+        }
+        json.push_str(r#"},"FileNameCache":{"#);
+        for i in 0..count {
+            if i > 0 {
+                json.push(',');
+            }
+            let _ = write!(json, r#""OriginalSegment_{i}.ets":"s{i}.ets""#);
+        }
+        json.push('}');
+        for i in 0..count {
+            let _ = write!(
+                json,
+                r##","entry/src/main/ets/Service_{i}.ets":{{"obfName":"entry/src/main/ets/f{i}.ets","IdentifierCache":{{"#topLevelHelper_{i}":"h{i}","#Service_{i}#fetchToken_{i}#localPayload_{i}:10:42":"l{i}"}},"MemberMethodCache":{{"#Service_{i}#fetchToken_{i}:10:42":"m{i}"}}}}"##
+            );
+        }
+        json.push('}');
+        json
+    }
+
+    #[test]
+    fn approx_heap_bytes_is_zero_when_empty_and_accounts_for_metadata() {
+        assert_eq!(NameCache::default().approx_heap_bytes(), 0);
+
+        let parsed_empty =
+            NameCache::from_json_str_with_max_heap_bytes("{}", 0).expect("empty object fits in 0");
+        assert_eq!(parsed_empty.approx_heap_bytes(), 0);
+
+        let null_meta = NameCache::from_json_str_with_max_heap_bytes(
+            r#"{"compileSdkVersion": null, "entryPackageInfo": null, "extraMeta": null}"#,
+            0,
+        )
+        .expect("null metadata fits in 0 retained heap bytes");
+        assert_eq!(null_meta.approx_heap_bytes(), 0);
+
+        let meta_only = NameCache::from_json_str(
+            r#"{"compileSdkVersion": "5.0.0.71", "entryPackageInfo": "entry|1.0.0"}"#,
+        )
+        .expect("metadata-only nameCache must parse");
+        assert!(meta_only.is_empty());
+        assert!(
+            meta_only.approx_heap_bytes() >= ("5.0.0.71".len() + "entry|1.0.0".len()) as u64,
+            "metadata strings must contribute to approx_heap_bytes"
+        );
+    }
+
+    #[test]
+    fn approx_heap_bytes_grows_monotonically_and_enforces_exact_budget_boundary() {
+        let mut prev = NameCache::default().approx_heap_bytes();
+        assert_eq!(prev, 0);
+
+        for count in [1usize, 2, 5, 12, 24] {
+            let json = build_synthetic_name_cache_json(count);
+            let cache = NameCache::from_json_str(&json).expect("populated nameCache must parse");
+            let cur = cache.approx_heap_bytes();
+            assert!(
+                cur > prev,
+                "expected approx_heap_bytes to grow monotonically at count={count}: {cur} <= {prev}"
+            );
+
+            let at_exact = NameCache::from_json_slice_with_max_heap_bytes(json.as_bytes(), cur)
+                .expect("exact approx_heap_bytes ceiling must succeed");
+            assert_eq!(at_exact, cache);
+            assert_eq!(at_exact.approx_heap_bytes(), cur);
+
+            let under_by_one =
+                NameCache::from_json_slice_with_max_heap_bytes(json.as_bytes(), cur - 1)
+                    .expect_err("1 byte below approx_heap_bytes must fail");
+            assert!(
+                under_by_one.is_memory_limit(),
+                "expected memory-limit error, got: {under_by_one}"
+            );
+
+            prev = cur;
+        }
+    }
+
+    #[test]
+    fn streaming_parser_rejects_trailing_tokens_and_invalid_utf8_with_non_memory_error() {
+        let ok_ws = NameCache::from_json_str_with_max_heap_bytes(" \n\t {} \r\n ", 0)
+            .expect("surrounding whitespace must succeed");
+        assert!(ok_ws.is_empty());
+
+        for trailing in ["{} trailing", "{} {}", "{} 123", "{},"] {
+            let err_s = NameCache::from_json_str_with_max_heap_bytes(trailing, 64 * 1024)
+                .expect_err("trailing non-whitespace token must fail");
+            assert!(!err_s.is_memory_limit());
+            assert!(
+                err_s.message().starts_with("invalid nameCache JSON:"),
+                "unexpected trailing-token error: {}",
+                err_s.message()
+            );
+
+            let err_b =
+                NameCache::from_json_slice_with_max_heap_bytes(trailing.as_bytes(), 64 * 1024)
+                    .expect_err("trailing non-whitespace token slice must fail");
+            assert!(!err_b.is_memory_limit());
+        }
+
+        let bad_utf8 = b"{\"compileSdkVersion\":\"\xff\xfe\"}";
+        let utf8_err = NameCache::from_json_slice_with_max_heap_bytes(bad_utf8, 64 * 1024)
+            .expect_err("invalid UTF-8 slice must fail");
+        assert!(!utf8_err.is_memory_limit());
+        assert!(utf8_err.message().starts_with("invalid nameCache JSON:"));
     }
 }

@@ -8,12 +8,13 @@ use erek_ir::module::{Dialect, Module};
 use rayon::prelude::*;
 
 use super::static_arkts::{
-    StaticSplitPlan, build_static_split_plan, build_static_split_plan_with_fields,
-    decompile_static_single_function, render_static_split_entry,
+    StaticSplitPlan, build_single_static_name_table, build_single_static_name_table_with_classes,
+    build_split_static_name_table, build_static_split_plan, build_static_split_plan_with_fields,
+    decompile_static_single_function_with_names, render_static_split_entry_with_names,
 };
 use super::{
     BatchLimits, DecompileExtension, DecompiledModule, EmitOptions, Emitter, PreparedFunc,
-    consumed_functions_cached, precompute_func_inst_weights, prepare_func_ex,
+    consumed_functions_cached, precompute_func_inst_weights, prepare_func_ex_with_static_names,
     try_decompile_module_with_prebuilt, try_extend_batch_funcs_cached,
 };
 use crate::anchor::AnchorOverflowError;
@@ -25,6 +26,7 @@ use crate::split::{
     SplitPathPolicy, build_dynamic_split_plan_with_consumed, render_dynamic_split_entry,
     try_decompile_module_split_with_prebuilt,
 };
+use crate::static_folds::{StaticGlobalGrouping, StaticNameTable};
 
 // ── 32-Bit-Safe (`u64` Saturating) Heap Footprint Helpers ────────────────────
 
@@ -141,6 +143,1450 @@ impl CachedSplitPlan {
     }
 }
 
+/// Platform-independent, seed-free 128-bit (`(u64, u64)`) deterministic content
+/// hasher (`N20`, zero `DefaultHasher` / `RandomState`).
+struct DeterministicHasher128 {
+    lo: u64,
+    hi: u64,
+}
+
+impl DeterministicHasher128 {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            lo: 0xCBF2_9CE4_8422_2325,
+            hi: 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.lo = (self.lo ^ v).wrapping_mul(0x517C_C1B7_2722_0A95);
+        self.lo ^= self.lo >> 32;
+        let mixed = (v ^ (v >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        self.hi = self
+            .hi
+            .rotate_left(13)
+            .wrapping_add(mixed)
+            .wrapping_mul(0x94D0_49BB_1331_11EB);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(u64::from(v) | 0x0000_0001_0000_0000);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, v: u8) {
+        self.lo = (self.lo ^ u64::from(v)).wrapping_mul(0x0000_0100_0000_01B3);
+        self.hi = (self.hi.rotate_left(7) ^ u64::from(v)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    #[inline]
+    fn write_bool(&mut self, b: bool) {
+        self.write_u8(u8::from(b));
+    }
+
+    #[inline]
+    fn write_opt_u32(&mut self, opt: Option<u32>) {
+        match opt {
+            Some(v) => {
+                self.write_u8(1);
+                self.write_u32(v);
+            }
+            None => self.write_u8(0),
+        }
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        self.write_u64(bytes.len() as u64);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.write_u64(u64::from_le_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.write_u64(u64::from_le_bytes(tail));
+        }
+    }
+
+    #[inline]
+    const fn splitmix64(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+
+    #[inline]
+    const fn finish(self) -> (u64, u64) {
+        let a = Self::splitmix64(self.lo ^ self.hi.rotate_left(17));
+        let b = Self::splitmix64(self.hi ^ self.lo.rotate_left(29));
+        (a, b)
+    }
+}
+
+#[inline]
+fn modifiers_fingerprint_bits(m: erek_ir::Modifiers) -> u32 {
+    use erek_ir::Modifiers;
+    const FLAGS: [(Modifiers, u32); 18] = [
+        (Modifiers::PUBLIC, 1 << 0),
+        (Modifiers::PRIVATE, 1 << 1),
+        (Modifiers::PROTECTED, 1 << 2),
+        (Modifiers::STATIC, 1 << 3),
+        (Modifiers::FINAL, 1 << 4),
+        (Modifiers::ABSTRACT, 1 << 5),
+        (Modifiers::INTERFACE, 1 << 6),
+        (Modifiers::ENUM, 1 << 7),
+        (Modifiers::ANNOTATION, 1 << 8),
+        (Modifiers::READONLY, 1 << 9),
+        (Modifiers::NATIVE, 1 << 10),
+        (Modifiers::CONCURRENT, 1 << 11),
+        (Modifiers::SENDABLE, 1 << 12),
+        (Modifiers::STRICT, 1 << 13),
+        (Modifiers::EXTERNAL, 1 << 14),
+        (Modifiers::SYNTHETIC, 1 << 15),
+        (Modifiers::VARARGS, 1 << 16),
+        (Modifiers::VOLATILE, 1 << 17),
+    ];
+    let mut bits = 0u32;
+    for (flag, mask) in FLAGS {
+        if m.contains(flag) {
+            bits |= mask;
+        }
+    }
+    bits
+}
+
+#[inline]
+const fn dialect_tag(d: Dialect) -> u8 {
+    match d {
+        Dialect::DynamicEcma => 0,
+        Dialect::StaticArkTS => 1,
+    }
+}
+
+#[inline]
+const fn func_kind_tag(k: erek_ir::module::FunctionKind) -> u8 {
+    use erek_ir::module::FunctionKind::*;
+    match k {
+        Function => 0,
+        Constructor => 1,
+        Getter => 2,
+        Setter => 3,
+        Generator => 4,
+        Async => 5,
+        AsyncGenerator => 6,
+        Arrow => 7,
+        AsyncArrow => 8,
+    }
+}
+
+#[inline]
+const fn func_role_tag(r: erek_ir::module::FuncRole) -> u8 {
+    use erek_ir::module::FuncRole::*;
+    match r {
+        Normal => 0,
+        ModuleInit => 1,
+        ClassStaticInit => 2,
+        SyntheticHarness => 3,
+    }
+}
+
+fn write_ty_leaf<'a>(
+    h: &mut DeterministicHasher128,
+    ty: &'a erek_ir::Ty,
+) -> Option<&'a [erek_ir::Ty]> {
+    use erek_ir::{DynPrim, StaticTy, Ty};
+    match ty {
+        Ty::Any => {
+            h.write_u8(0);
+            None
+        }
+        Ty::Never => {
+            h.write_u8(1);
+            None
+        }
+        Ty::Unknown => {
+            h.write_u8(5);
+            None
+        }
+        Ty::DynPrim(p) => {
+            h.write_u8(2);
+            h.write_u8(match p {
+                DynPrim::Undefined => 0,
+                DynPrim::Null => 1,
+                DynPrim::Bool => 2,
+                DynPrim::Number => 3,
+                DynPrim::BigInt => 4,
+                DynPrim::String => 5,
+                DynPrim::Symbol => 6,
+                DynPrim::Object => 7,
+            });
+            None
+        }
+        Ty::Static(st) => {
+            h.write_u8(3);
+            match st {
+                StaticTy::Void => h.write_u8(0),
+                StaticTy::U1 => h.write_u8(1),
+                StaticTy::I8 => h.write_u8(2),
+                StaticTy::U8 => h.write_u8(3),
+                StaticTy::I16 => h.write_u8(4),
+                StaticTy::U16 => h.write_u8(5),
+                StaticTy::I32 => h.write_u8(6),
+                StaticTy::U32 => h.write_u8(7),
+                StaticTy::I64 => h.write_u8(8),
+                StaticTy::U64 => h.write_u8(9),
+                StaticTy::F32 => h.write_u8(10),
+                StaticTy::F64 => h.write_u8(11),
+                StaticTy::Reference(cid) => {
+                    h.write_u8(12);
+                    h.write_u32(cid.raw());
+                }
+            }
+            None
+        }
+        Ty::Union(members) => {
+            h.write_u8(4);
+            h.write_u32(members.len() as u32);
+            Some(members)
+        }
+    }
+}
+
+fn hash_ty_iterative(h: &mut DeterministicHasher128, root: &erek_ir::Ty) {
+    if let Some(members) = write_ty_leaf(h, root) {
+        let mut stack: Vec<&erek_ir::Ty> = members.iter().rev().collect();
+        while let Some(cur) = stack.pop() {
+            if let Some(sub) = write_ty_leaf(h, cur) {
+                for m in sub.iter().rev() {
+                    stack.push(m);
+                }
+            }
+        }
+    }
+}
+
+fn hash_annotations(h: &mut DeterministicHasher128, anns: &[erek_ir::module::Annotation]) {
+    use erek_ir::module::AnnValue;
+    h.write_u32(anns.len() as u32);
+    for ann in anns {
+        h.write_u32(ann.class.raw());
+        h.write_u32(ann.elements.len() as u32);
+        for (sym, av) in &ann.elements {
+            h.write_u32(sym.raw());
+            match av {
+                AnnValue::Const(cid) => {
+                    h.write_u8(0);
+                    h.write_u32(cid.raw());
+                }
+                AnnValue::Class(cid) => {
+                    h.write_u8(1);
+                    h.write_u32(cid.raw());
+                }
+                AnnValue::Field(cid, fid) => {
+                    h.write_u8(2);
+                    h.write_u32(cid.raw());
+                    h.write_u32(fid.raw());
+                }
+                AnnValue::Name(s) => {
+                    h.write_u8(3);
+                    h.write_u32(s.raw());
+                }
+            }
+        }
+    }
+}
+
+fn hash_es_module_decls(
+    h: &mut DeterministicHasher128,
+    imports: &[erek_ir::module::ImportDecl],
+    exports: &[erek_ir::module::ExportDecl],
+    requests: &[erek_ir::module::ModuleRequest],
+) {
+    use erek_ir::module::{ExportDecl, ImportDecl};
+    h.write_u32(imports.len() as u32);
+    for imp in imports {
+        match imp {
+            ImportDecl::Regular {
+                local_name,
+                import_name,
+                module_request,
+            } => {
+                h.write_u8(0);
+                h.write_u32(local_name.raw());
+                h.write_u32(import_name.raw());
+                h.write_u32(module_request.raw());
+            }
+            ImportDecl::Namespace {
+                local_name,
+                module_request,
+            } => {
+                h.write_u8(1);
+                h.write_u32(local_name.raw());
+                h.write_u32(module_request.raw());
+            }
+        }
+    }
+    h.write_u32(exports.len() as u32);
+    for exp in exports {
+        match exp {
+            ExportDecl::Local {
+                local_name,
+                export_name,
+            } => {
+                h.write_u8(0);
+                h.write_u32(local_name.raw());
+                h.write_u32(export_name.raw());
+            }
+            ExportDecl::Indirect {
+                export_name,
+                import_name,
+                module_request,
+            } => {
+                h.write_u8(1);
+                h.write_u32(export_name.raw());
+                h.write_u32(import_name.raw());
+                h.write_u32(module_request.raw());
+            }
+            ExportDecl::Star { module_request } => {
+                h.write_u8(2);
+                h.write_u32(module_request.raw());
+            }
+        }
+    }
+    h.write_u32(requests.len() as u32);
+    for req in requests {
+        h.write_u32(req.specifier.raw());
+        h.write_bool(req.lazy);
+    }
+}
+
+fn hash_env_base(h: &mut DeterministicHasher128, env: erek_ir::EnvBase) {
+    match env {
+        erek_ir::EnvBase::Current => h.write_u8(0),
+        erek_ir::EnvBase::Value(v) => {
+            h.write_u8(1);
+            h.write_u32(v.raw());
+        }
+    }
+}
+
+fn hash_prop_key(h: &mut DeterministicHasher128, key: &erek_ir::op::PropKey) {
+    match key {
+        erek_ir::op::PropKey::Name(s) => {
+            h.write_u8(0);
+            h.write_u32(s.raw());
+        }
+        erek_ir::op::PropKey::Index(v) => {
+            h.write_u8(1);
+            h.write_u32(v.raw());
+        }
+        erek_ir::op::PropKey::Dynamic(v) => {
+            h.write_u8(2);
+            h.write_u32(v.raw());
+        }
+    }
+}
+
+fn hash_super_key(h: &mut DeterministicHasher128, key: &erek_ir::op::SuperKey) {
+    match key {
+        erek_ir::op::SuperKey::Name(s) => {
+            h.write_u8(0);
+            h.write_u32(s.raw());
+        }
+        erek_ir::op::SuperKey::Dynamic(v) => {
+            h.write_u8(1);
+            h.write_u32(v.raw());
+        }
+    }
+}
+
+fn hash_define_class_data(h: &mut DeterministicHasher128, cls: &erek_ir::op::DefineClassData) {
+    let erek_ir::op::DefineClassData {
+        ctor,
+        heritage,
+        members,
+        member_attrs,
+        count,
+    } = cls;
+    h.write_u32(ctor.raw());
+    h.write_opt_u32(heritage.map(|v| v.raw()));
+    h.write_u32(members.raw());
+    h.write_u32(u32::from(*count));
+    h.write_u32(member_attrs.len() as u32);
+    for erek_ir::op::MemberAttrs { is_static, kind } in member_attrs {
+        h.write_bool(*is_static);
+        h.write_u8(func_kind_tag(*kind));
+    }
+}
+
+/// Exhaustively hash every variant and every payload field of [`erek_ir::Op`]
+/// without `..` field elision or `_ =>` wildcards (`Astra-B3`).
+fn hash_op_exhaustive(h: &mut DeterministicHasher128, op: &erek_ir::Op) {
+    use erek_ir::Op;
+    match op {
+        Op::BinaryOp { op: bop, lhs, rhs } => {
+            h.write_u8(1);
+            h.write_u8(*bop as u8);
+            h.write_u32(lhs.raw());
+            h.write_u32(rhs.raw());
+        }
+        Op::UnaryOp { op: uop, operand } => {
+            h.write_u8(2);
+            h.write_u8(*uop as u8);
+            h.write_u32(operand.raw());
+        }
+        Op::Compare { op: cop, lhs, rhs } => {
+            h.write_u8(3);
+            h.write_u8(*cop as u8);
+            h.write_u32(lhs.raw());
+            h.write_u32(rhs.raw());
+        }
+        Op::Mov { src } => {
+            h.write_u8(4);
+            h.write_u32(src.raw());
+        }
+        Op::LoadConst(cid) => {
+            h.write_u8(5);
+            h.write_u32(cid.raw());
+        }
+        Op::AllocObject { shape } => {
+            h.write_u8(6);
+            h.write_u32(shape.raw());
+        }
+        Op::AllocArray { shape } => {
+            h.write_u8(7);
+            h.write_opt_u32(shape.map(|c| c.raw()));
+        }
+        Op::AllocRegExp { pattern, flags } => {
+            h.write_u8(8);
+            h.write_u32(pattern.raw());
+            h.write_u32(*flags);
+        }
+        Op::AllocClosure { func } => {
+            h.write_u8(9);
+            h.write_u32(func.raw());
+        }
+        Op::LoadProp { object, name } => {
+            h.write_u8(10);
+            h.write_u32(object.raw());
+            h.write_u32(name.raw());
+        }
+        Op::StoreProp {
+            object,
+            name,
+            value,
+        } => {
+            h.write_u8(11);
+            h.write_u32(object.raw());
+            h.write_u32(name.raw());
+            h.write_u32(value.raw());
+        }
+        Op::LoadPropIdx { object, index } => {
+            h.write_u8(12);
+            h.write_u32(object.raw());
+            h.write_u32(index.raw());
+        }
+        Op::StorePropIdx {
+            object,
+            index,
+            value,
+        } => {
+            h.write_u8(13);
+            h.write_u32(object.raw());
+            h.write_u32(index.raw());
+            h.write_u32(value.raw());
+        }
+        Op::LoadPropDyn { object, key } => {
+            h.write_u8(14);
+            h.write_u32(object.raw());
+            h.write_u32(key.raw());
+        }
+        Op::StorePropDyn { object, key, value } => {
+            h.write_u8(15);
+            h.write_u32(object.raw());
+            h.write_u32(key.raw());
+            h.write_u32(value.raw());
+        }
+        Op::StoreOwnPropName {
+            object,
+            name,
+            value,
+            kind,
+        } => {
+            h.write_u8(16);
+            h.write_u32(object.raw());
+            h.write_u32(name.raw());
+            h.write_u32(value.raw());
+            h.write_u8(*kind as u8);
+        }
+        Op::StoreOwnPropDyn {
+            object,
+            key,
+            value,
+            kind,
+        } => {
+            h.write_u8(17);
+            h.write_u32(object.raw());
+            h.write_u32(key.raw());
+            h.write_u32(value.raw());
+            h.write_u8(*kind as u8);
+        }
+        Op::StoreOwnPropIdx {
+            object,
+            index,
+            value,
+            kind,
+        } => {
+            h.write_u8(18);
+            h.write_u32(object.raw());
+            h.write_u32(index.raw());
+            h.write_u32(value.raw());
+            h.write_u8(*kind as u8);
+        }
+        Op::DefineMethod {
+            object,
+            name,
+            func,
+            length,
+        } => {
+            h.write_u8(19);
+            h.write_u32(object.raw());
+            h.write_u32(name.raw());
+            h.write_u32(func.raw());
+            h.write_u32(u32::from(*length));
+        }
+        Op::DeleteProp { object, key } => {
+            h.write_u8(20);
+            h.write_u32(object.raw());
+            h.write_u32(key.raw());
+        }
+        Op::TestProp { object, key } => {
+            h.write_u8(21);
+            h.write_u32(object.raw());
+            hash_prop_key(h, key);
+        }
+        Op::CopyDataProps { dst, src } => {
+            h.write_u8(22);
+            h.write_u32(dst.raw());
+            h.write_u32(src.raw());
+        }
+        Op::SetObjectWithProto { proto, obj } => {
+            h.write_u8(23);
+            h.write_u32(proto.raw());
+            h.write_u32(obj.raw());
+        }
+        Op::ArraySpread { dst, index, src } => {
+            h.write_u8(24);
+            h.write_u32(dst.raw());
+            h.write_u32(index.raw());
+            h.write_u32(src.raw());
+        }
+        Op::CreateObjectWithExcludedKeys { obj, keys } => {
+            h.write_u8(25);
+            h.write_u32(obj.raw());
+            h.write_u32(keys.len() as u32);
+            for &k in keys {
+                h.write_u32(k.raw());
+            }
+        }
+        Op::DefineGetterSetterByValue {
+            obj,
+            key,
+            getter,
+            setter,
+            set_name,
+        } => {
+            h.write_u8(26);
+            h.write_u32(obj.raw());
+            h.write_u32(key.raw());
+            h.write_u32(getter.raw());
+            h.write_u32(setter.raw());
+            h.write_u32(set_name.raw());
+        }
+        Op::GetTemplateObject { literal } => {
+            h.write_u8(27);
+            h.write_u32(literal.raw());
+        }
+        Op::CreateIterResultObj { value, done } => {
+            h.write_u8(28);
+            h.write_u32(value.raw());
+            h.write_u32(done.raw());
+        }
+        Op::GetIterator { obj } => {
+            h.write_u8(29);
+            h.write_u32(obj.raw());
+        }
+        Op::GetAsyncIterator { obj } => {
+            h.write_u8(30);
+            h.write_u32(obj.raw());
+        }
+        Op::IteratorNext { iterator } => {
+            h.write_u8(31);
+            h.write_u32(iterator.raw());
+        }
+        Op::IteratorReturn { iterator } => {
+            h.write_u8(32);
+            h.write_u32(iterator.raw());
+        }
+        Op::IteratorThrow { iterator } => {
+            h.write_u8(33);
+            h.write_u32(iterator.raw());
+        }
+        Op::GetPropIterator { obj } => {
+            h.write_u8(34);
+            h.write_u32(obj.raw());
+        }
+        Op::NextPropName { iterator } => {
+            h.write_u8(35);
+            h.write_u32(iterator.raw());
+        }
+        Op::NewLexEnv {
+            parent,
+            num_vars,
+            kind,
+        } => {
+            h.write_u8(36);
+            hash_env_base(h, *parent);
+            h.write_u32(u32::from(*num_vars));
+            h.write_u8(*kind as u8);
+        }
+        Op::NewLexEnvWithName {
+            parent,
+            num_vars,
+            scope_names,
+        } => {
+            h.write_u8(37);
+            hash_env_base(h, *parent);
+            h.write_u32(u32::from(*num_vars));
+            h.write_u32(scope_names.raw());
+        }
+        Op::PopLexEnv => h.write_u8(38),
+        Op::GetEnv { env, level } => {
+            h.write_u8(39);
+            hash_env_base(h, *env);
+            h.write_u32(u32::from(*level));
+        }
+        Op::GetLexVar {
+            env,
+            level,
+            slot,
+            kind,
+        } => {
+            h.write_u8(40);
+            hash_env_base(h, *env);
+            h.write_u32((u32::from(*level) << 16) | u32::from(*slot));
+            h.write_u8(*kind as u8);
+        }
+        Op::PutLexVar {
+            env,
+            level,
+            slot,
+            value,
+            kind,
+        } => {
+            h.write_u8(41);
+            hash_env_base(h, *env);
+            h.write_u32((u32::from(*level) << 16) | u32::from(*slot));
+            h.write_u32(value.raw());
+            h.write_u8(*kind as u8);
+        }
+        Op::TryGetGlobal { name, default } => {
+            h.write_u8(42);
+            h.write_u32(name.raw());
+            h.write_opt_u32(default.map(|v| v.raw()));
+        }
+        Op::StoreGlobal { name, value } => {
+            h.write_u8(43);
+            h.write_u32(name.raw());
+            h.write_u32(value.raw());
+        }
+        Op::StoreGlobalRecord {
+            name,
+            value,
+            is_const,
+        } => {
+            h.write_u8(44);
+            h.write_u32(name.raw());
+            h.write_u32(value.raw());
+            h.write_bool(*is_const);
+        }
+        Op::TryStoreGlobal { name, value } => {
+            h.write_u8(45);
+            h.write_u32(name.raw());
+            h.write_u32(value.raw());
+        }
+        Op::LoadModuleVar { index, kind } => {
+            h.write_u8(46);
+            h.write_u32(*index);
+            h.write_u8(*kind as u8);
+        }
+        Op::StoreModuleVar { index, value } => {
+            h.write_u8(47);
+            h.write_u32(*index);
+            h.write_u32(value.raw());
+        }
+        Op::GetModuleNamespace { index } => {
+            h.write_u8(48);
+            h.write_u32(*index);
+        }
+        Op::DynamicImport { specifier } => {
+            h.write_u8(49);
+            h.write_u32(specifier.raw());
+        }
+        Op::RequireModule { specifier } => {
+            h.write_u8(50);
+            h.write_u32(specifier.raw());
+        }
+        Op::Call {
+            callee,
+            this,
+            args,
+            kind,
+        } => {
+            h.write_u8(51);
+            h.write_u8(*kind as u8);
+            h.write_u32(callee.raw());
+            h.write_opt_u32(this.map(|v| v.raw()));
+            h.write_u32(args.len() as u32);
+            for &arg in args {
+                h.write_u32(arg.raw());
+            }
+        }
+        Op::DefineFunc {
+            body,
+            env,
+            captures,
+            length,
+        } => {
+            h.write_u8(52);
+            h.write_u32(body.raw());
+            hash_env_base(h, *env);
+            h.write_u32(u32::from(*length));
+            h.write_u32(captures.len() as u32);
+            for erek_ir::op::Capture { name, value } in captures {
+                h.write_u32(name.raw());
+                h.write_u32(value.raw());
+            }
+        }
+        Op::DefineClass(cls) => {
+            h.write_u8(53);
+            hash_define_class_data(h, cls);
+        }
+        Op::DefineSendableClass(cls) => {
+            h.write_u8(54);
+            hash_define_class_data(h, cls);
+        }
+        Op::LoadPrivate { level, slot, obj } => {
+            h.write_u8(55);
+            h.write_u32((u32::from(*level) << 16) | u32::from(*slot));
+            h.write_u32(obj.raw());
+        }
+        Op::StorePrivate {
+            level,
+            slot,
+            obj,
+            value,
+        } => {
+            h.write_u8(56);
+            h.write_u32((u32::from(*level) << 16) | u32::from(*slot));
+            h.write_u32(obj.raw());
+            h.write_u32(value.raw());
+        }
+        Op::DefinePrivate {
+            level,
+            slot,
+            obj,
+            value,
+        } => {
+            h.write_u8(57);
+            h.write_u32((u32::from(*level) << 16) | u32::from(*slot));
+            h.write_u32(obj.raw());
+            h.write_u32(value.raw());
+        }
+        Op::TestPrivate { level, slot, obj } => {
+            h.write_u8(58);
+            h.write_u32((u32::from(*level) << 16) | u32::from(*slot));
+            h.write_u32(obj.raw());
+        }
+        Op::CreatePrivateNames { count, names } => {
+            h.write_u8(59);
+            h.write_u32(u32::from(*count));
+            h.write_u32(names.raw());
+        }
+        Op::Throw { value } => {
+            h.write_u8(60);
+            h.write_u32(value.raw());
+        }
+        Op::ThrowIfSuperNotCalled { value, kind } => {
+            h.write_u8(61);
+            h.write_u32(value.raw());
+            h.write_u8(*kind as u8);
+        }
+        Op::ThrowUndefinedIfHole { name, value } => {
+            h.write_u8(62);
+            h.write_u32(name.raw());
+            h.write_u32(value.raw());
+        }
+        Op::ThrowUndefinedIfHoleWithName { name, value } => {
+            h.write_u8(63);
+            h.write_u32(name.raw());
+            h.write_u32(value.raw());
+        }
+        Op::ThrowNotExists => h.write_u8(64),
+        Op::ThrowPatternNonCoercible => h.write_u8(65),
+        Op::ThrowDeleteSuperProperty => h.write_u8(66),
+        Op::ThrowConstAssignment { name } => {
+            h.write_u8(67);
+            h.write_u32(name.raw());
+        }
+        Op::ThrowIfNotObject { value } => {
+            h.write_u8(68);
+            h.write_u32(value.raw());
+        }
+        Op::CreateGenerator { func } => {
+            h.write_u8(69);
+            h.write_u32(func.raw());
+        }
+        Op::CreateAsyncGenerator { func } => {
+            h.write_u8(70);
+            h.write_u32(func.raw());
+        }
+        Op::SetGeneratorState { genobj, state } => {
+            h.write_u8(71);
+            h.write_u32(genobj.raw());
+            h.write_u8(*state);
+        }
+        Op::SuspendGenerator { genobj, value } => {
+            h.write_u8(72);
+            h.write_u32(genobj.raw());
+            h.write_u32(value.raw());
+        }
+        Op::ResumeGenerator { genobj } => {
+            h.write_u8(73);
+            h.write_u32(genobj.raw());
+        }
+        Op::GetResumeMode { genobj } => {
+            h.write_u8(74);
+            h.write_u32(genobj.raw());
+        }
+        Op::Await { value } => {
+            h.write_u8(75);
+            h.write_u32(value.raw());
+        }
+        Op::AwaitUncaught { funcobj, value } => {
+            h.write_u8(76);
+            h.write_u32(funcobj.raw());
+            h.write_u32(value.raw());
+        }
+        Op::AsyncFunctionEnter => h.write_u8(77),
+        Op::AsyncResolve { funcobj, value } => {
+            h.write_u8(78);
+            h.write_u32(funcobj.raw());
+            h.write_u32(value.raw());
+        }
+        Op::AsyncReject { funcobj, value } => {
+            h.write_u8(79);
+            h.write_u32(funcobj.raw());
+            h.write_u32(value.raw());
+        }
+        Op::AsyncGeneratorResolve {
+            genobj,
+            value,
+            done,
+        } => {
+            h.write_u8(80);
+            h.write_u32(genobj.raw());
+            h.write_u32(value.raw());
+            h.write_u32(done.raw());
+        }
+        Op::AsyncGeneratorReject { genobj, value } => {
+            h.write_u8(81);
+            h.write_u32(genobj.raw());
+            h.write_u32(value.raw());
+        }
+        Op::NotifyConcurrentResult { value } => {
+            h.write_u8(82);
+            h.write_u32(value.raw());
+        }
+        Op::LoadSymbol => h.write_u8(83),
+        Op::LoadNewTarget => h.write_u8(84),
+        Op::LoadGlobalObject => h.write_u8(85),
+        Op::LoadFunction => h.write_u8(86),
+        Op::GetUnmappedArgs => h.write_u8(87),
+        Op::CopyRestArgs { start_index } => {
+            h.write_u8(88);
+            h.write_u32(u32::from(*start_index));
+        }
+        Op::LoadSuper { key, this_value } => {
+            h.write_u8(89);
+            hash_super_key(h, key);
+            h.write_u32(this_value.raw());
+        }
+        Op::StoreSuper {
+            key,
+            this_value,
+            value,
+        } => {
+            h.write_u8(90);
+            hash_super_key(h, key);
+            h.write_u32(this_value.raw());
+            h.write_u32(value.raw());
+        }
+        Op::StaticUnary { op: uop, ty, src } => {
+            h.write_u8(91);
+            h.write_u8(*uop as u8);
+            h.write_u8(*ty as u8);
+            h.write_u32(src.raw());
+        }
+        Op::StaticBinary {
+            op: bop,
+            ty,
+            lhs,
+            rhs,
+        } => {
+            h.write_u8(92);
+            h.write_u8(*bop as u8);
+            h.write_u8(*ty as u8);
+            h.write_u32(lhs.raw());
+            h.write_u32(rhs.raw());
+        }
+        Op::StaticCompare {
+            op: cop,
+            ty,
+            lhs,
+            rhs,
+        } => {
+            h.write_u8(93);
+            h.write_u8(*cop as u8);
+            h.write_u8(*ty as u8);
+            h.write_u32(lhs.raw());
+            h.write_u32(rhs.raw());
+        }
+        Op::StaticCast { from, to, src } => {
+            h.write_u8(94);
+            h.write_u8(*from as u8);
+            h.write_u8(*to as u8);
+            h.write_u32(src.raw());
+        }
+        Op::CheckCast {
+            val,
+            target,
+            non_null,
+        } => {
+            h.write_u8(95);
+            h.write_u32(val.raw());
+            h.write_u32(target.raw());
+            h.write_bool(*non_null);
+        }
+        Op::StaticInstanceOf { val, target } => {
+            h.write_u8(96);
+            h.write_u32(val.raw());
+            h.write_u32(target.raw());
+        }
+        Op::LoadType { class } => {
+            h.write_u8(97);
+            h.write_u32(class.raw());
+        }
+        Op::NewObject { class } => {
+            h.write_u8(98);
+            h.write_u32(class.raw());
+        }
+        Op::NewArray { array_class, len } => {
+            h.write_u8(99);
+            h.write_u32(array_class.raw());
+            h.write_u32(len.raw());
+        }
+        Op::ArrayLen { arr } => {
+            h.write_u8(100);
+            h.write_u32(arr.raw());
+        }
+        Op::LoadField { obj, class, field } => {
+            h.write_u8(101);
+            h.write_u32(obj.raw());
+            h.write_u32(class.raw());
+            h.write_u32(field.raw());
+        }
+        Op::StoreField {
+            obj,
+            class,
+            field,
+            val,
+        } => {
+            h.write_u8(102);
+            h.write_u32(obj.raw());
+            h.write_u32(class.raw());
+            h.write_u32(field.raw());
+            h.write_u32(val.raw());
+        }
+        Op::LoadStaticField { class, field } => {
+            h.write_u8(103);
+            h.write_u32(class.raw());
+            h.write_u32(field.raw());
+        }
+        Op::StoreStaticField { class, field, val } => {
+            h.write_u8(104);
+            h.write_u32(class.raw());
+            h.write_u32(field.raw());
+            h.write_u32(val.raw());
+        }
+        Op::LoadElem { arr, idx, elem_ty } => {
+            h.write_u8(105);
+            h.write_u32(arr.raw());
+            h.write_u32(idx.raw());
+            h.write_u8(*elem_ty as u8);
+        }
+        Op::StoreElem {
+            arr,
+            idx,
+            val,
+            elem_ty,
+        } => {
+            h.write_u8(106);
+            h.write_u32(arr.raw());
+            h.write_u32(idx.raw());
+            h.write_u32(val.raw());
+            h.write_u8(*elem_ty as u8);
+        }
+        Op::CallStatic { callee, args } => {
+            h.write_u8(107);
+            h.write_u32(callee.raw());
+            h.write_u32(args.len() as u32);
+            for &arg in args {
+                h.write_u32(arg.raw());
+            }
+        }
+        Op::CallVirt {
+            callee,
+            receiver,
+            args,
+        } => {
+            h.write_u8(108);
+            h.write_u32(callee.raw());
+            h.write_u32(receiver.raw());
+            h.write_u32(args.len() as u32);
+            for &arg in args {
+                h.write_u32(arg.raw());
+            }
+        }
+        Op::EtsLoadByName { obj, field } => {
+            h.write_u8(109);
+            h.write_u32(obj.raw());
+            h.write_u32(field.raw());
+        }
+        Op::EtsStoreByName { obj, field, val } => {
+            h.write_u8(110);
+            h.write_u32(obj.raw());
+            h.write_u32(field.raw());
+            h.write_u32(val.raw());
+        }
+        Op::EtsCallByName {
+            receiver,
+            method,
+            args,
+        } => {
+            h.write_u8(111);
+            h.write_u32(receiver.raw());
+            h.write_u32(method.raw());
+            h.write_u32(args.len() as u32);
+            for &arg in args {
+                h.write_u32(arg.raw());
+            }
+        }
+        Op::EtsNullCheck { val } => {
+            h.write_u8(112);
+            h.write_u32(val.raw());
+        }
+        Op::EtsEquals { strict, lhs, rhs } => {
+            h.write_u8(113);
+            h.write_bool(*strict);
+            h.write_u32(lhs.raw());
+            h.write_u32(rhs.raw());
+        }
+        Op::EtsTypeOf { val } => {
+            h.write_u8(114);
+            h.write_u32(val.raw());
+        }
+        Op::EtsIsTrue { val } => {
+            h.write_u8(115);
+            h.write_u32(val.raw());
+        }
+        Op::EtsNullValue => h.write_u8(116),
+        Op::EtsIsNullValue { val } => {
+            h.write_u8(117);
+            h.write_u32(val.raw());
+        }
+        Op::EtsAsyncOp { kind, arg } => {
+            h.write_u8(118);
+            h.write_u8(*kind as u8);
+            h.write_opt_u32(arg.map(|v| v.raw()));
+        }
+        Op::Branch { dest } => {
+            h.write_u8(119);
+            h.write_u32(dest.raw());
+        }
+        Op::CondBranch {
+            cond,
+            true_dest,
+            false_dest,
+        } => {
+            h.write_u8(120);
+            h.write_u32(cond.raw());
+            h.write_u32(true_dest.raw());
+            h.write_u32(false_dest.raw());
+        }
+        Op::Switch(sw) => {
+            h.write_u8(121);
+            let erek_ir::op::SwitchData {
+                discriminant,
+                cases,
+                default_dest,
+            } = sw.as_ref();
+            h.write_u32(discriminant.raw());
+            h.write_u32(default_dest.raw());
+            h.write_u32(cases.len() as u32);
+            for erek_ir::op::SwitchCase { value, target } in cases {
+                h.write_u32(value.raw());
+                h.write_u32(target.raw());
+            }
+        }
+        Op::Return { value } => {
+            h.write_u8(122);
+            h.write_opt_u32(value.map(|v| v.raw()));
+        }
+        Op::Phi { entries } => {
+            h.write_u8(123);
+            h.write_u32(entries.len() as u32);
+            for erek_ir::PhiInput { edge, value } in entries {
+                h.write_u32(edge.from.raw());
+                h.write_u8(edge.kind as u8);
+                h.write_u32(value.raw());
+            }
+        }
+        Op::Unreachable => h.write_u8(124),
+        Op::Debugger => h.write_u8(125),
+    }
+}
+
+fn compute_module_content_digest(module: &Module) -> (u64, u64) {
+    use erek_ir::consts::ConstView;
+    use erek_ir::function::ValueDef;
+    use erek_ir::id::{ConstId, Sym};
+    use erek_ir::module::{ClassRole, ModuleRecordKind, SourceLang};
+
+    let mut h = DeterministicHasher128::new();
+    h.write_u8(dialect_tag(module.dialect));
+
+    // 1. SymbolTable UTF-8 arena + sparse lossy MUTF-8 bytes (`O(|sym|)`).
+    h.write_u32(module.sym.len() as u32);
+    for i in 0..module.sym.len() {
+        let s = module.sym.resolve(Sym::new(i as u32)).unwrap_or("");
+        h.write_bytes(s.as_bytes());
+    }
+    for sym in module.sym.lossy_syms() {
+        h.write_u32(sym.raw());
+        if let Some(raw) = module.sym.raw_mutf8(sym) {
+            h.write_bytes(raw);
+        }
+    }
+
+    // 2. ConstPool immediate views (`O(|consts|)`).
+    h.write_u32(module.consts.len() as u32);
+    for i in 0..module.consts.len() {
+        match module.consts.get(ConstId::new(i as u32)) {
+            None => h.write_u8(0),
+            Some(ConstView::Undefined) => h.write_u8(1),
+            Some(ConstView::Hole) => h.write_u8(2),
+            Some(ConstView::Null) => h.write_u8(3),
+            Some(ConstView::AccessorPlaceholder) => h.write_u8(4),
+            Some(ConstView::Bool(b)) => {
+                h.write_u8(5);
+                h.write_bool(b);
+            }
+            Some(ConstView::Int32(n)) => {
+                h.write_u8(6);
+                h.write_u32(n);
+            }
+            Some(ConstView::Float32(bits)) => {
+                h.write_u8(7);
+                h.write_u32(bits);
+            }
+            Some(ConstView::Number(bits)) => {
+                h.write_u8(8);
+                h.write_u64(bits);
+            }
+            Some(ConstView::Int64(n)) => {
+                h.write_u8(9);
+                h.write_u64(n as u64);
+            }
+            Some(ConstView::UInt64(n)) => {
+                h.write_u8(10);
+                h.write_u64(n);
+            }
+            Some(ConstView::MethodAffiliate(n)) => {
+                h.write_u8(11);
+                h.write_u32(u32::from(n));
+            }
+            Some(ConstView::String(s)) => {
+                h.write_u8(12);
+                h.write_u32(s.raw());
+            }
+            Some(ConstView::BigInt(s)) => {
+                h.write_u8(13);
+                h.write_u32(s.raw());
+            }
+            Some(ConstView::MethodRef { func, kind }) => {
+                h.write_u8(14);
+                h.write_u32(func.raw());
+                h.write_u8(kind as u8);
+            }
+            Some(ConstView::ArrayLiteral(items)) => {
+                h.write_u8(15);
+                h.write_u32(items.len() as u32);
+                for cid in items {
+                    h.write_u32(cid.raw());
+                }
+            }
+            Some(ConstView::TypedArrayLiteral { tag, items }) => {
+                h.write_u8(16);
+                h.write_u8(tag as u8);
+                h.write_u32(items.len() as u32);
+                for cid in items {
+                    h.write_u32(cid.raw());
+                }
+            }
+            Some(ConstView::ObjectLiteral(entries)) => {
+                h.write_u8(17);
+                h.write_u32(entries.len() as u32);
+                for entry in entries {
+                    h.write_u32(entry.key.raw());
+                    h.write_u32(entry.value.raw());
+                }
+            }
+        }
+    }
+
+    // 3. Classes, inheritance, fields, methods, and annotations.
+    h.write_u32(module.classes.len() as u32);
+    for cls in &module.classes {
+        h.write_u32(cls.descriptor.raw());
+        h.write_u32(cls.name.raw());
+        h.write_u32(modifiers_fingerprint_bits(cls.modifiers));
+        h.write_u8(match cls.source_lang {
+            SourceLang::EcmaScript => 0,
+            SourceLang::TypeScript => 1,
+            SourceLang::ArkTS => 2,
+        });
+        h.write_u8(match cls.role {
+            ClassRole::Normal => 0,
+            ClassRole::Global => 1,
+            ClassRole::ModuleRecord => 2,
+            ClassRole::Metadata => 3,
+        });
+        h.write_opt_u32(cls.super_class.map(|c| c.raw()));
+        h.write_opt_u32(cls.source_file.map(|s| s.raw()));
+        h.write_opt_u32(cls.module_record.map(|r| r.raw()));
+        h.write_opt_u32(cls.scope_names.map(|c| c.raw()));
+        h.write_u32(cls.interfaces.len() as u32);
+        for &icid in &cls.interfaces {
+            h.write_u32(icid.raw());
+        }
+        h.write_u32(cls.fields.len() as u32);
+        for fld in &cls.fields {
+            h.write_u32(fld.name.raw());
+            h.write_u32(modifiers_fingerprint_bits(fld.modifiers));
+            h.write_opt_u32(fld.initial_value.map(|c| c.raw()));
+            hash_ty_iterative(&mut h, &fld.ty);
+            hash_annotations(&mut h, &fld.annotations);
+        }
+        h.write_u32(cls.methods.len() as u32);
+        for &fid in &cls.methods {
+            h.write_u32(fid.raw());
+        }
+        hash_annotations(&mut h, &cls.annotations);
+    }
+
+    // 4. Standalone & per-record ES/CJS/Metro module descriptors.
+    hash_es_module_decls(
+        &mut h,
+        &module.imports,
+        &module.exports,
+        &module.module_requests,
+    );
+    h.write_u32(module.module_records.len() as u32);
+    for rec in &module.module_records {
+        h.write_u32(rec.name.raw());
+        h.write_opt_u32(rec.owner_class.map(|c| c.raw()));
+        h.write_opt_u32(rec.entry_func.map(|f| f.raw()));
+        match &rec.kind {
+            ModuleRecordKind::Esm(esm) => {
+                h.write_u8(0);
+                hash_es_module_decls(&mut h, &esm.imports, &esm.exports, &esm.module_requests);
+            }
+            ModuleRecordKind::Cjs { module_id } => {
+                h.write_u8(1);
+                h.write_opt_u32(*module_id);
+            }
+            ModuleRecordKind::Metro { module_id } => {
+                h.write_u8(2);
+                h.write_u32(*module_id);
+            }
+        }
+    }
+
+    // 5. Functions, signatures, params, blocks, try regions, and debug metadata.
+    h.write_u32(module.functions.len() as u32);
+    for fd in &module.functions {
+        h.write_u32(fd.class_id.raw());
+        h.write_u32(fd.name.raw());
+        h.write_u8(func_kind_tag(fd.kind));
+        h.write_u8(func_role_tag(fd.role));
+        h.write_u8(dialect_tag(fd.dialect));
+        h.write_u32(modifiers_fingerprint_bits(fd.modifiers));
+        h.write_bool(fd.is_external);
+        h.write_bool(fd.frame_abi.explicit);
+        h.write_bool(fd.frame_abi.slots.func);
+        h.write_bool(fd.frame_abi.slots.new_target);
+        h.write_bool(fd.frame_abi.slots.this);
+        h.write_u32(fd.params.len() as u32);
+        for &p in &fd.params {
+            h.write_u32(p.raw());
+        }
+        h.write_u32(fd.blocks.len() as u32);
+        for &b in &fd.blocks {
+            h.write_u32(b.raw());
+        }
+        h.write_u32(fd.try_regions.len() as u32);
+        for tr in &fd.try_regions {
+            h.write_u32(tr.protected.len() as u32);
+            for &pb in &tr.protected {
+                h.write_u32(pb.raw());
+            }
+            h.write_u32(tr.catches.len() as u32);
+            for c in &tr.catches {
+                h.write_u32(c.handler.raw());
+                h.write_u32(c.exception.raw());
+                h.write_opt_u32(c.type_class.map(|tc| tc.raw()));
+            }
+        }
+        match &fd.sig {
+            Some(sig) => {
+                h.write_u8(1);
+                match &sig.return_ty {
+                    Some(rty) => {
+                        h.write_u8(1);
+                        hash_ty_iterative(&mut h, rty);
+                    }
+                    None => h.write_u8(0),
+                }
+                h.write_u32(sig.param_tys.len() as u32);
+                for pty in &sig.param_tys {
+                    hash_ty_iterative(&mut h, pty);
+                }
+            }
+            None => h.write_u8(0),
+        }
+        match &fd.debug {
+            Some(dbg) => {
+                h.write_u8(1);
+                h.write_opt_u32(dbg.source_file.map(|s| s.raw()));
+                h.write_opt_u32(dbg.scope_names.map(|c| c.raw()));
+                h.write_u32(dbg.param_names.len() as u32);
+                for &ps in &dbg.param_names {
+                    h.write_u32(ps.raw());
+                }
+                h.write_u32(dbg.local_names.len() as u32);
+                for ln in &dbg.local_names {
+                    h.write_u32(ln.name.raw());
+                    match &ln.ty {
+                        Some(lty) => {
+                            h.write_u8(1);
+                            hash_ty_iterative(&mut h, lty);
+                        }
+                        None => h.write_u8(0),
+                    }
+                    match ln.scope {
+                        Some(sc) => {
+                            h.write_u8(1);
+                            h.write_u32(sc.start.raw());
+                            h.write_u32(sc.end.raw());
+                        }
+                        None => h.write_u8(0),
+                    }
+                }
+                h.write_u32(dbg.line_table.len() as u32);
+                for le in &dbg.line_table {
+                    h.write_u32(le.inst.raw());
+                    h.write_u32(le.line);
+                }
+                h.write_u32(dbg.column_table.len() as u32);
+                for ce in &dbg.column_table {
+                    h.write_u32(ce.inst.raw());
+                    h.write_u32(ce.column);
+                }
+            }
+            None => h.write_u8(0),
+        }
+        hash_annotations(&mut h, &fd.annotations);
+    }
+
+    // 6. Blocks, values, and instructions (`O(|blocks| + |values| + |insts|)`).
+    h.write_u32(module.blocks.len() as u32);
+    for bl in &module.blocks {
+        h.write_u32(bl.insts.len() as u32);
+        for &iid in &bl.insts {
+            h.write_u32(iid.raw());
+        }
+        h.write_u32(bl.preds.len() as u32);
+        for edge in &bl.preds {
+            h.write_u32(edge.from.raw());
+            h.write_u8(edge.kind as u8);
+        }
+    }
+
+    h.write_u32(module.values.len() as u32);
+    for val in &module.values {
+        match val.def {
+            ValueDef::Param(idx) => {
+                h.write_u8(0);
+                h.write_u32(u32::from(idx));
+            }
+            ValueDef::Inst(iid) => {
+                h.write_u8(1);
+                h.write_u32(iid.raw());
+            }
+            ValueDef::Const(cid) => {
+                h.write_u8(2);
+                h.write_u32(cid.raw());
+            }
+            ValueDef::ExceptionParam(bid) => {
+                h.write_u8(3);
+                h.write_u32(bid.raw());
+            }
+        }
+        hash_ty_iterative(&mut h, &val.ty);
+    }
+
+    h.write_u32(module.insts.len() as u32);
+    for inst in &module.insts {
+        h.write_u32(inst.block.raw());
+        h.write_opt_u32(inst.result.map(|v| v.raw()));
+        match inst.loc {
+            Some(loc) => {
+                h.write_u8(1);
+                h.write_u32(loc.line);
+                h.write_opt_u32(loc.column);
+            }
+            None => h.write_u8(0),
+        }
+        hash_op_exhaustive(&mut h, &inst.op);
+    }
+
+    h.finish()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ModuleFingerprint {
     dialect: Dialect,
@@ -152,11 +1598,16 @@ struct ModuleFingerprint {
     values_len: usize,
     consts_len: usize,
     sym_len: usize,
+    imports_len: usize,
+    exports_len: usize,
+    module_requests_len: usize,
+    content_digest_lo: u64,
+    content_digest_hi: u64,
 }
 
 impl ModuleFingerprint {
-    #[inline]
     fn of(module: &Module) -> Self {
+        let (content_digest_lo, content_digest_hi) = compute_module_content_digest(module);
         Self {
             dialect: module.dialect,
             classes_len: module.classes.len(),
@@ -167,6 +1618,11 @@ impl ModuleFingerprint {
             values_len: module.values.len(),
             consts_len: module.consts.len(),
             sym_len: module.sym.len(),
+            imports_len: module.imports.len(),
+            exports_len: module.exports.len(),
+            module_requests_len: module.module_requests.len(),
+            content_digest_lo,
+            content_digest_hi,
         }
     }
 }
@@ -308,21 +1764,66 @@ impl SplitPlanOptionsFingerprint {
     }
 }
 
+fn build_cached_static_name_tables(
+    module: &Module,
+    index: &DecompileIndex,
+    split_plan: &CachedSplitPlan,
+    options: &EmitOptions,
+) -> (Option<Arc<StaticNameTable>>, Option<Arc<StaticNameTable>>) {
+    if module.dialect == Dialect::StaticArkTS {
+        let direct_fields = match split_plan {
+            CachedSplitPlan::Static(p) => Some(p.direct_fields()),
+            CachedSplitPlan::Dynamic(_) => None,
+        };
+        let (unit_classes, single) =
+            build_single_static_name_table_with_classes(module, index, direct_fields, options);
+        let split = match split_plan {
+            CachedSplitPlan::Static(p)
+                if p.single_unit_classes() == Some(unit_classes.as_slice()) =>
+            {
+                Arc::clone(&single)
+            }
+            CachedSplitPlan::Static(p) => build_split_static_name_table(module, index, p, options),
+            CachedSplitPlan::Dynamic(_) => Arc::clone(&single),
+        };
+        return (Some(single), Some(split));
+    }
+    if StaticNameTable::module_has_any_static_func(module) {
+        let table = Arc::new(StaticNameTable::build(
+            module,
+            Some(&index.static_lambdas),
+            options.active_overlay(),
+            None,
+            options.is_forensic(),
+            StaticGlobalGrouping::PerClass,
+        ));
+        return (Some(Arc::clone(&table)), Some(table));
+    }
+    (None, None)
+}
+
 /// Snapshot-reusable, `Send + Sync` decompilation index and split planner for an
 /// immutable [`Module`] (`#148`).
 ///
-/// Built once via [`PreparedDecompile::new`], `PreparedDecompile` caches the
-/// module-wide [`DecompileIndex`] (constant `MethodRef` table, lexical seed
-/// chains, per-record ES module slot environments, static closure-class plans,
-/// and orphan scope tables), per-function instruction weights, and the
-/// lightweight [`PlannedSplitFile`] layout without keeping [`PreparedFunc`]
-/// statement/expression ASTs resident in memory.
+/// Built once via [`PreparedDecompile::from_arc`] (or [`PreparedDecompile::new`]
+/// from a borrowed `&Module`), `PreparedDecompile` caches the module-wide
+/// [`DecompileIndex`] (constant `MethodRef` table, lexical seed chains,
+/// per-record ES module slot environments, static closure-class plans, and
+/// orphan scope tables), per-function instruction weights, legalized static
+/// symbol tables, and the lightweight [`PlannedSplitFile`] layout without
+/// keeping [`PreparedFunc`] statement/expression ASTs resident in memory.
 ///
-/// Display [`erek_ir::SymbolOverlay`] views can derive updated split plans in
-/// `O(|classes|)` without duplicating [`DecompileIndex`] via
-/// [`Self::replan_split`], while preserving identical [`Self::split_plan`] entry
-/// counts, ordering, [`PlannedSplitFile::class_id`], and
-/// [`PlannedSplitFile::kind`] handles across overlay swaps.
+/// When constructed via [`Self::from_arc`], `PreparedDecompile` pins the shared
+/// immutable `Arc<Module>` allocation so subsequent queries and
+/// [`Self::replan_split`] calls against `&*module` verify snapshot identity in
+/// `O(1)` pointer comparison (replanning dynamic split views in
+/// `O(|classes| + |functions|)` and static split views in
+/// `O(|classes| + |functions|)` without rebuilding [`DecompileIndex`] or
+/// re-hashing [`Module`] arenas), while preserving identical
+/// [`Self::split_plan`] entry counts, ordering, [`PlannedSplitFile::class_id`],
+/// and [`PlannedSplitFile::kind`] handles across overlay swaps. Snapshots built
+/// from a borrowed `&Module` via [`Self::new`] verify snapshot identity via a
+/// 128-bit deterministic non-cryptographic whole-module content fingerprint.
 ///
 /// Concurrent callers (IDE navigation, multi-view UI panes, Tauri/MCP servers,
 /// or Python bindings) can share `&PreparedDecompile` across threads to render
@@ -330,21 +1831,25 @@ impl SplitPlanOptionsFingerprint {
 /// ([`Self::decompile_split_entry`]), or the full module
 /// ([`Self::try_decompile_module`] / [`Self::try_decompile_split`]) on demand
 /// using fresh per-call [`Emitter`] state. If a caller passes a distinct or
-/// mutated [`Module`] whose arena counts or dialect differ from the snapshot
-/// passed to [`Self::new`], query methods transparently build a temporary
+/// mutated [`Module`], query methods transparently build a temporary
 /// `PreparedDecompile` for `module` rather than indexing stale IDs.
 pub struct PreparedDecompile {
+    pinned_module: Option<Arc<Module>>,
     module_fp: ModuleFingerprint,
     index: Arc<DecompileIndex>,
     consumed: Arc<BTreeSet<FuncId>>,
     inst_weights: Arc<[u32]>,
     split_plan: CachedSplitPlan,
     plan_fingerprint: SplitPlanOptionsFingerprint,
+    static_names_overlay: Option<Arc<erek_ir::SymbolOverlay>>,
+    single_static_names: Option<Arc<StaticNameTable>>,
+    split_static_names: Option<Arc<StaticNameTable>>,
 }
 
 impl std::fmt::Debug for PreparedDecompile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedDecompile")
+            .field("has_pinned_module", &self.pinned_module.is_some())
             .field("module_fp", &self.module_fp)
             .field("consumed_functions", &self.consumed.len())
             .field("tracked_functions", &self.inst_weights.len())
@@ -354,11 +1859,11 @@ impl std::fmt::Debug for PreparedDecompile {
 }
 
 impl PreparedDecompile {
-    /// Precompute the reusable module-wide decompilation index and lightweight
-    /// `--split-modules` file plan for `module` under `options` without keeping
-    /// per-function [`PreparedFunc`] ASTs resident.
-    #[must_use]
-    pub fn new(module: &Module, options: &EmitOptions) -> Self {
+    fn build_inner(
+        pinned_module: Option<Arc<Module>>,
+        module: &Module,
+        options: &EmitOptions,
+    ) -> Self {
         let module_fp = ModuleFingerprint::of(module);
         let index = Arc::new(DecompileIndex::build_unified(module));
         let inst_weights: Arc<[u32]> = Arc::from(precompute_func_inst_weights(module));
@@ -378,23 +1883,105 @@ impl PreparedDecompile {
             )))
         };
         let plan_fingerprint = SplitPlanOptionsFingerprint::of(module, options);
+        let static_names_overlay = options.active_overlay_arc().cloned();
+        let (single_static_names, split_static_names) =
+            build_cached_static_name_tables(module, &index, &split_plan, options);
         Self {
+            pinned_module,
             module_fp,
             index,
             consumed,
             inst_weights,
             split_plan,
             plan_fingerprint,
+            static_names_overlay,
+            single_static_names,
+            split_static_names,
+        }
+    }
+
+    /// Precompute the reusable module-wide decompilation index and lightweight
+    /// `--split-modules` file plan for `module` under `options` without keeping
+    /// per-function [`PreparedFunc`] ASTs resident.
+    ///
+    /// Note: `PreparedDecompile::new` validates subsequent `&Module` queries
+    /// via a 128-bit deterministic content fingerprint (a non-cryptographic
+    /// snapshot-change check). Prefer [`Self::from_arc`] when the caller
+    /// already holds `Arc<Module>` so subsequent queries and
+    /// [`Self::replan_split`] calls verify snapshot identity in `O(1)` pointer
+    /// comparison instead of re-hashing [`Module`] arenas.
+    #[must_use]
+    pub fn new(module: &Module, options: &EmitOptions) -> Self {
+        Self::build_inner(None, module, options)
+    }
+
+    /// Precompute the reusable module-wide decompilation index and lightweight
+    /// `--split-modules` file plan for a shared `Arc<Module>`, pinning the
+    /// immutable snapshot allocation so subsequent queries and
+    /// [`Self::replan_split`] calls against `&*module` validate snapshot
+    /// identity in `O(1)` pointer comparison without re-hashing [`Module`]
+    /// arenas.
+    #[must_use]
+    pub fn from_arc(module: Arc<Module>, options: &EmitOptions) -> Self {
+        let pinned = Arc::clone(&module);
+        Self::build_inner(Some(pinned), &module, options)
+    }
+
+    #[inline]
+    fn matches_module(&self, module: &Module) -> bool {
+        if self
+            .pinned_module
+            .as_deref()
+            .is_some_and(|pinned| std::ptr::eq(pinned, module))
+        {
+            return true;
+        }
+        ModuleFingerprint::of(module) == self.module_fp
+    }
+
+    fn matches_cached_static_names(&self, module: &Module, opts: &EmitOptions) -> bool {
+        if opts.is_forensic() != self.plan_fingerprint.forensic {
+            return false;
+        }
+        if module.dialect == Dialect::StaticArkTS {
+            if let Some(ext) = opts.extension.as_deref() {
+                if self.plan_fingerprint.suppress_static_classes.len() != module.classes.len() {
+                    return false;
+                }
+                for (i, &expected) in self
+                    .plan_fingerprint
+                    .suppress_static_classes
+                    .iter()
+                    .enumerate()
+                {
+                    if ext.suppress_static_class(module, erek_ir::ClassId::new(i as u32))
+                        != expected
+                    {
+                        return false;
+                    }
+                }
+            } else if !self.plan_fingerprint.suppress_static_classes.is_empty() {
+                return false;
+            }
+        }
+        match (
+            opts.active_overlay_arc(),
+            self.static_names_overlay.as_ref(),
+        ) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
+            _ => false,
         }
     }
 
     /// Derive a new `PreparedDecompile` for `options` that shares this
     /// snapshot's underlying `Arc`-backed [`DecompileIndex`], consumed-function
     /// set, and instruction weights in `O(1)` while rebuilding only the
-    /// lightweight `--split-modules` file plan (`#148`).
+    /// lightweight `--split-modules` file plan (and any overlay-dependent static
+    /// symbol table; `#148`).
     ///
-    /// If `module` does not match the snapshot fingerprint used to build `self`,
-    /// falls back cleanly to [`Self::new`]`(module, options)`.
+    /// If `module` does not match the snapshot used to build `self`, falls back
+    /// cleanly to [`Self::new`]`(module, options)`.
     ///
     /// ### Overlay Entry-Index Stability
     ///
@@ -408,9 +1995,14 @@ impl PreparedDecompile {
     /// overlay swaps.
     #[must_use]
     pub fn replan_split(&self, module: &Module, options: &EmitOptions) -> Self {
-        if ModuleFingerprint::of(module) != self.module_fp {
+        if !self.matches_module(module) {
             return Self::new(module, options);
         }
+        let pinned_module = self
+            .pinned_module
+            .as_ref()
+            .filter(|p| std::ptr::eq(p.as_ref(), module))
+            .cloned();
         let index = Arc::clone(&self.index);
         let consumed = Arc::clone(&self.consumed);
         let inst_weights = Arc::clone(&self.inst_weights);
@@ -433,14 +2025,38 @@ impl PreparedDecompile {
                 options,
             )))
         };
+        let can_reuse_single_static = self.matches_cached_static_names(module, options);
+        let can_reuse_split_static = can_reuse_single_static
+            && same_split_policy(self.plan_fingerprint.split_policy, options.split_policy);
+        let (single_static_names, split_static_names) = if can_reuse_split_static {
+            (
+                self.single_static_names.clone(),
+                self.split_static_names.clone(),
+            )
+        } else if can_reuse_single_static && module.dialect == Dialect::StaticArkTS {
+            let split_sn = match &split_plan {
+                CachedSplitPlan::Static(p) => {
+                    Some(build_split_static_name_table(module, &index, p, options))
+                }
+                CachedSplitPlan::Dynamic(_) => self.single_static_names.clone(),
+            };
+            (self.single_static_names.clone(), split_sn)
+        } else {
+            build_cached_static_name_tables(module, &index, &split_plan, options)
+        };
         let plan_fingerprint = SplitPlanOptionsFingerprint::of(module, options);
+        let static_names_overlay = options.active_overlay_arc().cloned();
         Self {
+            pinned_module,
             module_fp: self.module_fp,
             index,
             consumed,
             inst_weights,
             split_plan,
             plan_fingerprint,
+            static_names_overlay,
+            single_static_names,
+            split_static_names,
         }
     }
 
@@ -451,7 +2067,7 @@ impl PreparedDecompile {
         options: &EmitOptions,
         fallback: &'a mut Option<Self>,
     ) -> &'a Self {
-        if ModuleFingerprint::of(module) == self.module_fp {
+        if self.matches_module(module) {
             self
         } else {
             fallback.insert(Self::new(module, options))
@@ -464,7 +2080,8 @@ impl PreparedDecompile {
     }
 
     /// Borrow the planned `--split-modules` output file table computed from the
-    /// [`EmitOptions`] passed to [`Self::new`] or [`Self::replan_split`].
+    /// [`EmitOptions`] passed to [`Self::new`], [`Self::from_arc`], or
+    /// [`Self::replan_split`].
     ///
     /// Across [`EmitOptions::symbol_overlay`] (and
     /// [`EmitOptions::record_path_map`]) changes on the same [`Module`] (with
@@ -483,15 +2100,17 @@ impl PreparedDecompile {
     }
 
     /// Estimate the total heap memory footprint (in bytes) of this
-    /// `PreparedDecompile` (shared module-wide [`DecompileIndex`], consumed
-    /// function table, instruction weights, and cached split plan) using
-    /// 32-bit-safe `u64` saturating arithmetic (`#148`).
+    /// `PreparedDecompile`'s own index and plan tables (shared module-wide
+    /// [`DecompileIndex`], consumed function table, instruction weights, cached
+    /// static name tables, and cached split plan) using 32-bit-safe `u64`
+    /// saturating arithmetic (`#148`).
     ///
-    /// When accounting for derived overlay views created via
-    /// [`Self::replan_split`] that share the same `Arc`-backed index, use
-    /// [`Self::split_plan_approx_heap_bytes`] to measure each derived view's
-    /// incremental split-plan footprint without double-counting the shared
-    /// index.
+    /// Does **not** include the caller's shared `Arc<Module>` arena bytes when
+    /// constructed via [`Self::from_arc`]. When accounting for derived overlay
+    /// views created via [`Self::replan_split`] that share the same `Arc`-backed
+    /// index, use [`Self::split_plan_approx_heap_bytes`] to measure each derived
+    /// view's incremental split-plan footprint without double-counting the
+    /// shared index.
     #[must_use]
     pub fn approx_heap_bytes(&self) -> u64 {
         let shared_index_bytes = arc_box_heap_bytes::<DecompileIndex>()
@@ -503,14 +2122,63 @@ impl PreparedDecompile {
     }
 
     /// Estimate the incremental heap memory footprint (in bytes) of this
-    /// snapshot's cached `--split-modules` plan (excluding the `Arc`-shared
-    /// module-wide [`DecompileIndex`], consumed-function set, and instruction
-    /// weights) using 32-bit-safe `u64` saturating arithmetic (`#148`).
+    /// snapshot's cached `--split-modules` plan and overlay-dependent static
+    /// name tables (excluding the `Arc`-shared module-wide [`DecompileIndex`],
+    /// consumed-function set, instruction weights, and caller `Arc<Module>`)
+    /// using 32-bit-safe `u64` saturating arithmetic (`#148`).
     #[must_use]
     pub fn split_plan_approx_heap_bytes(&self) -> u64 {
+        let mut static_names_bytes = 0u64;
+        if let Some(single) = &self.single_static_names {
+            static_names_bytes = static_names_bytes
+                .saturating_add(arc_box_heap_bytes::<StaticNameTable>())
+                .saturating_add(single.base_approx_heap_bytes());
+        }
+        if let Some(split) = &self.split_static_names {
+            let same_arc = self
+                .single_static_names
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(s, split));
+            if !same_arc {
+                static_names_bytes =
+                    static_names_bytes.saturating_add(arc_box_heap_bytes::<StaticNameTable>());
+                let shares_base = self
+                    .single_static_names
+                    .as_ref()
+                    .is_some_and(|s| s.shares_base_with(split));
+                if !shares_base {
+                    static_names_bytes =
+                        static_names_bytes.saturating_add(split.base_approx_heap_bytes());
+                }
+            }
+        }
         self.split_plan
             .plan_approx_heap_bytes()
             .saturating_add(self.plan_fingerprint.fingerprint_approx_heap_bytes())
+            .saturating_add(static_names_bytes)
+    }
+
+    /// Return the total persistent inheritance-scope arena nodes allocated across
+    /// distinct cached [`StaticNameTable`] bases built while legalizing
+    /// `Dialect::StaticArkTS` class hierarchies for this snapshot (`0` when no
+    /// static name table was built).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn static_inheritance_arena_nodes(&self) -> usize {
+        let mut nodes = 0usize;
+        if let Some(single) = &self.single_static_names {
+            nodes = nodes.saturating_add(single.inheritance_arena_nodes());
+        }
+        if let Some(split) = &self.split_static_names {
+            let shares_base = self
+                .single_static_names
+                .as_ref()
+                .is_some_and(|s| s.shares_base_with(split));
+            if !shares_base {
+                nodes = nodes.saturating_add(split.inheritance_arena_nodes());
+            }
+        }
+        nodes
     }
 
     /// Render a single `func` (and any inline closures or class constructors /
@@ -525,8 +2193,27 @@ impl PreparedDecompile {
     ) -> Result<DecompiledModule, AnchorOverflowError> {
         let mut fallback = None;
         let active = self.active_for(module, options, &mut fallback);
+        let matches_static = active.matches_cached_static_names(module, options);
         if module.dialect == Dialect::StaticArkTS {
-            return decompile_static_single_function(module, &active.index, func, options);
+            let owned_sn;
+            let sn = if matches_static && let Some(cached) = active.single_static_names.as_ref() {
+                cached
+            } else {
+                let pre_fields = match &active.split_plan {
+                    CachedSplitPlan::Static(p) => Some(p.direct_fields()),
+                    CachedSplitPlan::Dynamic(_) => None,
+                };
+                owned_sn =
+                    build_single_static_name_table(module, &active.index, pre_fields, options);
+                &owned_sn
+            };
+            return decompile_static_single_function_with_names(
+                module,
+                &active.index,
+                Some(sn),
+                func,
+                options,
+            );
         }
         if module.func(func).is_none() {
             return Ok(DecompiledModule {
@@ -535,6 +2222,26 @@ impl PreparedDecompile {
                 anchors: Vec::new(),
             });
         }
+
+        let owned_mixed_sn: Option<Arc<StaticNameTable>> =
+            if !matches_static && active.single_static_names.is_some() {
+                Some(Arc::new(StaticNameTable::build(
+                    module,
+                    Some(&active.index.static_lambdas),
+                    options.active_overlay(),
+                    None,
+                    options.is_forensic(),
+                    StaticGlobalGrouping::PerClass,
+                )))
+            } else {
+                None
+            };
+        let eff_sn_arc: Option<&Arc<StaticNameTable>> = if matches_static {
+            active.single_static_names.as_ref()
+        } else {
+            owned_mixed_sn.as_ref()
+        };
+        let eff_sn = eff_sn_arc.map(Arc::as_ref);
 
         let mut visited = BTreeSet::new();
         let mut weight = 0usize;
@@ -555,12 +2262,13 @@ impl PreparedDecompile {
                     let top_level = fid == func;
                     (
                         fid,
-                        prepare_func_ex(
+                        prepare_func_ex_with_static_names(
                             module,
                             Some(&active.index),
                             fid,
                             top_level,
                             options,
+                            eff_sn,
                             Some(false),
                         ),
                     )
@@ -573,12 +2281,13 @@ impl PreparedDecompile {
                     let top_level = fid == func;
                     (
                         fid,
-                        prepare_func_ex(
+                        prepare_func_ex_with_static_names(
                             module,
                             Some(&active.index),
                             fid,
                             top_level,
                             options,
+                            eff_sn,
                             Some(false),
                         ),
                     )
@@ -594,6 +2303,7 @@ impl PreparedDecompile {
         );
 
         let mut em = Emitter::new_internal(module, Some(&active.index), options, module.dialect);
+        em.static_names = eff_sn_arc.cloned();
         em.split_mode_override = Some(false);
         if options.ts || options.has_sugar_extension() {
             em.ts_enums = crate::ts_enum::desugar_ts_enums_in_batch(
@@ -644,6 +2354,7 @@ impl PreparedDecompile {
         let mut fallback = None;
         let active = self.active_for(module, options, &mut fallback);
         let same_plan = active.is_same_split_plan(module, options);
+        let matches_static = active.matches_cached_static_names(module, options);
         match &active.split_plan {
             CachedSplitPlan::Static(cached) => {
                 let owned_plan;
@@ -658,10 +2369,24 @@ impl PreparedDecompile {
                     );
                     &owned_plan
                 };
-                render_static_split_entry(
+                if entry_index >= plan.planned.len() {
+                    return Ok(None);
+                }
+                let owned_sn;
+                let sn = if matches_static
+                    && same_split_policy(active.plan_fingerprint.split_policy, options.split_policy)
+                    && let Some(cached_sn) = active.split_static_names.as_ref()
+                {
+                    cached_sn
+                } else {
+                    owned_sn = build_split_static_name_table(module, &active.index, plan, options);
+                    &owned_sn
+                };
+                render_static_split_entry_with_names(
                     module,
                     &active.index,
                     plan,
+                    sn,
                     entry_index,
                     options,
                     BatchLimits::default(),
@@ -680,11 +2405,15 @@ impl PreparedDecompile {
                     );
                     &owned_plan
                 };
+                let pre_sn = matches_static
+                    .then_some(active.split_static_names.as_ref())
+                    .flatten();
                 render_dynamic_split_entry(
                     module,
                     &active.index,
                     &active.inst_weights,
                     plan,
+                    pre_sn,
                     entry_index,
                     options,
                     BatchLimits::default(),
@@ -702,10 +2431,19 @@ impl PreparedDecompile {
     ) -> Result<DecompiledModule, AnchorOverflowError> {
         let mut fallback = None;
         let active = self.active_for(module, options, &mut fallback);
+        let pre_sn = active
+            .matches_cached_static_names(module, options)
+            .then_some(active.single_static_names.as_ref())
+            .flatten();
         try_decompile_module_with_prebuilt(
             module,
             options,
-            Some((&active.index, &active.consumed, &active.inst_weights)),
+            Some((
+                &active.index,
+                &active.consumed,
+                &active.inst_weights,
+                pre_sn,
+            )),
             BatchLimits::default(),
         )
     }
@@ -725,6 +2463,10 @@ impl PreparedDecompile {
             (CachedSplitPlan::Static(p), true) => (None, Some(p.as_ref())),
             _ => (None, None),
         };
+        let pre_sn = (active.matches_cached_static_names(module, options)
+            && same_split_policy(active.plan_fingerprint.split_policy, options.split_policy))
+        .then_some(active.split_static_names.as_ref())
+        .flatten();
         try_decompile_module_split_with_prebuilt(
             module,
             options,
@@ -732,6 +2474,7 @@ impl PreparedDecompile {
             Some(&active.inst_weights),
             dyn_plan,
             st_plan,
+            pre_sn,
         )
     }
 }
@@ -1065,5 +2808,485 @@ mod tests {
                 .unwrap(),
             expected_a_ov.files[0]
         );
+    }
+
+    #[test]
+    fn module_fingerprint_detects_equal_dimension_symbol_function_and_op_mismatches() {
+        use super::ModuleFingerprint;
+        use crate::emit::decompile_module;
+        use crate::split::decompile_module_split;
+        use erek_ir::consts::Const;
+        use erek_ir::function::{Block, FunctionData, Inst, Value, ValueDef};
+        use erek_ir::id::{BlockId, FuncId, InstId, ValueId};
+        use erek_ir::module::{ExportDecl, FuncRole, FunctionKind};
+        use erek_ir::op::{BinOp, Op};
+        use erek_ir::ty::Ty;
+
+        let build_equal_dim_module =
+            |rec_desc: &str, fn_name: &str, bin_op: BinOp, exp_name: &str| {
+                let mut m = Module::new();
+                let rec_sym = m.sym.intern(rec_desc);
+                let mut cls = ClassData::new(rec_sym, rec_sym);
+                cls.role = ClassRole::ModuleRecord;
+                let cid = ClassId::new(0);
+                m.classes.push(cls);
+
+                let fn_sym = m.sym.intern(fn_name);
+                let fid = FuncId::new(0);
+                let mut fd = FunctionData::new(cid, fn_sym, FunctionKind::Function);
+                fd.role = FuncRole::Normal;
+
+                let bid = BlockId::new(0);
+                let mut blk = Block::default();
+                let mut params = Vec::new();
+                for p in 0..4u16 {
+                    let vid = ValueId::new(m.values.len() as u32);
+                    m.values.push(Value {
+                        def: ValueDef::Param(p),
+                        ty: Ty::Any,
+                    });
+                    params.push(vid);
+                }
+                fd.params = params.clone();
+
+                let k_cid = m.consts.push(Const::number(7.0));
+                let iid_load = InstId::new(m.insts.len() as u32);
+                let vid_load = ValueId::new(m.values.len() as u32);
+                m.insts.push(Inst {
+                    op: Op::LoadConst(k_cid),
+                    result: Some(vid_load),
+                    block: bid,
+                    loc: None,
+                });
+                m.values.push(Value {
+                    def: ValueDef::Inst(iid_load),
+                    ty: Ty::Any,
+                });
+                blk.insts.push(iid_load);
+
+                let iid_bin = InstId::new(m.insts.len() as u32);
+                let vid_bin = ValueId::new(m.values.len() as u32);
+                m.insts.push(Inst {
+                    op: Op::BinaryOp {
+                        op: bin_op,
+                        lhs: params[3],
+                        rhs: vid_load,
+                    },
+                    result: Some(vid_bin),
+                    block: bid,
+                    loc: None,
+                });
+                m.values.push(Value {
+                    def: ValueDef::Inst(iid_bin),
+                    ty: Ty::Any,
+                });
+                blk.insts.push(iid_bin);
+
+                let iid_ret = InstId::new(m.insts.len() as u32);
+                m.insts.push(Inst {
+                    op: Op::Return {
+                        value: Some(vid_bin),
+                    },
+                    result: None,
+                    block: bid,
+                    loc: None,
+                });
+                blk.insts.push(iid_ret);
+
+                m.blocks.push(blk);
+                fd.blocks.push(bid);
+                m.functions.push(fd);
+                m.classes[0].methods.push(fid);
+
+                let exp_sym = m.sym.intern(exp_name);
+                m.exports.push(ExportDecl::Local {
+                    local_name: fn_sym,
+                    export_name: exp_sym,
+                });
+                m
+            };
+
+        let m_alpha = build_equal_dim_module("Lpkg/alpha;", "fnAlpha", BinOp::Add, "outAlpha");
+        let m_bravo = build_equal_dim_module("Lpkg/bravo;", "fnBravo", BinOp::Add, "outBravo");
+        let m_op_diff = build_equal_dim_module("Lpkg/alpha;", "fnAlpha", BinOp::Sub, "outAlpha");
+
+        // All three modules have strictly identical arena dimensions!
+        assert_eq!(m_alpha.classes.len(), m_bravo.classes.len());
+        assert_eq!(m_alpha.functions.len(), m_bravo.functions.len());
+        assert_eq!(m_alpha.blocks.len(), m_bravo.blocks.len());
+        assert_eq!(m_alpha.insts.len(), m_bravo.insts.len());
+        assert_eq!(m_alpha.values.len(), m_bravo.values.len());
+        assert_eq!(m_alpha.consts.len(), m_bravo.consts.len());
+        assert_eq!(m_alpha.sym.len(), m_bravo.sym.len());
+        assert_eq!(m_alpha.exports.len(), m_bravo.exports.len());
+
+        let fp_alpha = ModuleFingerprint::of(&m_alpha);
+        assert_eq!(fp_alpha, ModuleFingerprint::of(&m_alpha.clone()));
+        assert_ne!(fp_alpha, ModuleFingerprint::of(&m_bravo));
+        assert_ne!(fp_alpha, ModuleFingerprint::of(&m_op_diff));
+
+        let opts = EmitOptions::default();
+        let prep_alpha = PreparedDecompile::new(&m_alpha, &opts);
+        assert_eq!(prep_alpha.split_plan()[0].rel_path, "pkg/alpha.js");
+
+        // Passing equal-dimension `m_bravo` to `prep_alpha` must NOT reuse stale
+        // `m_alpha` indexes or split paths.
+        let fn_bravo = prep_alpha
+            .decompile_function(&m_bravo, FuncId::new(0), &opts)
+            .unwrap();
+        assert!(
+            fn_bravo.text.contains("function fnBravo(") && !fn_bravo.text.contains("fnAlpha"),
+            "unexpected stale output:\n{}",
+            fn_bravo.text
+        );
+        let mod_bravo = prep_alpha.try_decompile_module(&m_bravo, &opts).unwrap();
+        assert_eq!(mod_bravo.text, decompile_module(&m_bravo, &opts).text);
+
+        let entry_bravo = prep_alpha
+            .decompile_split_entry(&m_bravo, 0, &opts)
+            .unwrap()
+            .unwrap();
+        let expected_split_bravo = decompile_module_split(&m_bravo, &opts);
+        assert_eq!(entry_bravo.rel_path, "pkg/bravo.js");
+        assert_eq!(entry_bravo, expected_split_bravo.files[0]);
+
+        let replanned_bravo = prep_alpha.replan_split(&m_bravo, &opts);
+        assert_eq!(replanned_bravo.split_plan()[0].rel_path, "pkg/bravo.js");
+    }
+
+    #[test]
+    fn module_fingerprint_detects_getenv_level_definemethod_length_and_immediate_scalars() {
+        use super::ModuleFingerprint;
+        use erek_ir::consts::Const;
+        use erek_ir::function::{Block, FunctionData, Inst, Value, ValueDef};
+        use erek_ir::id::{BlockId, FuncId, InstId, ValueId};
+        use erek_ir::module::{FuncRole, FunctionKind};
+        use erek_ir::op::Op;
+        use erek_ir::ty::Ty;
+
+        let build_module = |env_level: u16, method_len: u16, is_const: bool, gen_state: u8| {
+            let mut m = Module::new();
+            let rec_sym = m.sym.intern("Lpkg/fp;");
+            let mut cls = ClassData::new(rec_sym, rec_sym);
+            cls.role = ClassRole::ModuleRecord;
+            let cid = ClassId::new(0);
+            m.classes.push(cls);
+
+            let g_sym = m.sym.intern("gRec");
+            let meth_sym = m.sym.intern("methSlot");
+            let fn_sym = m.sym.intern("fnFp");
+            let fid = FuncId::new(0);
+            let mut fd = FunctionData::new(cid, fn_sym, FunctionKind::Function);
+            fd.role = FuncRole::Normal;
+
+            let bid = BlockId::new(0);
+            let mut blk = Block::default();
+            let mut params = Vec::new();
+            for p in 0..4u16 {
+                let vid = ValueId::new(m.values.len() as u32);
+                m.values.push(Value {
+                    def: ValueDef::Param(p),
+                    ty: Ty::Any,
+                });
+                params.push(vid);
+            }
+            fd.params = params.clone();
+
+            let env_vid = ValueId::new(m.values.len() as u32);
+            let env_iid = InstId::new(m.insts.len() as u32);
+            m.insts.push(Inst {
+                op: Op::GetEnv {
+                    env: erek_ir::EnvBase::Current,
+                    level: env_level,
+                },
+                result: Some(env_vid),
+                block: bid,
+                loc: None,
+            });
+            m.values.push(Value {
+                def: ValueDef::Inst(env_iid),
+                ty: Ty::Any,
+            });
+            blk.insts.push(env_iid);
+
+            let _ = m.consts.push(Const::number(1.0));
+            let dm_vid = ValueId::new(m.values.len() as u32);
+            let dm_iid = InstId::new(m.insts.len() as u32);
+            m.insts.push(Inst {
+                op: Op::DefineMethod {
+                    object: params[3],
+                    name: meth_sym,
+                    func: env_vid,
+                    length: method_len,
+                },
+                result: Some(dm_vid),
+                block: bid,
+                loc: None,
+            });
+            m.values.push(Value {
+                def: ValueDef::Inst(dm_iid),
+                ty: Ty::Any,
+            });
+            blk.insts.push(dm_iid);
+
+            let sgr_iid = InstId::new(m.insts.len() as u32);
+            m.insts.push(Inst {
+                op: Op::StoreGlobalRecord {
+                    name: g_sym,
+                    value: dm_vid,
+                    is_const,
+                },
+                result: None,
+                block: bid,
+                loc: None,
+            });
+            blk.insts.push(sgr_iid);
+
+            let sgs_iid = InstId::new(m.insts.len() as u32);
+            m.insts.push(Inst {
+                op: Op::SetGeneratorState {
+                    genobj: params[3],
+                    state: gen_state,
+                },
+                result: None,
+                block: bid,
+                loc: None,
+            });
+            blk.insts.push(sgs_iid);
+
+            let ret_iid = InstId::new(m.insts.len() as u32);
+            m.insts.push(Inst {
+                op: Op::Return {
+                    value: Some(dm_vid),
+                },
+                result: None,
+                block: bid,
+                loc: None,
+            });
+            blk.insts.push(ret_iid);
+
+            m.blocks.push(blk);
+            fd.blocks.push(bid);
+            m.functions.push(fd);
+            m.classes[0].methods.push(fid);
+            m
+        };
+
+        let base = build_module(0, 0, false, 0);
+        let diff_level = build_module(1, 0, false, 0);
+        let diff_len = build_module(0, 2, false, 0);
+        let diff_const = build_module(0, 0, true, 0);
+        let diff_state = build_module(0, 0, false, 3);
+
+        for other in [&diff_level, &diff_len, &diff_const, &diff_state] {
+            assert_eq!(base.classes.len(), other.classes.len());
+            assert_eq!(base.functions.len(), other.functions.len());
+            assert_eq!(base.blocks.len(), other.blocks.len());
+            assert_eq!(base.insts.len(), other.insts.len());
+            assert_eq!(base.values.len(), other.values.len());
+            assert_eq!(base.consts.len(), other.consts.len());
+            assert_eq!(base.sym.len(), other.sym.len());
+        }
+
+        let fp_base = ModuleFingerprint::of(&base);
+        assert_eq!(fp_base, ModuleFingerprint::of(&base.clone()));
+        assert_ne!(
+            fp_base,
+            ModuleFingerprint::of(&diff_level),
+            "GetEnv.level mutation must alter ModuleFingerprint"
+        );
+        assert_ne!(
+            fp_base,
+            ModuleFingerprint::of(&diff_len),
+            "DefineMethod.length mutation must alter ModuleFingerprint"
+        );
+        assert_ne!(
+            fp_base,
+            ModuleFingerprint::of(&diff_const),
+            "StoreGlobalRecord.is_const mutation must alter ModuleFingerprint"
+        );
+        assert_ne!(
+            fp_base,
+            ModuleFingerprint::of(&diff_state),
+            "SetGeneratorState.state mutation must alter ModuleFingerprint"
+        );
+    }
+
+    #[test]
+    fn prepared_decompile_from_arc_fast_path_and_cached_static_name_table() {
+        use crate::emit::decompile_module;
+        use crate::split::decompile_module_split;
+        use erek_ir::consts::Const;
+        use erek_ir::frame::FrameAbi;
+        use erek_ir::function::{Block, DebugData, FunctionData, Inst, Value, ValueDef};
+        use erek_ir::id::{BlockId, FuncId, InstId, ValueId};
+        use erek_ir::module::{Dialect, FunctionKind, Modifiers, Signature, SourceLang};
+        use erek_ir::op::Op;
+        use erek_ir::symbol::{FunctionSymbolOverride, SymbolOverlayParts};
+        use erek_ir::ty::{StaticTy, Ty};
+
+        let mut m = Module::with_dialect(Dialect::StaticArkTS);
+        for (desc, name) in [
+            ("LpkgA/ETSGLOBAL;", "ETSGLOBAL"),
+            ("LpkgB/ETSGLOBAL;", "ETSGLOBAL"),
+        ] {
+            let dsym = m.sym.intern(desc);
+            let nsym = m.sym.intern(name);
+            let mut cls = ClassData::new(dsym, nsym);
+            cls.role = ClassRole::Global;
+            cls.source_lang = SourceLang::ArkTS;
+            cls.modifiers = Modifiers::PUBLIC;
+            m.classes.push(cls);
+        }
+
+        let i32_ty = Ty::Static(StaticTy::I32);
+        let add_fn = |m: &mut Module, cid: ClassId, name: &str, ret_const: i32| -> FuncId {
+            let fsym = m.sym.intern(name);
+            let fid = FuncId::new(m.functions.len() as u32);
+            let mut fd = FunctionData::with_dialect_and_modifiers(
+                cid,
+                fsym,
+                FunctionKind::Function,
+                Dialect::StaticArkTS,
+                Modifiers::PUBLIC | Modifiers::STATIC,
+            );
+            fd.frame_abi = FrameAbi::for_static_arkts(true);
+            fd.sig = Some(Signature {
+                return_ty: Some(i32_ty.clone()),
+                param_tys: vec![i32_ty.clone()],
+            });
+            let psym = m.sym.intern("x");
+            fd.debug = Some(DebugData {
+                param_names: vec![psym],
+                ..DebugData::default()
+            });
+            let p_vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(0),
+                ty: i32_ty.clone(),
+            });
+            fd.params.push(p_vid);
+            let bid = BlockId::new(m.blocks.len() as u32);
+            let mut blk = Block::default();
+            let c_id = m.consts.push(Const::Int32(ret_const as u32));
+            let c_vid = ValueId::new(m.values.len() as u32);
+            let c_iid = InstId::new(m.insts.len() as u32);
+            m.insts.push(Inst {
+                op: Op::LoadConst(c_id),
+                result: Some(c_vid),
+                block: bid,
+                loc: None,
+            });
+            m.values.push(Value {
+                def: ValueDef::Inst(c_iid),
+                ty: i32_ty.clone(),
+            });
+            blk.insts.push(c_iid);
+            let r_iid = InstId::new(m.insts.len() as u32);
+            m.insts.push(Inst {
+                op: Op::Return { value: Some(c_vid) },
+                result: None,
+                block: bid,
+                loc: None,
+            });
+            blk.insts.push(r_iid);
+            m.blocks.push(blk);
+            fd.blocks.push(bid);
+            m.functions.push(fd);
+            m.classes[cid.index()].methods.push(fid);
+            fid
+        };
+
+        let f_a = add_fn(&mut m, ClassId::new(0), "rawA", 11);
+        let f_b = add_fn(&mut m, ClassId::new(1), "rawB", 22);
+        let arc_m = Arc::new(m);
+
+        let ov1 = Arc::new(SymbolOverlay::from_parts(SymbolOverlayParts {
+            covered_classes: vec![true, true],
+            functions: vec![
+                FunctionSymbolOverride::new(None, Some("alphaFn".to_owned())),
+                FunctionSymbolOverride::new(None, Some("bravoFn".to_owned())),
+            ],
+            ..SymbolOverlayParts::default()
+        }));
+        let ov2 = Arc::new(SymbolOverlay::from_parts(SymbolOverlayParts {
+            covered_classes: vec![true, true],
+            functions: vec![
+                FunctionSymbolOverride::new(None, Some("renamedAlpha".to_owned())),
+                FunctionSymbolOverride::new(None, Some("renamedBravo".to_owned())),
+            ],
+            ..SymbolOverlayParts::default()
+        }));
+
+        let opts1 = EmitOptions {
+            symbol_overlay: Some(ov1),
+            ..EmitOptions::default()
+        };
+        let opts2 = EmitOptions {
+            symbol_overlay: Some(ov2),
+            ..EmitOptions::default()
+        };
+
+        let prep_ref = PreparedDecompile::new(&arc_m, &opts1);
+        let prep_arc = PreparedDecompile::from_arc(Arc::clone(&arc_m), &opts1);
+        assert!(prep_ref.pinned_module.is_none());
+        assert!(prep_arc.pinned_module.is_some());
+        assert!(prep_arc.single_static_names.is_some());
+        assert!(prep_arc.split_static_names.is_some());
+
+        // `approx_heap_bytes` excludes the caller's `Arc<Module>` allocation:
+        assert_eq!(prep_arc.approx_heap_bytes(), prep_ref.approx_heap_bytes());
+
+        // O(1) pointer fast-path on `&arc_m` and content fallback on a deep clone:
+        assert!(prep_arc.matches_module(&arc_m));
+        let cloned_m = (*arc_m).clone();
+        assert!(prep_arc.matches_module(&cloned_m));
+
+        // `replan_split` preserves `pinned_module` when given `&arc_m`, shares
+        // `Arc<DecompileIndex>`, and maintains invariant shared-index heap delta:
+        let replanned_arc = prep_arc.replan_split(&arc_m, &opts2);
+        assert!(replanned_arc.pinned_module.is_some());
+        assert!(Arc::ptr_eq(&prep_arc.index, &replanned_arc.index));
+        assert_eq!(
+            prep_arc.approx_heap_bytes() - prep_arc.split_plan_approx_heap_bytes(),
+            replanned_arc.approx_heap_bytes() - replanned_arc.split_plan_approx_heap_bytes(),
+        );
+        // `replan_split` on a different address (`&cloned_m`) clears `pinned_module`:
+        let replanned_cloned = prep_arc.replan_split(&cloned_m, &opts2);
+        assert!(replanned_cloned.pinned_module.is_none());
+
+        // Cached `StaticNameTable` parity across single-function, module, and split entry:
+        let fn_a1 = prep_arc.decompile_function(&arc_m, f_a, &opts1).unwrap();
+        assert!(fn_a1.text.contains("export function alphaFn(x: int): int"));
+        // Ad-hoc differing `opts2.symbol_overlay` builds a fresh one-off `StaticNameTable`:
+        let fn_a2 = prep_arc.decompile_function(&arc_m, f_a, &opts2).unwrap();
+        assert!(
+            fn_a2
+                .text
+                .contains("export function renamedAlpha(x: int): int")
+        );
+        let fn_b2 = replanned_arc
+            .decompile_function(&arc_m, f_b, &opts2)
+            .unwrap();
+        assert!(
+            fn_b2
+                .text
+                .contains("export function renamedBravo(x: int): int")
+        );
+
+        assert_eq!(
+            prep_arc.try_decompile_module(&arc_m, &opts1).unwrap().text,
+            decompile_module(&arc_m, &opts1).text
+        );
+        let split_expected = decompile_module_split(&arc_m, &opts2);
+        let split_got = replanned_arc.try_decompile_split(&arc_m, &opts2).unwrap();
+        assert_eq!(split_got.files, split_expected.files);
+        for (idx, exp) in split_expected.files.iter().enumerate() {
+            let entry = replanned_arc
+                .decompile_split_entry(&arc_m, idx, &opts2)
+                .unwrap()
+                .unwrap();
+            assert_eq!(&entry, exp);
+        }
     }
 }

@@ -762,8 +762,7 @@ impl<'a> Recover<'a> {
                         own: false,
                     });
                 } else {
-                    let sym_raw = crate::names::resolve_prop_str(self.overlay, *class, &raw);
-                    let fname = crate::static_folds::sanitize_static_field_name(&sym_raw);
+                    let fname = self.static_field_ident(*class, *field);
                     out.push(Stmt::StoreProp {
                         object,
                         dot_legal: is_legal_ident(&fname),
@@ -775,9 +774,7 @@ impl<'a> Recover<'a> {
             }
             Op::StoreStaticField { class, field, val } => {
                 self.record(op, Outcome::Expressed);
-                let raw = crate::static_folds::static_field_raw_name(self.module, *class, *field);
-                let sym_raw = crate::names::resolve_prop_str(self.overlay, *class, &raw);
-                let fname = crate::static_folds::sanitize_static_field_name(&sym_raw);
+                let fname = self.static_field_ident(*class, *field);
                 let fld_ty = self
                     .module
                     .class(*class)
@@ -793,7 +790,7 @@ impl<'a> Recover<'a> {
                         is_const: false,
                     });
                 } else {
-                    let owner = crate::static_folds::format_static_class_ty(self.module, *class);
+                    let owner = self.static_class_ty(*class);
                     if let Some(prov) = self.provenance.as_mut()
                         && let Some(blk) = self.active_prov_block
                     {
@@ -1900,12 +1897,16 @@ impl<'a> Recover<'a> {
         let mut active_inlines: HashSet<InstId> = HashSet::new();
         let max_aliases = self.module.values.len().max(1);
         let capture_prov = self.provenance.is_some();
+        if let Some(prov) = self.provenance.as_mut() {
+            prov.prov_arena.reset();
+        }
         let mut active_iids: Vec<crate::anchor::TrackedOrigin> = Vec::new();
-        let mut prov_stack: Vec<Vec<crate::anchor::TrackedProvItem>> = Vec::new();
+        let mut prov_stack: Vec<crate::anchor::ProvNodeId> = Vec::new();
 
         while let Some(step) = steps.pop() {
             let is_val_step = matches!(step, RecStep::Val(_) | RecStep::ValCoerceBool(_));
             let mut min_vals_len = vals.len();
+            let mut prov_shape = StepProvShape::LeafExpr;
             macro_rules! pop_one {
                 () => {{
                     let e = vals.pop().unwrap_or(Expr::SuperMarker);
@@ -2678,18 +2679,12 @@ impl<'a> Recover<'a> {
                                 self.push_check_cast_steps(*val, *target, *non_null, &mut steps);
                             }
                             Op::StaticInstanceOf { val, target } => {
-                                let ty_s = crate::static_folds::format_static_class_ty(
-                                    self.module,
-                                    *target,
-                                );
+                                let ty_s = self.static_class_ty(*target);
                                 steps.push(RecStep::BuildStaticInstanceOf(ty_s));
                                 steps.push(RecStep::Val(*val));
                             }
                             Op::LoadType { class } => {
-                                let ty_s = crate::static_folds::format_static_class_ty(
-                                    self.module,
-                                    *class,
-                                );
+                                let ty_s = self.static_class_ty(*class);
                                 if matches!(
                                     ty_s.as_str(),
                                     "null" | "undefined" | "Any" | "void" | "never"
@@ -2715,10 +2710,7 @@ impl<'a> Recover<'a> {
                                         captures: Vec::new(),
                                     });
                                 } else {
-                                    let cname = crate::static_folds::format_static_class_ty(
-                                        self.module,
-                                        *class,
-                                    );
+                                    let cname = self.static_class_ty(*class);
                                     vals.push(Expr::Call {
                                         callee: Box::new(Expr::Ident(cname)),
                                         this: None,
@@ -2728,11 +2720,7 @@ impl<'a> Recover<'a> {
                                 }
                             }
                             Op::NewArray { array_class, len } => {
-                                let (elem_ty, extra_dims) =
-                                    crate::static_folds::parse_static_array_ty(
-                                        self.module,
-                                        *array_class,
-                                    );
+                                let (elem_ty, extra_dims) = self.static_array_ty(*array_class);
                                 steps.push(RecStep::BuildStaticNewArray {
                                     elem_ty,
                                     extra_dims,
@@ -2760,10 +2748,7 @@ impl<'a> Recover<'a> {
                                     ))));
                                     steps.push(RecStep::Val(*obj));
                                 } else {
-                                    let sym_raw =
-                                        crate::names::resolve_prop_str(self.overlay, *class, &raw);
-                                    let fname =
-                                        crate::static_folds::sanitize_static_field_name(&sym_raw);
+                                    let fname = self.static_field_ident(*class, *field);
                                     steps.push(RecStep::BuildPropName {
                                         dot_legal: is_legal_ident(&fname),
                                         name: fname,
@@ -2772,23 +2757,12 @@ impl<'a> Recover<'a> {
                                 }
                             }
                             Op::LoadStaticField { class, field } => {
-                                let raw = crate::static_folds::static_field_raw_name(
-                                    self.module,
-                                    *class,
-                                    *field,
-                                );
-                                let sym_raw =
-                                    crate::names::resolve_prop_str(self.overlay, *class, &raw);
-                                let fname =
-                                    crate::static_folds::sanitize_static_field_name(&sym_raw);
+                                let fname = self.static_field_ident(*class, *field);
                                 if crate::static_folds::is_static_global_class(self.module, *class)
                                 {
                                     vals.push(Expr::Ident(fname));
                                 } else {
-                                    let owner = crate::static_folds::format_static_class_ty(
-                                        self.module,
-                                        *class,
-                                    );
+                                    let owner = self.static_class_ty(*class);
                                     vals.push(Expr::PropName {
                                         object: Box::new(Expr::Ident(owner)),
                                         dot_legal: is_legal_ident(&fname),
@@ -2832,14 +2806,60 @@ impl<'a> Recover<'a> {
                                 method,
                                 args,
                             } => {
-                                let mname = crate::names::resolve_prop_sym(
-                                    self.module,
-                                    self.overlay,
-                                    self.class_id,
-                                    *method,
-                                );
+                                let raw_mname = sym_str(self.module, *method);
+                                let (role, emitted_mname) = if raw_mname == "$_get" {
+                                    (
+                                        Some(crate::static_folds::StaticMethodRole::Operator {
+                                            raw_name: raw_mname.clone(),
+                                        }),
+                                        raw_mname,
+                                    )
+                                } else if let Some(raw_prop) =
+                                    raw_mname.strip_prefix("%%get-").filter(|p| !p.is_empty())
+                                {
+                                    let resolved = crate::names::resolve_prop_str(
+                                        self.overlay,
+                                        self.class_id,
+                                        raw_prop,
+                                    );
+                                    (
+                                        Some(crate::static_folds::StaticMethodRole::Getter {
+                                            raw_prop: raw_prop.to_string(),
+                                        }),
+                                        crate::static_folds::sanitize_static_field_name(&resolved),
+                                    )
+                                } else {
+                                    let resolved = crate::names::resolve_prop_sym(
+                                        self.module,
+                                        self.overlay,
+                                        self.class_id,
+                                        *method,
+                                    );
+                                    let clean = if self.overlay.is_some() && resolved != raw_mname {
+                                        crate::static_folds::sanitize_overlay_regular_static_callable(
+                                            &resolved,
+                                        )
+                                    } else {
+                                        sanitize(&resolved)
+                                    };
+                                    (
+                                        Some(crate::static_folds::StaticMethodRole::Regular {
+                                            raw_name: raw_mname.clone(),
+                                            raw_base: raw_mname,
+                                            has_async_prefix: false,
+                                        }),
+                                        clean,
+                                    )
+                                };
                                 self.push_member_or_invoke_call_steps(
-                                    None, "", &mname, false, *receiver, args, &mut steps,
+                                    None,
+                                    "",
+                                    role.as_ref(),
+                                    &emitted_mname,
+                                    false,
+                                    *receiver,
+                                    args,
+                                    &mut steps,
                                 );
                             }
                             Op::EtsEquals { strict, lhs, rhs } => {
@@ -2906,20 +2926,28 @@ impl<'a> Recover<'a> {
                         }
                     }
                     RecStep::BuildBinary(op) => {
+                        prov_shape = StepProvShape::Wrap(crate::anchor::ExprProvKind::Binary(op));
                         let right = Box::new(pop_one!());
                         let left = Box::new(pop_one!());
                         vals.push(Expr::Binary { op, left, right });
                     }
                     RecStep::BuildUnary(op) => {
+                        prov_shape = StepProvShape::Wrap(crate::anchor::ExprProvKind::Unary(op));
                         let operand = Box::new(pop_one!());
                         vals.push(Expr::Unary { op, operand });
                     }
                     RecStep::BuildCompare(op) => {
+                        prov_shape = StepProvShape::Wrap(crate::anchor::ExprProvKind::Compare(op));
                         let right = Box::new(pop_one!());
                         let left = Box::new(pop_one!());
                         vals.push(Expr::Compare { op, left, right });
                     }
                     RecStep::BuildPropName { name, dot_legal } => {
+                        if capture_prov {
+                            prov_shape = StepProvShape::Wrap(
+                                crate::anchor::ExprProvKind::PropName(name.clone()),
+                            );
+                        }
                         let object = Box::new(pop_one!());
                         vals.push(Expr::PropName {
                             object,
@@ -2928,20 +2956,36 @@ impl<'a> Recover<'a> {
                         });
                     }
                     RecStep::BuildPropDynConstKey(key) => {
+                        let key_prov = if let Some(prov) = self.provenance.as_mut() {
+                            let folded = active_iids
+                                .last()
+                                .copied()
+                                .map(crate::anchor::TrackedOrigin::as_folded);
+                            prov.prov_arena.push_leaf_expr(&key, folded)
+                        } else {
+                            crate::anchor::ProvNodeId::EMPTY
+                        };
+                        prov_shape = StepProvShape::PropDynConstKey(key_prov);
                         let object = Box::new(pop_one!());
                         vals.push(Expr::PropDyn { object, key });
                     }
                     RecStep::BuildPropIndex => {
+                        prov_shape = StepProvShape::Wrap(crate::anchor::ExprProvKind::PropIndex);
                         let index = Box::new(pop_one!());
                         let object = Box::new(pop_one!());
                         vals.push(Expr::PropIndex { object, index });
                     }
                     RecStep::BuildPropDyn => {
+                        prov_shape = StepProvShape::Wrap(crate::anchor::ExprProvKind::PropDyn);
                         let key = Box::new(pop_one!());
                         let object = Box::new(pop_one!());
                         vals.push(Expr::PropDyn { object, key });
                     }
                     RecStep::BuildDeletePropDyn => {
+                        prov_shape = StepProvShape::Wrap2(
+                            crate::anchor::ExprProvKind::Delete,
+                            crate::anchor::ExprProvKind::PropDyn,
+                        );
                         let key = Box::new(pop_one!());
                         let object = Box::new(pop_one!());
                         vals.push(Expr::Delete {
@@ -2949,6 +2993,16 @@ impl<'a> Recover<'a> {
                         });
                     }
                     RecStep::BuildTestPropNamed(left) => {
+                        let left_prov = if let Some(prov) = self.provenance.as_mut() {
+                            let folded = active_iids
+                                .last()
+                                .copied()
+                                .map(crate::anchor::TrackedOrigin::as_folded);
+                            prov.prov_arena.push_leaf_expr(&left, folded)
+                        } else {
+                            crate::anchor::ProvNodeId::EMPTY
+                        };
+                        prov_shape = StepProvShape::TestPropNamed(left_prov);
                         let right = Box::new(pop_one!());
                         vals.push(Expr::Compare {
                             op: CmpOp::In,
@@ -2957,19 +3011,24 @@ impl<'a> Recover<'a> {
                         });
                     }
                     RecStep::BuildIterResultObj => {
+                        prov_shape = StepProvShape::ConcatChildren;
                         let done = Box::new(pop_one!());
                         let value = Box::new(pop_one!());
                         vals.push(Expr::IterResultObj { value, done });
                     }
                     RecStep::BuildIter { op, status } => {
+                        prov_shape = StepProvShape::Wrap(crate::anchor::ExprProvKind::Iter(op));
                         let obj = Box::new(pop_one!());
                         vals.push(Expr::Iter { op, obj, status });
                     }
                     RecStep::BuildDynamicImport => {
+                        prov_shape =
+                            StepProvShape::Wrap(crate::anchor::ExprProvKind::DynamicImport);
                         let specifier = Box::new(pop_one!());
                         vals.push(Expr::DynamicImport { specifier });
                     }
                     RecStep::BuildRequireModule => {
+                        prov_shape = StepProvShape::CallIdentCallee("require");
                         let specifier = pop_one!();
                         vals.push(Expr::Call {
                             callee: Box::new(Expr::Ident("require".to_string())),
@@ -2984,6 +3043,7 @@ impl<'a> Recover<'a> {
                         kind,
                         super_callee,
                     } => {
+                        prov_shape = StepProvShape::Wrap(crate::anchor::ExprProvKind::Call);
                         let start = vals.len().saturating_sub(arg_count);
                         let args = split_vals!(start);
                         let this = has_this.then(|| Box::new(pop_one!()));
@@ -3000,6 +3060,7 @@ impl<'a> Recover<'a> {
                         });
                     }
                     RecStep::BuildSplitRecordStub(count) => {
+                        prov_shape = StepProvShape::DropChildrenEmpty;
                         let start = vals.len().saturating_sub(count);
                         vals.truncate(start);
                         if vals.len() < min_vals_len {
@@ -3013,6 +3074,7 @@ impl<'a> Recover<'a> {
                         kind,
                         cap_names,
                     } => {
+                        prov_shape = StepProvShape::DropChildrenEmpty;
                         let start = vals.len().saturating_sub(cap_names.len());
                         let drained = split_vals!(start);
                         let mut drain = drained.into_iter();
@@ -3034,6 +3096,7 @@ impl<'a> Recover<'a> {
                         members,
                         sendable,
                     } => {
+                        prov_shape = StepProvShape::ConcatChildren;
                         let heritage = Some(Box::new(pop_one!()));
                         vals.push(Expr::Class {
                             ctor,
@@ -3045,6 +3108,13 @@ impl<'a> Recover<'a> {
                         });
                     }
                     RecStep::BuildPrivate { name, test } => {
+                        if capture_prov {
+                            prov_shape = StepProvShape::Wrap(if test {
+                                crate::anchor::ExprProvKind::PrivateTest(name.clone())
+                            } else {
+                                crate::anchor::ExprProvKind::PrivateLoad(name.clone())
+                            });
+                        }
                         let object = Box::new(pop_one!());
                         vals.push(if test {
                             Expr::PrivateTest { object, name }
@@ -3053,26 +3123,34 @@ impl<'a> Recover<'a> {
                         });
                     }
                     RecStep::BuildCreateGenerator => {
+                        prov_shape =
+                            StepProvShape::Wrap(crate::anchor::ExprProvKind::CreateGenerator);
                         let func = Box::new(pop_one!());
                         vals.push(Expr::CreateGenerator { func });
                     }
                     RecStep::BuildYield => {
+                        prov_shape = StepProvShape::Wrap(crate::anchor::ExprProvKind::Yield);
                         let value = Box::new(pop_one!());
                         vals.push(Expr::Yield { value });
                     }
                     RecStep::BuildGenDriver(resume) => {
+                        prov_shape =
+                            StepProvShape::Wrap(crate::anchor::ExprProvKind::GeneratorDriver);
                         let genobj = Box::new(pop_one!());
                         vals.push(Expr::GeneratorDriver { resume, genobj });
                     }
                     RecStep::BuildAwait(uncaught) => {
+                        prov_shape = StepProvShape::Wrap(crate::anchor::ExprProvKind::Await);
                         let value = Box::new(pop_one!());
                         vals.push(Expr::Await { value, uncaught });
                     }
                     RecStep::BuildAsyncDriver(resolve) => {
+                        prov_shape = StepProvShape::Wrap(crate::anchor::ExprProvKind::AsyncDriver);
                         let value = Box::new(pop_one!());
                         vals.push(Expr::AsyncDriver { resolve, value });
                     }
                     RecStep::BuildAsyncGenResolve => {
+                        prov_shape = StepProvShape::AsyncGenResolve;
                         let done = Box::new(pop_one!());
                         let value = Box::new(pop_one!());
                         let genobj = Box::new(pop_one!());
@@ -3083,16 +3161,20 @@ impl<'a> Recover<'a> {
                         });
                     }
                     RecStep::BuildSuperDyn => {
+                        prov_shape =
+                            StepProvShape::Wrap(crate::anchor::ExprProvKind::SuperProp(None));
                         let key = Some(Box::new(pop_one!()));
                         vals.push(Expr::SuperProp { name: None, key });
                     }
                     RecStep::BuildArraySpread => {
+                        prov_shape = StepProvShape::Wrap(crate::anchor::ExprProvKind::ArraySpread);
                         let src = Box::new(pop_one!());
                         let index = Box::new(pop_one!());
                         let dst = Box::new(pop_one!());
                         vals.push(Expr::ArraySpread { dst, index, src });
                     }
                     RecStep::BuildRestObject(count) => {
+                        prov_shape = StepProvShape::Wrap(crate::anchor::ExprProvKind::RestObject);
                         let start = vals.len().saturating_sub(count);
                         let excluded = split_vals!(start);
                         let obj = Box::new(pop_one!());
@@ -3101,91 +3183,76 @@ impl<'a> Recover<'a> {
                     RecStep::BuildStaticThreeWayCmp(bop) => {
                         let right = pop_one!();
                         let left = pop_one!();
-                        let neg_one = || Expr::Unary {
-                            op: erek_ir::op::UnOp::Minus,
-                            operand: Box::new(Expr::Lit(Lit::Int64(1))),
-                        };
-                        let expr = match bop {
-                            erek_ir::StaticBinOp::FCmpg => {
-                                // IEEE-754 `fcmpg`: `<` -> `-1`, `==` -> `0`, `>` or `NaN` -> `+1`.
-                                Expr::Conditional {
-                                    cond: Box::new(Expr::Compare {
-                                        op: CmpOp::Less,
-                                        left: Box::new(left.clone()),
-                                        right: Box::new(right.clone()),
-                                    }),
-                                    then_expr: Box::new(neg_one()),
-                                    else_expr: Box::new(Expr::Conditional {
-                                        cond: Box::new(Expr::Compare {
-                                            op: CmpOp::Eq,
-                                            left: Box::new(left),
-                                            right: Box::new(right),
-                                        }),
-                                        then_expr: Box::new(Expr::Lit(Lit::Int64(0))),
-                                        else_expr: Box::new(Expr::Lit(Lit::Int64(1))),
-                                    }),
-                                }
-                            }
-                            erek_ir::StaticBinOp::FCmpl => {
-                                // IEEE-754 `fcmpl`: `>` -> `+1`, `==` -> `0`, `<` or `NaN` -> `-1`.
-                                Expr::Conditional {
-                                    cond: Box::new(Expr::Compare {
-                                        op: CmpOp::Greater,
-                                        left: Box::new(left.clone()),
-                                        right: Box::new(right.clone()),
-                                    }),
-                                    then_expr: Box::new(Expr::Lit(Lit::Int64(1))),
-                                    else_expr: Box::new(Expr::Conditional {
-                                        cond: Box::new(Expr::Compare {
-                                            op: CmpOp::Eq,
-                                            left: Box::new(left),
-                                            right: Box::new(right),
-                                        }),
-                                        then_expr: Box::new(Expr::Lit(Lit::Int64(0))),
-                                        else_expr: Box::new(neg_one()),
-                                    }),
-                                }
-                            }
-                            _ => Expr::Conditional {
-                                cond: Box::new(Expr::Compare {
-                                    op: CmpOp::Less,
-                                    left: Box::new(left.clone()),
-                                    right: Box::new(right.clone()),
-                                }),
-                                then_expr: Box::new(neg_one()),
-                                else_expr: Box::new(Expr::Conditional {
-                                    cond: Box::new(Expr::Compare {
-                                        op: CmpOp::Greater,
-                                        left: Box::new(left),
-                                        right: Box::new(right),
-                                    }),
-                                    then_expr: Box::new(Expr::Lit(Lit::Int64(1))),
-                                    else_expr: Box::new(Expr::Lit(Lit::Int64(0))),
-                                }),
-                            },
-                        };
-                        vals.push(expr);
+                        if let Some(prov) = self.provenance.as_mut() {
+                            let folded = active_iids
+                                .last()
+                                .copied()
+                                .map(crate::anchor::TrackedOrigin::as_folded);
+                            let dup_l = prov.prov_arena.push_leaf_expr_all_folded(&left, folded);
+                            let dup_r = prov.prov_arena.push_leaf_expr_all_folded(&right, folded);
+                            let tpl = build_static_three_way_cmp_expr(
+                                bop,
+                                template_placeholder_expr(0),
+                                template_placeholder_expr(1),
+                            );
+                            prov_shape =
+                                StepProvShape::ShallowTemplate(Box::new((tpl, vec![dup_l, dup_r])));
+                        }
+                        vals.push(build_static_three_way_cmp_expr(bop, left, right));
                     }
                     RecStep::PushExpr(e) => {
                         vals.push(e);
                     }
                     RecStep::WrapTopAsSpread => {
+                        prov_shape = StepProvShape::Wrap(crate::anchor::ExprProvKind::ArraySpread);
                         let e = pop_one!();
                         vals.push(static_spread_arg(e));
                     }
                     RecStep::CoerceTopToBool => {
                         let e = pop_one!();
-                        vals.push(coerce_expr_to_static_bool(e));
+                        let (coerced, shape) = coerce_expr_to_static_bool_with_prov(e);
+                        prov_shape = shape;
+                        vals.push(coerced);
                     }
                     RecStep::BuildStaticCast { from, to } => {
                         let src_expr = pop_one!();
-                        vals.push(build_static_cast_expr(from, to, src_expr));
+                        let widen_i32_lit = is_i32_range_int_lit_for_u64_cast(&src_expr);
+                        if let Some(prov) = self.provenance.as_mut() {
+                            let dup = if is_multi_ref_static_cast(from, to) {
+                                let folded = active_iids
+                                    .last()
+                                    .copied()
+                                    .map(crate::anchor::TrackedOrigin::as_folded);
+                                prov.prov_arena.push_leaf_expr_all_folded(&src_expr, folded)
+                            } else {
+                                crate::anchor::ProvNodeId::EMPTY
+                            };
+                            let tpl = build_static_cast_expr_ex(
+                                from,
+                                to,
+                                template_placeholder_expr(0),
+                                widen_i32_lit,
+                            );
+                            prov_shape = StepProvShape::ShallowTemplate(Box::new((tpl, vec![dup])));
+                        }
+                        vals.push(build_static_cast_expr_ex(from, to, src_expr, widen_i32_lit));
                     }
                     RecStep::BuildUnsignedCmpOperand {
                         bit_width,
                         src_is_64,
                     } => {
                         let src_expr = pop_one!();
+                        if capture_prov {
+                            let tpl = build_unsigned_cmp_operand_expr(
+                                bit_width,
+                                src_is_64,
+                                template_placeholder_expr(0),
+                            );
+                            prov_shape = StepProvShape::ShallowTemplate(Box::new((
+                                tpl,
+                                vec![crate::anchor::ProvNodeId::EMPTY],
+                            )));
+                        }
                         vals.push(build_unsigned_cmp_operand_expr(
                             bit_width, src_is_64, src_expr,
                         ));
@@ -3193,8 +3260,10 @@ impl<'a> Recover<'a> {
                     RecStep::BuildTypeAs(ty) => {
                         let inner = pop_one!();
                         if matches!(&inner, Expr::TypeAs { ty: inner_ty, .. } if inner_ty == &ty) {
+                            prov_shape = StepProvShape::ConcatChildren;
                             vals.push(inner);
                         } else {
+                            prov_shape = StepProvShape::Wrap(crate::anchor::ExprProvKind::TypeAs);
                             vals.push(Expr::TypeAs {
                                 expr: Box::new(inner),
                                 ty,
@@ -3202,10 +3271,15 @@ impl<'a> Recover<'a> {
                         }
                     }
                     RecStep::BuildNonNull => {
+                        prov_shape = StepProvShape::Wrap(crate::anchor::ExprProvKind::NonNull);
                         let expr = Box::new(pop_one!());
                         vals.push(Expr::NonNull { expr });
                     }
                     RecStep::BuildStaticInstanceOf(ty) => {
+                        if capture_prov {
+                            prov_shape =
+                                StepProvShape::CompareTrailingIdent(CmpOp::InstanceOf, ty.clone());
+                        }
                         let left = Box::new(pop_one!());
                         vals.push(Expr::Compare {
                             op: CmpOp::InstanceOf,
@@ -3217,6 +3291,8 @@ impl<'a> Recover<'a> {
                         elem_ty,
                         extra_dims,
                     } => {
+                        prov_shape =
+                            StepProvShape::Wrap(crate::anchor::ExprProvKind::StaticNewArray);
                         let len = Box::new(pop_one!());
                         vals.push(Expr::StaticNewArray {
                             elem_ty,
@@ -3229,6 +3305,12 @@ impl<'a> Recover<'a> {
                         dot_legal,
                         arg_count,
                     } => {
+                        if capture_prov {
+                            prov_shape = StepProvShape::Wrap2(
+                                crate::anchor::ExprProvKind::Call,
+                                crate::anchor::ExprProvKind::PropName(name.clone()),
+                            );
+                        }
                         let start = vals.len().saturating_sub(arg_count);
                         let args = split_vals!(start);
                         let receiver = Box::new(pop_one!());
@@ -3244,6 +3326,16 @@ impl<'a> Recover<'a> {
                         });
                     }
                     RecStep::BuildStaticNamedCall { callee, arg_count } => {
+                        let callee_prov = if let Some(prov) = self.provenance.as_mut() {
+                            let folded = active_iids
+                                .last()
+                                .copied()
+                                .map(crate::anchor::TrackedOrigin::as_folded);
+                            prov.prov_arena.push_leaf_expr(&callee, folded)
+                        } else {
+                            crate::anchor::ProvNodeId::EMPTY
+                        };
+                        prov_shape = StepProvShape::StaticNamedCall(callee_prov);
                         let start = vals.len().saturating_sub(arg_count);
                         let args = split_vals!(start);
                         vals.push(Expr::Call {
@@ -3254,6 +3346,7 @@ impl<'a> Recover<'a> {
                         });
                     }
                     RecStep::BuildStaticInvokeReceiverCall { arg_count } => {
+                        prov_shape = StepProvShape::Wrap(crate::anchor::ExprProvKind::Call);
                         let start = vals.len().saturating_sub(arg_count);
                         let args = split_vals!(start);
                         let receiver = Box::new(pop_one!());
@@ -3265,6 +3358,7 @@ impl<'a> Recover<'a> {
                         });
                     }
                     RecStep::BuildEtsIsTrue => {
+                        prov_shape = StepProvShape::CallIdentCallee("Boolean");
                         let v = pop_one!();
                         vals.push(Expr::Call {
                             callee: Box::new(Expr::Ident("Boolean".to_string())),
@@ -3274,6 +3368,9 @@ impl<'a> Recover<'a> {
                         });
                     }
                     RecStep::BuildEtsIsNullValue => {
+                        prov_shape = StepProvShape::Wrap(crate::anchor::ExprProvKind::Compare(
+                            CmpOp::StrictEq,
+                        ));
                         let left = Box::new(pop_one!());
                         vals.push(Expr::Compare {
                             op: CmpOp::StrictEq,
@@ -3285,6 +3382,7 @@ impl<'a> Recover<'a> {
                         kind,
                         is_null_sentinel,
                     } => {
+                        prov_shape = StepProvShape::Wrap(crate::anchor::ExprProvKind::EtsAsync);
                         let arg = Box::new(pop_one!());
                         vals.push(Expr::EtsAsync {
                             kind,
@@ -3293,6 +3391,7 @@ impl<'a> Recover<'a> {
                         });
                     }
                     RecStep::BuildFallback { op, note, count } => {
+                        prov_shape = StepProvShape::Wrap(crate::anchor::ExprProvKind::Fallback(op));
                         let start = vals.len().saturating_sub(count);
                         let operands = split_vals!(start);
                         vals.push(Expr::Fallback { op, note, operands });
@@ -3300,7 +3399,7 @@ impl<'a> Recover<'a> {
                 }
             } // end 'step
 
-            if capture_prov {
+            if let Some(prov) = self.provenance.as_mut() {
                 let min_idx = min_vals_len.min(prov_stack.len());
                 let popped_children = prov_stack.split_off(min_idx);
                 let step_origin = if is_val_step {
@@ -3310,18 +3409,19 @@ impl<'a> Recover<'a> {
                 };
                 let mut idx = min_idx;
                 if idx < vals.len() {
-                    let combined = crate::anchor::combine_step_prov_items(
+                    let nid = combine_step_prov_node(
+                        &mut prov.prov_arena,
                         &vals[idx],
                         step_origin,
-                        popped_children,
+                        prov_shape,
+                        &popped_children,
                     );
-                    prov_stack.push(combined);
+                    prov_stack.push(nid);
                     idx += 1;
                 }
                 while idx < vals.len() {
-                    let combined =
-                        crate::anchor::combine_step_prov_items(&vals[idx], step_origin, Vec::new());
-                    prov_stack.push(combined);
+                    let nid = prov.prov_arena.push_leaf_expr(&vals[idx], step_origin);
+                    prov_stack.push(nid);
                     idx += 1;
                 }
             }
@@ -3329,12 +3429,11 @@ impl<'a> Recover<'a> {
 
         if let Some(prov) = self.provenance.as_mut()
             && let Some(blk) = self.active_prov_block
-            && let Some(items) = prov_stack.pop()
+            && let Some(root_nid) = prov_stack.pop()
         {
-            prov.per_block
-                .entry(blk)
-                .or_default()
-                .extend_tracked_items(items);
+            let bp = prov.per_block.entry(blk).or_default();
+            prov.prov_arena.flatten_into(root_nid, bp);
+            prov.prov_arena.reset();
         }
 
         vals.pop().unwrap_or(Expr::SuperMarker)
@@ -3635,10 +3734,19 @@ impl<'a> Recover<'a> {
                     Lit::MethodRef(f) => {
                         let raw_mname =
                             pending.take().unwrap_or_else(|| format!("m${}", f.index()));
-                        let mname = crate::names::overlay_func_leaf_name(self.overlay, *f)
-                            .unwrap_or_else(|| {
-                                crate::names::resolve_prop_str(self.overlay, ctor_cid, &raw_mname)
+                        let ov_mname = crate::names::overlay_func_leaf_name(self.overlay, *f)
+                            .or_else(|| {
+                                self.overlay
+                                    .and_then(|ov| ov.property_name_in_class(ctor_cid, &raw_mname))
+                                    .map(str::to_string)
                             });
+                        let mname = match ov_mname {
+                            Some(ov) if ov == "constructor" && raw_mname != "constructor" => {
+                                "constructor_".to_string()
+                            }
+                            Some(ov) => ov,
+                            None => raw_mname,
+                        };
                         let attrs = member_attrs.get(member_idx).cloned();
                         member_idx += 1;
                         members.push(crate::expr::ClassMember {
@@ -3857,6 +3965,86 @@ impl<'a> Recover<'a> {
         self.index
             .map(|i| &i.static_lambdas)
             .or(self.owned_static_lambdas.as_ref())
+    }
+
+    #[inline]
+    pub(super) fn active_static_names(&self) -> Option<&crate::static_folds::StaticNameTable> {
+        self.static_names.or(self.owned_static_names.as_ref())
+    }
+
+    #[inline]
+    pub(super) fn static_class_ty(&self, class: erek_ir::ClassId) -> String {
+        match self.active_static_names() {
+            Some(t) => t.format_class_ty(self.module, class),
+            None => crate::static_folds::format_static_class_ty(self.module, class),
+        }
+    }
+
+    #[inline]
+    pub(super) fn static_array_ty(&self, array_class: erek_ir::ClassId) -> (String, usize) {
+        match self.active_static_names() {
+            Some(t) => t.parse_array_ty(self.module, array_class),
+            None => crate::static_folds::parse_static_array_ty(self.module, array_class),
+        }
+    }
+
+    pub(super) fn static_field_ident(
+        &self,
+        class: erek_ir::ClassId,
+        field: erek_ir::FieldId,
+    ) -> String {
+        if let Some(ident) = self
+            .active_static_names()
+            .and_then(|t| t.field_ident(class, field))
+        {
+            return ident.to_string();
+        }
+        let raw = crate::static_folds::static_field_raw_name(self.module, class, field);
+        let disp = if let Some(raw_prop) = raw.strip_prefix("%%property-").filter(|p| !p.is_empty())
+        {
+            let resolved = crate::names::resolve_prop_str(self.overlay, class, raw_prop);
+            format!("%%property-{resolved}")
+        } else {
+            crate::names::resolve_prop_str(self.overlay, class, &raw)
+        };
+        crate::static_folds::sanitize_static_field_name(&disp)
+    }
+
+    pub(super) fn static_func_ident(&self, callee: FuncId) -> String {
+        if let Some(ident) = self
+            .active_static_names()
+            .and_then(|t| t.func_ident(callee))
+        {
+            return ident.to_string();
+        }
+        let Some(cfd) = self.module.func(callee) else {
+            return format!("fn_{}", callee.index());
+        };
+        let is_global = crate::static_folds::is_static_global_class(self.module, cfd.class_id);
+        match crate::static_folds::StaticMethodRole::classify(self.module, cfd, is_global) {
+            crate::static_folds::StaticMethodRole::StaticInit => "<cctor>".to_string(),
+            crate::static_folds::StaticMethodRole::Constructor => "<ctor>".to_string(),
+            crate::static_folds::StaticMethodRole::Getter { raw_prop }
+            | crate::static_folds::StaticMethodRole::Setter { raw_prop } => {
+                let resolved =
+                    crate::names::resolve_prop_str(self.overlay, cfd.class_id, &raw_prop);
+                crate::static_folds::sanitize_static_field_name(&resolved)
+            }
+            crate::static_folds::StaticMethodRole::Operator { raw_name } => raw_name,
+            crate::static_folds::StaticMethodRole::Regular { raw_base, .. } => {
+                if let Some(ov) = crate::names::overlay_func_leaf_name(self.overlay, callee)
+                    .or_else(|| {
+                        self.overlay
+                            .and_then(|o| o.property_name_in_class(cfd.class_id, &raw_base))
+                            .map(str::to_string)
+                    })
+                {
+                    crate::static_folds::sanitize_overlay_regular_static_callable(&ov)
+                } else {
+                    sanitize(&raw_base)
+                }
+            }
+        }
     }
 
     /// Precompute same-block `obj = NewObject { class }; ... CallStatic { callee: <ctor>, args: [obj, ...] }`
@@ -4336,9 +4524,7 @@ impl<'a> Recover<'a> {
                     Op::StoreStaticField { class, field, .. }
                         if crate::static_folds::is_static_global_class(self.module, *class) =>
                     {
-                        let raw =
-                            crate::static_folds::static_field_raw_name(self.module, *class, *field);
-                        out.insert(crate::static_folds::sanitize_static_field_name(&raw));
+                        out.insert(self.static_field_ident(*class, *field));
                     }
                     _ => {}
                 }
@@ -4494,7 +4680,7 @@ impl<'a> Recover<'a> {
                 {
                     arg_exprs.push(static_spread_arg(last_arg));
                 }
-                let cname = crate::static_folds::format_static_class_ty(self.module, class_id);
+                let cname = self.static_class_ty(class_id);
                 if let Some((blk, emark, imark)) = prov_marks
                     && let Some(prov) = self.provenance.as_mut()
                 {
@@ -4634,49 +4820,56 @@ impl<'a> Recover<'a> {
                     receiver,
                     args,
                 } if args.len() == 1 || args.len() == 2 => {
-                    let mname = self
-                        .module
-                        .func(*callee)
-                        .map(|f| sym_str(self.module, f.name))
-                        .unwrap_or_default();
-                    if args.len() == 2 && mname == "$_set" {
-                        self.record(op, Outcome::Expressed);
-                        let object = self.expr_of(*receiver);
-                        let index = self.expr_of(args[0]);
-                        let expected = self.callee_param_ty(*callee, 2);
-                        let value = self.expr_of_expected_ty(args[1], expected.as_ref());
-                        out.push(Stmt::StoreIndex {
-                            object,
-                            index,
-                            value,
-                            own: false,
-                        });
-                        return true;
-                    }
-                    if args.len() == 1
-                        && let Some(prop) = mname.strip_prefix("%%set-")
-                        && !prop.is_empty()
-                    {
-                        self.record(op, Outcome::Expressed);
-                        self.active_inst_precision = crate::anchor::AnchorPrecision::Folded;
-                        let owner_cid = self
-                            .module
-                            .func(*callee)
-                            .map_or(self.class_id, |f| f.class_id);
-                        let sym_prop =
-                            crate::names::resolve_prop_str(self.overlay, owner_cid, prop);
-                        let prop_s = sanitize(&sym_prop);
-                        let object = self.expr_of(*receiver);
-                        let expected = self.callee_param_ty(*callee, 1);
-                        let value = self.expr_of_expected_ty(args[0], expected.as_ref());
-                        out.push(Stmt::StoreProp {
-                            object,
-                            dot_legal: is_legal_ident(&prop_s),
-                            name: prop_s,
-                            value,
-                            own: false,
-                        });
-                        return true;
+                    if let Some(cfd) = self.module.func(*callee) {
+                        let is_global =
+                            crate::static_folds::is_static_global_class(self.module, cfd.class_id);
+                        let role = crate::static_folds::StaticMethodRole::classify(
+                            self.module,
+                            cfd,
+                            is_global,
+                        );
+                        if args.len() == 2
+                            && matches!(
+                                &role,
+                                crate::static_folds::StaticMethodRole::Operator { raw_name }
+                                    if raw_name == "$_set"
+                            )
+                        {
+                            self.record(op, Outcome::Expressed);
+                            let object = self.expr_of(*receiver);
+                            let index = self.expr_of(args[0]);
+                            let expected = self.callee_param_ty(*callee, 2);
+                            let value = self.expr_of_expected_ty(args[1], expected.as_ref());
+                            out.push(Stmt::StoreIndex {
+                                object,
+                                index,
+                                value,
+                                own: false,
+                            });
+                            return true;
+                        }
+                        if args.len() == 1
+                            && matches!(
+                                &role,
+                                crate::static_folds::StaticMethodRole::Setter { raw_prop }
+                                    if !raw_prop.is_empty()
+                            )
+                        {
+                            self.record(op, Outcome::Expressed);
+                            self.active_inst_precision = crate::anchor::AnchorPrecision::Folded;
+                            let prop_s = self.static_func_ident(*callee);
+                            let object = self.expr_of(*receiver);
+                            let expected = self.callee_param_ty(*callee, 1);
+                            let value = self.expr_of_expected_ty(args[0], expected.as_ref());
+                            out.push(Stmt::StoreProp {
+                                object,
+                                dot_legal: is_legal_ident(&prop_s),
+                                name: prop_s,
+                                value,
+                                own: false,
+                            });
+                            return true;
+                        }
                     }
                 }
                 Op::EtsCallByName {
@@ -4704,8 +4897,9 @@ impl<'a> Recover<'a> {
                     {
                         self.record(op, Outcome::Expressed);
                         self.active_inst_precision = crate::anchor::AnchorPrecision::Folded;
-                        let prop_s =
+                        let sym_prop =
                             crate::names::resolve_prop_str(self.overlay, self.class_id, prop);
+                        let prop_s = crate::static_folds::sanitize_static_field_name(&sym_prop);
                         let object = self.expr_of(*receiver);
                         let value = self.expr_of(args[0]);
                         out.push(Stmt::StoreProp {
@@ -4720,10 +4914,23 @@ impl<'a> Recover<'a> {
                 }
                 Op::CallStatic { callee, args } => {
                     if let Some(cfd) = self.module.func(*callee) {
-                        let mname = sym_str(self.module, cfd.name);
                         let is_static = cfd.modifiers.contains(erek_ir::Modifiers::STATIC);
                         let owner_cid = cfd.class_id;
-                        if !is_static && args.len() == 3 && mname == "$_set" {
+                        let is_global =
+                            crate::static_folds::is_static_global_class(self.module, owner_cid);
+                        let role = crate::static_folds::StaticMethodRole::classify(
+                            self.module,
+                            cfd,
+                            is_global,
+                        );
+                        if !is_static
+                            && args.len() == 3
+                            && matches!(
+                                &role,
+                                crate::static_folds::StaticMethodRole::Operator { raw_name }
+                                    if raw_name == "$_set"
+                            )
+                        {
                             self.record(op, Outcome::Expressed);
                             let object = self.expr_of(args[0]);
                             let index = self.expr_of(args[1]);
@@ -4737,21 +4944,22 @@ impl<'a> Recover<'a> {
                             });
                             return true;
                         }
-                        if let Some(prop) = mname.strip_prefix("%%set-")
-                            && !prop.is_empty()
-                        {
-                            self.active_inst_precision = crate::anchor::AnchorPrecision::Folded;
-                            let sym_prop =
-                                crate::names::resolve_prop_str(self.overlay, owner_cid, prop);
-                            let prop_s = sanitize(&sym_prop);
-                            if is_static && args.len() == 1 {
-                                self.record(op, Outcome::Expressed);
-                                let expected = self.callee_param_ty(*callee, 0);
-                                let value = self.expr_of_expected_ty(args[0], expected.as_ref());
-                                if crate::static_folds::is_static_global_class(
-                                    self.module,
-                                    owner_cid,
-                                ) {
+                        if matches!(
+                            &role,
+                            crate::static_folds::StaticMethodRole::Setter { raw_prop }
+                                if !raw_prop.is_empty()
+                        ) {
+                            let cfd_arity =
+                                crate::static_folds::static_formal_arity(self.module, cfd);
+                            let prop_s = self.static_func_ident(*callee);
+                            if is_global {
+                                if args.len() == 1 && cfd_arity == 1 {
+                                    self.active_inst_precision =
+                                        crate::anchor::AnchorPrecision::Folded;
+                                    self.record(op, Outcome::Expressed);
+                                    let expected = self.callee_param_ty(*callee, 0);
+                                    let value =
+                                        self.expr_of_expected_ty(args[0], expected.as_ref());
                                     out.push(Stmt::GlobalStore {
                                         name: prop_s,
                                         value,
@@ -4759,30 +4967,49 @@ impl<'a> Recover<'a> {
                                         lexical_record: false,
                                         is_const: false,
                                     });
-                                } else {
-                                    let owner = crate::static_folds::format_static_class_ty(
-                                        self.module,
-                                        owner_cid,
-                                    );
-                                    if let Some(prov) = self.provenance.as_mut()
-                                        && let Some(blk) = self.active_prov_block
-                                    {
-                                        prov.per_block
-                                            .entry(blk)
-                                            .or_default()
-                                            .ident_exprs
-                                            .push((owner.clone(), None));
-                                    }
+                                    return true;
+                                } else if args.len() == 2 && cfd_arity == 2 {
+                                    self.active_inst_precision =
+                                        crate::anchor::AnchorPrecision::Folded;
+                                    self.record(op, Outcome::Expressed);
+                                    let object = self.expr_of(args[0]);
+                                    let expected = self.callee_param_ty(*callee, 1);
+                                    let value =
+                                        self.expr_of_expected_ty(args[1], expected.as_ref());
                                     out.push(Stmt::StoreProp {
-                                        object: Expr::Ident(owner),
+                                        object,
                                         dot_legal: is_legal_ident(&prop_s),
                                         name: prop_s,
                                         value,
                                         own: false,
                                     });
+                                    return true;
                                 }
+                            } else if is_static && args.len() == 1 {
+                                self.active_inst_precision = crate::anchor::AnchorPrecision::Folded;
+                                self.record(op, Outcome::Expressed);
+                                let expected = self.callee_param_ty(*callee, 0);
+                                let value = self.expr_of_expected_ty(args[0], expected.as_ref());
+                                let owner = self.static_class_ty(owner_cid);
+                                if let Some(prov) = self.provenance.as_mut()
+                                    && let Some(blk) = self.active_prov_block
+                                {
+                                    prov.per_block
+                                        .entry(blk)
+                                        .or_default()
+                                        .ident_exprs
+                                        .push((owner.clone(), None));
+                                }
+                                out.push(Stmt::StoreProp {
+                                    object: Expr::Ident(owner),
+                                    dot_legal: is_legal_ident(&prop_s),
+                                    name: prop_s,
+                                    value,
+                                    own: false,
+                                });
                                 return true;
                             } else if !is_static && args.len() == 2 {
+                                self.active_inst_precision = crate::anchor::AnchorPrecision::Folded;
                                 self.record(op, Outcome::Expressed);
                                 let expected = self.callee_param_ty(*callee, 1);
                                 if self.is_this_value(args[0])
@@ -4864,7 +5091,7 @@ impl<'a> Recover<'a> {
             return;
         }
 
-        let mut ty_s = crate::static_folds::format_static_class_ty(self.module, target);
+        let mut ty_s = self.static_class_ty(target);
         if !non_null
             && !matches!(ty_s.as_str(), "Any" | "undefined" | "void")
             && !ty_s.contains("undefined")
@@ -4961,25 +5188,7 @@ impl<'a> Recover<'a> {
             }
             return;
         };
-        let raw_mname = sym_str(self.module, cfd.name);
-        let unmangled_mname = raw_mname
-            .strip_prefix("%%async-")
-            .map(str::to_string)
-            .unwrap_or(raw_mname);
         let owner_cid = cfd.class_id;
-        let mname = if matches!(
-            unmangled_mname.as_str(),
-            "<ctor>" | "<cctor>" | "$_get" | "$_set" | "$_invoke"
-        ) || unmangled_mname.starts_with("%%get-")
-            || unmangled_mname.starts_with("%%set-")
-            || crate::static_folds::is_ets_function_invoke_name(&unmangled_mname)
-        {
-            unmangled_mname
-        } else {
-            crate::names::overlay_func_leaf_name(self.overlay, callee).unwrap_or_else(|| {
-                crate::names::resolve_prop_str(self.overlay, owner_cid, &unmangled_mname)
-            })
-        };
         let owner_desc = self
             .module
             .class(owner_cid)
@@ -4987,12 +5196,16 @@ impl<'a> Recover<'a> {
             .unwrap_or_default();
         let is_static = cfd.modifiers.contains(erek_ir::Modifiers::STATIC);
         let is_global_owner = crate::static_folds::is_static_global_class(self.module, owner_cid);
+        let role =
+            crate::static_folds::StaticMethodRole::classify(self.module, cfd, is_global_owner);
 
         // Constructor calls reaching expression position (`super(...)` / `this(...)`).
-        if (cfd.kind == FunctionKind::Constructor || mname == "<ctor>")
+        if role == crate::static_folds::StaticMethodRole::Constructor
             && !args.is_empty()
             && self.is_this_value(args[0])
             && let Some(my_fd) = self.module.func(self.func)
+            && (my_fd.kind == FunctionKind::Constructor
+                || sym_str(self.module, my_fd.name) == "<ctor>")
         {
             let mut rest_slice = &args[1..];
             if owner_cid != my_fd.class_id && is_stdlib_error_class(self.module, owner_cid) {
@@ -5024,26 +5237,32 @@ impl<'a> Recover<'a> {
             return;
         }
 
-        // Static / global / instance getter (`%%get-prop`).
-        if let Some(prop) = mname.strip_prefix("%%get-")
-            && !prop.is_empty()
-        {
-            let sym_prop = crate::names::resolve_prop_str(self.overlay, owner_cid, prop);
-            let prop_s = sanitize(&sym_prop);
-            if is_global_owner && args.is_empty() {
-                vals.push(Expr::Ident(prop_s));
-                return;
-            }
-            if is_static && args.is_empty() {
-                let owner = crate::static_folds::format_static_class_ty(self.module, owner_cid);
+        // Static / global / instance getter (`%%get-prop` or `FunctionKind::Getter`).
+        if matches!(role, crate::static_folds::StaticMethodRole::Getter { .. }) {
+            let prop_s = self.static_func_ident(callee);
+            if is_global_owner {
+                let cfd_arity = crate::static_folds::static_formal_arity(self.module, cfd);
+                if args.is_empty() && cfd_arity == 0 {
+                    vals.push(Expr::Ident(prop_s));
+                    return;
+                }
+                if args.len() == 1 && cfd_arity == 1 {
+                    steps.push(RecStep::BuildPropName {
+                        dot_legal: is_legal_ident(&prop_s),
+                        name: prop_s,
+                    });
+                    steps.push(RecStep::Val(args[0]));
+                    return;
+                }
+            } else if is_static && args.is_empty() {
+                let owner = self.static_class_ty(owner_cid);
                 vals.push(Expr::PropName {
                     object: Box::new(Expr::Ident(owner)),
                     dot_legal: is_legal_ident(&prop_s),
                     name: prop_s,
                 });
                 return;
-            }
-            if !is_static && args.len() == 1 {
+            } else if !is_static && args.len() == 1 {
                 if self.is_this_value(args[0]) && self.is_ancestor_class_of_current(owner_cid) {
                     vals.push(Expr::SuperProp {
                         name: Some(prop_s),
@@ -5060,11 +5279,13 @@ impl<'a> Recover<'a> {
             }
         }
 
+        let emitted_ident = self.static_func_ident(callee);
+
         // Top-level `*ETSGLOBAL;` function call -> `funcName(args...)`.
         if is_global_owner {
             let spread_last = self.is_static_varargs_call(callee, args.len());
             steps.push(RecStep::BuildStaticNamedCall {
-                callee: Box::new(Expr::Ident(sanitize(&mname))),
+                callee: Box::new(Expr::Ident(emitted_ident)),
                 arg_count: args.len(),
             });
             for (i, &a) in args.iter().enumerate().rev() {
@@ -5080,18 +5301,38 @@ impl<'a> Recover<'a> {
         // `Modifiers::STATIC` method on a `ClassRole::Normal` class -> `ClassName.method(args...)`.
         if is_static || args.is_empty() {
             let spread_last = self.is_static_varargs_call(callee, args.len());
-            let callee_expr = if owner_desc == "Lstd/core/Array;" && mname == "create" {
+            let is_array_create = owner_desc == "Lstd/core/Array;"
+                && matches!(
+                    &role,
+                    crate::static_folds::StaticMethodRole::Regular { raw_base, .. }
+                        if raw_base == "create"
+                );
+            let is_op_invoke = matches!(
+                &role,
+                crate::static_folds::StaticMethodRole::Operator { raw_name }
+                    if raw_name == "$_invoke"
+            );
+            let callee_expr = if is_array_create {
                 Box::new(Expr::Ident("Array.create<Any>".to_string()))
-            } else if mname == "$_invoke" {
-                let owner = static_call_owner_name(self.module, owner_cid, &owner_desc);
+            } else if is_op_invoke {
+                let owner = static_call_owner_name_with_table(
+                    self.module,
+                    self.active_static_names(),
+                    owner_cid,
+                    &owner_desc,
+                );
                 Box::new(Expr::Ident(owner))
             } else {
-                let owner = static_call_owner_name(self.module, owner_cid, &owner_desc);
-                let clean_m = sanitize(&mname);
+                let owner = static_call_owner_name_with_table(
+                    self.module,
+                    self.active_static_names(),
+                    owner_cid,
+                    &owner_desc,
+                );
                 Box::new(Expr::PropName {
                     object: Box::new(Expr::Ident(owner)),
-                    dot_legal: is_legal_ident(&clean_m),
-                    name: clean_m,
+                    dot_legal: is_legal_ident(&emitted_ident),
+                    name: emitted_ident,
                 })
             };
             steps.push(RecStep::BuildStaticNamedCall {
@@ -5112,10 +5353,9 @@ impl<'a> Recover<'a> {
         let recv = args[0];
         let rest = &args[1..];
         if self.is_this_value(recv) && self.is_ancestor_class_of_current(owner_cid) {
-            let clean_m = sanitize(&mname);
             steps.push(RecStep::BuildStaticNamedCall {
                 callee: Box::new(Expr::SuperProp {
-                    name: Some(clean_m),
+                    name: Some(emitted_ident),
                     key: None,
                 }),
                 arg_count: rest.len(),
@@ -5136,7 +5376,8 @@ impl<'a> Recover<'a> {
         self.push_member_or_invoke_call_steps(
             Some(callee),
             &owner_desc,
-            &mname,
+            Some(&role),
+            &emitted_ident,
             owner_is_synthetic,
             recv,
             rest,
@@ -5151,26 +5392,13 @@ impl<'a> Recover<'a> {
         args: &[ValueId],
         steps: &mut Vec<RecStep>,
     ) {
-        let (mname, owner_desc, owner_is_synthetic) = match self.module.func(callee) {
+        let (role, emitted_mname, owner_desc, owner_is_synthetic) = match self.module.func(callee) {
             Some(cfd) => {
-                let raw = sym_str(self.module, cfd.name);
-                let unmangled = raw
-                    .strip_prefix("%%async-")
-                    .map(str::to_string)
-                    .unwrap_or(raw);
-                let n = if matches!(
-                    unmangled.as_str(),
-                    "<ctor>" | "<cctor>" | "$_get" | "$_set" | "$_invoke"
-                ) || unmangled.starts_with("%%get-")
-                    || unmangled.starts_with("%%set-")
-                    || crate::static_folds::is_ets_function_invoke_name(&unmangled)
-                {
-                    unmangled
-                } else {
-                    crate::names::overlay_func_leaf_name(self.overlay, callee).unwrap_or_else(
-                        || crate::names::resolve_prop_str(self.overlay, cfd.class_id, &unmangled),
-                    )
-                };
+                let is_global =
+                    crate::static_folds::is_static_global_class(self.module, cfd.class_id);
+                let role =
+                    crate::static_folds::StaticMethodRole::classify(self.module, cfd, is_global);
+                let ident = self.static_func_ident(callee);
                 let desc = self
                     .module
                     .class(cfd.class_id)
@@ -5183,14 +5411,15 @@ impl<'a> Recover<'a> {
                     || self
                         .static_lambdas()
                         .is_some_and(|r| r.suppressed_classes.contains(&cfd.class_id));
-                (n, desc, syn)
+                (Some(role), ident, desc, syn)
             }
-            None => (format!("fn_{}", callee.index()), String::new(), false),
+            None => (None, format!("fn_{}", callee.index()), String::new(), false),
         };
         self.push_member_or_invoke_call_steps(
             Some(callee),
             &owner_desc,
-            &mname,
+            role.as_ref(),
+            &emitted_mname,
             owner_is_synthetic,
             receiver,
             args,
@@ -5200,26 +5429,41 @@ impl<'a> Recover<'a> {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "member/invoke call recovery threads callee metadata, owner descriptor, receiver, args, and step stack"
+        reason = "member/invoke call recovery threads callee metadata, raw role, emitted ident, owner descriptor, receiver, args, and step stack"
     )]
     fn push_member_or_invoke_call_steps(
         &self,
         callee: Option<FuncId>,
         owner_desc: &str,
-        mname: &str,
+        role: Option<&crate::static_folds::StaticMethodRole>,
+        emitted_mname: &str,
         owner_is_synthetic: bool,
         receiver: ValueId,
         args: &[ValueId],
         steps: &mut Vec<RecStep>,
     ) {
-        if mname == "$_get" && args.len() == 1 {
+        if matches!(
+            role,
+            Some(crate::static_folds::StaticMethodRole::Operator { raw_name })
+                if raw_name == "$_get"
+        ) && args.len() == 1
+        {
             steps.push(RecStep::BuildPropIndex);
             steps.push(RecStep::Val(args[0]));
             steps.push(RecStep::Val(receiver));
             return;
         }
+        let raw_regular_base = match role {
+            Some(crate::static_folds::StaticMethodRole::Regular { raw_base, .. }) => {
+                Some(raw_base.as_str())
+            }
+            Some(crate::static_folds::StaticMethodRole::Operator { raw_name }) => {
+                Some(raw_name.as_str())
+            }
+            _ => None,
+        };
         if owner_desc == "Lstd/core/Promise;"
-            && mname == "awaitResolution"
+            && raw_regular_base == Some("awaitResolution")
             && args.is_empty()
             && matches!(
                 effective_kind(self.module, self.func),
@@ -5230,11 +5474,12 @@ impl<'a> Recover<'a> {
             steps.push(RecStep::Val(receiver));
             return;
         }
-        if let Some(prop) = mname.strip_prefix("%%get-")
-            && !prop.is_empty()
-            && args.is_empty()
+        if matches!(
+            role,
+            Some(crate::static_folds::StaticMethodRole::Getter { .. })
+        ) && args.is_empty()
         {
-            let prop_s = sanitize(prop);
+            let prop_s = emitted_mname.to_string();
             steps.push(RecStep::BuildPropName {
                 dot_legal: is_legal_ident(&prop_s),
                 name: prop_s,
@@ -5243,7 +5488,7 @@ impl<'a> Recover<'a> {
             return;
         }
         let eff_args = if owner_desc == "Lstd/core/Promise;"
-            && mname == "then"
+            && raw_regular_base == Some("then")
             && args.len() == 2
             && self.is_raw_null_undef_const(args[1])
         {
@@ -5251,10 +5496,12 @@ impl<'a> Recover<'a> {
         } else {
             args
         };
-        let is_callable_invoke = if mname.starts_with("lambda_invoke") || mname == "invoke" {
-            owner_is_synthetic
-        } else {
-            crate::static_folds::is_ets_function_invoke_name(mname)
+        let is_callable_invoke = match raw_regular_base {
+            Some(raw_b) if raw_b.starts_with("lambda_invoke") || raw_b == "invoke" => {
+                owner_is_synthetic
+            }
+            Some(raw_b) => crate::static_folds::is_ets_function_invoke_name(raw_b),
+            None => false,
         };
         if is_callable_invoke {
             steps.push(RecStep::BuildStaticInvokeReceiverCall {
@@ -5269,7 +5516,7 @@ impl<'a> Recover<'a> {
         }
         let spread_last =
             callee.is_some_and(|c| self.is_static_varargs_call(c, 1 + eff_args.len()));
-        let m_s = sanitize(mname);
+        let m_s = emitted_mname.to_string();
         steps.push(RecStep::BuildStaticMemberCall {
             dot_legal: is_legal_ident(&m_s),
             name: m_s,
@@ -5493,7 +5740,176 @@ fn expected_narrow_static_scalar(ty: Option<&erek_ir::Ty>) -> Option<erek_ir::St
     }
 }
 
-fn coerce_expr_to_static_bool(e: Expr) -> Expr {
+enum StepProvShape {
+    LeafExpr,
+    DropChildrenEmpty,
+    ConcatChildren,
+    Wrap(crate::anchor::ExprProvKind),
+    Wrap2(crate::anchor::ExprProvKind, crate::anchor::ExprProvKind),
+    PropDynConstKey(crate::anchor::ProvNodeId),
+    TestPropNamed(crate::anchor::ProvNodeId),
+    CallIdentCallee(&'static str),
+    AsyncGenResolve,
+    CompareTrailingIdent(CmpOp, String),
+    StaticNamedCall(crate::anchor::ProvNodeId),
+    ShallowTemplate(Box<(Expr, Vec<crate::anchor::ProvNodeId>)>),
+}
+
+fn combine_step_prov_node(
+    arena: &mut crate::anchor::ProvArena,
+    built_expr: &Expr,
+    step_origin: Option<crate::anchor::TrackedOrigin>,
+    shape: StepProvShape,
+    popped_children: &[crate::anchor::ProvNodeId],
+) -> crate::anchor::ProvNodeId {
+    use crate::anchor::{ExprProvKind, ProvNodeId, TrackedOrigin, TrackedProvItem};
+    let folded = step_origin.map(TrackedOrigin::as_folded);
+    match shape {
+        StepProvShape::LeafExpr => arena.push_leaf_expr(built_expr, step_origin),
+        StepProvShape::DropChildrenEmpty => ProvNodeId::EMPTY,
+        StepProvShape::ConcatChildren => arena.list(None, popped_children),
+        StepProvShape::Wrap(kind) => arena.list(
+            Some(TrackedProvItem::Expr(kind, step_origin)),
+            popped_children,
+        ),
+        StepProvShape::Wrap2(outer, inner) => {
+            let inner_nid = arena.list(Some(TrackedProvItem::Expr(inner, folded)), popped_children);
+            arena.parent1(TrackedProvItem::Expr(outer, step_origin), inner_nid)
+        }
+        StepProvShape::PropDynConstKey(key_prov) => {
+            let obj_prov = popped_children
+                .first()
+                .copied()
+                .unwrap_or(ProvNodeId::EMPTY);
+            arena.parent2(
+                TrackedProvItem::Expr(ExprProvKind::PropDyn, step_origin),
+                obj_prov,
+                key_prov,
+            )
+        }
+        StepProvShape::TestPropNamed(left_prov) => {
+            let right_prov = popped_children
+                .first()
+                .copied()
+                .unwrap_or(ProvNodeId::EMPTY);
+            arena.parent2(
+                TrackedProvItem::Expr(ExprProvKind::Compare(CmpOp::In), step_origin),
+                left_prov,
+                right_prov,
+            )
+        }
+        StepProvShape::CallIdentCallee(ident) => {
+            let callee_nid = arena.leaf(TrackedProvItem::Ident(ident.to_string(), folded));
+            let arg_nid = arena.list(None, popped_children);
+            arena.parent2(
+                TrackedProvItem::Expr(ExprProvKind::Call, step_origin),
+                callee_nid,
+                arg_nid,
+            )
+        }
+        StepProvShape::AsyncGenResolve => {
+            let val_prov = popped_children.get(1).copied().unwrap_or(ProvNodeId::EMPTY);
+            arena.parent1(
+                TrackedProvItem::Expr(ExprProvKind::AsyncGeneratorResolve, step_origin),
+                val_prov,
+            )
+        }
+        StepProvShape::CompareTrailingIdent(op, ty) => {
+            let lhs_prov = popped_children
+                .first()
+                .copied()
+                .unwrap_or(ProvNodeId::EMPTY);
+            let rhs_prov = arena.leaf(TrackedProvItem::Ident(ty, folded));
+            arena.parent2(
+                TrackedProvItem::Expr(ExprProvKind::Compare(op), step_origin),
+                lhs_prov,
+                rhs_prov,
+            )
+        }
+        StepProvShape::StaticNamedCall(callee_prov) => {
+            let args_prov = arena.list(None, popped_children);
+            arena.parent2(
+                TrackedProvItem::Expr(ExprProvKind::Call, step_origin),
+                callee_prov,
+                args_prov,
+            )
+        }
+        StepProvShape::ShallowTemplate(boxed) => {
+            let (tpl, dup_fallbacks) = *boxed;
+            arena.push_shallow_template(&tpl, step_origin, popped_children, &dup_fallbacks)
+        }
+    }
+}
+
+#[inline]
+fn template_placeholder_expr(slot_idx: u32) -> Expr {
+    Expr::Temp {
+        value: ValueId::new(slot_idx),
+        name: String::new(),
+    }
+}
+
+fn build_static_three_way_cmp_expr(bop: erek_ir::StaticBinOp, left: Expr, right: Expr) -> Expr {
+    let neg_one = || Expr::Unary {
+        op: erek_ir::op::UnOp::Minus,
+        operand: Box::new(Expr::Lit(Lit::Int64(1))),
+    };
+    match bop {
+        erek_ir::StaticBinOp::FCmpg => Expr::Conditional {
+            cond: Box::new(Expr::Compare {
+                op: CmpOp::Less,
+                left: Box::new(left.clone()),
+                right: Box::new(right.clone()),
+            }),
+            then_expr: Box::new(neg_one()),
+            else_expr: Box::new(Expr::Conditional {
+                cond: Box::new(Expr::Compare {
+                    op: CmpOp::Eq,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                }),
+                then_expr: Box::new(Expr::Lit(Lit::Int64(0))),
+                else_expr: Box::new(Expr::Lit(Lit::Int64(1))),
+            }),
+        },
+        erek_ir::StaticBinOp::FCmpl => Expr::Conditional {
+            cond: Box::new(Expr::Compare {
+                op: CmpOp::Greater,
+                left: Box::new(left.clone()),
+                right: Box::new(right.clone()),
+            }),
+            then_expr: Box::new(Expr::Lit(Lit::Int64(1))),
+            else_expr: Box::new(Expr::Conditional {
+                cond: Box::new(Expr::Compare {
+                    op: CmpOp::Eq,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                }),
+                then_expr: Box::new(Expr::Lit(Lit::Int64(0))),
+                else_expr: Box::new(neg_one()),
+            }),
+        },
+        _ => Expr::Conditional {
+            cond: Box::new(Expr::Compare {
+                op: CmpOp::Less,
+                left: Box::new(left.clone()),
+                right: Box::new(right.clone()),
+            }),
+            then_expr: Box::new(neg_one()),
+            else_expr: Box::new(Expr::Conditional {
+                cond: Box::new(Expr::Compare {
+                    op: CmpOp::Greater,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                }),
+                then_expr: Box::new(Expr::Lit(Lit::Int64(1))),
+                else_expr: Box::new(Expr::Lit(Lit::Int64(0))),
+            }),
+        },
+    }
+}
+
+fn coerce_expr_to_static_bool_with_prov(mut e: Expr) -> (Expr, StepProvShape) {
     if matches!(
         e,
         Expr::Lit(Lit::Bool(_))
@@ -5506,30 +5922,42 @@ fn coerce_expr_to_static_bool(e: Expr) -> Expr {
                 ..
             }
     ) {
-        return e;
+        return (e, StepProvShape::ConcatChildren);
     }
     if let Expr::Conditional {
         cond,
         then_expr,
         else_expr,
-    } = &e
+    } = &mut e
     {
         match (then_expr.as_ref(), else_expr.as_ref()) {
-            (Expr::Lit(Lit::Int64(1)), Expr::Lit(Lit::Int64(0))) => return (**cond).clone(),
+            (Expr::Lit(Lit::Int64(1)), Expr::Lit(Lit::Int64(0))) => {
+                let taken = std::mem::replace(cond.as_mut(), Expr::SuperMarker);
+                return (taken, StepProvShape::ConcatChildren);
+            }
             (Expr::Lit(Lit::Int64(0)), Expr::Lit(Lit::Int64(1))) => {
-                return Expr::Unary {
-                    op: erek_ir::op::UnOp::LogicalNot,
-                    operand: Box::new((**cond).clone()),
-                };
+                let taken = std::mem::replace(cond.as_mut(), Expr::SuperMarker);
+                return (
+                    Expr::Unary {
+                        op: erek_ir::op::UnOp::LogicalNot,
+                        operand: Box::new(taken),
+                    },
+                    StepProvShape::Wrap(crate::anchor::ExprProvKind::Unary(
+                        erek_ir::op::UnOp::LogicalNot,
+                    )),
+                );
             }
             _ => {}
         }
     }
-    Expr::Compare {
-        op: CmpOp::NotEq,
-        left: Box::new(e),
-        right: Box::new(Expr::Lit(Lit::Int64(0))),
-    }
+    (
+        Expr::Compare {
+            op: CmpOp::NotEq,
+            left: Box::new(e),
+            right: Box::new(Expr::Lit(Lit::Int64(0))),
+        },
+        StepProvShape::Wrap(crate::anchor::ExprProvKind::Compare(CmpOp::NotEq)),
+    )
 }
 
 enum RecStep {
@@ -5732,10 +6160,22 @@ pub(super) const fn is_multi_ref_static_cast(
     matches!((from, to), (U64, F32 | F64) | (F32 | F64, U32 | U64))
 }
 
-fn build_static_cast_expr(
+#[inline]
+fn is_i32_range_int_lit_for_u64_cast(src_expr: &Expr) -> bool {
+    match src_expr {
+        Expr::Lit(Lit::Int64(n)) => (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(n),
+        Expr::Lit(Lit::UInt64(u)) => {
+            (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&(*u as i64))
+        }
+        _ => false,
+    }
+}
+
+fn build_static_cast_expr_ex(
     from: erek_ir::StaticScalarTy,
     to: erek_ir::StaticScalarTy,
     src_expr: Expr,
+    widen_i32_lit: bool,
 ) -> Expr {
     use erek_ir::StaticScalarTy::*;
     if to == U1 {
@@ -5792,16 +6232,14 @@ fn build_static_cast_expr(
         // preserving the exact IEEE-754 sticky bit for round-to-nearest-even before
         // scaling by `2.0`. Ensure `i32`-range integer literals widen to 64-bit `long`
         // before `>>> 1`.
-        let src_long = match &src_expr {
-            Expr::Lit(Lit::Int64(n)) if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(n) => {
-                build_static_conv_call(src_expr, "toLong")
-            }
-            Expr::Lit(Lit::UInt64(u))
-                if (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&(*u as i64)) =>
-            {
-                build_static_conv_call(Expr::Lit(Lit::Int64(*u as i64)), "toLong")
-            }
-            _ => src_expr,
+        let src_long = if widen_i32_lit {
+            let normalized = match src_expr {
+                Expr::Lit(Lit::UInt64(u)) => Expr::Lit(Lit::Int64(u as i64)),
+                other => other,
+            };
+            build_static_conv_call(normalized, "toLong")
+        } else {
+            src_expr
         };
         let conv = static_conv_method(to);
         let two = if to == F32 {
@@ -5986,8 +6424,9 @@ fn is_stdlib_error_class(module: &Module, cid: erek_ir::ClassId) -> bool {
 
 /// Strip generic type arguments (like `<Any>`) when referencing a class as a
 /// static-method receiver (`Promise.resolve(...)`, `Array.from(...)`).
-fn static_call_owner_name(
+pub(super) fn static_call_owner_name_with_table(
     module: &Module,
+    static_names: Option<&crate::static_folds::StaticNameTable>,
     owner_cid: erek_ir::ClassId,
     owner_desc: &str,
 ) -> String {
@@ -5997,7 +6436,10 @@ fn static_call_owner_name(
         "Lstd/core/Set;" => "Set".to_string(),
         "Lstd/core/Map;" => "Map".to_string(),
         _ => {
-            let formatted = crate::static_folds::format_static_class_ty(module, owner_cid);
+            let formatted = match static_names {
+                Some(t) => t.format_class_ty(module, owner_cid),
+                None => crate::static_folds::format_static_class_ty(module, owner_cid),
+            };
             match formatted.find('<') {
                 Some(pos) => formatted[..pos].to_string(),
                 None => formatted,

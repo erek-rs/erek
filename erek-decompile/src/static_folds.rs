@@ -236,6 +236,13 @@ fn format_leaf_class_descriptor_mode(desc: &str, heritage_clause: bool) -> Strin
 /// into its surface ArkTS 1.2 type spelling using an explicit heap workstack.
 #[must_use]
 pub fn format_static_descriptor(raw_desc: &str) -> String {
+    format_static_descriptor_with_overrides(raw_desc, None)
+}
+
+fn format_static_descriptor_with_overrides(
+    raw_desc: &str,
+    desc_overrides: Option<&HashMap<String, String>>,
+) -> String {
     enum DescTask<'a> {
         Eval(&'a str),
         AppendArrayDims(usize),
@@ -272,7 +279,11 @@ pub fn format_static_descriptor(raw_desc: &str) -> String {
                     }
                     continue;
                 }
-                vals.push(format_leaf_class_descriptor(d));
+                if let Some(alias) = desc_overrides.and_then(|m| m.get(d)) {
+                    vals.push(alias.clone());
+                } else {
+                    vals.push(format_leaf_class_descriptor(d));
+                }
             }
             DescTask::AppendArrayDims(dims) => {
                 let mut cur = vals.pop().unwrap_or_else(|| "Object".to_string());
@@ -370,15 +381,27 @@ pub fn is_internal_compiler_annotation_desc(desc: &str) -> bool {
 /// Format a [`ClassId`] in `module.classes` as its ArkTS 1.2 type spelling.
 #[must_use]
 pub fn format_static_class_ty(module: &Module, class_id: ClassId) -> String {
+    format_static_class_ty_with_overrides(module, class_id, None)
+}
+
+fn format_static_class_ty_with_overrides(
+    module: &Module,
+    class_id: ClassId,
+    overrides: Option<&StaticImportOverrides>,
+) -> String {
+    if let Some(alias) = overrides.and_then(|ov| ov.classes.get(&class_id)) {
+        return alias.clone();
+    }
     let Some(cls) = module.class(class_id) else {
         return "Object".to_string();
     };
+    let desc_ov = overrides.map(|ov| &ov.class_descs);
     let desc = sym_str(module, cls.descriptor);
     if !desc.is_empty() {
-        format_static_descriptor(&desc)
+        format_static_descriptor_with_overrides(&desc, desc_ov)
     } else {
         let name = sym_str(module, cls.name);
-        format_static_descriptor(&name)
+        format_static_descriptor_with_overrides(&name, desc_ov)
     }
 }
 
@@ -386,6 +409,14 @@ pub fn format_static_class_ty(module: &Module, class_id: ClassId) -> String {
 /// `(base_elem_ty, extra_dims)` for `new base_elem_ty[len][]...` emission.
 #[must_use]
 pub fn parse_static_array_ty(module: &Module, array_class: ClassId) -> (String, usize) {
+    parse_static_array_ty_with_overrides(module, array_class, None)
+}
+
+fn parse_static_array_ty_with_overrides(
+    module: &Module,
+    array_class: ClassId,
+    overrides: Option<&StaticImportOverrides>,
+) -> (String, usize) {
     let Some(cls) = module.class(array_class) else {
         return ("Object".to_string(), 0);
     };
@@ -394,7 +425,8 @@ pub fn parse_static_array_ty(module: &Module, array_class: ClassId) -> (String, 
     if dims == 0 {
         return ("Object".to_string(), 0);
     }
-    let mut elem_ty = format_static_descriptor(&desc[dims..]);
+    let mut elem_ty =
+        format_static_descriptor_with_overrides(&desc[dims..], overrides.map(|o| &o.class_descs));
     if is_erased_fixed_array_elem_ty(&elem_ty) {
         elem_ty = "Any".to_string();
     }
@@ -428,7 +460,19 @@ fn is_erased_fixed_array_elem_ty(rendered_elem_ty: &str) -> bool {
 /// over an explicit heap workstack (zero recursion).
 #[must_use]
 pub fn format_static_ty(module: &Module, ty: &Ty) -> String {
-    fn leaf_static_ty(module: &Module, ty: &Ty) -> Option<String> {
+    format_static_ty_with_overrides(module, ty, None)
+}
+
+fn format_static_ty_with_overrides(
+    module: &Module,
+    ty: &Ty,
+    overrides: Option<&StaticImportOverrides>,
+) -> String {
+    fn leaf_static_ty(
+        module: &Module,
+        ty: &Ty,
+        overrides: Option<&StaticImportOverrides>,
+    ) -> Option<String> {
         Some(match ty {
             Ty::Any => "Any".to_string(),
             Ty::Unknown => "Object".to_string(),
@@ -445,7 +489,9 @@ pub fn format_static_ty(module: &Module, ty: &Ty) -> String {
             },
             Ty::Static(s) => match s {
                 StaticTy::Void => "void".to_string(),
-                StaticTy::Reference(cid) => format_static_class_ty(module, *cid),
+                StaticTy::Reference(cid) => {
+                    format_static_class_ty_with_overrides(module, *cid, overrides)
+                }
                 other => {
                     let scalar =
                         StaticScalarTy::from_static_ty(*other).unwrap_or(StaticScalarTy::I32);
@@ -456,7 +502,7 @@ pub fn format_static_ty(module: &Module, ty: &Ty) -> String {
         })
     }
 
-    if let Some(s) = leaf_static_ty(module, ty) {
+    if let Some(s) = leaf_static_ty(module, ty, overrides) {
         return s;
     }
     let Ty::Union(root) = ty else {
@@ -472,7 +518,7 @@ pub fn format_static_ty(module: &Module, ty: &Ty) -> String {
         if *idx < slice.len() {
             let item = &slice[*idx];
             *idx += 1;
-            if let Some(s) = leaf_static_ty(module, item) {
+            if let Some(s) = leaf_static_ty(module, item, overrides) {
                 parts.push(s);
             } else if let Ty::Union(sub) = item {
                 stack.push((sub, 0, Vec::with_capacity(sub.len())));
@@ -625,6 +671,1835 @@ pub fn is_ets_function_invoke_name(name: &str) -> bool {
     false
 }
 
+// ── Structural Method Classification & Legalized Static Name Table ───────────
+
+/// Structural role of a `Dialect::StaticArkTS` method or top-level function,
+/// classified strictly from IR metadata ([`erek_ir::FuncRole`], [`FunctionKind`])
+/// and raw [`Module::sym`] entries — never from [`erek_ir::SymbolOverlay`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StaticMethodRole {
+    /// `<cctor>`, [`erek_ir::FuncRole::ClassStaticInit`], or (on a global
+    /// carrier) [`erek_ir::FuncRole::ModuleInit`].
+    StaticInit,
+    /// `<ctor>` or [`FunctionKind::Constructor`].
+    Constructor,
+    /// Getter accessor (`%%get-<raw_prop>` or [`FunctionKind::Getter`]).
+    Getter {
+        /// Unprefixed raw IR property name.
+        raw_prop: String,
+    },
+    /// Setter accessor (`%%set-<raw_prop>` or [`FunctionKind::Setter`]).
+    Setter {
+        /// Unprefixed raw IR property name.
+        raw_prop: String,
+    },
+    /// Special ArkTS operator method (`$_get`, `$_set`, `$_invoke`,
+    /// `$_instantiate`).
+    Operator {
+        /// Raw operator method name.
+        raw_name: String,
+    },
+    /// Ordinary static or instance function/method (including `%%async-*` and
+    /// functional-interface `invoke*` / `lambda_invoke*` methods).
+    Regular {
+        /// Exact raw IR symbol string (`fd.name`).
+        raw_name: String,
+        /// Raw IR base name with any leading `"%%async-"` removed.
+        raw_base: String,
+        /// Whether `raw_name` carried a non-empty `"%%async-"` prefix.
+        has_async_prefix: bool,
+    },
+}
+
+/// Return the formal parameter count of a `Dialect::StaticArkTS` function,
+/// falling back to `sig.param_tys.len() - implicit` on bodyless/external
+/// declarations whose value-arena `params` were not allocated.
+#[must_use]
+pub(crate) fn static_formal_arity(module: &Module, fd: &erek_ir::function::FunctionData) -> usize {
+    if !fd.params.is_empty() || !fd.is_bodyless() {
+        let implicit = erek_ir::frame::FrameSlots::of(module, fd)
+            .implicit_count()
+            .min(fd.params.len());
+        fd.params.len() - implicit
+    } else if let Some(sig) = fd.sig.as_ref() {
+        let implicit = erek_ir::frame::FrameSlots::of(module, fd)
+            .implicit_count()
+            .min(sig.param_tys.len());
+        sig.param_tys.len() - implicit
+    } else {
+        0
+    }
+}
+
+impl StaticMethodRole {
+    /// Classify `fd` strictly from IR metadata and raw `module.sym` strings.
+    ///
+    /// On global carriers (`is_global_owner == true`), `Getter` and `Setter`
+    /// classification requires valid top-level or receiver-extension accessor
+    /// arity (`0` or `1` formal parameters for `Getter`; `1` or `2` formal
+    /// parameters for `Setter`). Out-of-arity global functions fall back to
+    /// [`Self::Regular`] so declaration headers and call sites agree.
+    #[must_use]
+    pub(crate) fn classify(
+        module: &Module,
+        fd: &erek_ir::function::FunctionData,
+        is_global_owner: bool,
+    ) -> Self {
+        let raw = sym_str(module, fd.name);
+        if (is_global_owner && fd.role == erek_ir::FuncRole::ModuleInit)
+            || fd.role == erek_ir::FuncRole::ClassStaticInit
+            || raw == "<cctor>"
+        {
+            return Self::StaticInit;
+        }
+        if fd.kind == FunctionKind::Constructor || raw == "<ctor>" {
+            return Self::Constructor;
+        }
+        let valid_getter_arity = !is_global_owner || static_formal_arity(module, fd) <= 1;
+        if valid_getter_arity {
+            if let Some(prop) = raw.strip_prefix("%%get-")
+                && !prop.is_empty()
+            {
+                return Self::Getter {
+                    raw_prop: prop.to_string(),
+                };
+            }
+            if fd.kind == FunctionKind::Getter {
+                return Self::Getter { raw_prop: raw };
+            }
+        }
+        let valid_setter_arity =
+            !is_global_owner || matches!(static_formal_arity(module, fd), 1 | 2);
+        if valid_setter_arity {
+            if let Some(prop) = raw.strip_prefix("%%set-")
+                && !prop.is_empty()
+            {
+                return Self::Setter {
+                    raw_prop: prop.to_string(),
+                };
+            }
+            if fd.kind == FunctionKind::Setter {
+                return Self::Setter { raw_prop: raw };
+            }
+        }
+        let (raw_base, has_async_prefix) = match raw.strip_prefix("%%async-") {
+            Some(base) if !base.is_empty() => (base.to_string(), true),
+            _ => (raw.clone(), false),
+        };
+        if matches!(
+            raw_base.as_str(),
+            "$_get" | "$_set" | "$_invoke" | "$_instantiate"
+        ) {
+            return Self::Operator { raw_name: raw_base };
+        }
+        Self::Regular {
+            raw_name: raw,
+            raw_base,
+            has_async_prefix,
+        }
+    }
+}
+
+/// Static vs instance member placement for overload and legalizer scoping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum OverloadPlacement {
+    Instance,
+    Static,
+}
+
+impl OverloadPlacement {
+    #[inline]
+    pub(crate) fn from_modifiers(modifiers: Modifiers) -> Self {
+        if modifiers.contains(Modifiers::STATIC) {
+            Self::Static
+        } else {
+            Self::Instance
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct OverloadSortKey {
+    placement: OverloadPlacement,
+    name: String,
+}
+
+#[derive(Default)]
+struct OverloadSortGroup {
+    declarations: Vec<FuncId>,
+    implementations: Vec<FuncId>,
+}
+
+/// Within any overload set sharing `(placement, raw_surface_name)`, place
+/// non-`VARARGS` overload declarations before `VARARGS` (`...rest`) overload
+/// implementations while preserving original relative order within each bucket.
+pub(crate) fn sort_static_overload_fids(module: &Module, fids: &mut [FuncId], forensic: bool) {
+    if forensic || fids.len() < 2 {
+        return;
+    }
+    let mut keys: HashMap<FuncId, OverloadSortKey> = HashMap::with_capacity(fids.len());
+    let mut group_buckets: HashMap<OverloadSortKey, OverloadSortGroup> = HashMap::new();
+    for &fid in fids.iter() {
+        let Some(fd) = module.func(fid) else {
+            continue;
+        };
+        let placement = OverloadPlacement::from_modifiers(fd.modifiers);
+        let raw = sym_str(module, fd.name);
+        let unmangled = raw.strip_prefix("%%async-").unwrap_or(&raw).to_string();
+        let is_varargs = fd.modifiers.contains(Modifiers::VARARGS);
+        let key = OverloadSortKey {
+            placement,
+            name: unmangled,
+        };
+        keys.insert(fid, key.clone());
+        let entry = group_buckets.entry(key).or_default();
+        if is_varargs {
+            entry.implementations.push(fid);
+        } else {
+            entry.declarations.push(fid);
+        }
+    }
+    let mut group_iters: HashMap<OverloadSortKey, std::vec::IntoIter<FuncId>> = group_buckets
+        .into_iter()
+        .filter(|(_, grp)| !grp.declarations.is_empty() && !grp.implementations.is_empty())
+        .map(|(k, mut grp)| {
+            grp.declarations.extend(grp.implementations);
+            (k, grp.declarations.into_iter())
+        })
+        .collect();
+    if group_iters.is_empty() {
+        return;
+    }
+    for slot in fids.iter_mut() {
+        if let Some(key) = keys.get(slot)
+            && let Some(it) = group_iters.get_mut(key)
+            && let Some(next_fid) = it.next()
+        {
+            *slot = next_fid;
+        }
+    }
+}
+
+/// Paired `0.1.0.7` `native <base>` bridge stub metadata for `%%async-<base>`
+/// implementations on the same class.
+pub(crate) struct PairedAsyncBridges {
+    /// Bodyless `native <base>` bridge stubs suppressed from surface declarations.
+    pub(crate) suppressed_bridges: HashSet<FuncId>,
+    /// Visibility/modifier overrides propagated from `native <base>` onto `%%async-<base>`.
+    pub(crate) vis_overrides: HashMap<FuncId, Modifiers>,
+    /// `async_impl_fid -> bridge_fid` pairing so call sites targeting `bridge_fid`
+    /// and declarations of `async_impl_fid` share one legalized identifier.
+    pub(crate) impl_to_bridge: HashMap<FuncId, FuncId>,
+}
+
+/// Match `0.1.0.7` `%%async-<base>` implementations against sibling bodyless
+/// `native <base>` bridge stubs strictly via raw `module.sym` names.
+#[must_use]
+pub(crate) fn collect_paired_async_bridges(
+    module: &Module,
+    methods: &[FuncId],
+) -> PairedAsyncBridges {
+    let mut native_by_key: HashMap<OverloadSortKey, (FuncId, Modifiers)> = HashMap::new();
+    for &fid in methods {
+        if let Some(fd) = module.func(fid)
+            && !fd.is_external()
+            && fd.is_bodyless()
+            && fd.modifiers.contains(Modifiers::NATIVE)
+        {
+            let key = OverloadSortKey {
+                placement: OverloadPlacement::from_modifiers(fd.modifiers),
+                name: sym_str(module, fd.name),
+            };
+            native_by_key.insert(key, (fid, fd.modifiers));
+        }
+    }
+    let mut suppressed_bridges = HashSet::new();
+    let mut vis_overrides = HashMap::new();
+    let mut impl_to_bridge = HashMap::new();
+    if native_by_key.is_empty() {
+        return PairedAsyncBridges {
+            suppressed_bridges,
+            vis_overrides,
+            impl_to_bridge,
+        };
+    }
+    for &fid in methods {
+        let Some(fd) = module.func(fid) else {
+            continue;
+        };
+        if fd.is_external() || fd.is_bodyless() {
+            continue;
+        }
+        let raw = sym_str(module, fd.name);
+        if let Some(base) = raw.strip_prefix("%%async-")
+            && !base.is_empty()
+        {
+            let key = OverloadSortKey {
+                placement: OverloadPlacement::from_modifiers(fd.modifiers),
+                name: base.to_string(),
+            };
+            if let Some(&(bridge_fid, bridge_mods)) = native_by_key.get(&key) {
+                suppressed_bridges.insert(bridge_fid);
+                vis_overrides.insert(fid, bridge_mods);
+                impl_to_bridge.insert(fid, bridge_fid);
+            }
+        }
+    }
+    PairedAsyncBridges {
+        suppressed_bridges,
+        vis_overrides,
+        impl_to_bridge,
+    }
+}
+
+/// Sanitize an overlay-supplied identifier for an ordinary (non-constructor,
+/// non-`<cctor>`, non-accessor, non-operator) callable so reserved structural
+/// names (`"constructor"`, `"<ctor>"`, `"<cctor>"`, `"$_get"`, `"$_set"`,
+/// `"$_invoke"`, `"$_instantiate"`) become ordinary identifiers.
+#[must_use]
+pub(crate) fn sanitize_overlay_regular_static_callable(raw_candidate: &str) -> String {
+    let mut clean = sanitize(raw_candidate);
+    if matches!(
+        clean.as_str(),
+        "constructor" | "$_get" | "$_set" | "$_invoke" | "$_instantiate"
+    ) {
+        clean.push('_');
+    }
+    clean
+}
+
+#[inline]
+fn mint_preserving_legal_ident(legal: &mut crate::legalize::Legalizer, candidate: &str) -> String {
+    if is_legal_ident(candidate) && !legal.is_taken(candidate) {
+        legal.reserve(candidate);
+        candidate.to_string()
+    } else {
+        legal.mint(candidate)
+    }
+}
+
+/// How `*ETSGLOBAL;` top-level carrier classes share top-level lexical scopes
+/// when building a [`StaticNameTable`].
+pub(crate) enum StaticGlobalGrouping<'a> {
+    /// All `is_static_global_class` entries in `unit_classes` are emitted into
+    /// one `.ets` buffer and therefore share one top-level [`crate::legalize::Legalizer`].
+    SingleUnit(&'a [ClassId]),
+    /// Multi-file `--split-modules` layout: each slice represents one split
+    /// `.ets` unit's `classes` sharing that unit's top-level legalizer.
+    SplitUnits(&'a [&'a [ClassId]]),
+    /// Default per-class scoping (used for standalone single-function Stage-A
+    /// recovery when no compilation-unit class list was supplied).
+    PerClass,
+}
+
+const PERS_EMPTY: u32 = u32::MAX;
+
+/// Bijective `(base, suffix)` decomposition of an identifier for order-statistic
+/// `$k` collision resolution in [`PersMapArena`] (`Astra-v3-B1`).
+///
+/// Any string ending in `<non_empty_prefix>$<k>` where `<k>` is a canonical
+/// positive decimal integer (`1 <= k <= u32::MAX - 1`, leading digit `'1'..='9'`)
+/// maps to `(prefix, k)`; every other string `s` maps to `(s, 0)`. Because `<k>`
+/// contains only ASCII digits (never `'$'`), `rfind('$')` makes this mapping an
+/// exact bijection over all strings, and for every non-empty `base` and
+/// `1 <= n <= u32::MAX - 1`, `format!("{base}${n}")` maps uniquely to `(base, n)`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct UsedIdentKey {
+    base: String,
+    suffix: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct UsedIdentRef<'a> {
+    base: &'a str,
+    suffix: u32,
+}
+
+impl<'a> UsedIdentRef<'a> {
+    #[inline]
+    fn parse(s: &'a str) -> Self {
+        if let Some(dollar_idx) = s.rfind('$')
+            && dollar_idx > 0
+        {
+            let tail = &s[dollar_idx + 1..];
+            let bytes = tail.as_bytes();
+            if !bytes.is_empty()
+                && bytes.len() <= 10
+                && matches!(bytes[0], b'1'..=b'9')
+                && bytes[1..].iter().all(u8::is_ascii_digit)
+                && let Ok(k) = tail.parse::<u32>()
+                && k < u32::MAX
+            {
+                return Self {
+                    base: &s[..dollar_idx],
+                    suffix: k,
+                };
+            }
+        }
+        Self { base: s, suffix: 0 }
+    }
+
+    #[inline]
+    fn into_owned(self) -> UsedIdentKey {
+        UsedIdentKey {
+            base: self.base.to_string(),
+            suffix: self.suffix,
+        }
+    }
+}
+
+#[inline]
+fn cmp_used_ident(q: UsedIdentRef<'_>, k: &UsedIdentKey) -> std::cmp::Ordering {
+    match q.base.cmp(k.base.as_str()) {
+        std::cmp::Ordering::Equal => q.suffix.cmp(&k.suffix),
+        ord => ord,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PersNode<K, V> {
+    left: u32,
+    right: u32,
+    size: u32,
+    height: u8,
+    key: K,
+    val: V,
+}
+
+enum PersUnionFrame<K, V> {
+    Eval(u32, u32),
+    Join {
+        orig_a: u32,
+        orig_b: u32,
+        orig_al: u32,
+        orig_ar: u32,
+        ak: K,
+        merged_v: V,
+        same_val_as_a: bool,
+    },
+}
+
+/// Zero-recursion flat-`Vec` arena-allocated persistent order-statistic AVL map
+/// (`Astra-v2-B1`, `Astra-v3-B1`).
+///
+/// Nodes store `u32` arena indices (`PERS_EMPTY = u32::MAX`) and subtree sizes
+/// (`size: u32`) with zero `Box` or `Arc` recursive type containment, so
+/// dropping `PersMapArena<K, V>` drops a single flat `Vec<PersNode<K, V>>`
+/// iteratively without stack recursion.
+#[derive(Debug)]
+struct PersMapArena<K, V> {
+    nodes: Vec<PersNode<K, V>>,
+}
+
+impl<K, V> Default for PersMapArena<K, V> {
+    fn default() -> Self {
+        Self { nodes: Vec::new() }
+    }
+}
+
+impl<K, V> PersMapArena<K, V> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        self.nodes.truncate(len);
+    }
+
+    #[inline]
+    fn height(&self, id: u32) -> u8 {
+        if id == PERS_EMPTY {
+            0
+        } else {
+            self.nodes[id as usize].height
+        }
+    }
+
+    #[inline]
+    fn size(&self, id: u32) -> u32 {
+        if id == PERS_EMPTY {
+            0
+        } else {
+            self.nodes[id as usize].size
+        }
+    }
+
+    #[inline]
+    fn alloc(&mut self, left: u32, right: u32, key: K, val: V) -> u32 {
+        let h = self.height(left).max(self.height(right)).saturating_add(1);
+        let sz = self
+            .size(left)
+            .saturating_add(self.size(right))
+            .saturating_add(1);
+        // `PERS_EMPTY = u32::MAX` is reserved as the empty-subtree sentinel, so
+        // valid node indices span `0..u32::MAX` (max index `u32::MAX - 1`, at
+        // most `u32::MAX` = `2^32 - 1` nodes — `~192 GiB` at `48 B/node` on
+        // 64-bit targets, `~128 GiB` at `32 B/node` on 32-bit targets for
+        // `PersNode<UsedIdentKey, ()>`) and allocation fails deterministically
+        // via this assertion if reached.
+        assert!(
+            self.nodes.len() < PERS_EMPTY as usize,
+            "PersMapArena capacity exceeded"
+        );
+        let idx = self.nodes.len() as u32;
+        self.nodes.push(PersNode {
+            left,
+            right,
+            size: sz,
+            height: h,
+            key,
+            val,
+        });
+        idx
+    }
+
+    fn get<Q>(&self, mut root: u32, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        while root != PERS_EMPTY {
+            let node = &self.nodes[root as usize];
+            match key.cmp(node.key.borrow()) {
+                std::cmp::Ordering::Less => root = node.left,
+                std::cmp::Ordering::Greater => root = node.right,
+                std::cmp::Ordering::Equal => return Some(&node.val),
+            }
+        }
+        None
+    }
+}
+
+impl<K: Ord + Clone, V: Clone + PartialEq> PersMapArena<K, V> {
+    /// Construct a balanced node from `(left, key, val, right)` when
+    /// `|height(left) - height(right)| <= 2` via single or double AVL rotation.
+    fn mk_balanced_local(&mut self, left: u32, key: K, val: V, right: u32) -> u32 {
+        let hl = i16::from(self.height(left));
+        let hr = i16::from(self.height(right));
+        if hl > hr + 1 {
+            let (ll, lr, lk, lv) = {
+                let ln = &self.nodes[left as usize];
+                (ln.left, ln.right, ln.key.clone(), ln.val.clone())
+            };
+            if self.height(ll) >= self.height(lr) {
+                let new_right = self.alloc(lr, right, key, val);
+                self.alloc(ll, new_right, lk, lv)
+            } else {
+                let (lrl, lrr, lrk, lrv) = {
+                    let lrn = &self.nodes[lr as usize];
+                    (lrn.left, lrn.right, lrn.key.clone(), lrn.val.clone())
+                };
+                let new_left = self.alloc(ll, lrl, lk, lv);
+                let new_right = self.alloc(lrr, right, key, val);
+                self.alloc(new_left, new_right, lrk, lrv)
+            }
+        } else if hr > hl + 1 {
+            let (rl, rr, rk, rv) = {
+                let rn = &self.nodes[right as usize];
+                (rn.left, rn.right, rn.key.clone(), rn.val.clone())
+            };
+            if self.height(rr) >= self.height(rl) {
+                let new_left = self.alloc(left, rl, key, val);
+                self.alloc(new_left, rr, rk, rv)
+            } else {
+                let (rll, rlr, rlk, rlv) = {
+                    let rln = &self.nodes[rl as usize];
+                    (rln.left, rln.right, rln.key.clone(), rln.val.clone())
+                };
+                let new_left = self.alloc(left, rll, key, val);
+                let new_right = self.alloc(rlr, rr, rk, rv);
+                self.alloc(new_left, new_right, rlk, rlv)
+            }
+        } else {
+            self.alloc(left, right, key, val)
+        }
+    }
+
+    /// Insert `(key, val)` into `root` (`O(log N)` iterative path-copy +
+    /// bottom-up AVL rebalance). Returns `root` with zero allocations when
+    /// `key` already exists and `keep_existing || existing_val == val`.
+    fn insert(&mut self, root: u32, key: K, val: V, keep_existing: bool) -> u32 {
+        let mut path: Vec<(u32, bool)> = Vec::new();
+        let mut cur = root;
+        let mut child = loop {
+            if cur == PERS_EMPTY {
+                break self.alloc(PERS_EMPTY, PERS_EMPTY, key, val);
+            }
+            let node = &self.nodes[cur as usize];
+            match key.cmp(&node.key) {
+                std::cmp::Ordering::Less => {
+                    path.push((cur, true));
+                    cur = node.left;
+                }
+                std::cmp::Ordering::Greater => {
+                    path.push((cur, false));
+                    cur = node.right;
+                }
+                std::cmp::Ordering::Equal => {
+                    if keep_existing || node.val == val {
+                        return root;
+                    }
+                    let (nl, nr, nk) = (node.left, node.right, node.key.clone());
+                    break self.alloc(nl, nr, nk, val);
+                }
+            }
+        };
+        while let Some((anc, went_left)) = path.pop() {
+            let (al, ar, ak, av) = {
+                let an = &self.nodes[anc as usize];
+                (an.left, an.right, an.key.clone(), an.val.clone())
+            };
+            child = if went_left {
+                self.mk_balanced_local(child, ak, av, ar)
+            } else {
+                self.mk_balanced_local(al, ak, av, child)
+            };
+        }
+        child
+    }
+
+    /// Join two valid AVL subtrees `left < key < right` of arbitrary heights in
+    /// `O(|height(left) - height(right)| + 1)` iteratively without recursion.
+    fn join(&mut self, left: u32, key: K, val: V, right: u32) -> u32 {
+        let hl = self.height(left);
+        let hr = self.height(right);
+        if hl > hr.saturating_add(1) {
+            let target_h = hr.saturating_add(1);
+            let mut spine: Vec<u32> = Vec::new();
+            let mut cur = left;
+            while cur != PERS_EMPTY && self.height(cur) > target_h {
+                spine.push(cur);
+                cur = self.nodes[cur as usize].right;
+            }
+            let mut acc = self.alloc(cur, right, key, val);
+            while let Some(anc) = spine.pop() {
+                let (al, ak, av) = {
+                    let an = &self.nodes[anc as usize];
+                    (an.left, an.key.clone(), an.val.clone())
+                };
+                acc = self.mk_balanced_local(al, ak, av, acc);
+            }
+            acc
+        } else if hr > hl.saturating_add(1) {
+            let target_h = hl.saturating_add(1);
+            let mut spine: Vec<u32> = Vec::new();
+            let mut cur = right;
+            while cur != PERS_EMPTY && self.height(cur) > target_h {
+                spine.push(cur);
+                cur = self.nodes[cur as usize].left;
+            }
+            let mut acc = self.alloc(left, cur, key, val);
+            while let Some(anc) = spine.pop() {
+                let (ar, ak, av) = {
+                    let an = &self.nodes[anc as usize];
+                    (an.right, an.key.clone(), an.val.clone())
+                };
+                acc = self.mk_balanced_local(acc, ak, av, ar);
+            }
+            acc
+        } else {
+            self.alloc(left, right, key, val)
+        }
+    }
+
+    /// Split `root` around `key` into `(keys < key, exact_match_val, keys > key)`
+    /// in `O(log N)` iteratively without recursion.
+    fn split(&mut self, root: u32, key: &K) -> (u32, Option<V>, u32) {
+        let mut trail: Vec<(bool, K, V, u32)> = Vec::new();
+        let mut cur = root;
+        let (mut lt, found, mut gt) = loop {
+            if cur == PERS_EMPTY {
+                break (PERS_EMPTY, None, PERS_EMPTY);
+            }
+            let node = &self.nodes[cur as usize];
+            match key.cmp(&node.key) {
+                std::cmp::Ordering::Less => {
+                    trail.push((true, node.key.clone(), node.val.clone(), node.right));
+                    cur = node.left;
+                }
+                std::cmp::Ordering::Greater => {
+                    trail.push((false, node.key.clone(), node.val.clone(), node.left));
+                    cur = node.right;
+                }
+                std::cmp::Ordering::Equal => {
+                    break (node.left, Some(node.val.clone()), node.right);
+                }
+            }
+        };
+        while let Some((went_left, tk, tv, sibling)) = trail.pop() {
+            if went_left {
+                gt = self.join(gt, tk, tv, sibling);
+            } else {
+                lt = self.join(sibling, tk, tv, lt);
+            }
+        }
+        (lt, found, gt)
+    }
+
+    /// Iterative persistent AVL split-join union with `O(1)` shared-subtree
+    /// (`a == b`) and `(a, b)` memoized DAG short-circuiting.
+    ///
+    /// Precondition: `combine_eq` is idempotent (`combine_eq(v, v) == *v`).
+    fn union_with<F>(
+        &mut self,
+        root_a: u32,
+        root_b: u32,
+        combine_eq: F,
+        memo: &mut HashMap<(u32, u32), u32>,
+    ) -> u32
+    where
+        F: Fn(&V, &V) -> V,
+    {
+        if root_a == PERS_EMPTY {
+            return root_b;
+        }
+        if root_b == PERS_EMPTY || root_a == root_b {
+            return root_a;
+        }
+        if let Some(&cached) = memo.get(&(root_a, root_b)) {
+            return cached;
+        }
+
+        let mut work: Vec<PersUnionFrame<K, V>> = vec![PersUnionFrame::Eval(root_a, root_b)];
+        let mut results: Vec<u32> = Vec::new();
+
+        while let Some(frame) = work.pop() {
+            match frame {
+                PersUnionFrame::Eval(a, b) => {
+                    if a == PERS_EMPTY {
+                        results.push(b);
+                        continue;
+                    }
+                    if b == PERS_EMPTY || a == b {
+                        results.push(a);
+                        continue;
+                    }
+                    if let Some(&cached) = memo.get(&(a, b)) {
+                        results.push(cached);
+                        continue;
+                    }
+                    let (al, ar, ak, av) = {
+                        let na = &self.nodes[a as usize];
+                        (na.left, na.right, na.key.clone(), na.val.clone())
+                    };
+                    let (bl, b_found, br) = self.split(b, &ak);
+                    let (merged_v, same_val_as_a) = match b_found {
+                        Some(ref bv) => {
+                            let mv = combine_eq(&av, bv);
+                            let same = mv == av;
+                            (mv, same)
+                        }
+                        None => (av, true),
+                    };
+                    work.push(PersUnionFrame::Join {
+                        orig_a: a,
+                        orig_b: b,
+                        orig_al: al,
+                        orig_ar: ar,
+                        ak,
+                        merged_v,
+                        same_val_as_a,
+                    });
+                    work.push(PersUnionFrame::Eval(ar, br));
+                    work.push(PersUnionFrame::Eval(al, bl));
+                }
+                PersUnionFrame::Join {
+                    orig_a,
+                    orig_b,
+                    orig_al,
+                    orig_ar,
+                    ak,
+                    merged_v,
+                    same_val_as_a,
+                } => {
+                    let ur = results.pop().unwrap_or(PERS_EMPTY);
+                    let ul = results.pop().unwrap_or(PERS_EMPTY);
+                    let res = if same_val_as_a && ul == orig_al && ur == orig_ar {
+                        orig_a
+                    } else {
+                        self.join(ul, ak, merged_v, ur)
+                    };
+                    memo.insert((orig_a, orig_b), res);
+                    results.push(res);
+                }
+            }
+        }
+
+        results.pop().unwrap_or(PERS_EMPTY)
+    }
+}
+
+impl PersMapArena<UsedIdentKey, ()> {
+    /// Zero-allocation exact membership query for `q` (`O(log M)`).
+    #[inline]
+    fn contains_ident(&self, mut root: u32, q: UsedIdentRef<'_>) -> bool {
+        while root != PERS_EMPTY {
+            let node = &self.nodes[root as usize];
+            match cmp_used_ident(q, &node.key) {
+                std::cmp::Ordering::Less => root = node.left,
+                std::cmp::Ordering::Greater => root = node.right,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
+    }
+
+    /// Zero-allocation order-statistic rank: count keys `k <= q` in `root` (`O(log M)`).
+    #[inline]
+    fn rank_ident_le(&self, mut root: u32, q: UsedIdentRef<'_>) -> u32 {
+        let mut count = 0u32;
+        while root != PERS_EMPTY {
+            let node = &self.nodes[root as usize];
+            match cmp_used_ident(q, &node.key) {
+                std::cmp::Ordering::Less => root = node.left,
+                std::cmp::Ordering::Greater => {
+                    count = count.saturating_add(self.size(node.left)).saturating_add(1);
+                    root = node.right;
+                }
+                std::cmp::Ordering::Equal => {
+                    count = count.saturating_add(self.size(node.left)).saturating_add(1);
+                    break;
+                }
+            }
+        }
+        count
+    }
+
+    /// Find the exact smallest free positive `$n` suffix (`n >= 1`) such that
+    /// `(base, n)` (`format!("{base}${n}")`) is absent from `root`, using
+    /// zero-allocation exponential galloping + binary search over subtree sizes
+    /// (`O(log M)` when `n == 1`, `O(log M · log n)` worst-case, zero linear
+    /// probing under any ancestor/local member distribution; `Astra-v3-B1`).
+    fn first_free_positive_suffix(&self, root: u32, base: &str) -> u32 {
+        const MAX_SUFFIX: u32 = u32::MAX - 1;
+        let rank0 = self.rank_ident_le(root, UsedIdentRef { base, suffix: 0 });
+        let has_free_up_to = |hi: u32| -> bool {
+            let taken = self
+                .rank_ident_le(root, UsedIdentRef { base, suffix: hi })
+                .saturating_sub(rank0);
+            taken < hi
+        };
+        if has_free_up_to(1) {
+            return 1;
+        }
+        let mut prev_hi = 1u32;
+        let mut hi = 2u32;
+        while !has_free_up_to(hi) {
+            if hi >= MAX_SUFFIX {
+                return u32::MAX;
+            }
+            prev_hi = hi;
+            hi = hi.saturating_mul(2).min(MAX_SUFFIX);
+        }
+        let mut lo = prev_hi + 1;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if has_free_up_to(mid) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    }
+}
+
+/// `12`-byte persistent inheritance scope handle (`3` `u32` AVL roots) shared in
+/// `O(1)` across branching comb and diamond class/interface hierarchies.
+#[derive(Clone, Copy)]
+struct InheritedInstanceScope {
+    used_names_root: u32,
+    method_overloads_root: u32,
+    prop_groups_root: u32,
+}
+
+impl Default for InheritedInstanceScope {
+    fn default() -> Self {
+        Self {
+            used_names_root: PERS_EMPTY,
+            method_overloads_root: PERS_EMPTY,
+            prop_groups_root: PERS_EMPTY,
+        }
+    }
+}
+
+/// Per-unit local `import { orig as alias }` overrides for `--split-modules`
+/// under `Dialect::StaticArkTS` (`Astra-B2`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StaticImportOverrides {
+    /// Cross-unit global `FuncId` → local import alias.
+    pub(crate) funcs: HashMap<FuncId, String>,
+    /// Cross-unit global `(ClassId, FieldId)` → local import alias.
+    pub(crate) fields: HashMap<(ClassId, FieldId), String>,
+    /// Cross-unit non-global `ClassId` → local import alias.
+    pub(crate) classes: HashMap<ClassId, String>,
+    /// Cross-unit non-global raw leaf descriptor (`"Lpkg/Foo;"`) → local import alias.
+    pub(crate) class_descs: HashMap<String, String>,
+}
+
+impl StaticImportOverrides {
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.funcs.is_empty()
+            && self.fields.is_empty()
+            && self.classes.is_empty()
+            && self.class_descs.is_empty()
+    }
+}
+
+#[derive(Debug)]
+struct StaticNameTableBase {
+    /// `FuncId::index()` → legalized emitted function, method, or accessor-property identifier.
+    func_idents: Vec<Option<String>>,
+    /// `ClassId::index()` → start offset in `field_idents` (`usize`, zero `u32` saturation).
+    field_offs: Vec<usize>,
+    /// Packed legalized field identifiers per `(ClassId, FieldId)`.
+    field_idents: Vec<String>,
+    /// Precomputed raw class descriptor (`"Lpkg/Foo;"`) → first matching `ClassId` (`Astra-v2-M3`).
+    desc_to_cid: HashMap<String, ClassId>,
+    /// Total persistent AVL arena nodes allocated while building class inheritance scopes.
+    inheritance_arena_nodes: usize,
+}
+
+/// Precomputed deterministic (`N20`) `O(1)` identifier table shared between
+/// `Dialect::StaticArkTS` Stage-A recovery (`CallStatic`, `CallVirt`,
+/// `LoadField`, `StoreField`, `LoadStaticField`, `StoreStaticField`) and
+/// Stage-C declaration & `import` emission (`W4-B1`, `W4-B2`).
+#[derive(Clone, Debug)]
+pub(crate) struct StaticNameTable {
+    base: std::sync::Arc<StaticNameTableBase>,
+    overrides: Option<std::sync::Arc<StaticImportOverrides>>,
+}
+
+impl StaticNameTable {
+    /// Return whether `module` has any function executing under
+    /// [`Dialect::StaticArkTS`] (either module-wide or mixed-dialect).
+    #[inline]
+    #[must_use]
+    pub(crate) fn module_has_any_static_func(module: &Module) -> bool {
+        module.dialect == Dialect::StaticArkTS
+            || module
+                .functions
+                .iter()
+                .any(|fd| module.func_dialect(fd) == Dialect::StaticArkTS)
+    }
+
+    /// Build the module-wide legalized static function, method, accessor, and
+    /// field identifier table in near-linear time with deduplicated inheritance
+    /// scopes and single-child move propagation (`Astra-B1` / `Opus-B1`).
+    #[must_use]
+    pub(crate) fn build(
+        module: &Module,
+        static_lambdas: Option<&StaticLambdaRegistry>,
+        overlay: Option<&erek_ir::SymbolOverlay>,
+        direct_fields: Option<&HashSet<(ClassId, FieldId)>>,
+        forensic: bool,
+        grouping: StaticGlobalGrouping<'_>,
+    ) -> Self {
+        let active_ov = crate::names::active_symbol_overlay(overlay);
+        let n_classes = module.classes.len();
+        let n_funcs = module.functions.len();
+
+        let mut func_idents: Vec<Option<String>> = vec![None; n_funcs];
+        let mut field_offs: Vec<usize> = Vec::with_capacity(n_classes + 1);
+        let mut desc_to_cid: HashMap<String, ClassId> = HashMap::with_capacity(n_classes);
+        let mut total_fields = 0usize;
+        for (ci, cls) in module.classes.iter().enumerate() {
+            field_offs.push(total_fields);
+            total_fields += cls.fields.len();
+            let d = sym_str(module, cls.descriptor);
+            if !d.is_empty() {
+                desc_to_cid
+                    .entry(d)
+                    .or_insert_with(|| ClassId::new(ci as u32));
+            }
+        }
+        field_offs.push(total_fields);
+        let mut field_idents: Vec<String> = vec![String::new(); total_fields];
+
+        // Collect all `FuncId`s per owning `ClassId` in deterministic order
+        // (`cls.methods` first, followed by any external/unlisted `FunctionData`
+        // entries targeting `fd.class_id` in ascending `FuncId` order).
+        let mut methods_by_class: Vec<Vec<FuncId>> = vec![Vec::new(); n_classes];
+        let mut listed_func = vec![false; n_funcs];
+        for (ci, cls) in module.classes.iter().enumerate() {
+            let slot = &mut methods_by_class[ci];
+            slot.reserve(cls.methods.len());
+            for &fid in &cls.methods {
+                if let Some(flag) = listed_func.get_mut(fid.index())
+                    && !*flag
+                {
+                    *flag = true;
+                    slot.push(fid);
+                }
+            }
+        }
+        for (fi, fd) in module.functions.iter().enumerate() {
+            if !listed_func[fi]
+                && let Some(slot) = methods_by_class.get_mut(fd.class_id.index())
+            {
+                slot.push(FuncId::new(fi as u32));
+            }
+        }
+
+        let is_suppressed_helper = |fid: FuncId| -> bool {
+            static_lambdas.is_some_and(|reg| reg.suppressed_helpers.contains(&fid))
+        };
+
+        // 1. Legalize `is_static_global_class` (`*ETSGLOBAL;`) groups.
+        let mut legalize_global_group =
+            |cids: &[ClassId], unit_all_cids: &[ClassId], handled_global: &mut [bool]| {
+                let mut global_legalizer = crate::legalize::Legalizer::new();
+                if active_ov.is_some() {
+                    for &ucid in unit_all_cids {
+                        if ucid.index() < n_classes && !is_static_global_class(module, ucid) {
+                            let cname = format_static_class_ty(module, ucid);
+                            if is_legal_ident(&cname) {
+                                global_legalizer.reserve(&cname);
+                            }
+                        }
+                    }
+                }
+                let mut field_groups: HashMap<(ClassId, String, String), String> = HashMap::new();
+                let mut accessor_prop_groups: HashMap<(ClassId, String, String), String> =
+                    HashMap::new();
+                let mut fn_overloads: HashMap<(ClassId, String, String), String> = HashMap::new();
+
+                // Pass 1a: Global fields (`let` / `const` declarations).
+                for &cid in cids {
+                    if cid.index() >= n_classes || !is_static_global_class(module, cid) {
+                        continue;
+                    }
+                    handled_global[cid.index()] = true;
+                    let Some(cls) = module.class(cid) else {
+                        continue;
+                    };
+                    let base_off = field_offs[cid.index()];
+                    for (fi, fld) in cls.fields.iter().enumerate() {
+                        let raw_fld = sym_str(module, fld.name);
+                        let disp = if let Some(raw_prop) = raw_fld
+                            .strip_prefix("%%property-")
+                            .filter(|p| !p.is_empty())
+                        {
+                            let resolved = crate::names::resolve_prop_str(active_ov, cid, raw_prop);
+                            format!("%%property-{resolved}")
+                        } else {
+                            crate::names::resolve_prop_str(active_ov, cid, &raw_fld)
+                        };
+                        let mut cand = sanitize_static_field_name(&disp);
+                        if cand == "constructor" && raw_fld != "constructor" {
+                            cand.push('_');
+                        }
+                        let minted = field_groups
+                            .entry((cid, raw_fld, cand.clone()))
+                            .or_insert_with(|| {
+                                mint_preserving_legal_ident(&mut global_legalizer, &cand)
+                            })
+                            .clone();
+                        if let Some(slot) = base_off
+                            .checked_add(fi)
+                            .and_then(|idx| field_idents.get_mut(idx))
+                        {
+                            *slot = minted;
+                        }
+                    }
+                }
+
+                // Pass 1b: Global functions and accessors (local sorted first, then external).
+                for &cid in cids {
+                    if cid.index() >= n_classes || !is_static_global_class(module, cid) {
+                        continue;
+                    }
+                    let methods = &methods_by_class[cid.index()];
+                    let paired = collect_paired_async_bridges(module, methods);
+                    let mut local_fns: Vec<FuncId> = Vec::new();
+                    let mut ext_fns: Vec<FuncId> = Vec::new();
+                    for &fid in methods {
+                        if is_suppressed_helper(fid)
+                            || (!forensic && paired.suppressed_bridges.contains(&fid))
+                        {
+                            continue;
+                        }
+                        let Some(fd) = module.func(fid) else {
+                            continue;
+                        };
+                        if matches!(
+                            StaticMethodRole::classify(module, fd, true),
+                            StaticMethodRole::StaticInit | StaticMethodRole::Constructor
+                        ) {
+                            continue;
+                        }
+                        if fd.is_external() {
+                            ext_fns.push(fid);
+                        } else {
+                            local_fns.push(fid);
+                        }
+                    }
+                    sort_static_overload_fids(module, &mut local_fns, forensic);
+
+                    for fid in local_fns.into_iter().chain(ext_fns) {
+                        let Some(fd) = module.func(fid) else {
+                            continue;
+                        };
+                        match StaticMethodRole::classify(module, fd, true) {
+                            StaticMethodRole::StaticInit | StaticMethodRole::Constructor => {}
+                            StaticMethodRole::Getter { raw_prop }
+                            | StaticMethodRole::Setter { raw_prop } => {
+                                let target_raw =
+                                    crate::names::overlay_func_leaf_name(active_ov, fid)
+                                        .map(|leaf| {
+                                            leaf.strip_prefix("%%get-")
+                                                .or_else(|| leaf.strip_prefix("%%set-"))
+                                                .filter(|p| !p.is_empty())
+                                                .unwrap_or(&leaf)
+                                                .to_string()
+                                        })
+                                        .unwrap_or_else(|| {
+                                            crate::names::resolve_prop_str(
+                                                active_ov, cid, &raw_prop,
+                                            )
+                                        });
+                                let mut cand = sanitize_static_field_name(&target_raw);
+                                if cand == "constructor" && raw_prop != "constructor" {
+                                    cand.push('_');
+                                }
+                                let minted = accessor_prop_groups
+                                    .entry((cid, raw_prop, cand.clone()))
+                                    .or_insert_with(|| {
+                                        mint_preserving_legal_ident(&mut global_legalizer, &cand)
+                                    })
+                                    .clone();
+                                func_idents[fid.index()] = Some(minted);
+                            }
+                            StaticMethodRole::Operator { raw_name } => {
+                                func_idents[fid.index()] = Some(raw_name);
+                            }
+                            StaticMethodRole::Regular {
+                                raw_name,
+                                raw_base,
+                                has_async_prefix,
+                            } => {
+                                let bridge_fid = (!forensic)
+                                    .then(|| paired.impl_to_bridge.get(&fid).copied())
+                                    .flatten();
+                                let ov_chosen =
+                                    crate::names::overlay_func_leaf_name(active_ov, fid)
+                                        .or_else(|| {
+                                            bridge_fid.and_then(|bf| {
+                                                crate::names::overlay_func_leaf_name(active_ov, bf)
+                                            })
+                                        })
+                                        .or_else(|| {
+                                            active_ov
+                                                .and_then(|ov| {
+                                                    ov.property_name_in_class(cid, &raw_base)
+                                                })
+                                                .map(str::to_string)
+                                        });
+                                let orig_key = if !forensic {
+                                    raw_base.clone()
+                                } else {
+                                    raw_name.clone()
+                                };
+                                let target_base = match ov_chosen {
+                                    Some(chosen) => {
+                                        if forensic
+                                            && has_async_prefix
+                                            && !chosen.starts_with("%%async-")
+                                        {
+                                            sanitize(&format!("%%async-{chosen}"))
+                                        } else {
+                                            sanitize_overlay_regular_static_callable(&chosen)
+                                        }
+                                    }
+                                    None => sanitize(&orig_key),
+                                };
+                                let minted = fn_overloads
+                                    .entry((cid, orig_key, target_base.clone()))
+                                    .or_insert_with(|| global_legalizer.mint(&target_base))
+                                    .clone();
+                                func_idents[fid.index()] = Some(minted.clone());
+                                if let Some(bf) = bridge_fid {
+                                    func_idents[bf.index()] = Some(minted);
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+        let mut handled_global = vec![false; n_classes];
+        match grouping {
+            StaticGlobalGrouping::SingleUnit(unit_classes) => {
+                let globals: Vec<ClassId> = unit_classes
+                    .iter()
+                    .copied()
+                    .filter(|&c| is_static_global_class(module, c))
+                    .collect();
+                if !globals.is_empty() {
+                    legalize_global_group(&globals, unit_classes, &mut handled_global);
+                }
+            }
+            StaticGlobalGrouping::SplitUnits(units) => {
+                for unit_cids in units {
+                    let globals: Vec<ClassId> = unit_cids
+                        .iter()
+                        .copied()
+                        .filter(|&c| is_static_global_class(module, c))
+                        .collect();
+                    if !globals.is_empty() {
+                        legalize_global_group(&globals, unit_cids, &mut handled_global);
+                    }
+                }
+            }
+            StaticGlobalGrouping::PerClass => {}
+        }
+        for ci in 0..n_classes {
+            if !handled_global[ci] {
+                let cid = ClassId::new(ci as u32);
+                if is_static_global_class(module, cid) {
+                    legalize_global_group(&[cid], &[cid], &mut handled_global);
+                }
+            }
+        }
+
+        // 2. Legalize non-global classes/interfaces in iterative superclass/interface
+        //    topological order so overridden virtual methods keep consistent names
+        //    across inheritance hierarchies when `SymbolOverlay` disambiguates siblings.
+        let mut topo_order: Vec<ClassId> = Vec::with_capacity(n_classes);
+        let mut topo_rank: Vec<u32> = vec![u32::MAX; n_classes];
+        let mut visit_state: Vec<u8> = vec![0; n_classes];
+        for start_ci in 0..n_classes {
+            let start_cid = ClassId::new(start_ci as u32);
+            if visit_state[start_ci] != 0 || is_static_global_class(module, start_cid) {
+                continue;
+            }
+            let mut stack: Vec<(ClassId, bool)> = vec![(start_cid, false)];
+            while let Some((cur, expanded)) = stack.pop() {
+                let ci = cur.index();
+                if ci >= n_classes || is_static_global_class(module, cur) {
+                    continue;
+                }
+                if expanded {
+                    if visit_state[ci] != 2 {
+                        visit_state[ci] = 2;
+                        topo_rank[ci] = topo_order.len() as u32;
+                        topo_order.push(cur);
+                    }
+                    continue;
+                }
+                if visit_state[ci] != 0 {
+                    continue;
+                }
+                visit_state[ci] = 1;
+                stack.push((cur, true));
+                if let Some(cls) = module.class(cur) {
+                    for &icid in cls.interfaces.iter().rev() {
+                        if icid.index() < n_classes
+                            && visit_state[icid.index()] == 0
+                            && !is_static_global_class(module, icid)
+                        {
+                            stack.push((icid, false));
+                        }
+                    }
+                    if let Some(scid) = cls.super_class
+                        && scid.index() < n_classes
+                        && visit_state[scid.index()] == 0
+                        && !is_static_global_class(module, scid)
+                    {
+                        stack.push((scid, false));
+                    }
+                }
+            }
+        }
+
+        // Precompute deduplicated forward DAG parents (`[super_class] ++ interfaces`)
+        // and child reference counts so linear chains move inherited scopes in `O(1)`
+        // and leaf classes never allocate/clone exported scopes.
+        let mut valid_parents_of: Vec<Vec<ClassId>> = vec![Vec::new(); n_classes];
+        let mut remaining_children: Vec<u32> = vec![0; n_classes];
+        for &cid in &topo_order {
+            let my_rank = topo_rank[cid.index()];
+            let Some(cls) = module.class(cid) else {
+                continue;
+            };
+            let mut parents: Vec<ClassId> = Vec::new();
+            for pcid in cls
+                .super_class
+                .into_iter()
+                .chain(cls.interfaces.iter().copied())
+            {
+                if pcid.index() >= n_classes
+                    || topo_rank[pcid.index()] >= my_rank
+                    || is_static_global_class(module, pcid)
+                    || parents.contains(&pcid)
+                {
+                    continue;
+                }
+                if module
+                    .class(pcid)
+                    .is_some_and(|pcls| sym_str(module, pcls.descriptor) == "Lstd/core/Object;")
+                {
+                    continue;
+                }
+                remaining_children[pcid.index()] =
+                    remaining_children[pcid.index()].saturating_add(1);
+                parents.push(pcid);
+            }
+            valid_parents_of[cid.index()] = parents;
+        }
+
+        let mut used_arena: PersMapArena<UsedIdentKey, ()> = PersMapArena::default();
+        let mut method_arena: PersMapArena<(String, String), String> = PersMapArena::default();
+        let mut prop_arena: PersMapArena<(String, String), String> = PersMapArena::default();
+
+        let mut used_union_memo: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut method_union_memo: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut prop_union_memo: HashMap<(u32, u32), u32> = HashMap::new();
+
+        let mut inherited_by_class: Vec<InheritedInstanceScope> =
+            vec![InheritedInstanceScope::default(); n_classes];
+
+        for cid in topo_order {
+            let Some(cls) = module.class(cid) else {
+                continue;
+            };
+            let parents = &valid_parents_of[cid.index()];
+
+            // Fold parent persistent AVL scopes in `[super_class] ++ interfaces`
+            // priority order (`O(1)` 12-byte copy for single-parent chains and
+            // comb branches; `O(log N)` shared-subtree union for diamonds).
+            let anc_scope = if let Some(&p0) = parents.first() {
+                let mut acc = inherited_by_class[p0.index()];
+                for &p in &parents[1..] {
+                    let ps = inherited_by_class[p.index()];
+                    acc.used_names_root = used_arena.union_with(
+                        acc.used_names_root,
+                        ps.used_names_root,
+                        |_, _| (),
+                        &mut used_union_memo,
+                    );
+                    acc.method_overloads_root = method_arena.union_with(
+                        acc.method_overloads_root,
+                        ps.method_overloads_root,
+                        |va, _vb| va.clone(),
+                        &mut method_union_memo,
+                    );
+                    acc.prop_groups_root = prop_arena.union_with(
+                        acc.prop_groups_root,
+                        ps.prop_groups_root,
+                        |va, _vb| va.clone(),
+                        &mut prop_union_memo,
+                    );
+                }
+                acc
+            } else {
+                InheritedInstanceScope::default()
+            };
+
+            let mut stat_legal = crate::legalize::Legalizer::new();
+            stat_legal.reserve("constructor");
+            let mut stat_method_overloads: HashMap<(String, String), String> = HashMap::new();
+            let mut stat_prop_groups: HashMap<(String, String), String> = HashMap::new();
+
+            let used_checkpoint = used_arena.len();
+            let mut cur_used_root = anc_scope.used_names_root;
+            let mut minted_local_names: Vec<String> = Vec::new();
+            let mut local_inst_method_overloads: BTreeMap<(String, String), String> =
+                BTreeMap::new();
+            let mut local_inst_prop_groups: BTreeMap<(String, String), String> = BTreeMap::new();
+
+            let is_taken_in_inst =
+                |name: &str, cur_used: u32, used_ar: &PersMapArena<UsedIdentKey, ()>| {
+                    name == "constructor"
+                        || used_ar.contains_ident(cur_used, UsedIdentRef::parse(name))
+                };
+            let mut mint_inst_ident = |candidate: &str,
+                                       used_ar: &mut PersMapArena<UsedIdentKey, ()>|
+             -> String {
+                if is_legal_ident(candidate) && !is_taken_in_inst(candidate, cur_used_root, used_ar)
+                {
+                    let key = UsedIdentRef::parse(candidate).into_owned();
+                    cur_used_root = used_ar.insert(cur_used_root, key, (), true);
+                    let out = candidate.to_string();
+                    minted_local_names.push(out.clone());
+                    return out;
+                }
+                let base = sanitize(candidate);
+                if !is_taken_in_inst(&base, cur_used_root, used_ar) {
+                    let key = UsedIdentRef::parse(&base).into_owned();
+                    cur_used_root = used_ar.insert(cur_used_root, key, (), true);
+                    minted_local_names.push(base.clone());
+                    return base;
+                }
+                let n = used_ar.first_free_positive_suffix(cur_used_root, &base);
+                let minted = format!("{base}${n}");
+                let key = UsedIdentRef::parse(&minted).into_owned();
+                cur_used_root = used_ar.insert(cur_used_root, key, (), true);
+                minted_local_names.push(minted.clone());
+                minted
+            };
+
+            let methods = &methods_by_class[cid.index()];
+            let paired = collect_paired_async_bridges(module, methods);
+
+            let mut accessor_raw_props: HashSet<String> = HashSet::new();
+            let mut local_members: Vec<FuncId> = Vec::new();
+            let mut ext_members: Vec<FuncId> = Vec::new();
+            for &fid in methods {
+                if is_suppressed_helper(fid)
+                    || (!forensic && paired.suppressed_bridges.contains(&fid))
+                {
+                    continue;
+                }
+                let Some(fd) = module.func(fid) else {
+                    continue;
+                };
+                match StaticMethodRole::classify(module, fd, false) {
+                    StaticMethodRole::StaticInit | StaticMethodRole::Constructor => continue,
+                    StaticMethodRole::Getter { raw_prop }
+                    | StaticMethodRole::Setter { raw_prop } => {
+                        accessor_raw_props.insert(raw_prop);
+                    }
+                    StaticMethodRole::Operator { .. } | StaticMethodRole::Regular { .. } => {}
+                }
+                if fd.is_external() {
+                    ext_members.push(fid);
+                } else {
+                    local_members.push(fid);
+                }
+            }
+            sort_static_overload_fids(module, &mut local_members, forensic);
+
+            // Pass 2a: Fields on `cid`.
+            let is_annotation_cls = cls.modifiers.contains(Modifiers::ANNOTATION);
+            let is_iface_or_ann = cls
+                .modifiers
+                .intersects(Modifiers::INTERFACE.union(Modifiers::ANNOTATION));
+            let base_off = field_offs[cid.index()];
+            let mut my_public_used: BTreeSet<String> = BTreeSet::new();
+            for (fi, fld) in cls.fields.iter().enumerate() {
+                let field_id = FieldId::new(fi as u32);
+                let raw_fld = sym_str(module, fld.name);
+                let backing_prop = raw_fld
+                    .strip_prefix("%%property-")
+                    .filter(|p| !p.is_empty());
+                let is_suppressed_backing = !is_iface_or_ann
+                    && backing_prop.is_some_and(|prop| {
+                        accessor_raw_props.contains(prop)
+                            && direct_fields.is_some_and(|df| !df.contains(&(cid, field_id)))
+                    });
+                let (orig_prop, disp) = match backing_prop {
+                    Some(raw_prop) if is_iface_or_ann => (
+                        raw_prop.to_string(),
+                        crate::names::resolve_prop_str(active_ov, cid, raw_prop),
+                    ),
+                    Some(raw_prop) => {
+                        let resolved = crate::names::resolve_prop_str(active_ov, cid, raw_prop);
+                        (raw_fld.clone(), format!("%%property-{resolved}"))
+                    }
+                    None => (
+                        raw_fld.clone(),
+                        crate::names::resolve_prop_str(active_ov, cid, &raw_fld),
+                    ),
+                };
+                let mut cand = sanitize_static_field_name(&disp);
+                if cand == "constructor" && orig_prop != "constructor" {
+                    cand.push('_');
+                }
+                if is_suppressed_backing || is_annotation_cls {
+                    if let Some(slot) = base_off
+                        .checked_add(fi)
+                        .and_then(|idx| field_idents.get_mut(idx))
+                    {
+                        *slot = cand;
+                    }
+                    continue;
+                }
+                let placement = OverloadPlacement::from_modifiers(fld.modifiers);
+                let minted = match placement {
+                    OverloadPlacement::Static => stat_prop_groups
+                        .entry((orig_prop, cand.clone()))
+                        .or_insert_with(|| mint_preserving_legal_ident(&mut stat_legal, &cand))
+                        .clone(),
+                    OverloadPlacement::Instance => {
+                        let key = (orig_prop, cand.clone());
+                        let m = if let Some(existing) = local_inst_prop_groups.get(&key) {
+                            existing.clone()
+                        } else if let Some(anc_v) = prop_arena.get(anc_scope.prop_groups_root, &key)
+                        {
+                            let v = anc_v.clone();
+                            local_inst_prop_groups.insert(key, v.clone());
+                            v
+                        } else {
+                            let v = mint_inst_ident(&cand, &mut used_arena);
+                            local_inst_prop_groups.insert(key, v.clone());
+                            v
+                        };
+                        if !fld.modifiers.contains(Modifiers::PRIVATE) {
+                            my_public_used.insert(m.clone());
+                        }
+                        m
+                    }
+                };
+                if let Some(slot) = base_off
+                    .checked_add(fi)
+                    .and_then(|idx| field_idents.get_mut(idx))
+                {
+                    *slot = minted;
+                }
+            }
+
+            // Pass 2b: Accessors and methods on `cid`.
+            for fid in local_members.into_iter().chain(ext_members) {
+                let Some(fd) = module.func(fid) else {
+                    continue;
+                };
+                let eff_mods = (!forensic)
+                    .then(|| paired.vis_overrides.get(&fid).copied())
+                    .flatten()
+                    .unwrap_or(fd.modifiers);
+                let placement = OverloadPlacement::from_modifiers(fd.modifiers);
+                match StaticMethodRole::classify(module, fd, false) {
+                    StaticMethodRole::StaticInit | StaticMethodRole::Constructor => {}
+                    StaticMethodRole::Getter { raw_prop }
+                    | StaticMethodRole::Setter { raw_prop } => {
+                        let target_raw = crate::names::overlay_func_leaf_name(active_ov, fid)
+                            .map(|leaf| {
+                                leaf.strip_prefix("%%get-")
+                                    .or_else(|| leaf.strip_prefix("%%set-"))
+                                    .filter(|p| !p.is_empty())
+                                    .unwrap_or(&leaf)
+                                    .to_string()
+                            })
+                            .unwrap_or_else(|| {
+                                crate::names::resolve_prop_str(active_ov, cid, &raw_prop)
+                            });
+                        let mut cand = sanitize_static_field_name(&target_raw);
+                        if cand == "constructor" && raw_prop != "constructor" {
+                            cand.push('_');
+                        }
+                        let minted = match placement {
+                            OverloadPlacement::Static => stat_prop_groups
+                                .entry((raw_prop, cand.clone()))
+                                .or_insert_with(|| {
+                                    mint_preserving_legal_ident(&mut stat_legal, &cand)
+                                })
+                                .clone(),
+                            OverloadPlacement::Instance => {
+                                let key = (raw_prop, cand.clone());
+                                let m = if let Some(existing) = local_inst_prop_groups.get(&key) {
+                                    existing.clone()
+                                } else if let Some(anc_v) =
+                                    prop_arena.get(anc_scope.prop_groups_root, &key)
+                                {
+                                    let v = anc_v.clone();
+                                    local_inst_prop_groups.insert(key, v.clone());
+                                    v
+                                } else {
+                                    let v = mint_inst_ident(&cand, &mut used_arena);
+                                    local_inst_prop_groups.insert(key, v.clone());
+                                    v
+                                };
+                                if !eff_mods.contains(Modifiers::PRIVATE) {
+                                    my_public_used.insert(m.clone());
+                                }
+                                m
+                            }
+                        };
+                        func_idents[fid.index()] = Some(minted);
+                    }
+                    StaticMethodRole::Operator { raw_name } => {
+                        func_idents[fid.index()] = Some(raw_name);
+                    }
+                    StaticMethodRole::Regular {
+                        raw_name,
+                        raw_base,
+                        has_async_prefix,
+                    } => {
+                        let bridge_fid = (!forensic)
+                            .then(|| paired.impl_to_bridge.get(&fid).copied())
+                            .flatten();
+                        let ov_chosen = crate::names::overlay_func_leaf_name(active_ov, fid)
+                            .or_else(|| {
+                                bridge_fid.and_then(|bf| {
+                                    crate::names::overlay_func_leaf_name(active_ov, bf)
+                                })
+                            })
+                            .or_else(|| {
+                                active_ov
+                                    .and_then(|ov| ov.property_name_in_class(cid, &raw_base))
+                                    .map(str::to_string)
+                            });
+                        let orig_key = if !forensic {
+                            raw_base.clone()
+                        } else {
+                            raw_name.clone()
+                        };
+                        let target_base = match ov_chosen {
+                            Some(chosen) => {
+                                if forensic && has_async_prefix && !chosen.starts_with("%%async-") {
+                                    sanitize(&format!("%%async-{chosen}"))
+                                } else {
+                                    sanitize_overlay_regular_static_callable(&chosen)
+                                }
+                            }
+                            None => {
+                                if is_legal_ident(&orig_key) && orig_key != "constructor" {
+                                    orig_key.clone()
+                                } else if orig_key == "constructor" {
+                                    "constructor_".to_string()
+                                } else {
+                                    sanitize(&orig_key)
+                                }
+                            }
+                        };
+                        let minted = match placement {
+                            OverloadPlacement::Static => stat_method_overloads
+                                .entry((orig_key, target_base.clone()))
+                                .or_insert_with(|| {
+                                    mint_preserving_legal_ident(&mut stat_legal, &target_base)
+                                })
+                                .clone(),
+                            OverloadPlacement::Instance => {
+                                let key = (orig_key, target_base.clone());
+                                let m =
+                                    if let Some(existing) = local_inst_method_overloads.get(&key) {
+                                        existing.clone()
+                                    } else if let Some(anc_v) =
+                                        method_arena.get(anc_scope.method_overloads_root, &key)
+                                    {
+                                        let v = anc_v.clone();
+                                        local_inst_method_overloads.insert(key, v.clone());
+                                        v
+                                    } else {
+                                        let v = mint_inst_ident(&target_base, &mut used_arena);
+                                        local_inst_method_overloads.insert(key, v.clone());
+                                        v
+                                    };
+                                if !eff_mods.contains(Modifiers::PRIVATE) {
+                                    my_public_used.insert(m.clone());
+                                }
+                                m
+                            }
+                        };
+                        func_idents[fid.index()] = Some(minted.clone());
+                        if let Some(bf) = bridge_fid {
+                            func_idents[bf.index()] = Some(minted);
+                        }
+                    }
+                }
+            }
+
+            // Export only non-private virtual instance slots to subclasses via
+            // persistent `O(log N)` path-copied AVL updates; leaf classes
+            // truncate their temporary local `cur_used_root` nodes back to
+            // `used_checkpoint` so they retain zero arena nodes.
+            for &p in parents {
+                remaining_children[p.index()] = remaining_children[p.index()].saturating_sub(1);
+                if remaining_children[p.index()] == 0 {
+                    inherited_by_class[p.index()] = InheritedInstanceScope::default();
+                }
+            }
+            if remaining_children[cid.index()] > 0 {
+                let mut exported = anc_scope;
+                for (k, v) in local_inst_method_overloads {
+                    if my_public_used.contains(v.as_str()) {
+                        exported.method_overloads_root =
+                            method_arena.insert(exported.method_overloads_root, k, v, false);
+                    }
+                }
+                for (k, v) in local_inst_prop_groups {
+                    if my_public_used.contains(v.as_str()) {
+                        exported.prop_groups_root =
+                            prop_arena.insert(exported.prop_groups_root, k, v, false);
+                    }
+                }
+                let all_minted_public = minted_local_names
+                    .iter()
+                    .all(|m| my_public_used.contains(m.as_str()));
+                if all_minted_public {
+                    exported.used_names_root = cur_used_root;
+                } else {
+                    used_arena.truncate(used_checkpoint);
+                    for name in &my_public_used {
+                        exported.used_names_root = used_arena.insert(
+                            exported.used_names_root,
+                            UsedIdentRef::parse(name).into_owned(),
+                            (),
+                            true,
+                        );
+                    }
+                }
+                inherited_by_class[cid.index()] = exported;
+            } else {
+                used_arena.truncate(used_checkpoint);
+            }
+        }
+
+        let inheritance_arena_nodes = used_arena
+            .len()
+            .saturating_add(method_arena.len())
+            .saturating_add(prop_arena.len());
+
+        Self {
+            base: std::sync::Arc::new(StaticNameTableBase {
+                func_idents,
+                field_offs,
+                field_idents,
+                desc_to_cid,
+                inheritance_arena_nodes,
+            }),
+            overrides: None,
+        }
+    }
+
+    /// Derive a lightweight `O(1)`-shared view carrying per-unit `--split-modules`
+    /// local import alias overrides (`Astra-B2`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn with_import_overrides(&self, overrides: StaticImportOverrides) -> Self {
+        if overrides.is_empty() {
+            return self.clone();
+        }
+        Self {
+            base: std::sync::Arc::clone(&self.base),
+            overrides: Some(std::sync::Arc::new(overrides)),
+        }
+    }
+
+    /// Return `true` when `other` shares the exact same underlying base table allocation.
+    #[inline]
+    #[must_use]
+    pub(crate) fn shares_base_with(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.base, &other.base)
+    }
+
+    /// Borrow the precomputed raw class descriptor (`"Lpkg/Foo;"`) → [`ClassId`] map.
+    #[inline]
+    #[must_use]
+    pub(crate) fn desc_to_cid(&self) -> &HashMap<String, ClassId> {
+        &self.base.desc_to_cid
+    }
+
+    /// Return the total persistent inheritance-scope arena nodes allocated during `build`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn inheritance_arena_nodes(&self) -> usize {
+        self.base.inheritance_arena_nodes
+    }
+
+    /// Estimate the heap footprint (in bytes) of the underlying base table.
+    #[must_use]
+    pub(crate) fn base_approx_heap_bytes(&self) -> u64 {
+        use crate::emit::prepared::{
+            arc_box_heap_bytes, hashmap_heap_bytes, string_heap_bytes, vec_heap_bytes,
+            vec_plain_heap_bytes,
+        };
+        arc_box_heap_bytes::<StaticNameTableBase>()
+            .saturating_add(vec_heap_bytes(&self.base.func_idents, |opt| {
+                opt.as_ref().map_or(0, string_heap_bytes)
+            }))
+            .saturating_add(vec_plain_heap_bytes(&self.base.field_offs))
+            .saturating_add(vec_heap_bytes(&self.base.field_idents, string_heap_bytes))
+            .saturating_add(hashmap_heap_bytes(
+                &self.base.desc_to_cid,
+                string_heap_bytes,
+                |_| 0,
+            ))
+    }
+
+    /// Look up the legalized identifier for `func` (`O(1)`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn func_ident(&self, func: FuncId) -> Option<&str> {
+        if let Some(alias) = self.overrides.as_deref().and_then(|ov| ov.funcs.get(&func)) {
+            return Some(alias.as_str());
+        }
+        self.base
+            .func_idents
+            .get(func.index())
+            .and_then(Option::as_deref)
+    }
+
+    /// Look up the legalized identifier for `(class_id, field_id)` (`O(1)`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn field_ident(&self, class_id: ClassId, field_id: FieldId) -> Option<&str> {
+        if let Some(alias) = self
+            .overrides
+            .as_deref()
+            .and_then(|ov| ov.fields.get(&(class_id, field_id)))
+        {
+            return Some(alias.as_str());
+        }
+        let start = *self.base.field_offs.get(class_id.index())?;
+        let end = *self.base.field_offs.get(class_id.index().checked_add(1)?)?;
+        let idx = start.checked_add(field_id.index())?;
+        (idx < end)
+            .then(|| self.base.field_idents.get(idx).map(String::as_str))
+            .flatten()
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Format a [`ClassId`] honoring any active unit-local `import { C as C$1 }` alias.
+    #[inline]
+    #[must_use]
+    pub(crate) fn format_class_ty(&self, module: &Module, class_id: ClassId) -> String {
+        format_static_class_ty_with_overrides(module, class_id, self.overrides.as_deref())
+    }
+
+    /// Format a [`ClassId`] for an `extends` / `implements` heritage clause,
+    /// honoring any active unit-local `import { C as C$1 }` alias.
+    #[inline]
+    #[must_use]
+    pub(crate) fn format_heritage_class_ty(&self, module: &Module, class_id: ClassId) -> String {
+        if let Some(alias) = self
+            .overrides
+            .as_deref()
+            .and_then(|ov| ov.classes.get(&class_id))
+        {
+            return alias.clone();
+        }
+        format_static_heritage_class_ty(module, class_id)
+    }
+
+    /// Format an [`erek_ir::Ty`] honoring any active unit-local imported class aliases.
+    #[inline]
+    #[must_use]
+    pub(crate) fn format_ty(&self, module: &Module, ty: &Ty) -> String {
+        format_static_ty_with_overrides(module, ty, self.overrides.as_deref())
+    }
+
+    /// Parse an array [`ClassId`] descriptor honoring any active unit-local imported class aliases.
+    #[inline]
+    #[must_use]
+    pub(crate) fn parse_array_ty(&self, module: &Module, array_class: ClassId) -> (String, usize) {
+        parse_static_array_ty_with_overrides(module, array_class, self.overrides.as_deref())
+    }
+
+    /// Format the `Promise<T>` return type of a `Dialect::StaticArkTS` `async` function,
+    /// honoring any active unit-local imported class aliases.
+    #[inline]
+    #[must_use]
+    pub(crate) fn format_async_return_ty(
+        &self,
+        module: &Module,
+        func_id: FuncId,
+        declared_ret: Option<&Ty>,
+    ) -> String {
+        format_static_async_return_ty_with_overrides(
+            module,
+            func_id,
+            declared_ret,
+            self.overrides.as_deref(),
+        )
+    }
+}
+
 /// Format the return type of a `Dialect::StaticArkTS` `async` function as
 /// `Promise<T>`, unwrapping synthetic `Coroutine` / erased `Promise` wrappers
 /// and inferring `T` from `ets.async.resolve` operands when the method
@@ -635,6 +2510,16 @@ pub fn format_static_async_return_ty(
     func_id: FuncId,
     declared_ret: Option<&Ty>,
 ) -> String {
+    format_static_async_return_ty_with_overrides(module, func_id, declared_ret, None)
+}
+
+fn format_static_async_return_ty_with_overrides(
+    module: &Module,
+    func_id: FuncId,
+    declared_ret: Option<&Ty>,
+    overrides: Option<&StaticImportOverrides>,
+) -> String {
+    let desc_ov = overrides.map(|o| &o.class_descs);
     let all_returns_void_sentinel = || -> bool {
         let Some(fd) = module.func(func_id) else {
             return false;
@@ -689,7 +2574,7 @@ pub fn format_static_async_return_ty(
                         }
                         let formatted: Vec<String> = non_promise
                             .into_iter()
-                            .map(format_static_descriptor)
+                            .map(|d| format_static_descriptor_with_overrides(d, desc_ov))
                             .collect();
                         return format!("Promise<{}>", formatted.join(" | "));
                     }
@@ -698,7 +2583,7 @@ pub fn format_static_async_return_ty(
                     || desc == "Lescompat/Promise;"
                     || desc.ends_with("/Coroutine;");
                 if !is_erased_wrapper {
-                    let inner = format_static_ty(module, ret_ty);
+                    let inner = format_static_ty_with_overrides(module, ret_ty, overrides);
                     if inner.starts_with("Promise<") {
                         return inner;
                     }
@@ -724,7 +2609,7 @@ pub fn format_static_async_return_ty(
                 if !non_promise.is_empty() {
                     let parts: Vec<String> = non_promise
                         .into_iter()
-                        .map(|m| format_static_ty(module, m))
+                        .map(|m| format_static_ty_with_overrides(module, m, overrides))
                         .collect();
                     let joined = parts.join(" | ");
                     if (joined == "null" || joined == "undefined") && all_returns_void_sentinel() {
@@ -734,7 +2619,7 @@ pub fn format_static_async_return_ty(
                 }
             }
             _ => {
-                let inner = format_static_ty(module, ret_ty);
+                let inner = format_static_ty_with_overrides(module, ret_ty, overrides);
                 return format!("Promise<{inner}>");
             }
         }
@@ -766,7 +2651,7 @@ pub fn format_static_async_return_ty(
                         continue;
                     }
                     if let Some(val) = module.value(*v) {
-                        let formatted = format_static_ty(module, &val.ty);
+                        let formatted = format_static_ty_with_overrides(module, &val.ty, overrides);
                         if formatted != "void" && !non_void_tys.contains(&formatted) {
                             non_void_tys.push(formatted);
                         }
@@ -778,7 +2663,7 @@ pub fn format_static_async_return_ty(
                         continue;
                     }
                     if let Some(val) = module.value(*v) {
-                        let formatted = format_static_ty(module, &val.ty);
+                        let formatted = format_static_ty_with_overrides(module, &val.ty, overrides);
                         if formatted != "void"
                             && formatted != "Promise<Any>"
                             && !non_void_tys.contains(&formatted)
@@ -5085,5 +6970,80 @@ mod tests {
                 Expr::Ident("err".to_string()),
             ))))
         );
+    }
+
+    fn verify_pers_avl_iterative<K: Ord + Clone + std::fmt::Debug, V: Clone + std::fmt::Debug>(
+        arena: &PersMapArena<K, V>,
+        root: u32,
+    ) -> Vec<(K, V)> {
+        enum Step {
+            Visit(u32),
+            Emit(u32),
+        }
+        let mut out = Vec::new();
+        let mut stack = vec![Step::Visit(root)];
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Visit(id) => {
+                    if id == PERS_EMPTY {
+                        continue;
+                    }
+                    let n = &arena.nodes[id as usize];
+                    let hl = arena.height(n.left);
+                    let hr = arena.height(n.right);
+                    assert_eq!(n.height, hl.max(hr) + 1);
+                    assert_eq!(n.size, arena.size(n.left) + arena.size(n.right) + 1);
+                    assert!(
+                        (i16::from(hl) - i16::from(hr)).abs() <= 1,
+                        "AVL balance invariant violated at node {id}: hl={hl}, hr={hr}"
+                    );
+                    stack.push(Step::Visit(n.right));
+                    stack.push(Step::Emit(id));
+                    stack.push(Step::Visit(n.left));
+                }
+                Step::Emit(id) => {
+                    let n = &arena.nodes[id as usize];
+                    out.push((n.key.clone(), n.val.clone()));
+                }
+            }
+        }
+        for w in out.windows(2) {
+            assert!(w[0].0 < w[1].0, "BST order violated: {w:?}");
+        }
+        out
+    }
+
+    #[test]
+    fn pers_map_arena_avl_balance_and_shared_subtree_diamond_union() {
+        let mut arena: PersMapArena<u32, u32> = PersMapArena::default();
+        let mut memo: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut root = PERS_EMPTY;
+        for i in 0..512u32 {
+            let k = (i.wrapping_mul(37)) & 511;
+            root = arena.insert(root, k, k * 10, false);
+        }
+        let base_entries = verify_pers_avl_iterative(&arena, root);
+        assert_eq!(base_entries.len(), 512);
+        let nodes_before = arena.len();
+        // `keep_existing = true` on an existing key performs zero allocations:
+        let same_root = arena.insert(root, 42, 9999, true);
+        assert_eq!(same_root, root);
+        assert_eq!(arena.len(), nodes_before);
+
+        // Diamond branch `a` and `b` from shared `root` with 1 new key each:
+        let branch_a = arena.insert(root, 1000, 1, false);
+        let branch_b = arena.insert(root, 2000, 2, false);
+        let before_union = arena.len();
+        let merged = arena.union_with(branch_a, branch_b, |va, vb| (*va).max(*vb), &mut memo);
+        let union_allocs = arena.len() - before_union;
+        // Shared subtrees from `root` short-circuit in `O(1)`, allocating only `O(log N)` nodes:
+        assert!(
+            union_allocs <= 48,
+            "expected O(log N) union allocations, got {union_allocs}"
+        );
+        let merged_entries = verify_pers_avl_iterative(&arena, merged);
+        assert_eq!(merged_entries.len(), 514);
+        assert_eq!(arena.get(merged, &1000), Some(&1));
+        assert_eq!(arena.get(merged, &2000), Some(&2));
     }
 }

@@ -11,6 +11,8 @@ use std::collections::VecDeque;
 use erek_ir::{InstId, Module};
 use hashbrown::hash_map::Entry;
 
+use crate::execution::{CancelToken, ExecutionError, check_cancel};
+
 use super::solver::{DetHashMap, DetHashSet};
 use super::{FactId, IfdsProblem};
 
@@ -201,29 +203,42 @@ impl GlobalLane {
 
     /// Finalize provenance tables and count published global facts that never
     /// appeared in `node_facts` (keeping `total_path_edges` exact for `ensure_ordered_edges`).
-    pub(super) fn into_settled(self, node_facts: &[(InstId, u32)]) -> SettledGlobalLane {
+    pub(super) fn try_into_settled(
+        self,
+        node_facts: &[(InstId, u32)],
+        cancel: Option<&CancelToken>,
+    ) -> Result<SettledGlobalLane, ExecutionError> {
+        check_cancel(cancel)?;
         if self.origins_ordered.is_empty() {
-            return SettledGlobalLane {
+            return Ok(SettledGlobalLane {
                 origins: Box::new([]),
                 lookup: self.origin_lookup,
                 unreached_count: 0,
-            };
+            });
         }
         let mut seen_bits = vec![0u64; self.fact_is_global_bits.len()];
-        for &(_, dst_id) in node_facts {
+        for (idx, &(_, dst_id)) in node_facts.iter().enumerate() {
+            if (idx & 1023) == 0 {
+                check_cancel(cancel)?;
+            }
             if bit_is_set(&self.fact_is_global_bits, dst_id) {
                 set_bit(&mut seen_bits, dst_id);
             }
         }
-        let unreached_count = self
-            .origins_ordered
-            .iter()
-            .filter(|&&(fid, _)| !bit_is_set(&seen_bits, fid))
-            .count();
-        SettledGlobalLane {
+        let mut unreached_count = 0usize;
+        for (idx, &(fid, _)) in self.origins_ordered.iter().enumerate() {
+            if (idx & 1023) == 0 {
+                check_cancel(cancel)?;
+            }
+            if !bit_is_set(&seen_bits, fid) {
+                unreached_count += 1;
+            }
+        }
+        check_cancel(cancel)?;
+        Ok(SettledGlobalLane {
             origins: self.origins_ordered.into_boxed_slice(),
             lookup: self.origin_lookup,
             unreached_count,
-        }
+        })
     }
 }

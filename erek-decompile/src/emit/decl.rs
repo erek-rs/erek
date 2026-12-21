@@ -377,6 +377,7 @@ impl<'m> Emitter<'m> {
             let esc = escaped_temps(active_body);
             Some(super::static_arkts::collect_static_hoisted_decls(
                 self.module,
+                self.static_names.as_deref(),
                 func,
                 active_body,
                 &esc,

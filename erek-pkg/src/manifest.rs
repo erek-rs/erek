@@ -8,6 +8,9 @@
 
 use std::borrow::Cow;
 
+use crate::Error;
+use crate::error::{charge_working_budget, ensure_working_budget, working_budget_exceeded};
+
 /// Summary metadata extracted from a Stage `module.json` or FA `config.json`
 /// manifest.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +40,26 @@ pub struct ManifestSummary {
     /// fields on object elements). Always empty for FA `config.json`
     /// manifests.
     pub static_dep_modules: Vec<String>,
+}
+
+impl ManifestSummary {
+    /// Validate full RFC 8259 JSON syntax of a Stage `module.json` or FA
+    /// `config.json` manifest and extract only its logical `module_name`
+    /// while capping peak parser heap usage (`Frame` stack + string decode
+    /// buffers) at `max_working_bytes` *before* allocating.
+    ///
+    /// Non-name fields (such as `module.staticDepModuleInfos` dependency
+    /// arrays, `srcEntry`, `type`, and `arkTSMode`) are validated in place
+    /// without materializing `String` or `Vec<String>` allocations.
+    /// Returns `Ok(None)` when `raw` is malformed JSON or carries no
+    /// non-empty module name, and `Err(Error::WorkingMemoryLimit { .. })` if
+    /// parsing would exceed `max_working_bytes`.
+    pub fn parse_module_name_bounded(
+        raw: &[u8],
+        max_working_bytes: u64,
+    ) -> Result<Option<String>, Error> {
+        Ok(scan_manifest(raw, true, max_working_bytes)?.and_then(|s| s.module_name))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,7 +158,54 @@ fn parse_hex4(raw: &[u8], pos: &mut usize) -> Option<u16> {
     Some(val)
 }
 
-fn parse_string<'a>(text: &'a str, pos: &mut usize, need_value: bool) -> Option<Cow<'a, str>> {
+fn decode_json_escape(raw: &[u8], pos: &mut usize) -> Option<char> {
+    *pos += 1;
+    let esc = *raw.get(*pos)?;
+    *pos += 1;
+    match esc {
+        b'"' => Some('"'),
+        b'\\' => Some('\\'),
+        b'/' => Some('/'),
+        b'b' => Some('\u{0008}'),
+        b'f' => Some('\u{000C}'),
+        b'n' => Some('\n'),
+        b'r' => Some('\r'),
+        b't' => Some('\t'),
+        b'u' => {
+            let u1 = parse_hex4(raw, pos)?;
+            if (0xD800..=0xDBFF).contains(&u1) {
+                let pair_sig_end = pos.checked_add(2)?;
+                if raw.get(*pos..pair_sig_end) != Some(b"\\u") {
+                    return None;
+                }
+                *pos = pair_sig_end;
+                let u2 = parse_hex4(raw, pos)?;
+                if !(0xDC00..=0xDFFF).contains(&u2) {
+                    return None;
+                }
+                let cp = 0x10000 + (((u32::from(u1) - 0xD800) << 10) | (u32::from(u2) - 0xDC00));
+                char::from_u32(cp)
+            } else if (0xDC00..=0xDFFF).contains(&u1) {
+                None
+            } else {
+                char::from_u32(u32::from(u1))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Validate an object key string in place and classify its [`FieldTarget`]
+/// without heap allocation (longest matched key `"staticDepModuleInfos"` is
+/// `20` UTF-8 bytes, decoded on a fixed `24`-byte stack buffer when escaped).
+fn parse_key_target(
+    text: &str,
+    pos: &mut usize,
+    role: ObjRole,
+    name_only: bool,
+) -> Option<FieldTarget> {
+    const MAX_MATCHED_KEY_LEN: usize = 24;
+
     let raw = text.as_bytes();
     if raw.get(*pos) != Some(&b'"') {
         return None;
@@ -143,72 +213,57 @@ fn parse_string<'a>(text: &'a str, pos: &mut usize, need_value: bool) -> Option<
     *pos += 1;
     let start = *pos;
     let mut run_start = start;
-    let mut owned: Option<String> = None;
+    let need_key = matches!(role, ObjRole::Root | ObjRole::Module | ObjRole::Distro)
+        || (!name_only && role == ObjRole::StaticDepItem);
+    let mut key_buf = [0u8; MAX_MATCHED_KEY_LEN];
+    let mut key_len = 0usize;
+    let mut has_escape = false;
+    let mut key_overflow = false;
 
     while let Some(&b) = raw.get(*pos) {
         if b == b'"' {
             let end = *pos;
             *pos += 1;
-            if !need_value {
-                return Some(Cow::Borrowed(""));
+            if !need_key {
+                return Some(FieldTarget::None);
             }
-            return match owned {
-                Some(mut buf) => {
-                    buf.push_str(text.get(run_start..end)?);
-                    Some(Cow::Owned(buf))
-                }
-                None => Some(Cow::Borrowed(text.get(start..end)?)),
-            };
+            if !has_escape {
+                return Some(classify_field(role, text.get(start..end)?));
+            }
+            let tail = text.get(run_start..end)?.as_bytes();
+            if !key_overflow && key_len + tail.len() <= MAX_MATCHED_KEY_LEN {
+                key_buf[key_len..key_len + tail.len()].copy_from_slice(tail);
+                key_len += tail.len();
+                let decoded_key = std::str::from_utf8(&key_buf[..key_len]).ok()?;
+                return Some(classify_field(role, decoded_key));
+            }
+            return Some(FieldTarget::None);
         }
         if b < 0x20 {
             return None;
         }
         if b == b'\\' {
             let esc_pos = *pos;
-            if need_value {
-                let prefix = text.get(run_start..esc_pos)?;
-                match &mut owned {
-                    Some(buf) => buf.push_str(prefix),
-                    None => owned = Some(String::from(prefix)),
+            if need_key {
+                has_escape = true;
+                let prefix = text.get(run_start..esc_pos)?.as_bytes();
+                if !key_overflow && key_len + prefix.len() <= MAX_MATCHED_KEY_LEN {
+                    key_buf[key_len..key_len + prefix.len()].copy_from_slice(prefix);
+                    key_len += prefix.len();
+                } else {
+                    key_overflow = true;
                 }
             }
-            *pos += 1;
-            let esc = *raw.get(*pos)?;
-            *pos += 1;
-            let decoded = match esc {
-                b'"' => '"',
-                b'\\' => '\\',
-                b'/' => '/',
-                b'b' => '\u{0008}',
-                b'f' => '\u{000C}',
-                b'n' => '\n',
-                b'r' => '\r',
-                b't' => '\t',
-                b'u' => {
-                    let u1 = parse_hex4(raw, pos)?;
-                    if (0xD800..=0xDBFF).contains(&u1) {
-                        let pair_sig_end = pos.checked_add(2)?;
-                        if raw.get(*pos..pair_sig_end) != Some(b"\\u") {
-                            return None;
-                        }
-                        *pos = pair_sig_end;
-                        let u2 = parse_hex4(raw, pos)?;
-                        if !(0xDC00..=0xDFFF).contains(&u2) {
-                            return None;
-                        }
-                        let cp =
-                            0x10000 + (((u32::from(u1) - 0xD800) << 10) | (u32::from(u2) - 0xDC00));
-                        char::from_u32(cp)?
-                    } else if (0xDC00..=0xDFFF).contains(&u1) {
-                        return None;
-                    } else {
-                        char::from_u32(u32::from(u1))?
-                    }
+            let decoded = decode_json_escape(raw, pos)?;
+            if need_key && !key_overflow {
+                let mut ch_buf = [0u8; 4];
+                let enc = decoded.encode_utf8(&mut ch_buf).as_bytes();
+                if key_len + enc.len() <= MAX_MATCHED_KEY_LEN {
+                    key_buf[key_len..key_len + enc.len()].copy_from_slice(enc);
+                    key_len += enc.len();
+                } else {
+                    key_overflow = true;
                 }
-                _ => return None,
-            };
-            if let Some(buf) = &mut owned {
-                buf.push(decoded);
             }
             run_start = *pos;
             continue;
@@ -216,6 +271,131 @@ fn parse_string<'a>(text: &'a str, pos: &mut usize, need_value: bool) -> Option<
         *pos += 1;
     }
     None
+}
+
+fn push_str_bounded(
+    buf: &mut String,
+    buf_charged: &mut u64,
+    s: &str,
+    base_working_bytes: u64,
+    max_working_bytes: u64,
+) -> Result<(), Error> {
+    if s.is_empty() {
+        return Ok(());
+    }
+    let rem_cap = buf.capacity() - buf.len();
+    if rem_cap < s.len() {
+        let needed_total_len = buf
+            .len()
+            .checked_add(s.len())
+            .ok_or_else(|| working_budget_exceeded(max_working_bytes))?;
+        // `current_working` includes `buf`'s existing `old_cap` (`*buf_charged`),
+        // so preflighting `new_cap_bytes` on top of `current_working` covers the
+        // transient `old_cap + new_cap` overlap during `realloc`.
+        let current_working =
+            ensure_working_budget(base_working_bytes, *buf_charged, max_working_bytes)?;
+        ensure_working_budget(current_working, needed_total_len as u64, max_working_bytes)?;
+        let avail_for_new_buf = max_working_bytes - current_working;
+        let doubled = needed_total_len
+            .max(buf.capacity().saturating_mul(2))
+            .max(16);
+        let target_cap = if (doubled as u64) > avail_for_new_buf {
+            usize::try_from(avail_for_new_buf).unwrap_or(needed_total_len)
+        } else {
+            doubled
+        };
+        let add_exact = target_cap - buf.len();
+        let new_cap_bytes = (buf.len() + add_exact) as u64;
+        ensure_working_budget(current_working, new_cap_bytes, max_working_bytes)?;
+        buf.try_reserve_exact(add_exact)
+            .map_err(|_| working_budget_exceeded(max_working_bytes))?;
+        let new_cap = buf.capacity() as u64;
+        ensure_working_budget(base_working_bytes, new_cap, max_working_bytes)?;
+        *buf_charged = new_cap;
+    }
+    buf.push_str(s);
+    Ok(())
+}
+
+fn parse_string<'a>(
+    text: &'a str,
+    pos: &mut usize,
+    need_value: bool,
+    base_working_bytes: u64,
+    max_working_bytes: u64,
+) -> Result<Option<Cow<'a, str>>, Error> {
+    let raw = text.as_bytes();
+    if raw.get(*pos) != Some(&b'"') {
+        return Ok(None);
+    }
+    *pos += 1;
+    let start = *pos;
+    let mut run_start = start;
+    let mut owned: Option<String> = None;
+    let mut owned_charged = 0u64;
+
+    while let Some(&b) = raw.get(*pos) {
+        if b == b'"' {
+            let end = *pos;
+            *pos += 1;
+            if !need_value {
+                return Ok(Some(Cow::Borrowed("")));
+            }
+            return match owned {
+                Some(mut buf) => {
+                    let Some(tail) = text.get(run_start..end) else {
+                        return Ok(None);
+                    };
+                    push_str_bounded(
+                        &mut buf,
+                        &mut owned_charged,
+                        tail,
+                        base_working_bytes,
+                        max_working_bytes,
+                    )?;
+                    Ok(Some(Cow::Owned(buf)))
+                }
+                None => Ok(text.get(start..end).map(Cow::Borrowed)),
+            };
+        }
+        if b < 0x20 {
+            return Ok(None);
+        }
+        if b == b'\\' {
+            let esc_pos = *pos;
+            if need_value {
+                let Some(prefix) = text.get(run_start..esc_pos) else {
+                    return Ok(None);
+                };
+                let buf = owned.get_or_insert_with(String::new);
+                push_str_bounded(
+                    buf,
+                    &mut owned_charged,
+                    prefix,
+                    base_working_bytes,
+                    max_working_bytes,
+                )?;
+            }
+            let Some(decoded) = decode_json_escape(raw, pos) else {
+                return Ok(None);
+            };
+            if let Some(buf) = &mut owned {
+                let mut ch_buf = [0u8; 4];
+                let enc = decoded.encode_utf8(&mut ch_buf);
+                push_str_bounded(
+                    buf,
+                    &mut owned_charged,
+                    enc,
+                    base_working_bytes,
+                    max_working_bytes,
+                )?;
+            }
+            run_start = *pos;
+            continue;
+        }
+        *pos += 1;
+    }
+    Ok(None)
 }
 
 fn parse_number(raw: &[u8], pos: &mut usize) -> Option<()> {
@@ -263,6 +443,129 @@ fn parse_number(raw: &[u8], pos: &mut usize) -> Option<()> {
     Some(())
 }
 
+fn push_frame_bounded(
+    stack: &mut Vec<Frame>,
+    frame: Frame,
+    working_bytes: &mut u64,
+    max_working_bytes: u64,
+) -> Result<(), Error> {
+    if stack.len() == stack.capacity() {
+        let frame_size = std::mem::size_of::<Frame>() as u64;
+        if *working_bytes > max_working_bytes {
+            return Err(working_budget_exceeded(max_working_bytes));
+        }
+        let old_cap = stack.capacity();
+        // `*working_bytes` already includes `old_cap * frame_size`; preflight
+        // `new_cap * frame_size` on top of `*working_bytes` to cover `realloc`
+        // overlap, then commit only `delta = (new_cap - old_cap) * frame_size`.
+        let max_new_cap = (max_working_bytes - *working_bytes) / frame_size;
+        if max_new_cap <= old_cap as u64 {
+            return Err(working_budget_exceeded(max_working_bytes));
+        }
+        let desired_new_cap = if old_cap == 0 {
+            8usize
+        } else {
+            old_cap.saturating_mul(2)
+        };
+        let target_new_cap = usize::try_from(max_new_cap)
+            .map_or(desired_new_cap, |m| desired_new_cap.min(m))
+            .max(old_cap + 1);
+        let clamped_add = target_new_cap - old_cap;
+        let preflight_new_cap_bytes = (target_new_cap as u64).saturating_mul(frame_size);
+        ensure_working_budget(*working_bytes, preflight_new_cap_bytes, max_working_bytes)?;
+        stack
+            .try_reserve_exact(clamped_add)
+            .map_err(|_| working_budget_exceeded(max_working_bytes))?;
+        let actual_delta_bytes = ((stack.capacity() - old_cap) as u64).saturating_mul(frame_size);
+        charge_working_budget(working_bytes, actual_delta_bytes, max_working_bytes)?;
+    }
+    stack.push(frame);
+    Ok(())
+}
+
+#[inline]
+fn clear_string_slot(slot: &mut Option<String>, working_bytes: &mut u64) {
+    if let Some(prev) = slot.take() {
+        *working_bytes = working_bytes.saturating_sub(prev.capacity() as u64);
+    }
+}
+
+fn materialize_non_empty_bounded(
+    val: Cow<'_, str>,
+    working_bytes: &mut u64,
+    max_working_bytes: u64,
+) -> Result<Option<String>, Error> {
+    if val.is_empty() {
+        return Ok(None);
+    }
+    match val {
+        Cow::Owned(buf) => {
+            charge_working_budget(working_bytes, buf.capacity() as u64, max_working_bytes)?;
+            Ok(Some(buf))
+        }
+        Cow::Borrowed(s) => {
+            ensure_working_budget(*working_bytes, s.len() as u64, max_working_bytes)?;
+            let mut owned = String::new();
+            owned
+                .try_reserve_exact(s.len())
+                .map_err(|_| working_budget_exceeded(max_working_bytes))?;
+            charge_working_budget(working_bytes, owned.capacity() as u64, max_working_bytes)?;
+            owned.push_str(s);
+            Ok(Some(owned))
+        }
+    }
+}
+
+fn assign_string_slot_bounded(
+    slot: &mut Option<String>,
+    val: Cow<'_, str>,
+    working_bytes: &mut u64,
+    max_working_bytes: u64,
+) -> Result<(), Error> {
+    clear_string_slot(slot, working_bytes);
+    *slot = materialize_non_empty_bounded(val, working_bytes, max_working_bytes)?;
+    Ok(())
+}
+
+fn push_dep_bounded(
+    deps: &mut Vec<String>,
+    dep: String,
+    working_bytes: &mut u64,
+    max_working_bytes: u64,
+) -> Result<(), Error> {
+    if deps.len() == deps.capacity() {
+        let elem_size = std::mem::size_of::<String>() as u64;
+        if *working_bytes > max_working_bytes {
+            return Err(working_budget_exceeded(max_working_bytes));
+        }
+        let old_cap = deps.capacity();
+        let max_new_cap = (max_working_bytes - *working_bytes) / elem_size;
+        if max_new_cap <= old_cap as u64 {
+            return Err(working_budget_exceeded(max_working_bytes));
+        }
+        let desired_new_cap = if old_cap == 0 {
+            4usize
+        } else {
+            old_cap.saturating_mul(2)
+        };
+        let target_new_cap = usize::try_from(max_new_cap)
+            .map_or(desired_new_cap, |m| desired_new_cap.min(m))
+            .max(old_cap + 1);
+        let clamped_add = target_new_cap - old_cap;
+        ensure_working_budget(
+            *working_bytes,
+            (target_new_cap as u64).saturating_mul(elem_size),
+            max_working_bytes,
+        )?;
+        deps.try_reserve_exact(clamped_add)
+            .map_err(|_| working_budget_exceeded(max_working_bytes))?;
+        let actual_delta = ((deps.capacity() - old_cap) as u64).saturating_mul(elem_size);
+        charge_working_budget(working_bytes, actual_delta, max_working_bytes)?;
+    }
+    deps.push(dep);
+    Ok(())
+}
+
 /// Parse [`ManifestSummary`] from raw Stage `module.json` or FA `config.json`
 /// bytes without recursion or `serde`.
 ///
@@ -279,21 +582,37 @@ fn parse_number(raw: &[u8], pos: &mut usize) -> Option<()> {
 /// - Returns `None` on malformed JSON, non-UTF-8 bytes, or JSON documents
 ///   lacking a top-level `"module"` object.
 pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
+    scan_manifest(bytes, false, u64::MAX).ok().flatten()
+}
+
+fn scan_manifest(
+    bytes: &[u8],
+    name_only: bool,
+    max_working_bytes: u64,
+) -> Result<Option<ManifestSummary>, Error> {
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    let text = std::str::from_utf8(bytes).ok()?;
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Ok(None);
+    };
     let raw = text.as_bytes();
 
     let mut pos = skip_ws(raw, 0);
     if raw.get(pos) != Some(&b'{') {
-        return None;
+        return Ok(None);
     }
     pos += 1;
 
-    let mut stack = Vec::with_capacity(8);
-    stack.push(Frame::Object {
-        role: ObjRole::Root,
-        step: ObjStep::Start,
-    });
+    let mut working_bytes = 0u64;
+    let mut stack = Vec::new();
+    push_frame_bounded(
+        &mut stack,
+        Frame::Object {
+            role: ObjRole::Root,
+            step: ObjStep::Start,
+        },
+        &mut working_bytes,
+        max_working_bytes,
+    )?;
 
     let mut saw_module_obj = false;
     let mut invalid_module_field = false;
@@ -309,9 +628,14 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
 
     while !stack.is_empty() {
         pos = skip_ws(raw, pos);
-        let b = *raw.get(pos)?;
+        let Some(&b) = raw.get(pos) else {
+            return Ok(None);
+        };
 
-        let target = match stack.last_mut()? {
+        let Some(top) = stack.last_mut() else {
+            return Ok(None);
+        };
+        let target = match top {
             Frame::Object {
                 role,
                 step: step @ (ObjStep::Start | ObjStep::NeedKey),
@@ -321,23 +645,20 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
                     pos += 1;
                     stack.pop();
                     if popped_role == ObjRole::StaticDepItem {
-                        current_dep_item_name = None;
+                        clear_string_slot(&mut current_dep_item_name, &mut working_bytes);
                     }
                     continue;
                 }
                 if b != b'"' {
-                    return None;
+                    return Ok(None);
                 }
                 let role_copy = *role;
-                let need_key = matches!(
-                    role_copy,
-                    ObjRole::Root | ObjRole::Module | ObjRole::Distro | ObjRole::StaticDepItem
-                );
-                let key = parse_string(text, &mut pos, need_key)?;
-                let target = classify_field(role_copy, key.as_ref());
+                let Some(target) = parse_key_target(text, &mut pos, role_copy, name_only) else {
+                    return Ok(None);
+                };
                 pos = skip_ws(raw, pos);
                 if raw.get(pos) != Some(&b':') {
-                    return None;
+                    return Ok(None);
                 }
                 pos += 1;
                 if let Some(Frame::Object { step: s, .. }) = stack.last_mut() {
@@ -350,7 +671,7 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
                 ..
             } => {
                 let ObjStep::NeedValue(target) = *step else {
-                    return None;
+                    return Ok(None);
                 };
                 *step = ObjStep::AfterValue;
                 target
@@ -363,10 +684,16 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
                     let popped_role = *role;
                     pos += 1;
                     stack.pop();
-                    if popped_role == ObjRole::StaticDepItem
+                    if !name_only
+                        && popped_role == ObjRole::StaticDepItem
                         && let Some(dep) = current_dep_item_name.take()
                     {
-                        stage_static_dep_modules.push(dep);
+                        push_dep_bounded(
+                            &mut stage_static_dep_modules,
+                            dep,
+                            &mut working_bytes,
+                            max_working_bytes,
+                        )?;
                     }
                 } else if b == b',' {
                     pos += 1;
@@ -378,7 +705,7 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
                         };
                     }
                 } else {
-                    return None;
+                    return Ok(None);
                 }
                 continue;
             }
@@ -391,7 +718,7 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
                     stack.pop();
                     continue;
                 }
-                let elem_target = if *role == ArrayRole::StaticDepInfos {
+                let elem_target = if !name_only && *role == ArrayRole::StaticDepInfos {
                     FieldTarget::StaticDepElement
                 } else {
                     FieldTarget::None
@@ -403,7 +730,7 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
                 role,
                 step: step @ ArrayStep::NeedValue,
             } => {
-                let elem_target = if *role == ArrayRole::StaticDepInfos {
+                let elem_target = if !name_only && *role == ArrayRole::StaticDepInfos {
                     FieldTarget::StaticDepElement
                 } else {
                     FieldTarget::None
@@ -422,24 +749,38 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
                     pos += 1;
                     *step = ArrayStep::NeedValue;
                 } else {
-                    return None;
+                    return Ok(None);
                 }
                 continue;
             }
         };
 
-        if target == FieldTarget::ModuleStaticDepInfos {
-            stage_static_dep_modules.clear();
+        if !name_only && target == FieldTarget::ModuleStaticDepInfos {
+            for prev_dep in stage_static_dep_modules.drain(..) {
+                working_bytes = working_bytes.saturating_sub(prev_dep.capacity() as u64);
+            }
         }
         if b != b'"' {
             match target {
-                FieldTarget::ModuleName => stage_name = None,
-                FieldTarget::ModuleType => stage_type = None,
-                FieldTarget::ModuleArktsMode => stage_arkts_mode = None,
-                FieldTarget::ModuleSrcEntry => stage_src_entry = None,
-                FieldTarget::DistroModuleName => distro_name = None,
-                FieldTarget::DistroModuleType => distro_type = None,
-                FieldTarget::StaticDepModuleName => current_dep_item_name = None,
+                FieldTarget::ModuleName => clear_string_slot(&mut stage_name, &mut working_bytes),
+                FieldTarget::DistroModuleName => {
+                    clear_string_slot(&mut distro_name, &mut working_bytes);
+                }
+                FieldTarget::ModuleType if !name_only => {
+                    clear_string_slot(&mut stage_type, &mut working_bytes);
+                }
+                FieldTarget::ModuleArktsMode if !name_only => {
+                    clear_string_slot(&mut stage_arkts_mode, &mut working_bytes);
+                }
+                FieldTarget::ModuleSrcEntry if !name_only => {
+                    clear_string_slot(&mut stage_src_entry, &mut working_bytes);
+                }
+                FieldTarget::DistroModuleType if !name_only => {
+                    clear_string_slot(&mut distro_type, &mut working_bytes);
+                }
+                FieldTarget::StaticDepModuleName if !name_only => {
+                    clear_string_slot(&mut current_dep_item_name, &mut working_bytes);
+                }
                 _ => {}
             }
         }
@@ -456,76 +797,140 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
                         saw_distro_obj = true;
                         ObjRole::Distro
                     }
-                    FieldTarget::StaticDepElement => {
-                        current_dep_item_name = None;
+                    FieldTarget::StaticDepElement if !name_only => {
+                        clear_string_slot(&mut current_dep_item_name, &mut working_bytes);
                         ObjRole::StaticDepItem
                     }
                     _ => ObjRole::Other,
                 };
-                stack.push(Frame::Object {
-                    role: child_role,
-                    step: ObjStep::Start,
-                });
+                push_frame_bounded(
+                    &mut stack,
+                    Frame::Object {
+                        role: child_role,
+                        step: ObjStep::Start,
+                    },
+                    &mut working_bytes,
+                    max_working_bytes,
+                )?;
             }
             b'[' => {
                 if target == FieldTarget::RootModule {
                     invalid_module_field = true;
                 }
                 pos += 1;
-                let array_role = if target == FieldTarget::ModuleStaticDepInfos {
+                let array_role = if !name_only && target == FieldTarget::ModuleStaticDepInfos {
                     ArrayRole::StaticDepInfos
                 } else {
                     ArrayRole::Other
                 };
-                stack.push(Frame::Array {
-                    role: array_role,
-                    step: ArrayStep::Start,
-                });
+                push_frame_bounded(
+                    &mut stack,
+                    Frame::Array {
+                        role: array_role,
+                        step: ArrayStep::Start,
+                    },
+                    &mut working_bytes,
+                    max_working_bytes,
+                )?;
             }
             b'"' => {
                 if target == FieldTarget::RootModule {
                     invalid_module_field = true;
                 }
-                let need_val = matches!(
-                    target,
-                    FieldTarget::ModuleName
-                        | FieldTarget::ModuleType
-                        | FieldTarget::ModuleArktsMode
-                        | FieldTarget::ModuleSrcEntry
-                        | FieldTarget::DistroModuleName
-                        | FieldTarget::DistroModuleType
-                        | FieldTarget::StaticDepElement
-                        | FieldTarget::StaticDepModuleName
-                );
-                let val = parse_string(text, &mut pos, need_val)?;
-                let non_empty = if need_val && !val.is_empty() {
-                    Some(val.into_owned())
+                let need_val = if name_only {
+                    matches!(
+                        target,
+                        FieldTarget::ModuleName | FieldTarget::DistroModuleName
+                    )
                 } else {
-                    None
+                    matches!(
+                        target,
+                        FieldTarget::ModuleName
+                            | FieldTarget::ModuleType
+                            | FieldTarget::ModuleArktsMode
+                            | FieldTarget::ModuleSrcEntry
+                            | FieldTarget::DistroModuleName
+                            | FieldTarget::DistroModuleType
+                            | FieldTarget::StaticDepElement
+                            | FieldTarget::StaticDepModuleName
+                    )
                 };
-                match target {
-                    FieldTarget::ModuleName => stage_name = non_empty,
-                    FieldTarget::ModuleType => stage_type = non_empty,
-                    FieldTarget::ModuleArktsMode => stage_arkts_mode = non_empty,
-                    FieldTarget::ModuleSrcEntry => stage_src_entry = non_empty,
-                    FieldTarget::DistroModuleName => distro_name = non_empty,
-                    FieldTarget::DistroModuleType => distro_type = non_empty,
-                    FieldTarget::StaticDepElement => {
-                        if let Some(dep) = non_empty {
-                            stage_static_dep_modules.push(dep);
+                let Some(val) =
+                    parse_string(text, &mut pos, need_val, working_bytes, max_working_bytes)?
+                else {
+                    return Ok(None);
+                };
+                if need_val {
+                    match target {
+                        FieldTarget::ModuleName => assign_string_slot_bounded(
+                            &mut stage_name,
+                            val,
+                            &mut working_bytes,
+                            max_working_bytes,
+                        )?,
+                        FieldTarget::DistroModuleName => assign_string_slot_bounded(
+                            &mut distro_name,
+                            val,
+                            &mut working_bytes,
+                            max_working_bytes,
+                        )?,
+                        FieldTarget::ModuleType => assign_string_slot_bounded(
+                            &mut stage_type,
+                            val,
+                            &mut working_bytes,
+                            max_working_bytes,
+                        )?,
+                        FieldTarget::ModuleArktsMode => assign_string_slot_bounded(
+                            &mut stage_arkts_mode,
+                            val,
+                            &mut working_bytes,
+                            max_working_bytes,
+                        )?,
+                        FieldTarget::ModuleSrcEntry => assign_string_slot_bounded(
+                            &mut stage_src_entry,
+                            val,
+                            &mut working_bytes,
+                            max_working_bytes,
+                        )?,
+                        FieldTarget::DistroModuleType => assign_string_slot_bounded(
+                            &mut distro_type,
+                            val,
+                            &mut working_bytes,
+                            max_working_bytes,
+                        )?,
+                        FieldTarget::StaticDepElement => {
+                            if let Some(dep) = materialize_non_empty_bounded(
+                                val,
+                                &mut working_bytes,
+                                max_working_bytes,
+                            )? {
+                                push_dep_bounded(
+                                    &mut stage_static_dep_modules,
+                                    dep,
+                                    &mut working_bytes,
+                                    max_working_bytes,
+                                )?;
+                            }
                         }
+                        FieldTarget::StaticDepModuleName => assign_string_slot_bounded(
+                            &mut current_dep_item_name,
+                            val,
+                            &mut working_bytes,
+                            max_working_bytes,
+                        )?,
+                        _ => {}
                     }
-                    FieldTarget::StaticDepModuleName => current_dep_item_name = non_empty,
-                    _ => {}
                 }
             }
             b't' => {
                 if target == FieldTarget::RootModule {
                     invalid_module_field = true;
                 }
-                let end = pos.checked_add(4)?;
+                let Some(end) = pos.checked_add(4) else {
+                    return Ok(None);
+                };
                 if raw.get(pos..end) != Some(b"true") {
-                    return None;
+                    return Ok(None);
                 }
                 pos = end;
             }
@@ -533,9 +938,11 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
                 if target == FieldTarget::RootModule {
                     invalid_module_field = true;
                 }
-                let end = pos.checked_add(5)?;
+                let Some(end) = pos.checked_add(5) else {
+                    return Ok(None);
+                };
                 if raw.get(pos..end) != Some(b"false") {
-                    return None;
+                    return Ok(None);
                 }
                 pos = end;
             }
@@ -543,9 +950,11 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
                 if target == FieldTarget::RootModule {
                     invalid_module_field = true;
                 }
-                let end = pos.checked_add(4)?;
+                let Some(end) = pos.checked_add(4) else {
+                    return Ok(None);
+                };
                 if raw.get(pos..end) != Some(b"null") {
-                    return None;
+                    return Ok(None);
                 }
                 pos = end;
             }
@@ -553,35 +962,37 @@ pub fn parse_manifest_summary(bytes: &[u8]) -> Option<ManifestSummary> {
                 if target == FieldTarget::RootModule {
                     invalid_module_field = true;
                 }
-                parse_number(raw, &mut pos)?;
+                if parse_number(raw, &mut pos).is_none() {
+                    return Ok(None);
+                }
             }
-            _ => return None,
+            _ => return Ok(None),
         }
     }
 
     pos = skip_ws(raw, pos);
     if pos != raw.len() || !saw_module_obj || invalid_module_field {
-        return None;
+        return Ok(None);
     }
 
     if saw_distro_obj {
-        Some(ManifestSummary {
+        Ok(Some(ManifestSummary {
             module_name: distro_name,
             module_type: distro_type,
             is_stage_model: false,
             arkts_mode: None,
             src_entry: None,
             static_dep_modules: Vec::new(),
-        })
+        }))
     } else {
-        Some(ManifestSummary {
+        Ok(Some(ManifestSummary {
             module_name: stage_name,
             module_type: stage_type,
             is_stage_model: true,
             arkts_mode: stage_arkts_mode,
             src_entry: stage_src_entry,
             static_dep_modules: stage_static_dep_modules,
-        })
+        }))
     }
 }
 

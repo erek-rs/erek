@@ -716,6 +716,10 @@ fn mega_bundle_whole_module_adaptive_0cfa_and_explicit_override() {
     // Default config (`Some(16)`) on `>= 16_384` functions adaptively promotes to `0-CFA`.
     let out_default = analyze_with_links_and_roots(&m, &links, &base, &PtaConfig::default(), None);
     assert_eq!(out_default.stats().collapsed_0cfa_funcs, 1);
+    assert!(
+        out_default.stats().global_0cfa,
+        "auto-collapsed >= 16_384-func whole-module run must set stats.global_0cfa = true"
+    );
     let crate::dataflow::pta::PtaParts {
         graph: _,
         tables: tables_def,
@@ -737,6 +741,10 @@ fn mega_bundle_whole_module_adaptive_0cfa_and_explicit_override() {
         None,
     );
     assert_eq!(out_override.stats().collapsed_0cfa_funcs, 0);
+    assert!(
+        !out_override.stats().global_0cfa,
+        "uncollapsed 1-CFA override on >= 16_384 funcs must keep stats.global_0cfa = false"
+    );
     let crate::dataflow::pta::PtaParts {
         graph: _,
         tables: tables_ovr,
@@ -794,6 +802,111 @@ fn mega_bundle_whole_module_adaptive_0cfa_and_explicit_override() {
         2,
         "context_collapse_threshold: None ran 1-CFA initially, so allow_0cfa_retry must still retry 0-CFA"
     );
+    assert!(
+        adaptive_uncollapsed.value.stats().global_0cfa,
+        "final capped 0-CFA retry stats must record global_0cfa = true"
+    );
+
+    // Root-sliced run on `>= 16_384` functions keeps `global_0cfa = false`, while
+    // promoting a sliced `PtaSession` to whole-module sets `global_0cfa = true`.
+    let out_sliced_mega =
+        analyze_with_links_and_roots(&m, &links, &base, &PtaConfig::default(), Some(&[main]));
+    assert!(!out_sliced_mega.stats().global_0cfa);
+
+    let mut promoted_sess = PtaSession::new(&m, &links, &base, &PtaConfig::default());
+    promoted_sess.expand_roots(Some(&[main]));
+    promoted_sess.expand_roots(None);
+    assert!(promoted_sess.finish().stats().global_0cfa);
+}
+
+#[test]
+fn pta_stats_global_0cfa_distinguishes_whole_module_0cfa_from_partial_and_sliced_runs() {
+    let mut m = mk_module();
+    let (id_fn, id_params) = add_static_func(&mut m, "id_fn", 1);
+    {
+        let b = entry_of(&m, id_fn);
+        emit_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(id_params[3]),
+            },
+        );
+    }
+    let extra = add_func_named(&mut m, "extra_uncalled");
+    {
+        let eb = entry_of(&m, extra);
+        emit_void(&mut m, eb, Op::Return { value: None });
+    }
+    let main = add_func_named(&mut m, "func_main_0");
+    {
+        let b = entry_of(&m, main);
+        let o1 = alloc_object(&mut m, b);
+        let o2 = alloc_object(&mut m, b);
+        let mr = load_method_ref(&mut m, b, id_fn);
+        for arg in [o1, o2] {
+            let _ = emit(
+                &mut m,
+                b,
+                Op::Call {
+                    callee: mr,
+                    this: None,
+                    args: vec![arg],
+                    kind: CallKind::Direct,
+                },
+            );
+        }
+        emit_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let links = ModuleLinkTable::build(&m);
+    let base = CallGraph::build_with_links(&m, &links);
+
+    // 1. Default whole-module `1-CFA`: `global_0cfa == false`.
+    let out_1cfa = analyze_with_links_and_roots(&m, &links, &base, &PtaConfig::default(), None);
+    assert!(!out_1cfa.stats().global_0cfa);
+    assert_eq!(out_1cfa.stats().collapsed_0cfa_funcs, 0);
+
+    // 2. Partial high-fan-in collapse (`context_collapse_threshold: Some(1)` collapses `id_fn`
+    //    because it has 2 callers, yet whole-module PTA is still `1-CFA`): `global_0cfa == false`!
+    let out_partial = analyze_with_links_and_roots(
+        &m,
+        &links,
+        &base,
+        &PtaConfig {
+            context_collapse_threshold: Some(1),
+            ..PtaConfig::default()
+        },
+        None,
+    );
+    assert_eq!(out_partial.stats().collapsed_0cfa_funcs, 1);
+    assert!(!out_partial.stats().global_0cfa);
+
+    // 3. Explicit whole-module `0-CFA` (`context_collapse_threshold: Some(0)`): `global_0cfa == true`
+    //    (both converged and `step_budget: 0` capped).
+    for budget in [DEFAULT_STEP_BUDGET, 0] {
+        let out_0cfa = analyze_with_links_and_roots(
+            &m,
+            &links,
+            &base,
+            &PtaConfig {
+                step_budget: budget,
+                context_collapse_threshold: Some(0),
+                ..PtaConfig::default()
+            },
+            None,
+        );
+        assert!(
+            out_0cfa.stats().global_0cfa,
+            "expected global_0cfa = true for whole-module Some(0) at budget={budget}"
+        );
+    }
+
+    // 4. Root-sliced runs keep `global_0cfa == false`.
+    let out_sliced =
+        analyze_with_links_and_roots(&m, &links, &base, &PtaConfig::default(), Some(&[main]));
+    assert!(out_sliced.stats().root_sliced);
+    assert!(!out_sliced.stats().global_0cfa);
 }
 
 #[test]

@@ -1749,3 +1749,1181 @@ fn stack_256k_5000_deep_nested_blocks_euler_spans_fold_linearly() {
         );
     });
 }
+
+#[test]
+fn stack_256k_and_linear_time_4000_deep_chained_and_diamond_exprs_with_capture_anchors() {
+    use erek_decompile::try_decompile_module;
+
+    // 1. 4,000-deep single-use nested binary + unary chain (`2,000` `Add` + `2,000` `LogicalNot`).
+    let mut m_chain = mk_module();
+    let f_chain = add_func_named(&mut m_chain, "deep_anchored_chain");
+    let b_chain = entry_of(&m_chain, f_chain);
+    let _this_c = add_param(&mut m_chain, f_chain);
+    let p_c = add_param(&mut m_chain, f_chain);
+
+    let mut cur = p_c;
+    for i in 0..2_000 {
+        let k = load_number(&mut m_chain, b_chain, (i % 7) as f64);
+        cur = add(&mut m_chain, b_chain, cur, k);
+        cur = emit(
+            &mut m_chain,
+            b_chain,
+            Op::UnaryOp {
+                op: UnOp::LogicalNot,
+                operand: cur,
+            },
+        );
+    }
+    emit_void(&mut m_chain, b_chain, Op::Return { value: Some(cur) });
+
+    // 2. 4,000-deep diamond-shared SSA expression chain (`v_{i+1} = v_i + v_i`).
+    let mut m_diamond = mk_module();
+    let f_diamond = add_func_named(&mut m_diamond, "deep_anchored_diamond");
+    let b_diamond = entry_of(&m_diamond, f_diamond);
+    let _this_d = add_param(&mut m_diamond, f_diamond);
+    let p_d = add_param(&mut m_diamond, f_diamond);
+
+    let mut dv = p_d;
+    for _ in 0..4_000 {
+        dv = add(&mut m_diamond, b_diamond, dv, dv);
+    }
+    emit_void(&mut m_diamond, b_diamond, Op::Return { value: Some(dv) });
+
+    run_on_256k_stack("decompile-4k-anchors-256k", || {
+        use std::collections::BTreeSet;
+
+        let opts = EmitOptions {
+            capture_anchors: true,
+            ..EmitOptions::default()
+        };
+        let ceiling = std::time::Duration::from_secs(15);
+
+        let t0 = std::time::Instant::now();
+        let dec_chain = try_decompile_module(&m_chain, &opts).expect("4k chained anchor capture");
+        let dt_chain = t0.elapsed();
+        assert!(
+            dt_chain < ceiling,
+            "4,000-deep chained anchor capture exceeded 15s runaway ceiling ({dt_chain:?})"
+        );
+        assert!(dec_chain.text.contains("function deep_anchored_chain(p1)"));
+        let chain_inst_ids: BTreeSet<_> = dec_chain
+            .anchors
+            .iter()
+            .filter_map(|a| a.target.inst_id())
+            .collect();
+        // Deterministic O(N) anchor output: 1 Function header + 1 Return + 2,000 Add + 2,000 LogicalNot.
+        assert_eq!(
+            chain_inst_ids.len(),
+            4_001,
+            "expected 4,001 distinct anchored InstIds on 4,000-deep chain"
+        );
+        assert_eq!(
+            dec_chain.anchors.len(),
+            4_002,
+            "expected exact 4,002 anchors (1 Function + 4,001 Instructions) with 0 duplicates"
+        );
+
+        let t1 = std::time::Instant::now();
+        let dec_diamond =
+            try_decompile_module(&m_diamond, &opts).expect("4k diamond anchor capture");
+        let dt_diamond = t1.elapsed();
+        assert!(
+            dt_diamond < ceiling,
+            "4,000-deep diamond anchor capture exceeded 15s runaway ceiling ({dt_diamond:?})"
+        );
+        assert!(
+            dec_diamond
+                .text
+                .contains("function deep_anchored_diamond(p1)")
+        );
+        let diamond_inst_ids: BTreeSet<_> = dec_diamond
+            .anchors
+            .iter()
+            .filter_map(|a| a.target.inst_id())
+            .collect();
+        // Deterministic O(N) anchor output: every one of the 4,000 Add insts + 1 Return inst is anchored,
+        // with exact 4*N - 1 = 15,999 anchors (1 Function + 2 on `let v = p1 + p1` + 3,998*4 on
+        // `let v_i = v_{i-1} + v_{i-1}` [Stmt + Add + 2 Temp refs] + 4 on `return v + v`).
+        assert_eq!(
+            diamond_inst_ids.len(),
+            4_001,
+            "expected 4,001 distinct anchored InstIds on 4,000-deep diamond chain"
+        );
+        assert_eq!(
+            dec_diamond.anchors.len(),
+            15_999,
+            "expected exact 4*N - 1 = 15,999 deterministic linear anchors on 4,000-deep diamond chain"
+        );
+    });
+}
+
+#[test]
+fn stack_256k_and_linear_time_64_level_static_interface_diamond_with_overlay() {
+    use erek_decompile::PreparedDecompile;
+    use erek_ir::consts::Const;
+    use erek_ir::frame::FrameAbi;
+    use erek_ir::function::{Block, DebugData, FunctionData, Inst, Value, ValueDef};
+    use erek_ir::id::{BlockId, ClassId, FuncId, InstId, ValueId};
+    use erek_ir::module::{
+        ClassData, ClassRole, Dialect, FunctionKind, Modifiers, Signature, SourceLang,
+    };
+    use erek_ir::symbol::{FunctionSymbolOverride, SymbolOverlay, SymbolOverlayParts};
+    use erek_ir::ty::{StaticTy, Ty};
+    use std::sync::Arc;
+
+    // Build a 64-level interface diamond under `Dialect::StaticArkTS`:
+    // - `I0` (1 root interface)
+    // - `I{k}a`, `I{k}b` for `k = 1..=64` (128 diamond interfaces; 2^64 distinct inheritance paths!)
+    // - `LeafImpl` implementing `I64a` and `I64b` (1 concrete leaf class = 130 hierarchy types)
+    // - `Lpkg/ETSGLOBAL;` calling `LeafImpl` methods under an active `SymbolOverlay`
+    let mut m = Module::with_dialect(Dialect::StaticArkTS);
+    let i32_ty = Ty::Static(StaticTy::I32);
+
+    let make_iface = |m: &mut Module, desc: &str, name: &str, parents: Vec<ClassId>| -> ClassId {
+        let dsym = m.sym.intern(desc);
+        let nsym = m.sym.intern(name);
+        let cid = ClassId::new(m.classes.len() as u32);
+        let mut cls = ClassData::new(dsym, nsym);
+        cls.role = ClassRole::Normal;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT;
+        cls.interfaces = parents;
+        m.classes.push(cls);
+        cid
+    };
+
+    let add_iface_method = |m: &mut Module, cid: ClassId, raw_name: &str| -> FuncId {
+        let fsym = m.sym.intern(raw_name);
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            cid,
+            fsym,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::ABSTRACT,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(false);
+        let self_ty = Ty::Static(StaticTy::Reference(cid));
+        fd.sig = Some(Signature {
+            return_ty: Some(i32_ty.clone()),
+            param_tys: vec![self_ty.clone(), i32_ty.clone()],
+        });
+        let p_this = m.sym.intern("this");
+        let p_x = m.sym.intern("x");
+        fd.debug = Some(DebugData {
+            param_names: vec![p_this, p_x],
+            ..DebugData::default()
+        });
+        for (idx, ty) in [self_ty, i32_ty.clone()].into_iter().enumerate() {
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(idx as u16),
+                ty,
+            });
+            fd.params.push(vid);
+        }
+        m.functions.push(fd);
+        m.classes[cid.index()].methods.push(fid);
+        fid
+    };
+
+    let i0 = make_iface(&mut m, "Lpkg/I0;", "I0", vec![]);
+    let mut iface_methods = vec![add_iface_method(&mut m, i0, "m_root")];
+
+    let mut prev_a = i0;
+    let mut prev_b = i0;
+    for level in 1..=64usize {
+        let parents = if level == 1 {
+            vec![i0]
+        } else {
+            vec![prev_a, prev_b]
+        };
+        let desc_a = format!("Lpkg/I{level}a;");
+        let name_a = format!("I{level}a");
+        let cid_a = make_iface(&mut m, &desc_a, &name_a, parents.clone());
+        iface_methods.push(add_iface_method(&mut m, cid_a, &format!("ma_{level}")));
+
+        let desc_b = format!("Lpkg/I{level}b;");
+        let name_b = format!("I{level}b");
+        let cid_b = make_iface(&mut m, &desc_b, &name_b, parents);
+        iface_methods.push(add_iface_method(&mut m, cid_b, &format!("mb_{level}")));
+
+        prev_a = cid_a;
+        prev_b = cid_b;
+    }
+
+    // Concrete `LeafImpl` implementing `I64a` and `I64b` (130th type in the diamond).
+    let leaf_cid = {
+        let dsym = m.sym.intern("Lpkg/LeafImpl;");
+        let nsym = m.sym.intern("LeafImpl");
+        let cid = ClassId::new(m.classes.len() as u32);
+        let mut cls = ClassData::new(dsym, nsym);
+        cls.role = ClassRole::Normal;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC;
+        cls.interfaces = vec![prev_a, prev_b];
+        m.classes.push(cls);
+        cid
+    };
+    assert_eq!(
+        m.classes.len(),
+        130,
+        "expected exact 130 classes/interfaces in 64-level diamond hierarchy"
+    );
+
+    let leaf_ty = Ty::Static(StaticTy::Reference(leaf_cid));
+    let add_leaf_method = |m: &mut Module, raw_name: &str, cval: i32| -> FuncId {
+        let fsym = m.sym.intern(raw_name);
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            leaf_cid,
+            fsym,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(false);
+        fd.sig = Some(Signature {
+            return_ty: Some(i32_ty.clone()),
+            param_tys: vec![leaf_ty.clone(), i32_ty.clone()],
+        });
+        let p_this = m.sym.intern("this");
+        let p_x = m.sym.intern("x");
+        fd.debug = Some(DebugData {
+            param_names: vec![p_this, p_x],
+            ..DebugData::default()
+        });
+        for (idx, ty) in [leaf_ty.clone(), i32_ty.clone()].into_iter().enumerate() {
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(idx as u16),
+                ty,
+            });
+            fd.params.push(vid);
+        }
+        let bid = BlockId::new(m.blocks.len() as u32);
+        let mut blk = Block::default();
+        let k_cid = m.consts.push(Const::Int32(cval as u32));
+        let k_vid = ValueId::new(m.values.len() as u32);
+        let k_iid = InstId::new(m.insts.len() as u32);
+        m.insts.push(Inst {
+            op: Op::LoadConst(k_cid),
+            result: Some(k_vid),
+            block: bid,
+            loc: None,
+        });
+        m.values.push(Value {
+            def: ValueDef::Inst(k_iid),
+            ty: i32_ty.clone(),
+        });
+        blk.insts.push(k_iid);
+        let r_iid = InstId::new(m.insts.len() as u32);
+        m.insts.push(Inst {
+            op: Op::Return { value: Some(k_vid) },
+            result: None,
+            block: bid,
+            loc: None,
+        });
+        blk.insts.push(r_iid);
+        m.blocks.push(blk);
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[leaf_cid.index()].methods.push(fid);
+        fid
+    };
+    let leaf_m0 = add_leaf_method(&mut m, "leaf_a", 10);
+    let leaf_m1 = add_leaf_method(&mut m, "leaf_b", 20);
+
+    // `Lpkg/ETSGLOBAL;` entry calling both `LeafImpl` methods.
+    let glob_cid = {
+        let dsym = m.sym.intern("Lpkg/ETSGLOBAL;");
+        let nsym = m.sym.intern("ETSGLOBAL");
+        let cid = ClassId::new(m.classes.len() as u32);
+        let mut cls = ClassData::new(dsym, nsym);
+        cls.role = ClassRole::Global;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC;
+        m.classes.push(cls);
+        cid
+    };
+    {
+        let fsym = m.sym.intern("runLeaf");
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            glob_cid,
+            fsym,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(true);
+        fd.sig = Some(Signature {
+            return_ty: Some(i32_ty.clone()),
+            param_tys: vec![leaf_ty.clone()],
+        });
+        let p_leaf = m.sym.intern("leaf");
+        fd.debug = Some(DebugData {
+            param_names: vec![p_leaf],
+            ..DebugData::default()
+        });
+        let p_vid = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Param(0),
+            ty: leaf_ty,
+        });
+        fd.params.push(p_vid);
+
+        let bid = BlockId::new(m.blocks.len() as u32);
+        let mut blk = Block::default();
+        let c7 = m.consts.push(Const::Int32(7));
+        let v7 = ValueId::new(m.values.len() as u32);
+        let i7 = InstId::new(m.insts.len() as u32);
+        m.insts.push(Inst {
+            op: Op::LoadConst(c7),
+            result: Some(v7),
+            block: bid,
+            loc: None,
+        });
+        m.values.push(Value {
+            def: ValueDef::Inst(i7),
+            ty: i32_ty.clone(),
+        });
+        blk.insts.push(i7);
+
+        let v_call0 = ValueId::new(m.values.len() as u32);
+        let i_call0 = InstId::new(m.insts.len() as u32);
+        m.insts.push(Inst {
+            op: Op::CallVirt {
+                callee: leaf_m0,
+                receiver: p_vid,
+                args: Box::new([v7]),
+            },
+            result: Some(v_call0),
+            block: bid,
+            loc: None,
+        });
+        m.values.push(Value {
+            def: ValueDef::Inst(i_call0),
+            ty: i32_ty.clone(),
+        });
+        blk.insts.push(i_call0);
+
+        let v_call1 = ValueId::new(m.values.len() as u32);
+        let i_call1 = InstId::new(m.insts.len() as u32);
+        m.insts.push(Inst {
+            op: Op::CallVirt {
+                callee: leaf_m1,
+                receiver: p_vid,
+                args: Box::new([v_call0]),
+            },
+            result: Some(v_call1),
+            block: bid,
+            loc: None,
+        });
+        m.values.push(Value {
+            def: ValueDef::Inst(i_call1),
+            ty: i32_ty.clone(),
+        });
+        blk.insts.push(i_call1);
+
+        let i_ret = InstId::new(m.insts.len() as u32);
+        m.insts.push(Inst {
+            op: Op::Return {
+                value: Some(v_call1),
+            },
+            result: None,
+            block: bid,
+            loc: None,
+        });
+        blk.insts.push(i_ret);
+
+        m.blocks.push(blk);
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[glob_cid.index()].methods.push(fid);
+    }
+
+    // Activate `SymbolOverlay` renaming every interface method across the 64-level
+    // diamond AND colliding `leaf_m0` + `leaf_m1` onto `"evalStep"`.
+    let mut fn_overrides = vec![FunctionSymbolOverride::default(); m.functions.len()];
+    for (idx, &fid) in iface_methods.iter().enumerate() {
+        fn_overrides[fid.index()] = FunctionSymbolOverride::new(None, Some(format!("step_{idx}")));
+    }
+    fn_overrides[leaf_m0.index()] = FunctionSymbolOverride::new(None, Some("evalStep".to_owned()));
+    fn_overrides[leaf_m1.index()] = FunctionSymbolOverride::new(None, Some("evalStep".to_owned()));
+
+    let overlay = Arc::new(SymbolOverlay::from_parts(SymbolOverlayParts {
+        covered_classes: vec![true; m.classes.len()],
+        functions: fn_overrides,
+        ..SymbolOverlayParts::default()
+    }));
+    let arc_m = Arc::new(m);
+    let opts = EmitOptions {
+        symbol_overlay: Some(overlay),
+        ..EmitOptions::default()
+    };
+
+    run_on_256k_stack("decompile-64-diamond-static-256k", move || {
+        let ceiling = std::time::Duration::from_secs(15);
+        let t0 = std::time::Instant::now();
+        let prep = PreparedDecompile::from_arc(Arc::clone(&arc_m), &opts);
+        let dec = prep
+            .try_decompile_module(&arc_m, &opts)
+            .expect("64-level static diamond decompile");
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed < ceiling,
+            "64-level interface diamond exceeded 15s ceiling ({elapsed:?})"
+        );
+        // Linear memory: 131 classes + 132 functions must stay well under 8 MiB
+        // (exponential 2^64 expansion would have exhausted all RAM).
+        assert!(
+            prep.approx_heap_bytes() < 8 * 1024 * 1024,
+            "expected linear heap footprint (< 8 MiB), got {} bytes",
+            prep.approx_heap_bytes()
+        );
+        assert!(
+            dec.text
+                .contains("export class LeafImpl implements I64a, I64b")
+                && dec.text.contains("evalStep(x: int): int")
+                && dec.text.contains("evalStep$1(x: int): int")
+                && dec.text.contains("leaf.evalStep(7)")
+                && dec.text.contains("leaf.evalStep$1("),
+            "unexpected 64-level diamond output:\n{}",
+            dec.text
+        );
+        assert_eq!(dec.text, decompile_module(&arc_m, &opts).text);
+    });
+}
+
+#[test]
+fn stack_256k_and_near_linear_2048_level_comb_hierarchy_with_dup_field_overlay() {
+    use erek_decompile::PreparedDecompile;
+    use erek_ir::frame::FrameAbi;
+    use erek_ir::function::{Block, DebugData, FunctionData, Inst, Value, ValueDef};
+    use erek_ir::id::{BlockId, ClassId, FieldId, FuncId, InstId, ValueId};
+    use erek_ir::module::{
+        ClassData, ClassRole, Dialect, FieldData, FunctionKind, Modifiers, Signature, SourceLang,
+    };
+    use erek_ir::op::{StaticBinOp, StaticScalarTy};
+    use erek_ir::symbol::{SymbolOverlay, SymbolOverlayParts};
+    use erek_ir::ty::{StaticTy, Ty};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    // 2,048-level comb hierarchy (`Astra-v2-B1`):
+    // - Backbone `A_0 <- A_1 <- ... <- A_{2047}` (`ClassId(0..2048)`), each declaring
+    //   a public field `f_i: int` (renamed to `"dup"` via `SymbolOverlay`) AND a
+    //   public method `m_i(): int`.
+    // - Leaf children `L_0 .. L_{2047}` (`ClassId(2048..4096)`) with `L_i <- A_i`,
+    //   ensuring `remaining_children[A_i] > 0` when `A_{i+1}` runs!
+    const LEVELS: usize = 2_048;
+    let mut m = Module::with_dialect(Dialect::StaticArkTS);
+    let i32_ty = Ty::Static(StaticTy::I32);
+
+    let mut backbone_cids = Vec::with_capacity(LEVELS);
+    let mut backbone_methods = Vec::with_capacity(LEVELS);
+    let mut prop_overrides = BTreeMap::new();
+
+    for i in 0..LEVELS {
+        let desc = format!("Lpkg/A{i};");
+        let name = format!("A{i}");
+        let dsym = m.sym.intern(&desc);
+        let nsym = m.sym.intern(&name);
+        let cid = ClassId::new(m.classes.len() as u32);
+        let mut cls = ClassData::new(dsym, nsym);
+        cls.role = ClassRole::Normal;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC | Modifiers::ABSTRACT;
+        if i > 0 {
+            cls.super_class = Some(backbone_cids[i - 1]);
+        }
+        let fname = format!("f_{i}");
+        prop_overrides.insert(fname.clone(), "dup".to_owned());
+        let fsym = m.sym.intern(&fname);
+        cls.fields.push(FieldData {
+            name: fsym,
+            ty: i32_ty.clone(),
+            modifiers: Modifiers::PUBLIC,
+            initial_value: None,
+            annotations: Vec::new(),
+        });
+        m.classes.push(cls);
+        backbone_cids.push(cid);
+
+        let mname = format!("m_{i}");
+        let msym = m.sym.intern(&mname);
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            cid,
+            msym,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::ABSTRACT,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(false);
+        let self_ty = Ty::Static(StaticTy::Reference(cid));
+        fd.sig = Some(Signature {
+            return_ty: Some(i32_ty.clone()),
+            param_tys: vec![self_ty.clone()],
+        });
+        let p_this = m.sym.intern("this");
+        fd.debug = Some(DebugData {
+            param_names: vec![p_this],
+            ..DebugData::default()
+        });
+        let vid = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Param(0),
+            ty: self_ty,
+        });
+        fd.params.push(vid);
+        m.functions.push(fd);
+        m.classes[cid.index()].methods.push(fid);
+        backbone_methods.push(fid);
+    }
+
+    // Higher-`ClassId` leaf `L_i` extending `A_i` for every `i in 0..2048`.
+    for (i, &parent_cid) in backbone_cids.iter().enumerate() {
+        let desc = format!("Lpkg/L{i};");
+        let name = format!("L{i}");
+        let dsym = m.sym.intern(&desc);
+        let nsym = m.sym.intern(&name);
+        let mut cls = ClassData::new(dsym, nsym);
+        cls.role = ClassRole::Normal;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC | Modifiers::ABSTRACT;
+        cls.super_class = Some(parent_cid);
+        let lfname = format!("lf_{i}");
+        prop_overrides.insert(lfname.clone(), "dup".to_owned());
+        let lfsym = m.sym.intern(&lfname);
+        cls.fields.push(FieldData {
+            name: lfsym,
+            ty: i32_ty.clone(),
+            modifiers: Modifiers::PUBLIC,
+            initial_value: None,
+            annotations: Vec::new(),
+        });
+        m.classes.push(cls);
+    }
+
+    // `Lpkg/ETSGLOBAL;` reading `x.dup`, `x.dup$2047`, and `x.m_2047()` on `A2047`.
+    let deepest_cid = backbone_cids[LEVELS - 1];
+    let deepest_ty = Ty::Static(StaticTy::Reference(deepest_cid));
+    let glob_cid = {
+        let dsym = m.sym.intern("Lpkg/ETSGLOBAL;");
+        let nsym = m.sym.intern("ETSGLOBAL");
+        let cid = ClassId::new(m.classes.len() as u32);
+        let mut cls = ClassData::new(dsym, nsym);
+        cls.role = ClassRole::Global;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC;
+        m.classes.push(cls);
+        cid
+    };
+    {
+        let fsym = m.sym.intern("readComb");
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            glob_cid,
+            fsym,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(true);
+        fd.sig = Some(Signature {
+            return_ty: Some(i32_ty.clone()),
+            param_tys: vec![deepest_ty.clone()],
+        });
+        let p_x = m.sym.intern("x");
+        fd.debug = Some(DebugData {
+            param_names: vec![p_x],
+            ..DebugData::default()
+        });
+        let p_vid = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Param(0),
+            ty: deepest_ty,
+        });
+        fd.params.push(p_vid);
+
+        let bid = BlockId::new(m.blocks.len() as u32);
+        let mut blk = Block::default();
+        let push_inst = |m: &mut Module, blk: &mut Block, op: Op, ty: Ty| -> ValueId {
+            let vid = ValueId::new(m.values.len() as u32);
+            let iid = InstId::new(m.insts.len() as u32);
+            m.insts.push(Inst {
+                op,
+                result: Some(vid),
+                block: bid,
+                loc: None,
+            });
+            m.values.push(Value {
+                def: ValueDef::Inst(iid),
+                ty,
+            });
+            blk.insts.push(iid);
+            vid
+        };
+        let v_f0 = push_inst(
+            &mut m,
+            &mut blk,
+            Op::LoadField {
+                obj: p_vid,
+                class: backbone_cids[0],
+                field: FieldId::new(0),
+            },
+            i32_ty.clone(),
+        );
+        let v_flast = push_inst(
+            &mut m,
+            &mut blk,
+            Op::LoadField {
+                obj: p_vid,
+                class: deepest_cid,
+                field: FieldId::new(0),
+            },
+            i32_ty.clone(),
+        );
+        let v_sum0 = push_inst(
+            &mut m,
+            &mut blk,
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: v_f0,
+                rhs: v_flast,
+            },
+            i32_ty.clone(),
+        );
+        let v_mcall = push_inst(
+            &mut m,
+            &mut blk,
+            Op::CallVirt {
+                callee: backbone_methods[LEVELS - 1],
+                receiver: p_vid,
+                args: Box::new([]),
+            },
+            i32_ty.clone(),
+        );
+        let v_tot = push_inst(
+            &mut m,
+            &mut blk,
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: v_sum0,
+                rhs: v_mcall,
+            },
+            i32_ty,
+        );
+        let ret_iid = InstId::new(m.insts.len() as u32);
+        m.insts.push(Inst {
+            op: Op::Return { value: Some(v_tot) },
+            result: None,
+            block: bid,
+            loc: None,
+        });
+        blk.insts.push(ret_iid);
+        m.blocks.push(blk);
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[glob_cid.index()].methods.push(fid);
+    }
+
+    let overlay = Arc::new(SymbolOverlay::from_parts(SymbolOverlayParts {
+        covered_classes: vec![true; m.classes.len()],
+        properties: prop_overrides,
+        ..SymbolOverlayParts::default()
+    }));
+    let arc_m = Arc::new(m);
+    let opts = EmitOptions {
+        symbol_overlay: Some(overlay),
+        ..EmitOptions::default()
+    };
+
+    run_on_256k_stack("decompile-2048-comb-static-256k", move || {
+        let ceiling = std::time::Duration::from_secs(15);
+        let t0 = std::time::Instant::now();
+        let prep = PreparedDecompile::from_arc(Arc::clone(&arc_m), &opts);
+        let arena_nodes = prep.static_inheritance_arena_nodes();
+        let dec = prep
+            .try_decompile_module(&arc_m, &opts)
+            .expect("2,048-level comb hierarchy decompile");
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed < ceiling,
+            "2,048-level comb hierarchy exceeded 15s ceiling ({elapsed:?})"
+        );
+        // `O(D log D)` persistent AVL path-copy bound (vs `Θ(D²)` > 4,196,000 cloned entries):
+        assert!(
+            arena_nodes > 0 && arena_nodes <= 300_000,
+            "expected O(D log D) persistent arena node count (<= 300,000), got {arena_nodes}"
+        );
+        assert!(
+            dec.text.contains("export abstract class A0 {\n  dup: int;")
+                && dec
+                    .text
+                    .contains("export abstract class A1 extends A0 {\n  dup$1: int;")
+                && dec
+                    .text
+                    .contains("export abstract class A2047 extends A2046 {\n  dup$2047: int;")
+                && dec
+                    .text
+                    .contains("export abstract class L2047 extends A2047 {\n  dup$2048: int;")
+                && dec.text.contains("= x.dup + x.dup$2047;")
+                && dec.text.contains("= x.m_2047();"),
+            "unexpected 2,048-level comb output:\n{}",
+            &dec.text[dec.text.len().saturating_sub(1200)..]
+        );
+    });
+}
+
+#[test]
+fn stack_256k_and_near_linear_1024_level_stacked_interface_diamond_hierarchy() {
+    use erek_decompile::PreparedDecompile;
+    use erek_ir::frame::FrameAbi;
+    use erek_ir::function::{DebugData, FunctionData, Value, ValueDef};
+    use erek_ir::id::{ClassId, FuncId, ValueId};
+    use erek_ir::module::{
+        ClassData, ClassRole, Dialect, FieldData, FunctionKind, Modifiers, Signature, SourceLang,
+    };
+    use erek_ir::symbol::{SymbolOverlay, SymbolOverlayParts};
+    use erek_ir::ty::{StaticTy, Ty};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    // 1,024-level stacked interface diamond (`I_k -> (A_k, B_k) -> I_{k+1}` for `k = 0..1024`)
+    // where EVERY diamond level introduces distinct public methods AND distinct public
+    // interface properties (`%%property-*`).
+    const LEVELS: usize = 1_024;
+    let mut m = Module::with_dialect(Dialect::StaticArkTS);
+    let i32_ty = Ty::Static(StaticTy::I32);
+
+    let add_iface_with_prop_and_method = |m: &mut Module,
+                                          desc: &str,
+                                          name: &str,
+                                          parents: Vec<ClassId>,
+                                          prop_raw: &str,
+                                          meth_raw: &str|
+     -> ClassId {
+        let dsym = m.sym.intern(desc);
+        let nsym = m.sym.intern(name);
+        let cid = ClassId::new(m.classes.len() as u32);
+        let mut cls = ClassData::new(dsym, nsym);
+        cls.role = ClassRole::Normal;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT;
+        cls.interfaces = parents;
+        let psym = m.sym.intern(prop_raw);
+        cls.fields.push(FieldData {
+            name: psym,
+            ty: i32_ty.clone(),
+            modifiers: Modifiers::PUBLIC,
+            initial_value: None,
+            annotations: Vec::new(),
+        });
+        m.classes.push(cls);
+
+        let msym = m.sym.intern(meth_raw);
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            cid,
+            msym,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::ABSTRACT,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(false);
+        let self_ty = Ty::Static(StaticTy::Reference(cid));
+        fd.sig = Some(Signature {
+            return_ty: Some(i32_ty.clone()),
+            param_tys: vec![self_ty.clone()],
+        });
+        let p_this = m.sym.intern("this");
+        fd.debug = Some(DebugData {
+            param_names: vec![p_this],
+            ..DebugData::default()
+        });
+        let vid = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Param(0),
+            ty: self_ty,
+        });
+        fd.params.push(vid);
+        m.functions.push(fd);
+        m.classes[cid.index()].methods.push(fid);
+        cid
+    };
+
+    let mut cur_hub = add_iface_with_prop_and_method(
+        &mut m,
+        "Lpkg/Hub0;",
+        "Hub0",
+        Vec::new(),
+        "%%property-ph_0",
+        "mh_0",
+    );
+    for k in 0..LEVELS {
+        let a_cid = add_iface_with_prop_and_method(
+            &mut m,
+            &format!("Lpkg/BrA{k};"),
+            &format!("BrA{k}"),
+            vec![cur_hub],
+            &format!("%%property-pa_{k}"),
+            &format!("ma_{k}"),
+        );
+        let b_cid = add_iface_with_prop_and_method(
+            &mut m,
+            &format!("Lpkg/BrB{k};"),
+            &format!("BrB{k}"),
+            vec![cur_hub],
+            &format!("%%property-pb_{k}"),
+            &format!("mb_{k}"),
+        );
+        let next_idx = k + 1;
+        cur_hub = add_iface_with_prop_and_method(
+            &mut m,
+            &format!("Lpkg/Hub{next_idx};"),
+            &format!("Hub{next_idx}"),
+            vec![a_cid, b_cid],
+            &format!("%%property-ph_{next_idx}"),
+            &format!("mh_{next_idx}"),
+        );
+    }
+
+    let overlay = Arc::new(SymbolOverlay::from_parts(SymbolOverlayParts {
+        covered_classes: vec![true; m.classes.len()],
+        properties: BTreeMap::from([("ph_0".to_owned(), "hubRootProp".to_owned())]),
+        ..SymbolOverlayParts::default()
+    }));
+    let arc_m = Arc::new(m);
+    let opts = EmitOptions {
+        symbol_overlay: Some(overlay),
+        ..EmitOptions::default()
+    };
+
+    run_on_256k_stack("decompile-1024-stacked-diamond-256k", move || {
+        let ceiling = std::time::Duration::from_secs(15);
+        let t0 = std::time::Instant::now();
+        let prep = PreparedDecompile::from_arc(Arc::clone(&arc_m), &opts);
+        let arena_nodes = prep.static_inheritance_arena_nodes();
+        let dec = prep
+            .try_decompile_module(&arc_m, &opts)
+            .expect("1,024-level stacked interface diamond decompile");
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed < ceiling,
+            "1,024-level stacked diamond exceeded 15s ceiling ({elapsed:?})"
+        );
+        // Shared-subtree short-circuiting (`a == b`) keeps diamond unions at `O(D log D)`
+        // nodes instead of `Θ(D²)` (> 3,100,000 entries across 1,024 merges of 6,146 members):
+        assert!(
+            arena_nodes > 0 && arena_nodes <= 500_000,
+            "expected O(D log D) persistent arena node count (<= 500,000), got {arena_nodes}"
+        );
+        assert!(
+            dec.text.contains("export interface Hub0 {\n  hubRootProp: int;\n  mh_0(): int;\n}")
+                && dec.text.contains(
+                    "export interface Hub1024 extends BrA1023, BrB1023 {\n  ph_1024: int;\n  mh_1024(): int;\n}"
+                ),
+            "unexpected 1,024-level stacked diamond output:\n{}",
+            &dec.text[dec.text.len().saturating_sub(800)..]
+        );
+    });
+}
+
+#[test]
+fn stack_256k_and_order_statistic_suffix_resolution_on_direct_dollar_suffixed_ancestor_members() {
+    use erek_decompile::PreparedDecompile;
+    use erek_ir::frame::FrameAbi;
+    use erek_ir::function::{Block, DebugData, FunctionData, Inst, Value, ValueDef};
+    use erek_ir::id::{BlockId, ClassId, FieldId, FuncId, InstId, ValueId};
+    use erek_ir::module::{
+        ClassData, ClassRole, Dialect, FieldData, FunctionKind, Modifiers, Signature, SourceLang,
+    };
+    use erek_ir::op::{Op, StaticBinOp, StaticScalarTy};
+    use erek_ir::symbol::{SymbolOverlay, SymbolOverlayParts};
+    use erek_ir::ty::{StaticTy, Ty};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    // Astra-v3-B1 regression:
+    // Parent class `P` directly declares `1,024` distinct public fields literally
+    // named `"dup"`, `"dup$2"`, `"dup$3"`, ..., `"dup$1024"` (no local collision in
+    // `P`, and a deliberate hole at `"dup$1"`!), plus `"nested$1"` and `"nested$1$1"`.
+    // `1,024` sibling subclasses `S_0 .. S_{1023}` each extend `P` and declare two
+    // fields renamed by `SymbolOverlay` to `"dup"` (filling `"dup$1"` and jumping in
+    // `O(log² N)` directly to `"dup$1025"` with zero linear probing), plus one field
+    // renamed to `"nested$1"` (taking `"nested$1$2"`).
+    const SIBLINGS: usize = 1_024;
+    let mut m = Module::with_dialect(Dialect::StaticArkTS);
+    let i32_ty = Ty::Static(StaticTy::I32);
+
+    let glob_cid = {
+        let dsym = m.sym.intern("Lpkg/ETSGLOBAL;");
+        let nsym = m.sym.intern("ETSGLOBAL");
+        let cid = ClassId::new(m.classes.len() as u32);
+        let mut cls = ClassData::new(dsym, nsym);
+        cls.role = ClassRole::Global;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC;
+        m.classes.push(cls);
+        cid
+    };
+
+    let p_cid = {
+        let dsym = m.sym.intern("Lpkg/P;");
+        let nsym = m.sym.intern("P");
+        let cid = ClassId::new(m.classes.len() as u32);
+        let mut cls = ClassData::new(dsym, nsym);
+        cls.role = ClassRole::Normal;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC | Modifiers::ABSTRACT;
+
+        let f0 = m.sym.intern("dup");
+        cls.fields.push(FieldData {
+            name: f0,
+            ty: i32_ty.clone(),
+            modifiers: Modifiers::PUBLIC,
+            initial_value: None,
+            annotations: Vec::new(),
+        });
+        for k in 2..=SIBLINGS {
+            let fsym = m.sym.intern(&format!("dup${k}"));
+            cls.fields.push(FieldData {
+                name: fsym,
+                ty: i32_ty.clone(),
+                modifiers: Modifiers::PUBLIC,
+                initial_value: None,
+                annotations: Vec::new(),
+            });
+        }
+        for nested in ["nested$1", "nested$1$1"] {
+            let fsym = m.sym.intern(nested);
+            cls.fields.push(FieldData {
+                name: fsym,
+                ty: i32_ty.clone(),
+                modifiers: Modifiers::PUBLIC,
+                initial_value: None,
+                annotations: Vec::new(),
+            });
+        }
+        m.classes.push(cls);
+        cid
+    };
+
+    let mut prop_overrides: BTreeMap<String, String> = BTreeMap::new();
+    let mut last_sub_cid = p_cid;
+    for i in 0..SIBLINGS {
+        let dsym = m.sym.intern(&format!("Lpkg/S_{i};"));
+        let nsym = m.sym.intern(&format!("S_{i}"));
+        let cid = ClassId::new(m.classes.len() as u32);
+        let mut cls = ClassData::new(dsym, nsym);
+        cls.role = ClassRole::Normal;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.modifiers = Modifiers::PUBLIC | Modifiers::ABSTRACT;
+        cls.super_class = Some(p_cid);
+
+        let raw_a = format!("sa_{i}");
+        let raw_b = format!("sb_{i}");
+        let raw_n = format!("sn_{i}");
+        for raw in [&raw_a, &raw_b, &raw_n] {
+            let fsym = m.sym.intern(raw);
+            cls.fields.push(FieldData {
+                name: fsym,
+                ty: i32_ty.clone(),
+                modifiers: Modifiers::PUBLIC,
+                initial_value: None,
+                annotations: Vec::new(),
+            });
+        }
+        prop_overrides.insert(raw_a, "dup".to_owned());
+        prop_overrides.insert(raw_b, "dup".to_owned());
+        prop_overrides.insert(raw_n, "nested$1".to_owned());
+
+        m.classes.push(cls);
+        last_sub_cid = cid;
+    }
+
+    // Top-level reader `probe(x: S_1023): int` loading `dup`, `dup$1024`,
+    // `dup$1`, `dup$1025`, and `nested$1$2`.
+    {
+        let sub_ty = Ty::Static(StaticTy::Reference(last_sub_cid));
+        let fsym = m.sym.intern("probe");
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::with_dialect_and_modifiers(
+            glob_cid,
+            fsym,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+        );
+        fd.frame_abi = FrameAbi::for_static_arkts(true);
+        fd.sig = Some(Signature {
+            return_ty: Some(i32_ty.clone()),
+            param_tys: vec![sub_ty.clone()],
+        });
+        let px = m.sym.intern("x");
+        fd.debug = Some(DebugData {
+            param_names: vec![px],
+            ..DebugData::default()
+        });
+        let p_vid = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Param(0),
+            ty: sub_ty,
+        });
+        fd.params.push(p_vid);
+
+        let bid = BlockId::new(m.blocks.len() as u32);
+        let mut blk = Block::default();
+        let push_inst = |m: &mut Module, blk: &mut Block, op: Op, ty: Ty| -> ValueId {
+            let vid = ValueId::new(m.values.len() as u32);
+            let iid = InstId::new(m.insts.len() as u32);
+            m.insts.push(Inst {
+                op,
+                result: Some(vid),
+                block: bid,
+                loc: None,
+            });
+            m.values.push(Value {
+                def: ValueDef::Inst(iid),
+                ty,
+            });
+            blk.insts.push(iid);
+            vid
+        };
+        let v_p0 = push_inst(
+            &mut m,
+            &mut blk,
+            Op::LoadField {
+                obj: p_vid,
+                class: p_cid,
+                field: FieldId::new(0),
+            },
+            i32_ty.clone(),
+        );
+        let v_p1024 = push_inst(
+            &mut m,
+            &mut blk,
+            Op::LoadField {
+                obj: p_vid,
+                class: p_cid,
+                field: FieldId::new((SIBLINGS - 1) as u32),
+            },
+            i32_ty.clone(),
+        );
+        let v_s_hole = push_inst(
+            &mut m,
+            &mut blk,
+            Op::LoadField {
+                obj: p_vid,
+                class: last_sub_cid,
+                field: FieldId::new(0),
+            },
+            i32_ty.clone(),
+        );
+        let v_s_jump = push_inst(
+            &mut m,
+            &mut blk,
+            Op::LoadField {
+                obj: p_vid,
+                class: last_sub_cid,
+                field: FieldId::new(1),
+            },
+            i32_ty.clone(),
+        );
+        let v_s_nested = push_inst(
+            &mut m,
+            &mut blk,
+            Op::LoadField {
+                obj: p_vid,
+                class: last_sub_cid,
+                field: FieldId::new(2),
+            },
+            i32_ty.clone(),
+        );
+        let mut acc = v_p0;
+        for term in [v_p1024, v_s_hole, v_s_jump, v_s_nested] {
+            acc = push_inst(
+                &mut m,
+                &mut blk,
+                Op::StaticBinary {
+                    op: StaticBinOp::Add,
+                    ty: StaticScalarTy::I32,
+                    lhs: acc,
+                    rhs: term,
+                },
+                i32_ty.clone(),
+            );
+        }
+        let ret_iid = InstId::new(m.insts.len() as u32);
+        m.insts.push(Inst {
+            op: Op::Return { value: Some(acc) },
+            result: None,
+            block: bid,
+            loc: None,
+        });
+        blk.insts.push(ret_iid);
+        m.blocks.push(blk);
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[glob_cid.index()].methods.push(fid);
+    }
+
+    let overlay = Arc::new(SymbolOverlay::from_parts(SymbolOverlayParts {
+        covered_classes: vec![true; m.classes.len()],
+        properties: prop_overrides,
+        ..SymbolOverlayParts::default()
+    }));
+    let arc_m = Arc::new(m);
+    let opts = EmitOptions {
+        symbol_overlay: Some(overlay),
+        ..EmitOptions::default()
+    };
+
+    run_on_256k_stack("decompile-1024-direct-dollar-siblings-256k", move || {
+        let ceiling = std::time::Duration::from_secs(10);
+        let t0 = std::time::Instant::now();
+        let prep = PreparedDecompile::from_arc(Arc::clone(&arc_m), &opts);
+        let arena_nodes = prep.static_inheritance_arena_nodes();
+        let dec = prep
+            .try_decompile_module(&arc_m, &opts)
+            .expect("1,024 sibling subclasses over direct dup$2..dup$1024 parent");
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed < ceiling,
+            "order-statistic suffix resolution exceeded 10s ceiling ({elapsed:?})"
+        );
+        // Leaf subclasses `S_0..S_1023` truncate their scratch `cur_used_root`
+        // insertions back to `P`'s checkpoint, retaining only `P`'s ~22k path-copied
+        // insertion nodes:
+        assert!(
+            arena_nodes > 0 && arena_nodes <= 50_000,
+            "expected compact persistent arena node count (<= 50,000), got {arena_nodes}"
+        );
+        assert!(
+            dec.text
+                .contains("export abstract class P {\n  dup: int;\n  dup$2: int;")
+                && dec.text.contains("  dup$1024: int;\n  nested$1: int;\n  nested$1$1: int;\n}")
+                && dec.text.contains(
+                    "export abstract class S_0 extends P {\n  dup$1: int;\n  dup$1025: int;\n  nested$1$2: int;\n}"
+                )
+                && dec.text.contains(
+                    "export abstract class S_1023 extends P {\n  dup$1: int;\n  dup$1025: int;\n  nested$1$2: int;\n}"
+                )
+                && dec.text.contains("x.dup + x.dup$1024")
+                && dec.text.contains("x.dup$1")
+                && dec.text.contains("x.dup$1025")
+                && dec.text.contains("x.nested$1$2"),
+            "unexpected direct dollar-suffix sibling hierarchy output:\n{}",
+            &dec.text[dec.text.len().saturating_sub(1000)..]
+        );
+    });
+}

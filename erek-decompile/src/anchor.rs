@@ -666,11 +666,14 @@ pub(crate) enum TrackedProvItem {
 
 impl TrackedProvItem {
     #[inline]
-    pub(crate) fn matches_tag(&self, tag: &ProvSlotTag) -> bool {
-        match (self, tag) {
-            (Self::Expr(a, _), ProvSlotTag::Expr(b)) => a == b,
-            (Self::Ident(a, _), ProvSlotTag::Ident(b)) => a == b,
-            _ => false,
+    #[allow(
+        dead_code,
+        reason = "helper retained for DAG clone-retagging tests and synthetic wrapper queries"
+    )]
+    pub(crate) fn as_folded(&self, folded_orig: Option<TrackedOrigin>) -> Self {
+        match self {
+            Self::Expr(k, _) => Self::Expr(k.clone(), folded_orig),
+            Self::Ident(s, _) => Self::Ident(s.clone(), folded_orig),
         }
     }
 }
@@ -682,6 +685,414 @@ impl ProvSlotTag {
             Self::Expr(k) => TrackedProvItem::Expr(k, orig),
             Self::Ident(s) => TrackedProvItem::Ident(s, orig),
         }
+    }
+}
+
+/// Compact `u32` handle into a [`ProvArena`] provenance DAG (`W4-B4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ProvNodeId(u32);
+
+impl ProvNodeId {
+    /// Sentinel representing zero tracked provenance items.
+    pub(crate) const EMPTY: Self = Self(u32::MAX);
+
+    #[inline]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == u32::MAX
+    }
+
+    #[inline]
+    const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ProvDagNode {
+    Leaf(TrackedProvItem),
+    Parent1 {
+        item: TrackedProvItem,
+        child: ProvNodeId,
+    },
+    Parent2 {
+        item: TrackedProvItem,
+        left: ProvNodeId,
+        right: ProvNodeId,
+    },
+    Concat2(ProvNodeId, ProvNodeId),
+    List {
+        item: Option<TrackedProvItem>,
+        start: u32,
+        end: u32,
+    },
+}
+
+/// `O(1)` arena-backed provenance DAG avoiding per-step AST subtree re-walks
+/// and child-vector copying during Stage-A expression recovery (`W4-B4`).
+///
+/// Flattening ([`Self::flatten_into`] / [`Self::for_each_reachable`]) runs once
+/// per root expression using an explicit heap workstack and a per-traversal
+/// generation stamp (`visited_gen[node] == cur_gen`) so even diamond-shared DAGs
+/// visit every reachable node at most once (`O(|V_reachable| + |E_reachable|)`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProvArena {
+    nodes: Vec<ProvDagNode>,
+    edges: Vec<ProvNodeId>,
+    visited_gen: Vec<u32>,
+    cur_gen: u32,
+}
+
+impl ProvArena {
+    /// Construct an empty [`ProvArena`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reset arena nodes and edge lists while retaining backing capacity.
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.nodes.clear();
+        self.edges.clear();
+    }
+
+    #[inline]
+    fn alloc(&mut self, node: ProvDagNode) -> ProvNodeId {
+        if self.nodes.len() >= (u32::MAX as usize) {
+            return ProvNodeId::EMPTY;
+        }
+        let id = ProvNodeId(self.nodes.len() as u32);
+        self.nodes.push(node);
+        id
+    }
+
+    /// Allocate a single-item leaf node (`O(1)`).
+    #[inline]
+    pub(crate) fn leaf(&mut self, item: TrackedProvItem) -> ProvNodeId {
+        self.alloc(ProvDagNode::Leaf(item))
+    }
+
+    /// Wrap one child [`ProvNodeId`] under `item` in pre-order (`O(1)`).
+    #[inline]
+    pub(crate) fn parent1(&mut self, item: TrackedProvItem, child: ProvNodeId) -> ProvNodeId {
+        if child.is_empty() {
+            self.leaf(item)
+        } else {
+            self.alloc(ProvDagNode::Parent1 { item, child })
+        }
+    }
+
+    /// Wrap two child [`ProvNodeId`]s under `item` in pre-order (`O(1)`).
+    #[inline]
+    pub(crate) fn parent2(
+        &mut self,
+        item: TrackedProvItem,
+        left: ProvNodeId,
+        right: ProvNodeId,
+    ) -> ProvNodeId {
+        match (left.is_empty(), right.is_empty()) {
+            (true, true) => self.leaf(item),
+            (false, true) => self.parent1(item, left),
+            (true, false) => self.parent1(item, right),
+            (false, false) => self.alloc(ProvDagNode::Parent2 { item, left, right }),
+        }
+    }
+
+    /// Concatenate `left` then `right` without a parent item (`O(1)`).
+    #[inline]
+    pub(crate) fn concat2(&mut self, left: ProvNodeId, right: ProvNodeId) -> ProvNodeId {
+        match (left.is_empty(), right.is_empty()) {
+            (true, _) => right,
+            (_, true) => left,
+            (false, false) => self.alloc(ProvDagNode::Concat2(left, right)),
+        }
+    }
+
+    /// Combine an optional parent `item` with an ordered slice of `children`
+    /// (`O(children.len())`, zero child-subtree traversal).
+    pub(crate) fn list(
+        &mut self,
+        item: Option<TrackedProvItem>,
+        children: &[ProvNodeId],
+    ) -> ProvNodeId {
+        let mut c0 = ProvNodeId::EMPTY;
+        let mut c1 = ProvNodeId::EMPTY;
+        let mut non_empty = 0usize;
+        for &ch in children {
+            if !ch.is_empty() {
+                if non_empty == 0 {
+                    c0 = ch;
+                } else if non_empty == 1 {
+                    c1 = ch;
+                }
+                non_empty += 1;
+            }
+        }
+        match non_empty {
+            0 => match item {
+                Some(it) => self.leaf(it),
+                None => ProvNodeId::EMPTY,
+            },
+            1 => match item {
+                Some(it) => self.parent1(it, c0),
+                None => c0,
+            },
+            2 => match item {
+                Some(it) => self.parent2(it, c0, c1),
+                None => self.concat2(c0, c1),
+            },
+            _ => {
+                let Some(end_usize) = self.edges.len().checked_add(non_empty) else {
+                    return ProvNodeId::EMPTY;
+                };
+                if end_usize > (u32::MAX as usize) {
+                    return ProvNodeId::EMPTY;
+                }
+                let start = self.edges.len() as u32;
+                self.edges.reserve(non_empty);
+                for &ch in children {
+                    if !ch.is_empty() {
+                        self.edges.push(ch);
+                    }
+                }
+                let end = self.edges.len() as u32;
+                self.alloc(ProvDagNode::List { item, start, end })
+            }
+        }
+    }
+
+    /// Build a [`ProvNodeId`] from a newly constructed leaf `Expr` (with zero
+    /// inlined SSA subtrees).
+    pub(crate) fn push_leaf_expr(
+        &mut self,
+        root: &Expr,
+        step_origin: Option<TrackedOrigin>,
+    ) -> ProvNodeId {
+        let slots = collect_expr_prov_slots(root);
+        if slots.is_empty() {
+            return ProvNodeId::EMPTY;
+        }
+        let root_orig = if matches!(root, Expr::ObjectBuild { .. } | Expr::ArrayBuild { .. }) {
+            step_origin.map(TrackedOrigin::as_folded)
+        } else {
+            step_origin
+        };
+        if slots.len() == 1 {
+            let Some(only) = slots.into_iter().next() else {
+                return ProvNodeId::EMPTY;
+            };
+            return self.leaf(only.into_tracked(root_orig));
+        }
+        let sub_orig = step_origin.map(TrackedOrigin::as_folded);
+        let mut child_ids = Vec::with_capacity(slots.len());
+        for (i, slot) in slots.into_iter().enumerate() {
+            let orig = if i == 0 { root_orig } else { sub_orig };
+            child_ids.push(self.leaf(slot.into_tracked(orig)));
+        }
+        self.list(None, &child_ids)
+    }
+
+    /// Build a [`ProvNodeId`] cloning every slot of a small leaf `Expr` tagged
+    /// uniformly with `folded_orig` (used only when a synthetic multi-ref
+    /// template duplicates an `O(1)` leaf operand in the AST).
+    pub(crate) fn push_leaf_expr_all_folded(
+        &mut self,
+        root: &Expr,
+        folded_orig: Option<TrackedOrigin>,
+    ) -> ProvNodeId {
+        let slots = collect_expr_prov_slots(root);
+        if slots.is_empty() {
+            return ProvNodeId::EMPTY;
+        }
+        let mut child_ids = Vec::with_capacity(slots.len());
+        for slot in slots {
+            child_ids.push(self.leaf(slot.into_tracked(folded_orig)));
+        }
+        self.list(None, &child_ids)
+    }
+
+    /// Build a [`ProvNodeId`] from a bounded shallow wrapper `template` whose
+    /// operand slots are marked by `Expr::Temp { value: ValueId::new(idx), .. }`,
+    /// splicing `children[idx]` in `O(1)` without descending into child ASTs.
+    pub(crate) fn push_shallow_template(
+        &mut self,
+        template: &Expr,
+        step_origin: Option<TrackedOrigin>,
+        children: &[ProvNodeId],
+        duplicate_fallbacks: &[ProvNodeId],
+    ) -> ProvNodeId {
+        let folded = step_origin.map(TrackedOrigin::as_folded);
+        let mut used = vec![false; children.len()];
+        let mut seq: Vec<ProvNodeId> = Vec::new();
+        let mut is_first_slot = true;
+        let mut stack = vec![template];
+        while let Some(cur) = stack.pop() {
+            if let Expr::Temp { value, .. } = cur {
+                let ci = value.index();
+                if ci < children.len() {
+                    if !used[ci] {
+                        used[ci] = true;
+                        let ch = children[ci];
+                        if !ch.is_empty() {
+                            is_first_slot = false;
+                            seq.push(ch);
+                        }
+                    } else if let Some(&dup) = duplicate_fallbacks.get(ci)
+                        && !dup.is_empty()
+                    {
+                        is_first_slot = false;
+                        seq.push(dup);
+                    }
+                }
+                continue;
+            }
+            if let Expr::Ident(name) = cur {
+                let orig = if is_first_slot {
+                    is_first_slot = false;
+                    step_origin
+                } else {
+                    folded
+                };
+                seq.push(self.leaf(TrackedProvItem::Ident(name.clone(), orig)));
+                continue;
+            }
+            if let Some(kind) = ExprProvKind::of_expr(cur) {
+                let orig = if is_first_slot {
+                    is_first_slot = false;
+                    step_origin
+                } else {
+                    folded
+                };
+                seq.push(self.leaf(TrackedProvItem::Expr(kind, orig)));
+            }
+            match cur {
+                Expr::Closure { .. } => {}
+                Expr::Class { heritage, .. } => {
+                    if let Some(h) = heritage
+                        && !matches!(h.as_ref(), Expr::Lit(crate::expr::Lit::Hole))
+                    {
+                        stack.push(h);
+                    }
+                }
+                Expr::AsyncGeneratorResolve { value, .. } => {
+                    stack.push(value);
+                }
+                _ => {
+                    let chs = crate::folds::expr_children(cur);
+                    for ch in chs.into_iter().rev() {
+                        stack.push(ch);
+                    }
+                }
+            }
+        }
+        self.list(None, &seq)
+    }
+
+    /// Cloning-retag every reachable item of `node` with `folded_orig` into a
+    /// fresh distinct [`ProvNodeId`] chain (`O(|V_reachable|)`).
+    #[allow(
+        dead_code,
+        reason = "helper retained for DAG clone-retagging tests and synthetic wrapper queries"
+    )]
+    pub(crate) fn clone_retagged_folded(
+        &mut self,
+        node: ProvNodeId,
+        folded_orig: Option<TrackedOrigin>,
+    ) -> ProvNodeId {
+        let mut cloned = Vec::new();
+        self.for_each_reachable(node, |it| {
+            cloned.push(it.as_folded(folded_orig));
+        });
+        if cloned.is_empty() {
+            return ProvNodeId::EMPTY;
+        }
+        let mut ids = Vec::with_capacity(cloned.len());
+        for it in cloned {
+            ids.push(self.leaf(it));
+        }
+        self.list(None, &ids)
+    }
+
+    /// Iteratively visit every reachable [`TrackedProvItem`] from `root` in
+    /// deterministic left-to-right pre-order (`N20`), stamping each visited
+    /// [`ProvNodeId`] with `cur_gen` so shared DAG nodes in diamond graphs are
+    /// visited at most once (`O(|V_reachable| + |E_reachable|)`).
+    pub(crate) fn for_each_reachable(
+        &mut self,
+        root: ProvNodeId,
+        mut on_item: impl FnMut(&TrackedProvItem),
+    ) {
+        if root.is_empty() {
+            return;
+        }
+        self.cur_gen = self.cur_gen.wrapping_add(1);
+        if self.cur_gen == 0 {
+            self.visited_gen.fill(0);
+            self.cur_gen = 1;
+        }
+        if self.visited_gen.len() < self.nodes.len() {
+            self.visited_gen.resize(self.nodes.len(), 0);
+        }
+        let cur_gen = self.cur_gen;
+        let mut stack: Vec<ProvNodeId> = vec![root];
+        while let Some(nid) = stack.pop() {
+            if nid.is_empty() {
+                continue;
+            }
+            let idx = nid.index();
+            if idx >= self.nodes.len() || self.visited_gen[idx] == cur_gen {
+                continue;
+            }
+            self.visited_gen[idx] = cur_gen;
+            match &self.nodes[idx] {
+                ProvDagNode::Leaf(item) => on_item(item),
+                ProvDagNode::Parent1 { item, child } => {
+                    on_item(item);
+                    if !child.is_empty() {
+                        stack.push(*child);
+                    }
+                }
+                ProvDagNode::Parent2 { item, left, right } => {
+                    on_item(item);
+                    if !right.is_empty() {
+                        stack.push(*right);
+                    }
+                    if !left.is_empty() {
+                        stack.push(*left);
+                    }
+                }
+                ProvDagNode::Concat2(left, right) => {
+                    if !right.is_empty() {
+                        stack.push(*right);
+                    }
+                    if !left.is_empty() {
+                        stack.push(*left);
+                    }
+                }
+                ProvDagNode::List { item, start, end } => {
+                    if let Some(it) = item {
+                        on_item(it);
+                    }
+                    let s = (*start as usize).min(self.edges.len());
+                    let e = (*end as usize).clamp(s, self.edges.len());
+                    for &ch in self.edges[s..e].iter().rev() {
+                        if !ch.is_empty() {
+                            stack.push(ch);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Materialize all reachable [`TrackedProvItem`]s of `root` directly into
+    /// `bp` in a single `O(|V_reachable| + |E_reachable|)` iterative pass.
+    pub(crate) fn flatten_into(&mut self, root: ProvNodeId, bp: &mut BlockProvenance) {
+        self.for_each_reachable(root, |item| match item {
+            TrackedProvItem::Expr(k, orig) => bp.exprs.push((k.clone(), *orig)),
+            TrackedProvItem::Ident(s, orig) => bp.ident_exprs.push((s.clone(), *orig)),
+        });
     }
 }
 
@@ -725,78 +1136,6 @@ pub(crate) fn collect_expr_prov_slots(root: &Expr) -> Vec<ProvSlotTag> {
     out
 }
 
-/// Combine a newly built `parent` expression with the already-tracked
-/// [`TrackedProvItem`] sequences of its popped `children` operands.
-pub(crate) fn combine_step_prov_items(
-    parent: &Expr,
-    step_origin: Option<TrackedOrigin>,
-    popped_children: Vec<Vec<TrackedProvItem>>,
-) -> Vec<TrackedProvItem> {
-    let slots = collect_expr_prov_slots(parent);
-    if slots.is_empty() {
-        return Vec::new();
-    }
-    if popped_children.is_empty() {
-        let mut out = Vec::with_capacity(slots.len());
-        let mut it = slots.into_iter();
-        if let Some(first) = it.next() {
-            let root_orig = if matches!(parent, Expr::ObjectBuild { .. } | Expr::ArrayBuild { .. })
-            {
-                step_origin.map(TrackedOrigin::as_folded)
-            } else {
-                step_origin
-            };
-            out.push(first.into_tracked(root_orig));
-        }
-        let sub_orig = step_origin.map(TrackedOrigin::as_folded);
-        for rest in it {
-            out.push(rest.into_tracked(sub_orig));
-        }
-        return out;
-    }
-
-    let total_child_items: usize = popped_children.iter().map(Vec::len).sum();
-    let mut flat_children = Vec::with_capacity(total_child_items);
-    for mut c in popped_children {
-        flat_children.append(&mut c);
-    }
-
-    if slots.len() == flat_children.len() + 1 {
-        let mut out = Vec::with_capacity(slots.len());
-        let mut it = slots.into_iter();
-        if let Some(first) = it.next() {
-            out.push(first.into_tracked(step_origin));
-        }
-        out.extend(flat_children);
-        return out;
-    }
-    if slots.len() == flat_children.len() {
-        return flat_children;
-    }
-
-    // Multi-node synthetic wrapper (`BuildDeletePropDyn`, `BuildRequireModule`,
-    // `BuildStaticMemberCall`, `BuildStaticCast`, `BuildStaticThreeWayCmp`, etc.):
-    // greedily align `flat_children` in order and tag newly introduced wrapper
-    // slots with `step_origin` (`Exact` on the outer root, `Folded` on synthetic
-    // inner glue).
-    let mut out = Vec::with_capacity(slots.len());
-    let mut child_idx = 0usize;
-    for (si, tag) in slots.into_iter().enumerate() {
-        if child_idx < flat_children.len() && flat_children[child_idx].matches_tag(&tag) {
-            out.push(flat_children[child_idx].clone());
-            child_idx += 1;
-        } else {
-            let w_orig = if si == 0 {
-                step_origin
-            } else {
-                step_origin.map(TrackedOrigin::as_folded)
-            };
-            out.push(tag.into_tracked(w_orig));
-        }
-    }
-    out
-}
-
 /// Whether `expr` was produced (or contains a root rewritten) by a
 /// multi-instruction Stage-B desugaring fold.
 #[must_use]
@@ -826,22 +1165,12 @@ pub(crate) struct BlockProvenance {
     pub(crate) ident_exprs: Vec<(String, Option<TrackedOrigin>)>,
 }
 
-impl BlockProvenance {
-    pub(crate) fn extend_tracked_items(&mut self, items: Vec<TrackedProvItem>) {
-        for item in items {
-            match item {
-                TrackedProvItem::Expr(k, orig) => self.exprs.push((k, orig)),
-                TrackedProvItem::Ident(s, orig) => self.ident_exprs.push((s, orig)),
-            }
-        }
-    }
-}
-
 /// Per-function flat instruction provenance table recorded in Stage A and
 /// linearized along Stage B's block emission order (`#148`).
 #[derive(Clone, Debug)]
 pub(crate) struct FuncProvenance {
     pub(crate) func: FuncId,
+    pub(crate) prov_arena: ProvArena,
     pub(crate) val_origins: HashMap<ValueId, TrackedOrigin>,
     pub(crate) phi_targets: HashMap<String, InstId>,
     pub(crate) closure_origins: HashMap<FuncId, TrackedOrigin>,
@@ -870,6 +1199,7 @@ impl FuncProvenance {
     pub(crate) fn new(func: FuncId) -> Self {
         Self {
             func,
+            prov_arena: ProvArena::new(),
             val_origins: HashMap::new(),
             phi_targets: HashMap::new(),
             closure_origins: HashMap::new(),
@@ -1717,5 +2047,70 @@ mod tests {
         }
         // All 400 iterator instruction slots were marked consumed in O(1); sequential fallback is empty.
         assert_eq!(cursor.pop_next_iter_inst(), None);
+    }
+
+    #[test]
+    fn prov_arena_diamond_dag_flattens_in_linear_time_on_256k_stack() {
+        let handle = std::thread::Builder::new()
+            .name("prov-arena-diamond-256k".to_string())
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut arena = ProvArena::new();
+                let mut cur = arena.leaf(TrackedProvItem::Ident(
+                    "seed".to_string(),
+                    Some(TrackedOrigin::exact(InstId::new(0))),
+                ));
+                let depth = 4_000u32;
+                for step in 1..=depth {
+                    cur = arena.parent2(
+                        TrackedProvItem::Expr(
+                            ExprProvKind::Binary(BinOp::Add),
+                            Some(TrackedOrigin::exact(InstId::new(step))),
+                        ),
+                        cur,
+                        cur,
+                    );
+                }
+
+                // Exact O(N) arena allocation: 1 leaf + 4,000 Parent2 nodes, 0 spilled edge-list entries.
+                assert_eq!(arena.nodes.len(), (depth + 1) as usize);
+                assert_eq!(arena.edges.len(), 0);
+
+                let start = std::time::Instant::now();
+                let mut visit_count = 0usize;
+                arena.for_each_reachable(cur, |_| {
+                    visit_count += 1;
+                });
+                let mut bp1 = BlockProvenance::default();
+                arena.flatten_into(cur, &mut bp1);
+                let elapsed = start.elapsed();
+
+                // Deterministic O(|V|) linear work: every node in the 4,000-level diamond DAG
+                // (2^4000 paths if unmemoized) is visited once (4,001 items, 0 duplicate visits).
+                assert_eq!(visit_count, (depth + 1) as usize);
+                assert_eq!(bp1.exprs.len(), depth as usize);
+                assert_eq!(bp1.ident_exprs.len(), 1);
+                assert_eq!(bp1.ident_exprs[0].0, "seed");
+                assert_eq!(
+                    bp1.ident_exprs[0].1,
+                    Some(TrackedOrigin::exact(InstId::new(0)))
+                );
+                for (idx, (_, orig)) in bp1.exprs.iter().enumerate() {
+                    let expected_inst = InstId::new(depth - idx as u32);
+                    assert_eq!(*orig, Some(TrackedOrigin::exact(expected_inst)));
+                }
+                assert!(
+                    elapsed < std::time::Duration::from_secs(15),
+                    "4,000-deep diamond ProvArena flatten exceeded 15s runaway ceiling ({elapsed:?})"
+                );
+
+                // Second flatten advances generation stamp and yields identical deterministic order.
+                let mut bp2 = BlockProvenance::default();
+                arena.flatten_into(cur, &mut bp2);
+                assert_eq!(bp1.exprs, bp2.exprs);
+                assert_eq!(bp1.ident_exprs, bp2.ident_exprs);
+            })
+            .expect("spawn 256 KiB thread");
+        handle.join().expect("256 KiB thread must succeed");
     }
 }

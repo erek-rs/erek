@@ -301,7 +301,7 @@ pub struct DecompileArgs {
     pub select: SelectArgs,
 }
 
-/// `erek mcp [--soft-memory-budget-bytes <BYTES>] [--max-concurrent-jobs <N>]`.
+/// `erek mcp [--soft-memory-budget-bytes <BYTES>] [--max-concurrent-jobs <N>] [--max-batch-bytes <BYTES>]`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Args)]
 pub struct McpArgs {
     /// Soft resident + scratch memory ceiling in bytes for the interactive session
@@ -311,6 +311,10 @@ pub struct McpArgs {
     /// Maximum simultaneously running background taint jobs (defaults to 4; must be >= 1).
     #[arg(long = "max-concurrent-jobs", value_name = "N")]
     pub max_concurrent_jobs: Option<usize>,
+    /// Hard ceiling in UTF-8 bytes on any serialized JSON-RPC 2.0 batch response
+    /// (defaults to 32 MiB; must be >= 128).
+    #[arg(long = "max-batch-bytes", value_name = "BYTES")]
+    pub max_batch_bytes: Option<usize>,
 }
 
 #[cfg(test)]
@@ -850,6 +854,7 @@ mod tests {
         };
         assert_eq!(a.soft_memory_budget_bytes, None);
         assert_eq!(a.max_concurrent_jobs, None);
+        assert_eq!(a.max_batch_bytes, None);
         assert_eq!(minimal.jobs, None);
         assert!(!minimal.forensic);
 
@@ -863,6 +868,8 @@ mod tests {
             "1073741824",
             "--max-concurrent-jobs",
             "3",
+            "--max-batch-bytes",
+            "4096",
         ])
         .unwrap();
         assert_eq!(full.jobs, Some(2));
@@ -872,8 +879,10 @@ mod tests {
         };
         assert_eq!(a.soft_memory_budget_bytes, Some(1_073_741_824));
         assert_eq!(a.max_concurrent_jobs, Some(3));
+        assert_eq!(a.max_batch_bytes, Some(4096));
 
         assert!(parse(&["erek", "mcp", "--soft-memory-budget-bytes", "bad"]).is_err());
         assert!(parse(&["erek", "mcp", "--max-concurrent-jobs", "bad"]).is_err());
+        assert!(parse(&["erek", "mcp", "--max-batch-bytes", "bad"]).is_err());
     }
 }

@@ -38,7 +38,9 @@ use erek::error::{Diagnostic, ErrorCode, ErrorKind, ErrorStage};
 use erek::hbc::{FunctionId as HbcFunctionId, FunctionSpec, HbcBuilder};
 use erek::hbc_isa::{HbcOp, HbcVersion, Reg as HbcReg};
 use erek::session::{Session, SessionConfig};
-use erek_cli::mcp::{MAX_BATCH_ITEMS, MAX_INCOMING_FRAME_BYTES, serve_io};
+use erek_cli::mcp::{
+    MAX_BATCH_ITEMS, MAX_INCOMING_FRAME_BYTES, MIN_BATCH_BYTES, McpServeOptions, serve_io,
+};
 use serde_json::{Value, json};
 
 fn mcp_tempdir(tag: &str) -> PathBuf {
@@ -1970,4 +1972,719 @@ fn oversized_content_length_256kib_stack_nesting_broken_pipe_and_cli_flag_guards
         "stderr={}",
         String::from_utf8_lossy(&bad_timings.stderr)
     );
+}
+
+#[test]
+fn batch_max_bytes_hard_ceiling_enforced_across_framing_modes_and_subprocess_cli() {
+    let session = Session::new();
+    let max_batch_bytes = 320usize;
+
+    let partial_prefix_batch = json!([
+        { "jsonrpc": "2.0", "id": 1, "method": "ping" },
+        { "jsonrpc": "2.0", "id": 2, "method": "tools/list" },
+        { "jsonrpc": "2.0", "method": "notifications/initialized" },
+        { "jsonrpc": "2.0", "id": "req-3", "method": "ping" }
+    ]);
+    let zero_prefix_batch = json!([
+        { "jsonrpc": "2.0", "id": 1, "method": "tools/list" },
+        { "jsonrpc": "2.0", "id": 2, "method": "ping" }
+    ]);
+    let fifty_pings_batch = Value::Array(
+        (1..=50)
+            .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "ping" }))
+            .collect(),
+    );
+
+    // 1. Newline-delimited framing under `max_batch_bytes = 320`: every response
+    //    frame is strictly `<= 320` bytes.
+    let mut nd_in = Vec::new();
+    for msg in [
+        &partial_prefix_batch,
+        &zero_prefix_batch,
+        &fifty_pings_batch,
+    ] {
+        writeln!(nd_in, "{msg}").unwrap();
+    }
+    let mut nd_out = Vec::new();
+    McpServeOptions::new()
+        .with_max_batch_bytes(max_batch_bytes)
+        .serve_io(&session, Cursor::new(nd_in), &mut nd_out)
+        .expect("serve_io with 320-byte batch cap");
+
+    let nd_frames: Vec<Value> = String::from_utf8(nd_out)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            assert!(
+                line.len() <= max_batch_bytes,
+                "wire line len {} > {max_batch_bytes}: {line}",
+                line.len()
+            );
+            let parsed: Value = serde_json::from_str(line).unwrap();
+            assert!(serde_json::to_vec(&parsed).unwrap().len() <= max_batch_bytes);
+            parsed
+        })
+        .collect();
+    assert_eq!(nd_frames.len(), 3);
+
+    let arr0 = nd_frames[0].as_array().expect("partial-prefix batch array");
+    assert_eq!(arr0.len(), 3);
+    assert_eq!(arr0[0]["id"], 1);
+    assert_eq!(arr0[0]["result"], json!({}));
+    assert_eq!(arr0[1]["id"], 2);
+    assert_eq!(arr0[1]["error"]["code"], -32603);
+    assert_eq!(arr0[2]["id"], "req-3");
+    assert_eq!(arr0[2]["error"]["code"], -32603);
+
+    let arr1 = nd_frames[1].as_array().expect("zero-prefix stub array");
+    assert_eq!(arr1.len(), 2);
+    assert_eq!(arr1[0]["id"], 1);
+    assert_eq!(arr1[0]["error"]["code"], -32603);
+    assert_eq!(arr1[1]["id"], 2);
+    assert_eq!(arr1[1]["error"]["code"], -32603);
+
+    assert!(
+        nd_frames[2].is_object(),
+        "50-request overflow must collapse"
+    );
+    assert_eq!(nd_frames[2]["id"], Value::Null);
+    assert_eq!(nd_frames[2]["error"]["code"], -32603);
+
+    // 2. LSP `Content-Length` framing at `MIN_BATCH_BYTES = 128` also bounds every
+    //    serialized body to `<= 128` bytes.
+    let mut cl_in = Vec::new();
+    cl_in.extend_from_slice(&encode_content_length_frame(&fifty_pings_batch));
+    cl_in.extend_from_slice(&encode_content_length_frame(&json!([])));
+    let mut cl_out = Vec::new();
+    McpServeOptions::new()
+        .with_max_batch_bytes(MIN_BATCH_BYTES)
+        .serve_io(&session, Cursor::new(cl_in), &mut cl_out)
+        .expect("serve_io Content-Length at MIN_BATCH_BYTES");
+    let cl_frames = decode_content_length_frames(&cl_out);
+    assert_eq!(cl_frames.len(), 2);
+    for frame in &cl_frames {
+        assert!(serde_json::to_vec(frame).unwrap().len() <= MIN_BATCH_BYTES);
+    }
+    assert_eq!(cl_frames[0]["error"]["code"], -32603);
+    assert_eq!(cl_frames[1]["error"]["code"], -32600);
+
+    // 3. CLI flag `--max-batch-bytes`: `< MIN_BATCH_BYTES` exits 1; `320` caps real stdio batches.
+    let bad_batch_cap = Command::new(env!("CARGO_BIN_EXE_erek"))
+        .args(["mcp", "--max-batch-bytes", "127"])
+        .output()
+        .expect("spawn `erek mcp --max-batch-bytes 127`");
+    assert_eq!(bad_batch_cap.status.code(), Some(1));
+    assert!(bad_batch_cap.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&bad_batch_cap.stderr)
+            .contains("--max-batch-bytes must be at least 128"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad_batch_cap.stderr)
+    );
+
+    let mut client = McpPipeClient::spawn(&["mcp", "--max-batch-bytes", "320"]);
+    client.send_line_raw(&partial_prefix_batch);
+    let sub_batch_resp = client.read_line_json();
+    assert!(serde_json::to_vec(&sub_batch_resp).unwrap().len() <= 320);
+    assert_eq!(sub_batch_resp.as_array().unwrap().len(), 3);
+    client.send_line_raw(&fifty_pings_batch);
+    let sub_collapsed_resp = client.read_line_json();
+    assert!(serde_json::to_vec(&sub_collapsed_resp).unwrap().len() <= 320);
+    assert_eq!(sub_collapsed_resp["error"]["code"], -32603);
+    let out = client.close_and_wait();
+    assert!(out.status.success());
+}
+
+#[test]
+fn mcp_auxiliary_name_cache_and_taint_toml_loads_enforce_session_admission() {
+    let dir = mcp_tempdir("aux-file-admission");
+    let abc_path = dir.join("tiny.abc");
+    std::fs::write(&abc_path, common::tiny_abc()).unwrap();
+
+    // Synthesize a valid ~45 KiB `nameCache.json` and a valid ~48 KiB `taint.toml`,
+    // plus a compact `< 256`-byte `small_taint.toml`.
+    let mut big_nc = String::from("{\"entry/src/main/ets/Index.ts\":{\"IdentifierCache\":{");
+    for i in 0..1200usize {
+        if i > 0 {
+            big_nc.push(',');
+        }
+        big_nc.push_str(&format!("\"obf_{i:04}\":\"restoredSymbolName_{i:04}\""));
+    }
+    big_nc.push_str("}}}");
+    assert!(big_nc.len() > 36 * 1024);
+    let big_nc_path = dir.join("big_name_cache.json");
+    std::fs::write(&big_nc_path, &big_nc).unwrap();
+
+    let mut big_toml = String::new();
+    for i in 0..1000usize {
+        big_toml.push_str(&format!(
+            "[[sources]]\nkind = \"global_load\"\nname = \"SRC_{i:04}\"\n\n"
+        ));
+    }
+    big_toml.push_str("[[sinks]]\nkind = \"call\"\nname = \"SINK_0\"\n");
+    assert!(big_toml.len() > 36 * 1024);
+    let big_toml_path = dir.join("big_taint.toml");
+    std::fs::write(&big_toml_path, &big_toml).unwrap();
+
+    let small_toml_path = dir.join("small_taint.toml");
+    std::fs::write(
+        &small_toml_path,
+        b"[[sources]]\nkind = \"global_load\"\nname = \"SRC\"\n\n[[sinks]]\nkind = \"call\"\nname = \"SINK\"\n",
+    )
+    .unwrap();
+
+    // Measure baseline resting footprint of `tiny.abc` so `tight_session` has
+    // enough budget to open `tiny.abc` (+ 12 KiB headroom) while rejecting 36+ KiB
+    // auxiliary `nameCache.json` and `taint.toml` files before unbounded reads.
+    let probe_session = Session::new();
+    let _ = probe_session
+        .open_path(&abc_path, erek::session::OpenOptions::new())
+        .expect("probe open tiny.abc");
+    let base_reserved = probe_session.status().memory.reserved_bytes;
+    drop(probe_session);
+
+    // 1. `erek_open` with `display_name_cache_path` on a 4 KiB budget rejects the
+    //    oversized `nameCache.json` cleanly with `AdmissionRejected` and 0 leaked bytes.
+    let ultra_tight =
+        Session::with_config(SessionConfig::new().with_soft_memory_budget_bytes(4 * 1024));
+    let mut open_nc_out = Vec::new();
+    let open_nc_req = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "erek_open",
+                "arguments": {
+                    "path": abc_path.to_str().unwrap(),
+                    "display_name_cache_path": big_nc_path.to_str().unwrap()
+                }
+            }
+        })
+    );
+    serve_io(
+        &ultra_tight,
+        Cursor::new(open_nc_req.into_bytes()),
+        &mut open_nc_out,
+    )
+    .unwrap();
+    let open_nc_resp: Value = serde_json::from_slice(&open_nc_out).unwrap();
+    assert_eq!(open_nc_resp["result"]["isError"], true);
+    let open_nc_diag: Diagnostic =
+        serde_json::from_value(open_nc_resp["result"]["structuredContent"].clone()).unwrap();
+    assert_eq!(open_nc_diag.code, ErrorCode::AdmissionRejected);
+    assert_eq!(ultra_tight.status().memory.reserved_bytes, 0);
+
+    // 2. Open `tiny.abc` inside `tight_session`, then verify `set_display_name_cache`,
+    //    `derive_restored_snapshot`, and `erek_taint_scan` (`config_path`) all reject
+    //    oversized auxiliary files with `AdmissionRejected` and zero reservation leak.
+    let tight_budget = base_reserved.saturating_add(12 * 1024);
+    let tight_session =
+        Session::with_config(SessionConfig::new().with_soft_memory_budget_bytes(tight_budget));
+
+    let call_one = |req: Value| -> Value {
+        let mut out = Vec::new();
+        let line = format!("{req}\n");
+        serve_io(&tight_session, Cursor::new(line.into_bytes()), &mut out).unwrap();
+        serde_json::from_slice(&out).unwrap()
+    };
+
+    let opened = call_one(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "erek_open",
+            "arguments": { "path": abc_path.to_str().unwrap() }
+        }
+    }));
+    assert_eq!(opened["result"]["isError"], false, "{opened}");
+    let snap_id = opened["result"]["structuredContent"]["snapshot"]
+        .as_u64()
+        .unwrap();
+    let snap_reserved = tight_session.status().memory.reserved_bytes;
+
+    for (req_id, tool_name, arguments) in [
+        (
+            3u64,
+            "erek_session",
+            json!({
+                "action": "set_display_name_cache",
+                "snapshot": snap_id,
+                "name_cache_path": big_nc_path.to_str().unwrap()
+            }),
+        ),
+        (
+            4,
+            "erek_session",
+            json!({
+                "action": "derive_restored_snapshot",
+                "snapshot": snap_id,
+                "name_cache_path": big_nc_path.to_str().unwrap()
+            }),
+        ),
+        (
+            5,
+            "erek_taint_scan",
+            json!({
+                "snapshot": snap_id,
+                "config_path": big_toml_path.to_str().unwrap()
+            }),
+        ),
+        (
+            6,
+            "erek_taint_scan",
+            json!({
+                "snapshot": snap_id,
+                "config_path": big_toml_path.to_str().unwrap(),
+                "preset": "ohos"
+            }),
+        ),
+    ] {
+        let resp = call_one(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": arguments
+            }
+        }));
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "req_id={req_id} ({tool_name}) expected AdmissionRejected, got: {resp}"
+        );
+        assert_eq!(
+            resp["result"]["structuredContent"]["code"], "admission_rejected",
+            "req_id={req_id}: {resp}"
+        );
+        let diag: Diagnostic =
+            serde_json::from_value(resp["result"]["structuredContent"].clone()).unwrap();
+        assert_eq!(diag.code, ErrorCode::AdmissionRejected);
+        assert_eq!(
+            tight_session.status().memory.reserved_bytes,
+            snap_reserved,
+            "req_id={req_id} must release transient reservation on rejection"
+        );
+    }
+
+    // 3. Verify compact `config_path` and inline `config_toml` + `preset` still work
+    //    identically on a standard-budget session.
+    let normal_session = Session::new();
+    let mut norm_in = Vec::new();
+    writeln!(
+        norm_in,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "erek_open",
+                "arguments": { "path": abc_path.to_str().unwrap() }
+            }
+        })
+    )
+    .unwrap();
+    let mut norm_out = Vec::new();
+    serve_io(&normal_session, Cursor::new(norm_in), &mut norm_out).unwrap();
+    let norm_open: Value = serde_json::from_slice(&norm_out).unwrap();
+    let norm_snap = norm_open["result"]["structuredContent"]["snapshot"]
+        .as_u64()
+        .unwrap();
+
+    let mut scan_in = Vec::new();
+    for req in [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "erek_taint_scan",
+                "arguments": {
+                    "snapshot": norm_snap,
+                    "config_path": small_toml_path.to_str().unwrap()
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "erek_taint_scan",
+                "arguments": {
+                    "snapshot": norm_snap,
+                    "config_toml": "[[sources]]\nkind = \"global_load\"\nname = \"INLINE_SRC\"\n",
+                    "preset": "ohos",
+                    "alias_rung": 1
+                }
+            }
+        }),
+    ] {
+        writeln!(scan_in, "{req}").unwrap();
+    }
+    let mut scan_out = Vec::new();
+    serve_io(&normal_session, Cursor::new(scan_in), &mut scan_out).unwrap();
+    for line in String::from_utf8(scan_out).unwrap().lines() {
+        let parsed: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(parsed["result"]["isError"], false, "{parsed}");
+    }
+}
+
+#[test]
+fn mcp_batch_byte_cap_never_orphans_snapshots_scans_or_jobs() {
+    let dir = mcp_tempdir("batch-zero-orphan-handles");
+    let abc_path = dir.join("tiny.abc");
+    std::fs::write(&abc_path, common::tiny_abc()).unwrap();
+    let nc_path = dir.join("nameCache.json");
+    std::fs::write(&nc_path, common::OBFUSCATED_NAME_CACHE_JSON).unwrap();
+
+    let session = Session::new();
+    let run_batch = |cap: usize, batch: Value| -> Value {
+        let mut req_buf = Vec::new();
+        writeln!(req_buf, "{batch}").unwrap();
+        let mut resp_buf = Vec::new();
+        McpServeOptions::new()
+            .with_max_batch_bytes(cap)
+            .serve_io(&session, Cursor::new(req_buf), &mut resp_buf)
+            .expect("serve_io bounded batch");
+        let text = String::from_utf8(resp_buf).unwrap();
+        let mut lines = text.lines();
+        let line = lines.next().expect("single batch reply line");
+        assert!(lines.next().is_none(), "expected single reply frame");
+        assert!(
+            line.len() <= cap,
+            "serialized frame len {} > cap {cap}: {line}",
+            line.len()
+        );
+        serde_json::from_str(line).expect("valid JSON-RPC batch response")
+    };
+
+    let open_req = |id: u64| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "erek_open",
+                "arguments": { "path": abc_path.to_str().unwrap() }
+            }
+        })
+    };
+
+    // 1. Case A: `[err_0, err_1, err_2]` (`301` bytes) exceeds `max_batch_bytes = 256`.
+    //    Zero requests execute (`live_snapshots == 0`, `reserved_bytes == 0`) and the
+    //    top-level `-32603` error object (`102 <= 256` bytes) is returned immediately.
+    let collapsed = run_batch(256, json!([open_req(1), open_req(2), open_req(3)]));
+    assert!(
+        collapsed.is_object(),
+        "expected top-level -32603 object: {collapsed}"
+    );
+    assert_eq!(collapsed["id"], Value::Null);
+    assert_eq!(collapsed["error"]["code"], -32603);
+    let st_after_collapse = session.status();
+    assert_eq!(st_after_collapse.live_snapshots, 0);
+    assert_eq!(st_after_collapse.memory.reserved_bytes, 0);
+
+    // 2. Case B (`erek_open` overflows remaining budget after an accepted prefix item):
+    //    `[err_0, err_1, err_2]` (`301 <= 350`) passes upfront check; item 0 (`ping`)
+    //    succeeds, item 1 (`erek_open`) runs and overflows `350`, automatically closes
+    //    its newly opened snapshot before substituting `err_1`, and item 2 (`erek_open`)
+    //    is short-circuited to `err_2` without executing.
+    let tight_open = run_batch(
+        350,
+        json!([
+            { "jsonrpc": "2.0", "id": 1, "method": "ping" },
+            open_req(2),
+            open_req(3)
+        ]),
+    );
+    let tight_arr = tight_open.as_array().expect("batch array");
+    assert_eq!(tight_arr.len(), 3);
+    assert_eq!(tight_arr[0]["id"], 1);
+    assert_eq!(tight_arr[0]["result"], json!({}));
+    assert_eq!(tight_arr[1]["id"], 2);
+    assert_eq!(tight_arr[1]["error"]["code"], -32603);
+    assert_eq!(tight_arr[2]["id"], 3);
+    assert_eq!(tight_arr[2]["error"]["code"], -32603);
+    let st_after_tight_open = session.status();
+    assert_eq!(st_after_tight_open.live_snapshots, 0);
+    assert_eq!(st_after_tight_open.memory.reserved_bytes, 0);
+
+    // 3. Measure one single-request `erek_open` response size, then run a 2-open batch
+    //    `[erek_open(10), erek_open(11)]` whose `max_batch_bytes` fits `[r_0, err_1]`
+    //    but NOT `[r_0, r_1]`. Item 0's snapshot is kept and returned to the client,
+    //    while item 1's overflowing snapshot is automatically closed (zero orphans)
+    //    and item 0 is NEVER rolled back!
+    let mut single_in = Vec::new();
+    writeln!(single_in, "{}", open_req(9)).unwrap();
+    let mut single_out = Vec::new();
+    serve_io(&session, Cursor::new(single_in), &mut single_out).unwrap();
+    let single_resp: Value = serde_json::from_slice(&single_out).unwrap();
+    let single_open_len = serde_json::to_vec(&single_resp).unwrap().len();
+    let probe_snap = single_resp["result"]["structuredContent"]["snapshot"]
+        .as_u64()
+        .unwrap();
+    let mut close_probe_in = Vec::new();
+    writeln!(
+        close_probe_in,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 90,
+            "method": "tools/call",
+            "params": {
+                "name": "erek_session",
+                "arguments": { "action": "close_snapshot", "snapshot": probe_snap }
+            }
+        })
+    )
+    .unwrap();
+    let mut close_probe_out = Vec::new();
+    serve_io(&session, Cursor::new(close_probe_in), &mut close_probe_out).unwrap();
+    assert_eq!(session.status().live_snapshots, 0);
+    assert_eq!(session.status().memory.reserved_bytes, 0);
+
+    // `[r_0, err_1]` needs `3 + r_0_len + 100` bytes (`id: 11` is 2 digits -> stub is 100 bytes),
+    // plus +64 bytes slack for any handle digit growth, still strictly `< 3 + 2 * single_open_len`.
+    let one_open_plus_stub_cap = 3 + single_open_len + 100 + 64;
+    assert!(one_open_plus_stub_cap < 3 + single_open_len * 2);
+    let partial_open = run_batch(one_open_plus_stub_cap, json!([open_req(10), open_req(11)]));
+    let partial_arr = partial_open.as_array().expect("2-item batch array");
+    assert_eq!(partial_arr.len(), 2);
+    let kept_snap = partial_arr[0]["result"]["structuredContent"]["snapshot"]
+        .as_u64()
+        .expect("item 0 erek_open must succeed and never roll back");
+    assert_eq!(partial_arr[1]["id"], 11);
+    assert_eq!(partial_arr[1]["error"]["code"], -32603);
+
+    let st_with_kept = session.status();
+    assert_eq!(
+        st_with_kept.live_snapshots, 1,
+        "only item 0's returned snapshot may remain open"
+    );
+    let baseline_reserved = st_with_kept.memory.reserved_bytes;
+    assert!(baseline_reserved > 0);
+
+    // 4. Overflowing `erek_taint_scan` (sync `ScanId` & async `JobId`) and
+    //    `erek_session` (`derive_restored_snapshot` `SnapshotId`) under a tight
+    //    `256`-byte batch cap (`[err_0] = 101 <= 256`) also clean up their newly
+    //    minted handles automatically without leaking scans, jobs, snapshots, or RAM.
+    for mutating_req in [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "erek_taint_scan",
+                "arguments": {
+                    "snapshot": kept_snap,
+                    "preset": "ohos",
+                    "alias_rung": 1,
+                    "async_job": false
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "erek_taint_scan",
+                "arguments": {
+                    "snapshot": kept_snap,
+                    "preset": "ohos",
+                    "alias_rung": 1,
+                    "async_job": true
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "tools/call",
+            "params": {
+                "name": "erek_session",
+                "arguments": {
+                    "action": "derive_restored_snapshot",
+                    "snapshot": kept_snap,
+                    "name_cache_path": nc_path.to_str().unwrap()
+                }
+            }
+        }),
+    ] {
+        let expected_id = mutating_req["id"].clone();
+        let out = run_batch(256, json!([mutating_req]));
+        let arr = out.as_array().expect("1-item stubbed batch array");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["id"], expected_id);
+        assert_eq!(arr[0]["error"]["code"], -32603);
+
+        let st = session.status();
+        assert_eq!(st.live_snapshots, 1);
+        assert_eq!(st.live_scans, 0);
+        assert_eq!(st.running_jobs, 0);
+        assert_eq!(st.total_jobs, 0);
+        assert_eq!(st.memory.reserved_bytes, baseline_reserved);
+    }
+
+    // Closing `kept_snap` returns the session to 0 snapshots and 0 reserved bytes.
+    let mut final_close_in = Vec::new();
+    writeln!(
+        final_close_in,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "erek_session",
+                "arguments": { "action": "close_snapshot", "snapshot": kept_snap }
+            }
+        })
+    )
+    .unwrap();
+    let mut final_close_out = Vec::new();
+    serve_io(&session, Cursor::new(final_close_in), &mut final_close_out).unwrap();
+    let st_final = session.status();
+    assert_eq!(st_final.live_snapshots, 0);
+    assert_eq!(st_final.live_scans, 0);
+    assert_eq!(st_final.total_jobs, 0);
+    assert_eq!(st_final.memory.reserved_bytes, 0);
+}
+
+#[test]
+fn mcp_batch_async_taint_overflow_evicts_produced_scan_when_max_retained_terminal_jobs_is_zero() {
+    let dir = mcp_tempdir("batch-zero-retained-jobs-async-rollback");
+    let abc_path = dir.join("tiny.abc");
+    std::fs::write(&abc_path, common::tiny_abc()).unwrap();
+
+    let session = Session::with_config(SessionConfig::new().with_max_retained_terminal_jobs(0));
+
+    let mut open_in = Vec::new();
+    writeln!(
+        open_in,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "erek_open",
+                "arguments": { "path": abc_path.to_str().unwrap() }
+            }
+        })
+    )
+    .unwrap();
+    let mut open_out = Vec::new();
+    McpServeOptions::new()
+        .serve_io(&session, Cursor::new(open_in), &mut open_out)
+        .unwrap();
+    let open_resp: Value = serde_json::from_slice(&open_out).unwrap();
+    assert_eq!(open_resp["result"]["isError"], false, "{open_resp}");
+    let snap_id = open_resp["result"]["structuredContent"]["snapshot"]
+        .as_u64()
+        .expect("opened snapshot id");
+
+    let baseline = session.status();
+    assert_eq!(baseline.live_snapshots, 1);
+    assert_eq!(baseline.live_scans, 0);
+    assert_eq!(baseline.total_jobs, 0);
+    let baseline_reserved = baseline.memory.reserved_bytes;
+    assert!(baseline_reserved > 0);
+
+    // Run repeated tight-budget batches (`max_batch_bytes = 320`: fits `[ping_ok, err_1]`,
+    // whereas `erek_taint_scan` with `"async_job": true` overflows slot 1 and returns `-32603`)
+    // under `max_retained_terminal_jobs == 0`. Whether the background taint thread is still
+    // running at rollback time or has already completed and been pruned from `reg.jobs`,
+    // `Session::abort_and_evict_job` must evict any `ScanRecord` carrying `origin_job == Some(job)`.
+    let rounds = 16u64;
+    for round in 0..rounds {
+        let ping_id = 100 + round * 2;
+        let scan_req_id = 101 + round * 2;
+        let batch = json!([
+            {
+                "jsonrpc": "2.0",
+                "id": ping_id,
+                "method": "ping"
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": scan_req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "erek_taint_scan",
+                    "arguments": {
+                        "snapshot": snap_id,
+                        "preset": "ohos",
+                        "alias_rung": 1,
+                        "async_job": true
+                    }
+                }
+            }
+        ]);
+
+        let mut req_buf = Vec::new();
+        writeln!(req_buf, "{batch}").unwrap();
+        let mut resp_buf = Vec::new();
+        McpServeOptions::new()
+            .with_max_batch_bytes(320)
+            .serve_io(&session, Cursor::new(req_buf), &mut resp_buf)
+            .expect("serve_io with max_batch_bytes = 320");
+        let line = String::from_utf8(resp_buf).unwrap();
+        let trimmed = line.trim_end_matches('\n');
+        assert!(
+            trimmed.len() <= 320,
+            "batch frame {} exceeded 320 bytes: {trimmed}",
+            trimmed.len()
+        );
+        let arr: Vec<Value> = serde_json::from_str(trimmed).unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], ping_id);
+        assert_eq!(arr[0]["result"], json!({}));
+        assert_eq!(arr[1]["id"], scan_req_id);
+        assert_eq!(arr[1]["error"]["code"], -32603);
+        assert_eq!(
+            arr[1]["error"]["message"],
+            "Batch response exceeds max_batch_bytes"
+        );
+
+        let st = session.status();
+        assert_eq!(st.live_snapshots, 1);
+        assert_eq!(
+            st.live_scans, 0,
+            "round {round}: overflowing async taint scan leaked a ScanRecord at max_retained_terminal_jobs == 0"
+        );
+        assert_eq!(st.running_jobs, 0);
+        assert_eq!(st.total_jobs, 0);
+        assert_eq!(
+            st.memory.reserved_bytes, baseline_reserved,
+            "round {round}: reserved_bytes must return to pre-batch snapshot baseline"
+        );
+    }
+
+    // Verify that `rounds` background jobs were genuinely minted and rolled back
+    // (not rejected at argument parsing) by checking the next monotonic low-32 job counter.
+    let probe_cfg = erek::taint::TaintConfig {
+        alias_rung: 0,
+        ..Default::default()
+    };
+    let probe_job = session
+        .start_taint_job(erek::session::TaintScanRequest::new(
+            erek::session::SnapshotId::from_raw(std::num::NonZeroU64::new(snap_id).unwrap()),
+            probe_cfg,
+        ))
+        .expect("probe start_taint_job");
+    assert_eq!(
+        probe_job.raw().get() & 0xffff_ffff,
+        rounds + 1,
+        "all {rounds} batch async jobs must have been minted and rolled back"
+    );
+    session.abort_and_evict_job(probe_job);
+    let after_probe = session.status();
+    assert_eq!(after_probe.live_scans, 0);
+    assert_eq!(after_probe.total_jobs, 0);
+    assert_eq!(after_probe.memory.reserved_bytes, baseline_reserved);
 }

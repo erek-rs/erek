@@ -409,7 +409,7 @@ pub fn builder_hook(module: &Module, chains: &UseDefChains, alloc: ValueId) -> V
 
 /// Run Stage A over one function.
 pub fn recover_func(module: &Module, func: FuncId) -> RecoveredFunc {
-    Recover::new_ex(module, func, None, None, None, false)
+    Recover::new_ex(module, func, None, None, None, None, false)
         .run_with_provenance()
         .0
 }
@@ -421,19 +421,19 @@ pub fn recover_func_with_index(
     func: FuncId,
     index: &DecompileIndex,
 ) -> RecoveredFunc {
-    Recover::new_ex(module, func, Some(index), None, None, false)
+    Recover::new_ex(module, func, Some(index), None, None, None, false)
         .run_with_provenance()
         .0
 }
 
-/// Internal Stage-A entrypoint supporting zero-mutation [`erek_ir::SymbolOverlay`],
-/// explicit split-mode selection, and opt-in [`crate::anchor::FuncProvenance`]
-/// capture (`#148`).
-pub(crate) fn recover_func_ex(
+/// Internal Stage-A entrypoint sharing a precomputed [`crate::static_folds::StaticNameTable`]
+/// across all functions in a `Dialect::StaticArkTS` compilation unit (`W4-B1`, `W4-B2`).
+pub(crate) fn recover_func_ex_with_static_names(
     module: &Module,
     func: FuncId,
     index: Option<&DecompileIndex>,
     overlay: Option<&erek_ir::SymbolOverlay>,
+    static_names: Option<&crate::static_folds::StaticNameTable>,
     split_mode_override: Option<bool>,
     capture_anchors: bool,
 ) -> (RecoveredFunc, Option<Box<crate::anchor::FuncProvenance>>) {
@@ -442,6 +442,7 @@ pub(crate) fn recover_func_ex(
         func,
         index,
         overlay,
+        static_names,
         split_mode_override,
         capture_anchors,
     )
@@ -1038,6 +1039,10 @@ pub(super) struct Recover<'m> {
     pub(super) owned_descendant_globals: BTreeSet<String>,
     /// Fallback static closure-class registry when no [`DecompileIndex`] was supplied.
     pub(super) owned_static_lambdas: Option<crate::static_folds::StaticLambdaRegistry>,
+    /// Shared compilation-unit static identifier table (`W4-B1`, `W4-B2`).
+    pub(super) static_names: Option<&'m crate::static_folds::StaticNameTable>,
+    /// Fallback static identifier table built for standalone Stage-A calls with an active overlay.
+    pub(super) owned_static_names: Option<crate::static_folds::StaticNameTable>,
     /// Lazily-cached `ConstMethodRefCache` when no [`DecompileIndex`] was supplied.
     pub(super) local_method_refs: std::cell::OnceCell<crate::consts::ConstMethodRefCache>,
     /// Same-block `NewObject` instruction → paired `<ctor>` `CallStatic` instruction (`#68`).
@@ -1062,11 +1067,18 @@ pub(super) struct Recover<'m> {
 }
 
 impl<'m> Recover<'m> {
+    /// Construct Stage-A recovery state for `func`.
+    ///
+    /// Note: standalone single-call entrypoints and tests (`recover_func`) may
+    /// omit `static_names` (`None`), whereas all batch, module, and
+    /// `--split-modules` callers pass a prebuilt `&StaticNameTable` to preserve
+    /// linear module scaling.
     fn new_ex(
         module: &'m Module,
         func: FuncId,
         index: Option<&'m DecompileIndex>,
         overlay: Option<&'m erek_ir::SymbolOverlay>,
+        static_names: Option<&'m crate::static_folds::StaticNameTable>,
         split_mode_override: Option<bool>,
         capture_anchors: bool,
     ) -> Self {
@@ -1097,6 +1109,25 @@ impl<'m> Recover<'m> {
             .func(func)
             .is_some_and(|fd| module.func_dialect(fd) == erek_ir::Dialect::StaticArkTS);
         let active_overlay = crate::names::active_symbol_overlay(overlay);
+        let owned_static_lambdas = (index.is_none() && is_static_dialect)
+            .then(|| crate::static_folds::StaticLambdaRegistry::build(module));
+        // Single-call tests omitting `static_names` synthesize an on-demand
+        // `PerClass` table when an active `SymbolOverlay` is supplied; all
+        // batch/module/split callers pass a prebuilt `Some(&StaticNameTable)`.
+        let owned_static_names =
+            (static_names.is_none() && is_static_dialect && active_overlay.is_some()).then(|| {
+                let lambdas_ref = index
+                    .map(|idx| &idx.static_lambdas)
+                    .or(owned_static_lambdas.as_ref());
+                crate::static_folds::StaticNameTable::build(
+                    module,
+                    lambdas_ref,
+                    active_overlay,
+                    None,
+                    false,
+                    crate::static_folds::StaticGlobalGrouping::PerClass,
+                )
+            });
         let mut r = Recover {
             hidden_params: 0,
             module,
@@ -1121,8 +1152,9 @@ impl<'m> Recover<'m> {
             class_fold: None,
             owned_slot_names: BTreeMap::new(),
             owned_descendant_globals: BTreeSet::new(),
-            owned_static_lambdas: (index.is_none() && is_static_dialect)
-                .then(|| crate::static_folds::StaticLambdaRegistry::build(module)),
+            owned_static_lambdas,
+            static_names,
+            owned_static_names,
             local_method_refs: std::cell::OnceCell::new(),
             paired_new_objects: HashMap::new(),
             paired_ctor_calls: HashMap::new(),
@@ -1256,10 +1288,25 @@ impl<'m> Recover<'m> {
         let raw_name = sym_str(self.module, f.name);
         let name = if matches!(raw_name.as_str(), "func_main_0" | "<ctor>" | "<cctor>")
             || f.role.is_module_init()
+            || f.role == erek_ir::FuncRole::ClassStaticInit
+            || f.kind == FunctionKind::Constructor
         {
             raw_name
+        } else if self.is_static_dialect
+            && let Some(legal_name) = self
+                .active_static_names()
+                .and_then(|t| t.func_ident(self.func))
+        {
+            legal_name.to_string()
+        } else if let Some(ov_name) = crate::names::overlay_func_leaf_name(self.overlay, self.func)
+        {
+            if ov_name == "constructor" {
+                "constructor_".to_string()
+            } else {
+                ov_name
+            }
         } else {
-            crate::names::overlay_func_leaf_name(self.overlay, self.func).unwrap_or(raw_name)
+            raw_name
         };
         // Bug A: the body evidence wins over the metadata gap (3.2-era
         // files do not tag async functions) — see [`effective_kind`].
@@ -1271,6 +1318,12 @@ impl<'m> Recover<'m> {
 
         self.reserve_module_slot_names();
         self.collect_referenced_bare_names();
+        if self.is_static_dialect {
+            let static_bare: Vec<String> = self.referenced_bare_names.iter().cloned().collect();
+            for n in &static_bare {
+                self.legal.reserve(n);
+            }
+        }
         self.mint_params();
         self.mint_catch_names();
         self.reserve_names();
@@ -1374,6 +1427,15 @@ impl<'m> Recover<'m> {
             let this_idx = (n >= slots.implicit_count())
                 .then(|| slots.this_index())
                 .flatten();
+            let is_glob_ext_accessor = self.is_static_dialect
+                && is_static_method
+                && hidden == 0
+                && crate::static_folds::is_static_global_class(self.module, f.class_id)
+                && match crate::static_folds::StaticMethodRole::classify(self.module, f, true) {
+                    crate::static_folds::StaticMethodRole::Getter { .. } => n == 1,
+                    crate::static_folds::StaticMethodRole::Setter { .. } => n == 2,
+                    _ => false,
+                };
             for i in 0..n {
                 if i < hidden {
                     let name = if this_idx == Some(i) {
@@ -1389,6 +1451,15 @@ impl<'m> Recover<'m> {
                 } else {
                     debug_param_names.get(i - hidden).cloned()
                 };
+                if self.is_static_dialect
+                    && is_static_method
+                    && hidden == 0
+                    && i == 0
+                    && (raw.as_deref() == Some("this") || is_glob_ext_accessor)
+                {
+                    self.param_names.push("this".to_string());
+                    continue;
+                }
                 let name = match raw {
                     Some(explicit) => self.legal.mint(&explicit),
                     None => {
@@ -1613,6 +1684,10 @@ impl<'m> Recover<'m> {
         if let Some(self_ident) = self.resolvable_funcobj_ident() {
             self.referenced_bare_names.insert(self_ident);
         }
+        if self.is_static_dialect {
+            self.collect_static_referenced_bare_names();
+            return;
+        }
         for &b in &f.blocks {
             let Some(block) = self.module.block(b) else {
                 continue;
@@ -1655,53 +1730,6 @@ impl<'m> Recover<'m> {
                     Op::EtsIsTrue { .. } => {
                         self.referenced_bare_names.insert("Boolean".to_string());
                     }
-                    Op::LoadType { class }
-                    | Op::NewObject { class }
-                    | Op::CheckCast { target: class, .. }
-                    | Op::StaticInstanceOf { target: class, .. } => {
-                        let ty_name =
-                            crate::static_folds::format_static_class_ty(self.module, *class);
-                        if is_legal_ident(&ty_name) {
-                            self.referenced_bare_names.insert(ty_name);
-                        }
-                    }
-                    Op::LoadStaticField { class, field }
-                    | Op::StoreStaticField { class, field, .. } => {
-                        if crate::static_folds::is_static_global_class(self.module, *class) {
-                            let raw = crate::static_folds::static_field_raw_name(
-                                self.module,
-                                *class,
-                                *field,
-                            );
-                            self.referenced_bare_names
-                                .insert(crate::static_folds::sanitize_static_field_name(&raw));
-                        } else {
-                            let cname =
-                                crate::static_folds::format_static_class_ty(self.module, *class);
-                            if is_legal_ident(&cname) {
-                                self.referenced_bare_names.insert(cname);
-                            }
-                        }
-                    }
-                    Op::CallStatic { callee, .. } => {
-                        if let Some(cfd) = self.module.func(*callee) {
-                            if crate::static_folds::is_static_global_class(
-                                self.module,
-                                cfd.class_id,
-                            ) {
-                                let mname = sym_str(self.module, cfd.name);
-                                self.referenced_bare_names.insert(sanitize(&mname));
-                            } else if cfd.modifiers.contains(erek_ir::Modifiers::STATIC) {
-                                let cname = crate::static_folds::format_static_class_ty(
-                                    self.module,
-                                    cfd.class_id,
-                                );
-                                if is_legal_ident(&cname) {
-                                    self.referenced_bare_names.insert(cname);
-                                }
-                            }
-                        }
-                    }
                     _ => {}
                 }
             }
@@ -1718,6 +1746,142 @@ impl<'m> Recover<'m> {
         }
     }
 
+    fn collect_static_referenced_bare_names(&mut self) {
+        let mut work = vec![self.func];
+        let mut seen: HashSet<FuncId> = HashSet::from([self.func]);
+        while let Some(cur_fid) = work.pop() {
+            let Some(cur_fd) = self.module.func(cur_fid) else {
+                continue;
+            };
+            for tr in &cur_fd.try_regions {
+                for c in &tr.catches {
+                    if let Some(tcid) = c.type_class {
+                        let ty_s = self.static_class_ty(tcid);
+                        insert_referenced_static_type_idents(
+                            &ty_s,
+                            &mut self.referenced_bare_names,
+                        );
+                    }
+                }
+            }
+            for &b in &cur_fd.blocks {
+                let Some(block) = self.module.block(b) else {
+                    continue;
+                };
+                for &iid in &block.insts {
+                    let Some(inst) = self.module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::EtsIsTrue { .. } => {
+                            self.referenced_bare_names.insert("Boolean".to_string());
+                        }
+                        Op::NewObject { class } => {
+                            if let Some(plan) =
+                                self.static_lambdas().and_then(|r| r.plan_of(*class))
+                                && self
+                                    .static_lambdas()
+                                    .is_some_and(|r| r.suppressed_classes.contains(class))
+                            {
+                                if seen.insert(plan.body_func) {
+                                    work.push(plan.body_func);
+                                }
+                            } else {
+                                let ty_name = self.static_class_ty(*class);
+                                insert_referenced_static_type_idents(
+                                    &ty_name,
+                                    &mut self.referenced_bare_names,
+                                );
+                            }
+                        }
+                        Op::LoadType { class }
+                        | Op::CheckCast { target: class, .. }
+                        | Op::StaticInstanceOf { target: class, .. } => {
+                            if !self
+                                .static_lambdas()
+                                .is_some_and(|r| r.suppressed_classes.contains(class))
+                            {
+                                let ty_name = self.static_class_ty(*class);
+                                insert_referenced_static_type_idents(
+                                    &ty_name,
+                                    &mut self.referenced_bare_names,
+                                );
+                            }
+                        }
+                        Op::NewArray { array_class, .. } => {
+                            let (elem_ty, _) = self.static_array_ty(*array_class);
+                            insert_referenced_static_type_idents(
+                                &elem_ty,
+                                &mut self.referenced_bare_names,
+                            );
+                        }
+                        Op::LoadStaticField { class, field }
+                        | Op::StoreStaticField { class, field, .. } => {
+                            if crate::static_folds::is_static_global_class(self.module, *class) {
+                                let fname = self.static_field_ident(*class, *field);
+                                self.referenced_bare_names.insert(fname);
+                            } else {
+                                let cname = self.static_class_ty(*class);
+                                let owner = cname.split('<').next().unwrap_or(&cname);
+                                if is_legal_ident(owner) {
+                                    self.referenced_bare_names.insert(owner.to_string());
+                                }
+                            }
+                        }
+                        Op::CallStatic { callee, .. } => {
+                            if self
+                                .static_lambdas()
+                                .is_some_and(|r| r.suppressed_helpers.contains(callee))
+                            {
+                                continue;
+                            }
+                            if let Some(cfd) = self.module.func(*callee)
+                                && !self
+                                    .static_lambdas()
+                                    .is_some_and(|r| r.suppressed_classes.contains(&cfd.class_id))
+                            {
+                                if crate::static_folds::is_static_global_class(
+                                    self.module,
+                                    cfd.class_id,
+                                ) {
+                                    let role = crate::static_folds::StaticMethodRole::classify(
+                                        self.module,
+                                        cfd,
+                                        true,
+                                    );
+                                    if !matches!(
+                                        role,
+                                        crate::static_folds::StaticMethodRole::StaticInit
+                                            | crate::static_folds::StaticMethodRole::Constructor
+                                    ) {
+                                        let fn_ident = self.static_func_ident(*callee);
+                                        self.referenced_bare_names.insert(fn_ident);
+                                    }
+                                } else if cfd.modifiers.contains(erek_ir::Modifiers::STATIC) {
+                                    let owner_desc = self
+                                        .module
+                                        .class(cfd.class_id)
+                                        .map(|c| sym_str(self.module, c.descriptor))
+                                        .unwrap_or_default();
+                                    let owner = ops::static_call_owner_name_with_table(
+                                        self.module,
+                                        self.active_static_names(),
+                                        cfd.class_id,
+                                        &owner_desc,
+                                    );
+                                    if is_legal_ident(&owner) {
+                                        self.referenced_bare_names.insert(owner);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     /// Reserve every name that can appear as a bare identifier in an
     /// expression (globals, resolved lexvars, module slots) so a
     /// later-minted temporary can never shadow one (`const foo = foo`
@@ -1726,6 +1890,9 @@ impl<'m> Recover<'m> {
     /// residual flat-namespace collision between a lexvar and a param is
     /// d-P3 scope reconstruction's problem — documented).
     fn reserve_names(&mut self) {
+        if self.is_static_dialect {
+            return;
+        }
         let Some(f) = self.module.func(self.func) else {
             return;
         };
@@ -1772,53 +1939,6 @@ impl<'m> Recover<'m> {
                     }
                     Op::EtsIsTrue { .. } => {
                         self.legal.reserve("Boolean");
-                    }
-                    Op::LoadType { class }
-                    | Op::NewObject { class }
-                    | Op::CheckCast { target: class, .. }
-                    | Op::StaticInstanceOf { target: class, .. } => {
-                        let ty_name =
-                            crate::static_folds::format_static_class_ty(self.module, *class);
-                        if is_legal_ident(&ty_name) {
-                            self.legal.reserve(&ty_name);
-                        }
-                    }
-                    Op::LoadStaticField { class, field }
-                    | Op::StoreStaticField { class, field, .. } => {
-                        if crate::static_folds::is_static_global_class(self.module, *class) {
-                            let raw = crate::static_folds::static_field_raw_name(
-                                self.module,
-                                *class,
-                                *field,
-                            );
-                            self.legal
-                                .reserve(&crate::static_folds::sanitize_static_field_name(&raw));
-                        } else {
-                            let cname =
-                                crate::static_folds::format_static_class_ty(self.module, *class);
-                            if is_legal_ident(&cname) {
-                                self.legal.reserve(&cname);
-                            }
-                        }
-                    }
-                    Op::CallStatic { callee, .. } => {
-                        if let Some(cfd) = self.module.func(*callee) {
-                            if crate::static_folds::is_static_global_class(
-                                self.module,
-                                cfd.class_id,
-                            ) {
-                                let mname = sym_str(self.module, cfd.name);
-                                self.legal.reserve(&sanitize(&mname));
-                            } else if cfd.modifiers.contains(erek_ir::Modifiers::STATIC) {
-                                let cname = crate::static_folds::format_static_class_ty(
-                                    self.module,
-                                    cfd.class_id,
-                                );
-                                if is_legal_ident(&cname) {
-                                    self.legal.reserve(&cname);
-                                }
-                            }
-                        }
                     }
                     _ => {}
                 }
@@ -2510,6 +2630,31 @@ impl<'m> Recover<'m> {
                     break;
                 }
             }
+        }
+    }
+}
+
+fn insert_referenced_static_type_idents(formatted_ty: &str, out: &mut HashSet<String>) {
+    const BUILTIN_LOWER_KEYWORDS: &[&str] = &[
+        "boolean",
+        "byte",
+        "short",
+        "char",
+        "int",
+        "long",
+        "float",
+        "double",
+        "string",
+        "bigint",
+        "void",
+        "null",
+        "undefined",
+        "never",
+        "Any",
+    ];
+    for tok in formatted_ty.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$') {
+        if !tok.is_empty() && !BUILTIN_LOWER_KEYWORDS.contains(&tok) && is_legal_ident(tok) {
+            out.insert(tok.to_string());
         }
     }
 }

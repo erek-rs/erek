@@ -119,8 +119,10 @@ pub struct SnapshotSummary {
     pub display_overlay_epoch: u64,
     /// Whether an active non-empty display `NameCache` is attached.
     pub has_display_overlay: bool,
-    /// Sum of per-module retained heap bytes (shared modules counted per module,
-    /// see [`SessionStatus::memory`] for deduplicated process-wide reservation).
+    /// Logical sum of per-module and display-overlay heap bytes for this
+    /// snapshot view (`Arc`-shared modules or `NameCache` tables attached to
+    /// multiple snapshots are reported in each snapshot's logical summary;
+    /// consult [`SessionStatus::memory`] for deduplicated physical reservation).
     pub approx_heap_bytes: u64,
     /// Ordered module summaries in deterministic archive order.
     pub modules: Vec<ModuleSummary>,
@@ -982,7 +984,7 @@ pub(crate) fn build_snapshot_summary(
         source_name: snap.source_name.clone(),
         semantic_restored: snap.semantic_restored,
         display_overlay_epoch: overlay.epoch,
-        has_display_overlay: overlay.name_cache.is_some(),
+        has_display_overlay: overlay.retained_nc.is_some(),
         approx_heap_bytes: snap
             .approx_heap_bytes()
             .saturating_add(overlay.approx_bytes),

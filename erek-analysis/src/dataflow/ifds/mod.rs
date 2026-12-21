@@ -845,9 +845,23 @@ impl<D: Clone> Clone for IfdsResult<D> {
 
 impl<D> IfdsResult<D> {
     #[inline]
+    fn try_ensure_node_csr(&self) -> Result<&NodeCsr, ExecutionError> {
+        if let Some(nc) = self.node_csr.get() {
+            return Ok(nc);
+        }
+        let nc = NodeCsr::try_build(&self.node_facts)?;
+        let _ = self.node_csr.set(nc);
+        match self.node_csr.get() {
+            Some(nc) => Ok(nc),
+            None => unreachable!("OnceLock was just initialized"),
+        }
+    }
+
+    #[inline]
     fn ensure_node_csr(&self) -> &NodeCsr {
-        self.node_csr
-            .get_or_init(|| NodeCsr::build(&self.node_facts))
+        self.try_ensure_node_csr().unwrap_or_else(|e| {
+            panic!("IfdsResult NodeCsr exceeded resource limit (use try_has_any_fact_at): {e}")
+        })
     }
 
     #[inline(always)]
@@ -948,23 +962,79 @@ impl<D> IfdsResult<D> {
         Ok(())
     }
 
+    fn try_ensure_ordered_edges(&self) -> Result<&[RawPathEdge], ExecutionError> {
+        if let Some(edges) = self.ordered_edges.get() {
+            if edges.len() > u32::MAX as usize {
+                return Err(ExecutionError::ResourceLimit {
+                    stage: "ifds",
+                    detail: format!(
+                        "raw path edge count ({}) exceeds u32::MAX ({})",
+                        edges.len(),
+                        u32::MAX
+                    ),
+                });
+            }
+            return Ok(edges);
+        }
+        if self.total_path_edges > u32::MAX as usize {
+            return Err(ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!(
+                    "raw path edge count ({}) exceeds u32::MAX ({})",
+                    self.total_path_edges,
+                    u32::MAX
+                ),
+            });
+        }
+        let mut edges = Vec::new();
+        edges
+            .try_reserve(self.total_path_edges)
+            .map_err(|err| ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!(
+                    "failed to reserve {} raw path edges: {err}",
+                    self.total_path_edges
+                ),
+            })?;
+        self.try_populate_ordered_edges(&mut edges)?;
+        if edges.len() > u32::MAX as usize {
+            return Err(ExecutionError::ResourceLimit {
+                stage: "ifds",
+                detail: format!(
+                    "materialized raw path edge count ({}) exceeds u32::MAX ({})",
+                    edges.len(),
+                    u32::MAX
+                ),
+            });
+        }
+        let _ = self.ordered_edges.set(edges);
+        match self.ordered_edges.get() {
+            Some(slice) => Ok(slice),
+            None => unreachable!("OnceLock was just initialized"),
+        }
+    }
+
     #[inline]
     fn ensure_ordered_edges(&self) -> &[RawPathEdge] {
-        self.ordered_edges.get_or_init(|| {
-            let mut edges = Vec::with_capacity(self.total_path_edges);
-            if let Err(err) = self.try_populate_ordered_edges(&mut edges) {
-                panic!(
-                    "IfdsResult::raw_path_edges exceeded internal resource limit (use try_raw_path_edges to handle): {err}"
-                );
-            }
-            edges
+        self.try_ensure_ordered_edges().unwrap_or_else(|err| {
+            panic!(
+                "IfdsResult::raw_path_edges exceeded internal resource limit (use try_raw_path_edges to handle): {err}"
+            )
         })
     }
 
     #[inline]
-    fn ensure_csr(&self) -> &EdgeCsr {
-        self.csr
-            .get_or_init(|| EdgeCsr::build(self.ensure_ordered_edges()))
+    fn try_ensure_csr(&self) -> Result<&EdgeCsr, ExecutionError> {
+        if let Some(csr) = self.csr.get() {
+            return Ok(csr);
+        }
+        let ordered_edges = self.try_ensure_ordered_edges()?;
+        let csr = EdgeCsr::try_build(ordered_edges)?;
+        let _ = self.csr.set(csr);
+        match self.csr.get() {
+            Some(csr) => Ok(csr),
+            None => unreachable!("OnceLock was just initialized"),
+        }
     }
 
     /// Look up the first-publication [`GlobalOrigin`] provenance of an interned
@@ -1017,6 +1087,12 @@ impl<D> IfdsResult<D> {
     /// Whether `(source_fact_id, node, target_fact_id)` was reached during
     /// tabulation, queried in `O(log K)` over factored anchor bitsets without
     /// materializing `raw_path_edges` (`#99`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if building the lazy target-node CSR index exceeds
+    /// [`ExecutionError::ResourceLimit`]. Resource-bounded callers can
+    /// pre-check via [`Self::try_has_any_fact_at`].
     #[must_use]
     pub fn has_anchor_at(&self, node: InstId, target_fact_id: u32, source_fact_id: u32) -> bool {
         if (source_fact_id as usize) >= self.facts.len() {
@@ -1046,6 +1122,12 @@ impl<D> IfdsResult<D> {
     /// Visit every `source_fact_id` (`d1` anchor) reaching `(node, target_fact_id)`
     /// in `O(log K + A)` deterministic ascending anchor order without materializing
     /// `raw_path_edges` (`#99`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if building the lazy target-node CSR index exceeds
+    /// [`ExecutionError::ResourceLimit`]. Fallible or cancellable callers
+    /// should use [`Self::try_for_each_anchor_at`].
     pub fn for_each_anchor_at(&self, node: InstId, target_fact_id: u32, mut f: impl FnMut(u32)) {
         let sidxs = self.ensure_node_csr().sorted_indices_at(node);
         if sidxs.is_empty() {
@@ -1064,9 +1146,64 @@ impl<D> IfdsResult<D> {
         }
     }
 
+    /// Fallibly visit every `source_fact_id` (`d1` anchor) reaching
+    /// `(node, target_fact_id)` in `O(log K + A)` deterministic ascending
+    /// anchor order (`N20`, `#99`) without materializing `raw_path_edges`,
+    /// polling `cancel` cooperatively and short-circuiting immediately when `f`
+    /// returns `Err(...)`.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`ExecutionError::Cancelled`] if `cancel` is triggered before
+    ///   or during enumeration.
+    /// - Returns [`ExecutionError::ResourceLimit`] (`stage: "ifds"`) if
+    ///   building the lazy target-node CSR index exceeds `u32` index bounds or
+    ///   memory reservation limits, leaving the lazy CSR cache uninitialized.
+    /// - Propagates any [`ExecutionError`] returned by `f` immediately,
+    ///   short-circuiting the remainder of the scan.
+    pub fn try_for_each_anchor_at(
+        &self,
+        node: InstId,
+        target_fact_id: u32,
+        cancel: Option<&CancelToken>,
+        mut f: impl FnMut(u32) -> Result<(), ExecutionError>,
+    ) -> Result<(), ExecutionError> {
+        check_cancel(cancel)?;
+        let node_csr = self.try_ensure_node_csr()?;
+        check_cancel(cancel)?;
+        let sidxs = node_csr.sorted_indices_at(node);
+        if sidxs.is_empty() {
+            return Ok(());
+        }
+        let pos = sidxs.partition_point(|&ni| self.node_facts[ni as usize].1 < target_fact_id);
+        for (row_step, &ni) in sidxs[pos..].iter().enumerate() {
+            if (row_step & 1023) == 0 {
+                check_cancel(cancel)?;
+            }
+            let idx = ni as usize;
+            if self.node_facts[idx].1 != target_fact_id {
+                break;
+            }
+            let func = Self::raw_func_opt(self.node_funcs[idx]);
+            for (bit_step, aid) in self.node_anchors[idx].iter().enumerate() {
+                if (bit_step & 1023) == 0 {
+                    check_cancel(cancel)?;
+                }
+                f(self.anchors.fact_of(func, aid))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether at least one reached fact at `node` carries `source_fact_id` as a
     /// `d1` procedure-entry anchor, checked in a single pass with one `O(1)` local
     /// anchor lookup (`#99`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if building the lazy target-node CSR index exceeds
+    /// [`ExecutionError::ResourceLimit`]. Fallible or cancellable callers
+    /// should use [`Self::try_has_any_fact_with_anchor_at`].
     #[must_use]
     pub fn has_any_fact_with_anchor_at(&self, node: InstId, source_fact_id: u32) -> bool {
         if (source_fact_id as usize) >= self.facts.len() {
@@ -1085,8 +1222,60 @@ impl<D> IfdsResult<D> {
             .any(|&ni| self.node_anchors[ni as usize].contains(aid))
     }
 
+    /// Fallibly check whether at least one reached fact at `node` carries
+    /// `source_fact_id` as a `d1` procedure-entry anchor (`#99`), polling
+    /// `cancel` cooperatively on entry and every `1,024` scanned rows at `node`
+    /// (including non-matching rows) and returning `Ok(true)` immediately on
+    /// the first matching row.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`ExecutionError::Cancelled`] if `cancel` is triggered before
+    ///   or during the scan (including across runs of non-matching rows at
+    ///   `node`).
+    /// - Returns [`ExecutionError::ResourceLimit`] (`stage: "ifds"`) if
+    ///   building the lazy target-node CSR index exceeds `u32` index bounds or
+    ///   memory reservation limits, leaving the lazy CSR cache uninitialized.
+    pub fn try_has_any_fact_with_anchor_at(
+        &self,
+        node: InstId,
+        source_fact_id: u32,
+        cancel: Option<&CancelToken>,
+    ) -> Result<bool, ExecutionError> {
+        check_cancel(cancel)?;
+        let node_csr = self.try_ensure_node_csr()?;
+        check_cancel(cancel)?;
+        if (source_fact_id as usize) >= self.facts.len() {
+            return Ok(false);
+        }
+        let nidxs = node_csr.indices_at(node);
+        let Some(&first_ni) = nidxs.first() else {
+            return Ok(false);
+        };
+        let func = Self::raw_func_opt(self.node_funcs[first_ni as usize]);
+        let Some(aid) = self.anchors.lookup(func, source_fact_id) else {
+            return Ok(false);
+        };
+        for (row_step, &ni) in nidxs.iter().enumerate() {
+            if (row_step & 1023) == 0 {
+                check_cancel(cancel)?;
+            }
+            let idx = ni as usize;
+            if self.node_anchors[idx].contains(aid) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Visit every `target_fact_id` reached at `node` under `d1` anchor
     /// `source_fact_id`, in deterministic first-arrival order (`N20`, `#99`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if building the lazy target-node CSR index exceeds
+    /// [`ExecutionError::ResourceLimit`]. Fallible or cancellable callers
+    /// should use [`Self::try_for_each_fact_with_anchor_at`].
     pub fn for_each_fact_with_anchor_at(
         &self,
         node: InstId,
@@ -1110,6 +1299,55 @@ impl<D> IfdsResult<D> {
                 f(self.node_facts[idx].1);
             }
         }
+    }
+
+    /// Fallibly visit every `target_fact_id` reached at `node` under `d1`
+    /// anchor `source_fact_id` in deterministic first-arrival order (`N20`,
+    /// `#99`), polling `cancel` cooperatively across all scanned rows
+    /// (including non-matching rows) and short-circuiting immediately when `f`
+    /// returns `Err(...)`.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`ExecutionError::Cancelled`] if `cancel` is triggered before
+    ///   or during the scan (including across runs of non-matching rows at
+    ///   `node` where `f` is never invoked).
+    /// - Returns [`ExecutionError::ResourceLimit`] (`stage: "ifds"`) if
+    ///   building the lazy target-node CSR index exceeds `u32` index bounds or
+    ///   memory reservation limits, leaving the lazy CSR cache uninitialized.
+    /// - Propagates any [`ExecutionError`] returned by `f` immediately,
+    ///   short-circuiting the remainder of the scan.
+    pub fn try_for_each_fact_with_anchor_at(
+        &self,
+        node: InstId,
+        source_fact_id: u32,
+        cancel: Option<&CancelToken>,
+        mut f: impl FnMut(u32) -> Result<(), ExecutionError>,
+    ) -> Result<(), ExecutionError> {
+        check_cancel(cancel)?;
+        let node_csr = self.try_ensure_node_csr()?;
+        check_cancel(cancel)?;
+        if (source_fact_id as usize) >= self.facts.len() {
+            return Ok(());
+        }
+        let nidxs = node_csr.indices_at(node);
+        let Some(&first_ni) = nidxs.first() else {
+            return Ok(());
+        };
+        let func = Self::raw_func_opt(self.node_funcs[first_ni as usize]);
+        let Some(aid) = self.anchors.lookup(func, source_fact_id) else {
+            return Ok(());
+        };
+        for (row_step, &ni) in nidxs.iter().enumerate() {
+            if (row_step & 1023) == 0 {
+                check_cancel(cancel)?;
+            }
+            let idx = ni as usize;
+            if self.node_anchors[idx].contains(aid) {
+                f(self.node_facts[idx].1)?;
+            }
+        }
+        Ok(())
     }
 
     /// Raw `64`-bit word bitset (`InstId::index()`) of `Op::Call` instructions
@@ -1150,64 +1388,29 @@ impl<D> IfdsResult<D> {
     /// [`RawPathEdge`] elements or `seen_in_node_facts` fails, leaving the lazy
     /// cache uninitialized.
     pub fn try_raw_path_edges(&self) -> Result<&[RawPathEdge], ExecutionError> {
-        if let Some(edges) = self.ordered_edges.get() {
-            if edges.len() > u32::MAX as usize {
-                return Err(ExecutionError::ResourceLimit {
-                    stage: "ifds",
-                    detail: format!(
-                        "raw path edge count ({}) exceeds u32::MAX ({})",
-                        edges.len(),
-                        u32::MAX
-                    ),
-                });
-            }
-            return Ok(edges);
-        }
-        if self.total_path_edges > u32::MAX as usize {
-            return Err(ExecutionError::ResourceLimit {
-                stage: "ifds",
-                detail: format!(
-                    "raw path edge count ({}) exceeds u32::MAX ({})",
-                    self.total_path_edges,
-                    u32::MAX
-                ),
-            });
-        }
-        let mut edges = Vec::new();
-        edges
-            .try_reserve(self.total_path_edges)
-            .map_err(|err| ExecutionError::ResourceLimit {
-                stage: "ifds",
-                detail: format!(
-                    "failed to reserve {} raw path edges: {err}",
-                    self.total_path_edges
-                ),
-            })?;
-        self.try_populate_ordered_edges(&mut edges)?;
-        if edges.len() > u32::MAX as usize {
-            return Err(ExecutionError::ResourceLimit {
-                stage: "ifds",
-                detail: format!(
-                    "materialized raw path edge count ({}) exceeds u32::MAX ({})",
-                    edges.len(),
-                    u32::MAX
-                ),
-            });
-        }
-        let _ = self.ordered_edges.set(edges);
-        match self.ordered_edges.get() {
-            Some(slice) => Ok(slice),
-            None => unreachable!("OnceLock was just initialized"),
-        }
+        self.try_ensure_ordered_edges()
     }
 
     /// Compact propagated [`RawPathEdge`] triples.
+    ///
+    /// # Panics
+    ///
+    /// Panics if materializing the underlying [`RawPathEdge`] slice exceeds
+    /// [`ExecutionError::ResourceLimit`]. Fallible callers should use
+    /// [`Self::try_raw_path_edges`].
     #[must_use]
     pub fn raw_path_edges(&self) -> &[RawPathEdge] {
         self.ensure_ordered_edges()
     }
 
     /// Look up the [`RawPathEdge`] at `edge_idx`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if materializing the underlying [`RawPathEdge`] slice exceeds
+    /// [`ExecutionError::ResourceLimit`]. Resource-bounded callers can
+    /// pre-check via [`Self::try_raw_path_edges`] or
+    /// [`Self::try_edge_indices_at`].
     #[must_use]
     #[inline]
     pub fn raw_edge_at(&self, edge_idx: u32) -> Option<RawPathEdge> {
@@ -1215,6 +1418,13 @@ impl<D> IfdsResult<D> {
     }
 
     /// Borrow a [`PathEdgeRef`] for `edge_idx` directly without cloning `D` (`#78`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if materializing the underlying [`RawPathEdge`] slice exceeds
+    /// [`ExecutionError::ResourceLimit`]. Resource-bounded callers can
+    /// pre-check via [`Self::try_raw_path_edges`] or
+    /// [`Self::try_edge_indices_at`].
     #[must_use]
     #[inline]
     pub fn edge_at(&self, edge_idx: u32) -> Option<PathEdgeRef<'_, D>> {
@@ -1226,19 +1436,61 @@ impl<D> IfdsResult<D> {
         })
     }
 
+    /// Fallibly look up the indices into [`Self::try_raw_path_edges`] /
+    /// [`Self::raw_path_edges`] / [`Self::edge_at`] targeting `node` (`N20`, `#78`),
+    /// leaving lazy `OnceLock` caches uninitialized on error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::ResourceLimit`] (`stage: "ifds"`) if
+    /// materializing the underlying [`RawPathEdge`] table or target-node CSR
+    /// index exceeds `u32` index bounds or memory reservation limits.
+    #[inline]
+    pub fn try_edge_indices_at(&self, node: InstId) -> Result<&[u32], ExecutionError> {
+        Ok(self.try_ensure_csr()?.indices_at(node))
+    }
+
     /// Indices into [`Self::raw_path_edges`] / [`Self::edge_at`] targeting `node` (`N20`, `#78`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if materializing the underlying [`RawPathEdge`] table or lazy
+    /// target-node CSR index exceeds [`ExecutionError::ResourceLimit`]. Fallible
+    /// callers should use [`Self::try_edge_indices_at`].
     #[must_use]
     #[inline]
     pub fn edge_indices_at(&self, node: InstId) -> &[u32] {
-        self.ensure_csr().indices_at(node)
+        self.try_edge_indices_at(node)
+            .unwrap_or_else(|e| panic!("IfdsResult::edge_indices_at exceeded resource limit: {e}"))
+    }
+
+    /// Fallibly check whether any path edge (including `zero`) reached `node`,
+    /// queried without materializing `raw_path_edges` (`#78`, `#99`) and
+    /// leaving the lazy node-CSR `OnceLock` uninitialized on error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::ResourceLimit`] (`stage: "ifds"`) if building
+    /// the lazy target-node CSR index over [`Self::reached_node_facts`] exceeds
+    /// `u32` index bounds or memory reservation limits.
+    #[inline]
+    pub fn try_has_any_fact_at(&self, node: InstId) -> Result<bool, ExecutionError> {
+        Ok(!self.try_ensure_node_csr()?.indices_at(node).is_empty())
     }
 
     /// Whether any path edge (including `zero`) reached `node`, queried without
     /// materializing `raw_path_edges` (`#78`, `#99`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if building the lazy target-node CSR index exceeds
+    /// [`ExecutionError::ResourceLimit`]. Fallible callers should use
+    /// [`Self::try_has_any_fact_at`].
     #[must_use]
     #[inline]
     pub fn has_any_fact_at(&self, node: InstId) -> bool {
-        !self.ensure_node_csr().indices_at(node).is_empty()
+        self.try_has_any_fact_at(node)
+            .unwrap_or_else(|e| panic!("IfdsResult::has_any_fact_at exceeded resource limit: {e}"))
     }
 
     /// Look up a client fact by its interned `u32` ID.
@@ -1257,6 +1509,12 @@ impl<D: Clone + Eq + Hash> IfdsResult<D> {
 
     /// Whether at least one non-`zero` fact reached `node`, queried without
     /// materializing `raw_path_edges` (`#78`, `#99`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if building the lazy target-node CSR index exceeds
+    /// [`ExecutionError::ResourceLimit`]. Resource-bounded callers can
+    /// pre-check via [`Self::try_has_any_fact_at`].
     #[must_use]
     pub fn has_non_zero_fact_at(&self, node: InstId, zero: &D) -> bool {
         let nidxs = self.ensure_node_csr().indices_at(node);
@@ -1270,6 +1528,12 @@ impl<D: Clone + Eq + Hash> IfdsResult<D> {
     }
 
     /// The facts holding at `node` (zero excluded), in first-arrival order (`#99`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if building the lazy target-node CSR index exceeds
+    /// [`ExecutionError::ResourceLimit`]. Resource-bounded callers can
+    /// pre-check via [`Self::try_has_any_fact_at`].
     #[must_use]
     pub fn facts_at(&self, node: InstId, zero: &D) -> Vec<D> {
         let nidxs = self.ensure_node_csr().indices_at(node);
@@ -1291,6 +1555,12 @@ impl<D: Clone + Eq + Hash> IfdsResult<D> {
 
     /// Whether `fact` was propagated to `node` (zero included), queried in
     /// `O(log K)` without materializing `raw_path_edges` (`#99`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if building the lazy target-node CSR index exceeds
+    /// [`ExecutionError::ResourceLimit`]. Resource-bounded callers can
+    /// pre-check via [`Self::try_has_any_fact_at`].
     #[must_use]
     pub fn is_reached(&self, node: InstId, fact: &D) -> bool {
         let Some(&id) = self.fact_ids.get(fact) else {
@@ -1304,6 +1574,12 @@ impl<D: Clone + Eq + Hash> IfdsResult<D> {
     }
 
     /// Every propagated path edge.
+    ///
+    /// # Panics
+    ///
+    /// Panics if materializing the underlying [`RawPathEdge`] slice exceeds
+    /// [`ExecutionError::ResourceLimit`]. Resource-bounded callers can
+    /// pre-check via [`Self::try_raw_path_edges`].
     pub fn path_edges(&self) -> &[PathEdge<D>] {
         self.path_edges.get_or_init(|| {
             self.ensure_ordered_edges()

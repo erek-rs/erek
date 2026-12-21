@@ -330,7 +330,10 @@ impl<'m> Pta<'m> {
             pta_partial.insert(call);
         }
         let mut sites: BTreeMap<InstId, CallEdge> = BTreeMap::new();
-        for (iid, base_edge) in base.sites() {
+        for (site_idx, (iid, base_edge)) in base.sites().enumerate() {
+            if (site_idx & 1023) == 0 {
+                check_cancel(cancel)?;
+            }
             let is_static_virt = matches!(
                 module.inst(iid).map(|i| &i.op),
                 Some(Op::CallVirt { .. } | Op::EtsCallByName { .. })
@@ -424,6 +427,9 @@ impl<'m> Pta<'m> {
         let n_funcs = module.functions.len();
         let mut externally_invocable_bits = vec![0u64; n_funcs.div_ceil(64)].into_boxed_slice();
         for fi in 0..n_funcs {
+            if (fi & 1023) == 0 {
+                check_cancel(cancel)?;
+            }
             let fid = FuncId::new(fi as u32);
             let is_ext = stats_engine.capped
                 || root_sliced
@@ -439,7 +445,10 @@ impl<'m> Pta<'m> {
         // (`!externally_invocable[caller]`, matching `flush_group` below).
         if !stats_engine.capped {
             let mut refined_sites: BTreeMap<InstId, CallEdge> = BTreeMap::new();
-            for (iid, base_edge) in base.sites() {
+            for (site_idx, (iid, base_edge)) in base.sites().enumerate() {
+                if (site_idx & 1023) == 0 {
+                    check_cancel(cancel)?;
+                }
                 let retain_base = externally_invocable
                     .get(base_edge.caller.index())
                     .copied()
@@ -535,6 +544,9 @@ impl<'m> Pta<'m> {
 
         let mut answer_slot = vec![INCOMPLETE_ANSWER_SLOT; module.values.len()];
         for (v, slot) in answer_slot.iter_mut().enumerate() {
+            if (v & 1023) == 0 {
+                check_cancel(cancel)?;
+            }
             if matches!(
                 module.value(ValueId::new(v as u32)).map(|val| val.def),
                 Some(ValueDef::Const(_))
@@ -610,6 +622,9 @@ impl<'m> Pta<'m> {
 
         let mut local_keys: Vec<(ValueId, PackedCtx, PtrId)> = Vec::new();
         for raw_pid in 0..pts.ptr_len() {
+            if (raw_pid & 1023) == 0 {
+                check_cancel(cancel)?;
+            }
             let pid = PtrId(raw_pid as u32);
             if !pts.is_empty_id(pid)
                 && let Ptr::Local(vid, ctx) = pts.ptr(pid)
@@ -872,6 +887,9 @@ impl<'m> Pta<'m> {
         let mut scanned_complete_bits = vec![0u64; val_words].into_boxed_slice();
         if !stats_engine.capped && !root_sliced {
             for vi in 0..n_vals {
+                if (vi & 1023) == 0 {
+                    check_cancel(cancel)?;
+                }
                 let is_const = matches!(
                     module.value(ValueId::new(vi as u32)).map(|val| val.def),
                     Some(ValueDef::Const(_))
@@ -943,6 +961,7 @@ impl<'m> Pta<'m> {
         let stats = PtaStats {
             env_rounds,
             steps_taken: steps,
+            global_0cfa: stats_engine.global_0cfa,
             root_sliced,
             ..stats_engine
         };

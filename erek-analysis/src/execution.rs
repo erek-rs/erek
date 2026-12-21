@@ -110,6 +110,13 @@ impl<T> Outcome<T> {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+struct PollCancelBudget {
+    seen: std::sync::atomic::AtomicUsize,
+    ok_polls: usize,
+}
+
 /// Thread-safe (`Send + Sync`) cooperative cancellation token polled by
 /// fallible analysis entry points (`try_*`).
 ///
@@ -117,7 +124,11 @@ impl<T> Outcome<T> {
 /// watchdog thread or caller timeout to signal cancellation via [`Self::cancel`]
 /// with zero lock contention.
 #[derive(Clone, Debug, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+    #[cfg(test)]
+    poll_budget: Option<Arc<PollCancelBudget>>,
+}
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
@@ -131,10 +142,26 @@ impl CancelToken {
         Self::default()
     }
 
+    /// Create a test [`CancelToken`] whose first `ok_polls` calls to
+    /// [`Self::check`] succeed and whose `(ok_polls + 1)`-th call transitions
+    /// the token into the cancelled state and returns
+    /// `Err(ExecutionError::Cancelled)`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn cancel_after_ok_polls(ok_polls: usize) -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            poll_budget: Some(Arc::new(PollCancelBudget {
+                seen: std::sync::atomic::AtomicUsize::new(0),
+                ok_polls,
+            })),
+        }
+    }
+
     /// Signal cooperative cancellation to all holders of this token.
     #[inline]
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.cancelled.store(true, Ordering::Relaxed);
     }
 
     /// Return `true` if [`Self::cancel`] has been called on this token or any
@@ -142,7 +169,7 @@ impl CancelToken {
     #[must_use]
     #[inline]
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.cancelled.load(Ordering::Relaxed)
     }
 
     /// Poll this token, returning `Err(ExecutionError::Cancelled)` if
@@ -155,10 +182,16 @@ impl CancelToken {
     #[inline]
     pub fn check(&self) -> Result<(), ExecutionError> {
         if self.is_cancelled() {
-            Err(ExecutionError::Cancelled)
-        } else {
-            Ok(())
+            return Err(ExecutionError::Cancelled);
         }
+        #[cfg(test)]
+        if let Some(budget) = &self.poll_budget
+            && budget.seen.fetch_add(1, Ordering::Relaxed) >= budget.ok_polls
+        {
+            self.cancelled.store(true, Ordering::Relaxed);
+            return Err(ExecutionError::Cancelled);
+        }
+        Ok(())
     }
 }
 
@@ -245,5 +278,14 @@ mod tests {
             lim.to_string(),
             "ifds exceeded resource limit: fact arena full"
         );
+
+        let countdown = CancelToken::cancel_after_ok_polls(2);
+        assert!(!countdown.is_cancelled());
+        assert_eq!(countdown.check(), Ok(()));
+        assert_eq!(countdown.check(), Ok(()));
+        assert!(!countdown.is_cancelled());
+        assert_eq!(countdown.check(), Err(ExecutionError::Cancelled));
+        assert!(countdown.is_cancelled());
+        assert_eq!(countdown.check(), Err(ExecutionError::Cancelled));
     }
 }

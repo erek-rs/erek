@@ -204,24 +204,34 @@ impl PoolConfig {
 
     /// Materialize a dedicated [`rayon::ThreadPool`] from this configuration.
     pub fn build_pool(self) -> Result<rayon::ThreadPool> {
+        self.build_pool_preserve_cause()
+            .map_err(|e| e.to_erek_error())
+    }
+
+    pub(crate) fn build_pool_preserve_cause(
+        self,
+    ) -> std::result::Result<rayon::ThreadPool, CachedPoolInitError> {
         if self.jobs == Some(0) {
-            return Err(ErekError::new(
-                ErrorStage::Config,
-                ErrorCode::InvalidArgument,
-                "jobs must be at least 1",
-            ));
+            return Err(CachedPoolInitError {
+                stage: ErrorStage::Config,
+                code: ErrorCode::InvalidArgument,
+                message: "jobs must be at least 1".to_owned(),
+                cause: None,
+            });
         }
         let mut builder = rayon::ThreadPoolBuilder::new().stack_size(self.stack_size_bytes);
         if let Some(jobs) = self.jobs {
             builder = builder.num_threads(jobs);
         }
         builder.build().map_err(|e| {
-            ErekError::new(
-                ErrorStage::Io,
-                ErrorCode::Internal,
-                format!("failed to initialize worker thread pool: {e}"),
-            )
-            .with_source(e)
+            let arc_err: std::sync::Arc<dyn std::error::Error + Send + Sync + 'static> =
+                std::sync::Arc::new(e);
+            CachedPoolInitError {
+                stage: ErrorStage::Io,
+                code: ErrorCode::Internal,
+                message: format!("failed to initialize worker thread pool: {arc_err}"),
+                cause: Some(arc_err),
+            }
         })
     }
 
@@ -230,7 +240,27 @@ impl PoolConfig {
         let pool = self.build_pool()?;
         pool.install(op)
     }
+}
 
+#[derive(Clone, Debug)]
+pub(crate) struct CachedPoolInitError {
+    stage: ErrorStage,
+    code: ErrorCode,
+    message: String,
+    cause: Option<std::sync::Arc<dyn std::error::Error + Send + Sync + 'static>>,
+}
+
+impl CachedPoolInitError {
+    pub(crate) fn to_erek_error(&self) -> ErekError {
+        let err = ErekError::new(self.stage, self.code, self.message.clone());
+        match &self.cause {
+            Some(cause) => err.with_shared_source(std::sync::Arc::clone(cause)),
+            None => err,
+        }
+    }
+}
+
+impl PoolConfig {
     /// Execute `op` inside an isolated `jobs`-sized `8 MiB`-stack pool when
     /// `jobs` is `Some(n)`. When `jobs` is `None`, runs `op` directly inside the
     /// caller's active Rayon pool if already executing inside one (such as a
@@ -250,12 +280,61 @@ impl PoolConfig {
         if rayon::current_thread_index().is_some() {
             return op();
         }
-        static SHARED_POOL: OnceLock<std::result::Result<rayon::ThreadPool, String>> =
+        static SHARED_POOL: OnceLock<std::result::Result<rayon::ThreadPool, CachedPoolInitError>> =
             OnceLock::new();
         let pool = SHARED_POOL
-            .get_or_init(|| Self::new().build_pool().map_err(|e| e.to_string()))
+            .get_or_init(|| Self::new().build_pool_preserve_cause())
             .as_ref()
-            .map_err(|msg| ErekError::new(ErrorStage::Io, ErrorCode::Internal, msg.clone()))?;
+            .map_err(CachedPoolInitError::to_erek_error)?;
         pool.install(op)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+
+    use super::*;
+
+    #[test]
+    fn cached_pool_init_error_preserves_direct_rayon_thread_pool_build_error_downcast() {
+        let build_err = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .spawn_handler(|_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated thread spawn failure",
+                ))
+            })
+            .build()
+            .expect_err("custom spawn_handler must return ThreadPoolBuildError");
+        let arc_err: std::sync::Arc<dyn std::error::Error + Send + Sync + 'static> =
+            std::sync::Arc::new(build_err);
+        let cached = CachedPoolInitError {
+            stage: ErrorStage::Io,
+            code: ErrorCode::Internal,
+            message: format!("failed to initialize worker thread pool: {arc_err}"),
+            cause: Some(arc_err),
+        };
+
+        for _ in 0..2 {
+            let err = cached.to_erek_error();
+            assert_eq!(err.stage(), ErrorStage::Io);
+            assert_eq!(err.code(), ErrorCode::Internal);
+            let rayon_src = err
+                .source()
+                .expect("ErekError::source must return immediate cause");
+            assert!(
+                rayon_src
+                    .downcast_ref::<rayon::ThreadPoolBuildError>()
+                    .is_some(),
+                "immediate source must downcast to rayon::ThreadPoolBuildError"
+            );
+            let io_src = rayon_src
+                .source()
+                .and_then(|s| s.downcast_ref::<std::io::Error>())
+                .expect("second hop must downcast to std::io::Error");
+            assert_eq!(io_src.kind(), std::io::ErrorKind::WouldBlock);
+        }
     }
 }
