@@ -120,7 +120,7 @@ fn partition_emitted_and_dead_functions(
                 let Some(inst) = module.inst(iid) else {
                     continue;
                 };
-                let is_dead_op = inst.result.is_some_and(&value_dead);
+                let is_dead_op = inst.result.is_some_and(value_dead);
                 let bucket = if is_dead_op {
                     &mut dead_children[fi]
                 } else {

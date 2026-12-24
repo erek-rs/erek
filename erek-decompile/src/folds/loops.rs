@@ -2104,7 +2104,7 @@ fn nodes_bind_or_mutate_name(nodes: &[SNode], target: &str) -> bool {
                         stack.push(fin);
                     }
                     for c in catches.iter().rev() {
-                        if c.binding.as_deref().is_some_and(&matches_target) {
+                        if c.binding.as_deref().is_some_and(matches_target) {
                             return true;
                         }
                         stack.push(&c.body);
