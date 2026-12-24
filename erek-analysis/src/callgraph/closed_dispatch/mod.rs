@@ -130,7 +130,7 @@ impl ClosedDispatchOracle for Rung2AliasOracle<'_> {
 }
 
 /// Whole-module closed class/method/singleton/reactive dispatch index (`#84`, `#97`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct ClosedDispatchIndex {
     closed_calls: Box<[u64]>,
     resolved_callees: BTreeMap<InstId, Vec<FuncId>>,
@@ -138,7 +138,37 @@ pub struct ClosedDispatchIndex {
     unsealed_lex_env_sites: HashSet<InstId>,
     has_pta_unmodeled_hazard: bool,
     pta_unmodeled_reopened_calls: HashSet<InstId>,
+    bound_static_tables: crate::callgraph::BoundStaticTypeTables,
 }
+
+impl std::fmt::Debug for ClosedDispatchIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClosedDispatchIndex")
+            .field("closed_calls", &self.closed_calls)
+            .field("resolved_callees", &self.resolved_callees)
+            .field("lex_explicit_readers", &self.lex_explicit_readers)
+            .field("unsealed_lex_env_sites", &self.unsealed_lex_env_sites)
+            .field("has_pta_unmodeled_hazard", &self.has_pta_unmodeled_hazard)
+            .field(
+                "pta_unmodeled_reopened_calls",
+                &self.pta_unmodeled_reopened_calls,
+            )
+            .finish()
+    }
+}
+
+impl PartialEq for ClosedDispatchIndex {
+    fn eq(&self, other: &Self) -> bool {
+        self.closed_calls == other.closed_calls
+            && self.resolved_callees == other.resolved_callees
+            && self.lex_explicit_readers == other.lex_explicit_readers
+            && self.unsealed_lex_env_sites == other.unsealed_lex_env_sites
+            && self.has_pta_unmodeled_hazard == other.has_pta_unmodeled_hazard
+            && self.pta_unmodeled_reopened_calls == other.pta_unmodeled_reopened_calls
+    }
+}
+
+impl Eq for ClosedDispatchIndex {}
 
 impl ClosedDispatchIndex {
     /// Convenience constructor building [`StaticLexEnvIndex`], [`CoroutineIndex`],
@@ -253,7 +283,40 @@ impl ClosedDispatchIndex {
         callgraph: &CallGraph,
         oracle: &dyn ClosedDispatchOracle,
         harness_fid: Option<FuncId>,
+        has_dyn_global_store: bool,
+    ) -> Self {
+        Self::build_with_reactive_and_static_tables(
+            module,
+            links,
+            static_lex_env,
+            coroutine_idx,
+            reactive,
+            callgraph,
+            oracle,
+            harness_fid,
+            has_dyn_global_store,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor reusing an already-validated SharedStaticTypeTables snapshot"
+    )]
+    #[must_use]
+    pub(crate) fn build_with_reactive_and_static_tables(
+        module: &Module,
+        links: &ModuleLinkTable,
+        static_lex_env: &StaticLexEnvIndex,
+        coroutine_idx: &CoroutineIndex,
+        reactive: &ReactiveModelIndex,
+        callgraph: &CallGraph,
+        oracle: &dyn ClosedDispatchOracle,
+        harness_fid: Option<FuncId>,
         mut has_dyn_global_store: bool,
+        prevalidated_static_tables: Option<
+            std::sync::Arc<crate::callgraph::SharedStaticTypeTables>,
+        >,
     ) -> Self {
         let n_insts = module.insts.len();
         let harness_fid = harness_fid.or_else(|| {
@@ -284,7 +347,10 @@ impl ClosedDispatchIndex {
             &harvest.pta_unmodeled_unsealed_ctors,
         );
         let classes = std::mem::take(&mut harvest.classes);
-        let mut round_state = RoundState::new(module, &harvest, classes);
+        let static_tables =
+            prevalidated_static_tables.unwrap_or_else(|| callgraph.shared_static_tables(module));
+        let mut round_state =
+            RoundState::new(module, harvest_ref(&harvest), classes, static_tables);
 
         let mut base_closed_callees: BTreeMap<InstId, Vec<FuncId>> = BTreeMap::new();
         for (call_iid, edge) in callgraph.sites() {
@@ -420,6 +486,9 @@ impl ClosedDispatchIndex {
             }
         }
 
+        let bound_static_tables =
+            crate::callgraph::BoundStaticTypeTables::new(module, round_state.static_tables);
+
         Self {
             closed_calls,
             resolved_callees: call_closed_callees,
@@ -427,6 +496,7 @@ impl ClosedDispatchIndex {
             unsealed_lex_env_sites: harvest.unsealed_lex_env_sites,
             has_pta_unmodeled_hazard,
             pta_unmodeled_reopened_calls: harvest.pta_unmodeled_reopened_calls,
+            bound_static_tables,
         }
     }
 
@@ -477,11 +547,31 @@ impl ClosedDispatchIndex {
     pub(crate) fn should_reopen_pta_prop_call(&self, call_iid: InstId) -> bool {
         !self.is_call_closed(call_iid) && self.pta_unmodeled_reopened_calls.contains(&call_iid)
     }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn shared_static_tables(
+        &self,
+    ) -> &std::sync::Arc<crate::callgraph::SharedStaticTypeTables> {
+        &self.bound_static_tables.tables
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn bound_static_tables(&self) -> &crate::callgraph::BoundStaticTypeTables {
+        &self.bound_static_tables
+    }
+}
+
+#[inline]
+const fn harvest_ref(harvest: &ClosedHarvest) -> &ClosedHarvest {
+    harvest
 }
 
 struct RoundState {
     classes: Vec<ClosedClassInfo>,
     base_class_obj_sealed: Vec<bool>,
+    static_tables: std::sync::Arc<crate::callgraph::SharedStaticTypeTables>,
     base_class_inst_sealed: Vec<bool>,
     initial_open_callable_written: HashSet<Sym>,
     method_this_open: Vec<bool>,
@@ -499,7 +589,12 @@ struct RoundState {
 }
 
 impl RoundState {
-    fn new(module: &Module, harvest: &ClosedHarvest, classes: Vec<ClosedClassInfo>) -> Self {
+    fn new(
+        module: &Module,
+        harvest: &ClosedHarvest,
+        classes: Vec<ClosedClassInfo>,
+        static_tables: std::sync::Arc<crate::callgraph::SharedStaticTypeTables>,
+    ) -> Self {
         let n_classes = classes.len();
         let n_funcs = module.functions.len();
         let base_class_obj_sealed = classes.iter().map(|c| c.class_obj_sealed).collect();
@@ -514,6 +609,7 @@ impl RoundState {
         Self {
             classes,
             base_class_obj_sealed,
+            static_tables,
             base_class_inst_sealed,
             initial_open_callable_written,
             method_this_open: harvest.base_method_this_open.clone(),
@@ -613,6 +709,7 @@ impl RoundState {
             coroutines,
             reactive,
             callgraph,
+            static_tables: &self.static_tables,
             oracle,
             harness_fid,
             harvest,
@@ -3046,13 +3143,54 @@ fn certify_call_site_callees(
             callee, receiver, ..
         } => {
             let sites = closed_static_receiver_sites(ctx, caller, *receiver, call_iid)?;
+            let tables = ctx.static_tables;
+            let decl_owner_opt = ctx.module.func(*callee).map(|fd| {
+                crate::callgraph::canonicalize_class_id_in(
+                    fd.class_id,
+                    &tables.canonical_static_record,
+                )
+            });
             let mut targets = BTreeSet::new();
             for site in sites.iter() {
-                let Op::NewObject { class: ocid } = &ctx.module.inst(site)?.op else {
-                    return None;
+                let site_inst = ctx.module.inst(site)?;
+                let ocid = match &site_inst.op {
+                    Op::NewObject { class }
+                    | Op::NewArray {
+                        array_class: class, ..
+                    } => crate::callgraph::canonicalize_class_id_in(
+                        *class,
+                        &tables.canonical_static_record,
+                    ),
+                    Op::EtsNullValue => {
+                        let null_cid = crate::callgraph::resolve_ets_null_value_class(
+                            ctx.module,
+                            site_inst.result,
+                            &tables.static_types,
+                            &tables.canonical_static_record,
+                            tables.null_type_class,
+                        )?;
+                        if let Some(decl_owner) = decl_owner_opt
+                            && !tables.static_types.is_class_subtype(
+                                null_cid,
+                                decl_owner,
+                                erek_ir::ty::ArrayVariance::Covariant,
+                            )
+                        {
+                            continue;
+                        }
+                        null_cid
+                    }
+                    _ => return None,
                 };
-                let tfid = crate::callgraph::resolve_static_virtual_method_on_class(
-                    ctx.module, *ocid, *callee,
+                if ctx.module.class(ocid).is_none_or(|c| c.is_external()) {
+                    return None;
+                }
+                let tfid = crate::callgraph::resolve_static_virtual_method_on_class_indexed(
+                    ctx.module,
+                    ocid,
+                    *callee,
+                    &tables.canonical_static_record,
+                    &tables.static_types,
                 )?;
                 if !is_internal_body_func(ctx.module, tfid) {
                     return None;
@@ -3070,16 +3208,37 @@ fn certify_call_site_callees(
             args,
         } => {
             let sites = closed_static_receiver_sites(ctx, caller, *receiver, call_iid)?;
+            let tables = ctx.static_tables;
             let mut targets = BTreeSet::new();
             for site in sites.iter() {
-                let Op::NewObject { class: ocid } = &ctx.module.inst(site)?.op else {
-                    return None;
+                let site_inst = ctx.module.inst(site)?;
+                let ocid = match &site_inst.op {
+                    Op::NewObject { class }
+                    | Op::NewArray {
+                        array_class: class, ..
+                    } => crate::callgraph::canonicalize_class_id_in(
+                        *class,
+                        &tables.canonical_static_record,
+                    ),
+                    Op::EtsNullValue => crate::callgraph::resolve_ets_null_value_class(
+                        ctx.module,
+                        site_inst.result,
+                        &tables.static_types,
+                        &tables.canonical_static_record,
+                        tables.null_type_class,
+                    )?,
+                    _ => return None,
                 };
-                let tfid = crate::callgraph::resolve_static_named_method_on_class(
+                if ctx.module.class(ocid).is_none_or(|c| c.is_external()) {
+                    return None;
+                }
+                let tfid = crate::callgraph::resolve_static_named_method_on_class_indexed(
                     ctx.module,
-                    *ocid,
+                    ocid,
                     *method,
                     Some(args.len()),
+                    &tables.canonical_static_record,
+                    &tables.static_types,
                 )?;
                 if !is_internal_body_func(ctx.module, tfid) {
                     return None;

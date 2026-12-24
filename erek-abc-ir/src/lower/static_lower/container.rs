@@ -3003,6 +3003,24 @@ fn primitive_pseudo_class_type(module: &Module, cls: &ClassData) -> Option<Type>
     {
         return None;
     }
+    if let erek_ir::module::StaticClassType::PrimitiveReflect(reflect_ty) = &cls.static_type {
+        return match reflect_ty {
+            Ty::Static(StaticTy::Void) => Some(Type::Void),
+            Ty::Static(StaticTy::U1) => Some(Type::Bool),
+            Ty::Static(StaticTy::I8) => Some(Type::I8),
+            Ty::Static(StaticTy::U8) => Some(Type::U8),
+            Ty::Static(StaticTy::I16) => Some(Type::I16),
+            Ty::Static(StaticTy::U16) => Some(Type::U16),
+            Ty::Static(StaticTy::I32) => Some(Type::I32),
+            Ty::Static(StaticTy::U32) => Some(Type::U32),
+            Ty::Static(StaticTy::I64) => Some(Type::I64),
+            Ty::Static(StaticTy::U64) => Some(Type::U64),
+            Ty::Static(StaticTy::F32) => Some(Type::F32),
+            Ty::Static(StaticTy::F64) => Some(Type::F64),
+            Ty::Any => Some(Type::Tagged),
+            _ => None,
+        };
+    }
     let desc = module.sym.as_str(cls.descriptor)?;
     match desc {
         "V" | "void" => Some(Type::Void),

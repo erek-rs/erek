@@ -58,9 +58,12 @@ use crate::function::{Edge, EdgeKind, ValueDef};
 use crate::id::{BlockId, ClassId, ConstId, FieldId, FuncId, InstId, ModuleRecordId, Sym, ValueId};
 use crate::module::{
     AnnValue, Dialect, EsModule, ExportDecl, ImportDecl, Modifiers, Module, ModuleRecordKind,
+    StaticClassType, StaticNominalRole,
 };
-use crate::op::{CallKind, EnvBase, EtsAsyncKind, LexEnvKind, Op, OwnStoreKind};
-use crate::ty::{StaticTy, Ty};
+use crate::op::{CallKind, EnvBase, EtsAsyncKind, LexEnvKind, Op, OwnStoreKind, StaticScalarTy};
+use crate::ty::{
+    StaticTy, Ty, canonicalize_static_class_type_by_desc, classify_module_effective_static_types,
+};
 
 /// The error taxonomy. All variants derive their messages via thiserror
 /// (library rule: errors via thiserror, no panics on data).
@@ -404,6 +407,20 @@ pub enum VerifyErrorKind {
     /// `ClassData` supertype graph (`super_class` and `interfaces`) contains a cycle.
     #[error("class {0} participates in a super_class/interface inheritance cycle")]
     ClassInheritanceCycle(ClassId),
+    /// `ClassData::static_type` violates structural invariants (`BoxedPrimitive`
+    /// non-scalar, `PrimitiveReflect` reference target, `FixedArray` void /
+    /// non-static / `PrimitiveReflect` element, or empty / void / non-static /
+    /// `PrimitiveReflect` `Union` member).
+    #[error("class {class} has invalid static_type metadata: {detail}")]
+    InvalidStaticClassType {
+        /// The offending class id.
+        class: ClassId,
+        /// Description of the violated static_type invariant.
+        detail: &'static str,
+    },
+    /// `ClassData::static_type` `FixedArray` / `Union` / `PrimitiveReflect` containment graph contains a cycle.
+    #[error("class {0} participates in a cyclic FixedArray/Union static_type graph")]
+    StaticTypeCycle(ClassId),
 }
 
 /// The warning taxonomy (non-fatal findings).
@@ -1863,6 +1880,20 @@ pub fn verify_module(module: &Module) -> VerifyReport {
     };
 
     let mut method_claimed_by: Vec<Option<ClassId>> = vec![None; module.functions.len()];
+    let effective_static = classify_module_effective_static_types(module);
+    let mut explicit_shape_by_rep: HashMap<ClassId, StaticClassType> = HashMap::new();
+    for (ci, cls) in module.classes.iter().enumerate() {
+        let rep = effective_static.desc_canon[ci];
+        if rep.index() == ci && !cls.static_type.is_default_regular() {
+            explicit_shape_by_rep.insert(
+                rep,
+                canonicalize_static_class_type_by_desc(
+                    &cls.static_type,
+                    &effective_static.desc_canon,
+                ),
+            );
+        }
+    }
 
     for (ci, class) in module.classes.iter().enumerate() {
         let cid = ClassId::new(ci as u32);
@@ -1870,6 +1901,131 @@ pub fn verify_module(module: &Module) -> VerifyReport {
         check_sym(class.name, None, &mut report.errors);
         if let Some(sf) = class.source_file {
             check_sym(sf, None, &mut report.errors);
+        }
+        class.static_type.for_each_class_id(|ref_cid| {
+            if module.class(ref_cid).is_none() {
+                report
+                    .errors
+                    .push(module_err(VerifyErrorKind::ClassOutOfRange(ref_cid)));
+            }
+        });
+        if !class.static_type.is_default_regular() {
+            let rep = effective_static.desc_canon[ci];
+            let norm_st = canonicalize_static_class_type_by_desc(
+                &class.static_type,
+                &effective_static.desc_canon,
+            );
+            match explicit_shape_by_rep.get(&rep) {
+                None => {
+                    explicit_shape_by_rep.insert(rep, norm_st);
+                }
+                Some(expected) if *expected != norm_st => {
+                    report
+                        .errors
+                        .push(module_err(VerifyErrorKind::InvalidStaticClassType {
+                            class: cid,
+                            detail: "duplicate class descriptor carries conflicting explicit StaticClassType metadata",
+                        }));
+                }
+                Some(_) => {}
+            }
+        }
+        match &class.static_type {
+            StaticClassType::Nominal(StaticNominalRole::BoxedPrimitive(prim)) => {
+                if StaticScalarTy::from_static_ty(*prim).is_none() {
+                    report
+                        .errors
+                        .push(module_err(VerifyErrorKind::InvalidStaticClassType {
+                            class: cid,
+                            detail: "BoxedPrimitive requires a scalar primitive StaticTy (not Reference or Void)",
+                        }));
+                }
+            }
+            StaticClassType::Nominal(_) => {}
+            StaticClassType::PrimitiveReflect(ty) => {
+                let valid = matches!(ty, Ty::Any)
+                    || matches!(ty, Ty::Static(st) if !matches!(st, StaticTy::Reference(_)));
+                if !valid {
+                    report
+                        .errors
+                        .push(module_err(VerifyErrorKind::InvalidStaticClassType {
+                            class: cid,
+                            detail: "PrimitiveReflect requires Ty::Any or a non-Reference StaticTy (scalar or Void)",
+                        }));
+                }
+            }
+            StaticClassType::FixedArray { elem } => match elem {
+                Ty::Any => {}
+                Ty::Static(StaticTy::Reference(elem_cid)) => match module.class(*elem_cid) {
+                    // Out-of-range `elem_cid` was already reported as `ClassOutOfRange` above.
+                    None => {}
+                    Some(_)
+                        if matches!(
+                            effective_static.effective_type(*elem_cid),
+                            Some(StaticClassType::PrimitiveReflect(_))
+                        ) =>
+                    {
+                        report
+                            .errors
+                            .push(module_err(VerifyErrorKind::InvalidStaticClassType {
+                                class: cid,
+                                detail: "FixedArray element cannot reference a PrimitiveReflect pseudo-class",
+                            }));
+                    }
+                    Some(_) => {}
+                },
+                Ty::Static(st) if *st != StaticTy::Void => {}
+                _ => {
+                    report
+                        .errors
+                        .push(module_err(VerifyErrorKind::InvalidStaticClassType {
+                            class: cid,
+                            detail: "FixedArray element requires Ty::Any or a non-Void StaticTy",
+                        }));
+                }
+            },
+            StaticClassType::Union { members } => {
+                if members.is_empty() {
+                    report
+                        .errors
+                        .push(module_err(VerifyErrorKind::InvalidStaticClassType {
+                            class: cid,
+                            detail: "StaticClassType::Union requires at least one member",
+                        }));
+                }
+                for member in members.iter() {
+                    match member {
+                        Ty::Any => {}
+                        Ty::Static(StaticTy::Reference(arm_cid)) => match module.class(*arm_cid) {
+                            // Out-of-range `arm_cid` was already reported as `ClassOutOfRange` above.
+                            None => {}
+                            Some(_)
+                                if matches!(
+                                    effective_static.effective_type(*arm_cid),
+                                    Some(StaticClassType::PrimitiveReflect(_))
+                                ) =>
+                            {
+                                report.errors.push(module_err(
+                                    VerifyErrorKind::InvalidStaticClassType {
+                                        class: cid,
+                                        detail: "StaticClassType::Union member cannot reference a PrimitiveReflect pseudo-class",
+                                    },
+                                ));
+                            }
+                            Some(_) => {}
+                        },
+                        Ty::Static(st) if *st != StaticTy::Void => {}
+                        _ => {
+                            report.errors.push(module_err(
+                                VerifyErrorKind::InvalidStaticClassType {
+                                    class: cid,
+                                    detail: "StaticClassType::Union member requires Ty::Any or a non-Void StaticTy",
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
         }
         if let Some(s) = class.super_class
             && module.class(s).is_none()
@@ -2010,6 +2166,80 @@ pub fn verify_module(module: &Module) -> VerifyReport {
             } else {
                 class_color[cur] = 2;
                 class_dfs.pop();
+            }
+        }
+    }
+
+    // Iterative `O(V + E)` 3-color acyclic effective `StaticClassType`
+    // (`FixedArray`, `Union`, `PrimitiveReflect`) verification (`0 = unvisited`,
+    // `1 = on active DFS stack`, `2 = verified acyclic`, zero recursion).
+    // Non-canonical duplicate-descriptor aliases redirect to their canonical
+    // representative `desc_canon[cls_idx]` in `O(1)` without duplicating union slices.
+    let mut static_ty_color = vec![0u8; num_classes];
+    let mut static_ty_dfs: Vec<(usize, Vec<ClassId>, usize)> = Vec::new();
+    let is_nominal_non_alias = |cls_idx: usize| -> bool {
+        effective_static.desc_canon[cls_idx].index() == cls_idx
+            && matches!(
+                effective_static.raw_types[cls_idx],
+                StaticClassType::Nominal(_)
+            )
+    };
+    let collect_structural_static_ty_deps = |cls_idx: usize| -> Vec<ClassId> {
+        let rep = effective_static.desc_canon[cls_idx];
+        if rep.index() != cls_idx {
+            return vec![rep];
+        }
+        let mut deps = Vec::new();
+        match &effective_static.raw_types[cls_idx] {
+            StaticClassType::Nominal(_) => {}
+            StaticClassType::FixedArray { elem } | StaticClassType::PrimitiveReflect(elem) => {
+                elem.for_each_class_id(|c| deps.push(c));
+            }
+            StaticClassType::Union { members } => {
+                for m in members {
+                    m.for_each_class_id(|c| deps.push(c));
+                }
+            }
+        }
+        deps
+    };
+    for start in 0..num_classes {
+        if static_ty_color[start] != 0 {
+            continue;
+        }
+        if is_nominal_non_alias(start) {
+            static_ty_color[start] = 2;
+            continue;
+        }
+        static_ty_color[start] = 1;
+        static_ty_dfs.push((start, collect_structural_static_ty_deps(start), 0));
+        while let Some((cur_ref, deps, edge_pos)) = static_ty_dfs.last_mut() {
+            if let Some(&target_cid) = deps.get(*edge_pos) {
+                *edge_pos += 1;
+                let target_idx = target_cid.index();
+                if target_idx < num_classes {
+                    match static_ty_color[target_idx] {
+                        0 => {
+                            if is_nominal_non_alias(target_idx) {
+                                static_ty_color[target_idx] = 2;
+                            } else {
+                                static_ty_color[target_idx] = 1;
+                                let child_deps = collect_structural_static_ty_deps(target_idx);
+                                static_ty_dfs.push((target_idx, child_deps, 0));
+                            }
+                        }
+                        1 => {
+                            report
+                                .errors
+                                .push(module_err(VerifyErrorKind::StaticTypeCycle(target_cid)));
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                let cur = *cur_ref;
+                static_ty_color[cur] = 2;
+                static_ty_dfs.pop();
             }
         }
     }

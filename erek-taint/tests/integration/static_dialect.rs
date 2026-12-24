@@ -6808,3 +6808,631 @@ fn fresh_container_wildcard_guard_scoped_to_interop_containers() {
         }
     }
 }
+
+#[derive(Debug)]
+struct MultiInterfaceNativeRules;
+
+impl PlatformNameRules for MultiInterfaceNativeRules {
+    fn static_callee_candidates(
+        &self,
+        class_descriptor: &str,
+        method_name: &str,
+        is_static: bool,
+        is_native: bool,
+        out: &mut Vec<String>,
+    ) {
+        if is_static || !is_native {
+            return;
+        }
+        match (class_descriptor, method_name) {
+            ("Lpkg/ImplOverride;", "nativeVirtSource") => {
+                out.push("platform.iface.virtSource".to_owned());
+            }
+            ("Lpkg/ImplOverride;", "nativeVirtSink") => {
+                out.push("platform.iface.virtSink".to_owned());
+            }
+            ("Lpkg/ImplOverride;", "nativeNamedSink") => {
+                out.push("platform.iface.namedSink".to_owned());
+            }
+            ("Lpkg/ImplBaseOnly;", "cleanOnlyVirt" | "cleanOnlyNamed") => {
+                out.push("platform.iface.unexpectedBaseNative".to_owned());
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MultiInterfacePlatform;
+
+impl AnalysisPlatform for MultiInterfacePlatform {}
+
+impl TaintPlatformModel for MultiInterfacePlatform {
+    fn name_rules(&self) -> &dyn PlatformNameRules {
+        &MultiInterfaceNativeRules
+    }
+}
+
+/// Regression test (`#146`): `CallVirt` and `EtsCallByName` native and concrete
+/// default-interface candidate resolution across a multi-interface overriding
+/// default-interface hierarchy (`InterfaceB extends InterfaceA`) flows
+/// end-to-end through `TaintProblem` using `CallGraph`'s pre-indexed static
+/// type tables.
+#[test]
+fn multi_interface_default_override_native_and_body_dispatch_taint_flow() {
+    use erek_analysis::callgraph::CallGraph;
+    use erek_analysis::dataflow::heap::Rung0AliasOracle;
+    use erek_analysis::dataflow::ifds::{IfdsConfig, IfdsSolver};
+    use erek_analysis::module_link::ModuleLinkTable;
+    use erek_taint::{Fact, GapCallGraph, Oracle, SummaryRegistry, TaintProblem};
+
+    let mut m = new_static_module();
+    let glob_cid = add_static_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "pkg.ETSGLOBAL",
+        Modifiers::PUBLIC,
+        ClassRole::Global,
+        None,
+        Vec::new(),
+    );
+    let str_cid = add_static_class(
+        &mut m,
+        "Lstd/core/String;",
+        "std.core.String",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let str_ty = Ty::Static(StaticTy::Reference(str_cid));
+    let void_ty = Ty::Static(StaticTy::Void);
+
+    let audit_cid = add_static_class(
+        &mut m,
+        "Lpkg/Audit;",
+        "pkg.Audit",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let mut make_audit_sink = |name: &str| -> FuncId {
+        add_static_method(
+            &mut m,
+            audit_cid,
+            name,
+            FunctionKind::Function,
+            Modifiers::PUBLIC
+                .union(Modifiers::STATIC)
+                .union(Modifiers::EXTERNAL),
+            FuncRole::Normal,
+            vec![str_ty.clone()],
+            Some(void_ty.clone()),
+        )
+        .0
+    };
+    let sink_base_default = make_audit_sink("sinkBaseDefault");
+    let sink_override_virt = make_audit_sink("sinkOverrideVirt");
+    let sink_override_named = make_audit_sink("sinkOverrideNamed");
+
+    // `InterfaceA` declares non-native external default interface methods (`EXTERNAL`, `!NATIVE`,
+    // `!ABSTRACT`, bodyless so `resolved_callees` is empty and native candidate emission depends
+    // strictly on `CallGraph::resolve_static_{virtual,named}_method_on_class`) alongside concrete
+    // `relayVirt` / `relayNamed` default bodies.
+    let iface_a_cid = add_static_class(
+        &mut m,
+        "Lpkg/InterfaceA;",
+        "pkg.InterfaceA",
+        Modifiers::PUBLIC.union(Modifiers::INTERFACE),
+        ClassRole::Normal,
+        None,
+        Vec::new(),
+    );
+    let (ia_native_virt_src, _, _) = add_static_method(
+        &mut m,
+        iface_a_cid,
+        "nativeVirtSource",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(str_ty.clone()),
+    );
+
+    let (ia_native_virt_sink, _, _) = add_static_method(
+        &mut m,
+        iface_a_cid,
+        "nativeVirtSink",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(void_ty.clone()),
+    );
+
+    let _ = add_static_method(
+        &mut m,
+        iface_a_cid,
+        "nativeNamedSink",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(void_ty.clone()),
+    );
+
+    let (ia_relay_virt, ia_rv_params, b_ia_rv) = add_static_method(
+        &mut m,
+        iface_a_cid,
+        "relayVirt",
+        FunctionKind::Function,
+        Modifiers::PUBLIC,
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(void_ty.clone()),
+    );
+    let b_ia_rv = b_ia_rv.expect("InterfaceA::relayVirt body");
+    emit_typed(
+        &mut m,
+        b_ia_rv,
+        Op::CallStatic {
+            callee: sink_base_default,
+            args: Box::new([ia_rv_params[1]]),
+        },
+        void_ty.clone(),
+    );
+    emit_no_res(&mut m, b_ia_rv, Op::Return { value: None });
+
+    let (_, ia_rn_params, b_ia_rn) = add_static_method(
+        &mut m,
+        iface_a_cid,
+        "relayNamed",
+        FunctionKind::Function,
+        Modifiers::PUBLIC,
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(void_ty.clone()),
+    );
+    let b_ia_rn = b_ia_rn.expect("InterfaceA::relayNamed body");
+    emit_typed(
+        &mut m,
+        b_ia_rn,
+        Op::CallStatic {
+            callee: sink_base_default,
+            args: Box::new([ia_rn_params[1]]),
+        },
+        void_ty.clone(),
+    );
+    emit_no_res(&mut m, b_ia_rn, Op::Return { value: None });
+
+    let (ia_clean_virt, _, _) = add_static_method(
+        &mut m,
+        iface_a_cid,
+        "cleanOnlyVirt",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(void_ty.clone()),
+    );
+
+    let _ = add_static_method(
+        &mut m,
+        iface_a_cid,
+        "cleanOnlyNamed",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(void_ty.clone()),
+    );
+
+    // `InterfaceB extends InterfaceA` overrides `nativeVirtSource`, `nativeVirtSink`, and
+    // `nativeNamedSink` as `Modifiers::NATIVE` default interface methods, and overrides
+    // `relayVirt` / `relayNamed` with concrete default bodies forwarding to override sinks.
+    let iface_b_cid = add_static_class(
+        &mut m,
+        "Lpkg/InterfaceB;",
+        "pkg.InterfaceB",
+        Modifiers::PUBLIC.union(Modifiers::INTERFACE),
+        ClassRole::Normal,
+        None,
+        vec![iface_a_cid],
+    );
+    let _ = add_static_method(
+        &mut m,
+        iface_b_cid,
+        "nativeVirtSource",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::NATIVE),
+        FuncRole::Normal,
+        Vec::new(),
+        Some(str_ty.clone()),
+    );
+    let _ = add_static_method(
+        &mut m,
+        iface_b_cid,
+        "nativeVirtSink",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::NATIVE),
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(void_ty.clone()),
+    );
+    let _ = add_static_method(
+        &mut m,
+        iface_b_cid,
+        "nativeNamedSink",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::NATIVE),
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(void_ty.clone()),
+    );
+
+    let (_, ib_rv_params, b_ib_rv) = add_static_method(
+        &mut m,
+        iface_b_cid,
+        "relayVirt",
+        FunctionKind::Function,
+        Modifiers::PUBLIC,
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(void_ty.clone()),
+    );
+    let b_ib_rv = b_ib_rv.expect("InterfaceB::relayVirt body");
+    let (ib_rv_sink_iid, _) = emit_typed(
+        &mut m,
+        b_ib_rv,
+        Op::CallStatic {
+            callee: sink_override_virt,
+            args: Box::new([ib_rv_params[1]]),
+        },
+        void_ty.clone(),
+    );
+    emit_no_res(&mut m, b_ib_rv, Op::Return { value: None });
+
+    let (_, ib_rn_params, b_ib_rn) = add_static_method(
+        &mut m,
+        iface_b_cid,
+        "relayNamed",
+        FunctionKind::Function,
+        Modifiers::PUBLIC,
+        FuncRole::Normal,
+        vec![str_ty.clone()],
+        Some(void_ty.clone()),
+    );
+    let b_ib_rn = b_ib_rn.expect("InterfaceB::relayNamed body");
+    let (ib_rn_sink_iid, _) = emit_typed(
+        &mut m,
+        b_ib_rn,
+        Op::CallStatic {
+            callee: sink_override_named,
+            args: Box::new([ib_rn_params[1]]),
+        },
+        void_ty.clone(),
+    );
+    emit_no_res(&mut m, b_ib_rn, Op::Return { value: None });
+
+    // `ImplOverride` deliberately lists `InterfaceA` before `InterfaceB` so `CallGraph`'s
+    // pre-indexed `StaticTypeIndex` subtyping (`InterfaceB <: InterfaceA`) must select `InterfaceB`.
+    let impl_override_cid = add_static_class(
+        &mut m,
+        "Lpkg/ImplOverride;",
+        "pkg.ImplOverride",
+        Modifiers::PUBLIC,
+        ClassRole::Normal,
+        None,
+        vec![iface_a_cid, iface_b_cid],
+    );
+    let (impl_override_ctor, _, b_impl_ctor) = add_static_method(
+        &mut m,
+        impl_override_cid,
+        "<ctor>",
+        FunctionKind::Constructor,
+        Modifiers::PUBLIC,
+        FuncRole::Normal,
+        Vec::new(),
+        Some(void_ty.clone()),
+    );
+    emit_no_res(
+        &mut m,
+        b_impl_ctor.expect("ImplOverride::<ctor> body"),
+        Op::Return { value: None },
+    );
+
+    // Negative control: `ImplBaseOnly` implements only `InterfaceA` (`!NATIVE` defaults).
+    let impl_base_cid = add_static_class(
+        &mut m,
+        "Lpkg/ImplBaseOnly;",
+        "pkg.ImplBaseOnly",
+        Modifiers::PUBLIC,
+        ClassRole::Normal,
+        None,
+        vec![iface_a_cid],
+    );
+    let (impl_base_ctor, _, b_base_ctor) = add_static_method(
+        &mut m,
+        impl_base_cid,
+        "<ctor>",
+        FunctionKind::Constructor,
+        Modifiers::PUBLIC,
+        FuncRole::Normal,
+        Vec::new(),
+        Some(void_ty.clone()),
+    );
+    emit_no_res(
+        &mut m,
+        b_base_ctor.expect("ImplBaseOnly::<ctor> body"),
+        Op::Return { value: None },
+    );
+
+    let (_, _, b_main_opt) = add_static_method(
+        &mut m,
+        glob_cid,
+        "<cctor>",
+        FunctionKind::Function,
+        Modifiers::PUBLIC.union(Modifiers::STATIC),
+        FuncRole::ModuleInit,
+        Vec::new(),
+        Some(void_ty.clone()),
+    );
+    let b_main = b_main_opt.expect("cctor body");
+
+    let (_, over_obj) = emit_typed(
+        &mut m,
+        b_main,
+        Op::NewObject {
+            class: impl_override_cid,
+        },
+        Ty::Static(StaticTy::Reference(impl_override_cid)),
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: impl_override_ctor,
+            args: Box::new([over_obj]),
+        },
+        void_ty.clone(),
+    );
+
+    // Source via `CallVirt` against `InterfaceA::nativeVirtSource`, overridden as `NATIVE` on `InterfaceB`.
+    let (_, secret) = emit_typed(
+        &mut m,
+        b_main,
+        Op::CallVirt {
+            callee: ia_native_virt_src,
+            receiver: over_obj,
+            args: Box::new([]),
+        },
+        str_ty,
+    );
+
+    let (virt_native_sink_iid, _) = emit_typed(
+        &mut m,
+        b_main,
+        Op::CallVirt {
+            callee: ia_native_virt_sink,
+            receiver: over_obj,
+            args: Box::new([secret]),
+        },
+        void_ty.clone(),
+    );
+
+    let native_named_sym = m.sym.intern("nativeNamedSink");
+    let (named_native_sink_iid, _) = emit_typed(
+        &mut m,
+        b_main,
+        Op::EtsCallByName {
+            receiver: over_obj,
+            method: native_named_sym,
+            args: Box::new([secret]),
+        },
+        void_ty.clone(),
+    );
+
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallVirt {
+            callee: ia_relay_virt,
+            receiver: over_obj,
+            args: Box::new([secret]),
+        },
+        void_ty.clone(),
+    );
+
+    let relay_named_sym = m.sym.intern("relayNamed");
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::EtsCallByName {
+            receiver: over_obj,
+            method: relay_named_sym,
+            args: Box::new([secret]),
+        },
+        void_ty.clone(),
+    );
+
+    let (_, base_obj) = emit_typed(
+        &mut m,
+        b_main,
+        Op::NewObject {
+            class: impl_base_cid,
+        },
+        Ty::Static(StaticTy::Reference(impl_base_cid)),
+    );
+    emit_typed(
+        &mut m,
+        b_main,
+        Op::CallStatic {
+            callee: impl_base_ctor,
+            args: Box::new([base_obj]),
+        },
+        void_ty.clone(),
+    );
+    let (clean_virt_iid, _) = emit_typed(
+        &mut m,
+        b_main,
+        Op::CallVirt {
+            callee: ia_clean_virt,
+            receiver: base_obj,
+            args: Box::new([secret]),
+        },
+        void_ty.clone(),
+    );
+    let clean_named_sym = m.sym.intern("cleanOnlyNamed");
+    let (clean_named_iid, _) = emit_typed(
+        &mut m,
+        b_main,
+        Op::EtsCallByName {
+            receiver: base_obj,
+            method: clean_named_sym,
+            args: Box::new([secret]),
+        },
+        void_ty,
+    );
+    emit_no_res(&mut m, b_main, Op::Return { value: None });
+
+    assert_valid_ir(
+        &m,
+        "multi-interface default override CallVirt & EtsCallByName module (#146)",
+    );
+
+    // 1) Direct `TaintProblem` + `CallGraph` verification with `PlatformNameRules`
+    //    (renamed native leaves verify `build_sink_call_sites`, `call_matches_sink_leaf`,
+    //    `compute_class`, and `SourceSpec::CallReturn` indexing all thread `Some(callgraph)`).
+    let platform: Arc<dyn TaintPlatformModel> = Arc::new(MultiInterfacePlatform);
+    let direct_cfg = TaintConfig {
+        sources: vec![SourceSpec::CallReturn {
+            name: "platform.iface.virtSource".to_owned(),
+        }],
+        sinks: vec![
+            SinkSpec::Call {
+                name: "platform.iface.virtSink".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "platform.iface.namedSink".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "pkg.Audit.sinkOverrideVirt".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "pkg.Audit.sinkOverrideNamed".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "pkg.Audit.sinkBaseDefault".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "platform.iface.unexpectedBaseNative".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "cleanOnlyVirt".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "cleanOnlyNamed".to_owned(),
+            },
+        ],
+        platform_model: Some(Arc::clone(&platform)),
+        ..TaintConfig::default()
+    };
+    let links = ModuleLinkTable::build(&m);
+    let cg = CallGraph::build_with_links(&m, &links);
+    let oracle = Oracle::Rung0(Rung0AliasOracle::with_links_and_graph(
+        &m, &links, &cg, None,
+    ));
+    let registry = SummaryRegistry::with_builtins();
+    let prob = TaintProblem::new_with_links(&m, links.clone(), &cg, oracle, &registry, &direct_cfg);
+    let gap_cg = GapCallGraph::new(&cg, prob.gap_edges());
+    let ifds_res = IfdsSolver::new(&m, &prob, &gap_cg, IfdsConfig::default())
+        .with_block_func(links.block_func_slice())
+        .solve();
+    for pos_iid in [
+        virt_native_sink_iid,
+        named_native_sink_iid,
+        ib_rv_sink_iid,
+        ib_rn_sink_iid,
+    ] {
+        assert!(
+            !ifds_res.facts_at(pos_iid, &Fact::Zero).is_empty(),
+            "TaintProblem IFDS solve must reach overriding default-interface sink site {pos_iid:?}"
+        );
+    }
+    let _ = (clean_virt_iid, clean_named_iid);
+
+    // 2) End-to-end `run_taint` verification across alias rungs `[0, 1, 2]` both without
+    //    `platform_model` (bare native method names) and with `platform_model` (renamed platform rules).
+    for with_platform in [false, true] {
+        let (src_name, virt_sink_name, named_sink_name) = if with_platform {
+            (
+                "platform.iface.virtSource",
+                "platform.iface.virtSink",
+                "platform.iface.namedSink",
+            )
+        } else {
+            ("nativeVirtSource", "nativeVirtSink", "nativeNamedSink")
+        };
+        for rung in [0u8, 1u8, 2u8] {
+            let cfg = TaintConfig {
+                sources: vec![SourceSpec::CallReturn {
+                    name: src_name.to_owned(),
+                }],
+                sinks: vec![
+                    SinkSpec::Call {
+                        name: virt_sink_name.to_owned(),
+                    },
+                    SinkSpec::Call {
+                        name: named_sink_name.to_owned(),
+                    },
+                    SinkSpec::Call {
+                        name: "pkg.Audit.sinkOverrideVirt".to_owned(),
+                    },
+                    SinkSpec::Call {
+                        name: "pkg.Audit.sinkOverrideNamed".to_owned(),
+                    },
+                    SinkSpec::Call {
+                        name: "pkg.Audit.sinkBaseDefault".to_owned(),
+                    },
+                    SinkSpec::Call {
+                        name: "platform.iface.unexpectedBaseNative".to_owned(),
+                    },
+                    SinkSpec::Call {
+                        name: "cleanOnlyVirt".to_owned(),
+                    },
+                    SinkSpec::Call {
+                        name: "cleanOnlyNamed".to_owned(),
+                    },
+                ],
+                alias_rung: rung,
+                platform_model: with_platform.then(|| Arc::clone(&platform)),
+                ..TaintConfig::default()
+            };
+            let report = run_taint(&m, &cfg);
+            let hit_sinks: Vec<&str> = report.hits.iter().map(|h| h.sink.as_str()).collect();
+            for expected in [
+                virt_sink_name,
+                named_sink_name,
+                "pkg.Audit.sinkOverrideVirt",
+                "pkg.Audit.sinkOverrideNamed",
+            ] {
+                assert!(
+                    hit_sinks.contains(&expected),
+                    "with_platform={with_platform}, rung={rung}: expected hit on {expected}, got {hit_sinks:?}"
+                );
+            }
+            for unexpected in [
+                "pkg.Audit.sinkBaseDefault",
+                "platform.iface.unexpectedBaseNative",
+                "cleanOnlyVirt",
+                "cleanOnlyNamed",
+            ] {
+                assert!(
+                    !hit_sinks.contains(&unexpected),
+                    "with_platform={with_platform}, rung={rung}: unexpected false positive on {unexpected}, got {hit_sinks:?}"
+                );
+            }
+        }
+    }
+}

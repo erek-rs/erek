@@ -1054,6 +1054,7 @@ impl<'m> Pta<'m> {
                     | Op::AllocClosure { .. }
                     | Op::NewObject { .. }
                     | Op::NewArray { .. }
+                    | Op::EtsNullValue
                     | Op::DefineFunc { .. }
                     | Op::DefineClass(_)
                     | Op::DefineSendableClass(_)

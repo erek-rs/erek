@@ -13,9 +13,10 @@ use erek_ir::{BlockId, ConstView, FuncId, InstId, Module, ObjectEntry, Op, Value
 use crate::fact::{Fact, TaintBase, TaintFact, UNCAUGHT_EXCEPTION_VALUE};
 use crate::gap;
 use crate::names::{
-    CallSiteView, ClassPropStores, call_inst_name_candidates_with_rules, call_method_leaf,
-    emit_static_class_method_candidates, is_call_op, normalize_specifier_with_rules,
-    quick_callee_leaf_sym_with_rules, resolve_static_field_sym, static_call_method_leaf_sym,
+    CallInstCandidateCtx, CallSiteView, ClassPropStores, call_inst_name_candidates_indexed,
+    call_method_leaf, emit_static_class_method_candidates, is_call_op,
+    normalize_specifier_with_rules, quick_callee_leaf_sym_with_rules, resolve_static_field_sym,
+    static_call_method_leaf_sym,
 };
 use crate::oracle::Oracle;
 use crate::prototype::PrototypeResolver;
@@ -1207,11 +1208,14 @@ impl<'m> TaintProblem<'m> {
             if let Some(view) = CallSiteView::from_inst(self.module, inst) {
                 (
                     view.explicit_args.len(),
-                    call_inst_name_candidates_with_rules(
-                        self.module,
-                        &self.links,
-                        Some(&self.prop_stores),
-                        name_rules,
+                    call_inst_name_candidates_indexed(
+                        CallInstCandidateCtx {
+                            module: self.module,
+                            links: &self.links,
+                            prop_stores: Some(&self.prop_stores),
+                            static_dispatch: Some(&self.static_dispatch),
+                            name_rules,
+                        },
                         caller,
                         inst,
                         callees,

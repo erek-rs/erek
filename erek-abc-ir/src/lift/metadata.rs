@@ -566,6 +566,7 @@ pub fn lift_class_header<'f>(
         modifiers: cls_modifiers,
         source_lang: source_lang(class.source_lang),
         role,
+        static_type: erek_ir::module::StaticClassType::default(),
         super_class,
         interfaces,
         fields,

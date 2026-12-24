@@ -10,7 +10,7 @@ use crate::frame::FrameAbi;
 use crate::function::{EdgeKind, Loc};
 use crate::module::{
     ClassRole, Dialect, FuncRole, FunctionKind, Modifiers, ModuleRecord, ModuleRecordKind,
-    SourceLang,
+    SourceLang, StaticCallableRole, StaticClassType, StaticNominalRole,
 };
 use crate::op::{BinOp, DefineClassData, EnvBase, LexEnvKind, SwitchCase, SwitchData};
 use crate::ty::DynPrim;
@@ -123,6 +123,17 @@ fn const_ty_signature_and_op_visitors_visit_and_mutate_in_order() {
     assert_eq!(after_classes[256], 1256);
     assert_eq!(after_classes[257], 1900);
 
+    let mut st_union = StaticClassType::Union {
+        members: Box::new([
+            Ty::Static(StaticTy::Reference(ClassId::new(3))),
+            Ty::Static(StaticTy::Reference(ClassId::new(7))),
+        ]),
+    };
+    st_union.for_each_class_id_mut(|c| *c = ClassId::new(c.raw() + 50));
+    let mut seen_st_classes = Vec::new();
+    st_union.for_each_class_id(|c| seen_st_classes.push(c));
+    assert_eq!(seen_st_classes, vec![ClassId::new(53), ClassId::new(57)]);
+
     // 3. `EnvBase` & `Switch` ID visitors (`ValueId`, `ConstId`, `BlockId`).
     let mut put_lex = Op::PutLexVar {
         env: EnvBase::Value(ValueId::new(3)),
@@ -196,6 +207,7 @@ fn build_rich_module() -> Module {
 
     let mut cls = ClassData::new(g_desc, g_name);
     cls.role = ClassRole::Global;
+    cls.static_type = StaticClassType::PrimitiveReflect(Ty::Static(StaticTy::I32));
     cls.modifiers = Modifiers::PUBLIC;
     cls.source_lang = SourceLang::TypeScript;
     cls.source_file = Some(sf_sym);
@@ -240,6 +252,10 @@ fn build_rich_module() -> Module {
 
     let mut fd = FunctionData::new(ClassId::new(0), fn_name, FunctionKind::Function);
     fd.role = FuncRole::ModuleInit;
+    fd.static_role = StaticCallableRole::ClosureInvoke {
+        fixed_arity: Some(2),
+        has_rest: true,
+    };
     fd.frame_abi = FrameAbi::from_call_type_bits(0b1111);
     fd.sig = Some(Signature {
         return_ty: Some(Ty::Static(StaticTy::Reference(ClassId::new(0)))),
@@ -659,7 +675,15 @@ fn modules_structurally_eq_accepts_identical_and_pinpoints_mismatches() {
             .contains("classes[0].role mismatch")
     );
 
-    // 5. Function `frame_abi`, `role`, and `try_regions` mismatch.
+    let mut m_cst = a.clone();
+    m_cst.classes[0].static_type = StaticClassType::Nominal(StaticNominalRole::ObjectRoot);
+    assert!(
+        modules_structurally_eq(&a, &m_cst)
+            .unwrap_err()
+            .contains("classes[0].static_type mismatch")
+    );
+
+    // 5. Function `frame_abi`, `role`, `static_role`, and `try_regions` mismatch.
     let mut m_fabi = a.clone();
     m_fabi.functions[0].frame_abi = FrameAbi::HERMES_DEFAULT;
     assert!(
@@ -674,6 +698,14 @@ fn modules_structurally_eq_accepts_identical_and_pinpoints_mismatches() {
         modules_structurally_eq(&a, &m_frole)
             .unwrap_err()
             .contains("functions[0].role mismatch")
+    );
+
+    let mut m_fsrole = a.clone();
+    m_fsrole.functions[0].static_role = StaticCallableRole::AsyncImpl;
+    assert!(
+        modules_structurally_eq(&a, &m_fsrole)
+            .unwrap_err()
+            .contains("functions[0].static_role mismatch")
     );
 
     let mut m_try = a.clone();

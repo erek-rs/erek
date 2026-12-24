@@ -19,10 +19,10 @@ use erek_ir::{
 
 use crate::driver::{SinkSpec, SourceSpec, TaintConfig};
 use crate::names::{
-    CallSiteView, call_inst_name_candidates_with_rules, call_method_leaf,
+    CallInstCandidateCtx, CallSiteView, call_inst_name_candidates_indexed, call_method_leaf,
     callee_name_candidates_indexed_with_rules, emit_static_class_method_candidates, is_call_op,
     normalize_specifier_with_rules, quick_callee_leaf_sym_with_rules, static_call_method_leaf_sym,
-    static_call_name_candidates,
+    static_call_name_candidates_indexed,
 };
 use crate::platform::PlatformNameRules;
 
@@ -1104,9 +1104,15 @@ impl<'m> TaintProblem<'m> {
         } else if name_rules.is_none() {
             false
         } else {
-            static_call_name_candidates(self.module, inst, resolved_callees, name_rules)
-                .iter()
-                .any(|c| self.sink_leaves.contains(c.rsplit('.').next().unwrap_or(c)))
+            static_call_name_candidates_indexed(
+                self.module,
+                Some(&self.static_dispatch),
+                inst,
+                resolved_callees,
+                name_rules,
+            )
+            .iter()
+            .any(|c| self.sink_leaves.contains(c.rsplit('.').next().unwrap_or(c)))
         }
     }
 
@@ -1123,6 +1129,7 @@ impl<'m> TaintProblem<'m> {
             .map(|SinkSpec::Call { name }| name.as_str())
             .collect();
         let name_rules = self.name_rules();
+        let static_dispatch = &self.static_dispatch;
         let mut out = FuncBitSet::new(self.module.insts.len());
         for (call_iid, edge) in self.callgraph.sites() {
             if Some(edge.caller) == self.harness.fid {
@@ -1183,11 +1190,14 @@ impl<'m> TaintProblem<'m> {
                     continue;
                 }
             }
-            let mut cands: Vec<String> = call_inst_name_candidates_with_rules(
-                self.module,
-                &self.links,
-                Some(&self.prop_stores),
-                name_rules,
+            let mut cands: Vec<String> = call_inst_name_candidates_indexed(
+                CallInstCandidateCtx {
+                    module: self.module,
+                    links: &self.links,
+                    prop_stores: Some(&self.prop_stores),
+                    static_dispatch: Some(static_dispatch),
+                    name_rules,
+                },
                 edge.caller,
                 inst,
                 resolved_callees,
@@ -1357,8 +1367,9 @@ impl<'m> TaintProblem<'m> {
             {
                 return true;
             }
-            let cands = static_call_name_candidates(
+            let cands = static_call_name_candidates_indexed(
                 self.module,
+                Some(&self.static_dispatch),
                 inst,
                 self.callgraph.callees_of_call_at(call_iid),
                 name_rules,

@@ -15,7 +15,8 @@ use crate::function::{
 use crate::id::{BlockId, ClassId, ConstId, FieldId, FuncId, InstId, ModuleRecordId, Sym, ValueId};
 use crate::module::{
     AnnValue, Annotation, ClassData, EsModule, ExportDecl, FieldData, ImportDecl, Module,
-    ModuleRecord, ModuleRecordKind, ModuleRequest, Signature,
+    ModuleRecord, ModuleRecordKind, ModuleRequest, Signature, StaticCallableRole, StaticClassType,
+    StaticNominalRole,
 };
 use crate::op::{EnvBase, Op, SwitchCase, SwitchData};
 use crate::ty::{StaticTy, Ty};
@@ -434,6 +435,184 @@ impl Signature {
     }
 }
 
+impl StaticNominalRole {
+    /// Visit every [`Sym`] referenced by this static nominal role.
+    #[inline]
+    pub fn for_each_sym<F: FnMut(Sym)>(&self, mut f: F) {
+        match self {
+            StaticNominalRole::BoxedPrimitive(prim) => prim.for_each_sym(&mut f),
+            StaticNominalRole::Regular
+            | StaticNominalRole::ObjectRoot
+            | StaticNominalRole::NullType
+            | StaticNominalRole::StringType
+            | StaticNominalRole::BigIntType
+            | StaticNominalRole::Promise
+            | StaticNominalRole::ResizableArray { readonly: _ }
+            | StaticNominalRole::BaseEnum
+            | StaticNominalRole::FunctionalInterface {
+                fixed_arity: _,
+                has_rest: _,
+                throwing: _,
+            }
+            | StaticNominalRole::LambdaBase {
+                fixed_arity: _,
+                has_rest: _,
+            }
+            | StaticNominalRole::LambdaCarrier
+            | StaticNominalRole::InterfaceObjectLiteral
+            | StaticNominalRole::PartialWrapper => {}
+        }
+    }
+
+    /// Visit each mutable [`Sym`] referenced by this static nominal role.
+    #[inline]
+    pub fn for_each_sym_mut<'a, F: FnMut(&'a mut Sym)>(&'a mut self, mut f: F) {
+        match self {
+            StaticNominalRole::BoxedPrimitive(prim) => prim.for_each_sym_mut(&mut f),
+            StaticNominalRole::Regular
+            | StaticNominalRole::ObjectRoot
+            | StaticNominalRole::NullType
+            | StaticNominalRole::StringType
+            | StaticNominalRole::BigIntType
+            | StaticNominalRole::Promise
+            | StaticNominalRole::ResizableArray { readonly: _ }
+            | StaticNominalRole::BaseEnum
+            | StaticNominalRole::FunctionalInterface {
+                fixed_arity: _,
+                has_rest: _,
+                throwing: _,
+            }
+            | StaticNominalRole::LambdaBase {
+                fixed_arity: _,
+                has_rest: _,
+            }
+            | StaticNominalRole::LambdaCarrier
+            | StaticNominalRole::InterfaceObjectLiteral
+            | StaticNominalRole::PartialWrapper => {}
+        }
+    }
+
+    /// Visit every [`ClassId`] referenced by this static nominal role.
+    #[inline]
+    pub fn for_each_class_id<F: FnMut(ClassId)>(&self, mut f: F) {
+        match self {
+            StaticNominalRole::BoxedPrimitive(prim) => prim.for_each_class_id(&mut f),
+            StaticNominalRole::Regular
+            | StaticNominalRole::ObjectRoot
+            | StaticNominalRole::NullType
+            | StaticNominalRole::StringType
+            | StaticNominalRole::BigIntType
+            | StaticNominalRole::Promise
+            | StaticNominalRole::ResizableArray { readonly: _ }
+            | StaticNominalRole::BaseEnum
+            | StaticNominalRole::FunctionalInterface {
+                fixed_arity: _,
+                has_rest: _,
+                throwing: _,
+            }
+            | StaticNominalRole::LambdaBase {
+                fixed_arity: _,
+                has_rest: _,
+            }
+            | StaticNominalRole::LambdaCarrier
+            | StaticNominalRole::InterfaceObjectLiteral
+            | StaticNominalRole::PartialWrapper => {}
+        }
+    }
+
+    /// Visit each mutable [`ClassId`] referenced by this static nominal role.
+    #[inline]
+    pub fn for_each_class_id_mut<'a, F: FnMut(&'a mut ClassId)>(&'a mut self, mut f: F) {
+        match self {
+            StaticNominalRole::BoxedPrimitive(prim) => prim.for_each_class_id_mut(&mut f),
+            StaticNominalRole::Regular
+            | StaticNominalRole::ObjectRoot
+            | StaticNominalRole::NullType
+            | StaticNominalRole::StringType
+            | StaticNominalRole::BigIntType
+            | StaticNominalRole::Promise
+            | StaticNominalRole::ResizableArray { readonly: _ }
+            | StaticNominalRole::BaseEnum
+            | StaticNominalRole::FunctionalInterface {
+                fixed_arity: _,
+                has_rest: _,
+                throwing: _,
+            }
+            | StaticNominalRole::LambdaBase {
+                fixed_arity: _,
+                has_rest: _,
+            }
+            | StaticNominalRole::LambdaCarrier
+            | StaticNominalRole::InterfaceObjectLiteral
+            | StaticNominalRole::PartialWrapper => {}
+        }
+    }
+}
+
+impl StaticClassType {
+    /// Visit every [`Sym`] inside this [`StaticClassType`] iteratively.
+    pub fn for_each_sym<F: FnMut(Sym)>(&self, mut f: F) {
+        match self {
+            StaticClassType::Nominal(role) => role.for_each_sym(&mut f),
+            StaticClassType::FixedArray { elem } | StaticClassType::PrimitiveReflect(elem) => {
+                elem.for_each_sym(&mut f);
+            }
+            StaticClassType::Union { members } => {
+                for member in members {
+                    member.for_each_sym(&mut f);
+                }
+            }
+        }
+    }
+
+    /// Visit each mutable [`Sym`] inside this [`StaticClassType`] iteratively.
+    pub fn for_each_sym_mut<'a, F: FnMut(&'a mut Sym)>(&'a mut self, mut f: F) {
+        match self {
+            StaticClassType::Nominal(role) => role.for_each_sym_mut(&mut f),
+            StaticClassType::FixedArray { elem } | StaticClassType::PrimitiveReflect(elem) => {
+                elem.for_each_sym_mut(&mut f);
+            }
+            StaticClassType::Union { members } => {
+                for member in members {
+                    member.for_each_sym_mut(&mut f);
+                }
+            }
+        }
+    }
+
+    /// Visit every [`ClassId`] inside this [`StaticClassType`] iteratively in
+    /// left-to-right pre-order.
+    pub fn for_each_class_id<F: FnMut(ClassId)>(&self, mut f: F) {
+        match self {
+            StaticClassType::Nominal(role) => role.for_each_class_id(&mut f),
+            StaticClassType::FixedArray { elem } | StaticClassType::PrimitiveReflect(elem) => {
+                elem.for_each_class_id(&mut f);
+            }
+            StaticClassType::Union { members } => {
+                for member in members {
+                    member.for_each_class_id(&mut f);
+                }
+            }
+        }
+    }
+
+    /// Visit each mutable [`ClassId`] inside this [`StaticClassType`]
+    /// iteratively in left-to-right pre-order.
+    pub fn for_each_class_id_mut<'a, F: FnMut(&'a mut ClassId)>(&'a mut self, mut f: F) {
+        match self {
+            StaticClassType::Nominal(role) => role.for_each_class_id_mut(&mut f),
+            StaticClassType::FixedArray { elem } | StaticClassType::PrimitiveReflect(elem) => {
+                elem.for_each_class_id_mut(&mut f);
+            }
+            StaticClassType::Union { members } => {
+                for member in members {
+                    member.for_each_class_id_mut(&mut f);
+                }
+            }
+        }
+    }
+}
+
 impl ImportDecl {
     /// Visit every [`Sym`] in this import declaration.
     pub fn for_each_sym<F: FnMut(Sym)>(&self, mut f: F) {
@@ -798,6 +977,32 @@ impl Signature {
     }
 }
 
+impl StaticClassType {
+    /// Remap all [`Sym`] and [`ClassId`] references inside this [`StaticClassType`] iteratively.
+    pub fn remap_ids<R: IdRemapper>(&mut self, remapper: &mut R) {
+        self.for_each_sym_mut(|s| *s = remapper.remap_sym(*s));
+        self.for_each_class_id_mut(|c| *c = remapper.remap_class(*c));
+    }
+}
+
+impl StaticCallableRole {
+    /// Remap any ID references inside this [`StaticCallableRole`].
+    #[inline]
+    pub fn remap_ids<R: IdRemapper>(&mut self, _remapper: &mut R) {
+        match self {
+            StaticCallableRole::Regular
+            | StaticCallableRole::AccessorGetter
+            | StaticCallableRole::AccessorSetter
+            | StaticCallableRole::AsyncImpl
+            | StaticCallableRole::ClosureInvoke {
+                fixed_arity: _,
+                has_rest: _,
+            }
+            | StaticCallableRole::LambdaBody => {}
+        }
+    }
+}
+
 impl EnvBase {
     /// Remap the SSA [`ValueId`] carried by [`EnvBase::Value`], if present.
     #[inline]
@@ -1114,8 +1319,8 @@ impl ModuleRecord {
 
 impl ClassData {
     /// Remap every ID reference inside this [`ClassData`] (`descriptor`, `name`,
-    /// `super_class`, `interfaces`, `fields`, `methods`, `annotations`,
-    /// `source_file`, `module_record`, and `scope_names`).
+    /// `static_type`, `super_class`, `interfaces`, `fields`, `methods`,
+    /// `annotations`, `source_file`, `module_record`, and `scope_names`).
     pub fn remap_ids<R: IdRemapper>(&mut self, remapper: &mut R) {
         let ClassData {
             descriptor,
@@ -1123,6 +1328,7 @@ impl ClassData {
             modifiers: _,
             source_lang: _,
             role: _,
+            static_type,
             super_class,
             interfaces,
             fields,
@@ -1134,6 +1340,7 @@ impl ClassData {
         } = self;
         *descriptor = remapper.remap_sym(*descriptor);
         *name = remapper.remap_sym(*name);
+        static_type.remap_ids(remapper);
         if let Some(sc) = super_class {
             *sc = remapper.remap_class(*sc);
         }
@@ -1185,6 +1392,7 @@ impl FunctionData {
                     explicit: _,
                 },
             role: _,
+            static_role,
             is_external: _,
             params,
             frame_init_consts,
@@ -1195,6 +1403,7 @@ impl FunctionData {
         } = self;
         *class_id = remapper.remap_class(*class_id);
         *name = remapper.remap_sym(*name);
+        static_role.remap_ids(remapper);
         if let Some(s) = sig {
             s.remap_ids(remapper);
         }
@@ -1411,6 +1620,7 @@ pub fn modules_structurally_eq(a: &Module, b: &Module) -> Result<(), String> {
             modifiers: a_mods,
             source_lang: a_lang,
             role: a_role,
+            static_type: a_static_ty,
             super_class: a_super,
             interfaces: a_ifaces,
             fields: a_fields,
@@ -1426,6 +1636,7 @@ pub fn modules_structurally_eq(a: &Module, b: &Module) -> Result<(), String> {
             modifiers: b_mods,
             source_lang: b_lang,
             role: b_role,
+            static_type: b_static_ty,
             super_class: b_super,
             interfaces: b_ifaces,
             fields: b_fields,
@@ -1441,6 +1652,7 @@ pub fn modules_structurally_eq(a: &Module, b: &Module) -> Result<(), String> {
         check_eq(&format!("{p}.modifiers"), a_mods, b_mods)?;
         check_eq(&format!("{p}.source_lang"), a_lang, b_lang)?;
         check_eq(&format!("{p}.role"), a_role, b_role)?;
+        check_eq(&format!("{p}.static_type"), a_static_ty, b_static_ty)?;
         check_eq(&format!("{p}.super_class"), a_super, b_super)?;
         check_slice_eq(&format!("{p}.interfaces"), a_ifaces, b_ifaces)?;
         check_eq(
@@ -1556,6 +1768,7 @@ pub fn modules_structurally_eq(a: &Module, b: &Module) -> Result<(), String> {
                     explicit: a_explicit,
                 },
             role: a_f_role,
+            static_role: a_f_srole,
             is_external: a_ext,
             params: a_params,
             frame_init_consts: a_fic,
@@ -1583,6 +1796,7 @@ pub fn modules_structurally_eq(a: &Module, b: &Module) -> Result<(), String> {
                     explicit: b_explicit,
                 },
             role: b_f_role,
+            static_role: b_f_srole,
             is_external: b_ext,
             params: b_params,
             frame_init_consts: b_fic,
@@ -1604,6 +1818,7 @@ pub fn modules_structurally_eq(a: &Module, b: &Module) -> Result<(), String> {
         check_eq(&format!("{p}.frame_abi.has_extra_argc"), a_extra, b_extra)?;
         check_eq(&format!("{p}.frame_abi.explicit"), a_explicit, b_explicit)?;
         check_eq(&format!("{p}.role"), a_f_role, b_f_role)?;
+        check_eq(&format!("{p}.static_role"), a_f_srole, b_f_srole)?;
         check_eq(&format!("{p}.is_external"), a_ext, b_ext)?;
         check_slice_eq(&format!("{p}.params"), a_params, b_params)?;
         check_slice_eq(&format!("{p}.frame_init_consts"), a_fic, b_fic)?;

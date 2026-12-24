@@ -230,6 +230,7 @@ impl<'m> PtaSession<'m> {
                     self.base,
                     &engine.reactive,
                     &engine.env_stack_at,
+                    &engine.static_tables,
                     &all_roots,
                     &self.accumulated_roots,
                     MAX_SLICED_BASE_HOP,
@@ -334,8 +335,11 @@ impl<'m> PtaSession<'m> {
                 externally_invocable_bits[fi >> 6] |= 1u64 << (fi & 63);
             }
             check_cancel(cancel)?;
+            let mut graph = self.base.clone();
+            let bound_tables = graph.ensure_bound_to(self.module);
+            let canonical_ets_null_site = bound_tables.canonical_ets_null_site;
             return Ok(PtaOutcome {
-                graph: self.base.clone(),
+                graph,
                 tables: Rung2Tables {
                     answer_slot,
                     answer_entries: Vec::new(),
@@ -347,6 +351,7 @@ impl<'m> PtaSession<'m> {
                     known_sites_valid_bits: Box::new([]),
                     scanned_complete_bits: Box::new([]),
                     closed_dispatch: None,
+                    canonical_ets_null_site,
                 },
                 stats: PtaStats {
                     env_rounds: self.env_rounds,
@@ -372,6 +377,7 @@ impl<'m> PtaSession<'m> {
             known_sites_valid_bits,
             scanned_complete_bits,
             closed_dispatch,
+            canonical_ets_null_site,
             stats,
         ) = engine.try_into_solved(
             self.env_rounds,
@@ -394,6 +400,7 @@ impl<'m> PtaSession<'m> {
                 known_sites_valid_bits,
                 scanned_complete_bits,
                 closed_dispatch,
+                canonical_ets_null_site,
             },
             stats,
         })

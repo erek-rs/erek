@@ -3,7 +3,9 @@
 
 use crate::frame::FrameAbi;
 use crate::id::{BlockId, ClassId, ConstId, InstId, Sym, ValueId};
-use crate::module::{Annotation, Dialect, FuncRole, FunctionKind, Modifiers, Signature};
+use crate::module::{
+    Annotation, Dialect, FuncRole, FunctionKind, Modifiers, Signature, StaticCallableRole,
+};
 use crate::op::Op;
 use crate::ty::Ty;
 
@@ -245,6 +247,9 @@ pub struct FunctionData {
     /// Semantic execution role (`Normal`, `ModuleInit`, `ClassStaticInit`, or
     /// `SyntheticHarness`).
     pub role: FuncRole,
+    /// Static callable role (`Regular`, `AccessorGetter`, `AccessorSetter`,
+    /// `AsyncImpl`, `ClosureInvoke`, or `LambdaBody`; `#146`).
+    pub static_role: StaticCallableRole,
     /// External/native attachment point (T6): the IR carries no native
     /// bodies; taint summaries register against `(name, arity)` keys
     /// outside the IR.
@@ -314,6 +319,7 @@ impl FunctionData {
             dialect,
             frame_abi: FrameAbi::for_dialect(dialect, modifiers),
             role: FuncRole::Normal,
+            static_role: StaticCallableRole::Regular,
             is_external: modifiers.contains(Modifiers::EXTERNAL),
             params: Vec::new(),
             frame_init_consts: Vec::new(),

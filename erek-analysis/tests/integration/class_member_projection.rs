@@ -4541,7 +4541,7 @@ fn reactive_view_own_def_bridge_pre_read_super_and_delete_soundness() {
     let s_state_cell = intern(&mut m, "ReactiveStateCell");
     let s_get = intern(&mut m, "get");
 
-    // `B2.1` + `B2.2` slots & bridged public names on `SlotSemanticsPage`:
+    // Own-property definition, setter-free store, and bridged public names on `SlotSemanticsPage` (`#97`):
     let s_uncert_sp = intern(&mut m, "__uncertStoreProp");
     let s_own_def = intern(&mut m, "__ownDefWrap");
     let s_cert_sp = intern(&mut m, "__certSetterFreeWrap");
@@ -4549,12 +4549,12 @@ fn reactive_view_own_def_bridge_pre_read_super_and_delete_soundness() {
     let s_cond_prop = intern(&mut m, "condProp");
     let s_good_prop = intern(&mut m, "goodProp");
 
-    // `B2.3` slots on `PreReadPage` & `EarlyHelperPage`:
+    // Pre-initialization read slots on `PreReadPage` & `EarlyHelperPage` (`#97`):
     let s_pre_read = intern(&mut m, "__preRead");
     let s_early_wrap = intern(&mut m, "__earlyWrap");
     let s_early_helper = intern(&mut m, "earlyHelper");
 
-    // `MINOR.2` / `v5 MINOR #1` slots on `BothSuperPage`, `CondSuperPage`, `NoSuperPage` & `DeletedOwnPage`:
+    // Super-delegation and own-slot deletion cases on `BothSuperPage`, `CondSuperPage`, `NoSuperPage` & `DeletedOwnPage` (`#97`):
     let s_both_super_wrap = intern(&mut m, "__bothSuperWrap");
     let s_cond_super_wrap = intern(&mut m, "__condSuperWrap");
     let s_no_super_wrap = intern(&mut m, "__noSuperWrap");
@@ -4563,7 +4563,7 @@ fn reactive_view_own_def_bridge_pre_read_super_and_delete_soundness() {
     let mut all_wrappers: Vec<(FuncId, InstId, erek_ir::ValueId)> = Vec::new();
     let mut all_wrapper_gets: Vec<(FuncId, InstId, erek_ir::ValueId, InstId)> = Vec::new();
 
-    // ── 1. `SlotSemanticsPage extends SdkReactiveBase` (`B2.1` + `B2.2`) ──
+    // ── 1. `SlotSemanticsPage extends SdkReactiveBase` (own-prop vs conditional/uncertified stores, `#97`) ──
     let (slot_page_ctor, sp_p) = add_static_func(&mut m, "SlotSemanticsPage", 1);
     {
         let b0 = entry_of(&m, slot_page_ctor);
@@ -4631,7 +4631,7 @@ fn reactive_view_own_def_bridge_pre_read_super_and_delete_soundness() {
             },
         );
         // (a) Uncertified `Op::StoreProp` (placed after (b) & (c) so it does not act as a pre-init
-        //     `[[Set]]` hazard for (b)/(c), isolating `B2.1` own-prop requirement): MUST stay open!
+        //     `[[Set]]` hazard for (b)/(c), isolating the own-prop requirement): MUST stay open!
         let w_uncert = mk_cell(&mut m, b0, &mut all_wrappers);
         emit_void(
             &mut m,
@@ -4642,7 +4642,7 @@ fn reactive_view_own_def_bridge_pre_read_super_and_delete_soundness() {
                 value: w_uncert,
             },
         );
-        // (d) Conditional `Op::StoreOwnPropName` backing `condProp` bridge (`B2.2`): MUST stay open!
+        // (d) Conditional `Op::StoreOwnPropName` backing `condProp` bridge: MUST stay open!
         let w_cond = mk_cell(&mut m, b0, &mut all_wrappers);
         emit_void(
             &mut m,
@@ -4672,7 +4672,7 @@ fn reactive_view_own_def_bridge_pre_read_super_and_delete_soundness() {
         emit_void(&mut m, b_join, Op::Return { value: Some(sup) });
     }
 
-    // ── 2. `PreReadPage extends SdkReactiveBase` (`B2.3` direct pre-init read in ctor) ──
+    // ── 2. `PreReadPage extends SdkReactiveBase` (direct pre-init read in ctor, `#97`) ──
     let (pre_read_ctor, pr_p) = add_static_func(&mut m, "PreReadPage", 0);
     let in_ctor_pre_read_call = {
         let b = entry_of(&m, pre_read_ctor);
@@ -4762,7 +4762,7 @@ fn reactive_view_own_def_bridge_pre_read_super_and_delete_soundness() {
         pre_call_iid
     };
 
-    // ── 3. `EarlyHelperPage extends SdkReactiveBase` (`B2.3` `this.earlyHelper()` before init) ──
+    // ── 3. `EarlyHelperPage extends SdkReactiveBase` (`this.earlyHelper()` before init, `#97`) ──
     let (early_helper_fn, eh_p) = add_static_func(&mut m, "earlyHelper", 0);
     let early_helper_read_call = {
         let b = entry_of(&m, early_helper_fn);
@@ -5078,7 +5078,7 @@ fn reactive_view_own_def_bridge_pre_read_super_and_delete_soundness() {
         );
     }
 
-    // ── 5. `DeletedOwnPage extends SdkReactiveBase` (`MINOR.2` `StoreOwnPropName` + `DeleteProp`) ──
+    // ── 5. `DeletedOwnPage extends SdkReactiveBase` (`StoreOwnPropName` + `DeleteProp`, `#97`) ──
     let (del_page_ctor, dp_p) = add_static_func(&mut m, "DeletedOwnPage", 0);
     {
         let b = entry_of(&m, del_page_ctor);
@@ -5531,7 +5531,7 @@ fn reactive_view_own_def_bridge_pre_read_super_and_delete_soundness() {
         false,
     );
 
-    // `B2.1` + `B2.2` + `v5 MINOR #1` positive controls: `StoreOwnPropName`, certified `StoreProp`,
+    // Positive controls (`#97`): `StoreOwnPropName`, certified `StoreProp`,
     // bridge backed by `StoreOwnPropName`, and both-branches `super()` with `this`-param own store
     // MUST close cleanly to `[fn_a]`:
     for closed_call in [
@@ -5550,25 +5550,22 @@ fn reactive_view_own_def_bridge_pre_read_super_and_delete_soundness() {
         );
     }
 
-    // `B2.1` (uncertified `StoreProp`), `B2.2` (bridge over conditional backing slot),
-    // `B2.3` (direct pre-init read & `this.earlyHelper()` before init), and
-    // `MINOR.2` / `v5 MINOR #1` (conditional `super()`, missing `super()`, & `DeleteProp`) MUST ALL stay open!
+    // Uncertified `StoreProp`, bridge over conditional backing slot, direct pre-init read,
+    // `this.earlyHelper()` before init, conditional `super()`, missing `super()`, and `DeleteProp`
+    // MUST ALL stay open (`#97`)!
     for (label, open_call) in [
-        ("B2.1 uncertified StoreProp", uncert_sp_call),
+        ("uncertified StoreProp", uncert_sp_call),
         (
-            "B2.2 bridge over conditional backing slot",
+            "bridge over conditional backing slot",
             bridged_cond_prop_call,
         ),
-        ("B2.3 in-ctor pre-init read", in_ctor_pre_read_call),
-        ("B2.3 post-ctor pre-read slot", post_ctor_pre_read_call),
-        ("B2.3 earlyHelper pre-init read", early_helper_read_call),
-        (
-            "B2.3 post-ctor earlyHelper slot",
-            post_ctor_early_helper_call,
-        ),
-        ("MINOR #1 conditional super()", cond_super_call),
-        ("MINOR #1 missing super()", no_super_call),
-        ("MINOR.2 DeleteProp on own slot", deleted_own_call),
+        ("in-ctor pre-init read", in_ctor_pre_read_call),
+        ("post-ctor pre-read slot", post_ctor_pre_read_call),
+        ("earlyHelper pre-init read", early_helper_read_call),
+        ("post-ctor earlyHelper slot", post_ctor_early_helper_call),
+        ("conditional super()", cond_super_call),
+        ("missing super()", no_super_call),
+        ("DeleteProp on own slot", deleted_own_call),
     ] {
         assert!(
             !closed.is_call_closed(open_call),
@@ -5638,7 +5635,7 @@ fn pta_opaque_subclass_blocks_inherited_bridge_and_unseals_invalidated_accessor_
     let c_undef = m.consts.intern(Const::Undefined);
     let empty_arr = m.consts.push_array(vec![c_zero]);
 
-    // 1. `M1.4`: `BaseBridgeCls` + `SubOpaqueCls extends BaseBridgeCls` (`1.5: 7`).
+    // 1. Opaque subclass member table (`BaseBridgeCls` + `SubOpaqueCls extends BaseBridgeCls`, `#97`).
     let base_bridge_cls = emit(
         &mut m,
         eb,
@@ -5702,8 +5699,8 @@ fn pta_opaque_subclass_blocks_inherited_bridge_and_unseals_invalidated_accessor_
         },
     );
 
-    // 2. `MINOR.1`: `DefineGetterSetterByValue` invalidated by subsequent dynamic prototype writes
-    //    must also remove `att_iid` from `sealed_accessor_attach_insts`!
+    // 2. `DefineGetterSetterByValue` invalidated by subsequent dynamic prototype writes
+    //    must also remove `att_iid` from `sealed_accessor_attach_insts` (`#97`)!
     let undef_val = emit(&mut m, eb, Op::LoadConst(c_undef));
     let seven_val = emit(&mut m, eb, Op::LoadConst(c_seven));
     let key_str = load_string(&mut m, eb, "acc");
@@ -5874,7 +5871,7 @@ fn pta_opaque_subclass_blocks_inherited_bridge_and_unseals_invalidated_accessor_
 }
 
 #[test]
-fn reactive_view_v5_phi_alias_setter_and_in_ctor_wrapper_mutation_soundness() {
+fn reactive_view_phi_alias_setter_and_in_ctor_wrapper_mutation_soundness() {
     use erek_analysis::callgraph::{
         ReactiveWrapperKind, WrapperCallSite, WrapperMethodOp, WrapperMethodSite,
     };
@@ -5882,8 +5879,8 @@ fn reactive_view_v5_phi_alias_setter_and_in_ctor_wrapper_mutation_soundness() {
     use erek_analysis::dataflow::lex_env::StaticLexEnvIndex;
     use erek_ir::OwnStoreKind;
 
-    // ── Module A: `BLOCKER #1` (mixed `Phi(sup, other)` alias pre-init escape) &
-    //              `BLOCKER #2` (`StoreProp(sup, "other", 1)` triggering inline `set other(v)`) ──
+    // ── Module A: mixed `Phi(sup, other)` alias pre-init escape &
+    //              `StoreProp(sup, "other", 1)` triggering inline `set other(v)` (`#97`) ──
     {
         let mut m = mk_module();
         let mk_noop = |m: &mut erek_ir::Module, name: &str| -> FuncId {
@@ -6418,16 +6415,10 @@ fn reactive_view_v5_phi_alias_setter_and_in_ctor_wrapper_mutation_soundness() {
         );
 
         for (label, open_call) in [
-            ("BLOCKER #1 phiHelper pre-init read", phi_helper_read_call),
-            ("BLOCKER #1 post-ctor phi-escaped slot", post_phi_esc_call),
-            (
-                "BLOCKER #2 inline setter pre-init read",
-                setter_pre_read_call,
-            ),
-            (
-                "BLOCKER #2 post-ctor setter-escaped slot",
-                post_setter_esc_call,
-            ),
+            ("phiHelper pre-init read", phi_helper_read_call),
+            ("post-ctor phi-escaped slot", post_phi_esc_call),
+            ("inline setter pre-init read", setter_pre_read_call),
+            ("post-ctor setter-escaped slot", post_setter_esc_call),
         ] {
             assert!(
                 !closed.is_call_closed(open_call),
@@ -6437,8 +6428,8 @@ fn reactive_view_v5_phi_alias_setter_and_in_ctor_wrapper_mutation_soundness() {
         }
     }
 
-    // ── Module B: `BLOCKER #3` (in-constructor `this.__mutInCtorWrap.set(unknownParam)`
-    //              must invalidate `wrapper_prov` for both direct `.get()` and bridged getter) ──
+    // ── Module B: in-constructor `this.__mutInCtorWrap.set(unknownParam)`
+    //              must invalidate `wrapper_prov` for both direct `.get()` and bridged getter (`#97`) ──
     {
         let mut m = mk_module();
         let (fn_a, _) = add_static_func(&mut m, "fnA", 0);
@@ -6743,11 +6734,8 @@ fn reactive_view_v5_phi_alias_setter_and_in_ctor_wrapper_mutation_soundness() {
         );
 
         for (label, open_call) in [
-            (
-                "BLOCKER #3 direct py.__mutInCtorWrap.get()()",
-                direct_wrap_get_call,
-            ),
-            ("BLOCKER #3 bridged py.mutProp()", bridged_mut_prop_call),
+            ("direct py.__mutInCtorWrap.get()()", direct_wrap_get_call),
+            ("bridged py.mutProp()", bridged_mut_prop_call),
         ] {
             assert!(
                 !closed.is_call_closed(open_call),
@@ -8352,7 +8340,7 @@ fn shared_provider_wrapper_across_aliases_propagates_poison_and_dominates_public
     ] {
         assert!(
             !closed.is_call_closed(open_call),
-            "v7 B1 shared provider wrapper {label} ({open_call:?}) must NOT revive to fnSharedInit"
+            "shared provider wrapper {label} ({open_call:?}) must NOT revive to fnSharedInit"
         );
         assert_eq!(closed.resolved_callees(open_call), None);
     }
@@ -9141,7 +9129,7 @@ fn reprovided_consumer_and_shared_provider_bidirectional_component_join() {
     ] {
         assert!(
             !closed.is_call_closed(open_call),
-            "v8 B1 re-provided poisoned component {label} ({open_call:?}) must remain open"
+            "re-provided poisoned component {label} ({open_call:?}) must remain open"
         );
         assert_eq!(closed.resolved_callees(open_call), None);
     }
@@ -9177,12 +9165,12 @@ fn reprovided_consumer_and_shared_provider_bidirectional_component_join() {
     ] {
         assert!(
             closed.is_call_closed(closed_call),
-            "v8 B1 bidirectional known-write component {label} ({closed_call:?}) must close to [fnA, fnB]"
+            "bidirectional known-write component {label} ({closed_call:?}) must close to [fnA, fnB]"
         );
         assert_eq!(
             closed.resolved_callees(closed_call),
             Some(expected_ab.as_slice()),
-            "v8 B1 {label} must resolve to exact union [fnA, fnB]"
+            "{label} must resolve to exact union [fnA, fnB]"
         );
     }
 }
@@ -10817,13 +10805,10 @@ fn mixed_mapped_and_unmapped_get_lex_var_aliases_and_parent_setter_interference(
         // Negative case `UnmappedReadEscapedPage` MUST remain open on both pre-init and post-ctor reads!
         for (label, open_call) in [
             (
-                "v7 M1 isolated unmapped GetLexVar pre-init helper read",
+                "isolated unmapped GetLexVar pre-init helper read",
                 bad_helper_read_call,
             ),
-            (
-                "v7 M1 isolated unmapped GetLexVar post-ctor read",
-                page_bad_call,
-            ),
+            ("isolated unmapped GetLexVar post-ctor read", page_bad_call),
         ] {
             assert!(
                 !closed.is_call_closed(open_call),
@@ -19793,10 +19778,11 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         let (c_run, crb, _) = add_rec_fn(&mut mv, cid_m, "FactoryHostCls_run", FuncRole::Normal, 0);
         emit_void(&mut mv, crb, Op::Return { value: None });
 
-        let (v19_safe_fn, vsb, _) = add_rec_fn(&mut mv, cid_m, "v19_safe_fn", FuncRole::Normal, 0);
+        let (refl_safe_fn, vsb, _) =
+            add_rec_fn(&mut mv, cid_m, "reflective_safe_fn", FuncRole::Normal, 0);
         emit_void(&mut mv, vsb, Op::Return { value: None });
 
-        let mk_v19_base_ctor = |m: &mut Module, name: &str| -> (FuncId, InstId) {
+        let mk_refl_base_ctor = |m: &mut Module, name: &str| -> (FuncId, InstId) {
             let (ctor_fid, bb, bp) = add_rec_fn(m, cid_m, name, FuncRole::Normal, 1);
             let fn_call = emit_inst(
                 m,
@@ -19811,13 +19797,12 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
             emit_void(m, bb, Op::Return { value: Some(bp[2]) });
             (ctor_fid, fn_call)
         };
-        let (base_rc_ctor, base_rc_fn_call) = mk_v19_base_ctor(&mut mv, "V19BaseReflectConstruct");
+        let (base_rc_ctor, base_rc_fn_call) = mk_refl_base_ctor(&mut mv, "BaseReflectConstruct");
         let (base_rcs_ctor, base_rcs_fn_call) =
-            mk_v19_base_ctor(&mut mv, "V19BaseReflectConstructSpread");
-        let (clean_base_ctor, clean_base_fn_call) =
-            mk_v19_base_ctor(&mut mv, "V19CleanControlBase");
+            mk_refl_base_ctor(&mut mv, "BaseReflectConstructSpread");
+        let (clean_base_ctor, clean_base_fn_call) = mk_refl_base_ctor(&mut mv, "CleanControlBase");
 
-        let mk_v19_invoke_fn = |m: &mut Module, name: &str| -> (FuncId, InstId) {
+        let mk_refl_invoke_fn = |m: &mut Module, name: &str| -> (FuncId, InstId) {
             let (inv_fid, ib, ip) = add_rec_fn(m, cid_m, name, FuncRole::Normal, 1);
             let fn_call = emit_inst(
                 m,
@@ -19832,25 +19817,18 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
             emit_void(m, ib, Op::Return { value: None });
             (inv_fid, fn_call)
         };
-        let (inv_ra_fid, inv_ra_fn_call) = mk_v19_invoke_fn(&mut mv, "v19_invoke_reflect_apply");
+        let (inv_ra_fid, inv_ra_fn_call) = mk_refl_invoke_fn(&mut mv, "invoke_reflect_apply");
         let (inv_ras_fid, inv_ras_fn_call) =
-            mk_v19_invoke_fn(&mut mv, "v19_invoke_reflect_apply_spread");
-        let (inv_ap_fid, inv_ap_fn_call) = mk_v19_invoke_fn(&mut mv, "v19_invoke_proto_apply");
+            mk_refl_invoke_fn(&mut mv, "invoke_reflect_apply_spread");
+        let (inv_ap_fid, inv_ap_fn_call) = mk_refl_invoke_fn(&mut mv, "invoke_proto_apply");
         let (inv_aps_fid, inv_aps_fn_call) =
-            mk_v19_invoke_fn(&mut mv, "v19_invoke_proto_apply_spread");
-        let (inv_ca_fid, inv_ca_fn_call) = mk_v19_invoke_fn(&mut mv, "v19_invoke_proto_call");
-        let (inv_cas_fid, inv_cas_fn_call) =
-            mk_v19_invoke_fn(&mut mv, "v19_invoke_proto_call_spread");
-        let (clean_inv_fid, clean_inv_fn_call) =
-            mk_v19_invoke_fn(&mut mv, "v19_clean_control_invoke");
+            mk_refl_invoke_fn(&mut mv, "invoke_proto_apply_spread");
+        let (inv_ca_fid, inv_ca_fn_call) = mk_refl_invoke_fn(&mut mv, "invoke_proto_call");
+        let (inv_cas_fid, inv_cas_fn_call) = mk_refl_invoke_fn(&mut mv, "invoke_proto_call_spread");
+        let (clean_inv_fid, clean_inv_fn_call) = mk_refl_invoke_fn(&mut mv, "clean_control_invoke");
 
-        let (inv_bind_shift_fid, ibsb, ibsp) = add_rec_fn(
-            &mut mv,
-            cid_m,
-            "v19_invoke_bind_shifted",
-            FuncRole::Normal,
-            2,
-        );
+        let (inv_bind_shift_fid, ibsb, ibsp) =
+            add_rec_fn(&mut mv, cid_m, "invoke_bind_shifted", FuncRole::Normal, 2);
         let inv_bind_shift_fn_call = {
             let fn_call = emit_inst(
                 &mut mv,
@@ -19866,7 +19844,8 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
             fn_call
         };
 
-        let (v19_id_fid, vidb, vidp) = add_rec_fn(&mut mv, cid_m, "v19_id_fn", FuncRole::Normal, 1);
+        let (refl_id_fid, vidb, vidp) =
+            add_rec_fn(&mut mv, cid_m, "reflective_id_fn", FuncRole::Normal, 1);
         emit_void(
             &mut mv,
             vidb,
@@ -19875,7 +19854,7 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
             },
         );
 
-        let (set_x_fn, sxb, sxp) = add_rec_fn(&mut mv, cid_m, "v17_set_x", FuncRole::Normal, 1);
+        let (set_x_fn, sxb, sxp) = add_rec_fn(&mut mv, cid_m, "proto_set_x", FuncRole::Normal, 1);
         mv.func_mut(set_x_fn).expect("setter").kind = FunctionKind::Setter;
         {
             let sink_fn = emit(
@@ -20305,10 +20284,10 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
                 },
             );
 
-            // v19 indirect target + spread parameter reopening: seed clean calls
+            // Indirect reflective target + spread parameter reopening (`#97`): seed clean calls
             // (`new BaseK(safeFn)` / `invokeK(safeFn)`) so PTA initially resolves
-            // `fn()` inside each callee to `[v19_safe_fn]` with `resolution_complete = true`.
-            let safe_clos = closure_of(&mut mv, mb, v19_safe_fn);
+            // `fn()` inside each callee to `[refl_safe_fn]` with `resolution_complete = true`.
+            let safe_clos = closure_of(&mut mv, mb, refl_safe_fn);
             let empty_members = mv.consts.push_array(vec![c_zero]);
             let cls_base_rc = emit(
                 &mut mv,
@@ -20730,7 +20709,7 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
             );
 
             // Indirect return passthrough: `const retFn = Reflect.apply(idFn, null, [c.run]); retFn();`
-            let id_clos = closure_of(&mut mv, mb, v19_id_fid);
+            let id_clos = closure_of(&mut mv, mb, refl_id_fid);
             let _ = emit(
                 &mut mv,
                 mb,
@@ -20880,7 +20859,7 @@ fn chained_demand_and_factory_container_escape_unseals_instances_and_wrappers() 
         };
 
         let (safe_main_fn, smfb, _) =
-            add_rec_fn(&mut mv, cid_main, "v19_main_safe_run", FuncRole::Normal, 0);
+            add_rec_fn(&mut mv, cid_main, "main_safe_run", FuncRole::Normal, 0);
         emit_void(&mut mv, smfb, Op::Return { value: None });
 
         let (entry_main, emb, emp) =

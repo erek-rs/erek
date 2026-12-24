@@ -2975,3 +2975,1776 @@ fn try_boundary_splits_isolate_surrounding_verifier_throwing_non_ir_ops() {
         }
     }
 }
+
+#[test]
+fn static_class_type_signed_unsigned_arrays_unions_primitive_reflect_and_roles_roundtrip() {
+    use erek_abc::encode;
+    use erek_abc_ir::{
+        LowerOptions, lift_lossless, lower_lossless, lower_module, rewrite_file,
+        rewrite_file_owned, rewrite_lossless,
+    };
+    use erek_ir::module::{
+        StaticCallableRole, StaticClassType, StaticFnThrowKind, StaticNominalRole,
+    };
+    use erek_ir::ty::{ArrayDimInfo, ArrayVariance, StaticTypeIndex};
+
+    let mut b = StaticAbcBuilder::with_version(Version::new(0, 1, 0, 7));
+
+    // 1. Stdlib & escompat nominal classes
+    let obj_cls = b.add_external_class("Lstd/core/Object;");
+    let _null_cls = b.add_external_class("Lstd/core/Null;");
+    let _bool_box = b.add_external_class("Lstd/core/Boolean;");
+    let _byte_box = b.add_external_class("Lstd/core/Byte;");
+    let _ubyte_box = b.add_external_class("Lstd/core/UByte;");
+    let _short_box = b.add_external_class("Lstd/core/Short;");
+    let _char_box = b.add_external_class("Lstd/core/Char;");
+    let _ushort_box = b.add_external_class("Lstd/core/UShort;");
+    let _int_box = b.add_external_class("Lstd/core/Int;");
+    let _uint_box = b.add_external_class("Lstd/core/UInt;");
+    let _long_box = b.add_external_class("Lstd/core/Long;");
+    let _ulong_box = b.add_external_class("Lstd/core/ULong;");
+    let _float_box = b.add_external_class("Lstd/core/Float;");
+    let _double_box = b.add_external_class("Lstd/core/Double;");
+    let str_cls = b.add_external_class("Lstd/core/String;");
+    let _bigint_std = b.add_external_class("Lstd/core/BigInt;");
+    let _bigint_esc = b.add_external_class("Lescompat/BigInt;");
+    let _promise_cls = b.add_external_class("Lstd/core/Promise;");
+    let _arr_std = b.add_external_class("Lstd/core/Array;");
+    let _arr_esc = b.add_external_class("Lescompat/Array;");
+    let _ro_arr_std = b.add_external_class("Lstd/core/ReadonlyArray;");
+    let _ro_arr_esc = b.add_external_class("Lescompat/ReadonlyArray;");
+    let _base_enum = b.add_external_class("Lstd/core/BaseEnum;");
+    let _fn_root = b.add_external_class("Lstd/core/Function;");
+    let fn1_cls = b.add_external_class("Lstd/core/Function1;");
+    let _fn0_cls = b.add_external_class("Lstd/core/Function0;");
+    let fn16_cls = b.add_external_class("Lstd/core/Function16;");
+    let fnn_cls = b.add_external_class("Lstd/core/FunctionN;");
+    let _tfnn_cls = b.add_external_class("Lstd/core/ThrowingFunctionN;");
+    let _rfnn_cls = b.add_external_class("Lstd/core/RethrowingFunctionN;");
+    let _tfn3_cls = b.add_external_class("Lstd/core/ThrowingFunction3;");
+    let _rfn16_cls = b.add_external_class("Lstd/core/RethrowingFunction16;");
+    let _fnr2_cls = b.add_external_class("Lstd/core/FunctionR2;");
+    let _tfnr0_cls = b.add_external_class("Lstd/core/ThrowingFunctionR0;");
+    let _rfnr16_cls = b.add_external_class("Lstd/core/RethrowingFunctionR16;");
+    let _fn17_regular = b.add_external_class("Lstd/core/Function17;");
+    let _lam_obj = b.add_external_class("Lstd/core/LambdaObject;");
+    let _lam_val = b.add_external_class("Lstd/core/LambdaValue;");
+    let _lam_n = b.add_external_class("Lstd/core/LambdaN;");
+    let lam1_cls = b.add_external_class("Lstd/core/Lambda1;");
+    let _lam16_cls = b.add_external_class("Lstd/core/Lambda16;");
+    let _lamr0_cls = b.add_external_class("Lstd/core/LambdaR0;");
+    let _lamr16_cls = b.add_external_class("Lstd/core/LambdaR16;");
+    let _ext_partial_obj = b.add_external_class("Lstd/core/%%partial-Object;");
+    let _ext_lambda_not_carrier = b.add_external_class("Lpkg/%%lambda-ext_only;");
+
+    // 2. All signed/unsigned fixed-array descriptors + 2D + array-of-union + nested union
+    let arr_z = b.add_region_only_external_class("[Z");
+    let arr_b = b.add_region_only_external_class("[B");
+    let arr_h = b.add_region_only_external_class("[H");
+    let arr_s = b.add_region_only_external_class("[S");
+    let arr_c = b.add_region_only_external_class("[C");
+    let arr_i = b.add_region_only_external_class("[I");
+    // `[U`, `Lpkg/A;`, and `Lpkg/B;` are intentionally omitted here so union component synthesis registers them (#146).
+    let arr_j = b.add_region_only_external_class("[J");
+    let arr_q = b.add_region_only_external_class("[Q");
+    let arr_f = b.add_region_only_external_class("[F");
+    let arr_d = b.add_region_only_external_class("[D");
+    let arr_a = b.add_region_only_external_class("[A");
+    let arr_2d_q = b.add_region_only_external_class("[[Q");
+    let nested_union = b.add_region_only_external_class("{ULpkg/A;[U{ULpkg/A;Lpkg/B;}}");
+    let wrapped_union = b.add_region_only_external_class("L{UIULpkg/A;};");
+    let arr_of_union = b.add_region_only_external_class("[{ULpkg/OnlyInArrUnion;[H}");
+
+    // 3. Synthetic & annotated carrier classes
+    let ann_ark_iol = b.add_external_class("Larkruntime/annotation/InterfaceObjectLiteral;");
+    let ann_std_iol = b.add_external_class("Lstd/annotations/InterfaceObjectLiteral;");
+    let ark_iol_ref = b.add_annotation(ann_ark_iol, Vec::new());
+    let std_iol_ref = b.add_annotation(ann_std_iol, Vec::new());
+
+    let obj_lit_ark = b.add_class("Lpkg/User$ObjectLiteral;", AccessFlags::PUBLIC);
+    b.class_set_super(obj_lit_ark, obj_cls);
+    b.class_add_annotation(obj_lit_ark, ark_iol_ref);
+
+    let obj_lit_std = b.add_class("Lpkg/Cfg$ObjectLiteral;", AccessFlags::PUBLIC);
+    b.class_set_super(obj_lit_std, obj_cls);
+    b.class_add_runtime_annotation(obj_lit_std, std_iol_ref);
+
+    let partial_cls = b.add_class(
+        "Lpkg/%%partial-User;",
+        AccessFlags::PUBLIC | AccessFlags::SYNTHETIC,
+    );
+    b.class_set_super(partial_cls, obj_cls);
+
+    let lambda_carrier_1 = b.add_class(
+        "Lpkg/%%lambda-lambda_invoke-0;",
+        AccessFlags::PUBLIC | AccessFlags::FINAL | AccessFlags::SYNTHETIC,
+    );
+    b.class_set_super(lambda_carrier_1, lam1_cls);
+    b.class_add_interface(lambda_carrier_1, fn1_cls);
+
+    let lambda_carrier_2 = b.add_class(
+        "Lpkg/ETSGLOBAL$Lambda$1;",
+        AccessFlags::PUBLIC | AccessFlags::FINAL | AccessFlags::SYNTHETIC,
+    );
+    b.class_set_super(lambda_carrier_2, obj_cls);
+
+    // User nominal class implementing `Function16` + `FunctionN` (inherits callable carrier capability!)
+    let custom_fn_impl = b.add_class("Lpkg/CustomFnImpl;", AccessFlags::PUBLIC);
+    b.class_set_super(custom_fn_impl, obj_cls);
+    b.class_add_interface(custom_fn_impl, fn16_cls);
+    b.class_add_interface(custom_fn_impl, fnn_cls);
+
+    // Plain user class (extends `Object` only; any `invoke*` method must stay `Regular`!)
+    let plain_user_cls = b.add_class("Lpkg/PlainUser;", AccessFlags::PUBLIC);
+    b.class_set_super(plain_user_cls, obj_cls);
+
+    let regular_cls = b.add_class("Lpkg/Widget;", AccessFlags::PUBLIC);
+    b.class_set_super(regular_cls, obj_cls);
+
+    let glob_cls = b.add_class("Lpkg/ETSGLOBAL;", AccessFlags::PUBLIC);
+    b.add_exported_class(glob_cls);
+
+    // Reference the arrays & unions via fields so they survive encoding & round-trip.
+    for (fname, fcls) in [
+        ("fz", arr_z),
+        ("fb", arr_b),
+        ("fh", arr_h),
+        ("fs", arr_s),
+        ("fc", arr_c),
+        ("fi", arr_i),
+        ("fj", arr_j),
+        ("fq", arr_q),
+        ("ff", arr_f),
+        ("fd", arr_d),
+        ("fa", arr_a),
+        ("f2q", arr_2d_q),
+        ("fu", nested_union),
+        ("fwu", wrapped_union),
+        ("fau", arr_of_union),
+    ] {
+        let _ = b.add_field(
+            regular_cls,
+            fname,
+            StaticType::Reference(fcls),
+            AccessFlags::PUBLIC,
+            None,
+        );
+    }
+
+    // 4. Methods exercising every `StaticCallableRole` + `LdaType` primitive reflection
+    let p_void = b.add_proto(StaticType::Void, &[]);
+    let p_i32 = b.add_proto(StaticType::I32, &[]);
+    let p_set_i32 = b.add_proto(StaticType::Void, &[StaticType::I32]);
+    let p_ext_get = b.add_proto(StaticType::I32, &[StaticType::Reference(regular_cls)]);
+    let p_ext_set = b.add_proto(
+        StaticType::Void,
+        &[StaticType::Reference(regular_cls), StaticType::I32],
+    );
+    let p_inv1 = b.add_proto(
+        StaticType::Reference(obj_cls),
+        &[StaticType::Reference(obj_cls)],
+    );
+    let p_inv0 = b.add_proto(StaticType::Reference(obj_cls), &[]);
+    let args_16 = vec![StaticType::Reference(obj_cls); 16];
+    let p_inv16 = b.add_proto(StaticType::Reference(obj_cls), &args_16);
+    let p_invn = b.add_proto(
+        StaticType::Reference(obj_cls),
+        &[StaticType::Reference(arr_a)],
+    );
+    let p_invr2 = b.add_proto(
+        StaticType::Reference(obj_cls),
+        &[
+            StaticType::Reference(obj_cls),
+            StaticType::Reference(obj_cls),
+            StaticType::Reference(arr_a),
+        ],
+    );
+    let p_str = b.add_proto(StaticType::Reference(str_cls), &[]);
+
+    let m_ctor = b.add_method(
+        regular_cls,
+        "<ctor>",
+        p_void,
+        AccessFlags::PUBLIC | AccessFlags::CONSTRUCTOR,
+    );
+    b.method_set_body(m_ctor, 0, 1, &[S::ReturnVoid]).unwrap();
+
+    // Instance getter & setter (`FunctionKind::Getter` / `Setter` + `AccessorGetter` / `Setter`)
+    let m_inst_get = b.add_method(regular_cls, "%%get-count", p_i32, AccessFlags::PUBLIC);
+    b.method_set_body(m_inst_get, 0, 1, &[S::Ldai(Imm(1)), S::Return])
+        .unwrap();
+    let m_inst_set = b.add_method(regular_cls, "%%set-count", p_set_i32, AccessFlags::PUBLIC);
+    b.method_set_body(m_inst_set, 0, 2, &[S::ReturnVoid])
+        .unwrap();
+
+    // Static / extension getter & setter (`FunctionKind::Function` preserved, `static_role` marks accessor!)
+    let m_stat_get = b.add_method(
+        glob_cls,
+        "%%get-extCount",
+        p_ext_get,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(m_stat_get, 0, 1, &[S::Ldai(Imm(2)), S::Return])
+        .unwrap();
+    let m_stat_set = b.add_method(
+        glob_cls,
+        "%%set-extCount",
+        p_ext_set,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(m_stat_set, 0, 2, &[S::ReturnVoid])
+        .unwrap();
+
+    // Bare prefixes must stay `StaticCallableRole::Regular`.
+    for bare in [
+        "%%get-",
+        "%%set-",
+        "%%async-",
+        "lambda_invoke",
+        "lambda$invoke$",
+    ] {
+        let mb = b.add_method(
+            glob_cls,
+            bare,
+            p_void,
+            AccessFlags::PUBLIC | AccessFlags::STATIC,
+        );
+        b.method_set_body(mb, 0, 0, &[S::ReturnVoid]).unwrap();
+    }
+
+    // Async lowered body (`StaticCallableRole::AsyncImpl`)
+    let m_async_impl = b.add_method(
+        glob_cls,
+        "%%async-loadTitle",
+        p_str,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(m_async_impl, 0, 0, &[S::LdaNull, S::ReturnObj])
+        .unwrap();
+
+    // Closure invoke methods (`invoke0..16`, `invokeR0..16`, `invokeN`, `$_invoke`
+    // strictly on non-`STATIC` callable carriers with matching explicit arity!)
+    let m_inv1 = b.add_method(lambda_carrier_1, "invoke1", p_inv1, AccessFlags::PUBLIC);
+    b.method_set_body(m_inv1, 0, 2, &[S::LdaObj(Reg(1)), S::ReturnObj])
+        .unwrap();
+    let m_inv0 = b.add_method(lambda_carrier_2, "invoke0", p_inv0, AccessFlags::PUBLIC);
+    b.method_set_body(m_inv0, 0, 1, &[S::LdaNull, S::ReturnObj])
+        .unwrap();
+    let m_inv16 = b.add_method(custom_fn_impl, "invoke16", p_inv16, AccessFlags::PUBLIC);
+    b.method_set_body(m_inv16, 0, 17, &[S::LdaObj(Reg(16)), S::ReturnObj])
+        .unwrap();
+    let m_invn = b.add_method(custom_fn_impl, "invokeN", p_invn, AccessFlags::PUBLIC);
+    b.method_set_body(m_invn, 0, 2, &[S::LdaObj(Reg(1)), S::ReturnObj])
+        .unwrap();
+    let m_dollar_inv = b.add_method(custom_fn_impl, "$_invoke", p_inv1, AccessFlags::PUBLIC);
+    b.method_set_body(m_dollar_inv, 0, 2, &[S::LdaObj(Reg(1)), S::ReturnObj])
+        .unwrap();
+    let m_invr2 = b.add_method(lambda_carrier_2, "invokeR2", p_invr2, AccessFlags::PUBLIC);
+    b.method_set_body(m_invr2, 0, 4, &[S::LdaObj(Reg(1)), S::ReturnObj])
+        .unwrap();
+
+    // Mismatched arity or non-carrier `invoke*` methods MUST stay `StaticCallableRole::Regular` (#146):
+    let m_inv16_bad_arity = b.add_method(lambda_carrier_2, "invoke16", p_inv0, AccessFlags::PUBLIC);
+    b.method_set_body(m_inv16_bad_arity, 0, 1, &[S::LdaNull, S::ReturnObj])
+        .unwrap();
+    let m_invn_bad_arity = b.add_method(lambda_carrier_2, "invokeN", p_inv0, AccessFlags::PUBLIC);
+    b.method_set_body(m_invn_bad_arity, 0, 1, &[S::LdaNull, S::ReturnObj])
+        .unwrap();
+    let m_inv17_reg = b.add_method(lambda_carrier_2, "invoke17", p_inv0, AccessFlags::PUBLIC);
+    b.method_set_body(m_inv17_reg, 0, 1, &[S::LdaNull, S::ReturnObj])
+        .unwrap();
+    let m_plain_inv2 = b.add_method(plain_user_cls, "invoke2", p_inv0, AccessFlags::PUBLIC);
+    b.method_set_body(m_plain_inv2, 0, 1, &[S::LdaNull, S::ReturnObj])
+        .unwrap();
+    let m_plain_inv1 = b.add_method(plain_user_cls, "invoke1", p_inv1, AccessFlags::PUBLIC);
+    b.method_set_body(m_plain_inv1, 0, 2, &[S::LdaObj(Reg(1)), S::ReturnObj])
+        .unwrap();
+    let m_static_inv0_reg = b.add_method(
+        glob_cls,
+        "invoke0",
+        p_inv0,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(m_static_inv0_reg, 0, 0, &[S::LdaNull, S::ReturnObj])
+        .unwrap();
+
+    // Lifted lambda bodies (`lambda_invoke-*`, dash-less `lambda_invoke*`, and `lambda$invoke$*`)
+    let m_lam_body_new = b.add_method(
+        glob_cls,
+        "lambda_invoke-0",
+        p_inv1,
+        AccessFlags::PRIVATE | AccessFlags::STATIC | AccessFlags::SYNTHETIC,
+    );
+    b.method_set_body(m_lam_body_new, 0, 1, &[S::LdaObj(Reg(0)), S::ReturnObj])
+        .unwrap();
+    let m_lam_body_dashless = b.add_method(
+        glob_cls,
+        "lambda_invoke0",
+        p_inv1,
+        AccessFlags::PRIVATE | AccessFlags::STATIC | AccessFlags::SYNTHETIC,
+    );
+    b.method_set_body(
+        m_lam_body_dashless,
+        0,
+        1,
+        &[S::LdaObj(Reg(0)), S::ReturnObj],
+    )
+    .unwrap();
+    let m_lam_body_old = b.add_method(
+        glob_cls,
+        "lambda$invoke$1",
+        p_inv0,
+        AccessFlags::PRIVATE | AccessFlags::STATIC | AccessFlags::SYNTHETIC,
+    );
+    b.method_set_body(m_lam_body_old, 0, 0, &[S::LdaNull, S::ReturnObj])
+        .unwrap();
+
+    // `lda.type` primitive reflection across all non-void scalar primitives + `any`
+    let m_reflect = b.add_method(
+        glob_cls,
+        "probeReflect",
+        p_i32,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(
+        m_reflect,
+        1,
+        0,
+        &[
+            S::LdaType(StaticType::Bool.entity_id().unwrap()),
+            S::StaObj(Reg(0)),
+            S::LdaType(StaticType::I8.entity_id().unwrap()),
+            S::StaObj(Reg(0)),
+            S::LdaType(StaticType::U8.entity_id().unwrap()),
+            S::StaObj(Reg(0)),
+            S::LdaType(StaticType::I16.entity_id().unwrap()),
+            S::StaObj(Reg(0)),
+            S::LdaType(StaticType::U16.entity_id().unwrap()),
+            S::StaObj(Reg(0)),
+            S::LdaType(StaticType::I32.entity_id().unwrap()),
+            S::StaObj(Reg(0)),
+            S::LdaType(StaticType::U32.entity_id().unwrap()),
+            S::StaObj(Reg(0)),
+            S::LdaType(StaticType::I64.entity_id().unwrap()),
+            S::StaObj(Reg(0)),
+            S::LdaType(StaticType::U64.entity_id().unwrap()),
+            S::StaObj(Reg(0)),
+            S::LdaType(StaticType::F32.entity_id().unwrap()),
+            S::StaObj(Reg(0)),
+            S::LdaType(StaticType::F64.entity_id().unwrap()),
+            S::StaObj(Reg(0)),
+            S::LdaType(StaticType::Tagged.entity_id().unwrap()),
+            S::StaObj(Reg(0)),
+            S::Ldai(Imm(42)),
+            S::Return,
+        ],
+    )
+    .unwrap();
+
+    // Pad past `PARALLEL_MIN_METHODS` (`32`) and `PARALLEL_MIN_BYTECODES` (`512`) so
+    // `LiftOptions { parallel: true, .. }` genuinely runs Rayon parallel lifting!
+    for idx in 0..32u32 {
+        let m_pad = b.add_method(
+            glob_cls,
+            &format!("work_{idx}"),
+            p_i32,
+            AccessFlags::PUBLIC | AccessFlags::STATIC,
+        );
+        let mut insns = Vec::with_capacity(20);
+        insns.push(S::Ldai(Imm(idx as i64)));
+        for step in 0..8 {
+            insns.push(S::Sta(Reg(0)));
+            insns.push(S::Addi(Imm(step)));
+        }
+        insns.push(S::Return);
+        b.method_set_body(m_pad, 1, 0, &insns).unwrap();
+    }
+
+    let wire_bytes = b.finalize().expect("finalize static abc");
+    let decoded = decode(&wire_bytes).expect("decode static abc");
+
+    let ir_seq = lift_static_file_with_options(
+        &decoded,
+        &LiftOptions {
+            parallel: false,
+            ..LiftOptions::default()
+        },
+    )
+    .expect("sequential lift");
+    let ir_par = lift_static_file_with_options(
+        &decoded,
+        &LiftOptions {
+            parallel: true,
+            ..LiftOptions::default()
+        },
+    )
+    .expect("parallel lift");
+    modules_structurally_eq(&ir_seq, &ir_par).expect("parallel == sequential structural parity");
+
+    let report = verify_module(&ir_seq);
+    assert!(report.is_ok(), "verify_module errors: {:?}", report.errors);
+
+    // Verify all signed/unsigned FixedArray descriptors
+    for (desc, expected_elem) in [
+        ("[Z", Ty::Static(StaticTy::U1)),
+        ("[B", Ty::Static(StaticTy::I8)),
+        ("[H", Ty::Static(StaticTy::U8)),
+        ("[S", Ty::Static(StaticTy::I16)),
+        ("[C", Ty::Static(StaticTy::U16)),
+        ("[I", Ty::Static(StaticTy::I32)),
+        ("[U", Ty::Static(StaticTy::U32)),
+        ("[J", Ty::Static(StaticTy::I64)),
+        ("[Q", Ty::Static(StaticTy::U64)),
+        ("[F", Ty::Static(StaticTy::F32)),
+        ("[D", Ty::Static(StaticTy::F64)),
+        ("[A", Ty::Any),
+    ] {
+        let cid = find_class_id(&ir_seq, desc);
+        assert_eq!(
+            ir_seq.classes[cid.index()].static_type,
+            StaticClassType::FixedArray {
+                elem: expected_elem
+            },
+            "FixedArray mismatch on {desc}"
+        );
+    }
+
+    // 2D `[[Q` points to `[Q`
+    let cid_arr_q = find_class_id(&ir_seq, "[Q");
+    let cid_arr_2d_q = find_class_id(&ir_seq, "[[Q");
+    assert_eq!(
+        ir_seq.classes[cid_arr_2d_q.index()].static_type,
+        StaticClassType::FixedArray {
+            elem: Ty::Static(StaticTy::Reference(cid_arr_q)),
+        }
+    );
+
+    // Nested union `{ULpkg/A;[U{ULpkg/A;Lpkg/B;}}` registered leaf `Lpkg/A;`, `[U`,
+    // `Lpkg/B;`, flattened + deduplicated its arms, and synthesized ZERO intermediate
+    // `{ULpkg/A;Lpkg/B;}` wrapper stub (#146)!
+    let cid_a = find_class_id(&ir_seq, "Lpkg/A;");
+    let cid_arr_u = find_class_id(&ir_seq, "[U");
+    let cid_b = find_class_id(&ir_seq, "Lpkg/B;");
+    let cid_nested_u = find_class_id(&ir_seq, "{ULpkg/A;[U{ULpkg/A;Lpkg/B;}}");
+    assert!(ir_seq.classes[cid_a.index()].is_external());
+    assert!(ir_seq.classes[cid_arr_u.index()].is_external());
+    assert!(ir_seq.classes[cid_b.index()].is_external());
+    assert!(
+        ir_seq
+            .classes
+            .iter()
+            .all(|c| ir_seq.sym.resolve(c.descriptor) != Some("{ULpkg/A;Lpkg/B;}")),
+        "inline nested union wrapper inside an outer union must not synthesize an intermediate stub"
+    );
+    assert_eq!(
+        ir_seq.classes[cid_nested_u.index()].static_type,
+        StaticClassType::Union {
+            members: Box::new([
+                Ty::Static(StaticTy::Reference(cid_a)),
+                Ty::Static(StaticTy::Reference(cid_arr_u)),
+                Ty::Static(StaticTy::Reference(cid_b)),
+            ]),
+        }
+    );
+
+    // `L{UIULpkg/A;};` preserves signed `I32` AND unsigned `U32` as distinct arms!
+    let cid_wrapped_u = find_class_id(&ir_seq, "L{UIULpkg/A;};");
+    assert_eq!(
+        ir_seq.classes[cid_wrapped_u.index()].static_type,
+        StaticClassType::Union {
+            members: Box::new([
+                Ty::Static(StaticTy::I32),
+                Ty::Static(StaticTy::U32),
+                Ty::Static(StaticTy::Reference(cid_a)),
+            ]),
+        }
+    );
+
+    // `[{ULpkg/OnlyInArrUnion;[H}` registered its direct union element `{ULpkg/OnlyInArrUnion;[H}`,
+    // plus leaf members `Lpkg/OnlyInArrUnion;` and `[H`!
+    let cid_only_arr_u = find_class_id(&ir_seq, "Lpkg/OnlyInArrUnion;");
+    let cid_arr_h = find_class_id(&ir_seq, "[H");
+    let cid_inner_arr_u = find_class_id(&ir_seq, "{ULpkg/OnlyInArrUnion;[H}");
+    let cid_arr_of_u = find_class_id(&ir_seq, "[{ULpkg/OnlyInArrUnion;[H}");
+    assert_eq!(
+        ir_seq.classes[cid_arr_of_u.index()].static_type,
+        StaticClassType::FixedArray {
+            elem: Ty::Static(StaticTy::Reference(cid_inner_arr_u)),
+        }
+    );
+    assert_eq!(
+        ir_seq.classes[cid_inner_arr_u.index()].static_type,
+        StaticClassType::Union {
+            members: Box::new([
+                Ty::Static(StaticTy::Reference(cid_only_arr_u)),
+                Ty::Static(StaticTy::Reference(cid_arr_h)),
+            ]),
+        }
+    );
+
+    // Verify `PrimitiveReflect` pseudo-classes
+    for (desc, expected_ty) in [
+        ("u1", Ty::Static(StaticTy::U1)),
+        ("i8", Ty::Static(StaticTy::I8)),
+        ("u8", Ty::Static(StaticTy::U8)),
+        ("i16", Ty::Static(StaticTy::I16)),
+        ("u16", Ty::Static(StaticTy::U16)),
+        ("i32", Ty::Static(StaticTy::I32)),
+        ("u32", Ty::Static(StaticTy::U32)),
+        ("i64", Ty::Static(StaticTy::I64)),
+        ("u64", Ty::Static(StaticTy::U64)),
+        ("f32", Ty::Static(StaticTy::F32)),
+        ("f64", Ty::Static(StaticTy::F64)),
+        ("any", Ty::Any),
+    ] {
+        let cid = find_class_id(&ir_seq, desc);
+        assert_eq!(
+            ir_seq.classes[cid.index()].static_type,
+            StaticClassType::PrimitiveReflect(expected_ty),
+            "PrimitiveReflect mismatch on {desc}"
+        );
+    }
+
+    // Verify stdlib and synthetic carrier `StaticNominalRole`s
+    for (desc, expected_role) in [
+        ("Lstd/core/Object;", StaticNominalRole::ObjectRoot),
+        ("Lstd/core/Null;", StaticNominalRole::NullType),
+        (
+            "Lstd/core/Boolean;",
+            StaticNominalRole::BoxedPrimitive(StaticTy::U1),
+        ),
+        (
+            "Lstd/core/Byte;",
+            StaticNominalRole::BoxedPrimitive(StaticTy::I8),
+        ),
+        (
+            "Lstd/core/UByte;",
+            StaticNominalRole::BoxedPrimitive(StaticTy::U8),
+        ),
+        (
+            "Lstd/core/Short;",
+            StaticNominalRole::BoxedPrimitive(StaticTy::I16),
+        ),
+        (
+            "Lstd/core/Char;",
+            StaticNominalRole::BoxedPrimitive(StaticTy::U16),
+        ),
+        (
+            "Lstd/core/UShort;",
+            StaticNominalRole::BoxedPrimitive(StaticTy::U16),
+        ),
+        (
+            "Lstd/core/Int;",
+            StaticNominalRole::BoxedPrimitive(StaticTy::I32),
+        ),
+        (
+            "Lstd/core/UInt;",
+            StaticNominalRole::BoxedPrimitive(StaticTy::U32),
+        ),
+        (
+            "Lstd/core/Long;",
+            StaticNominalRole::BoxedPrimitive(StaticTy::I64),
+        ),
+        (
+            "Lstd/core/ULong;",
+            StaticNominalRole::BoxedPrimitive(StaticTy::U64),
+        ),
+        (
+            "Lstd/core/Float;",
+            StaticNominalRole::BoxedPrimitive(StaticTy::F32),
+        ),
+        (
+            "Lstd/core/Double;",
+            StaticNominalRole::BoxedPrimitive(StaticTy::F64),
+        ),
+        ("Lstd/core/String;", StaticNominalRole::StringType),
+        ("Lstd/core/BigInt;", StaticNominalRole::BigIntType),
+        ("Lescompat/BigInt;", StaticNominalRole::BigIntType),
+        ("Lstd/core/Promise;", StaticNominalRole::Promise),
+        (
+            "Lstd/core/Array;",
+            StaticNominalRole::ResizableArray { readonly: false },
+        ),
+        (
+            "Lescompat/Array;",
+            StaticNominalRole::ResizableArray { readonly: false },
+        ),
+        (
+            "Lstd/core/ReadonlyArray;",
+            StaticNominalRole::ResizableArray { readonly: true },
+        ),
+        (
+            "Lescompat/ReadonlyArray;",
+            StaticNominalRole::ResizableArray { readonly: true },
+        ),
+        ("Lstd/core/BaseEnum;", StaticNominalRole::BaseEnum),
+        (
+            "Lstd/core/Function;",
+            StaticNominalRole::FunctionalInterface {
+                fixed_arity: None,
+                has_rest: false,
+                throwing: StaticFnThrowKind::NonThrowing,
+            },
+        ),
+        (
+            "Lstd/core/FunctionN;",
+            StaticNominalRole::FunctionalInterface {
+                fixed_arity: None,
+                has_rest: true,
+                throwing: StaticFnThrowKind::NonThrowing,
+            },
+        ),
+        (
+            "Lstd/core/ThrowingFunctionN;",
+            StaticNominalRole::FunctionalInterface {
+                fixed_arity: None,
+                has_rest: true,
+                throwing: StaticFnThrowKind::Throwing,
+            },
+        ),
+        (
+            "Lstd/core/RethrowingFunctionN;",
+            StaticNominalRole::FunctionalInterface {
+                fixed_arity: None,
+                has_rest: true,
+                throwing: StaticFnThrowKind::Rethrowing,
+            },
+        ),
+        (
+            "Lstd/core/Function0;",
+            StaticNominalRole::FunctionalInterface {
+                fixed_arity: Some(0),
+                has_rest: false,
+                throwing: StaticFnThrowKind::NonThrowing,
+            },
+        ),
+        (
+            "Lstd/core/Function1;",
+            StaticNominalRole::FunctionalInterface {
+                fixed_arity: Some(1),
+                has_rest: false,
+                throwing: StaticFnThrowKind::NonThrowing,
+            },
+        ),
+        (
+            "Lstd/core/Function16;",
+            StaticNominalRole::FunctionalInterface {
+                fixed_arity: Some(16),
+                has_rest: false,
+                throwing: StaticFnThrowKind::NonThrowing,
+            },
+        ),
+        (
+            "Lstd/core/ThrowingFunction3;",
+            StaticNominalRole::FunctionalInterface {
+                fixed_arity: Some(3),
+                has_rest: false,
+                throwing: StaticFnThrowKind::Throwing,
+            },
+        ),
+        (
+            "Lstd/core/RethrowingFunction16;",
+            StaticNominalRole::FunctionalInterface {
+                fixed_arity: Some(16),
+                has_rest: false,
+                throwing: StaticFnThrowKind::Rethrowing,
+            },
+        ),
+        (
+            "Lstd/core/FunctionR2;",
+            StaticNominalRole::FunctionalInterface {
+                fixed_arity: Some(2),
+                has_rest: true,
+                throwing: StaticFnThrowKind::NonThrowing,
+            },
+        ),
+        (
+            "Lstd/core/ThrowingFunctionR0;",
+            StaticNominalRole::FunctionalInterface {
+                fixed_arity: Some(0),
+                has_rest: true,
+                throwing: StaticFnThrowKind::Throwing,
+            },
+        ),
+        (
+            "Lstd/core/RethrowingFunctionR16;",
+            StaticNominalRole::FunctionalInterface {
+                fixed_arity: Some(16),
+                has_rest: true,
+                throwing: StaticFnThrowKind::Rethrowing,
+            },
+        ),
+        ("Lstd/core/Function17;", StaticNominalRole::Regular),
+        (
+            "Lstd/core/LambdaObject;",
+            StaticNominalRole::LambdaBase {
+                fixed_arity: None,
+                has_rest: false,
+            },
+        ),
+        (
+            "Lstd/core/LambdaValue;",
+            StaticNominalRole::LambdaBase {
+                fixed_arity: None,
+                has_rest: false,
+            },
+        ),
+        (
+            "Lstd/core/LambdaN;",
+            StaticNominalRole::LambdaBase {
+                fixed_arity: None,
+                has_rest: true,
+            },
+        ),
+        (
+            "Lstd/core/Lambda1;",
+            StaticNominalRole::LambdaBase {
+                fixed_arity: Some(1),
+                has_rest: false,
+            },
+        ),
+        (
+            "Lstd/core/Lambda16;",
+            StaticNominalRole::LambdaBase {
+                fixed_arity: Some(16),
+                has_rest: false,
+            },
+        ),
+        (
+            "Lstd/core/LambdaR0;",
+            StaticNominalRole::LambdaBase {
+                fixed_arity: Some(0),
+                has_rest: true,
+            },
+        ),
+        (
+            "Lstd/core/LambdaR16;",
+            StaticNominalRole::LambdaBase {
+                fixed_arity: Some(16),
+                has_rest: true,
+            },
+        ),
+        (
+            "Lpkg/User$ObjectLiteral;",
+            StaticNominalRole::InterfaceObjectLiteral,
+        ),
+        (
+            "Lpkg/Cfg$ObjectLiteral;",
+            StaticNominalRole::InterfaceObjectLiteral,
+        ),
+        ("Lpkg/%%partial-User;", StaticNominalRole::PartialWrapper),
+        (
+            "Lstd/core/%%partial-Object;",
+            StaticNominalRole::PartialWrapper,
+        ),
+        (
+            "Lpkg/%%lambda-lambda_invoke-0;",
+            StaticNominalRole::LambdaCarrier,
+        ),
+        ("Lpkg/ETSGLOBAL$Lambda$1;", StaticNominalRole::LambdaCarrier),
+        ("Lpkg/%%lambda-ext_only;", StaticNominalRole::Regular),
+        ("Lpkg/CustomFnImpl;", StaticNominalRole::Regular),
+        ("Lpkg/PlainUser;", StaticNominalRole::Regular),
+        ("Lpkg/Widget;", StaticNominalRole::Regular),
+        ("Lpkg/ETSGLOBAL;", StaticNominalRole::Regular),
+    ] {
+        let cid = find_class_id(&ir_seq, desc);
+        assert_eq!(
+            ir_seq.classes[cid.index()].static_type,
+            StaticClassType::Nominal(expected_role),
+            "Nominal role mismatch on {desc}"
+        );
+    }
+
+    // Verify `StaticTypeIndex` consumes lifted `StaticClassType` directly:
+    let ty_idx = StaticTypeIndex::build(&ir_seq);
+    assert_eq!(
+        ty_idx.fixed_array_dims(cid_arr_2d_q),
+        Some(ArrayDimInfo {
+            dimensions: 2,
+            leaf_elem: Ty::Static(StaticTy::U64),
+        })
+    );
+    for (lhs_desc, rhs_desc) in [("[B", "[H"), ("[S", "[C"), ("[I", "[U"), ("[J", "[Q")] {
+        let lhs = find_class_id(&ir_seq, lhs_desc);
+        let rhs = find_class_id(&ir_seq, rhs_desc);
+        assert!(!ty_idx.is_class_subtype(lhs, rhs, ArrayVariance::Invariant));
+        assert!(!ty_idx.is_class_subtype(lhs, rhs, ArrayVariance::Covariant));
+        assert!(!ty_idx.is_class_subtype(rhs, lhs, ArrayVariance::Covariant));
+    }
+
+    // Verify `FunctionData::static_role` & preserved `FunctionKind`
+    let (_, fd_ctor) = find_func(&ir_seq, "Lpkg/Widget;", "<ctor>");
+    assert_eq!(fd_ctor.kind, FunctionKind::Constructor);
+    assert_eq!(fd_ctor.static_role, StaticCallableRole::Regular);
+
+    let (_, fd_iget) = find_func(&ir_seq, "Lpkg/Widget;", "%%get-count");
+    assert_eq!(fd_iget.kind, FunctionKind::Getter);
+    assert_eq!(fd_iget.static_role, StaticCallableRole::AccessorGetter);
+
+    let (_, fd_iset) = find_func(&ir_seq, "Lpkg/Widget;", "%%set-count");
+    assert_eq!(fd_iset.kind, FunctionKind::Setter);
+    assert_eq!(fd_iset.static_role, StaticCallableRole::AccessorSetter);
+
+    let (_, fd_sget) = find_func(&ir_seq, "Lpkg/ETSGLOBAL;", "%%get-extCount");
+    assert_eq!(fd_sget.kind, FunctionKind::Function);
+    assert_eq!(fd_sget.static_role, StaticCallableRole::AccessorGetter);
+
+    let (_, fd_sset) = find_func(&ir_seq, "Lpkg/ETSGLOBAL;", "%%set-extCount");
+    assert_eq!(fd_sset.kind, FunctionKind::Function);
+    assert_eq!(fd_sset.static_role, StaticCallableRole::AccessorSetter);
+
+    for bare in [
+        "%%get-",
+        "%%set-",
+        "%%async-",
+        "lambda_invoke",
+        "lambda$invoke$",
+    ] {
+        let (_, fd_bare) = find_func(&ir_seq, "Lpkg/ETSGLOBAL;", bare);
+        assert_eq!(fd_bare.static_role, StaticCallableRole::Regular);
+    }
+
+    let (_, fd_async) = find_func(&ir_seq, "Lpkg/ETSGLOBAL;", "%%async-loadTitle");
+    assert_eq!(fd_async.static_role, StaticCallableRole::AsyncImpl);
+
+    let (_, fd_inv1) = find_func(&ir_seq, "Lpkg/%%lambda-lambda_invoke-0;", "invoke1");
+    assert_eq!(
+        fd_inv1.static_role,
+        StaticCallableRole::ClosureInvoke {
+            fixed_arity: Some(1),
+            has_rest: false,
+        }
+    );
+    let (_, fd_inv0) = find_func(&ir_seq, "Lpkg/ETSGLOBAL$Lambda$1;", "invoke0");
+    assert_eq!(
+        fd_inv0.static_role,
+        StaticCallableRole::ClosureInvoke {
+            fixed_arity: Some(0),
+            has_rest: false,
+        }
+    );
+    let (_, fd_inv16) = find_func(&ir_seq, "Lpkg/CustomFnImpl;", "invoke16");
+    assert_eq!(
+        fd_inv16.static_role,
+        StaticCallableRole::ClosureInvoke {
+            fixed_arity: Some(16),
+            has_rest: false,
+        }
+    );
+    let (_, fd_invn) = find_func(&ir_seq, "Lpkg/CustomFnImpl;", "invokeN");
+    assert_eq!(
+        fd_invn.static_role,
+        StaticCallableRole::ClosureInvoke {
+            fixed_arity: None,
+            has_rest: true,
+        }
+    );
+    let (_, fd_dollar_inv) = find_func(&ir_seq, "Lpkg/CustomFnImpl;", "$_invoke");
+    assert_eq!(
+        fd_dollar_inv.static_role,
+        StaticCallableRole::ClosureInvoke {
+            fixed_arity: None,
+            has_rest: false,
+        }
+    );
+    let (_, fd_invr2) = find_func(&ir_seq, "Lpkg/ETSGLOBAL$Lambda$1;", "invokeR2");
+    assert_eq!(
+        fd_invr2.static_role,
+        StaticCallableRole::ClosureInvoke {
+            fixed_arity: Some(2),
+            has_rest: true,
+        }
+    );
+    let (_, fd_inv16_bad) = find_func(&ir_seq, "Lpkg/ETSGLOBAL$Lambda$1;", "invoke16");
+    assert_eq!(fd_inv16_bad.static_role, StaticCallableRole::Regular);
+    let (_, fd_invn_bad) = find_func(&ir_seq, "Lpkg/ETSGLOBAL$Lambda$1;", "invokeN");
+    assert_eq!(fd_invn_bad.static_role, StaticCallableRole::Regular);
+    let (_, fd_inv17) = find_func(&ir_seq, "Lpkg/ETSGLOBAL$Lambda$1;", "invoke17");
+    assert_eq!(fd_inv17.static_role, StaticCallableRole::Regular);
+    let (_, fd_plain_inv2) = find_func(&ir_seq, "Lpkg/PlainUser;", "invoke2");
+    assert_eq!(fd_plain_inv2.static_role, StaticCallableRole::Regular);
+    let (_, fd_plain_inv1) = find_func(&ir_seq, "Lpkg/PlainUser;", "invoke1");
+    assert_eq!(fd_plain_inv1.static_role, StaticCallableRole::Regular);
+    let (_, fd_sinv0) = find_func(&ir_seq, "Lpkg/ETSGLOBAL;", "invoke0");
+    assert_eq!(fd_sinv0.static_role, StaticCallableRole::Regular);
+
+    let (_, fd_lam_new) = find_func(&ir_seq, "Lpkg/ETSGLOBAL;", "lambda_invoke-0");
+    assert_eq!(fd_lam_new.static_role, StaticCallableRole::LambdaBody);
+    let (_, fd_lam_dashless) = find_func(&ir_seq, "Lpkg/ETSGLOBAL;", "lambda_invoke0");
+    assert_eq!(fd_lam_dashless.static_role, StaticCallableRole::LambdaBody);
+    let (_, fd_lam_old) = find_func(&ir_seq, "Lpkg/ETSGLOBAL;", "lambda$invoke$1");
+    assert_eq!(fd_lam_old.static_role, StaticCallableRole::LambdaBody);
+
+    // 5. Round-trip through ALL five static lower/rewrite entrypoints and confirm
+    //    newly registered union-component stubs (`Lpkg/A;`, `[U`, `Lpkg/B;`,
+    //    `Lpkg/OnlyInArrUnion;`, `i32`, `u32`, ...) are NEVER materialized
+    //    as defined (`!is_external`) classes!
+    let ll = lift_lossless(
+        &decoded,
+        &LiftOptions {
+            parallel: true,
+            ..LiftOptions::default()
+        },
+    )
+    .expect("lift_lossless");
+    modules_structurally_eq(&ir_seq, &ll.module).expect("lift_lossless module == lift_static_file");
+
+    let lowered_variants = [
+        (
+            "rewrite_file_owned",
+            rewrite_file_owned(&ir_seq, decoded.clone(), LowerOptions::default())
+                .expect("rewrite_file_owned"),
+        ),
+        (
+            "rewrite_file",
+            rewrite_file(&ir_seq, &decoded, LowerOptions::default()).expect("rewrite_file"),
+        ),
+        (
+            "rewrite_lossless",
+            rewrite_lossless(&ll, &decoded, LowerOptions::default()).expect("rewrite_lossless"),
+        ),
+        (
+            "lower_lossless",
+            lower_lossless(&ll, Version::new(0, 1, 0, 7), LowerOptions::default())
+                .expect("lower_lossless"),
+        ),
+        (
+            "lower_module",
+            lower_module(&ir_seq, Version::new(0, 1, 0, 7)).expect("lower_module"),
+        ),
+    ];
+
+    for (label, out_file) in lowered_variants {
+        for stub_desc in [
+            "Lpkg/A;",
+            "Lpkg/B;",
+            "[U",
+            "{ULpkg/OnlyInArrUnion;[H}",
+            "Lpkg/OnlyInArrUnion;",
+            "i32",
+            "u32",
+            "any",
+        ] {
+            if let Some(sid) = out_file.strings.get(stub_desc)
+                && let Some(cls) = out_file.classes.get(&sid)
+            {
+                assert!(
+                    cls.is_external,
+                    "{label}: union/primitive stub {stub_desc} must never materialize as a defined class"
+                );
+            }
+        }
+        if label != "lower_module" {
+            // Rewrite and lossless lower must not even add unreferenced union component stubs to `file.classes`.
+            for unref_stub in ["Lpkg/A;", "Lpkg/B;", "[U", "{ULpkg/OnlyInArrUnion;[H}"] {
+                if let Some(sid) = out_file.strings.get(unref_stub) {
+                    assert!(
+                        !out_file.classes.contains_key(&sid),
+                        "{label}: unreferenced union component stub {unref_stub} must not be added to file.classes"
+                    );
+                }
+            }
+        }
+        let reencoded = encode(&out_file).unwrap_or_else(|e| panic!("{label} encode failed: {e}"));
+        let redecoded = decode(&reencoded).unwrap_or_else(|e| panic!("{label} decode failed: {e}"));
+        let relifted =
+            lift_static_file(&redecoded).unwrap_or_else(|e| panic!("{label} relift failed: {e}"));
+        let rep = verify_module(&relifted);
+        assert!(
+            rep.is_ok(),
+            "{label} relifted verify errors: {:?}",
+            rep.errors
+        );
+        assert_eq!(
+            relifted.classes[find_class_id(&relifted, "{ULpkg/A;[U{ULpkg/A;Lpkg/B;}}").index()]
+                .static_type,
+            StaticClassType::Union {
+                members: Box::new([
+                    Ty::Static(StaticTy::Reference(find_class_id(&relifted, "Lpkg/A;"))),
+                    Ty::Static(StaticTy::Reference(find_class_id(&relifted, "[U"))),
+                    Ty::Static(StaticTy::Reference(find_class_id(&relifted, "Lpkg/B;"))),
+                ]),
+            },
+            "{label} preserved flattened union StaticClassType across binary round-trip"
+        );
+    }
+}
+
+#[test]
+fn malformed_and_deep_600_nested_descriptors_tolerate_adversarial_inputs_on_256k_stack() {
+    use erek_ir::module::{StaticClassType, StaticNominalRole};
+    use erek_ir::ty::{MAX_STATIC_DESCRIPTOR_NESTING, StaticTypeIndex};
+
+    let handle = std::thread::Builder::new()
+        .name("static-desc-256k".into())
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let mut b = StaticAbcBuilder::with_version(Version::new(0, 1, 0, 7));
+            let glob = b.add_class("Lpkg/ETSGLOBAL;", AccessFlags::PUBLIC);
+
+            // Adversarial malformed array / union descriptors must never panic or fail
+            // `lift_static_file`, degrading cleanly to `Nominal(Regular)` with 0 verify errors.
+            let malformed = [
+                "[",
+                "[[",
+                "[V",
+                "[Lunterminated",
+                "[Lpkg/A B;",
+                "{U",
+                "{U}",
+                "{U,}",
+                "{U I}",
+                "{ULpkg/Good; I}",
+                "{ULpkg/Good;, I}",
+                "{ULpkg/Good;",
+                "{ULpkg/Good;Lbad}",
+                "L{ULpkg/Good;}",
+                "{U[V}",
+                "{U/%%partial-bad",
+            ];
+            let mut malformed_cids = Vec::with_capacity(malformed.len());
+            for desc in malformed {
+                malformed_cids.push(b.add_region_only_external_class(desc));
+            }
+
+            // 1. Valid `MAX_STATIC_DESCRIPTOR_NESTING` (`256`: 127 outer `[` + 128 `{U` + 1 inner `[U`)
+            //    descriptor: must lift cleanly and synthesize ZERO intermediate nested `{U...}` stubs
+            //    inside its 128-deep union leaf (only the 1 direct array-element union + leaf stubs)!
+            let half = MAX_STATIC_DESCRIPTOR_NESTING / 2;
+            let mut valid_256_desc = String::with_capacity(1024);
+            for _ in 0..(half - 1) {
+                valid_256_desc.push('[');
+            }
+            let mut valid_256_union_leaf = String::with_capacity(768);
+            for _ in 0..half {
+                valid_256_union_leaf.push_str("{U");
+            }
+            valid_256_union_leaf.push_str("Lpkg/Valid256Leaf;[U");
+            for _ in 0..half {
+                valid_256_union_leaf.push('}');
+            }
+            valid_256_desc.push_str(&valid_256_union_leaf);
+            let valid_256_cls = b.add_region_only_external_class(&valid_256_desc);
+
+            // 2. Hostile `257`-deep (`128` `[` + `128` `{U` + `[Q`), `600`-deep, and `2,000`-deep
+            //    descriptors exceeding `MAX_STATIC_DESCRIPTOR_NESTING` (`256`): must bail out in
+            //    `O(|bytes|)` with ZERO synthesized component stubs and degrade to `Nominal(Regular)`!
+            let mut over_257_desc = String::with_capacity(1024);
+            for _ in 0..half {
+                over_257_desc.push('[');
+            }
+            for _ in 0..half {
+                over_257_desc.push_str("{U");
+            }
+            over_257_desc.push_str("Lpkg/Over257Leaf;[Q");
+            for _ in 0..half {
+                over_257_desc.push('}');
+            }
+            let over_257_cls = b.add_region_only_external_class(&over_257_desc);
+
+            let mut deep_600_desc = String::with_capacity(2048);
+            for _ in 0..300 {
+                deep_600_desc.push('[');
+            }
+            for _ in 0..300 {
+                deep_600_desc.push_str("{U");
+            }
+            deep_600_desc.push_str("Lpkg/Deep600Leaf;[Q");
+            for _ in 0..300 {
+                deep_600_desc.push('}');
+            }
+            let deep_600_cls = b.add_region_only_external_class(&deep_600_desc);
+
+            let mut deep_2000_union = String::with_capacity(6100);
+            for _ in 0..2000 {
+                deep_2000_union.push_str("{U");
+            }
+            deep_2000_union.push_str("Lpkg/Deep2000Leaf;I");
+            for _ in 0..2000 {
+                deep_2000_union.push('}');
+            }
+            let deep_2000_cls = b.add_region_only_external_class(&deep_2000_union);
+
+            for (i, &mc) in malformed_cids.iter().enumerate() {
+                let _ = b.add_field(
+                    glob,
+                    &format!("bad_{i}"),
+                    StaticType::Reference(mc),
+                    AccessFlags::PUBLIC | AccessFlags::STATIC,
+                    None,
+                );
+            }
+            for (fname, cls_ref) in [
+                ("valid_256", valid_256_cls),
+                ("over_257", over_257_cls),
+                ("deep_600", deep_600_cls),
+                ("deep_2000", deep_2000_cls),
+            ] {
+                let _ = b.add_field(
+                    glob,
+                    fname,
+                    StaticType::Reference(cls_ref),
+                    AccessFlags::PUBLIC | AccessFlags::STATIC,
+                    None,
+                );
+            }
+
+            let p_void = b.add_proto(StaticType::Void, &[]);
+            let m = b.add_method(
+                glob,
+                "main",
+                p_void,
+                AccessFlags::PUBLIC | AccessFlags::STATIC,
+            );
+            b.method_set_body(m, 0, 0, &[S::ReturnVoid]).unwrap();
+
+            let decoded = decode(&b.finalize().unwrap()).unwrap();
+            let ir = lift_static_file(&decoded).expect("lift adversarial + deep descriptors");
+            let rep = verify_module(&ir);
+            assert!(rep.is_ok(), "verify_module errors: {:?}", rep.errors);
+
+            for desc in malformed {
+                let cid = find_class_id(&ir, desc);
+                assert_eq!(
+                    ir.classes[cid.index()].static_type,
+                    StaticClassType::Nominal(StaticNominalRole::Regular),
+                    "malformed descriptor {desc:?} must fall back to Nominal(Regular)"
+                );
+            }
+            assert!(
+                ir.classes
+                    .iter()
+                    .all(|c| ir.sym.resolve(c.descriptor) != Some("Lpkg/A B;")),
+                "malformed whitespace-bearing array descriptor must not synthesize Lpkg/A B; stub"
+            );
+
+            // Hostile >256-deep descriptors degraded cleanly with zero synthesized stubs!
+            for (over_desc, leaf_desc) in [
+                (over_257_desc.as_str(), "Lpkg/Over257Leaf;"),
+                (deep_600_desc.as_str(), "Lpkg/Deep600Leaf;"),
+                (deep_2000_union.as_str(), "Lpkg/Deep2000Leaf;"),
+            ] {
+                let cid = find_class_id(&ir, over_desc);
+                assert_eq!(
+                    ir.classes[cid.index()].static_type,
+                    StaticClassType::Nominal(StaticNominalRole::Regular)
+                );
+                assert!(
+                    ir.classes
+                        .iter()
+                        .all(|c| ir.sym.resolve(c.descriptor) != Some(leaf_desc)),
+                    "over-limit descriptor must synthesize zero leaf stubs ({leaf_desc})"
+                );
+            }
+
+            // Valid 256-deep descriptor lifted cleanly and created ONLY 1 union stub (the direct
+            // array element `valid_256_union_leaf`), zero intermediate `{U...}` wrappers!
+            let valid_leaf_cid = find_class_id(&ir, "Lpkg/Valid256Leaf;");
+            let u_arr_cid = find_class_id(&ir, "[U");
+            let direct_union_cid = find_class_id(&ir, &valid_256_union_leaf);
+            assert_eq!(
+                ir.classes[direct_union_cid.index()].static_type,
+                StaticClassType::Union {
+                    members: Box::new([
+                        Ty::Static(StaticTy::Reference(valid_leaf_cid)),
+                        Ty::Static(StaticTy::Reference(u_arr_cid)),
+                    ]),
+                }
+            );
+            let union_class_count = ir
+                .classes
+                .iter()
+                .filter(|c| matches!(c.static_type, StaticClassType::Union { .. }))
+                .count();
+            assert_eq!(
+                union_class_count, 1,
+                "128-nested union must not synthesize intermediate Union class stubs"
+            );
+            let valid_256_cid = find_class_id(&ir, &valid_256_desc);
+            assert!(matches!(
+                ir.classes[valid_256_cid.index()].static_type,
+                StaticClassType::FixedArray { .. }
+            ));
+
+            // Every lifted `ClassData::static_type` must match `StaticTypeIndex::build(&ir).class_type(cid)` (#146).
+            let ty_idx = StaticTypeIndex::build(&ir);
+            for ci in 0..ir.classes.len() {
+                let cid = erek_ir::ClassId::new(ci as u32);
+                assert_eq!(
+                    ty_idx.class_type(cid),
+                    Some(&ir.classes[ci].static_type),
+                    "StaticTypeIndex::class_type mismatch at class {ci} ({:?})",
+                    ir.sym.resolve(ir.classes[ci].descriptor)
+                );
+            }
+        })
+        .expect("spawn 256k thread");
+    handle
+        .join()
+        .expect("256k thread completed without overflow");
+}
+
+#[test]
+fn rootless_callable_carriers_tight_lambda_body_prefixes_and_descriptor_grammar_parity() {
+    use erek_ir::module::{StaticCallableRole, StaticClassType, StaticNominalRole};
+    use erek_ir::ty::{MAX_STATIC_DESCRIPTOR_NESTING, StaticTypeIndex};
+
+    let mut b = StaticAbcBuilder::with_version(Version::new(0, 1, 0, 7));
+    let obj_cls = b.add_external_class("Lstd/core/Object;");
+    let fn1_cls = b.add_external_class("Lstd/core/Function1;");
+    let glob = b.add_class("Lpkg/ETSGLOBAL;", AccessFlags::PUBLIC);
+
+    // 1. Interface extending `Lstd/core/Function1;` with `super_class: None`, plus
+    //    both a class implementing `Lstd/core/Function1;` directly with `super_class: None`
+    //    and a class implementing the sub-interface with `super_class: None` (#146).
+    let sub_fn_iface = b.add_class(
+        "Lpkg/ISubFunction1;",
+        AccessFlags::PUBLIC | AccessFlags::INTERFACE | AccessFlags::ABSTRACT,
+    );
+    b.class_add_interface(sub_fn_iface, fn1_cls);
+
+    let rootless_fn_cls = b.add_class("Lpkg/RootlessFnImpl;", AccessFlags::PUBLIC);
+    b.class_add_interface(rootless_fn_cls, fn1_cls);
+
+    let rootless_sub_iface_cls = b.add_class("Lpkg/RootlessSubIfaceImpl;", AccessFlags::PUBLIC);
+    b.class_add_interface(rootless_sub_iface_cls, sub_fn_iface);
+
+    let p_inv1 = b.add_proto(
+        StaticType::Reference(obj_cls),
+        &[StaticType::Reference(obj_cls)],
+    );
+    let _m_iface_inv1 = b.add_method(
+        sub_fn_iface,
+        "invoke1",
+        p_inv1,
+        AccessFlags::PUBLIC | AccessFlags::ABSTRACT,
+    );
+    let m_rootless_inv1 = b.add_method(rootless_fn_cls, "invoke1", p_inv1, AccessFlags::PUBLIC);
+    b.method_set_body(m_rootless_inv1, 0, 2, &[S::LdaObj(Reg(1)), S::ReturnObj])
+        .unwrap();
+    let m_rootless_sub_inv1 = b.add_method(
+        rootless_sub_iface_cls,
+        "invoke1",
+        p_inv1,
+        AccessFlags::PUBLIC,
+    );
+    b.method_set_body(
+        m_rootless_sub_inv1,
+        0,
+        2,
+        &[S::LdaObj(Reg(1)), S::ReturnObj],
+    )
+    .unwrap();
+
+    // 2. User `lambda_invoker` / `lambda_invoke_helper` remain `Regular`, whereas
+    //    `lambda_invoke0`, `lambda_invoke-0`, `lambda_invoke$0`, and `lambda$invoke$0`
+    //    classify as `LambdaBody` (#146).
+    let p_void = b.add_proto(StaticType::Void, &[]);
+    for regular_name in ["lambda_invoker", "lambda_invoke_helper"] {
+        let m = b.add_method(
+            glob,
+            regular_name,
+            p_void,
+            AccessFlags::PUBLIC | AccessFlags::STATIC,
+        );
+        b.method_set_body(m, 0, 0, &[S::ReturnVoid]).unwrap();
+    }
+    for lambda_name in [
+        "lambda_invoke0",
+        "lambda_invoke-0",
+        "lambda_invoke$0",
+        "lambda$invoke$0",
+    ] {
+        let m = b.add_method(
+            glob,
+            lambda_name,
+            p_void,
+            AccessFlags::PRIVATE | AccessFlags::STATIC | AccessFlags::SYNTHETIC,
+        );
+        b.method_set_body(m, 0, 0, &[S::ReturnVoid]).unwrap();
+    }
+
+    // 3. Unified grammar & upward-degradation parity with `StaticTypeIndex::build`:
+    //    - `{UI{U,}}` (nested empty-comma union -> `Nominal(Regular)`)
+    //    - `{U[V}` AND `[{U[V}` both declared as records in the file -> both `Nominal(Regular)`
+    //    - `255` leading `[` + `{UI}` (depth `256` -> `FixedArray`) vs `256` leading `[` + `{UI}` (depth `257` -> `Nominal(Regular)`)
+    //    - `{U[{U...{UI}...},D}` at exact cumulative depth `256` (`Union`) vs `257` (`Nominal(Regular)`),
+    //      plus `[`^252 + `{U[{U{UI}},D}` (depth `256` -> `FixedArray`) vs `[`^253 + `{U[{U{UI}},D}` (depth `257` -> `Nominal(Regular)`)
+    let bad_nested_comma = b.add_region_only_external_class("{UI{U,}}");
+    let bad_inner_void_arr_union = b.add_region_only_external_class("{U[V}");
+    let bad_outer_void_arr_union = b.add_region_only_external_class("[{U[V}");
+    let bad_ws_arr_in_union = b.add_region_only_external_class("{U[Lpkg/A B;I}");
+
+    let arr_255_ui = format!("{}{{UI}}", "[".repeat(MAX_STATIC_DESCRIPTOR_NESTING - 1));
+    let arr_256_ui = format!("{}{{UI}}", "[".repeat(MAX_STATIC_DESCRIPTOR_NESTING));
+    let cls_arr_255_ui = b.add_region_only_external_class(&arr_255_ui);
+    let cls_arr_256_ui = b.add_region_only_external_class(&arr_256_ui);
+
+    // `{U[` has cumulative depth 2; wrapping `I` in `254` nested `{U...}` reaches depth `256`,
+    // while `255` nested `{U...}` reaches depth `257`.
+    let make_union_arr_nested_ui = |inner_union_depth: usize| -> String {
+        let mut s = String::from("{U[");
+        for _ in 0..inner_union_depth {
+            s.push_str("{U");
+        }
+        s.push('I');
+        for _ in 0..inner_union_depth {
+            s.push('}');
+        }
+        s.push_str(",D}");
+        s
+    };
+    let u_arr_nested_256 = make_union_arr_nested_ui(MAX_STATIC_DESCRIPTOR_NESTING - 2);
+    let u_arr_nested_257 = make_union_arr_nested_ui(MAX_STATIC_DESCRIPTOR_NESTING - 1);
+    let cls_u_arr_nested_256 = b.add_region_only_external_class(&u_arr_nested_256);
+    let cls_u_arr_nested_257 = b.add_region_only_external_class(&u_arr_nested_257);
+
+    // `{U[{U{UI}},D}` itself has depth 4, so `252` leading `[` reaches depth `256` and `253` reaches `257`.
+    let arr_u_nested_256 = format!(
+        "{}{{U[{{U{{UI}}}},D}}",
+        "[".repeat(MAX_STATIC_DESCRIPTOR_NESTING - 4)
+    );
+    let arr_u_nested_257 = format!(
+        "{}{{U[{{U{{UI}}}},D}}",
+        "[".repeat(MAX_STATIC_DESCRIPTOR_NESTING - 3)
+    );
+    let cls_arr_u_nested_256 = b.add_region_only_external_class(&arr_u_nested_256);
+    let cls_arr_u_nested_257 = b.add_region_only_external_class(&arr_u_nested_257);
+
+    for (fname, fcls) in [
+        ("bad_nested_comma", bad_nested_comma),
+        ("bad_inner_void", bad_inner_void_arr_union),
+        ("bad_outer_void", bad_outer_void_arr_union),
+        ("bad_ws_arr_in_union", bad_ws_arr_in_union),
+        ("arr_255_ui", cls_arr_255_ui),
+        ("arr_256_ui", cls_arr_256_ui),
+        ("u_arr_nested_256", cls_u_arr_nested_256),
+        ("u_arr_nested_257", cls_u_arr_nested_257),
+        ("arr_u_nested_256", cls_arr_u_nested_256),
+        ("arr_u_nested_257", cls_arr_u_nested_257),
+    ] {
+        let _ = b.add_field(
+            glob,
+            fname,
+            StaticType::Reference(fcls),
+            AccessFlags::PUBLIC | AccessFlags::STATIC,
+            None,
+        );
+    }
+
+    let mut decoded = decode(&b.finalize().unwrap()).unwrap();
+
+    // Also inject an adversarial `PrimitiveReflect`-degraded nominal stub `Lpkg/PrimAlias;`
+    // together with `[Lpkg/PrimAlias;`, `[[Lpkg/PrimAlias;`, and `{U[Lpkg/PrimAlias;D}` as
+    // pre-registered class records in `decoded.classes` to exercise upward degradation when an
+    // outer composite descriptor references a pre-registered degraded `[...` record (#146).
+    for extra_desc in [
+        "Lpkg/PrimAlias;",
+        "[Lpkg/PrimAlias;",
+        "[[Lpkg/PrimAlias;",
+        "{U[Lpkg/PrimAlias;D}",
+    ] {
+        let sid = decoded.strings.get_or_intern(extra_desc);
+        decoded.classes.insert(
+            sid,
+            Class {
+                name: sid,
+                descriptor: sid,
+                super_class: None,
+                access_flags: AccessFlags::empty(),
+                is_external: true,
+                source_lang: AbcSourceLang::ArkTs,
+                source_file: None,
+                interfaces: Vec::new(),
+                fields: Vec::new(),
+                methods: Vec::new(),
+                annotations: Default::default(),
+            },
+        );
+    }
+    let prim_alias_sid = decoded.strings.get("Lpkg/PrimAlias;").unwrap();
+    // Also exercise lossy MUTF-8 union descriptors containing both a lone-surrogate arm
+    // (`0xED 0xA0 0x80`) and lossless non-UTF-8 MUTF-8 / 6-byte CESU-8 arms (`0xC0 0x80` -> `'\0'`
+    // alongside a pre-declared `"Lpkg/\0;"` class, plus 6-byte CESU-8 `0xED 0xA0 0xBD 0xED 0xB8 0x80`
+    // -> `'\u{1F600}'` synthesized on demand) so component deduplication and Pass-1c
+    // `classify_static_class_type` resolve normalized UTF-8 component stubs consistently (#146).
+    let nul_cls_sid = decoded.strings.intern_mutf8(b"Lpkg/\xC0\x80;");
+    let lossy_union_1_bytes: &[u8] = b"{ULpkg/\xC0\x80;Lpkg/\xED\xA0\x80;}";
+    let lossy_union_2_bytes: &[u8] = b"{ULpkg/\xC0\x80;Lpkg/\xED\xA0\x80;I}";
+    let cesu8_lossy_union_1_bytes: &[u8] = b"{ULpkg/\xED\xA0\xBD\xED\xB8\x80;Lpkg/\xED\xA0\x80;}";
+    let cesu8_lossy_union_2_bytes: &[u8] =
+        b"{U[Lpkg/\xED\xA0\xBD\xED\xB8\x80;Lpkg/\xC0\x80;Lpkg/\xED\xA0\x80;}";
+    let lossy_union_1 = decoded.strings.intern_mutf8(lossy_union_1_bytes);
+    let lossy_union_2 = decoded.strings.intern_mutf8(lossy_union_2_bytes);
+    let cesu8_lossy_union_1 = decoded.strings.intern_mutf8(cesu8_lossy_union_1_bytes);
+    let cesu8_lossy_union_2 = decoded.strings.intern_mutf8(cesu8_lossy_union_2_bytes);
+    for sid in [
+        nul_cls_sid,
+        lossy_union_1,
+        lossy_union_2,
+        cesu8_lossy_union_1,
+        cesu8_lossy_union_2,
+    ] {
+        decoded.classes.insert(
+            sid,
+            Class {
+                name: sid,
+                descriptor: sid,
+                super_class: None,
+                access_flags: AccessFlags::empty(),
+                is_external: true,
+                source_lang: AbcSourceLang::ArkTs,
+                source_file: None,
+                interfaces: Vec::new(),
+                fields: Vec::new(),
+                methods: Vec::new(),
+                annotations: Default::default(),
+            },
+        );
+    }
+    let glob_sid = decoded.strings.get("Lpkg/ETSGLOBAL;").unwrap();
+    let mut reflect_ents = StaticMethodEntities::new();
+    reflect_ents.insert(
+        (StaticEntityKind::TypeId, 0),
+        StaticEntityRef::Type {
+            ty: Type::I32,
+            descriptor: prim_alias_sid,
+            source_offset: None,
+        },
+    );
+    decoded
+        .classes
+        .get_mut(&glob_sid)
+        .unwrap()
+        .methods
+        .push(Method {
+            offset: 0,
+            name: decoded.strings.get_or_intern("loadPrimAlias"),
+            access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+            function_kind: erek_abc::FunctionKind::None,
+            source_lang: AbcSourceLang::ArkTs,
+            is_external: false,
+            return_type: Some(Type::Void),
+            arg_types: Vec::new(),
+            body: Some(static_body(
+                1,
+                0,
+                vec![S::LdaType(EntityId(0)), S::StaObj(Reg(0)), S::ReturnVoid],
+                reflect_ents,
+                Vec::new(),
+            )),
+            annotations: Default::default(),
+            param_annotations: Default::default(),
+            debug: None,
+        });
+
+    let ir = lift_static_file(&decoded).expect("lift static rootless carriers & descriptor parity");
+    let rep = verify_module(&ir);
+    assert!(rep.is_ok(), "verify_module errors: {:?}", rep.errors);
+
+    // Check `super_class == None` and `ClosureInvoke` on all three rootless callable carriers.
+    for carrier_desc in [
+        "Lpkg/ISubFunction1;",
+        "Lpkg/RootlessFnImpl;",
+        "Lpkg/RootlessSubIfaceImpl;",
+    ] {
+        let cid = find_class_id(&ir, carrier_desc);
+        assert_eq!(
+            ir.classes[cid.index()].super_class,
+            None,
+            "{carrier_desc} must have super_class == None"
+        );
+        let (_, fd) = find_func(&ir, carrier_desc, "invoke1");
+        assert_eq!(
+            fd.static_role,
+            StaticCallableRole::ClosureInvoke {
+                fixed_arity: Some(1),
+                has_rest: false,
+            },
+            "{carrier_desc}::invoke1 must be ClosureInvoke"
+        );
+    }
+
+    // Check tightened `LambdaBody` prefix matching.
+    for regular_name in ["lambda_invoker", "lambda_invoke_helper"] {
+        let (_, fd) = find_func(&ir, "Lpkg/ETSGLOBAL;", regular_name);
+        assert_eq!(
+            fd.static_role,
+            StaticCallableRole::Regular,
+            "{regular_name} must remain Regular"
+        );
+    }
+    for lambda_name in [
+        "lambda_invoke0",
+        "lambda_invoke-0",
+        "lambda_invoke$0",
+        "lambda$invoke$0",
+    ] {
+        let (_, fd) = find_func(&ir, "Lpkg/ETSGLOBAL;", lambda_name);
+        assert_eq!(
+            fd.static_role,
+            StaticCallableRole::LambdaBody,
+            "{lambda_name} must classify as LambdaBody"
+        );
+    }
+
+    // Check exact `StaticClassType` classifications and upward degradation.
+    for degraded_desc in [
+        "{UI{U,}}",
+        "{U[V}",
+        "[{U[V}",
+        "{U[Lpkg/A B;I}",
+        arr_256_ui.as_str(),
+        u_arr_nested_257.as_str(),
+        arr_u_nested_257.as_str(),
+        "[Lpkg/PrimAlias;",
+        "[[Lpkg/PrimAlias;",
+        "{U[Lpkg/PrimAlias;D}",
+    ] {
+        let cid = find_class_id(&ir, degraded_desc);
+        assert_eq!(
+            ir.classes[cid.index()].static_type,
+            StaticClassType::Nominal(StaticNominalRole::Regular),
+            "expected Nominal(Regular) on {degraded_desc}"
+        );
+    }
+    assert!(
+        ir.classes.iter().all(|c| !matches!(
+            ir.sym.resolve(c.descriptor),
+            Some("Lpkg/A B;" | "[Lpkg/A B;")
+        )),
+        "malformed whitespace-bearing union-array descriptor must synthesize zero component stubs"
+    );
+    let prim_alias_cid = find_class_id(&ir, "Lpkg/PrimAlias;");
+    assert_eq!(
+        ir.classes[prim_alias_cid.index()].static_type,
+        StaticClassType::PrimitiveReflect(Ty::Static(StaticTy::I32))
+    );
+    assert!(matches!(
+        ir.classes[find_class_id(&ir, &arr_255_ui).index()].static_type,
+        StaticClassType::FixedArray { .. }
+    ));
+    assert!(matches!(
+        ir.classes[find_class_id(&ir, &u_arr_nested_256).index()].static_type,
+        StaticClassType::Union { .. }
+    ));
+    assert!(matches!(
+        ir.classes[find_class_id(&ir, &arr_u_nested_256).index()].static_type,
+        StaticClassType::FixedArray { .. }
+    ));
+    assert_eq!(
+        ir.classes
+            .iter()
+            .filter(|c| ir.sym.as_str(c.descriptor) == Some("Lpkg/\0;"))
+            .count(),
+        1,
+        "MUTF-8 C0 80 union component must reuse existing Lpkg/\\0; class without duplicating"
+    );
+    assert_eq!(
+        ir.classes
+            .iter()
+            .filter(|c| ir.sym.as_str(c.descriptor) == Some("Lpkg/\u{1F600};"))
+            .count(),
+        1,
+        "6-byte CESU-8 surrogate-pair union component must be synthesized once as normalized UTF-8"
+    );
+    assert_eq!(
+        ir.classes
+            .iter()
+            .filter(|c| ir.sym.as_str(c.descriptor) == Some("[Lpkg/\u{1F600};"))
+            .count(),
+        1,
+        "6-byte CESU-8 array component inside lossy union must be synthesized once as normalized UTF-8"
+    );
+    assert_eq!(
+        ir.classes
+            .iter()
+            .filter(|c| ir.sym.raw_mutf8(c.descriptor) == Some(&b"Lpkg/\xED\xA0\x80;"[..]))
+            .count(),
+        1,
+        "lone-surrogate union component must be synthesized once across multiple unions"
+    );
+
+    let find_raw_mutf8_class_id = |raw: &[u8]| -> erek_ir::ClassId {
+        ir.classes
+            .iter()
+            .enumerate()
+            .find_map(|(i, c)| {
+                (ir.sym.raw_mutf8(c.descriptor) == Some(raw))
+                    .then(|| erek_ir::ClassId::new(i as u32))
+            })
+            .unwrap_or_else(|| panic!("missing raw MUTF-8 class {raw:?}"))
+    };
+    let nul_cid = find_class_id(&ir, "Lpkg/\0;");
+    let cesu8_cid = find_class_id(&ir, "Lpkg/\u{1F600};");
+    let cesu8_arr_cid = find_class_id(&ir, "[Lpkg/\u{1F600};");
+    let lone_surr_cid = find_raw_mutf8_class_id(b"Lpkg/\xED\xA0\x80;");
+    assert_eq!(
+        ir.classes[cesu8_arr_cid.index()].static_type,
+        StaticClassType::FixedArray {
+            elem: Ty::Static(StaticTy::Reference(cesu8_cid)),
+        }
+    );
+    for (raw_union_bytes, expected_members) in [
+        (
+            lossy_union_1_bytes,
+            vec![
+                Ty::Static(StaticTy::Reference(nul_cid)),
+                Ty::Static(StaticTy::Reference(lone_surr_cid)),
+            ],
+        ),
+        (
+            lossy_union_2_bytes,
+            vec![
+                Ty::Static(StaticTy::Reference(nul_cid)),
+                Ty::Static(StaticTy::Reference(lone_surr_cid)),
+                Ty::Static(StaticTy::I32),
+            ],
+        ),
+        (
+            cesu8_lossy_union_1_bytes,
+            vec![
+                Ty::Static(StaticTy::Reference(cesu8_cid)),
+                Ty::Static(StaticTy::Reference(lone_surr_cid)),
+            ],
+        ),
+        (
+            cesu8_lossy_union_2_bytes,
+            vec![
+                Ty::Static(StaticTy::Reference(cesu8_arr_cid)),
+                Ty::Static(StaticTy::Reference(nul_cid)),
+                Ty::Static(StaticTy::Reference(lone_surr_cid)),
+            ],
+        ),
+    ] {
+        let union_cid = find_raw_mutf8_class_id(raw_union_bytes);
+        assert_eq!(
+            ir.classes[union_cid.index()].static_type,
+            StaticClassType::Union {
+                members: expected_members.into_boxed_slice(),
+            },
+            "mixed lossless-MUTF8/CESU8 + lone-surrogate union {raw_union_bytes:?} must lift to StaticClassType::Union"
+        );
+    }
+
+    // Exact 1-for-1 equality with `StaticTypeIndex::build(&ir)` across all classes,
+    // both directly and when `StaticTypeIndex::build` re-derives descriptor shapes from raw
+    // `SymbolTable` bytes (#146).
+    let types = StaticTypeIndex::build(&ir);
+    let mut raw_desc_ir = ir.clone();
+    for (ci, cls) in raw_desc_ir.classes.iter_mut().enumerate() {
+        if ci != prim_alias_cid.index() {
+            cls.static_type = StaticClassType::default();
+        }
+    }
+    let raw_desc_types = StaticTypeIndex::build(&raw_desc_ir);
+    for (ci, cls) in ir.classes.iter().enumerate() {
+        let cid = erek_ir::ClassId::new(ci as u32);
+        assert_eq!(
+            types.class_type(cid),
+            Some(&cls.static_type),
+            "StaticTypeIndex::class_type mismatch at class {ci} ({:?})",
+            ir.sym.resolve(cls.descriptor)
+        );
+        assert_eq!(
+            raw_desc_types.class_type(cid),
+            Some(&cls.static_type),
+            "descriptor-only StaticTypeIndex::class_type mismatch at class {ci} ({:?})",
+            ir.sym.resolve(cls.descriptor)
+        );
+    }
+
+    // Also verify standalone malformed `"[Lpkg/A B;"` synthesizes neither `"Lpkg/A B;"` nor any
+    // component stub, classifies as `Nominal(Regular)`, passes `verify_module`, and matches
+    // `StaticTypeIndex::build` 1-for-1 (#146).
+    let mut b_ws_arr = StaticAbcBuilder::with_version(Version::new(0, 1, 0, 7));
+    let glob_ws = b_ws_arr.add_class("Lpkg/ETSGLOBAL;", AccessFlags::PUBLIC);
+    let bad_ws_arr = b_ws_arr.add_region_only_external_class("[Lpkg/A B;");
+    let _ = b_ws_arr.add_field(
+        glob_ws,
+        "bad_ws_arr",
+        StaticType::Reference(bad_ws_arr),
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+        None,
+    );
+    let p_void_ws = b_ws_arr.add_proto(StaticType::Void, &[]);
+    let m_ws = b_ws_arr.add_method(
+        glob_ws,
+        "main",
+        p_void_ws,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b_ws_arr
+        .method_set_body(m_ws, 0, 0, &[S::ReturnVoid])
+        .unwrap();
+    let ir_ws = lift_static_file(&decode(&b_ws_arr.finalize().unwrap()).unwrap())
+        .expect("lift standalone malformed [Lpkg/A B;");
+    let rep_ws = verify_module(&ir_ws);
+    assert!(rep_ws.is_ok(), "verify_module errors: {:?}", rep_ws.errors);
+    let ws_arr_cid = find_class_id(&ir_ws, "[Lpkg/A B;");
+    assert_eq!(
+        ir_ws.classes[ws_arr_cid.index()].static_type,
+        StaticClassType::Nominal(StaticNominalRole::Regular)
+    );
+    assert!(
+        ir_ws
+            .classes
+            .iter()
+            .all(|c| ir_ws.sym.resolve(c.descriptor) != Some("Lpkg/A B;")),
+        "[Lpkg/A B; must not synthesize Lpkg/A B; stub"
+    );
+    let types_ws = StaticTypeIndex::build(&ir_ws);
+    for (ci, cls) in ir_ws.classes.iter().enumerate() {
+        let cid = erek_ir::ClassId::new(ci as u32);
+        assert_eq!(types_ws.class_type(cid), Some(&cls.static_type));
+    }
+}
+
+#[test]
+fn synthesized_descriptor_component_budget_exceeded_returns_typed_lift_error() {
+    let mut b = StaticAbcBuilder::with_version(Version::new(0, 1, 0, 7));
+    let glob = b.add_class("Lpkg/ETSGLOBAL;", AccessFlags::PUBLIC);
+    let p_void = b.add_proto(StaticType::Void, &[]);
+    let m = b.add_method(
+        glob,
+        "main",
+        p_void,
+        AccessFlags::PUBLIC | AccessFlags::STATIC,
+    );
+    b.method_set_body(m, 0, 0, &[S::ReturnVoid]).unwrap();
+
+    let mut file = decode(&b.finalize().unwrap()).unwrap();
+    let pad = "a".repeat(33_000);
+    for idx in 0..512u32 {
+        let union_desc = format!("{{ULpkg/c{idx:04}_{pad};I}}");
+        let sid = file.strings.get_or_intern(&union_desc);
+        file.classes.insert(
+            sid,
+            Class {
+                name: sid,
+                descriptor: sid,
+                super_class: None,
+                access_flags: AccessFlags::PUBLIC,
+                is_external: true,
+                source_lang: AbcSourceLang::ArkTs,
+                source_file: None,
+                interfaces: Vec::new(),
+                fields: Vec::new(),
+                methods: Vec::new(),
+                annotations: Default::default(),
+            },
+        );
+    }
+
+    let err = lift_static_file(&file)
+        .expect_err("exceeding 16 MiB synthesized component stub budget must fail");
+    assert!(
+        matches!(
+            err,
+            LiftError::DescriptorComponentBudgetExceeded { limit_bytes }
+                if limit_bytes == 16 * 1024 * 1024
+        ),
+        "unexpected error: {err:?}"
+    );
+}

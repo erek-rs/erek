@@ -404,6 +404,15 @@ pub enum LiftError {
         /// Human-readable description of the call-shape violation.
         detail: &'static str,
     },
+    /// Synthesizing array or union component class stubs exceeded the per-module
+    /// byte budget or `u32` symbol/class table capacity (`#146`).
+    #[error(
+        "synthesized static descriptor component stubs exceeded {limit_bytes}-byte module budget or symbol/class table capacity"
+    )]
+    DescriptorComponentBudgetExceeded {
+        /// Maximum total bytes permitted for synthesized component stubs per module.
+        limit_bytes: usize,
+    },
     /// Constant pool or child-arena capacity overflow (`#148`).
     #[error("constant pool capacity overflow: {0}")]
     ConstPoolOverflow(#[from] erek_ir::consts::ConstPoolOverflow),

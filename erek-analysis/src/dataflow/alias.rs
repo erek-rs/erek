@@ -67,13 +67,15 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use erek_ir::{BlockId, ConstId, ConstView, FuncId, InstId, Module, Op, ValueDef, ValueId};
 
+#[cfg(doc)]
+use super::heap::resolve_alloc_sites;
 use super::heap::{
-    AliasOracle, AllocSiteSet, SingletonSiteClassifier, SiteInfo, is_keyed_alloc,
-    resolve_alloc_sites,
+    AliasOracle, AllocSiteSet, CanonicalEtsNullSite, SingletonSiteClassifier, SiteInfo,
+    is_keyed_alloc, resolve_alloc_sites_with_canonical_null,
 };
 use super::ifds::CallGraphOracle;
 use crate::callgraph::{CallGraph, CallTargets};
@@ -305,6 +307,9 @@ pub struct Rung1AliasOracle<'m> {
     in_progress: RefCell<HashSet<QueryKey>>,
     /// Lazily built concrete-singleton classifier (`D5`).
     singletons: OnceLock<SingletonSiteClassifier>,
+    /// Shared pre-indexed static nominal/union/array subtyping tables (`#146`),
+    /// validated once upon constructing the oracle.
+    static_tables: Arc<crate::callgraph::SharedStaticTypeTables>,
     // Counters.
     queries: Cell<usize>,
     memo_hits: Cell<usize>,
@@ -429,6 +434,7 @@ impl<'m> Rung1AliasOracle<'m> {
                 *slot = block_func.get(b.index()).copied().flatten();
             }
         }
+        let static_tables = graph.shared_static_tables(module);
         Rung1AliasOracle {
             module,
             graph,
@@ -442,6 +448,7 @@ impl<'m> Rung1AliasOracle<'m> {
             memo: RefCell::new(HashMap::new()),
             in_progress: RefCell::new(HashSet::new()),
             singletons: OnceLock::new(),
+            static_tables,
             queries: Cell::new(0),
             memo_hits: Cell::new(0),
             capped: Cell::new(0),
@@ -451,6 +458,25 @@ impl<'m> Rung1AliasOracle<'m> {
     /// The module the engine runs over.
     pub fn module(&self) -> &'m Module {
         self.module
+    }
+
+    #[inline]
+    pub(crate) fn shared_static_tables(&self) -> &Arc<crate::callgraph::SharedStaticTypeTables> {
+        &self.static_tables
+    }
+
+    /// Return the pre-indexed module-bound canonical [`Op::EtsNullValue`]
+    /// singleton site (`O(1)`, `#146`).
+    #[inline]
+    #[must_use]
+    pub fn canonical_ets_null_site(&self) -> CanonicalEtsNullSite {
+        self.static_tables.canonical_ets_null_site
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn static_types(&self) -> &Arc<erek_ir::ty::StaticTypeIndex> {
+        &self.shared_static_tables().static_types
     }
 
     /// Lazily built [`SingletonSiteClassifier`] over `(module, graph)`.
@@ -505,7 +531,11 @@ impl<'m> Rung1AliasOracle<'m> {
                 has_unknown: false,
             }
         } else {
-            resolve_alloc_sites(self.module, base)
+            resolve_alloc_sites_with_canonical_null(
+                self.module,
+                base,
+                self.shared_static_tables().canonical_ets_null_site,
+            )
         };
         self.singletons().gate_site_info(raw)
     }
@@ -627,17 +657,40 @@ impl<'m> Rung1AliasOracle<'m> {
                 }
                 QueryTask::CheckCast { key, target } => {
                     let mut ans = results.pop().unwrap_or_else(QueryAnswer::unknown);
+                    let tables = self.shared_static_tables();
+                    let static_types = &tables.static_types;
                     let filtered: Vec<InstId> = ans
                         .sites
                         .iter()
-                        .filter(|&site| match self.module.inst(site).map(|i| &i.op) {
-                            Some(
+                        .filter(|&site| match self.module.inst(site) {
+                            Some(site_inst) => match &site_inst.op {
                                 Op::NewObject { class: scid }
                                 | Op::NewArray {
                                     array_class: scid, ..
-                                },
-                            ) => crate::callgraph::is_static_subtype_of(self.module, *scid, target),
-                            _ => true,
+                                } => static_types.is_class_subtype(
+                                    *scid,
+                                    target,
+                                    erek_ir::ty::ArrayVariance::Covariant,
+                                ),
+                                Op::EtsNullValue => {
+                                    match crate::callgraph::resolve_ets_null_value_class(
+                                        self.module,
+                                        site_inst.result,
+                                        static_types,
+                                        &tables.canonical_static_record,
+                                        tables.null_type_class,
+                                    ) {
+                                        Some(null_cid) => static_types.is_class_subtype(
+                                            null_cid,
+                                            target,
+                                            erek_ir::ty::ArrayVariance::Covariant,
+                                        ),
+                                        None => true,
+                                    }
+                                }
+                                _ => true,
+                            },
+                            None => true,
                         })
                         .collect();
                     ans.sites = AllocSiteSet::from_sorted_unique(&filtered);
@@ -732,14 +785,20 @@ impl<'m> Rung1AliasOracle<'m> {
                     });
                     stack.push(QueryTask::Enter { value: *val, func });
                 }
-                Some(Op::EtsNullValue) => self.finish_query(
-                    key,
-                    QueryAnswer {
-                        may_be_non_object: true,
-                        ..QueryAnswer::default()
-                    },
-                    results,
-                ),
+                Some(Op::EtsNullValue) => {
+                    let ans = match self
+                        .shared_static_tables()
+                        .canonical_ets_null_site
+                        .inst_id()
+                    {
+                        Some(canon_null_iid) => QueryAnswer {
+                            sites: AllocSiteSet::one(canon_null_iid),
+                            ..QueryAnswer::default()
+                        },
+                        None => QueryAnswer::unknown(),
+                    };
+                    self.finish_query(key, ans, results);
+                }
                 Some(Op::Phi { entries }) => {
                     let acc = QueryAnswer {
                         has_phi: true,
