@@ -108,6 +108,7 @@ pub(in crate::emit) enum PrintTask<'b> {
         func: FuncId,
         indent: usize,
         closure_key: Option<usize>,
+        has_static_captures: bool,
         style: InlineHeaderStyle,
     },
     ExitInlineFunc {
@@ -117,6 +118,7 @@ pub(in crate::emit) enum PrintTask<'b> {
         prev_dec_scope: TsDecoratorScope<'b>,
         closing: String,
         pop_cursor: bool,
+        prev_inline_instance: u32,
     },
     StartClassBody {
         pad: String,
@@ -401,6 +403,7 @@ fn nodes_mention_ident_name(nodes: &[SNode], target: &str) -> bool {
 fn static_catch_type_names(
     module: &Module,
     static_names: Option<&crate::static_folds::StaticNameTable>,
+    static_lambdas: Option<&crate::static_folds::StaticLambdaRegistry>,
     clause: &crate::structure::CatchClause,
     is_trailing: bool,
 ) -> Option<Vec<String>> {
@@ -425,10 +428,13 @@ fn static_catch_type_names(
     }
     let mut parts = Vec::with_capacity(clause.type_classes.len());
     for &cid in &clause.type_classes {
-        let formatted = match static_names {
+        let raw_formatted = match static_names {
             Some(t) => t.format_class_ty(module, cid),
-            None => crate::static_folds::format_static_class_ty(module, cid),
+            None => {
+                crate::static_folds::format_static_class_ty_for_reg(module, static_lambdas, cid)
+            }
         };
+        let formatted = crate::static_folds::format_static_instanceof_target_ty(&raw_formatted);
         if !parts.contains(&formatted) {
             parts.push(formatted);
         }
@@ -674,78 +680,63 @@ pub(in crate::emit) fn scan_nodes_inline_funcs(
     }
 }
 
-type StaticClosureItem = (usize, FuncId, Vec<(String, Expr)>, usize);
-
-fn collect_static_closures_in_expr(root: &Expr, depth: usize, out: &mut Vec<StaticClosureItem>) {
-    let mut stack: Vec<&Expr> = vec![root];
-    while let Some(cur) = stack.pop() {
-        if let Expr::Closure { body, captures, .. } = cur
-            && !captures.is_empty()
-        {
-            out.push((
-                std::ptr::from_ref(cur) as usize,
-                *body,
-                captures.clone(),
-                depth,
-            ));
-        }
-        stack.extend(crate::folds::expr_children(cur));
-    }
-}
-
-fn collect_static_closures_in_stmt(stmt: &Stmt, depth: usize, out: &mut Vec<StaticClosureItem>) {
-    for e in stmt_exprs(stmt) {
-        collect_static_closures_in_expr(e, depth, out);
-    }
-}
-
-fn collect_static_closures_in_leaf(leaf: &Leaf, depth: usize, out: &mut Vec<StaticClosureItem>) {
-    match leaf {
-        Leaf::Raw(s) => collect_static_closures_in_stmt(s, depth, out),
-        Leaf::Destructure { obj, .. } | Leaf::ObjDestructure { obj, .. } => {
-            collect_static_closures_in_expr(obj, depth, out);
-        }
-        Leaf::Decl { value: Some(v), .. } | Leaf::Assign { value: v, .. } => {
-            collect_static_closures_in_expr(v, depth, out);
-        }
-        Leaf::Decl { value: None, .. } => {}
-    }
-}
-
-fn collect_static_closures_in_nodes(
-    nodes: &[SNode],
+struct PendingStaticClosure {
+    parent_inst: u32,
+    expr_addr: usize,
+    bfid: FuncId,
+    captures: Vec<(String, Expr)>,
     depth: usize,
-    out: &mut Vec<StaticClosureItem>,
-) {
+    ancestors: Vec<FuncId>,
+}
+
+#[derive(Clone, Copy)]
+enum StaticInlinePlan {
+    Uncaptured {
+        child_instance: u32,
+    },
+    Substituted {
+        child_instance: u32,
+        arena_slot: usize,
+    },
+    BudgetExceeded {
+        extra_hidden_params: usize,
+    },
+}
+
+fn leading_param_captures_count(captures: &[(String, Expr)]) -> usize {
+    let mut max_leading = 0usize;
+    for (key, _) in captures {
+        if let Some(idx_str) = key.strip_prefix("param$")
+            && let Ok(idx) = idx_str.parse::<usize>()
+        {
+            max_leading = max_leading.max(idx.saturating_add(1));
+        }
+    }
+    max_leading
+}
+
+fn count_snodes_iterative(nodes: &[SNode]) -> usize {
+    let mut total = 0usize;
     let mut stack: Vec<&[SNode]> = vec![nodes];
     while let Some(seq) = stack.pop() {
+        total = total.saturating_add(seq.len());
         for n in seq {
             match n {
                 SNode::Stmts(leaves) => {
-                    for l in leaves {
-                        collect_static_closures_in_leaf(l, depth, out);
-                    }
+                    total = total.saturating_add(leaves.len().saturating_sub(1));
                 }
                 SNode::If {
-                    cond,
-                    then,
-                    otherwise,
+                    then, otherwise, ..
                 } => {
-                    collect_static_closures_in_expr(cond, depth, out);
                     stack.push(otherwise);
                     stack.push(then);
                 }
-                SNode::While { cond, body, .. } => {
-                    if let Some(c) = cond {
-                        collect_static_closures_in_expr(c, depth, out);
-                    }
-                    stack.push(body);
-                }
-                SNode::DoWhile { body, cond, .. } => {
-                    collect_static_closures_in_expr(cond, depth, out);
-                    stack.push(body);
-                }
-                SNode::Block(body) | SNode::Labeled { body, .. } => stack.push(body),
+                SNode::While { body, .. }
+                | SNode::DoWhile { body, .. }
+                | SNode::Block(body)
+                | SNode::Labeled { body, .. }
+                | SNode::ForOf { body, .. }
+                | SNode::ForIn { body, .. } => stack.push(body),
                 SNode::Try {
                     body,
                     catches,
@@ -755,30 +746,158 @@ fn collect_static_closures_in_nodes(
                     if let Some(f) = finally {
                         stack.push(f);
                     }
-                    for c in catches.iter().rev() {
+                    for c in catches {
                         stack.push(&c.body);
                     }
                     stack.push(body);
                 }
-                SNode::ForOf { iter, body, .. } => {
-                    collect_static_closures_in_expr(iter, depth, out);
-                    stack.push(body);
-                }
-                SNode::ForIn { obj, body, .. } => {
-                    collect_static_closures_in_expr(obj, depth, out);
-                    stack.push(body);
-                }
-                SNode::Switch { disc, cases } => {
-                    collect_static_closures_in_expr(disc, depth, out);
-                    for c in cases.iter().rev() {
-                        for t in &c.tests {
-                            collect_static_closures_in_expr(t, depth, out);
-                        }
+                SNode::Switch { cases, .. } => {
+                    for c in cases {
                         stack.push(&c.body);
                     }
                 }
                 SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
             }
+        }
+    }
+    total
+}
+
+fn enqueue_static_closures_in_expr(
+    root: &Expr,
+    parent_inst: u32,
+    depth: usize,
+    ancestors: &[FuncId],
+    out: &mut std::collections::VecDeque<PendingStaticClosure>,
+) {
+    let mut stack: Vec<&Expr> = vec![root];
+    while let Some(cur) = stack.pop() {
+        if let Expr::Closure { body, captures, .. } = cur {
+            out.push_back(PendingStaticClosure {
+                parent_inst,
+                expr_addr: std::ptr::from_ref(cur) as usize,
+                bfid: *body,
+                captures: captures.clone(),
+                depth,
+                ancestors: ancestors.to_vec(),
+            });
+        }
+        let mark = stack.len();
+        stack.extend(crate::folds::expr_children(cur));
+        stack[mark..].reverse();
+    }
+}
+
+fn enqueue_static_closures_in_stmt(
+    stmt: &Stmt,
+    parent_inst: u32,
+    depth: usize,
+    ancestors: &[FuncId],
+    out: &mut std::collections::VecDeque<PendingStaticClosure>,
+) {
+    for e in stmt_exprs(stmt) {
+        enqueue_static_closures_in_expr(e, parent_inst, depth, ancestors, out);
+    }
+}
+
+fn enqueue_static_closures_in_leaf(
+    leaf: &Leaf,
+    parent_inst: u32,
+    depth: usize,
+    ancestors: &[FuncId],
+    out: &mut std::collections::VecDeque<PendingStaticClosure>,
+) {
+    match leaf {
+        Leaf::Raw(s) => enqueue_static_closures_in_stmt(s, parent_inst, depth, ancestors, out),
+        Leaf::Destructure { obj, .. } | Leaf::ObjDestructure { obj, .. } => {
+            enqueue_static_closures_in_expr(obj, parent_inst, depth, ancestors, out);
+        }
+        Leaf::Decl { value: Some(v), .. } | Leaf::Assign { value: v, .. } => {
+            enqueue_static_closures_in_expr(v, parent_inst, depth, ancestors, out);
+        }
+        Leaf::Decl { value: None, .. } => {}
+    }
+}
+
+fn enqueue_static_closures_in_nodes(
+    nodes: &[SNode],
+    negated_ifs: &HashMap<*const SNode, Expr>,
+    parent_inst: u32,
+    depth: usize,
+    ancestors: &[FuncId],
+    out: &mut std::collections::VecDeque<PendingStaticClosure>,
+) {
+    let mut stack: Vec<&[SNode]> = vec![nodes];
+    while let Some(seq) = stack.pop() {
+        let Some((n, rest)) = seq.split_first() else {
+            continue;
+        };
+        if !rest.is_empty() {
+            stack.push(rest);
+        }
+        match n {
+            SNode::Stmts(leaves) => {
+                for l in leaves {
+                    enqueue_static_closures_in_leaf(l, parent_inst, depth, ancestors, out);
+                }
+            }
+            SNode::If {
+                cond,
+                then,
+                otherwise,
+            } => {
+                let eff_cond = if then.is_empty() && !otherwise.is_empty() {
+                    negated_ifs.get(&std::ptr::from_ref(n)).unwrap_or(cond)
+                } else {
+                    cond
+                };
+                enqueue_static_closures_in_expr(eff_cond, parent_inst, depth, ancestors, out);
+                stack.push(otherwise);
+                stack.push(then);
+            }
+            SNode::While { cond, body, .. } => {
+                if let Some(c) = cond {
+                    enqueue_static_closures_in_expr(c, parent_inst, depth, ancestors, out);
+                }
+                stack.push(body);
+            }
+            SNode::DoWhile { body, cond, .. } => {
+                enqueue_static_closures_in_expr(cond, parent_inst, depth, ancestors, out);
+                stack.push(body);
+            }
+            SNode::Block(body) | SNode::Labeled { body, .. } => stack.push(body),
+            SNode::Try {
+                body,
+                catches,
+                finally,
+                ..
+            } => {
+                if let Some(f) = finally {
+                    stack.push(f);
+                }
+                for c in catches.iter().rev() {
+                    stack.push(&c.body);
+                }
+                stack.push(body);
+            }
+            SNode::ForOf { iter, body, .. } => {
+                enqueue_static_closures_in_expr(iter, parent_inst, depth, ancestors, out);
+                stack.push(body);
+            }
+            SNode::ForIn { obj, body, .. } => {
+                enqueue_static_closures_in_expr(obj, parent_inst, depth, ancestors, out);
+                stack.push(body);
+            }
+            SNode::Switch { disc, cases } => {
+                enqueue_static_closures_in_expr(disc, parent_inst, depth, ancestors, out);
+                for c in cases.iter().rev() {
+                    for t in &c.tests {
+                        enqueue_static_closures_in_expr(t, parent_inst, depth, ancestors, out);
+                    }
+                    stack.push(&c.body);
+                }
+            }
+            SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
         }
     }
 }
@@ -1023,77 +1142,267 @@ impl<'m> Emitter<'m> {
             collect_negated_ifs_in_nodes(boxed_body, &mut negated_ifs);
         }
 
-        // Pre-substitute captured expressions (`this.<field>` / `param$<i>`) for
-        // `Dialect::StaticArkTS` inline closure-class arrows into pinned `Box<[SNode]>`
-        // slices before building `tasks` so `EnterInlineFunc` borrows `&[SNode]`
-        // with zero recursion.
-        type SubstClosureEntry = (Box<[SNode]>, Option<Vec<String>>);
+        // Pre-plan and pre-substitute every `Dialect::StaticArkTS` inline closure
+        // occurrence (capturing and uncaptured, keyed by `(parent_instance_id, expr_addr)`)
+        // under bounded per-top-level-function expansion budgets before building `tasks`
+        // so `EnterInlineFunc` borrows `&[SNode]` with zero recursion, zero diamond-DAG
+        // blowup, and zero silent raw-capture leaks.
+        const MAX_INLINE_CLOSURE_DEPTH: usize = 32;
+        const MAX_INLINE_CLOSURES: usize = 512;
+        const MAX_INLINE_SNODES: usize = 32_768;
+        struct SubstClosureEntry {
+            body: Box<[SNode]>,
+            param_override: Option<Vec<String>>,
+            cursor: Option<crate::anchor::FuncAnchorCursor>,
+        }
+        let budget_fallback_body: [SNode; 1] = [SNode::Honest(
+            "[erek: fallback: inline closure capture substitution budget exceeded]".to_string(),
+        )];
         let mut subst_arena: Vec<SubstClosureEntry> = Vec::new();
-        let mut subst_map: HashMap<usize, usize> = HashMap::new();
-        let mut void_arrow_bodies: HashMap<FuncId, Box<[SNode]>> = HashMap::new();
+        let mut inline_plan_map: HashMap<(u32, usize), StaticInlinePlan> = HashMap::new();
+        let mut void_arrow_bodies: HashMap<
+            FuncId,
+            (Box<[SNode]>, Option<crate::anchor::FuncAnchorCursor>),
+        > = HashMap::new();
         if self.current_dialect == erek_ir::Dialect::StaticArkTS && !inline_pool.is_empty() {
-            let mut closure_queue: Vec<StaticClosureItem> = Vec::new();
-            match &root {
-                PrintRoot::Nodes(s, _) => {
-                    collect_static_closures_in_nodes(s, 0, &mut closure_queue)
-                }
-                PrintRoot::Node(n, _) => collect_static_closures_in_nodes(
-                    std::slice::from_ref(*n),
-                    0,
-                    &mut closure_queue,
-                ),
-                PrintRoot::Leaf(l, _) => collect_static_closures_in_leaf(l, 0, &mut closure_queue),
-                PrintRoot::Stmt(s, _) => collect_static_closures_in_stmt(s, 0, &mut closure_queue),
-                PrintRoot::Expr(e, _) => collect_static_closures_in_expr(e, 0, &mut closure_queue),
-                PrintRoot::ClassMethod { .. } => {}
+            let capture_anchors = self.capturing_anchors();
+            let mut root_ancestors: Vec<FuncId> = self.emitting_funcs.iter().copied().collect();
+            root_ancestors.sort_unstable();
+            if let PrintRoot::ClassMethod { func, .. } = &root
+                && !root_ancestors.contains(func)
+            {
+                root_ancestors.push(*func);
             }
-            for (&bfid, pre) in &inline_pool {
-                collect_static_closures_in_nodes(&pre.body, 0, &mut closure_queue);
+            let mut sorted_pool_fids: Vec<FuncId> = inline_pool.keys().copied().collect();
+            sorted_pool_fids.sort_unstable();
+            let mut base_body_snodes: HashMap<FuncId, usize> =
+                HashMap::with_capacity(sorted_pool_fids.len());
+            for bfid in sorted_pool_fids {
+                let Some(pre) = inline_pool.get(&bfid) else {
+                    continue;
+                };
                 if matches!(pre.rf.kind, FunctionKind::Arrow)
-                    && !crate::static_folds::is_static_async_func(self.module, bfid)
+                    && !crate::static_folds::is_static_async_func_with_reg(
+                        self.module,
+                        self.index.map(|ix| &ix.static_lambdas),
+                        bfid,
+                    )
                     && super::static_arkts::is_static_arrow_declared_ret_erased_object(
                         self.module,
                         bfid,
                     )
                     && super::static_arkts::is_static_arrow_body_pure_void(&pre.body)
                 {
+                    let void_cur = if capture_anchors {
+                        pre.provenance.as_ref().map(|p| {
+                            let c = p.cursor();
+                            crate::anchor::rebuild_cursor_for_void_arrow_returns(&pre.body, &c)
+                        })
+                    } else {
+                        None
+                    };
                     let mut cleaned = pre.body.clone();
                     super::static_arkts::rewrite_void_arrow_returns(&mut cleaned);
+                    let cost = count_snodes_iterative(&cleaned);
                     let boxed = cleaned.into_boxed_slice();
                     collect_negated_ifs_in_nodes(&boxed, &mut negated_ifs);
-                    void_arrow_bodies.insert(bfid, boxed);
+                    void_arrow_bodies.insert(bfid, (boxed, void_cur));
+                    base_body_snodes.insert(bfid, cost);
+                } else {
+                    base_body_snodes.insert(bfid, count_snodes_iterative(&pre.body));
                 }
             }
-            while let Some((addr, bfid, caps, depth)) = closure_queue.pop() {
-                if subst_map.contains_key(&addr) || depth > 32 {
+
+            let mut work_q: std::collections::VecDeque<PendingStaticClosure> =
+                std::collections::VecDeque::new();
+            match &root {
+                PrintRoot::Nodes(s, _) => {
+                    enqueue_static_closures_in_nodes(
+                        s,
+                        &negated_ifs,
+                        0,
+                        0,
+                        &root_ancestors,
+                        &mut work_q,
+                    );
+                }
+                PrintRoot::Node(n, _) => {
+                    enqueue_static_closures_in_nodes(
+                        std::slice::from_ref(*n),
+                        &negated_ifs,
+                        0,
+                        0,
+                        &root_ancestors,
+                        &mut work_q,
+                    );
+                }
+                PrintRoot::Leaf(l, _) => {
+                    enqueue_static_closures_in_leaf(l, 0, 0, &root_ancestors, &mut work_q);
+                }
+                PrintRoot::Stmt(s, _) => {
+                    enqueue_static_closures_in_stmt(s, 0, 0, &root_ancestors, &mut work_q);
+                }
+                PrintRoot::Expr(e, _) => {
+                    enqueue_static_closures_in_expr(e, 0, 0, &root_ancestors, &mut work_q);
+                }
+                PrintRoot::ClassMethod { func, .. } => {
+                    if let Some((vb, _)) = void_arrow_bodies.get(func) {
+                        enqueue_static_closures_in_nodes(
+                            vb.as_ref(),
+                            &negated_ifs,
+                            0,
+                            0,
+                            &root_ancestors,
+                            &mut work_q,
+                        );
+                    } else if let Some(pre) = inline_pool.get(func) {
+                        enqueue_static_closures_in_nodes(
+                            &pre.body,
+                            &negated_ifs,
+                            0,
+                            0,
+                            &root_ancestors,
+                            &mut work_q,
+                        );
+                    }
+                }
+            }
+
+            let mut next_instance_id: u32 = 1;
+            let mut expanded_closures = 0usize;
+            let mut accumulated_snodes = 0usize;
+            while let Some(PendingStaticClosure {
+                parent_inst,
+                expr_addr,
+                bfid,
+                captures: caps,
+                depth,
+                ancestors,
+            }) = work_q.pop_front()
+            {
+                let key = (parent_inst, expr_addr);
+                if inline_plan_map.contains_key(&key) || ancestors.contains(&bfid) {
                     continue;
                 }
-                let Some(pre) = inline_pool.get(&bfid) else {
+                let (Some(pre), Some(&est_snodes)) =
+                    (inline_pool.get(&bfid), base_body_snodes.get(&bfid))
+                else {
                     continue;
                 };
-                let (mut substituted, param_override) =
-                    crate::static_folds::substitute_static_arrow_captures(
+                let extra_hidden = leading_param_captures_count(&caps);
+                if depth > MAX_INLINE_CLOSURE_DEPTH
+                    || expanded_closures >= MAX_INLINE_CLOSURES
+                    || accumulated_snodes.saturating_add(est_snodes) > MAX_INLINE_SNODES
+                    || next_instance_id == u32::MAX
+                {
+                    inline_plan_map.insert(
+                        key,
+                        StaticInlinePlan::BudgetExceeded {
+                            extra_hidden_params: extra_hidden,
+                        },
+                    );
+                    continue;
+                }
+
+                if caps.is_empty() {
+                    let child_inst = next_instance_id;
+                    next_instance_id += 1;
+                    expanded_closures += 1;
+                    accumulated_snodes = accumulated_snodes.saturating_add(est_snodes);
+                    inline_plan_map.insert(
+                        key,
+                        StaticInlinePlan::Uncaptured {
+                            child_instance: child_inst,
+                        },
+                    );
+                    let mut child_anc = ancestors;
+                    child_anc.push(bfid);
+                    let uncap_slice = void_arrow_bodies
+                        .get(&bfid)
+                        .map_or(pre.body.as_slice(), |(vb, _)| vb.as_ref());
+                    enqueue_static_closures_in_nodes(
+                        uncap_slice,
+                        &negated_ifs,
+                        child_inst,
+                        depth + 1,
+                        &child_anc,
+                        &mut work_q,
+                    );
+                    continue;
+                }
+
+                let base_cur = if capture_anchors {
+                    pre.provenance.as_ref().map(|p| p.cursor())
+                } else {
+                    None
+                };
+                let (mut substituted, param_override, mut subst_cur) =
+                    crate::static_folds::substitute_static_arrow_captures_with_cursor(
                         &pre.body,
                         &pre.rf.params,
                         pre.rf.hidden_params,
                         &caps,
+                        base_cur.as_ref(),
                     );
                 if matches!(pre.rf.kind, FunctionKind::Arrow)
-                    && !crate::static_folds::is_static_async_func(self.module, bfid)
+                    && !crate::static_folds::is_static_async_func_with_reg(
+                        self.module,
+                        self.index.map(|ix| &ix.static_lambdas),
+                        bfid,
+                    )
                     && super::static_arkts::is_static_arrow_declared_ret_erased_object(
                         self.module,
                         bfid,
                     )
                     && super::static_arkts::is_static_arrow_body_pure_void(&substituted)
                 {
+                    if let Some(ref cur) = subst_cur {
+                        subst_cur = Some(crate::anchor::rebuild_cursor_for_void_arrow_returns(
+                            &substituted,
+                            cur,
+                        ));
+                    }
                     super::static_arkts::rewrite_void_arrow_returns(&mut substituted);
                 }
+                let actual_snodes = count_snodes_iterative(&substituted);
+                if accumulated_snodes.saturating_add(actual_snodes) > MAX_INLINE_SNODES {
+                    inline_plan_map.insert(
+                        key,
+                        StaticInlinePlan::BudgetExceeded {
+                            extra_hidden_params: extra_hidden,
+                        },
+                    );
+                    continue;
+                }
+                let child_inst = next_instance_id;
+                next_instance_id += 1;
+                expanded_closures += 1;
+                accumulated_snodes = accumulated_snodes.saturating_add(actual_snodes);
                 let boxed: Box<[SNode]> = substituted.into_boxed_slice();
                 collect_negated_ifs_in_nodes(&boxed, &mut negated_ifs);
-                collect_static_closures_in_nodes(&boxed, depth + 1, &mut closure_queue);
+                let mut child_anc = ancestors;
+                child_anc.push(bfid);
+                enqueue_static_closures_in_nodes(
+                    &boxed,
+                    &negated_ifs,
+                    child_inst,
+                    depth + 1,
+                    &child_anc,
+                    &mut work_q,
+                );
                 let slot = subst_arena.len();
-                subst_arena.push((boxed, param_override));
-                subst_map.insert(addr, slot);
+                subst_arena.push(SubstClosureEntry {
+                    body: boxed,
+                    param_override,
+                    cursor: subst_cur,
+                });
+                inline_plan_map.insert(
+                    key,
+                    StaticInlinePlan::Substituted {
+                        child_instance: child_inst,
+                        arena_slot: slot,
+                    },
+                );
             }
         }
 
@@ -1134,6 +1443,7 @@ impl<'m> Emitter<'m> {
             }),
         }
 
+        let mut cur_inline_instance: u32 = 0;
         while let Some(task) = tasks.pop() {
             match task {
                 PrintTask::Raw(s) => out.push_str(s),
@@ -1429,15 +1739,90 @@ impl<'m> Emitter<'m> {
                     func,
                     indent,
                     closure_key,
+                    has_static_captures,
                     style,
                 } => {
-                    let subst_entry = closure_key
-                        .and_then(|k| subst_map.get(&k))
-                        .map(|&slot| &subst_arena[slot]);
-                    let subst_body = subst_entry
-                        .map(|(b, _)| &**b)
-                        .or_else(|| void_arrow_bodies.get(&func).map(|b| &**b));
-                    let subst_params = subst_entry.and_then(|(_, po)| po.as_deref());
+                    let is_active_cycle = self.emitting_funcs.contains(&func);
+                    let plan_opt = if is_active_cycle {
+                        None
+                    } else {
+                        closure_key
+                            .and_then(|addr| inline_plan_map.get(&(cur_inline_instance, addr)))
+                            .copied()
+                    };
+                    let (
+                        prev_inline_instance,
+                        subst_body,
+                        subst_params,
+                        subst_cursor,
+                        budget_exceeded_fallback,
+                        extra_hidden_params,
+                    ) = match plan_opt {
+                        Some(StaticInlinePlan::Uncaptured { child_instance }) => {
+                            let prev = if inline_pool.contains_key(&func) {
+                                std::mem::replace(&mut cur_inline_instance, child_instance)
+                            } else {
+                                cur_inline_instance
+                            };
+                            let void_entry = void_arrow_bodies.get(&func);
+                            (
+                                prev,
+                                void_entry.map(|(b, _)| &**b),
+                                None,
+                                void_entry.and_then(|(_, c)| c.clone()),
+                                false,
+                                0,
+                            )
+                        }
+                        Some(StaticInlinePlan::Substituted {
+                            child_instance,
+                            arena_slot,
+                        }) => {
+                            let prev = if inline_pool.contains_key(&func) {
+                                std::mem::replace(&mut cur_inline_instance, child_instance)
+                            } else {
+                                cur_inline_instance
+                            };
+                            let e = &subst_arena[arena_slot];
+                            (
+                                prev,
+                                Some(&*e.body),
+                                e.param_override.as_deref(),
+                                e.cursor.clone(),
+                                false,
+                                0,
+                            )
+                        }
+                        Some(StaticInlinePlan::BudgetExceeded {
+                            extra_hidden_params,
+                        }) => (
+                            cur_inline_instance,
+                            Some(budget_fallback_body.as_slice()),
+                            None,
+                            None,
+                            true,
+                            extra_hidden_params,
+                        ),
+                        None if !is_active_cycle && has_static_captures => (
+                            cur_inline_instance,
+                            Some(budget_fallback_body.as_slice()),
+                            None,
+                            None,
+                            true,
+                            0,
+                        ),
+                        None => {
+                            let void_entry = void_arrow_bodies.get(&func);
+                            (
+                                cur_inline_instance,
+                                void_entry.map(|(b, _)| &**b),
+                                None,
+                                void_entry.and_then(|(_, c)| c.clone()),
+                                false,
+                                0,
+                            )
+                        }
+                    };
                     self.step_enter_inline_func(
                         func,
                         indent,
@@ -1445,6 +1830,10 @@ impl<'m> Emitter<'m> {
                         &inline_pool,
                         subst_body,
                         subst_params,
+                        subst_cursor,
+                        budget_exceeded_fallback,
+                        extra_hidden_params,
+                        prev_inline_instance,
                         inline_decorators.get(&func),
                         &mut dec_scope,
                         &mut tasks,
@@ -1458,12 +1847,14 @@ impl<'m> Emitter<'m> {
                     prev_dec_scope,
                     closing,
                     pop_cursor,
+                    prev_inline_instance,
                 } => {
                     self.emitting_funcs.remove(&func);
                     self.sendable_directive_ctors.remove(&func);
                     self.current_kind = prev_kind;
                     self.hoisted = prev_hoisted;
                     dec_scope = prev_dec_scope;
+                    cur_inline_instance = prev_inline_instance;
                     if pop_cursor {
                         self.anchor_cursors.pop();
                     }
@@ -1969,8 +2360,13 @@ impl<'m> Emitter<'m> {
 
         let binding = clause.binding.clone().unwrap_or_else(|| "e".to_string());
         let is_last = idx + 1 == catches.len();
-        let type_names =
-            static_catch_type_names(self.module, self.static_names.as_deref(), clause, is_last);
+        let type_names = static_catch_type_names(
+            self.module,
+            self.static_names.as_deref(),
+            self.index.map(|ix| &ix.static_lambdas),
+            clause,
+            is_last,
+        );
 
         let emit_binding_alias = |body_indent: usize, out: &mut String| {
             let bpad = "  ".repeat(body_indent);

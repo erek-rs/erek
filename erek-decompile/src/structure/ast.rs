@@ -598,6 +598,21 @@ impl Clone for SNode {
     }
 }
 
+#[inline]
+fn strip_erek_prov_suffix(s: &str) -> &str {
+    crate::folds::split_prov_try_handle(s).map_or(s, |(pref, _)| pref)
+}
+
+#[inline]
+fn normalize_try_note_for_eq(note: &Option<String>) -> Option<&str> {
+    let s = note.as_deref()?;
+    match crate::folds::split_prov_try_handle(s) {
+        Some(("", _)) => None,
+        Some((pref, _)) => Some(pref),
+        None => Some(s),
+    }
+}
+
 impl PartialEq for SNode {
     fn eq(&self, other: &Self) -> bool {
         let mut stack: Vec<(&SNode, &SNode)> = vec![(self, other)];
@@ -621,7 +636,7 @@ impl PartialEq for SNode {
                     }
                 }
                 (SNode::Honest(x), SNode::Honest(y)) => {
-                    if x != y {
+                    if strip_erek_prov_suffix(x) != strip_erek_prov_suffix(y) {
                         return false;
                     }
                 }
@@ -706,7 +721,7 @@ impl PartialEq for SNode {
                         finally: f2,
                     },
                 ) => {
-                    if n1 != n2
+                    if normalize_try_note_for_eq(n1) != normalize_try_note_for_eq(n2)
                         || b1.len() != b2.len()
                         || c1.len() != c2.len()
                         || f1.as_ref().map(Vec::len) != f2.as_ref().map(Vec::len)

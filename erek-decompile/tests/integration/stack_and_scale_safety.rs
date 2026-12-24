@@ -2212,7 +2212,7 @@ fn stack_256k_and_near_linear_2048_level_comb_hierarchy_with_dup_field_overlay()
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    // 2,048-level comb hierarchy (`Astra-v2-B1`):
+    // 2,048-level comb hierarchy:
     // - Backbone `A_0 <- A_1 <- ... <- A_{2047}` (`ClassId(0..2048)`), each declaring
     //   a public field `f_i: int` (renamed to `"dup"` via `SymbolOverlay`) AND a
     //   public method `m_i(): int`.
@@ -2652,7 +2652,7 @@ fn stack_256k_and_order_statistic_suffix_resolution_on_direct_dollar_suffixed_an
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    // Astra-v3-B1 regression:
+    // Hole-skipping collision-suffix jump regression:
     // Parent class `P` directly declares `1,024` distinct public fields literally
     // named `"dup"`, `"dup$2"`, `"dup$3"`, ..., `"dup$1024"` (no local collision in
     // `P`, and a deliberate hole at `"dup$1"`!), plus `"nested$1"` and `"nested$1$1"`.

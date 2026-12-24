@@ -130,13 +130,13 @@ mod tests;
 use calls_and_this::fold_calls_and_leftmost_temps_with_params;
 pub(crate) use control::ensure_all_phi_assign_targets_declared;
 use control::{
-    FinallyEscapeCtx, SeqNameSpanCtx, coalesce_split_trys_tree, coalesce_split_trys_tree_with_opts,
-    compute_name_euler_spans, fold_finally_with_ctx, fold_switches,
-    normalize_trys_in_seq_with_opts, reconcile_ys_return_cleanups,
+    FinallyEscapeCtx, SeqNameSpanCtx, coalesce_split_trys_tree_with_opts, compute_name_euler_spans,
+    fold_finally_with_ctx, fold_switches, normalize_trys_in_seq_with_opts,
+    reconcile_ys_return_cleanups,
 };
 use literals::fold_tagged_templates;
 use loops::{fold_loops_with_meta, fold_single_pass_for_ins, sweep_dead_loop_exit_throws};
-use short_circuit::fold_short_circuit_and_optional;
+use short_circuit::{fold_short_circuit_and_optional, fold_short_circuit_and_optional_with_prov};
 
 pub use abrupt_chains::unnest_deep_abrupt_else_chains;
 pub(crate) use calls_and_this::{
@@ -144,6 +144,7 @@ pub(crate) use calls_and_this::{
     fold_calls_and_leftmost_temps_with_params as reinline_temps_with_params,
 };
 pub(crate) use literals::fold_obj_destructure;
+pub(crate) use machines::async_fn::precompute_abrupt_seqs;
 pub use machines::{
     async_driver_fold, async_generator_machine_fold, async_machine_fold, generator_machine_fold,
 };
@@ -269,6 +270,284 @@ pub(crate) const YS_PROV_MARKER_PREFIX: &str = "__erek_ys_prov:";
 /// `finalize_coro_provenance_in_emission_order` strips it.
 pub(crate) const FOR_OF_META_MARKER_PREFIX: &str = "__erek_for_of_meta:";
 
+/// Bounded-width suffix handle attached to `SNode::Try.note` (and transferred
+/// to dissolved-rethrow `SNode::Honest` comments) during `StaticProvTracker`
+/// generic-fold reconciliation (`\0#erek_try_h=<u32>`, where [`TryProvId`] is a
+/// fixed-width 32-bit handle encoded as a `1..=10`-digit decimal suffix).
+pub(crate) const PROV_TRY_HANDLE_MARKER: &str = "\0#erek_try_h=";
+
+/// 1-based handle into [`TryProvArena`] (`0` = none).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TryProvId(pub(crate) u32);
+
+/// Exact token-consumption step over a pre-`fold_short_circuit` `SNode` slice
+/// during `StaticProvTracker` `finally` reconciliation (`#146`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProvConsumeStep {
+    WholeStmts,
+    PartialLeaves(u32),
+    AtomIfPresent,
+    DissolvedTry(TryProvId),
+    TryNode(TryProvId),
+    WholeNode,
+}
+
+/// Exact structural layout of a `post_try_fold_at_with_ctx` match (`#146`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PostTryFinallyLayout {
+    GuardedIf {
+        take_then: bool,
+        before_rethrow: Vec<ProvConsumeStep>,
+        rethrow_normal_arm: Option<bool>,
+    },
+    GuardedIfTailDup {
+        take_then: bool,
+        fin_steps: Vec<ProvConsumeStep>,
+        before_rethrow: Vec<ProvConsumeStep>,
+        rethrow_normal_arm: Option<bool>,
+    },
+    GuardedSwitch {
+        case_idx: usize,
+        popped_trailing_break: bool,
+        before_rethrow: Vec<ProvConsumeStep>,
+        rethrow_normal_arm: Option<bool>,
+    },
+    Unguarded {
+        fin_steps: Vec<ProvConsumeStep>,
+        rethrow_normal_arm: Option<bool>,
+    },
+}
+
+/// Single spine navigation step down `outer_try.body` for [`TryProvOp::HoistBuriedTail`].
+#[allow(
+    clippy::enum_variant_names,
+    reason = "explicit Last* spine step names match buried-tail navigation semantics"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuriedSpineStep {
+    LastBlock,
+    LastIfArm { take_then: bool },
+}
+
+/// Target location inside `outer_try.body` where [`TryProvOp::HoistBuriedTail`] splits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HoistBuriedTarget {
+    /// Case B / phi-join spine walk (`Block` / `If` arms).
+    Spine(Vec<BuriedSpineStep>),
+    /// Case A sole/trailing inner `Try` whose handle is materialized before splitting.
+    CaseAInnerTry {
+        before_inner_steps: Vec<ProvConsumeStep>,
+        inner_hid: Option<TryProvId>,
+    },
+}
+
+/// Structural `Try` provenance DAG operation recorded during generic folds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TryProvOp {
+    Orig(u32),
+    HoistOutOfLabeled {
+        inner: TryProvId,
+    },
+    Coalesce {
+        left: TryProvId,
+        right: TryProvId,
+        keep_right_catches: bool,
+    },
+    UnwrapInner {
+        outer: TryProvId,
+        unwrapped: TryProvId,
+    },
+    FtFinally {
+        outer: TryProvId,
+        inner: Option<TryProvId>,
+        consumed_tail: Vec<ProvConsumeStep>,
+    },
+    PostTryFinally {
+        outer: TryProvId,
+        inner: Option<TryProvId>,
+        before_fin: Vec<ProvConsumeStep>,
+        layout: PostTryFinallyLayout,
+    },
+    HoistBuriedTail {
+        inner: TryProvId,
+        target: HoistBuriedTarget,
+        before_split_steps: Vec<ProvConsumeStep>,
+        /// Number of `Stmt::PhiDecl` leaves (`PLeaf` with `stmt_orig.is_none() && store_iid.is_none() && exprs.is_empty()`)
+        /// in `ls[..end_li]` when `end_li < ls.len()`, or `None` when `end_li == ls.len()`.
+        split_at_empty_pleaf_ord: Option<u32>,
+        /// `end_li - trunc_li` (`0` unless `detach_hole_leaf` is `true`, in which case `>= 1` transitional leaves before `end_li` are detached onto `outer_pb`).
+        detached_mid_leaves: u32,
+        /// Fallback kept leaf count `trunc_li` when `end_li == ls.len()`.
+        kept_head_leaves_when_no_tail_split: u32,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TryProvArena {
+    pub(crate) ops: Vec<TryProvOp>,
+    pub(crate) folded_phi_diamond_sc_delta: std::collections::HashMap<ValueId, isize>,
+    pub(crate) has_short_circuit_prov: bool,
+}
+
+impl TryProvArena {
+    pub(crate) fn push(&mut self, op: TryProvOp) -> TryProvId {
+        let Ok(idx1) = u32::try_from(self.ops.len().saturating_add(1)) else {
+            return TryProvId(0);
+        };
+        self.ops.push(op);
+        TryProvId(idx1)
+    }
+
+    pub(crate) fn get(&self, id: TryProvId) -> Option<&TryProvOp> {
+        let idx = usize::try_from(id.0.checked_sub(1)?).ok()?;
+        self.ops.get(idx)
+    }
+}
+
+pub(crate) fn summarize_snode_tok_range(
+    nodes: &[SNode],
+    start_tok: usize,
+    tok_len: usize,
+) -> Vec<ProvConsumeStep> {
+    if tok_len == 0 {
+        return Vec::new();
+    }
+    let end_tok = start_tok.saturating_add(tok_len);
+    let mut cur_tok = 0usize;
+    let mut out = Vec::new();
+    for node in nodes {
+        if cur_tok >= end_tok {
+            break;
+        }
+        match node {
+            SNode::Stmts(ls) => {
+                let n = ls.len();
+                let next_tok = cur_tok + n;
+                if next_tok > start_tok && n > 0 {
+                    let lo = start_tok.saturating_sub(cur_tok);
+                    let hi = end_tok.min(next_tok) - cur_tok;
+                    if hi >= n {
+                        out.push(ProvConsumeStep::WholeStmts);
+                    } else if hi > lo {
+                        let cnt = u32::try_from(hi - lo).unwrap_or(u32::MAX);
+                        out.push(ProvConsumeStep::PartialLeaves(cnt));
+                    }
+                }
+                cur_tok = next_tok;
+            }
+            SNode::Honest(h) => {
+                if cur_tok >= start_tok {
+                    if let Some((_, hid)) = split_prov_try_handle(h) {
+                        out.push(ProvConsumeStep::DissolvedTry(hid));
+                    } else {
+                        out.push(ProvConsumeStep::AtomIfPresent);
+                    }
+                }
+                cur_tok += 1;
+            }
+            SNode::Break { .. } | SNode::Continue { .. } => {
+                if cur_tok >= start_tok {
+                    out.push(ProvConsumeStep::AtomIfPresent);
+                }
+                cur_tok += 1;
+            }
+            SNode::Try { note, .. } => {
+                if cur_tok >= start_tok {
+                    if let Some(hid) = extract_prov_try_handle(note) {
+                        out.push(ProvConsumeStep::TryNode(hid));
+                    } else {
+                        out.push(ProvConsumeStep::WholeNode);
+                    }
+                }
+                cur_tok += 1;
+            }
+            _ => {
+                if cur_tok >= start_tok {
+                    out.push(ProvConsumeStep::WholeNode);
+                }
+                cur_tok += 1;
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn strip_top_level_prov_handles(nodes: &mut [SNode]) {
+    for node in nodes {
+        match node {
+            SNode::Honest(h) => {
+                if let Some((pref, _)) = split_prov_try_handle(h) {
+                    let n = pref.len();
+                    h.truncate(n);
+                }
+            }
+            SNode::Try { note, .. } => {
+                *note = strip_prov_try_handle_prefix(note);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn leaf_is_empty_pleaf(l: &Leaf) -> bool {
+    matches!(
+        l,
+        Leaf::Decl { value: None, .. }
+            | Leaf::Raw(
+                Stmt::PhiDecl { .. }
+                    | Stmt::Branch { .. }
+                    | Stmt::CatchBind { .. }
+                    | Stmt::ScopePush { .. }
+                    | Stmt::ScopePop
+                    | Stmt::PrivateNames { .. }
+                    | Stmt::Unreachable
+            )
+    )
+}
+
+pub(crate) fn split_prov_try_handle(text: &str) -> Option<(&str, TryProvId)> {
+    let pos = text.rfind(PROV_TRY_HANDLE_MARKER)?;
+    let digits = &text[pos + PROV_TRY_HANDLE_MARKER.len()..];
+    if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let raw = digits.parse::<u32>().ok().filter(|&v| v != 0)?;
+    Some((&text[..pos], TryProvId(raw)))
+}
+
+pub(crate) fn extract_prov_try_handle(note: &Option<String>) -> Option<TryProvId> {
+    note.as_deref()
+        .and_then(split_prov_try_handle)
+        .map(|(_, id)| id)
+}
+
+pub(crate) fn strip_prov_try_handle_prefix(note: &Option<String>) -> Option<String> {
+    let s = note.as_deref()?;
+    let pref = split_prov_try_handle(s).map_or(s, |(p, _)| p);
+    (!pref.is_empty()).then(|| pref.to_string())
+}
+
+pub(crate) fn set_prov_try_handle_on_note(note: &mut Option<String>, id: TryProvId) {
+    let pref = note
+        .as_deref()
+        .map_or("", |s| split_prov_try_handle(s).map_or(s, |(p, _)| p));
+    if id.0 == 0 {
+        *note = (!pref.is_empty()).then(|| pref.to_string());
+    } else {
+        *note = Some(format!("{pref}{PROV_TRY_HANDLE_MARKER}{}", id.0));
+    }
+}
+
+pub(crate) fn transfer_prov_try_handle_to_honest(msg: &mut String, try_note: &Option<String>) {
+    if let Some(id) = extract_prov_try_handle(try_note)
+        && id.0 != 0
+    {
+        use std::fmt::Write;
+        let _ = write!(msg, "{PROV_TRY_HANDLE_MARKER}{}", id.0);
+    }
+}
+
 /// Loop-internal exact `false` and truthiness-derived falsy `done` flag sets (#147).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LoopDoneFlags {
@@ -355,6 +634,8 @@ pub(crate) struct CoroFoldMeta {
     /// Formal parameter names of the enclosing function (recorded for collision-free
     /// synthetic flag/temp minting during coroutine cleanup reconciliation; #147).
     pub(crate) param_names: BTreeSet<String>,
+    /// Optional `O(1)` arena tracking `SNode::Try` fold transformations for `StaticProvTracker`.
+    pub(crate) try_prov: Option<TryProvArena>,
 }
 
 impl CoroFoldMeta {
@@ -921,18 +1202,23 @@ pub(crate) fn finalize_coro_provenance_in_emission_order(
 
 /// Run structural folds for `Dialect::StaticArkTS` without converting `if (x === c)`
 /// chains into `switch` (preserving `ets2panda` smart-cast narrowing and nullish guards).
-pub(crate) fn fold_with_params_for_static(
+pub(crate) fn fold_with_params_for_static_with_prov(
     nodes: &mut Vec<SNode>,
     params: &[String],
     stats: &mut FoldStats,
+    mut try_prov: Option<&mut TryProvArena>,
 ) {
     let mut meta = CoroFoldMeta {
         param_names: params.iter().cloned().collect(),
+        try_prov: try_prov.as_deref_mut().map(std::mem::take),
         ..CoroFoldMeta::default()
     };
     fold_seq_inner(nodes, stats, false, &mut meta);
+    if let (Some(dst), Some(updated)) = (try_prov.as_deref_mut(), meta.try_prov.take()) {
+        *dst = updated;
+    }
     fold_tagged_templates(nodes);
-    fold_short_circuit_and_optional(nodes);
+    fold_short_circuit_and_optional_with_prov(nodes, try_prov);
     fold_calls_and_leftmost_temps_with_params(nodes, params);
     literals::fold_inlined_tagged_templates(nodes);
 }
@@ -1219,15 +1505,12 @@ fn fold_seq_core(
         literals::fold_leaves_with_uses(leaves, global_uses, escaped, stats);
     });
     let allow_unawaited_return = meta.allow_try_finally_lit_return;
-    if allow_unawaited_return {
-        coalesce_split_trys_tree_with_opts(nodes, true);
-    } else {
-        coalesce_split_trys_tree(nodes);
-    }
+    let mut try_prov = meta.try_prov.take();
+    coalesce_split_trys_tree_with_opts(nodes, allow_unawaited_return, try_prov.as_mut());
     let name_spans = compute_name_euler_spans(nodes);
     let visited_seqs = fold_snode_vecs_postorder_with_seq_id(nodes, |seq, seq_id| {
-        dissolve_rethrow_trys(seq);
-        normalize_trys_in_seq_with_opts(seq, allow_unawaited_return);
+        dissolve_rethrow_trys(seq, try_prov.as_mut());
+        normalize_trys_in_seq_with_opts(seq, allow_unawaited_return, try_prov.as_mut());
         sweep_dead_loop_exit_throws(seq, stats);
         fold_loops_with_meta(seq, stats, meta);
         fold_single_pass_for_ins(seq, stats);
@@ -1242,8 +1525,9 @@ fn fold_seq_core(
             }),
             coro_meta: Some(meta),
         };
-        fold_finally_with_ctx(seq, esc_ctx, stats);
+        fold_finally_with_ctx(seq, esc_ctx, stats, try_prov.as_mut());
     });
+    meta.try_prov = try_prov;
     debug_assert_eq!(visited_seqs as usize, name_spans.seq_count());
 }
 
@@ -1311,7 +1595,10 @@ fn fold_seq_with_uses(
 /// Dissolve `try { X } catch (e) { throw e; }` wrappers — a semantic
 /// no-op es2abc emits around protected entry sequences (probe-verified;
 /// the handler is a bare rethrow).
-pub(in crate::folds) fn dissolve_rethrow_trys(nodes: &mut Vec<SNode>) {
+pub(in crate::folds) fn dissolve_rethrow_trys(
+    nodes: &mut Vec<SNode>,
+    _try_prov: Option<&mut TryProvArena>,
+) {
     let mut i = 0;
     while i < nodes.len() {
         let dissolve = match &nodes[i] {
@@ -1351,12 +1638,12 @@ pub(in crate::folds) fn dissolve_rethrow_trys(nodes: &mut Vec<SNode>) {
         };
         if dissolve {
             let mut removed = nodes.remove(i);
-            let SNode::Try { body, .. } = &mut removed else {
+            let SNode::Try { body, note, .. } = &mut removed else {
                 continue;
             };
-            let mut replacement: Vec<SNode> = vec![SNode::Honest(
-                "rethrow-only try/catch dissolved (semantic no-op)".to_string(),
-            )];
+            let mut msg = "rethrow-only try/catch dissolved (semantic no-op)".to_string();
+            transfer_prov_try_handle_to_honest(&mut msg, note);
+            let mut replacement: Vec<SNode> = vec![SNode::Honest(msg)];
             replacement.extend(std::mem::take(body));
             nodes.splice(i..i, replacement);
             i += 1;

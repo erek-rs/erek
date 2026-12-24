@@ -523,7 +523,7 @@ fn hash_define_class_data(h: &mut DeterministicHasher128, cls: &erek_ir::op::Def
 }
 
 /// Exhaustively hash every variant and every payload field of [`erek_ir::Op`]
-/// without `..` field elision or `_ =>` wildcards (`Astra-B3`).
+/// without `..` field elision or `_ =>` wildcards.
 fn hash_op_exhaustive(h: &mut DeterministicHasher128, op: &erek_ir::Op) {
     use erek_ir::Op;
     match op {
@@ -2105,12 +2105,14 @@ impl PreparedDecompile {
     /// static name tables, and cached split plan) using 32-bit-safe `u64`
     /// saturating arithmetic (`#148`).
     ///
-    /// Does **not** include the caller's shared `Arc<Module>` arena bytes when
-    /// constructed via [`Self::from_arc`]. When accounting for derived overlay
-    /// views created via [`Self::replan_split`] that share the same `Arc`-backed
-    /// index, use [`Self::split_plan_approx_heap_bytes`] to measure each derived
-    /// view's incremental split-plan footprint without double-counting the
-    /// shared index.
+    /// Reports the current live footprint at call time, including any populated
+    /// entries of the bounded two-generation subtype reachability cache (`<= 4 MiB`
+    /// tracked accounting budget per module). Does **not** include the caller's shared
+    /// `Arc<Module>` arena bytes when constructed via [`Self::from_arc`]. When
+    /// accounting for derived overlay views created via [`Self::replan_split`]
+    /// that share the same `Arc`-backed index, use
+    /// [`Self::split_plan_approx_heap_bytes`] to measure each derived view's
+    /// incremental split-plan footprint without double-counting the shared index.
     #[must_use]
     pub fn approx_heap_bytes(&self) -> u64 {
         let shared_index_bytes = arc_box_heap_bytes::<DecompileIndex>()

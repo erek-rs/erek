@@ -62,9 +62,67 @@ enum DreamVerdict {
     Diverged { class: String, detail: String },
 }
 
+/// Build a per-process isolated `arktsconfig.json` + `cacheDir` and run one
+/// serial `ets2panda` warm-up before `par_iter()` so concurrent `ets2panda`
+/// workers never race while populating `.etscache` stdlib declarations on a
+/// cold CI runner (or collide on a shared `/tmp/erek-ets2panda-cache` across
+/// OS users on multi-tenant hosts).
+fn prepare_isolated_arktsconfig(cli_root: &Path, ets2panda: &Path) -> (ScratchGuard, PathBuf) {
+    let dir = scratch_dir("__etscache_warmup");
+    let guard = ScratchGuard(dir.clone());
+    let base_cfg_path = cli_root.join("bin/arktsconfig.json");
+    let raw_cfg = fs::read_to_string(&base_cfg_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", base_cfg_path.display()));
+    let mut cfg: serde_json::Value = serde_json::from_str(&raw_cfg)
+        .unwrap_or_else(|e| panic!("parse {}: {e}", base_cfg_path.display()));
+    let abs_cli = fs::canonicalize(cli_root).unwrap_or_else(|_| cli_root.to_path_buf());
+    let cache_dir = dir.join("cache");
+    fs::create_dir_all(&cache_dir).expect("create isolated etscache dir");
+    let opts = cfg
+        .get_mut("compilerOptions")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("arktsconfig.json must contain compilerOptions object");
+    opts.insert(
+        "baseUrl".to_owned(),
+        serde_json::Value::String(abs_cli.to_string_lossy().into_owned()),
+    );
+    opts.insert(
+        "cacheDir".to_owned(),
+        serde_json::Value::String(cache_dir.to_string_lossy().into_owned()),
+    );
+
+    let arktsconfig_path = dir.join("arktsconfig.json");
+    fs::write(
+        &arktsconfig_path,
+        serde_json::to_string_pretty(&cfg).expect("serialize isolated arktsconfig"),
+    )
+    .expect("write isolated arktsconfig.json");
+
+    let warmup_ets = dir.join("__warmup.ets");
+    let warmup_abc = dir.join("__warmup.abc");
+    fs::write(&warmup_ets, "function main(): void {}\n").expect("write warmup.ets");
+    let warm = Command::new(ets2panda)
+        .arg(format!("--arktsconfig={}", arktsconfig_path.display()))
+        .arg("--extension=ets")
+        .arg("--opt-level=2")
+        .arg(format!("--output={}", warmup_abc.display()))
+        .arg(&warmup_ets)
+        .output()
+        .unwrap_or_else(|e| panic!("spawn warmup {}: {e}", ets2panda.display()));
+    assert!(
+        warm.status.success() && warmup_abc.is_file(),
+        "ets2panda stdlib cache warm-up failed: rc={:?} stdout={} stderr={}",
+        warm.status.code(),
+        String::from_utf8_lossy(&warm.stdout).trim(),
+        String::from_utf8_lossy(&warm.stderr).trim()
+    );
+    (guard, arktsconfig_path)
+}
+
 fn evaluate_static_dream_row(
     corpus_root: &Path,
     ets2panda: &Path,
+    arktsconfig: &Path,
     ark_verifier: &Path,
     ark_bin: &Path,
     stdlib_abc: &Path,
@@ -109,6 +167,7 @@ fn evaluate_static_dream_row(
     fs::write(&ets_path, &ets_text).expect("write decompiled .ets");
 
     let comp = Command::new(ets2panda)
+        .arg(format!("--arktsconfig={}", arktsconfig.display()))
         .arg("--extension=ets")
         .arg("--opt-level=2")
         .arg(format!("--output={}", out_abc.display()))
@@ -206,12 +265,15 @@ fn static_dream_gate() {
         .filter(|r| filter.as_ref().is_none_or(|f| r.id.contains(f.as_str())))
         .collect();
 
+    let (_etscache_guard, arktsconfig) = prepare_isolated_arktsconfig(&cli, &ets2panda);
+
     let verdicts: Vec<DreamVerdict> = scoped
         .par_iter()
         .map(|row| {
             evaluate_static_dream_row(
                 &corpus,
                 &ets2panda,
+                &arktsconfig,
                 &ark_verifier,
                 &ark_bin,
                 &stdlib_abc,

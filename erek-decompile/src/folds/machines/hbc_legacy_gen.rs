@@ -58,10 +58,10 @@ pub(crate) fn hbc_legacy_gen_fold_with_meta(
         return;
     };
 
-    let norm_sync_trys = |seq: &mut Vec<SNode>| normalize_trys_in_seq_with_opts(seq, true);
+    let norm_sync_trys = |seq: &mut Vec<SNode>| normalize_trys_in_seq_with_opts(seq, true, None);
 
     // Pre-coalesce split Stage-B `Try` wrappers across the AST (sync `Generator`).
-    coalesce_split_trys_tree_with_opts(nodes, true);
+    coalesce_split_trys_tree_with_opts(nodes, true, None);
     fold_snode_vecs_postorder(nodes, norm_sync_trys);
 
     // 1. Entry `.return()` guard: `if (GetResumeMode(g) === 0.0) return undefined; else <BODY>`.
@@ -69,7 +69,7 @@ pub(crate) fn hbc_legacy_gen_fold_with_meta(
         return;
     }
     meta.hbc_legacy_gen_folded = true;
-    coalesce_split_trys_tree_with_opts(nodes, true);
+    coalesce_split_trys_tree_with_opts(nodes, true, None);
     fold_snode_vecs_postorder(nodes, norm_sync_trys);
 
     // Refresh single-def literal/numeric constants & comparison temps after coalescing.
@@ -79,7 +79,7 @@ pub(crate) fn hbc_legacy_gen_fold_with_meta(
     fold_hbc_yield_star_tree(nodes, &mut cx, stats, meta);
 
     // Re-coalesce any split `Try`s brought together by `yield*` loop removal.
-    coalesce_split_trys_tree_with_opts(nodes, true);
+    coalesce_split_trys_tree_with_opts(nodes, true, None);
     fold_snode_vecs_postorder(nodes, norm_sync_trys);
 
     // 3. Post-order bottom-up fold of plain `yield` `.return()` guards and
@@ -91,13 +91,13 @@ pub(crate) fn hbc_legacy_gen_fold_with_meta(
     //     (enabling `PureLiteralReturnAtEnd` coalescing), run one post-finally
     //     coalescing + `yield*` pass.
     if nodes_have_resume_mode_read(nodes) {
-        coalesce_split_trys_tree_with_opts(nodes, true);
+        coalesce_split_trys_tree_with_opts(nodes, true, None);
         fold_snode_vecs_postorder(nodes, norm_sync_trys);
         cx.refresh_const_and_cmp_envs(nodes);
         let prev_ys = stats.yield_star_sites;
         fold_hbc_yield_star_tree(nodes, &mut cx, stats, meta);
         if stats.yield_star_sites > prev_ys {
-            coalesce_split_trys_tree_with_opts(nodes, true);
+            coalesce_split_trys_tree_with_opts(nodes, true, None);
             fold_snode_vecs_postorder(nodes, norm_sync_trys);
             fold_plain_yields_and_finally_postorder(nodes, &mut cx, stats, meta);
         }
@@ -4575,7 +4575,7 @@ fn fold_plain_yields_and_finally_postorder(
     // where `F_out` sits immediately before `return r;` on early `.return()` exits.
     let mut pre_stack: Vec<&mut Vec<SNode>> = vec![nodes];
     while let Some(seq) = pre_stack.pop() {
-        normalize_trys_in_seq_with_opts(seq, true);
+        normalize_trys_in_seq_with_opts(seq, true, None);
         fold_plain_yield_guards_in_seq(seq, cx, stats, Some(&mut ast_name_counts));
         fold_hbc_try_finally_in_seq(seq, cx, stats, meta, &mut ast_name_counts);
         fold_plain_yield_guards_in_seq(seq, cx, stats, Some(&mut ast_name_counts));
@@ -4623,7 +4623,7 @@ fn fold_plain_yields_and_finally_postorder(
     // Pass B (bottom-up post-order): folds `try`-within-`finally` (`try { A } finally { try { B } finally { C } }`)
     // and any guards exposed after inner folds complete.
     fold_snode_vecs_postorder(nodes, |seq| {
-        normalize_trys_in_seq_with_opts(seq, true);
+        normalize_trys_in_seq_with_opts(seq, true, None);
         fold_plain_yield_guards_in_seq(seq, cx, stats, Some(&mut ast_name_counts));
         fold_hbc_try_finally_in_seq(seq, cx, stats, meta, &mut ast_name_counts);
         unwrap_sole_inner_try_catch_in_finally_seq(seq);

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use erek_ir::function::FunctionData;
 use erek_ir::id::{ClassId, FieldId, FuncId};
 use erek_ir::module::{
-    AnnValue, Annotation, ClassData, Dialect, FieldData, FuncRole, FunctionKind, Modifiers, Module,
+    AnnValue, Annotation, ClassData, Dialect, FieldData, FunctionKind, Modifiers, Module,
 };
 use erek_ir::op::Op;
 use erek_ir::ty::{StaticTy, Ty};
@@ -36,9 +36,10 @@ use crate::static_folds::{
     collect_class_and_element_classes, collect_paired_async_bridges, collect_ty_referenced_classes,
     format_static_async_return_ty, format_static_class_ty, format_static_heritage_class_ty,
     format_static_ty, is_internal_async_annotation_desc, is_internal_compiler_annotation_desc,
-    is_static_async_func, is_static_global_class, is_static_partial_class,
+    is_static_async_func_with_reg, is_static_global_class, is_static_partial_class,
     is_stdlib_or_runtime_stripped_desc, sanitize_overlay_regular_static_callable,
     sanitize_static_field_name, sort_static_overload_fids, static_field_raw_name,
+    wrap_nested_generic_ty,
 };
 use crate::structure::{Leaf, SNode};
 
@@ -600,8 +601,8 @@ pub(crate) fn decompile_static_single_function_with_names(
                 let (rf, mut body, cursor) = em.take_func_nodes_and_cursor(func, false);
                 em.pending_ext_cursor = None;
                 let is_async = matches!(rf.kind, FunctionKind::Async | FunctionKind::AsyncArrow)
-                    || is_static_async_func(module, func);
-                if !is_async && is_void_static_func(module, func) {
+                    || is_static_async_func_with_reg(module, Some(&index.static_lambdas), func);
+                if !is_async && is_void_static_func(module, Some(&index.static_lambdas), func) {
                     strip_trailing_void_return(&mut body);
                 }
                 let header = format_static_global_callable_header(&em, fd, func, fd.modifiers, &rf);
@@ -657,7 +658,7 @@ pub(crate) fn decompile_static_single_function_with_names(
             em.stats.class_methods += 1;
             let (rf, mut body, cursor) = em.take_func_nodes_and_cursor(func, false);
             em.pending_ext_cursor = None;
-            if is_void_static_func(module, func) {
+            if is_void_static_func(module, Some(&index.static_lambdas), func) {
                 strip_trailing_void_return(&mut body);
             }
             emit_static_class_method_with_body(
@@ -828,7 +829,10 @@ fn collect_emittable_static_classes(
 ) -> Vec<ClassId> {
     let mut out = Vec::new();
     for (ci, cls) in module.classes.iter().enumerate() {
-        let cid = ClassId::new(ci as u32);
+        let Ok(ci_u32) = u32::try_from(ci) else {
+            continue;
+        };
+        let cid = ClassId::new(ci_u32);
         if cls.is_external() || cls.role.is_metadata() {
             continue;
         }
@@ -874,7 +878,10 @@ fn collect_directly_accessed_fields(
 ) -> HashSet<(ClassId, FieldId)> {
     let mut out = HashSet::new();
     for (fi, fd) in module.functions.iter().enumerate() {
-        let fid = FuncId::new(fi as u32);
+        let Ok(fi_u32) = u32::try_from(fi) else {
+            continue;
+        };
+        let fid = FuncId::new(fi_u32);
         if fd.is_external()
             || index
                 .static_lambdas
@@ -1144,7 +1151,7 @@ fn plan_static_unit_imports(
             continue;
         };
         if !is_static_global_class(module, cid) {
-            let cname = format_static_class_ty(module, cid);
+            let cname = static_names.format_declared_class_ty(module, cid);
             if is_legal_ident(&cname) {
                 unit_legal.reserve(&cname);
             }
@@ -1154,7 +1161,10 @@ fn plan_static_unit_imports(
             if fld.is_external() {
                 continue;
             }
-            let field_id = FieldId::new(fi as u32);
+            let Ok(fi_u32) = u32::try_from(fi) else {
+                continue;
+            };
+            let field_id = FieldId::new(fi_u32);
             let fname = static_names
                 .field_ident(cid, field_id)
                 .map(str::to_string)
@@ -1227,7 +1237,7 @@ fn plan_static_unit_imports(
             &mut ref_classes,
         );
 
-        for fld in &cls.fields {
+        for (fi, fld) in cls.fields.iter().enumerate() {
             if fld.is_external() {
                 continue;
             }
@@ -1239,6 +1249,21 @@ fn plan_static_unit_imports(
                 forensic,
                 &mut ref_classes,
             );
+            if !forensic
+                && let Ok(fi_u32) = u32::try_from(fi)
+                && let Some(lcids) = index
+                    .static_lambdas
+                    .refined_static_field_lambdas
+                    .get(&(cid, FieldId::new(fi_u32)))
+            {
+                for &lcid in lcids {
+                    if let Some(plan) = index.static_lambdas.plan_of(lcid)
+                        && seen_funcs.insert(plan.body_func)
+                    {
+                        funcs_to_scan.push(plan.body_func);
+                    }
+                }
+            }
         }
 
         for &fid in &cls.methods {
@@ -1266,8 +1291,18 @@ fn plan_static_unit_imports(
             &mut ref_classes,
         );
         if let Some(sig) = &fd.sig {
-            for pty in &sig.param_tys {
+            for (slot_idx, pty) in sig.param_tys.iter().enumerate() {
                 collect_ty_referenced_classes(module, pty, desc_to_cid, &mut ref_classes);
+                if !forensic
+                    && let Some(refined) = index
+                        .static_lambdas
+                        .refined_func_param_arrows
+                        .get(&(fid, slot_idx))
+                {
+                    for rty in refined.concrete_param_tys.iter().flatten() {
+                        collect_ty_referenced_classes(module, rty, desc_to_cid, &mut ref_classes);
+                    }
+                }
             }
             if let Some(rty) = &sig.return_ty {
                 collect_ty_referenced_classes(module, rty, desc_to_cid, &mut ref_classes);
@@ -1410,7 +1445,7 @@ fn plan_static_unit_imports(
             continue;
         }
         if let Some(spec) = resolve_import_spec_for_class(module, tcid, tcls, split_ctx) {
-            let ident = format_static_class_ty(module, tcid);
+            let ident = static_names.format_declared_class_ty(module, tcid);
             if is_legal_ident(&ident) {
                 imports_by_spec
                     .entry(spec)
@@ -1808,7 +1843,7 @@ fn emit_static_normal_class(
         return;
     };
     em.stats.classes += 1;
-    let class_name = em.format_static_class_ty(cid);
+    let class_name = format_declared_or_forensic_class_name(em, cid, forensic);
     emit_static_annotations(
         module,
         &cls.annotations,
@@ -1832,7 +1867,17 @@ fn emit_static_normal_class(
         return;
     }
 
-    if !forensic && try_emit_static_base_enum(module, cid, cls, &class_name, export_kw, out) {
+    if !forensic
+        && try_emit_static_base_enum(
+            module,
+            em.static_names.as_deref(),
+            cid,
+            cls,
+            &class_name,
+            export_kw,
+            out,
+        )
+    {
         return;
     }
 
@@ -1851,7 +1896,12 @@ fn emit_static_normal_class(
                 .class(scid)
                 .is_none_or(|scls| sym_str(module, scls.descriptor) != "Lstd/core/Object;")
         })
-        .map(|scid| format!(" extends {}", em.format_static_class_ty(scid)))
+        .map(|scid| {
+            format!(
+                " extends {}",
+                format_declared_or_forensic_class_name(em, scid, forensic)
+            )
+        })
         .unwrap_or_default();
 
     let impl_names: Vec<String> = cls
@@ -1878,7 +1928,7 @@ fn emit_static_normal_class(
     // bodyless `native <base>` bridge stub on the same class.
     let paired_async = collect_paired_async_bridges(module, &cls.methods);
 
-    // Partition class methods strictly by raw IR structural roles (`W4-B2`).
+    // Partition class methods strictly by raw IR structural roles.
     let mut cctor_fid: Option<FuncId> = None;
     let mut ctor_fids: Vec<FuncId> = Vec::new();
     let mut member_fids: Vec<FuncId> = Vec::new();
@@ -1916,29 +1966,66 @@ fn emit_static_normal_class(
     sort_static_overload_fids(module, &mut member_fids, forensic);
 
     let mut static_field_names: HashSet<String> = HashSet::new();
+    let mut static_field_rank: HashMap<String, usize> = HashMap::new();
+    let mut const_init_static_fields: HashSet<String> = HashSet::new();
     let mut instance_field_names: HashSet<String> = HashSet::new();
-    let mut instance_field_allows_undef: HashMap<String, bool> = HashMap::new();
+    let mut instance_field_rank: HashMap<String, usize> = HashMap::new();
+    let mut const_init_instance_fields: HashSet<String> = HashSet::new();
+    let mut instance_field_undef_policy: HashMap<String, CtorFieldUndefPolicy> = HashMap::new();
     for (fi, f) in cls.fields.iter().enumerate() {
         if f.is_external() {
             continue;
         }
-        let fname =
-            resolve_emitted_static_field_ident(em, cid, FieldId::new(fi as u32), f.name, false);
+        let Ok(fi_u32) = u32::try_from(fi) else {
+            continue;
+        };
+        let field_id = FieldId::new(fi_u32);
+        let raw_ir_fld = sym_str(module, f.name);
+        if let Some(raw_prop) = raw_ir_fld.strip_prefix("%%property-")
+            && !raw_prop.is_empty()
+            && accessor_raw_props.contains(raw_prop)
+            && !direct_fields.contains(&(cid, field_id))
+        {
+            continue;
+        }
+        let fname = resolve_emitted_static_field_ident(em, cid, field_id, f.name, false);
         if f.modifiers.contains(Modifiers::STATIC) {
+            let rank = static_field_rank.len();
+            static_field_rank.entry(fname.clone()).or_insert(rank);
+            if f.initial_value.is_some() {
+                const_init_static_fields.insert(fname.clone());
+            }
             static_field_names.insert(fname);
         } else {
+            let rank = instance_field_rank.len();
+            instance_field_rank.entry(fname.clone()).or_insert(rank);
+            if f.initial_value.is_some() {
+                const_init_instance_fields.insert(fname.clone());
+            }
             let ty_s = em.format_static_ty(&f.ty);
-            let allows = ty_s == "Any"
+            let has_header_default_undef = matches!(f.ty, Ty::Static(StaticTy::Reference(_)))
+                && index
+                    .static_lambdas
+                    .optional_undef_fields
+                    .contains(&(cid, field_id));
+            let allows_undef = has_header_default_undef
+                || ty_s == "Any"
                 || ty_s == "undefined"
                 || ty_s.split(" | ").any(|m| m.trim() == "undefined");
-            instance_field_allows_undef.insert(fname.clone(), allows);
+            instance_field_undef_policy.insert(
+                fname.clone(),
+                CtorFieldUndefPolicy {
+                    allows_undef,
+                    has_header_default_undef,
+                },
+            );
             instance_field_names.insert(fname);
         }
     }
 
-    // 1. Hoist leading constant/pure `<cctor>` static field stores; retain any
-    //    remaining statements for `static { ... }`.
-    let mut hoisted_static_inits: HashMap<String, String> = HashMap::new();
+    // 1. Hoist leading constant/order-preserving `<cctor>` static field stores;
+    //    retain any remaining statements for `static { ... }`.
+    let mut hoisted_static_inits: HashMap<String, HoistedFieldInit> = HashMap::new();
     let mut residual_cctor: Option<(FuncId, RecoveredFunc, Vec<SNode>, Option<FuncAnchorCursor>)> =
         None;
     if let Some(cfid) = cctor_fid
@@ -1946,15 +2033,20 @@ fn emit_static_normal_class(
     {
         em.stats.functions += 1;
         em.stats.class_methods += 1;
-        let (rf, mut cbody, ccursor) = em.take_func_nodes_and_cursor(cfid, false);
+        let cctor_non_own_writes = collect_non_own_prop_writes_in_func(em, cid, cfid, true);
+        let (rf, mut cbody, mut ccursor) = em.take_func_nodes_and_cursor(cfid, false);
         em.pending_ext_cursor = None;
         strip_trailing_void_return(&mut cbody);
         hoist_cctor_static_field_inits(
-            em,
+            cfid,
             &class_name,
             &static_field_names,
+            &const_init_static_fields,
+            &static_field_rank,
+            &cctor_non_own_writes,
             &mut cbody,
             &mut hoisted_static_inits,
+            ccursor.as_mut(),
         );
         if has_executable_snodes(&cbody) {
             residual_cctor = Some((cfid, rf, cbody, ccursor));
@@ -1963,7 +2055,7 @@ fn emit_static_normal_class(
 
     // 2. When `cls` has a single constructor, hoist parameter-independent
     //    constant `this.<field> = <const_expr>;` initializers onto instance fields.
-    let mut hoisted_instance_inits: HashMap<String, String> = HashMap::new();
+    let mut hoisted_instance_inits: HashMap<String, HoistedFieldInit> = HashMap::new();
     let mut preconsumed_ctor: Option<(
         FuncId,
         RecoveredFunc,
@@ -1975,19 +2067,43 @@ fn emit_static_normal_class(
         if module.func(ctor_fid).is_some_and(|fd| !fd.is_bodyless()) {
             em.stats.functions += 1;
             em.stats.class_methods += 1;
-            let (rf, mut ctor_body, ctor_cursor) = em.take_func_nodes_and_cursor(ctor_fid, false);
+            let ctor_non_own_writes = collect_non_own_prop_writes_in_func(em, cid, ctor_fid, false);
+            let (rf, mut ctor_body, mut ctor_cursor) =
+                em.take_func_nodes_and_cursor(ctor_fid, false);
             em.pending_ext_cursor = None;
             strip_trailing_void_return(&mut ctor_body);
-            strip_synthetic_ctor_undef_field_inits(&instance_field_allows_undef, &mut ctor_body);
+            let ctor_param_names: HashSet<String> = rf
+                .params
+                .get(rf.hidden_params..)
+                .unwrap_or(&[])
+                .iter()
+                .cloned()
+                .collect();
+            strip_synthetic_ctor_undef_field_inits(
+                &instance_field_undef_policy,
+                &ctor_non_own_writes,
+                &ctor_param_names,
+                &mut ctor_body,
+                ctor_cursor.as_mut(),
+            );
             hoist_ctor_instance_field_inits(
-                em,
+                ctor_fid,
                 &rf.params,
                 &instance_field_names,
+                &const_init_instance_fields,
+                &instance_field_rank,
+                &ctor_non_own_writes,
                 &mut ctor_body,
                 &mut hoisted_instance_inits,
+                ctor_cursor.as_mut(),
             );
             preconsumed_ctor = Some((ctor_fid, rf, ctor_body, ctor_cursor));
         }
+    }
+
+    let mut residual_written_statics: HashSet<String> = HashSet::new();
+    if let Some((_, _, ref cbody, _)) = residual_cctor {
+        collect_residual_written_class_statics(cbody, &class_name, &mut residual_written_statics);
     }
 
     // 3. Emit typed fields.
@@ -1996,7 +2112,10 @@ fn emit_static_normal_class(
         if fld.is_external() {
             continue;
         }
-        let field_id = FieldId::new(fi as u32);
+        let Ok(fi_u32) = u32::try_from(fi) else {
+            continue;
+        };
+        let field_id = FieldId::new(fi_u32);
         let raw_ir_fld = sym_str(module, fld.name);
         if let Some(raw_prop) = raw_ir_fld.strip_prefix("%%property-")
             && !raw_prop.is_empty()
@@ -2010,15 +2129,15 @@ fn emit_static_normal_class(
             emitted_instance_fields.insert(emitted_fname.clone());
         }
         emit_static_class_field(
-            module,
+            em,
             index,
-            em.static_names.as_deref(),
             cid,
             field_id,
             fld,
             &emitted_fname,
-            &hoisted_static_inits,
-            &hoisted_instance_inits,
+            &mut hoisted_static_inits,
+            &mut hoisted_instance_inits,
+            &residual_written_statics,
             forensic,
             "  ",
             out,
@@ -2069,13 +2188,25 @@ fn emit_static_normal_class(
             if fd.is_bodyless() {
                 emit_static_bodyless_member(em, fd, ctor_fid, None, "  ", false, out);
             } else {
-                let (rf, mut ctor_body, ctor_cursor) =
+                let ctor_non_own_writes =
+                    collect_non_own_prop_writes_in_func(em, cid, ctor_fid, false);
+                let (rf, mut ctor_body, mut ctor_cursor) =
                     em.take_func_nodes_and_cursor(ctor_fid, false);
                 em.pending_ext_cursor = None;
                 strip_trailing_void_return(&mut ctor_body);
+                let ctor_param_names: HashSet<String> = rf
+                    .params
+                    .get(rf.hidden_params..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .cloned()
+                    .collect();
                 strip_synthetic_ctor_undef_field_inits(
-                    &instance_field_allows_undef,
+                    &instance_field_undef_policy,
+                    &ctor_non_own_writes,
+                    &ctor_param_names,
                     &mut ctor_body,
+                    ctor_cursor.as_mut(),
                 );
                 if !should_omit_default_empty_ctor(module, cls, ctor_fid, &ctor_body) {
                     emit_static_class_method_with_body(
@@ -2118,6 +2249,7 @@ fn emit_static_normal_class(
                 && !fd.modifiers.contains(Modifiers::STATIC)
                 && is_synthetic_field_accessor_bridge(
                     em,
+                    cid,
                     fd,
                     fid,
                     &rf,
@@ -2129,7 +2261,7 @@ fn emit_static_normal_class(
             }
             em.stats.functions += 1;
             em.stats.class_methods += 1;
-            if is_void_static_func(module, fid) {
+            if is_void_static_func(module, em.index.map(|ix| &ix.static_lambdas), fid) {
                 strip_trailing_void_return(&mut body);
             }
             emit_static_class_method_with_body(
@@ -2189,6 +2321,9 @@ fn emit_static_interface(
         if fld.is_external() {
             continue;
         }
+        let Ok(fi_u32) = u32::try_from(fi) else {
+            continue;
+        };
         emit_static_annotations(
             module,
             &fld.annotations,
@@ -2198,7 +2333,7 @@ fn emit_static_interface(
             out,
         );
         let fname =
-            resolve_emitted_static_field_ident(em, cid, FieldId::new(fi as u32), fld.name, true);
+            resolve_emitted_static_field_ident(em, cid, FieldId::new(fi_u32), fld.name, true);
         let ro = if fld
             .modifiers
             .intersects(Modifiers::READONLY.union(Modifiers::FINAL))
@@ -2237,7 +2372,14 @@ fn emit_static_interface(
     }
 
     for &fid in &cls.methods {
-        if suppressed_opt_accessors.contains(&fid) {
+        if suppressed_opt_accessors.contains(&fid)
+            || (!forensic
+                && em.index.is_some_and(|idx| {
+                    idx.static_lambdas
+                        .suppressed_iface_shadow_methods
+                        .contains(&fid)
+                }))
+        {
             continue;
         }
         let Some(fd) = module.func(fid) else {
@@ -2295,7 +2437,7 @@ fn emit_static_interface(
         } else {
             let (rf, mut body, cursor) = em.take_func_nodes_and_cursor(fid, false);
             em.pending_ext_cursor = None;
-            if is_void_static_func(module, fid) {
+            if is_void_static_func(module, em.index.map(|ix| &ix.static_lambdas), fid) {
                 strip_trailing_void_return(&mut body);
             }
             emit_static_class_method_with_body(em, fd, fid, None, &rf, &body, cursor, "  ", 1, out);
@@ -2305,25 +2447,154 @@ fn emit_static_interface(
     out.push_str("}\n");
 }
 
+fn collect_residual_written_globals(nodes: &[SNode], out: &mut HashSet<String>) {
+    let mut stack: Vec<&[SNode]> = vec![nodes];
+    while let Some(slice) = stack.pop() {
+        for n in slice {
+            match n {
+                SNode::Stmts(leaves) => {
+                    for l in leaves {
+                        match l {
+                            Leaf::Raw(Stmt::GlobalStore { name, .. }) => {
+                                out.insert(name.clone());
+                            }
+                            Leaf::Assign { target, .. } => {
+                                out.insert(target.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::While { body, .. }
+                | SNode::DoWhile { body, .. }
+                | SNode::Block(body)
+                | SNode::Labeled { body, .. }
+                | SNode::ForOf { body, .. }
+                | SNode::ForIn { body, .. } => stack.push(body),
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(fin) = finally {
+                        stack.push(fin);
+                    }
+                    for c in catches {
+                        stack.push(&c.body);
+                    }
+                    stack.push(body);
+                }
+                SNode::Switch { cases, .. } => {
+                    for c in cases {
+                        stack.push(&c.body);
+                    }
+                }
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
+    }
+}
+
+fn collect_residual_written_class_statics(
+    nodes: &[SNode],
+    class_name: &str,
+    out: &mut HashSet<String>,
+) {
+    let mut stack: Vec<&[SNode]> = vec![nodes];
+    while let Some(slice) = stack.pop() {
+        for n in slice {
+            match n {
+                SNode::Stmts(leaves) => {
+                    for l in leaves {
+                        match l {
+                            Leaf::Raw(Stmt::StoreProp {
+                                object: Expr::Ident(owner),
+                                name,
+                                ..
+                            }) if owner == class_name || owner == "this" => {
+                                out.insert(name.clone());
+                            }
+                            Leaf::Raw(Stmt::GlobalStore { name, .. }) => {
+                                out.insert(name.clone());
+                            }
+                            Leaf::Assign { target, .. } => {
+                                out.insert(target.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                SNode::If {
+                    then, otherwise, ..
+                } => {
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                SNode::While { body, .. }
+                | SNode::DoWhile { body, .. }
+                | SNode::Block(body)
+                | SNode::Labeled { body, .. }
+                | SNode::ForOf { body, .. }
+                | SNode::ForIn { body, .. } => stack.push(body),
+                SNode::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(fin) = finally {
+                        stack.push(fin);
+                    }
+                    for c in catches {
+                        stack.push(&c.body);
+                    }
+                    stack.push(body);
+                }
+                SNode::Switch { cases, .. } => {
+                    for c in cases {
+                        stack.push(&c.body);
+                    }
+                }
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
-    reason = "class field emitter threads owner ids, nullability index, hoisted inits, forensic flag, and output buffer"
+    reason = "class field emitter threads Emitter, owner ids, nullability index, hoisted inits, forensic flag, and output buffer"
 )]
 fn emit_static_class_field(
-    module: &Module,
+    em: &mut Emitter<'_>,
     index: &DecompileIndex,
-    static_names: Option<&StaticNameTable>,
     cid: ClassId,
     field_id: FieldId,
     fld: &FieldData,
     raw_fname: &str,
-    hoisted_static_inits: &HashMap<String, String>,
-    hoisted_instance_inits: &HashMap<String, String>,
+    hoisted_static_inits: &mut HashMap<String, HoistedFieldInit>,
+    hoisted_instance_inits: &mut HashMap<String, HoistedFieldInit>,
+    residual_written_statics: &HashSet<String>,
     forensic: bool,
     pad: &str,
     out: &mut String,
 ) {
-    emit_static_annotations(module, &fld.annotations, static_names, forensic, pad, out);
+    let module = em.module;
+    emit_static_annotations(
+        module,
+        &fld.annotations,
+        em.static_names.as_deref(),
+        forensic,
+        pad,
+        out,
+    );
     let fname = sanitize_static_field_name(raw_fname);
     let vis = if fld.modifiers.contains(Modifiers::PRIVATE) {
         "private "
@@ -2334,49 +2605,91 @@ fn emit_static_class_field(
     };
     let is_static = fld.modifiers.contains(Modifiers::STATIC);
     let static_kw = if is_static { "static " } else { "" };
+    let mut const_init_opt = format_field_const_init(module, em.static_names.as_deref(), fld);
+    let mut hoisted_init_opt = if const_init_opt.is_none() {
+        if is_static {
+            hoisted_static_inits.remove(&fname)
+        } else {
+            hoisted_instance_inits.remove(&fname)
+        }
+    } else {
+        None
+    };
     let ro_kw = if fld
         .modifiers
         .intersects(Modifiers::READONLY.union(Modifiers::FINAL))
+        && (!is_static
+            || ((const_init_opt.is_some() || hoisted_init_opt.is_some())
+                && !residual_written_statics.contains(&fname)))
     {
         "readonly "
     } else {
         ""
     };
-    let init_opt = format_field_const_init(module, static_names, fld).or_else(|| {
-        if is_static {
-            hoisted_static_inits.get(&fname).cloned()
-        } else {
-            hoisted_instance_inits.get(&fname).cloned()
-        }
-    });
     let uninit_instance_field = index
         .static_lambdas
         .optional_undef_fields
         .contains(&(cid, field_id));
-    let mut init_opt = init_opt;
     let is_ref = matches!(fld.ty, Ty::Static(StaticTy::Reference(_)));
-    let formatted_fld_ty = match static_names {
-        Some(t) => t.format_ty(module, &fld.ty),
-        None => format_static_ty(module, &fld.ty),
-    };
-    if init_opt.is_none() && uninit_instance_field {
+    let formatted_fld_ty = if !forensic && is_static {
+        index.static_lambdas.format_refined_static_field_ty(
+            module,
+            em.static_names.as_deref(),
+            cid,
+            field_id,
+        )
+    } else {
+        None
+    }
+    .unwrap_or_else(|| em.format_static_ty(&fld.ty));
+    if const_init_opt.is_none() && hoisted_init_opt.is_none() && uninit_instance_field {
         if is_ref {
-            init_opt = Some("undefined".to_string());
+            const_init_opt = Some("undefined".to_string());
         } else {
-            init_opt = default_static_init_for_ty(&formatted_fld_ty, false);
+            const_init_opt = default_static_init_for_ty(&formatted_fld_ty, false);
         }
     }
+    let init_is_null = const_init_opt.as_deref() == Some("null")
+        || hoisted_init_opt
+            .as_ref()
+            .is_some_and(|h| matches!(h.expr, Expr::Lit(crate::expr::Lit::Null)));
+    let init_is_undef = const_init_opt.as_deref() == Some("undefined")
+        || hoisted_init_opt
+            .as_ref()
+            .is_some_and(|h| matches!(h.expr, Expr::Lit(crate::expr::Lit::Undefined)));
     let add_null = index
         .static_lambdas
         .nullable_fields
         .contains(&(cid, field_id))
-        || init_opt.as_deref() == Some("null");
-    let add_undef = uninit_instance_field || init_opt.as_deref() == Some("undefined");
+        || init_is_null;
+    let add_undef = uninit_instance_field || init_is_undef;
     let ty_s = widen_static_ty_nullability(formatted_fld_ty, is_ref, add_undef, add_null);
-    if let Some(init_s) = init_opt {
+    let definite_assign = !forensic
+        && !is_static
+        && const_init_opt.is_none()
+        && hoisted_init_opt.is_none()
+        && !uninit_instance_field
+        && !add_null
+        && !add_undef
+        && is_ref
+        && index
+            .static_lambdas
+            .definite_assign_fields
+            .contains(&(cid, field_id))
+        && ty_s != "Any"
+        && !crate::static_folds::split_top_level_union_arms(&ty_s)
+            .iter()
+            .any(|&a| a == "undefined" || a == "null");
+    if let Some(ref mut hinit) = hoisted_init_opt {
+        let decl_start = out.len();
+        out.push_str(&format!("{pad}{vis}{static_kw}{ro_kw}{fname}: {ty_s} = "));
+        em.emit_hoisted_static_init_expr(hinit, decl_start, out);
+    } else if let Some(init_s) = const_init_opt {
         out.push_str(&format!(
             "{pad}{vis}{static_kw}{ro_kw}{fname}: {ty_s} = {init_s};\n"
         ));
+    } else if definite_assign {
+        out.push_str(&format!("{pad}{vis}{static_kw}{ro_kw}{fname}!: {ty_s};\n"));
     } else {
         out.push_str(&format!("{pad}{vis}{static_kw}{ro_kw}{fname}: {ty_s};\n"));
     }
@@ -2480,7 +2793,7 @@ fn format_static_member_header(
     }
 
     let is_async = matches!(rf.kind, FunctionKind::Async | FunctionKind::AsyncArrow)
-        || is_static_async_func(module, fid);
+        || is_static_async_func_with_reg(module, em.index.map(|ix| &ix.static_lambdas), fid);
     let async_kw = if is_async { "async " } else { "" };
     let clean_name = resolve_emitted_static_func_ident(em, fd, fid, false);
     format!("{vis}{static_kw}{abstract_kw}{native_kw}{async_kw}{clean_name}({params}){ret}")
@@ -2605,44 +2918,113 @@ fn emit_static_global_class(
     }
     sort_static_overload_fids(module, &mut fn_fids, forensic);
 
-    let global_field_names: HashSet<String> = cls
-        .fields
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| !f.is_external())
-        .map(|(fi, f)| {
-            resolve_emitted_static_field_ident(em, cid, FieldId::new(fi as u32), f.name, false)
-        })
-        .collect();
+    let mut global_field_names: HashSet<String> = HashSet::new();
+    let mut const_init_global_fields: HashSet<String> = HashSet::new();
+    let mut global_field_emit_rank: HashMap<String, usize> = HashMap::new();
+    for (fi, f) in cls.fields.iter().enumerate() {
+        if f.is_external() {
+            continue;
+        }
+        let Ok(fi_u32) = u32::try_from(fi) else {
+            continue;
+        };
+        let fname =
+            resolve_emitted_static_field_ident(em, cid, FieldId::new(fi_u32), f.name, false);
+        let next_rank = global_field_emit_rank.len();
+        global_field_emit_rank
+            .entry(fname.clone())
+            .or_insert(next_rank);
+        if f.initial_value.is_some() {
+            const_init_global_fields.insert(fname.clone());
+        }
+        global_field_names.insert(fname);
+    }
 
-    let mut hoisted_global_inits: HashMap<String, String> = HashMap::new();
+    let mut hoisted_global_inits: HashMap<String, HoistedFieldInit> = HashMap::new();
+    let mut next_hoist_order = 0usize;
+    let mut forensic_rank_state: (Option<usize>, bool) = (None, false);
     let mut residual_inits: Vec<(FuncId, RecoveredFunc, Vec<SNode>, Option<FuncAnchorCursor>)> =
         Vec::new();
     for ifid in init_fids {
         if module.func(ifid).is_some_and(|fd| !fd.is_bodyless()) {
             em.stats.functions += 1;
-            let (rf, mut ibody, icursor) = em.take_func_nodes_and_cursor(ifid, false);
+            let (rf, mut ibody, mut icursor) = em.take_func_nodes_and_cursor(ifid, false);
             em.pending_ext_cursor = None;
             strip_trailing_void_return(&mut ibody);
-            hoist_global_field_inits(
-                em,
-                &global_field_names,
-                &mut ibody,
-                &mut hoisted_global_inits,
-            );
+            if residual_inits.is_empty() {
+                let non_own_global_writes =
+                    collect_non_own_prop_writes_in_func(em, cid, ifid, true);
+                hoist_global_field_inits(
+                    ifid,
+                    forensic,
+                    &global_field_names,
+                    &const_init_global_fields,
+                    &global_field_emit_rank,
+                    &non_own_global_writes,
+                    &mut ibody,
+                    &mut next_hoist_order,
+                    &mut forensic_rank_state,
+                    &mut hoisted_global_inits,
+                    icursor.as_mut(),
+                );
+            }
             if has_executable_snodes(&ibody) {
                 residual_inits.push((ifid, rf, ibody, icursor));
             }
         }
     }
 
-    // 1. Top-level `*ETSGLOBAL;` fields (`[export] let|const name: Ty [= init];`).
+    // 1. Top-level `*ETSGLOBAL;` fields (`[export] let|const name: Ty [= init];`),
+    //    emitting un-hoisted fields (`fld.initial_value` compile-time constants and
+    //    uninitialized/default-`undefined` globals) before `<cctor>`-hoisted fields
+    //    ordered by `<cctor>` hoisted statement execution order (`h.order`), breaking
+    //    ties by `FieldId` (`N20`).
+    struct OrderedGlobalField<'a> {
+        sort_key: (u8, usize, usize),
+        field_id: FieldId,
+        fld: &'a FieldData,
+        fname: String,
+    }
+    let mut ordered_global_fields: Vec<OrderedGlobalField<'_>> = cls
+        .fields
+        .iter()
+        .enumerate()
+        .filter_map(|(fi, fld)| {
+            if fld.is_external() {
+                return None;
+            }
+            let fi_u32 = u32::try_from(fi).ok()?;
+            let field_id = FieldId::new(fi_u32);
+            let fname = resolve_emitted_static_field_ident(em, cid, field_id, fld.name, false);
+            let sort_key = match hoisted_global_inits.get(&fname) {
+                Some(h) => (1u8, h.order, field_id.index()),
+                None => (0u8, 0usize, field_id.index()),
+            };
+            Some(OrderedGlobalField {
+                sort_key,
+                field_id,
+                fld,
+                fname,
+            })
+        })
+        .collect();
+    if !forensic {
+        ordered_global_fields.sort_unstable_by_key(|entry| entry.sort_key);
+    }
+
+    let mut residual_written_globals: HashSet<String> = HashSet::new();
+    for (_, _, ibody, _) in &residual_inits {
+        collect_residual_written_globals(ibody, &mut residual_written_globals);
+    }
+
     let mut emitted_any_field = false;
-    for (fi, fld) in cls.fields.iter().enumerate() {
-        if fld.is_external() {
-            continue;
-        }
-        let field_id = FieldId::new(fi as u32);
+    for OrderedGlobalField {
+        field_id,
+        fld,
+        fname,
+        ..
+    } in ordered_global_fields
+    {
         emit_static_annotations(
             module,
             &fld.annotations,
@@ -2656,34 +3038,61 @@ fn emit_static_global_class(
         } else {
             ""
         };
-        let decl_kw = if fld
-            .modifiers
-            .intersects(Modifiers::READONLY.union(Modifiers::FINAL))
-        {
-            "const"
+        let mut const_init_opt = format_field_const_init(module, em.static_names.as_deref(), fld);
+        let mut hoisted_init_opt = if const_init_opt.is_none() {
+            hoisted_global_inits.remove(&fname)
         } else {
-            "let"
+            None
         };
-        let fname = resolve_emitted_static_field_ident(em, cid, field_id, fld.name, false);
-        let mut init_opt = format_field_const_init(module, em.static_names.as_deref(), fld)
-            .or_else(|| hoisted_global_inits.get(&fname).cloned());
         let opt_undef_global = index
             .static_lambdas
             .optional_undef_fields
             .contains(&(cid, field_id));
         let is_ref = matches!(fld.ty, Ty::Static(StaticTy::Reference(_)));
-        if init_opt.is_none() && opt_undef_global && is_ref {
-            init_opt = Some("undefined".to_string());
+        if const_init_opt.is_none() && hoisted_init_opt.is_none() && opt_undef_global && is_ref {
+            const_init_opt = Some("undefined".to_string());
         }
+        let decl_kw = if fld
+            .modifiers
+            .intersects(Modifiers::READONLY.union(Modifiers::FINAL))
+            && (const_init_opt.is_some() || hoisted_init_opt.is_some())
+            && !residual_written_globals.contains(&fname)
+        {
+            "const"
+        } else {
+            "let"
+        };
+        let init_is_null = const_init_opt.as_deref() == Some("null")
+            || hoisted_init_opt
+                .as_ref()
+                .is_some_and(|h| matches!(h.expr, Expr::Lit(crate::expr::Lit::Null)));
+        let init_is_undef = const_init_opt.as_deref() == Some("undefined")
+            || hoisted_init_opt
+                .as_ref()
+                .is_some_and(|h| matches!(h.expr, Expr::Lit(crate::expr::Lit::Undefined)));
         let add_null = index
             .static_lambdas
             .nullable_fields
             .contains(&(cid, field_id))
-            || init_opt.as_deref() == Some("null");
-        let add_undef = opt_undef_global || init_opt.as_deref() == Some("undefined");
-        let ty_s =
-            widen_static_ty_nullability(em.format_static_ty(&fld.ty), is_ref, add_undef, add_null);
-        if let Some(init_s) = init_opt {
+            || init_is_null;
+        let add_undef = opt_undef_global || init_is_undef;
+        let base_fld_ty = if !forensic {
+            index.static_lambdas.format_refined_static_field_ty(
+                module,
+                em.static_names.as_deref(),
+                cid,
+                field_id,
+            )
+        } else {
+            None
+        }
+        .unwrap_or_else(|| em.format_static_ty(&fld.ty));
+        let ty_s = widen_static_ty_nullability(base_fld_ty, is_ref, add_undef, add_null);
+        if let Some(ref mut hinit) = hoisted_init_opt {
+            let decl_start = out.len();
+            out.push_str(&format!("{export_kw}{decl_kw} {fname}: {ty_s} = "));
+            em.emit_hoisted_static_init_expr(hinit, decl_start, out);
+        } else if let Some(init_s) = const_init_opt {
             out.push_str(&format!(
                 "{export_kw}{decl_kw} {fname}: {ty_s} = {init_s};\n"
             ));
@@ -2740,8 +3149,13 @@ fn emit_static_global_class(
             let (rf, mut body, cursor) = em.take_func_nodes_and_cursor(fid, false);
             em.pending_ext_cursor = None;
             let is_async = matches!(rf.kind, FunctionKind::Async | FunctionKind::AsyncArrow)
-                || is_static_async_func(module, fid);
-            if !is_async && is_void_static_func(module, fid) {
+                || is_static_async_func_with_reg(
+                    module,
+                    em.index.map(|ix| &ix.static_lambdas),
+                    fid,
+                );
+            if !is_async && is_void_static_func(module, em.index.map(|ix| &ix.static_lambdas), fid)
+            {
                 strip_trailing_void_return(&mut body);
             }
             let header = format_static_global_callable_header(em, fd, fid, eff_mods, &rf);
@@ -2804,7 +3218,11 @@ fn format_static_global_callable_header(
         }
         _ => {
             let is_async = matches!(rf.kind, FunctionKind::Async | FunctionKind::AsyncArrow)
-                || is_static_async_func(em.module, fid);
+                || is_static_async_func_with_reg(
+                    em.module,
+                    em.index.map(|ix| &ix.static_lambdas),
+                    fid,
+                );
             let async_kw = if is_async { "async " } else { "" };
             format!("{export_kw}{async_kw}{native_kw}function {fn_name}({params}){ret}")
         }
@@ -2813,8 +3231,112 @@ fn format_static_global_callable_header(
 
 // ── Field Initializer Hoisting & Constructor Helpers ─────────────────────────
 
+fn collect_non_own_prop_writes_in_func(
+    em: &Emitter<'_>,
+    cid: ClassId,
+    func_id: FuncId,
+    want_static: bool,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let module = em.module;
+    let Some(fd) = module.func(func_id) else {
+        return out;
+    };
+    let overlay = em.opts.symbol_overlay.as_deref();
+    let insert_prop_variants = |out: &mut HashSet<String>, owner_cid: ClassId, raw_prop: &str| {
+        let clean_raw = sanitize_static_field_name(raw_prop);
+        if !clean_raw.is_empty() {
+            out.insert(clean_raw);
+        }
+        let resolved = crate::names::resolve_prop_str(overlay, owner_cid, raw_prop);
+        let clean_res = sanitize_static_field_name(&resolved);
+        if !clean_res.is_empty() {
+            out.insert(clean_res);
+        }
+    };
+    for &bid in &fd.blocks {
+        let Some(bl) = module.block(bid) else {
+            continue;
+        };
+        for &iid in &bl.insts {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            match &inst.op {
+                Op::StoreField { class, field, .. } if want_static || *class != cid => {
+                    if let Some(f) = module
+                        .class(*class)
+                        .and_then(|c| c.fields.get(field.index()))
+                    {
+                        let fname =
+                            resolve_emitted_static_field_ident(em, *class, *field, f.name, false);
+                        out.insert(fname);
+                        let raw = sym_str(module, f.name);
+                        let peeled = raw.strip_prefix("%%property-").unwrap_or(&raw);
+                        insert_prop_variants(&mut out, *class, peeled);
+                    }
+                }
+                Op::StoreStaticField { class, field, .. } if !want_static || *class != cid => {
+                    if let Some(f) = module
+                        .class(*class)
+                        .and_then(|c| c.fields.get(field.index()))
+                    {
+                        let fname =
+                            resolve_emitted_static_field_ident(em, *class, *field, f.name, false);
+                        out.insert(fname);
+                        let raw = sym_str(module, f.name);
+                        let peeled = raw.strip_prefix("%%property-").unwrap_or(&raw);
+                        insert_prop_variants(&mut out, *class, peeled);
+                    }
+                }
+                Op::EtsStoreByName { field, .. } => {
+                    let raw = sym_str(module, *field);
+                    let peeled = raw.strip_prefix("%%property-").unwrap_or(&raw);
+                    insert_prop_variants(&mut out, cid, peeled);
+                }
+                Op::StoreProp { name, .. } | Op::StoreOwnPropName { name, .. } => {
+                    let raw = sym_str(module, *name);
+                    insert_prop_variants(&mut out, cid, &raw);
+                }
+                Op::StoreGlobal { name, .. }
+                | Op::StoreGlobalRecord { name, .. }
+                | Op::TryStoreGlobal { name, .. } => {
+                    let raw = sym_str(module, *name);
+                    insert_prop_variants(&mut out, cid, &raw);
+                    out.insert(raw);
+                }
+                Op::CallVirt { callee, .. } | Op::CallStatic { callee, .. } => {
+                    if let Some(cfd) = module.func(*callee) {
+                        let is_glob = is_static_global_class(module, cfd.class_id);
+                        if let StaticMethodRole::Setter { raw_prop } =
+                            StaticMethodRole::classify(module, cfd, is_glob)
+                        {
+                            let emitted =
+                                resolve_emitted_static_func_ident(em, cfd, *callee, is_glob);
+                            out.insert(emitted);
+                            insert_prop_variants(&mut out, cfd.class_id, &raw_prop);
+                            insert_prop_variants(&mut out, cid, &raw_prop);
+                        }
+                    }
+                }
+                Op::EtsCallByName { method, .. } => {
+                    let raw = sym_str(module, *method);
+                    if let Some(raw_prop) = raw.strip_prefix("%%set-")
+                        && !raw_prop.is_empty()
+                    {
+                        insert_prop_variants(&mut out, cid, raw_prop);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 fn is_synthetic_field_accessor_bridge(
     em: &Emitter<'_>,
+    cid: ClassId,
     fd: &FunctionData,
     fid: FuncId,
     rf: &RecoveredFunc,
@@ -2843,6 +3365,10 @@ fn is_synthetic_field_accessor_bridge(
             if !emitted_instance_fields.contains(&fname) {
                 return false;
             }
+            let non_own_writes = collect_non_own_prop_writes_in_func(em, cid, fid, false);
+            if non_own_writes.contains(&fname) {
+                return false;
+            }
             let param_name = rf.params.get(rf.hidden_params).map(String::as_str);
             matches!(
                 body,
@@ -2850,10 +3376,22 @@ fn is_synthetic_field_accessor_bridge(
                     if matches!(
                         leaves.as_slice(),
                         [
-                            Leaf::Raw(Stmt::StoreProp { object, name, value, .. }),
+                            Leaf::Raw(Stmt::StoreProp {
+                                object,
+                                name,
+                                value,
+                                own: false,
+                                ..
+                            }),
                             Leaf::Raw(Stmt::Return(None)),
                         ]
-                        | [Leaf::Raw(Stmt::StoreProp { object, name, value, .. })]
+                        | [Leaf::Raw(Stmt::StoreProp {
+                            object,
+                            name,
+                            value,
+                            own: false,
+                            ..
+                        })]
                             if matches!(object, Expr::Ident(id) if id == "this")
                                 && name == &fname
                                 && matches!(value, Expr::Ident(v) if param_name == Some(v.as_str()))
@@ -2864,7 +3402,11 @@ fn is_synthetic_field_accessor_bridge(
     }
 }
 
-fn is_void_static_func(module: &Module, func_id: FuncId) -> bool {
+fn is_void_static_func(
+    module: &Module,
+    reg: Option<&crate::static_folds::StaticLambdaRegistry>,
+    func_id: FuncId,
+) -> bool {
     let Some(fd) = module.func(func_id) else {
         return false;
     };
@@ -2877,11 +3419,11 @@ fn is_void_static_func(module: &Module, func_id: FuncId) -> bool {
     ) {
         return true;
     }
-    if is_static_async_func(module, func_id) {
+    if is_static_async_func_with_reg(module, reg, func_id) {
         return false;
     }
     match fd.sig.as_ref().and_then(|s| s.return_ty.as_ref()) {
-        Some(rty) => format_static_ty(module, rty) == "void",
+        Some(rty) => crate::static_folds::format_static_ty_for_reg(module, reg, rty) == "void",
         None => infer_unannotated_return_static_ty(module, None, func_id) == "void",
     }
 }
@@ -2919,9 +3461,67 @@ fn has_executable_snodes(body: &[SNode]) -> bool {
     false
 }
 
-/// Whether `e` is a self-contained constant/literal/allocation initializer
-/// referencing none of `disallowed_idents` and containing no local temps.
-fn is_hoistable_field_init_expr(e: &Expr, disallowed_idents: &HashSet<String>) -> bool {
+struct HoistedFieldInit {
+    func_id: FuncId,
+    order: usize,
+    expr: Expr,
+    stmt_orig: Option<crate::anchor::TrackedOrigin>,
+    cursor: Option<FuncAnchorCursor>,
+}
+
+/// Whether evaluating `e` is closed, pure, and non-trapping (zero function calls,
+/// zero variable/property reads, zero runtime casts or trapping divisions), so its
+/// evaluation order commutes with all other pure field initializers.
+fn is_order_invariant_hoist_expr(e: &Expr) -> bool {
+    use crate::expr::Lit;
+    use erek_ir::op::{BinOp, CmpOp, UnOp};
+    let mut stack = vec![e];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Expr::Lit(_) => {}
+            Expr::Closure { captures, .. } => {
+                for (_, cap_e) in captures {
+                    stack.push(cap_e);
+                }
+                continue;
+            }
+            Expr::ArrayBuild { elements } => {
+                for el in elements {
+                    match el {
+                        ArrayElem::Item(item) => stack.push(item),
+                        ArrayElem::Spread(_) => return false,
+                    }
+                }
+                continue;
+            }
+            Expr::Unary {
+                op: UnOp::Minus | UnOp::BitNot | UnOp::LogicalNot,
+                operand,
+            } if matches!(operand.as_ref(), Expr::Lit(_)) => {}
+            Expr::Binary { op, left, right }
+                if !matches!(op, BinOp::Div | BinOp::Mod | BinOp::Exp)
+                    && matches!(
+                        (left.as_ref(), right.as_ref()),
+                        (
+                            Expr::Lit(Lit::Int64(_) | Lit::UInt64(_) | Lit::Number(_)),
+                            Expr::Lit(Lit::Int64(_) | Lit::UInt64(_) | Lit::Number(_))
+                        ) | (Expr::Lit(Lit::String(_)), Expr::Lit(Lit::String(_)))
+                    ) => {}
+            Expr::Compare { op, left, right }
+                if !matches!(op, CmpOp::In | CmpOp::InstanceOf)
+                    && matches!(
+                        (left.as_ref(), right.as_ref()),
+                        (Expr::Lit(_), Expr::Lit(_))
+                    ) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether `e` is a self-contained initializer containing no `this`/`super`
+/// references and no local temps.
+fn is_hoistable_field_init_expr(e: &Expr) -> bool {
     let mut stack = vec![e];
     while let Some(cur) = stack.pop() {
         match cur {
@@ -2933,7 +3533,7 @@ fn is_hoistable_field_init_expr(e: &Expr, disallowed_idents: &HashSet<String>) -
             | Expr::YieldStar { .. }
             | Expr::EtsAsync { .. } => return false,
             Expr::Ident(id) => {
-                if id == "this" || id == "super" || disallowed_idents.contains(id) {
+                if id == "this" || id == "super" {
                     return false;
                 }
             }
@@ -2962,22 +3562,34 @@ fn is_hoistable_field_init_expr(e: &Expr, disallowed_idents: &HashSet<String>) -
     true
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "class <cctor> hoister enforces initial_value precedence, field emission rank monotonicity, and subcursor extraction"
+)]
 fn hoist_cctor_static_field_inits(
-    em: &mut Emitter<'_>,
+    func_id: FuncId,
     class_name: &str,
     static_fields: &HashSet<String>,
+    const_init_fields: &HashSet<String>,
+    field_emit_rank: &HashMap<String, usize>,
+    non_own_prop_writes: &HashSet<String>,
     body: &mut Vec<SNode>,
-    hoisted: &mut HashMap<String, String>,
+    hoisted: &mut HashMap<String, HoistedFieldInit>,
+    cursor: Option<&mut FuncAnchorCursor>,
 ) {
+    use crate::anchor::PrefixLeafAction;
     let Some(SNode::Stmts(leaves)) = body.first_mut() else {
         return;
     };
-    let mut local_decls: HashSet<String> = HashSet::new();
-    let mut i = 0usize;
-    while i < leaves.len() {
-        match &leaves[i] {
+    let mut actions: Vec<PrefixLeafAction> = Vec::new();
+    let mut hoisted_candidates: Vec<(String, usize, Expr)> = Vec::new();
+    let mut seen_candidates: HashSet<String> = HashSet::new();
+    let mut max_hoisted_rank: Option<usize> = None;
+    let mut saw_non_invariant_hoist = false;
+    for leaf in leaves.iter() {
+        match leaf {
             Leaf::Raw(Stmt::Elided { .. }) => {
-                i += 1;
+                actions.push(PrefixLeafAction::Keep);
             }
             Leaf::Raw(Stmt::StoreProp {
                 object: Expr::Ident(owner),
@@ -2987,63 +3599,156 @@ fn hoist_cctor_static_field_inits(
                 ..
             }) if owner == class_name
                 && static_fields.contains(name)
+                && !const_init_fields.contains(name)
+                && !non_own_prop_writes.contains(name)
                 && !hoisted.contains_key(name)
-                && is_hoistable_field_init_expr(value, &local_decls) =>
+                && !seen_candidates.contains(name)
+                && is_hoistable_field_init_expr(value) =>
             {
-                let field_name = name.clone();
-                let val_clone = value.clone();
-                let rendered = em.estr(&val_clone);
-                hoisted.insert(field_name, rendered);
-                leaves.remove(i);
-            }
-            Leaf::Raw(Stmt::Declare { name, .. }) | Leaf::Decl { name, .. } => {
-                local_decls.insert(name.clone());
-                break;
+                let Some(&rank) = field_emit_rank.get(name) else {
+                    break;
+                };
+                let invariant = is_order_invariant_hoist_expr(value);
+                if !invariant || saw_non_invariant_hoist {
+                    if max_hoisted_rank.is_some_and(|m| rank <= m) {
+                        break;
+                    }
+                    saw_non_invariant_hoist = true;
+                }
+                max_hoisted_rank = Some(max_hoisted_rank.map_or(rank, |m| m.max(rank)));
+                seen_candidates.insert(name.clone());
+                let ord = hoisted_candidates.len();
+                hoisted_candidates.push((name.clone(), ord, value.clone()));
+                actions.push(PrefixLeafAction::ExtractStoreRhs);
             }
             _ => break,
         }
     }
-    if leaves.is_empty() {
-        body.remove(0);
+    let prefix_len = actions.len();
+    if !hoisted_candidates.is_empty() {
+        let mut extracted = cursor
+            .map(|cur| cur.filter_and_extract_prefix_leaves(&leaves[..prefix_len], &actions))
+            .unwrap_or_default()
+            .into_iter();
+        for (field_name, order, expr) in hoisted_candidates {
+            let (stmt_orig, sub_cur) = match extracted.next() {
+                Some((so, sc)) => (so, Some(sc)),
+                None => (None, None),
+            };
+            hoisted.insert(
+                field_name,
+                HoistedFieldInit {
+                    func_id,
+                    order,
+                    expr,
+                    stmt_orig,
+                    cursor: sub_cur,
+                },
+            );
+        }
+        let mut idx = 0usize;
+        leaves.retain(|_| {
+            let keep = idx >= prefix_len || actions[idx] == PrefixLeafAction::Keep;
+            idx += 1;
+            keep
+        });
+        if leaves.is_empty() {
+            body.remove(0);
+        }
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "global <cctor> hoister enforces initial_value precedence, forensic rank monotonicity, sequential hoist order, and subcursor extraction"
+)]
 fn hoist_global_field_inits(
-    em: &mut Emitter<'_>,
+    func_id: FuncId,
+    forensic: bool,
     global_fields: &HashSet<String>,
+    const_init_fields: &HashSet<String>,
+    field_emit_rank: &HashMap<String, usize>,
+    non_own_global_writes: &HashSet<String>,
     body: &mut Vec<SNode>,
-    hoisted: &mut HashMap<String, String>,
+    next_hoist_order: &mut usize,
+    forensic_rank_state: &mut (Option<usize>, bool),
+    hoisted: &mut HashMap<String, HoistedFieldInit>,
+    cursor: Option<&mut FuncAnchorCursor>,
 ) {
+    use crate::anchor::PrefixLeafAction;
     let Some(SNode::Stmts(leaves)) = body.first_mut() else {
         return;
     };
-    let mut local_decls: HashSet<String> = HashSet::new();
-    let mut i = 0usize;
-    while i < leaves.len() {
-        match &leaves[i] {
+    let mut actions: Vec<PrefixLeafAction> = Vec::new();
+    let mut hoisted_candidates: Vec<(String, usize, Expr)> = Vec::new();
+    let mut seen_candidates: HashSet<String> = HashSet::new();
+    let (max_hoisted_rank, saw_non_invariant_hoist) = forensic_rank_state;
+    for leaf in leaves.iter() {
+        match leaf {
             Leaf::Raw(Stmt::Elided { .. }) => {
-                i += 1;
+                actions.push(PrefixLeafAction::Keep);
             }
             Leaf::Raw(Stmt::GlobalStore { name, value, .. })
                 if global_fields.contains(name)
+                    && !const_init_fields.contains(name)
+                    && !non_own_global_writes.contains(name)
                     && !hoisted.contains_key(name)
-                    && is_hoistable_field_init_expr(value, &local_decls) =>
+                    && !seen_candidates.contains(name)
+                    && is_hoistable_field_init_expr(value) =>
             {
-                let field_name = name.clone();
-                let val_clone = value.clone();
-                let rendered = em.estr(&val_clone);
-                hoisted.insert(field_name, rendered);
-                leaves.remove(i);
-            }
-            Leaf::Raw(Stmt::Declare { name, .. }) | Leaf::Decl { name, .. } => {
-                local_decls.insert(name.clone());
-                break;
+                if forensic {
+                    let Some(&rank) = field_emit_rank.get(name) else {
+                        break;
+                    };
+                    let invariant = is_order_invariant_hoist_expr(value);
+                    if !invariant || *saw_non_invariant_hoist {
+                        if max_hoisted_rank.is_some_and(|m| rank <= m) {
+                            break;
+                        }
+                        *saw_non_invariant_hoist = true;
+                    }
+                    *max_hoisted_rank = Some(max_hoisted_rank.map_or(rank, |m| m.max(rank)));
+                }
+                seen_candidates.insert(name.clone());
+                let ord = *next_hoist_order;
+                *next_hoist_order += 1;
+                hoisted_candidates.push((name.clone(), ord, value.clone()));
+                actions.push(PrefixLeafAction::ExtractStoreRhs);
             }
             _ => break,
         }
     }
-    if leaves.is_empty() {
-        body.remove(0);
+    let prefix_len = actions.len();
+    if !hoisted_candidates.is_empty() {
+        let mut extracted = cursor
+            .map(|cur| cur.filter_and_extract_prefix_leaves(&leaves[..prefix_len], &actions))
+            .unwrap_or_default()
+            .into_iter();
+        for (field_name, order, expr) in hoisted_candidates {
+            let (stmt_orig, sub_cur) = match extracted.next() {
+                Some((so, sc)) => (so, Some(sc)),
+                None => (None, None),
+            };
+            hoisted.insert(
+                field_name,
+                HoistedFieldInit {
+                    func_id,
+                    order,
+                    expr,
+                    stmt_orig,
+                    cursor: sub_cur,
+                },
+            );
+        }
+        let mut idx = 0usize;
+        leaves.retain(|_| {
+            let keep = idx >= prefix_len || actions[idx] == PrefixLeafAction::Keep;
+            idx += 1;
+            keep
+        });
+        if leaves.is_empty() {
+            body.remove(0);
+        }
     }
 }
 
@@ -3051,32 +3756,43 @@ fn hoist_global_field_inits(
 /// assignments (appearing at the top of `<ctor>`, or immediately after
 /// `super(...)`) onto instance field declarations while keeping parameter-driven
 /// assignments (`this.x = x;`) inside `constructor(...)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "class <ctor> hoister enforces initial_value precedence, field emission rank monotonicity, and subcursor extraction"
+)]
 fn hoist_ctor_instance_field_inits(
-    em: &mut Emitter<'_>,
+    func_id: FuncId,
     params: &[String],
     instance_fields: &HashSet<String>,
+    const_init_fields: &HashSet<String>,
+    field_emit_rank: &HashMap<String, usize>,
+    non_own_prop_writes: &HashSet<String>,
     body: &mut Vec<SNode>,
-    hoisted: &mut HashMap<String, String>,
+    hoisted: &mut HashMap<String, HoistedFieldInit>,
+    cursor: Option<&mut FuncAnchorCursor>,
 ) {
+    use crate::anchor::PrefixLeafAction;
     let Some(SNode::Stmts(leaves)) = body.first_mut() else {
         return;
     };
     let disallowed: HashSet<String> = params.iter().cloned().collect();
-    let mut i = 0usize;
-    while i < leaves.len() {
-        match &leaves[i] {
+    let mut actions: Vec<PrefixLeafAction> = Vec::new();
+    let mut hoisted_candidates: Vec<(String, usize, Expr)> = Vec::new();
+    let mut seen_candidates: HashSet<String> = HashSet::new();
+    let mut max_hoisted_rank: Option<usize> = None;
+    let mut saw_non_invariant_hoist = false;
+    let mut saw_kept_non_elided = false;
+    for leaf in leaves.iter() {
+        match leaf {
             Leaf::Raw(Stmt::Elided { .. }) => {
-                i += 1;
+                actions.push(PrefixLeafAction::Keep);
             }
             Leaf::Raw(Stmt::Expr(Expr::Call {
                 kind: erek_ir::op::CallKind::Super,
                 ..
-            })) if i == 0
-                || leaves[..i]
-                    .iter()
-                    .all(|l| matches!(l, Leaf::Raw(Stmt::Elided { .. }))) =>
-            {
-                i += 1;
+            })) if !saw_kept_non_elided => {
+                saw_kept_non_elided = true;
+                actions.push(PrefixLeafAction::Keep);
             }
             Leaf::Raw(Stmt::StoreProp {
                 object: Expr::Ident(recv),
@@ -3086,20 +3802,62 @@ fn hoist_ctor_instance_field_inits(
                 ..
             }) if recv == "this"
                 && instance_fields.contains(name)
+                && !const_init_fields.contains(name)
+                && !non_own_prop_writes.contains(name)
                 && !hoisted.contains_key(name)
+                && !seen_candidates.contains(name)
                 && is_pure_literal_field_init(value, &disallowed) =>
             {
-                let field_name = name.clone();
-                let val_clone = value.clone();
-                let rendered = em.estr(&val_clone);
-                hoisted.insert(field_name, rendered);
-                leaves.remove(i);
+                let Some(&rank) = field_emit_rank.get(name) else {
+                    break;
+                };
+                let invariant = is_order_invariant_hoist_expr(value);
+                if !invariant || saw_non_invariant_hoist {
+                    if max_hoisted_rank.is_some_and(|m| rank <= m) {
+                        break;
+                    }
+                    saw_non_invariant_hoist = true;
+                }
+                max_hoisted_rank = Some(max_hoisted_rank.map_or(rank, |m| m.max(rank)));
+                seen_candidates.insert(name.clone());
+                let ord = hoisted_candidates.len();
+                hoisted_candidates.push((name.clone(), ord, value.clone()));
+                actions.push(PrefixLeafAction::ExtractStoreRhs);
             }
             _ => break,
         }
     }
-    if leaves.is_empty() {
-        body.remove(0);
+    let prefix_len = actions.len();
+    if !hoisted_candidates.is_empty() {
+        let mut extracted = cursor
+            .map(|cur| cur.filter_and_extract_prefix_leaves(&leaves[..prefix_len], &actions))
+            .unwrap_or_default()
+            .into_iter();
+        for (field_name, order, expr) in hoisted_candidates {
+            let (stmt_orig, sub_cur) = match extracted.next() {
+                Some((so, sc)) => (so, Some(sc)),
+                None => (None, None),
+            };
+            hoisted.insert(
+                field_name,
+                HoistedFieldInit {
+                    func_id,
+                    order,
+                    expr,
+                    stmt_orig,
+                    cursor: sub_cur,
+                },
+            );
+        }
+        let mut idx = 0usize;
+        leaves.retain(|_| {
+            let keep = idx >= prefix_len || actions[idx] == PrefixLeafAction::Keep;
+            idx += 1;
+            keep
+        });
+        if leaves.is_empty() {
+            body.remove(0);
+        }
     }
 }
 
@@ -3178,7 +3936,11 @@ impl<'m> Emitter<'m> {
     pub fn format_static_ty(&self, ty: &Ty) -> String {
         match self.static_names.as_deref() {
             Some(t) => t.format_ty(self.module, ty),
-            None => format_static_ty(self.module, ty),
+            None => crate::static_folds::format_static_ty_for_reg(
+                self.module,
+                self.index.map(|ix| &ix.static_lambdas),
+                ty,
+            ),
         }
     }
 
@@ -3187,8 +3949,50 @@ impl<'m> Emitter<'m> {
     pub fn format_static_class_ty(&self, class_id: ClassId) -> String {
         match self.static_names.as_deref() {
             Some(t) => t.format_class_ty(self.module, class_id),
-            None => format_static_class_ty(self.module, class_id),
+            None => crate::static_folds::format_static_class_ty_for_reg(
+                self.module,
+                self.index.map(|ix| &ix.static_lambdas),
+                class_id,
+            ),
         }
+    }
+
+    fn emit_hoisted_static_init_expr(
+        &mut self,
+        init: &mut HoistedFieldInit,
+        decl_start: usize,
+        out: &mut String,
+    ) {
+        let prev_dialect = std::mem::replace(&mut self.current_dialect, Dialect::StaticArkTS);
+        let pushed_cursor = if let Some(cur) = init.cursor.take() {
+            self.anchor_cursors.push(cur);
+            true
+        } else {
+            false
+        };
+        let inserted_func = self.emitting_funcs.insert(init.func_id);
+        self.expr(&init.expr, 0, out);
+        out.push_str(";\n");
+        if let Some(orig) = init.stmt_orig {
+            self.record_anchor_in_buf(
+                out,
+                decl_start,
+                out.len(),
+                AnchorTarget::Instruction {
+                    func: init.func_id,
+                    inst: orig.inst,
+                },
+                AnchorPrecision::Folded,
+                true,
+            );
+        }
+        if inserted_func {
+            self.emitting_funcs.remove(&init.func_id);
+        }
+        if pushed_cursor {
+            self.anchor_cursors.pop();
+        }
+        self.current_dialect = prev_dialect;
     }
 
     #[inline]
@@ -3204,7 +4008,11 @@ impl<'m> Emitter<'m> {
     /// structured ArkTS 1.2 statement body at `indent` (2 spaces per level)
     /// into `out` (`#68` §3.3).
     pub fn emit_static_method_body(&mut self, func_id: FuncId, indent: usize, out: &mut String) {
-        let strip_ret = is_void_static_func(self.module, func_id);
+        let strip_ret = is_void_static_func(
+            self.module,
+            self.index.map(|ix| &ix.static_lambdas),
+            func_id,
+        );
         let (rf, mut body, cursor) = self.take_func_nodes_and_cursor(func_id, false);
         self.pending_ext_cursor = None;
         if strip_ret {
@@ -3263,9 +4071,15 @@ impl<'m> Emitter<'m> {
             self.anchor_cursors.pop();
         }
 
-        if !is_void_static_func(self.module, func_id)
-            && !is_static_async_func(self.module, func_id)
-            && !snode_seq_syntactically_terminates(body)
+        if !is_void_static_func(
+            self.module,
+            self.index.map(|ix| &ix.static_lambdas),
+            func_id,
+        ) && !is_static_async_func_with_reg(
+            self.module,
+            self.index.map(|ix| &ix.static_lambdas),
+            func_id,
+        ) && !snode_seq_syntactically_terminates(body)
         {
             out.push_str(&format!("{pad}throw new Error(\"unreachable\");\n"));
         }
@@ -3277,6 +4091,35 @@ impl<'m> Emitter<'m> {
         self.current_fn_has_fallback = prev_fb;
         self.current_kind = prev_kind;
         self.current_dialect = prev_dialect;
+    }
+
+    fn format_refined_func_param_arrow_ty(&self, func: FuncId, slot_idx: usize) -> Option<String> {
+        if self.opts.is_forensic() {
+            return None;
+        }
+        let refined = self
+            .index?
+            .static_lambdas
+            .refined_func_param_arrows
+            .get(&(func, slot_idx))?;
+        let parts: Vec<String> = refined
+            .concrete_param_tys
+            .iter()
+            .enumerate()
+            .map(|(j, opt_ty)| {
+                let mut ty_s = match opt_ty {
+                    Some(pty) => self.format_static_ty(pty),
+                    None => "Any".to_string(),
+                };
+                if j >= refined.min_arity {
+                    ty_s = crate::static_folds::strip_undefined_from_optional_param_ty(&ty_s);
+                    format!("p{j}?: {ty_s}")
+                } else {
+                    format!("p{j}: {ty_s}")
+                }
+            })
+            .collect();
+        Some(format!("({}) => Any", parts.join(", ")))
     }
 
     pub(crate) fn format_static_params_ret(&self, rf: &RecoveredFunc) -> EmittedParamsRet {
@@ -3299,12 +4142,26 @@ impl<'m> Emitter<'m> {
         let visible = &rf.params[start..];
         let fd_opt = self.module.func(rf.func);
         let sig_opt = fd_opt.and_then(|fd| fd.sig.as_ref());
-        let is_varargs = fd_opt.is_some_and(|fd| fd.modifiers.contains(Modifiers::VARARGS));
+        let is_varargs = fd_opt.is_some_and(|fd| {
+            crate::static_folds::is_static_varargs_func_with_reg(
+                self.module,
+                self.index.map(|ix| &ix.static_lambdas),
+                rf.func,
+                fd,
+            )
+        });
         let is_erased_arrow_carrier = is_arrow
             || self.index.is_some_and(|idx| {
                 fd_opt
                     .is_some_and(|fd| idx.static_lambdas.suppressed_classes.contains(&fd.class_id))
             });
+        let min_arity_opt = (!self.opts.is_forensic())
+            .then(|| {
+                self.index
+                    .and_then(|idx| idx.static_lambdas.body_min_formal_arity.get(&rf.func))
+                    .copied()
+            })
+            .flatten();
 
         let params = if rf.params.is_empty()
             && let Some(fd) = fd_opt
@@ -3351,30 +4208,42 @@ impl<'m> Emitter<'m> {
                             .map(|s| legal.mint(&s))
                             .unwrap_or_else(|| legal.mint(&format!("p{slot_idx}")))
                     };
-                    let add_undef = self.index.is_some_and(|idx| {
-                        idx.static_lambdas
-                            .optional_undef_params
-                            .contains(&(rf.func, slot_idx))
-                    });
-                    let add_null = self.index.is_some_and(|idx| {
-                        idx.static_lambdas
-                            .nullable_params
-                            .contains(&(rf.func, slot_idx))
-                    });
+                    let is_trailing_varargs = is_varargs && i + 1 == slice.len();
+                    let add_undef = !is_trailing_varargs
+                        && self.index.is_some_and(|idx| {
+                            idx.static_lambdas
+                                .optional_undef_params
+                                .contains(&(rf.func, slot_idx))
+                        });
+                    let add_null = !is_trailing_varargs
+                        && self.index.is_some_and(|idx| {
+                            idx.static_lambdas
+                                .nullable_params
+                                .contains(&(rf.func, slot_idx))
+                        });
+                    let base_ty_s = self
+                        .format_refined_func_param_arrow_ty(rf.func, slot_idx)
+                        .unwrap_or_else(|| self.format_static_ty(ty));
                     let ty_s = widen_static_ty_nullability(
-                        self.format_static_ty(ty),
+                        base_ty_s,
                         matches!(ty, Ty::Static(StaticTy::Reference(_))),
                         add_undef,
                         add_null,
                     );
-                    if is_varargs
-                        && i + 1 == slice.len()
-                        && (ty_s.starts_with("FixedArray<")
+                    if is_trailing_varargs
+                        && (crate::static_folds::is_static_varargs_trailing_ty(self.module, ty)
+                            || ty_s.starts_with("FixedArray<")
                             || ty_s.starts_with("Array<")
+                            || ty_s.starts_with("ReadonlyArray<")
                             || ty_s.ends_with("[]")
                             || (ty_s.starts_with('[') && ty_s.ends_with(']')))
                     {
                         format!("...{pname}: {ty_s}")
+                    } else if !is_trailing_varargs && min_arity_opt.is_some_and(|min_k| i >= min_k)
+                    {
+                        let clean_ty =
+                            crate::static_folds::strip_undefined_from_optional_param_ty(&ty_s);
+                        format!("{pname}?: {clean_ty}")
                     } else {
                         format!("{pname}: {ty_s}")
                     }
@@ -3393,38 +4262,53 @@ impl<'m> Emitter<'m> {
                             .and_then(|&vid| self.module.value(vid))
                             .map(|v| &v.ty)
                     });
-                    let add_undef = self.index.is_some_and(|idx| {
-                        idx.static_lambdas
-                            .optional_undef_params
-                            .contains(&(rf.func, slot_idx))
-                    });
-                    let add_null = self.index.is_some_and(|idx| {
-                        idx.static_lambdas
-                            .nullable_params
-                            .contains(&(rf.func, slot_idx))
-                    });
+                    let is_trailing_varargs = is_varargs && i + 1 == visible.len();
+                    let add_undef = !is_trailing_varargs
+                        && self.index.is_some_and(|idx| {
+                            idx.static_lambdas
+                                .optional_undef_params
+                                .contains(&(rf.func, slot_idx))
+                        });
+                    let add_null = !is_trailing_varargs
+                        && self.index.is_some_and(|idx| {
+                            idx.static_lambdas
+                                .nullable_params
+                                .contains(&(rf.func, slot_idx))
+                        });
                     let is_ref =
                         ty_opt.is_some_and(|t| matches!(t, Ty::Static(StaticTy::Reference(_))));
-                    let mut ty_s = match ty_opt {
-                        Some(ty) => widen_static_ty_nullability(
+                    let refined_arrow = self.format_refined_func_param_arrow_ty(rf.func, slot_idx);
+                    let had_refined = refined_arrow.is_some();
+                    let mut ty_s = match (refined_arrow, ty_opt) {
+                        (Some(r_ty), _) => {
+                            widen_static_ty_nullability(r_ty, true, add_undef, add_null)
+                        }
+                        (None, Some(ty)) => widen_static_ty_nullability(
                             self.format_static_ty(ty),
                             is_ref,
                             add_undef,
                             add_null,
                         ),
-                        None => "Object".to_string(),
+                        (None, None) => "Object".to_string(),
                     };
-                    if is_erased_arrow_carrier && is_object_root_type_str(&ty_s) {
+                    if !had_refined && is_erased_arrow_carrier && is_object_root_type_str(&ty_s) {
                         ty_s = "Any".to_string();
                     }
-                    if is_varargs
-                        && i + 1 == visible.len()
-                        && (ty_s.starts_with("FixedArray<")
+                    if is_trailing_varargs
+                        && (ty_opt.is_some_and(|t| {
+                            crate::static_folds::is_static_varargs_trailing_ty(self.module, t)
+                        }) || ty_s.starts_with("FixedArray<")
                             || ty_s.starts_with("Array<")
+                            || ty_s.starts_with("ReadonlyArray<")
                             || ty_s.ends_with("[]")
                             || (ty_s.starts_with('[') && ty_s.ends_with(']')))
                     {
                         format!("...{p}: {ty_s}")
+                    } else if !is_trailing_varargs && min_arity_opt.is_some_and(|min_k| i >= min_k)
+                    {
+                        let clean_ty =
+                            crate::static_folds::strip_undefined_from_optional_param_ty(&ty_s);
+                        format!("{p}?: {clean_ty}")
                     } else {
                         format!("{p}: {ty_s}")
                     }
@@ -3450,7 +4334,11 @@ impl<'m> Emitter<'m> {
         }
 
         let is_async = matches!(rf.kind, FunctionKind::Async | FunctionKind::AsyncArrow)
-            || is_static_async_func(self.module, rf.func);
+            || is_static_async_func_with_reg(
+                self.module,
+                self.index.map(|ix| &ix.static_lambdas),
+                rf.func,
+            );
         let ret_annotation = if force_void_ret {
             ": void".to_string()
         } else if is_async {
@@ -3511,6 +4399,7 @@ fn infer_unannotated_return_static_ty(
         return "void".to_string();
     };
     let mut tys: Vec<String> = Vec::new();
+    let mut seen_tys: HashSet<String> = HashSet::new();
     for &bid in &fd.blocks {
         let Some(bl) = module.block(bid) else {
             continue;
@@ -3524,7 +4413,7 @@ fn infer_unannotated_return_static_ty(
                     Some(t) => t.format_ty(module, &val.ty),
                     None => format_static_ty(module, &val.ty),
                 };
-                if s != "void" && !tys.contains(&s) {
+                if s != "void" && seen_tys.insert(s.clone()) {
                     tys.push(s);
                 }
             }
@@ -3535,57 +4424,151 @@ fn infer_unannotated_return_static_ty(
     } else if tys.len() == 1 {
         tys.into_iter().next().unwrap_or_else(|| "void".to_string())
     } else {
-        tys.join(" | ")
+        crate::static_folds::join_canonical_static_union(tys)
     }
 }
 
-/// Elide leading compiler-synthesized `this.<field> = undefined;` zero-init
-/// stores at the top of `<ctor>` when `<field>`'s declared type does not allow
-/// `undefined` OR when a later top-level statement in `<ctor>` overwrites
-/// `this.<field>`.
-fn strip_synthetic_ctor_undef_field_inits(
-    allows_undef: &HashMap<String, bool>,
-    body: &mut Vec<SNode>,
-) {
-    // Collect fields assigned `this.<field> = <non-undef>` anywhere at top level of `<ctor>`.
-    let mut later_assigned: HashSet<String> = HashSet::new();
-    for node in body.iter() {
-        if let SNode::Stmts(leaves) = node {
-            for leaf in leaves {
-                if let Leaf::Raw(Stmt::StoreProp {
-                    object: Expr::Ident(recv),
-                    name,
-                    value,
-                    own: false,
-                    ..
-                }) = leaf
-                    && recv == "this"
-                    && !matches!(value, Expr::Lit(Lit::Undefined))
-                {
-                    later_assigned.insert(name.clone());
-                }
+#[derive(Clone, Copy)]
+struct CtorFieldUndefPolicy {
+    allows_undef: bool,
+    has_header_default_undef: bool,
+}
+
+fn is_pure_ctor_numeric_arith_expr(root: &Expr) -> bool {
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Expr::Lit(Lit::Number(_) | Lit::Int64(_) | Lit::UInt64(_)) => {}
+            Expr::Unary {
+                op: erek_ir::op::UnOp::Minus | erek_ir::op::UnOp::BitNot,
+                operand,
+            } => stack.push(operand),
+            Expr::Binary { op, left, right }
+                if !matches!(
+                    op,
+                    erek_ir::op::BinOp::Div | erek_ir::op::BinOp::Mod | erek_ir::op::BinOp::Exp
+                ) =>
+            {
+                stack.push(right);
+                stack.push(left);
             }
+            _ => return false,
         }
     }
+    true
+}
 
+fn is_pure_ctor_string_concat_expr(root: &Expr) -> bool {
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Expr::Lit(Lit::String(_) | Lit::Utf16(_)) => {}
+            Expr::Binary {
+                op: erek_ir::op::BinOp::Add,
+                left,
+                right,
+            } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn is_pure_ctor_zero_init_rhs(root: &Expr, ctor_param_names: &HashSet<String>) -> bool {
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Expr::Lit(
+                Lit::Undefined
+                | Lit::Null
+                | Lit::Bool(_)
+                | Lit::Number(_)
+                | Lit::Int64(_)
+                | Lit::UInt64(_)
+                | Lit::String(_)
+                | Lit::Utf16(_)
+                | Lit::BigInt(_),
+            ) => {}
+            Expr::Ident(n) if n != "this" && n != "super" && ctor_param_names.contains(n) => {}
+            Expr::Unary {
+                op:
+                    erek_ir::op::UnOp::LogicalNot
+                    | erek_ir::op::UnOp::IsTrue
+                    | erek_ir::op::UnOp::IsFalse,
+                operand,
+            } => {
+                stack.push(operand);
+            }
+            Expr::Unary {
+                op: erek_ir::op::UnOp::Minus | erek_ir::op::UnOp::BitNot,
+                ..
+            } => {
+                if !is_pure_ctor_numeric_arith_expr(cur) {
+                    return false;
+                }
+            }
+            Expr::Binary { .. } => {
+                if !is_pure_ctor_numeric_arith_expr(cur) && !is_pure_ctor_string_concat_expr(cur) {
+                    return false;
+                }
+            }
+            Expr::Compare {
+                op: erek_ir::op::CmpOp::StrictEq | erek_ir::op::CmpOp::StrictNotEq,
+                left,
+                right,
+            } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            Expr::Compare { op, left, right }
+                if !matches!(op, erek_ir::op::CmpOp::In | erek_ir::op::CmpOp::InstanceOf)
+                    && is_pure_ctor_numeric_arith_expr(left)
+                    && is_pure_ctor_numeric_arith_expr(right) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Elide leading compiler-synthesized `this.<field> = undefined;` zero-init
+/// stores at the top of `<ctor>` while preserving explicit trailing
+/// `this.<field> = undefined;` resets after an earlier non-`undefined` store
+/// or any intervening observable side effect whenever `<field>` allows `undefined`.
+fn strip_synthetic_ctor_undef_field_inits(
+    undef_policies: &HashMap<String, CtorFieldUndefPolicy>,
+    non_own_prop_writes: &HashSet<String>,
+    ctor_param_names: &HashSet<String>,
+    body: &mut Vec<SNode>,
+    cursor: Option<&mut FuncAnchorCursor>,
+) {
     let Some(SNode::Stmts(leaves)) = body.first_mut() else {
         return;
     };
-    let mut i = 0usize;
-    while i < leaves.len() {
-        match &leaves[i] {
+
+    let mut pure_prefix_end = 0usize;
+    let mut last_pure_non_undef_idx: HashMap<String, usize> = HashMap::new();
+    let mut saw_super_in_scan = false;
+    let mut saw_non_undef_in_scan = false;
+    for (idx, leaf) in leaves.iter().enumerate() {
+        match leaf {
             Leaf::Raw(Stmt::Elided { .. }) => {
-                i += 1;
+                pure_prefix_end = idx + 1;
             }
             Leaf::Raw(Stmt::Expr(Expr::Call {
                 kind: erek_ir::op::CallKind::Super,
+                args,
                 ..
-            })) if i == 0
-                || leaves[..i]
+            })) if !saw_super_in_scan
+                && !saw_non_undef_in_scan
+                && args
                     .iter()
-                    .all(|l| matches!(l, Leaf::Raw(Stmt::Elided { .. }))) =>
+                    .all(|a| is_pure_ctor_zero_init_rhs(a, ctor_param_names)) =>
             {
-                i += 1;
+                saw_super_in_scan = true;
+                pure_prefix_end = idx + 1;
             }
             Leaf::Raw(Stmt::StoreProp {
                 object: Expr::Ident(recv),
@@ -3593,27 +4576,127 @@ fn strip_synthetic_ctor_undef_field_inits(
                 value: Expr::Lit(Lit::Undefined),
                 own: false,
                 ..
-            }) if recv == "this" => {
-                let field_allows_undef = allows_undef.get(name).copied().unwrap_or(false);
-                if !field_allows_undef || later_assigned.contains(name) {
-                    leaves.remove(i);
-                } else {
-                    i += 1;
-                }
+            }) if recv == "this"
+                && undef_policies.contains_key(name)
+                && !non_own_prop_writes.contains(name) =>
+            {
+                pure_prefix_end = idx + 1;
             }
             Leaf::Raw(Stmt::StoreProp {
                 object: Expr::Ident(recv),
+                name,
+                value,
                 own: false,
                 ..
-            }) if recv == "this" => {
-                i += 1;
+            }) if recv == "this"
+                && undef_policies.contains_key(name)
+                && !non_own_prop_writes.contains(name)
+                && is_pure_ctor_zero_init_rhs(value, ctor_param_names) =>
+            {
+                saw_non_undef_in_scan = true;
+                last_pure_non_undef_idx.insert(name.clone(), idx);
+                pure_prefix_end = idx + 1;
             }
             _ => break,
         }
     }
-    if leaves.is_empty() {
-        body.remove(0);
+
+    let mut seen_non_undef_in_prefix: HashSet<String> = HashSet::new();
+    let mut keep_mask: Vec<bool> = Vec::with_capacity(pure_prefix_end);
+    let mut saw_kept_non_elided = false;
+    for (i, leaf) in leaves[..pure_prefix_end].iter().enumerate() {
+        match leaf {
+            Leaf::Raw(Stmt::Elided { .. }) => {
+                keep_mask.push(true);
+            }
+            Leaf::Raw(Stmt::Expr(Expr::Call {
+                kind: erek_ir::op::CallKind::Super,
+                args,
+                ..
+            })) if !saw_kept_non_elided
+                && args
+                    .iter()
+                    .all(|a| is_pure_ctor_zero_init_rhs(a, ctor_param_names)) =>
+            {
+                saw_kept_non_elided = true;
+                keep_mask.push(true);
+            }
+            Leaf::Raw(Stmt::StoreProp {
+                object: Expr::Ident(recv),
+                name,
+                value: Expr::Lit(Lit::Undefined),
+                own: false,
+                ..
+            }) if recv == "this" && !non_own_prop_writes.contains(name) => {
+                let Some(&policy) = undef_policies.get(name) else {
+                    break;
+                };
+                let assigned_later = last_pure_non_undef_idx
+                    .get(name)
+                    .is_some_and(|&last_i| last_i > i);
+                let should_strip = if seen_non_undef_in_prefix.contains(name) {
+                    !policy.allows_undef
+                } else {
+                    !policy.allows_undef || policy.has_header_default_undef || assigned_later
+                };
+                let keep = !should_strip;
+                if keep {
+                    saw_kept_non_elided = true;
+                }
+                keep_mask.push(keep);
+            }
+            Leaf::Raw(Stmt::StoreProp {
+                object: Expr::Ident(recv),
+                name,
+                value,
+                own: false,
+                ..
+            }) if recv == "this"
+                && undef_policies.contains_key(name)
+                && !non_own_prop_writes.contains(name)
+                && is_pure_ctor_zero_init_rhs(value, ctor_param_names) =>
+            {
+                seen_non_undef_in_prefix.insert(name.clone());
+                saw_kept_non_elided = true;
+                keep_mask.push(true);
+            }
+            _ => break,
+        }
     }
+    let prefix_len = keep_mask.len();
+    if keep_mask.iter().any(|&k| !k) {
+        if let Some(cur) = cursor {
+            cur.filter_prefix_leaves(&leaves[..prefix_len], &keep_mask);
+        }
+        let mut idx = 0usize;
+        leaves.retain(|_| {
+            let keep = idx >= prefix_len || keep_mask[idx];
+            idx += 1;
+            keep
+        });
+        if leaves.is_empty() {
+            body.remove(0);
+        }
+    }
+}
+
+fn format_declared_or_forensic_class_name(
+    em: &Emitter<'_>,
+    cid: ClassId,
+    forensic: bool,
+) -> String {
+    if forensic
+        && is_static_partial_class(em.module, cid)
+        && let Some(cls) = em.module.class(cid)
+    {
+        let raw = sym_str(em.module, cls.name);
+        let simple = raw.rsplit(['/', '.']).next().unwrap_or(&raw);
+        let clean = sanitize(simple);
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+    em.format_static_heritage_class_ty(cid)
 }
 
 fn widen_static_ty_nullability(
@@ -3625,18 +4708,17 @@ fn widen_static_ty_nullability(
     if !is_reference || base == "Any" || base == "void" || base == "never" {
         return base;
     }
-    let mut out = if (add_undef || add_null) && base.contains(" => ") {
-        format!("({base})")
-    } else {
-        base
-    };
-    if add_null && !out.split(" | ").any(|m| m.trim() == "null") {
-        out.push_str(" | null");
+    if !add_undef && !add_null && !base.contains(" | ") {
+        return base;
     }
-    if add_undef && !out.split(" | ").any(|m| m.trim() == "undefined") {
-        out.push_str(" | undefined");
+    let mut arms = vec![base];
+    if add_null {
+        arms.push("null".to_string());
     }
-    out
+    if add_undef {
+        arms.push("undefined".to_string());
+    }
+    crate::static_folds::join_canonical_static_union(arms)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -3770,21 +4852,7 @@ impl InferredLocalTy {
         if let Some(sc) = self.scalar {
             parts.push(sc.as_arkts_str().to_string());
         }
-        for r in &self.refs {
-            let wrapped = if (self.refs.len() > 1
-                || self.scalar.is_some()
-                || self.has_null
-                || self.has_undef)
-                && r.contains(" => ")
-            {
-                format!("({r})")
-            } else {
-                r.clone()
-            };
-            if !parts.contains(&wrapped) {
-                parts.push(wrapped);
-            }
-        }
+        parts.extend(self.refs.iter().cloned());
         if self.has_null {
             parts.push("null".to_string());
         }
@@ -3794,37 +4862,13 @@ impl InferredLocalTy {
         if parts.is_empty() {
             "Any".to_string()
         } else {
-            parts.join(" | ")
+            crate::static_folds::join_canonical_static_union(parts)
         }
     }
 }
 
 fn split_top_level_union_str(s: &str) -> Vec<&str> {
-    let bytes = s.as_bytes();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'<' | b'(' | b'[' => depth += 1,
-            b'>' if depth > 0 && (i == 0 || bytes[i - 1] != b'=') => depth -= 1,
-            b')' | b']' if depth > 0 => depth -= 1,
-            b' ' if depth == 0 && i + 3 <= bytes.len() && &s[i..i + 3] == " | " => {
-                out.push(s[start..i].trim());
-                i += 3;
-                start = i;
-                continue;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    let tail = s[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail);
-    }
-    out
+    crate::static_folds::split_top_level_union_arms(s)
 }
 
 fn merge_expr_into_inferred(
@@ -3953,11 +4997,11 @@ fn merge_expr_into_inferred(
                         extra_dims,
                         ..
                     } => {
-                        let mut t = elem_ty.clone();
-                        for _ in 0..=*extra_dims {
-                            t = format!("FixedArray<{t}>");
-                        }
-                        cur_dst.add_ref(t);
+                        cur_dst.add_ref(wrap_nested_generic_ty(
+                            "FixedArray",
+                            elem_ty,
+                            extra_dims.saturating_add(1),
+                        ));
                     }
                     Expr::Call {
                         callee, args, kind, ..
@@ -4264,9 +5308,9 @@ pub(crate) fn collect_static_hoisted_decls(
     let mut hoisted_set = escaped.clone();
     let mut order: Vec<String> = escaped.iter().cloned().collect();
     let mut seen_order: HashSet<String> = order.iter().cloned().collect();
-    let mut name_vids: HashMap<String, Vec<erek_ir::ValueId>> = HashMap::new();
+    let mut name_vids: BTreeMap<String, Vec<erek_ir::ValueId>> = BTreeMap::new();
     let mut vid_to_name: HashMap<erek_ir::ValueId, String> = HashMap::new();
-    let mut rhs_exprs: HashMap<String, Vec<&Expr>> = HashMap::new();
+    let mut rhs_exprs: BTreeMap<String, Vec<&Expr>> = BTreeMap::new();
 
     // Seed parameter types so `PhiAssign` / `Declare` from parameters resolves cleanly.
     let mut known_tys: HashMap<String, InferredLocalTy> = HashMap::new();
@@ -4406,6 +5450,11 @@ pub(crate) fn collect_static_hoisted_decls(
         )
         .collect();
 
+    let mov_roots = module
+        .func(func_id)
+        .map(|fd| crate::static_folds::precompute_func_mov_roots(module, fd))
+        .unwrap_or_default();
+
     for _ in 0..8 {
         let mut changed = false;
         for name in &all_local_names {
@@ -4419,7 +5468,8 @@ pub(crate) fn collect_static_hoisted_decls(
                         && let Op::Phi { entries } = &pinst.op
                     {
                         for entry in entries {
-                            let cv = crate::recover::chase_mov(module, entry.value);
+                            let cv =
+                                crate::static_folds::mov_root_of(&mov_roots, module, entry.value);
                             if cv == vid {
                                 continue;
                             }
@@ -4801,109 +5851,23 @@ fn snode_seq_syntactically_terminates(root: &[SNode]) -> bool {
     vals.pop().unwrap_or(false)
 }
 
-fn resolve_static_base_enum_members(
+fn lookup_static_base_enum_info<'a>(
     module: &Module,
+    static_names: Option<&'a StaticNameTable>,
     cid: ClassId,
-) -> Option<Vec<(FieldId, String, String)>> {
-    let cls = module.class(cid)?;
-    let is_base_enum = cls
-        .super_class
-        .and_then(|scid| module.class(scid))
-        .is_some_and(|scls| sym_str(module, scls.descriptor) == "Lstd/core/BaseEnum;");
-    if !is_base_enum {
-        return None;
+    owned_slot: &'a mut Option<crate::static_folds::StaticEnumInfo>,
+) -> Option<&'a crate::static_folds::StaticEnumInfo> {
+    if let Some(table) = static_names {
+        return table.base_enum_info(cid);
     }
-
-    let mut member_fields: Vec<(FieldId, String)> = Vec::new();
-    for (fi, fld) in cls.fields.iter().enumerate() {
-        if fld.is_external() || !fld.modifiers.contains(Modifiers::STATIC) {
-            continue;
-        }
-        let raw_name = sym_str(module, fld.name);
-        if raw_name.starts_with('_') {
-            continue;
-        }
-        if fld.ty == Ty::Static(StaticTy::Reference(cid)) {
-            member_fields.push((
-                FieldId::new(fi as u32),
-                sanitize_static_field_name(&raw_name),
-            ));
-        }
-    }
-    if member_fields.is_empty() {
-        return None;
-    }
-
-    let mut obj_inits: HashMap<erek_ir::ValueId, String> = HashMap::new();
-    let mut field_inits: HashMap<FieldId, String> = HashMap::new();
-    let cctor_fid = cls.methods.iter().copied().find(|&fid| {
-        module.func(fid).is_some_and(|fd| {
-            fd.role == FuncRole::ClassStaticInit || sym_str(module, fd.name) == "<cctor>"
-        })
-    });
-    if let Some(cfid) = cctor_fid
-        && let Some(cfd) = module.func(cfid)
-    {
-        let resolve_val_const = |v: erek_ir::ValueId| -> Option<String> {
-            let cv = crate::recover::chase_mov(module, v);
-            let val = module.value(cv)?;
-            match val.def {
-                erek_ir::ValueDef::Const(kcid) => crate::consts::render_const_static(module, kcid),
-                erek_ir::ValueDef::Inst(diid) => match &module.inst(diid)?.op {
-                    Op::LoadConst(kcid) => crate::consts::render_const_static(module, *kcid),
-                    _ => None,
-                },
-                _ => None,
-            }
-        };
-
-        for &bid in &cfd.blocks {
-            let Some(bl) = module.block(bid) else {
-                continue;
-            };
-            for &iid in &bl.insts {
-                let Some(inst) = module.inst(iid) else {
-                    continue;
-                };
-                match &inst.op {
-                    Op::CallStatic { callee, args } if args.len() >= 3 => {
-                        if let Some(mfd) = module.func(*callee)
-                            && mfd.class_id == cid
-                            && (mfd.kind == FunctionKind::Constructor
-                                || sym_str(module, mfd.name) == "<ctor>")
-                            && let Some(init_s) = resolve_val_const(args[2])
-                        {
-                            obj_inits.insert(crate::recover::chase_mov(module, args[0]), init_s);
-                        }
-                    }
-                    Op::StoreStaticField { class, field, val } if *class == cid => {
-                        let cv = crate::recover::chase_mov(module, *val);
-                        if let Some(init_s) = obj_inits.get(&cv) {
-                            field_inits.insert(*field, init_s.clone());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    Some(
-        member_fields
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (fid, mname))| {
-                let init_s = field_inits.remove(&fid).unwrap_or_else(|| idx.to_string());
-                (fid, mname, init_s)
-            })
-            .collect(),
-    )
+    *owned_slot = crate::static_folds::build_static_base_enum_info(module, cid);
+    owned_slot.as_ref()
 }
 
 fn format_single_static_enum_const(
     module: &Module,
     enum_name: &str,
-    members: &[(FieldId, String, String)],
+    info: &crate::static_folds::StaticEnumInfo,
     const_id: erek_ir::ConstId,
 ) -> Option<String> {
     let c = module.consts.get(const_id)?;
@@ -4929,11 +5893,13 @@ fn format_single_static_enum_const(
         }
         _ => return None,
     };
-    if let Some((_, mname, _)) = members.iter().find(|(_, _, init_s)| init_s == &cand_str) {
+    if let Some(&idx) = info.by_init_str.get(&cand_str)
+        && let Some((_, mname, _)) = info.members.get(idx)
+    {
         return Some(format!("{enum_name}.{mname}"));
     }
     if let Some(idx) = cand_int.and_then(|v| usize::try_from(v).ok())
-        && let Some((_, mname, _)) = members.get(idx)
+        && let Some((_, mname, _)) = info.members.get(idx)
     {
         return Some(format!("{enum_name}.{mname}"));
     }
@@ -4949,26 +5915,32 @@ fn format_expected_static_enum_const(
     let Ty::Static(StaticTy::Reference(rcid)) = expected_ty else {
         return None;
     };
-    if let Some(members) = resolve_static_base_enum_members(module, *rcid) {
+    let mut owned_info = None;
+    if let Some(info) = lookup_static_base_enum_info(module, static_names, *rcid, &mut owned_info) {
         let enum_name = match static_names {
             Some(t) => t.format_class_ty(module, *rcid),
             None => format_static_class_ty(module, *rcid),
         };
-        return format_single_static_enum_const(module, &enum_name, &members, const_id);
+        return format_single_static_enum_const(module, &enum_name, info, const_id);
     }
     let rcls = module.class(*rcid)?;
     let rdesc = sym_str(module, rcls.descriptor);
     if let Some(elem_desc) = rdesc.strip_prefix('[')
         && elem_desc.starts_with('L')
     {
-        let enum_cid = (0..module.classes.len())
-            .map(|i| ClassId::new(i as u32))
-            .find(|&cid| {
-                module
-                    .class(cid)
-                    .is_some_and(|c| sym_str(module, c.descriptor) == elem_desc)
-            })?;
-        let members = resolve_static_base_enum_members(module, enum_cid)?;
+        let enum_cid = match static_names {
+            Some(t) => t.desc_to_cid().get(elem_desc).copied(),
+            None => (0..module.classes.len())
+                .filter_map(|i| u32::try_from(i).ok().map(ClassId::new))
+                .find(|&cid| {
+                    module
+                        .class(cid)
+                        .is_some_and(|c| sym_str(module, c.descriptor) == elem_desc)
+                }),
+        }?;
+        let mut owned_elem_info = None;
+        let info =
+            lookup_static_base_enum_info(module, static_names, enum_cid, &mut owned_elem_info)?;
         let enum_name = match static_names {
             Some(t) => t.format_class_ty(module, enum_cid),
             None => format_static_class_ty(module, enum_cid),
@@ -4978,7 +5950,7 @@ fn format_expected_static_enum_const(
             | erek_ir::ConstView::TypedArrayLiteral { items, .. } => {
                 let mut parts = Vec::with_capacity(items.len());
                 for &ecid in items {
-                    let s = format_single_static_enum_const(module, &enum_name, &members, ecid)
+                    let s = format_single_static_enum_const(module, &enum_name, info, ecid)
                         .or_else(|| crate::consts::render_const_static_child(module, ecid))?;
                     parts.push(s);
                 }
@@ -4992,18 +5964,25 @@ fn format_expected_static_enum_const(
 
 fn try_emit_static_base_enum(
     module: &Module,
+    static_names: Option<&StaticNameTable>,
     cid: ClassId,
     _cls: &ClassData,
     class_name: &str,
     export_kw: &str,
     out: &mut String,
 ) -> bool {
-    let Some(members) = resolve_static_base_enum_members(module, cid) else {
+    let mut owned_info = None;
+    let Some(info) = lookup_static_base_enum_info(module, static_names, cid, &mut owned_info)
+    else {
         return false;
     };
     out.push_str(&format!("{export_kw}enum {class_name} {{\n"));
-    for (idx, (_, mname, init_s)) in members.iter().enumerate() {
-        let comma = if idx + 1 < members.len() { "," } else { "" };
+    for (idx, (_, mname, init_s)) in info.members.iter().enumerate() {
+        let comma = if idx + 1 < info.members.len() {
+            ","
+        } else {
+            ""
+        };
         out.push_str(&format!("  {mname} = {init_s}{comma}\n"));
     }
     out.push_str("}\n");
@@ -5079,5 +6058,92 @@ mod tests {
             use_x(),
         ];
         assert!(is_definitely_assigned_before_read(&both_arms_assign, "x"));
+    }
+
+    #[test]
+    fn cctor_field_hoist_enforces_declaration_rank_order_for_effectful_initializers() {
+        // Class declares `[b, a]` (`rank[b] = 0, rank[a] = 1`), while `<cctor>` executes
+        // `C.a = f(); C.b = g();`. `a` (`rank = 1`) hoists, and `b` (`rank = 0 <= 1`) MUST NOT
+        // hoist ahead of `a = f()`, remaining in `<cctor>` (`static { C.b = g(); }`)!
+        let static_fields = HashSet::from(["a".to_string(), "b".to_string()]);
+        let const_init_fields = HashSet::new();
+        let field_emit_rank = HashMap::from([("b".to_string(), 0usize), ("a".to_string(), 1usize)]);
+        let non_own = HashSet::new();
+        let mut body = vec![SNode::Stmts(vec![
+            Leaf::Raw(Stmt::StoreProp {
+                object: Expr::Ident("C".to_string()),
+                name: "a".to_string(),
+                dot_legal: true,
+                value: Expr::Call {
+                    callee: Box::new(Expr::Ident("f".to_string())),
+                    this: None,
+                    args: Vec::new(),
+                    kind: erek_ir::op::CallKind::Direct,
+                },
+                own: false,
+            }),
+            Leaf::Raw(Stmt::StoreProp {
+                object: Expr::Ident("C".to_string()),
+                name: "b".to_string(),
+                dot_legal: true,
+                value: Expr::Call {
+                    callee: Box::new(Expr::Ident("g".to_string())),
+                    this: None,
+                    args: Vec::new(),
+                    kind: erek_ir::op::CallKind::Direct,
+                },
+                own: false,
+            }),
+        ])];
+        let mut hoisted = HashMap::new();
+        hoist_cctor_static_field_inits(
+            FuncId::new(0),
+            "C",
+            &static_fields,
+            &const_init_fields,
+            &field_emit_rank,
+            &non_own,
+            &mut body,
+            &mut hoisted,
+            None,
+        );
+        assert!(hoisted.contains_key("a"));
+        assert!(
+            !hoisted.contains_key("b"),
+            "out-of-declaration-order effectful `C.b = g()` must stay in `static {{ ... }}`"
+        );
+        assert_eq!(body.len(), 1);
+
+        // Conversely, pure literal initializers `C.a = 1; C.b = 2;` are order-invariant and BOTH hoist.
+        let mut pure_body = vec![SNode::Stmts(vec![
+            Leaf::Raw(Stmt::StoreProp {
+                object: Expr::Ident("C".to_string()),
+                name: "a".to_string(),
+                dot_legal: true,
+                value: Expr::Lit(Lit::Int64(1)),
+                own: false,
+            }),
+            Leaf::Raw(Stmt::StoreProp {
+                object: Expr::Ident("C".to_string()),
+                name: "b".to_string(),
+                dot_legal: true,
+                value: Expr::Lit(Lit::Int64(2)),
+                own: false,
+            }),
+        ])];
+        let mut pure_hoisted = HashMap::new();
+        hoist_cctor_static_field_inits(
+            FuncId::new(0),
+            "C",
+            &static_fields,
+            &const_init_fields,
+            &field_emit_rank,
+            &non_own,
+            &mut pure_body,
+            &mut pure_hoisted,
+            None,
+        );
+        assert!(pure_hoisted.contains_key("a") && pure_hoisted.contains_key("b"));
+        assert!(pure_body.is_empty());
     }
 }

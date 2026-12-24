@@ -7,23 +7,55 @@
 
 use std::collections::{HashMap, HashSet};
 
+use erek_ir::id::ValueId;
 use erek_ir::op::{CmpOp, UnOp};
 
 use crate::expr::{Expr, Lit, LogicalOp, OptionalStep};
-use crate::folds::{expr_children, fold_snode_vecs_postorder, leaf_exprs};
+use crate::folds::{TryProvArena, expr_children, fold_snode_vecs_postorder, leaf_exprs};
 use crate::recover::Stmt;
 use crate::structure::{Leaf, SNode, negate};
+
+fn count_sc_ops(root: &Expr) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![root];
+    while let Some(e) = stack.pop() {
+        if matches!(
+            e,
+            Expr::Logical { .. } | Expr::Conditional { .. } | Expr::OptionalChain { .. }
+        ) {
+            count += 1;
+        }
+        stack.extend(expr_children(e));
+    }
+    count
+}
 
 /// Fold eligible 2-arm `SNode::If` + `Stmt::PhiDecl` diamonds bottom-up into
 /// [`Expr::Logical`], [`Expr::OptionalChain`], [`Expr::Conditional`], or
 /// boolean conditions.
 pub(crate) fn fold_short_circuit_and_optional(nodes: &mut Vec<SNode>) {
+    fold_short_circuit_and_optional_with_prov(nodes, None);
+}
+
+pub(crate) fn fold_short_circuit_and_optional_with_prov(
+    nodes: &mut Vec<SNode>,
+    mut try_prov: Option<&mut TryProvArena>,
+) {
+    if let Some(tp) = try_prov.as_deref_mut() {
+        tp.has_short_circuit_prov = true;
+    }
     let mut census = DiamondCensus::collect(nodes);
     if census.phi_decl_counts.is_empty() {
         return;
     }
     fold_snode_vecs_postorder(nodes, |seq| {
-        fold_diamonds_in_seq(seq, &mut census);
+        fold_diamonds_in_seq(
+            seq,
+            &mut census,
+            try_prov
+                .as_deref_mut()
+                .map(|tp| &mut tp.folded_phi_diamond_sc_delta),
+        );
     });
 }
 
@@ -370,20 +402,25 @@ fn try_reduce_phi_arm(arm: &[SNode], phi: &str, census: &DiamondCensus) -> Optio
     }
 }
 
-fn fold_diamonds_in_seq(seq: &mut Vec<SNode>, census: &mut DiamondCensus) {
+fn fold_diamonds_in_seq(
+    seq: &mut Vec<SNode>,
+    census: &mut DiamondCensus,
+    mut folded_phi_deltas: Option<&mut HashMap<ValueId, isize>>,
+) {
     if seq.len() < 2 {
         return;
     }
-    let mut i = 0usize;
-    while i + 1 < seq.len() {
-        let matched = match (&seq[i], &seq[i + 1]) {
+    let mut out: Vec<SNode> = Vec::with_capacity(seq.len());
+    let mut iter = std::mem::take(seq).into_iter().peekable();
+    while let Some(cur) = iter.next() {
+        let matched = match (&cur, iter.peek()) {
             (
                 SNode::If {
                     cond,
                     then,
                     otherwise,
                 },
-                SNode::Stmts(next_leaves),
+                Some(SNode::Stmts(next_leaves)),
             ) if !then.is_empty() && !otherwise.is_empty() && expr_is_fold_safe(cond) => {
                 match next_leaves.first() {
                     Some(Leaf::Raw(Stmt::PhiDecl {
@@ -393,8 +430,8 @@ fn fold_diamonds_in_seq(seq: &mut Vec<SNode>, census: &mut DiamondCensus) {
                         if let Some(then_val) = try_reduce_phi_arm(then, phi, census)
                             && let Some(else_val) = try_reduce_phi_arm(otherwise, phi, census)
                         {
-                            let folded = classify_phi_diamond(cond, &then_val, &else_val);
-                            Some((phi.clone(), *value_id, folded))
+                            let (folded, delta) = classify_phi_diamond(cond, &then_val, &else_val);
+                            Some((phi.clone(), *value_id, folded, delta))
                         } else {
                             None
                         }
@@ -405,39 +442,38 @@ fn fold_diamonds_in_seq(seq: &mut Vec<SNode>, census: &mut DiamondCensus) {
             _ => None,
         };
 
-        if let Some((phi_name, phi_vid, folded_expr)) = matched {
-            unrecord_if_node_in_census(&seq[i], census);
-            census.record_expr(&folded_expr, false);
-            if let SNode::Stmts(next_leaves) = &mut seq[i + 1]
-                && !next_leaves.is_empty()
-            {
-                next_leaves[0] = Leaf::Raw(Stmt::Declare {
-                    name: phi_name.clone(),
-                    mutable: false,
-                    value: folded_expr,
-                    value_id: phi_vid,
-                });
+        if let Some((phi_name, phi_vid, folded_expr, sc_delta)) = matched {
+            if let Some(deltas) = folded_phi_deltas.as_deref_mut() {
+                deltas.insert(phi_vid, sc_delta);
             }
+            unrecord_if_node_in_census(&cur, census);
+            census.record_expr(&folded_expr, false);
             census.phi_decl_counts.remove(&phi_name);
             census.non_const_writes.remove(&phi_name);
-            census.const_decl_counts.insert(phi_name, 1);
-            seq.remove(i);
-            if i > 0
-                && matches!(seq.get(i - 1), Some(SNode::Stmts(_)))
-                && matches!(seq.get(i), Some(SNode::Stmts(_)))
+            census.const_decl_counts.insert(phi_name.clone(), 1);
+            if let Some(mut next_node) = iter.next()
+                && let SNode::Stmts(next_leaves) = &mut next_node
             {
-                let mut removed = seq.remove(i);
-                if let (SNode::Stmts(tail_leaves), Some(SNode::Stmts(head_leaves))) =
-                    (&mut removed, seq.get_mut(i - 1))
-                {
-                    head_leaves.append(tail_leaves);
+                if !next_leaves.is_empty() {
+                    next_leaves[0] = Leaf::Raw(Stmt::Declare {
+                        name: phi_name,
+                        mutable: false,
+                        value: folded_expr,
+                        value_id: phi_vid,
+                    });
+                }
+                if let Some(SNode::Stmts(head_leaves)) = out.last_mut() {
+                    head_leaves.append(next_leaves);
+                } else {
+                    out.push(next_node);
                 }
             }
-            i = i.saturating_sub(1);
             continue;
         }
-        i += 1;
+
+        out.push(cur);
     }
+    *seq = out;
 }
 
 fn unrecord_expr_reads(root: &Expr, read_counts: &mut HashMap<String, usize>) {
@@ -736,7 +772,7 @@ fn match_nullish_diamond(
     raw_cond: &Expr,
     then_val: &Expr,
     else_val: &Expr,
-) -> Option<(Expr, Expr, Expr)> {
+) -> Option<(Expr, Expr, Expr, usize)> {
     let mut cond = peel_truthiness(raw_cond);
     let mut t_val = then_val;
     let mut f_val = else_val;
@@ -751,9 +787,9 @@ fn match_nullish_diamond(
 
     if let Some((x, is_eq)) = match_loose_nullish_cmp(cond) {
         return if is_eq {
-            Some((x.clone(), t_val.clone(), f_val.clone()))
+            Some((x.clone(), t_val.clone(), f_val.clone(), 0))
         } else {
-            Some((x.clone(), f_val.clone(), t_val.clone()))
+            Some((x.clone(), f_val.clone(), t_val.clone(), 0))
         };
     }
 
@@ -767,10 +803,10 @@ fn match_nullish_diamond(
     {
         match (op, eq1, eq2) {
             (LogicalOp::Or, true, true) => {
-                return Some((x1.clone(), t_val.clone(), f_val.clone()));
+                return Some((x1.clone(), t_val.clone(), f_val.clone(), 1));
             }
             (LogicalOp::And, false, false) => {
-                return Some((x1.clone(), f_val.clone(), t_val.clone()));
+                return Some((x1.clone(), f_val.clone(), t_val.clone(), 1));
             }
             _ => {}
         }
@@ -781,20 +817,32 @@ fn match_nullish_diamond(
             if let Some((fb2, non_null)) = match_inner_strict_half(f_val, x, !is_null)
                 && fb2.matches_expr(t_val)
             {
-                return Some((x.clone(), t_val.clone(), non_null.clone()));
+                let absorbed = 1 + match fb2 {
+                    FallbackMatch::Expr(_) => count_sc_ops(t_val),
+                    FallbackMatch::Bool(_) => 0,
+                };
+                return Some((x.clone(), t_val.clone(), non_null.clone(), absorbed));
             }
         } else if let Some((fb2, non_null)) = match_inner_strict_half(t_val, x, !is_null)
             && fb2.matches_expr(f_val)
         {
-            return Some((x.clone(), f_val.clone(), non_null.clone()));
+            let absorbed = 1 + match fb2 {
+                FallbackMatch::Expr(_) => count_sc_ops(f_val),
+                FallbackMatch::Bool(_) => 0,
+            };
+            return Some((x.clone(), f_val.clone(), non_null.clone(), absorbed));
         }
     }
 
     None
 }
 
-fn extract_optional_chain_from(base_atom: &Expr, expr: &Expr) -> Option<Vec<OptionalStep>> {
+fn extract_optional_chain_from(
+    base_atom: &Expr,
+    expr: &Expr,
+) -> Option<(Vec<OptionalStep>, usize)> {
     let mut rev_steps: Vec<OptionalStep> = Vec::new();
+    let mut absorbed_sc = 0usize;
     let mut cur = expr;
     loop {
         if cur == base_atom {
@@ -803,7 +851,7 @@ fn extract_optional_chain_from(base_atom: &Expr, expr: &Expr) -> Option<Vec<Opti
             }
             rev_steps.reverse();
             rev_steps[0].set_optional_true();
-            return Some(rev_steps);
+            return Some((rev_steps, absorbed_sc));
         }
         match cur {
             Expr::PropName {
@@ -851,6 +899,7 @@ fn extract_optional_chain_from(base_atom: &Expr, expr: &Expr) -> Option<Vec<Opti
                     name,
                     dot_legal,
                 } if object.as_ref() == t.as_ref() => {
+                    absorbed_sc += count_sc_ops(t);
                     rev_steps.push(OptionalStep::Call {
                         optional: false,
                         args: args.clone(),
@@ -865,6 +914,7 @@ fn extract_optional_chain_from(base_atom: &Expr, expr: &Expr) -> Option<Vec<Opti
                 Expr::PropIndex { object, index: k } | Expr::PropDyn { object, key: k }
                     if object.as_ref() == t.as_ref() =>
                 {
+                    absorbed_sc += count_sc_ops(t);
                     rev_steps.push(OptionalStep::Call {
                         optional: false,
                         args: args.clone(),
@@ -884,6 +934,7 @@ fn extract_optional_chain_from(base_atom: &Expr, expr: &Expr) -> Option<Vec<Opti
                 {
                     return None;
                 }
+                absorbed_sc += 1;
                 for st in steps.iter().rev() {
                     rev_steps.push(st.clone());
                 }
@@ -904,24 +955,38 @@ impl OptionalStep {
     }
 }
 
-fn classify_phi_diamond(raw_cond: &Expr, then_val: &Expr, else_val: &Expr) -> Expr {
-    if let Some((x, nullish_val, non_nullish_val)) =
+/// Classify a 2-arm phi diamond into its folded surface expression and net
+/// short-circuit/conditional operator delta.
+///
+/// The shallow operator-delta arithmetic itself is `O(1)` (`1 - absorbed_sc`,
+/// `0`, or `1`), without rescanning surviving pass-through child subtrees;
+/// `count_sc_ops` is traversed only on absorbed duplicate nullish fallbacks
+/// (`FallbackMatch::Expr`) or duplicated method-call receivers (`this: Some(t)`).
+fn classify_phi_diamond(raw_cond: &Expr, then_val: &Expr, else_val: &Expr) -> (Expr, isize) {
+    if let Some((x, nullish_val, non_nullish_val, absorbed_sc)) =
         match_nullish_diamond(raw_cond, then_val, else_val)
     {
         if non_nullish_val == x {
-            return Expr::Logical {
-                op: LogicalOp::Nullish,
-                left: Box::new(x),
-                right: Box::new(nullish_val),
-            };
+            return (
+                Expr::Logical {
+                    op: LogicalOp::Nullish,
+                    left: Box::new(x),
+                    right: Box::new(nullish_val),
+                },
+                1 - (absorbed_sc as isize),
+            );
         }
         if matches!(nullish_val, Expr::Lit(Lit::Undefined))
-            && let Some(steps) = extract_optional_chain_from(&x, &non_nullish_val)
+            && let Some((steps, chain_absorbed_sc)) =
+                extract_optional_chain_from(&x, &non_nullish_val)
         {
-            return Expr::OptionalChain {
-                base: Box::new(x),
-                steps,
-            };
+            return (
+                Expr::OptionalChain {
+                    base: Box::new(x),
+                    steps,
+                },
+                1 - ((absorbed_sc + chain_absorbed_sc) as isize),
+            );
         }
     }
 
@@ -932,12 +997,12 @@ fn classify_phi_diamond(raw_cond: &Expr, then_val: &Expr, else_val: &Expr) -> Ex
         if matches!(then_val, Expr::Lit(Lit::Bool(true)))
             && matches!(else_val, Expr::Lit(Lit::Bool(false)))
         {
-            return boolean_value_expr(raw_cond, false);
+            return (boolean_value_expr(raw_cond, false), 0);
         }
         if matches!(then_val, Expr::Lit(Lit::Bool(false)))
             && matches!(else_val, Expr::Lit(Lit::Bool(true)))
         {
-            return boolean_value_expr(raw_cond, true);
+            return (boolean_value_expr(raw_cond, true), 0);
         }
     }
 
@@ -955,56 +1020,302 @@ fn classify_phi_diamond(raw_cond: &Expr, then_val: &Expr, else_val: &Expr) -> Ex
         }
         if is_pure_atom(pos_cond) {
             if f_arm == pos_cond {
-                return Expr::Logical {
-                    op: LogicalOp::And,
-                    left: Box::new(pos_cond.clone()),
-                    right: Box::new(t_arm.clone()),
-                };
+                return (
+                    Expr::Logical {
+                        op: LogicalOp::And,
+                        left: Box::new(pos_cond.clone()),
+                        right: Box::new(t_arm.clone()),
+                    },
+                    1,
+                );
             }
             if t_arm == pos_cond {
-                return Expr::Logical {
-                    op: LogicalOp::Or,
-                    left: Box::new(pos_cond.clone()),
-                    right: Box::new(f_arm.clone()),
-                };
+                return (
+                    Expr::Logical {
+                        op: LogicalOp::Or,
+                        left: Box::new(pos_cond.clone()),
+                        right: Box::new(f_arm.clone()),
+                    },
+                    1,
+                );
             }
         }
     }
 
     if cond_is_bool {
         if matches!(else_val, Expr::Lit(Lit::Bool(false))) {
-            return Expr::Logical {
-                op: LogicalOp::And,
-                left: Box::new(boolean_value_expr(raw_cond, false)),
-                right: Box::new(then_val.clone()),
-            };
+            return (
+                Expr::Logical {
+                    op: LogicalOp::And,
+                    left: Box::new(boolean_value_expr(raw_cond, false)),
+                    right: Box::new(then_val.clone()),
+                },
+                1,
+            );
         }
         if matches!(then_val, Expr::Lit(Lit::Bool(true))) {
-            return Expr::Logical {
-                op: LogicalOp::Or,
-                left: Box::new(boolean_value_expr(raw_cond, false)),
-                right: Box::new(else_val.clone()),
-            };
+            return (
+                Expr::Logical {
+                    op: LogicalOp::Or,
+                    left: Box::new(boolean_value_expr(raw_cond, false)),
+                    right: Box::new(else_val.clone()),
+                },
+                1,
+            );
         }
         if matches!(then_val, Expr::Lit(Lit::Bool(false))) {
-            return Expr::Logical {
-                op: LogicalOp::And,
-                left: Box::new(boolean_value_expr(raw_cond, true)),
-                right: Box::new(else_val.clone()),
-            };
+            return (
+                Expr::Logical {
+                    op: LogicalOp::And,
+                    left: Box::new(boolean_value_expr(raw_cond, true)),
+                    right: Box::new(else_val.clone()),
+                },
+                1,
+            );
         }
         if matches!(else_val, Expr::Lit(Lit::Bool(true))) {
-            return Expr::Logical {
-                op: LogicalOp::Or,
-                left: Box::new(boolean_value_expr(raw_cond, true)),
-                right: Box::new(then_val.clone()),
-            };
+            return (
+                Expr::Logical {
+                    op: LogicalOp::Or,
+                    left: Box::new(boolean_value_expr(raw_cond, true)),
+                    right: Box::new(then_val.clone()),
+                },
+                1,
+            );
         }
     }
 
-    Expr::Conditional {
-        cond: Box::new(clean_condition_expr(raw_cond)),
-        then_expr: Box::new(then_val.clone()),
-        else_expr: Box::new(else_val.clone()),
+    (
+        Expr::Conditional {
+            cond: Box::new(clean_condition_expr(raw_cond)),
+            then_expr: Box::new(then_val.clone()),
+            else_expr: Box::new(else_val.clone()),
+        },
+        1,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erek_ir::op::CallKind;
+
+    fn assert_exact_sc_delta(cond: &Expr, then_val: &Expr, else_val: &Expr) -> Expr {
+        let pre = count_sc_ops(cond) + count_sc_ops(then_val) + count_sc_ops(else_val);
+        let (folded, delta) = classify_phi_diamond(cond, then_val, else_val);
+        let post = count_sc_ops(&folded);
+        assert_eq!(
+            delta,
+            (post as isize) - (pre as isize),
+            "shallow sc delta mismatch on cond={cond:?}, then={then_val:?}, else={else_val:?} -> folded={folded:?}"
+        );
+        folded
+    }
+
+    #[test]
+    fn shallow_phi_diamond_sc_delta_matches_exact_tree_count_across_all_branches() {
+        let x = Expr::Ident("x".to_string());
+        let y = Expr::Ident("y".to_string());
+        let z = Expr::Ident("z".to_string());
+        let sc_rhs = Expr::Logical {
+            op: LogicalOp::Or,
+            left: Box::new(y.clone()),
+            right: Box::new(z.clone()),
+        };
+
+        // 1. Loose nullish `x == null ? (y || z) : x` -> `x ?? (y || z)` (`delta == 1`).
+        let loose_cond = Expr::Compare {
+            op: CmpOp::Eq,
+            left: Box::new(x.clone()),
+            right: Box::new(Expr::Lit(Lit::Null)),
+        };
+        let _ = assert_exact_sc_delta(&loose_cond, &sc_rhs, &x);
+
+        // 2. Compound strict nullish `(x === null || x === undefined) ? (y || z) : x` (`delta == 0`).
+        let strict_null = Expr::Compare {
+            op: CmpOp::StrictEq,
+            left: Box::new(x.clone()),
+            right: Box::new(Expr::Lit(Lit::Null)),
+        };
+        let strict_undef = Expr::Compare {
+            op: CmpOp::StrictEq,
+            left: Box::new(x.clone()),
+            right: Box::new(Expr::Lit(Lit::Undefined)),
+        };
+        let compound_nullish = Expr::Logical {
+            op: LogicalOp::Or,
+            left: Box::new(strict_null.clone()),
+            right: Box::new(strict_undef.clone()),
+        };
+        let _ = assert_exact_sc_delta(&compound_nullish, &sc_rhs, &x);
+
+        // 3. Nested 2-stage strict nullish absorbing duplicate fallback `(y || z)` (`delta == -1`).
+        let inner_half = Expr::Conditional {
+            cond: Box::new(strict_undef.clone()),
+            then_expr: Box::new(sc_rhs.clone()),
+            else_expr: Box::new(x.clone()),
+        };
+        let _ = assert_exact_sc_delta(&strict_null, &sc_rhs, &inner_half);
+
+        // 4. Chained optional chain `x?.a?.b` + method call with duplicated `this: Some(t)` containing ternary arg.
+        let inner_opt = Expr::OptionalChain {
+            base: Box::new(Expr::PropName {
+                object: Box::new(x.clone()),
+                name: "a".to_string(),
+                dot_legal: true,
+            }),
+            steps: vec![OptionalStep::PropName {
+                optional: true,
+                name: "b".to_string(),
+                dot_legal: true,
+            }],
+        };
+        // Note: `inner_opt` has base `x.a`; test merging `OptionalChain { base: x, steps: [.a, ?.b] }` directly:
+        let direct_inner_opt = Expr::OptionalChain {
+            base: Box::new(x.clone()),
+            steps: vec![
+                OptionalStep::PropName {
+                    optional: true,
+                    name: "a".to_string(),
+                    dot_legal: true,
+                },
+                OptionalStep::PropName {
+                    optional: false,
+                    name: "b".to_string(),
+                    dot_legal: true,
+                },
+            ],
+        };
+        let _ = inner_opt;
+        let _ = assert_exact_sc_delta(&loose_cond, &Expr::Lit(Lit::Undefined), &direct_inner_opt);
+
+        let tern_arg = Expr::Conditional {
+            cond: Box::new(y.clone()),
+            then_expr: Box::new(Expr::Lit(Lit::Int64(1))),
+            else_expr: Box::new(Expr::Lit(Lit::Int64(2))),
+        };
+        let recv_with_sc = Expr::Call {
+            callee: Box::new(Expr::PropName {
+                object: Box::new(x.clone()),
+                name: "foo".to_string(),
+                dot_legal: true,
+            }),
+            this: Some(Box::new(x.clone())),
+            args: vec![tern_arg],
+            kind: CallKind::Direct,
+        };
+        let chained_method = Expr::Call {
+            callee: Box::new(Expr::PropName {
+                object: Box::new(recv_with_sc.clone()),
+                name: "bar".to_string(),
+                dot_legal: true,
+            }),
+            this: Some(Box::new(recv_with_sc)),
+            args: Vec::new(),
+            kind: CallKind::Direct,
+        };
+        let _ = assert_exact_sc_delta(&loose_cond, &Expr::Lit(Lit::Undefined), &chained_method);
+
+        // 5. Boolean identity, pure-atom `&&`/`||`, boolean-cond `&&`/`||`, and fallback ternary.
+        let cmp_cond = Expr::Compare {
+            op: CmpOp::Less,
+            left: Box::new(y.clone()),
+            right: Box::new(z.clone()),
+        };
+        let _ = assert_exact_sc_delta(
+            &cmp_cond,
+            &Expr::Lit(Lit::Bool(true)),
+            &Expr::Lit(Lit::Bool(false)),
+        );
+        let _ = assert_exact_sc_delta(
+            &cmp_cond,
+            &Expr::Lit(Lit::Bool(false)),
+            &Expr::Lit(Lit::Bool(true)),
+        );
+        let _ = assert_exact_sc_delta(&x, &sc_rhs, &x);
+        let _ = assert_exact_sc_delta(&x, &x, &sc_rhs);
+        let _ = assert_exact_sc_delta(&cmp_cond, &sc_rhs, &Expr::Lit(Lit::Bool(false)));
+        let _ = assert_exact_sc_delta(&cmp_cond, &Expr::Lit(Lit::Bool(true)), &sc_rhs);
+        let _ = assert_exact_sc_delta(&cmp_cond, &y, &z);
+
+        // 6. 512-deep nested phi-diamond sequence folds in linear time with exact per-phi deltas.
+        let depth = 512u32;
+        let join_bid = erek_ir::id::BlockId::new(0);
+        let mut leaf_expr = Expr::Ident("seed".to_string());
+        let mut seq: Vec<SNode> = Vec::new();
+        for k in 0..depth {
+            let pname = format!("p{k}");
+            let vid = ValueId::new(10_000 + k);
+            seq.push(SNode::If {
+                cond: Expr::Ident(format!("c{k}")),
+                then: vec![SNode::Stmts(vec![Leaf::Raw(Stmt::PhiAssign {
+                    target: pname.clone(),
+                    to: join_bid,
+                    value: leaf_expr,
+                    exceptional: false,
+                })])],
+                otherwise: vec![SNode::Stmts(vec![Leaf::Raw(Stmt::PhiAssign {
+                    target: pname.clone(),
+                    to: join_bid,
+                    value: Expr::Lit(Lit::Int64(i64::from(k))),
+                    exceptional: false,
+                })])],
+            });
+            seq.push(SNode::Stmts(vec![Leaf::Raw(Stmt::PhiDecl {
+                name: pname.clone(),
+                value_id: vid,
+            })]));
+            leaf_expr = Expr::Ident(pname);
+        }
+        let mut tp = TryProvArena::default();
+        fold_short_circuit_and_optional_with_prov(&mut seq, Some(&mut tp));
+        assert_eq!(tp.folded_phi_diamond_sc_delta.len(), depth as usize);
+        assert!(tp.folded_phi_diamond_sc_delta.values().all(|&d| d == 1));
+    }
+
+    #[test]
+    fn sequential_512_phi_diamonds_stream_fold_into_single_stmts_run() {
+        let count = 512u32;
+        let join_bid = erek_ir::id::BlockId::new(0);
+        let mut prev_expr = Expr::Ident("seed".to_string());
+        let mut seq: Vec<SNode> = Vec::with_capacity((count as usize) * 2);
+        for k in 0..count {
+            let pname = format!("seq_phi_{k}");
+            let vid = ValueId::new(20_000 + k);
+            seq.push(SNode::If {
+                cond: Expr::Ident(format!("cond_{k}")),
+                then: vec![SNode::Stmts(vec![Leaf::Raw(Stmt::PhiAssign {
+                    target: pname.clone(),
+                    to: join_bid,
+                    value: prev_expr,
+                    exceptional: false,
+                })])],
+                otherwise: vec![SNode::Stmts(vec![Leaf::Raw(Stmt::PhiAssign {
+                    target: pname.clone(),
+                    to: join_bid,
+                    value: Expr::Lit(Lit::Int64(i64::from(k))),
+                    exceptional: false,
+                })])],
+            });
+            seq.push(SNode::Stmts(vec![Leaf::Raw(Stmt::PhiDecl {
+                name: pname.clone(),
+                value_id: vid,
+            })]));
+            prev_expr = Expr::Ident(pname);
+        }
+        let mut tp = TryProvArena::default();
+        fold_short_circuit_and_optional_with_prov(&mut seq, Some(&mut tp));
+        assert_eq!(seq.len(), 1);
+        let SNode::Stmts(leaves) = &seq[0] else {
+            panic!("expected single merged SNode::Stmts, got {seq:?}");
+        };
+        assert_eq!(leaves.len(), count as usize);
+        assert!(
+            leaves
+                .iter()
+                .all(|l| matches!(l, Leaf::Raw(Stmt::Declare { mutable: false, .. })))
+        );
+        assert_eq!(tp.folded_phi_diamond_sc_delta.len(), count as usize);
+        assert!(tp.folded_phi_diamond_sc_delta.values().all(|&d| d == 1));
     }
 }
