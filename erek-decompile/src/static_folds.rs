@@ -8165,62 +8165,59 @@ pub(crate) fn build_bridge_target_slot_guards(
                     callee,
                     receiver,
                     args,
-                } if let Some(u_scalar) = is_primitive_unbox_call_virt(
-                    module,
-                    type_index,
-                    *callee,
-                    args,
-                    inst.result,
-                ) =>
-                {
-                    let chased = chase_identity_val(
-                        module,
-                        type_index,
-                        callable_anc,
-                        roots_opt,
-                        prim_this_ctx,
-                        *receiver,
-                    );
-                    if let Some(&j) = prim_param_slots
-                        .get(receiver)
-                        .or_else(|| prim_param_slots.get(&chased))
+                } => {
+                    if let Some(u_scalar) =
+                        is_primitive_unbox_call_virt(module, type_index, *callee, args, inst.result)
                     {
-                        guards[j].merge_unbox(type_index, u_scalar);
-                        if let Some(res) = inst.result {
-                            prim_param_slots.insert(res, j);
+                        let chased = chase_identity_val(
+                            module,
+                            type_index,
+                            callable_anc,
+                            roots_opt,
+                            prim_this_ctx,
+                            *receiver,
+                        );
+                        if let Some(&j) = prim_param_slots
+                            .get(receiver)
+                            .or_else(|| prim_param_slots.get(&chased))
+                        {
+                            guards[j].merge_unbox(type_index, u_scalar);
+                            if let Some(res) = inst.result {
+                                prim_param_slots.insert(res, j);
+                            }
+                            continue;
                         }
-                        continue;
+                        break;
                     }
-                    break;
                 }
-                Op::CallStatic { callee, args }
+                Op::CallStatic { callee, args } => {
                     if let Some((recv, u_scalar)) = is_primitive_unbox_call_static(
                         module,
                         type_index,
                         *callee,
                         args,
                         inst.result,
-                    ) =>
-                {
-                    let chased = chase_identity_val(
-                        module,
-                        type_index,
-                        callable_anc,
-                        roots_opt,
-                        prim_this_ctx,
-                        recv,
-                    );
-                    if let Some(&j) = prim_param_slots
-                        .get(&recv)
-                        .or_else(|| prim_param_slots.get(&chased))
-                    {
-                        guards[j].merge_unbox(type_index, u_scalar);
-                        if let Some(res) = inst.result {
-                            prim_param_slots.insert(res, j);
+                    ) {
+                        let chased = chase_identity_val(
+                            module,
+                            type_index,
+                            callable_anc,
+                            roots_opt,
+                            prim_this_ctx,
+                            recv,
+                        );
+                        if let Some(&j) = prim_param_slots
+                            .get(&recv)
+                            .or_else(|| prim_param_slots.get(&chased))
+                        {
+                            guards[j].merge_unbox(type_index, u_scalar);
+                            if let Some(res) = inst.result {
+                                prim_param_slots.insert(res, j);
+                            }
+                            continue;
                         }
-                        continue;
+                        break;
                     }
-                    break;
                 }
                 _ => {}
             }
