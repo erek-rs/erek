@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# bootstrap-cloud.sh — Idempotent cloud host setup, 32 GiB cgroup cap, Git identity guard & warmup.
+# bootstrap-cloud.sh — Idempotent cloud host setup, host-adaptive cgroup cap, Git identity guard & warmup.
 #
-# Prepares a fresh Linux/macOS cloud workspace (e.g., `refmon3`) for EREK with
+# Prepares a fresh Linux/macOS cloud workspace (e.g., `refmon3`, `hkdev`) for EREK with
 # zero C++, zero Ruby, and zero Docker dependency for the default workspace:
-#   1. Configures shared `erek.slice` (`MemoryHigh=28G`, `MemoryMax=32G`, `MemorySwapMax=0`)
-#      via `scripts/run-capped.sh` so EREK never starves co-located PVE/CI workloads,
+#   1. Configures shared `erek.slice` (`28G/32G` & `8T` on `<= 64 GiB` shared hosts;
+#      `112G/128G` & `32T` on `> 64 GiB` dedicated hosts, always `MemorySwapMax=0`)
+#      via `scripts/run-capped.sh` so EREK never spills to swap or starves co-located workloads,
 #      and ensures `~/.cargo/bin` toolchains (`stable` + MSRV `1.88.0`, `rustfmt`,
 #      `clippy`, `cargo-nextest`) plus pure-Rust host tools (`python3`, `zstd`, `jq`, `curl`).
 #   2. Locks repo-local Git `user.name` / `user.email` (when supplied or already
@@ -20,7 +21,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
 
-# Provision and enter the shared 32 GiB cgroup v2 slice (`erek.slice`) immediately.
+# Provision and enter the host-adaptive cgroup v2 slice (`erek.slice`) immediately.
 if [ "${GITHUB_ACTIONS:-}" != "true" ] && [ "${CI:-}" != "true" ] \
     && [ "$(uname -s)" = "Linux" ] && command -v systemd-run >/dev/null 2>&1 \
     && [ -r /proc/self/cgroup ] && ! grep -q '/erek\.slice/' /proc/self/cgroup; then

@@ -78,17 +78,17 @@ Never hand-edit `vendor/arkcompiler_runtime_core/`, `vendor/static_core/`, `vend
 
 ---
 
-## 5. Host Verification, 32 GiB Shared-Host Ceiling, CI Topology & Release Pipeline
+## 5. Host Verification, Host-Adaptive Memory Ceiling, CI Topology & Release Pipeline
 
-- **Hard 32 GiB Physical-RAM Ceiling on Shared PVE Hosts (`refmon3`)**: Shared hosts such as `refmon3` run co-located team services on shared physical RAM. Every `erek` build, test, Python, Git, or CLI command on Linux dev hosts **must** run inside the shared systemd user cgroup slice `erek.slice` (`MemoryHigh=28G`, `MemoryMax=32G`, `MemorySwapMax=0`, `CARGO_BUILD_JOBS=8`, `RUST_TEST_THREADS=8`, `RAYON_NUM_THREADS=8`). `./scripts/run-capped.sh`, `./scripts/test-local.sh`, and `./scripts/bootstrap-cloud.sh` wrap the entire `cargo` / `rustc` / linker process tree in `erek.slice`, whereas `.cargo/config.toml` (`target.*.runner = "./scripts/run-capped.sh"`) wraps executed test/CLI binaries only — **never** run bare `cargo build|test|clippy|doc` outside `./scripts/run-capped.sh` on `refmon3`.
+- **Host-Adaptive `erek.slice` Physical-RAM Ceiling (`refmon3` vs. `hkdev`)**: Every `erek` build, test, Python, Git, or CLI command on Linux dev hosts **must** run inside the shared systemd user cgroup slice `erek.slice` (`MemorySwapMax=0`). `./scripts/run-capped.sh` auto-sizes `erek.slice` and default concurrency from host physical RAM: shared `<= 64 GiB` PVE hosts (such as `refmon3`) enforce a strict `MemoryHigh=28G` / `MemoryMax=32G` ceiling with `8` default threads (`CARGO_BUILD_JOBS=8`, `RUST_TEST_THREADS=8`, `RAYON_NUM_THREADS=8`) to protect co-located services, whereas dedicated `> 64 GiB` high-memory hosts (such as `hkdev` / `dev-01` with `188 GiB` RAM and `64` vCPUs) scale automatically to `MemoryHigh=112G` / `MemoryMax=128G` with `32` default build/test/Rayon threads (`EREK_MEMORY_MAX` may tighten individual invocations). `./scripts/run-capped.sh`, `./scripts/test-local.sh`, and `./scripts/bootstrap-cloud.sh` wrap the entire `cargo` / `rustc` / linker process tree in `erek.slice`, whereas `.cargo/config.toml` (`target.*.runner = "./scripts/run-capped.sh"`) wraps executed test/CLI binaries only — **never** run bare `cargo build|test|clippy|doc` outside `./scripts/run-capped.sh` on Linux dev hosts.
 - **Zero Host Docker / C++ / Ruby Requirement**: Never invoke `docker` or `orbctl` on local or cloud dev hosts. Feature-free builds (`cargo test --workspace --no-default-features`) compile **zero C/C++ crates**; default workspace builds add only `erek-cli`'s optional default `mimalloc` feature. Public corpora and native Hermes / `static_core` CLIs hydrate directly over HTTPS `.tar.zst` via `./scripts/fetch-corpus.sh` against SHA-256 locks in `oracles.lock.toml`.
 - **Standard Cloud Bootstrap & Local Gate Runners**:
   ```sh
-  ./scripts/bootstrap-cloud.sh         # idempotent cloud host check + 32G erek.slice + pre-commit guard + corpus hydration + full L1 gate
+  ./scripts/bootstrap-cloud.sh         # idempotent cloud host check + adaptive erek.slice + pre-commit guard + corpus hydration + full L1 gate
   ./scripts/fetch-corpus.sh both       # hydrate 7,435 .abc + 128 .pa + 156 wild .hap fixtures over HTTPS (or `private` for modules.abc)
   ./scripts/fetch-corpus.sh hbc-all    # hydrate 7,706 .hbc/RN fixtures + Hermes v84/v89/v96/v98/v99 CLI over HTTPS
   ./scripts/fetch-corpus.sh static-all # hydrate 324 ArkTS 1.2 0.1.0.7 fixtures + 4 hybrid .hap + static_core CLI over HTTPS
-  ./scripts/run-capped.sh <cmd...>     # run any ad-hoc cargo/python/git/gh/CLI command inside shared 32 GiB erek.slice
+  ./scripts/run-capped.sh <cmd...>     # run any ad-hoc cargo/python/git/gh/CLI command inside adaptive erek.slice (32G/8T <=64G, 128G/32T >64G)
   ./scripts/test-local.sh quick        # fmt + clippy + fast unit tests (<5s incremental)
   ./scripts/test-local.sh full         # fmt + clippy + --no-default-features + rustdoc (-D warnings) + vendor-verify + workspace L1 tests (<15s)
   ./scripts/test-local.sh oracle       # optional C++17 differential oracle workspace (oracles/abc-cpp) + 7,435-fixture reader/writer check

@@ -4,9 +4,9 @@
 # Policy:
 #   - Local OrbStack / Docker is strictly prohibited on dev hosts; all
 #     container-backed (`es2abc` / `ark_js_vm`) and extended cross-OS/arch gates run in CI.
-#   - On shared Linux / PVE hosts (such as `refmon3`), every invocation self-wraps
-#     into `erek.slice` (`MemoryHigh=28G`, `MemoryMax=32G`, `MemorySwapMax=0`) via
-#     `scripts/run-capped.sh` so EREK never starves co-located CI runners.
+#   - On Linux dev hosts, every invocation self-wraps into host-adaptive `erek.slice`
+#     (`28G/32G` & `8T` on `<= 64 GiB` shared hosts like `refmon3`; `112G/128G` & `32T`
+#     on `> 64 GiB` dedicated hosts like `hkdev`, `MemorySwapMax=0`) via `scripts/run-capped.sh`.
 #
 # Usage:
 #   scripts/test-local.sh                 # L1: fast workspace unit + synthetic integration tests
@@ -23,7 +23,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
 
-# Enforce shared 32 GiB cgroup v2 ceiling (`erek.slice`) before spawning `cargo`/`rustc`.
+# Enforce host-adaptive cgroup v2 ceiling (`erek.slice`) before spawning `cargo`/`rustc`.
 if [ "${GITHUB_ACTIONS:-}" != "true" ] && [ "${CI:-}" != "true" ] \
     && [ "$(uname -s)" = "Linux" ] && command -v systemd-run >/dev/null 2>&1 \
     && [ -r /proc/self/cgroup ] && ! grep -q '/erek\.slice/' /proc/self/cgroup; then

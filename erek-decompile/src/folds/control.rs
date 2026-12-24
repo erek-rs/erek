@@ -1105,7 +1105,7 @@ fn nodes_reference_any_in_set(nodes: &[SNode], names: &BTreeSet<String>) -> bool
                     stack.push(then);
                 }
                 SNode::While { cond, body, .. } => {
-                    if cond.as_ref().is_some_and(&expr_hits) {
+                    if cond.as_ref().is_some_and(expr_hits) {
                         return true;
                     }
                     stack.push(body);

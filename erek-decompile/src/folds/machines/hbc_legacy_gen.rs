@@ -5015,7 +5015,7 @@ fn nodes_reference_any_name(nodes: &[SNode], names: &BTreeSet<String>) -> bool {
                     stack.push(then);
                 }
                 SNode::While { cond, body, .. } => {
-                    if cond.as_ref().is_some_and(&expr_hits) {
+                    if cond.as_ref().is_some_and(expr_hits) {
                         return true;
                     }
                     stack.push(body);
@@ -6309,7 +6309,7 @@ fn nodes_use_any_non_phi_decl(nodes: &[SNode], names: &[String]) -> bool {
                     stack.push(then);
                 }
                 SNode::While { cond, body, .. } => {
-                    if cond.as_ref().is_some_and(&expr_hits) {
+                    if cond.as_ref().is_some_and(expr_hits) {
                         return true;
                     }
                     stack.push(body);

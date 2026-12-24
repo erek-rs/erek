@@ -1482,7 +1482,7 @@ fn ys_match_return_arm_with_cleanup(
                     _ if idx + 1 == arm_nodes.len() => {
                         let owned_break: Vec<SNode> = bsig.iter().map(|sn| (*sn).clone()).collect();
                         let (ret_e, cleanup) = ys_split_trailing_return_with_cleanup(&owned_break)?;
-                        rv_id = Some(temp_value(&ret_e).filter(&in_phis)?);
+                        rv_id = Some(temp_value(&ret_e).filter(in_phis)?);
                         ret_cleanup = cleanup;
                         idx += 1;
                     }
@@ -1502,7 +1502,7 @@ fn ys_match_return_arm_with_cleanup(
                     rv_id = Some(t);
                 } else {
                     let (ret_e, cleanup) = ys_split_trailing_return_with_cleanup(&rem_owned)?;
-                    rv_id = Some(temp_value(&ret_e).filter(&in_phis)?);
+                    rv_id = Some(temp_value(&ret_e).filter(in_phis)?);
                     ret_cleanup = cleanup;
                 }
                 break;
@@ -2473,7 +2473,7 @@ fn ys_verify_throw_close_subtree(
             } if !matches!(kind, erek_ir::op::CallKind::New) => {
                 match (callee.as_ref(), this.as_deref()) {
                     (Expr::PropName { object, name, .. }, this_opt) if name == "return" => {
-                        matches_it(object) && this_opt.is_none_or(&matches_it) && args.is_empty()
+                        matches_it(object) && this_opt.is_none_or(matches_it) && args.is_empty()
                     }
                     (callee_e, Some(this_e)) => {
                         temp_name(callee_e).is_some_and(|f| ret_fns.contains(f))

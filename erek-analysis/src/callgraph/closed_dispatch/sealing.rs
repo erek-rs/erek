@@ -2164,7 +2164,7 @@ pub(super) fn seal_carriers_and_instances(
                                             | "setPrototypeOf",
                                         ) => (args0_open, args0_open),
                                         Some("__defineGetter__" | "__defineSetter__") => {
-                                            let open = this.is_none_or(&is_non_fresh_open_target);
+                                            let open = this.is_none_or(is_non_fresh_open_target);
                                             (open, open)
                                         }
                                         Some("set") => {
