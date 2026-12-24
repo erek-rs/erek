@@ -75,6 +75,7 @@ mod stmt;
 mod tests;
 
 use expr::fmt_loc;
+pub(crate) use expr::peel_truthiness;
 
 pub(crate) use orphans::{
     OrphanScopeTable, collect_module_orphans_with_inits, collect_root_init_decls,
@@ -2104,17 +2105,30 @@ fn finish_prepare(
     if func_dialect == erek_ir::Dialect::StaticArkTS {
         let (mut structured, emitted_blocks) = structure_func_with_order(module, &rf);
         let mut fstats = FoldStats::default();
+        let mut prov_tracker = provenance.as_deref().map(|prov| {
+            crate::static_folds::StaticProvTracker::capture(&structured.body, &emitted_blocks, prov)
+        });
         crate::static_folds::fold_static_func(
             module,
+            index,
             rf.func,
             &rf.params,
             &mut structured.body,
             &mut fstats,
+            prov_tracker.as_mut(),
         );
         folds::disambiguate_block_decls(&mut structured.body, &rf.params, rf.hidden_params, true);
         if let Some(prov) = provenance.as_mut() {
-            prov.static_coro_folded = crate::static_folds::is_static_async_func(module, rf.func);
+            prov.static_coro_folded = crate::static_folds::is_static_async_func_with_reg(
+                module,
+                index.map(|ix| &ix.static_lambdas),
+                rf.func,
+            );
             prov.set_linearized_order(emitted_blocks, &fstats);
+            if let Some(tracker) = prov_tracker {
+                prov.static_synced_queues =
+                    Some(tracker.finish(&structured.body, &prov.phi_targets));
+            }
         }
         return PreparedFunc {
             top_level,

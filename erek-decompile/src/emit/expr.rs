@@ -252,13 +252,14 @@ impl<'m> Emitter<'m> {
                     } else {
                         (1, "}".to_string())
                     };
-                let closure_key = (!captures.is_empty()
-                    && self.current_dialect == erek_ir::Dialect::StaticArkTS)
-                    .then(|| std::ptr::from_ref(e) as usize);
+                let is_static_closure = self.current_dialect == erek_ir::Dialect::StaticArkTS;
+                let closure_key = is_static_closure.then(|| std::ptr::from_ref(e) as usize);
+                let has_static_captures = is_static_closure && !captures.is_empty();
                 tasks.push(PrintTask::EnterInlineFunc {
                     func: body,
                     indent: inline_indent,
                     closure_key,
+                    has_static_captures,
                     style: InlineHeaderStyle {
                         open_paren: false,
                         drop_ret_ty: false,
@@ -716,11 +717,12 @@ impl<'m> Emitter<'m> {
                 extra_dims,
                 len,
             } => {
-                let mut target_ty = elem_ty.clone();
-                for _ in 0..*extra_dims {
-                    target_ty = format!("FixedArray<{target_ty}>");
-                }
-                out.push_str(&format!("new FixedArray<{target_ty}>("));
+                let target_ty = crate::static_folds::wrap_nested_generic_ty(
+                    "FixedArray",
+                    elem_ty,
+                    extra_dims.saturating_add(1),
+                );
+                out.push_str(&format!("new {target_ty}("));
                 tasks.push(PrintTask::Raw(")"));
                 tasks.push(PrintTask::Expr { expr: len, prec: 0 });
             }
@@ -794,6 +796,7 @@ impl<'m> Emitter<'m> {
                         func: *body,
                         indent: 1,
                         closure_key: None,
+                        has_static_captures: false,
                         style: InlineHeaderStyle {
                             open_paren: true,
                             drop_ret_ty: false,
@@ -831,6 +834,7 @@ impl<'m> Emitter<'m> {
                         func: *body,
                         indent: 1,
                         closure_key: None,
+                        has_static_captures: false,
                         style: InlineHeaderStyle {
                             open_paren: true,
                             drop_ret_ty: false,
@@ -882,6 +886,7 @@ impl<'m> Emitter<'m> {
                         func: *body,
                         indent: 1,
                         closure_key: None,
+                        has_static_captures: false,
                         style: InlineHeaderStyle {
                             open_paren: true,
                             drop_ret_ty: false,
@@ -931,6 +936,7 @@ impl<'m> Emitter<'m> {
             func: body,
             indent: 1,
             closure_key: None,
+            has_static_captures: false,
             style: InlineHeaderStyle {
                 open_paren: true,
                 drop_ret_ty: false,
@@ -1363,7 +1369,7 @@ pub(in crate::emit) fn format_private_ident(raw: &str) -> String {
     }
 }
 
-pub(in crate::emit) fn peel_truthiness(mut e: &Expr) -> &Expr {
+pub(crate) fn peel_truthiness(mut e: &Expr) -> &Expr {
     while let Expr::Unary {
         op: UnOp::IsTrue | UnOp::JumpNez,
         operand,

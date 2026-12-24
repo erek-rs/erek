@@ -1526,7 +1526,7 @@ fn round3_yield_star_polarity_in_loop_exit_and_async_gen_resolve() {
             vec![catch("e", vec![run(vec![elided("SetGeneratorState")])])],
         ),
     ];
-    dissolve_rethrow_trys(&mut nodes);
+    dissolve_rethrow_trys(&mut nodes, None);
     assert!(matches!(&nodes[0], SNode::Honest(_)), "{nodes:?}");
     assert!(matches!(&nodes[2], SNode::Try { .. }), "{nodes:?}");
 

@@ -239,7 +239,7 @@ impl<'m> Emitter<'m> {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "inline function entry threads func id, indent, style, inline pool, decorator plan, task stack, and output"
+        reason = "inline function entry threads func id, indent, style, inline pool, cursor override, decorator plan, task stack, and output"
     )]
     pub(in crate::emit) fn step_enter_inline_func<'b>(
         &mut self,
@@ -249,6 +249,10 @@ impl<'m> Emitter<'m> {
         inline_pool: &'b BTreeMap<FuncId, PreparedFunc>,
         subst_body: Option<&'b [SNode]>,
         subst_params: Option<&'b [String]>,
+        subst_cursor: Option<crate::anchor::FuncAnchorCursor>,
+        budget_exceeded_fallback: bool,
+        extra_hidden_params: usize,
+        prev_inline_instance: u32,
         inline_dec_plan: Option<&'b crate::decorators::ClassDecoratorPlan>,
         dec_scope: &mut stmt::TsDecoratorScope<'b>,
         tasks: &mut Vec<PrintTask<'b>>,
@@ -266,11 +270,22 @@ impl<'m> Emitter<'m> {
                 .entry("DefineFunc(cycle)")
                 .or_insert(0) += 1;
             self.current_fn_has_fallback = true;
-            let rf = crate::recover::recover_func(self.module, func);
+            let owned_rf;
+            let rf_ref = match inline_pool.get(&func) {
+                Some(p) => &p.rf,
+                None => {
+                    owned_rf = crate::recover::recover_func(self.module, func);
+                    &owned_rf
+                }
+            };
             let EmittedParamsRet {
                 params,
                 ret_annotation: mut ret,
-            } = self.params_ret(&rf);
+            } = if self.current_dialect == erek_ir::Dialect::StaticArkTS {
+                self.format_static_params_ret_ex(rf_ref, style.arrow, false)
+            } else {
+                self.params_ret(rf_ref)
+            };
             if style.drop_ret_ty {
                 ret.clear();
             }
@@ -302,9 +317,19 @@ impl<'m> Emitter<'m> {
             return;
         };
         self.stats.function_bodies += 1;
-        self.stats.structure =
-            merge_struct_stats(std::mem::take(&mut self.stats.structure), &p.struct_stats);
-        self.stats.folds = merge_fold_stats(std::mem::take(&mut self.stats.folds), &p.fold_stats);
+        if budget_exceeded_fallback {
+            *self
+                .stats
+                .fallback_comments
+                .entry("StaticClosureSubst(budget)")
+                .or_insert(0) += 1;
+            self.current_fn_has_fallback = true;
+        } else {
+            self.stats.structure =
+                merge_struct_stats(std::mem::take(&mut self.stats.structure), &p.struct_stats);
+            self.stats.folds =
+                merge_fold_stats(std::mem::take(&mut self.stats.folds), &p.fold_stats);
+        }
 
         let active_body: &'b [SNode] = subst_body.unwrap_or(&p.body);
         let active_params: &[String] = subst_params.unwrap_or(&p.rf.params);
@@ -313,16 +338,29 @@ impl<'m> Emitter<'m> {
             ret_annotation: mut ret,
         } = if self.current_dialect == erek_ir::Dialect::StaticArkTS {
             let mut rf_clone;
-            let rf_ref = if let Some(sp) = subst_params {
+            let need_extra_hidden = self.index.is_none() && extra_hidden_params > 0;
+            let rf_ref = if subst_params.is_some() || need_extra_hidden {
                 rf_clone = p.rf.clone();
-                rf_clone.params = sp.to_vec();
+                if let Some(sp) = subst_params {
+                    rf_clone.params = sp.to_vec();
+                }
+                if need_extra_hidden {
+                    rf_clone.hidden_params = rf_clone
+                        .hidden_params
+                        .saturating_add(extra_hidden_params)
+                        .min(rf_clone.params.len());
+                }
                 &rf_clone
             } else {
                 &p.rf
             };
             let force_void = style.arrow
                 && !matches!(rf_ref.kind, FunctionKind::Async | FunctionKind::AsyncArrow)
-                && !crate::static_folds::is_static_async_func(self.module, func)
+                && !crate::static_folds::is_static_async_func_with_reg(
+                    self.module,
+                    self.index.map(|ix| &ix.static_lambdas),
+                    func,
+                )
                 && super::static_arkts::is_static_arrow_declared_ret_erased_object(
                     self.module,
                     func,
@@ -397,11 +435,18 @@ impl<'m> Emitter<'m> {
                 out.push_str(&format!("{body_pad}let {d};\n"));
             }
         }
-        let extra_lex =
-            self.own_child_only_lex_decls(func, active_params, active_body, &ldecls, inline_pool);
-        for d in extra_lex {
-            if !suppressed_fn_lets.contains(&d) {
-                out.push_str(&format!("{body_pad}let {d};\n"));
+        if !budget_exceeded_fallback {
+            let extra_lex = self.own_child_only_lex_decls(
+                func,
+                active_params,
+                active_body,
+                &ldecls,
+                inline_pool,
+            );
+            for d in extra_lex {
+                if !suppressed_fn_lets.contains(&d) {
+                    out.push_str(&format!("{body_pad}let {d};\n"));
+                }
             }
         }
         if let Some((_, decls)) = static_hoisted_decls {
@@ -431,7 +476,12 @@ impl<'m> Emitter<'m> {
                 ));
             }
         }
-        let pop_cursor = if let Some(prov) = p.provenance.as_ref() {
+        let pop_cursor = if let Some(cur) = subst_cursor {
+            self.anchor_cursors.push(cur);
+            true
+        } else if subst_body.is_none()
+            && let Some(prov) = p.provenance.as_ref()
+        {
             self.anchor_cursors.push(prov.cursor());
             true
         } else {
@@ -444,6 +494,7 @@ impl<'m> Emitter<'m> {
             prev_dec_scope,
             closing: style.closing,
             pop_cursor,
+            prev_inline_instance,
         });
         tasks.push(PrintTask::Nodes {
             slice: active_body,
@@ -878,6 +929,7 @@ impl<'m> Emitter<'m> {
                 func: ctor,
                 indent: indent + 2,
                 closure_key: None,
+                has_static_captures: false,
                 style: InlineHeaderStyle {
                     open_paren: false,
                     drop_ret_ty: true,
@@ -987,6 +1039,7 @@ impl<'m> Emitter<'m> {
             func: f,
             indent: indent + 2,
             closure_key: None,
+            has_static_captures: false,
             style: InlineHeaderStyle {
                 open_paren: false,
                 drop_ret_ty: false,
@@ -1722,6 +1775,7 @@ impl<'m> Emitter<'m> {
                     func: *func,
                     indent: indent + 2,
                     closure_key: None,
+                    has_static_captures: false,
                     style: InlineHeaderStyle {
                         open_paren: false,
                         drop_ret_ty: false,
@@ -1774,6 +1828,7 @@ impl<'m> Emitter<'m> {
                         func: *init_fid,
                         indent: indent + 3,
                         closure_key: None,
+                        has_static_captures: false,
                         style: InlineHeaderStyle {
                             open_paren: false,
                             drop_ret_ty: true,
@@ -1862,6 +1917,7 @@ impl<'m> Emitter<'m> {
                     prev_dec_scope,
                     closing: format!("{pad}  }}\n"),
                     pop_cursor,
+                    prev_inline_instance: 0,
                 });
                 tasks.push(PrintTask::Nodes {
                     slice: active_body,

@@ -427,7 +427,7 @@ pub fn recover_func_with_index(
 }
 
 /// Internal Stage-A entrypoint sharing a precomputed [`crate::static_folds::StaticNameTable`]
-/// across all functions in a `Dialect::StaticArkTS` compilation unit (`W4-B1`, `W4-B2`).
+/// across all functions in a `Dialect::StaticArkTS` compilation unit.
 pub(crate) fn recover_func_ex_with_static_names(
     module: &Module,
     func: FuncId,
@@ -987,6 +987,17 @@ pub(super) fn collect_expr_reads(e: &Expr) -> HashSet<String> {
     reads
 }
 
+/// Per-function memoized `StaticArkTS` `undefined`-reachability and elidable
+/// `CheckCast` path-compression cache (`#146`).
+#[derive(Default)]
+pub(super) struct RecoverStaticValCache {
+    pub(super) may_be_undef: HashMap<ValueId, bool>,
+    pub(super) elided_lambda_cast_roots: HashMap<ValueId, ValueId>,
+    pub(super) promise_cb_lambda_cid: HashMap<ValueId, Option<erek_ir::ClassId>>,
+    pub(super) promise_recv_cast_roots: HashMap<ValueId, ValueId>,
+    pub(super) scratch_path: Vec<ValueId>,
+}
+
 pub(super) struct Recover<'m> {
     pub(super) module: &'m Module,
     pub(super) index: Option<&'m DecompileIndex>,
@@ -1002,8 +1013,13 @@ pub(super) struct Recover<'m> {
     pub(super) env_only_values: HashSet<ValueId>,
     /// Passthrough aliases (`DefineMethod` result → its `func` operand,
     /// `DefineGetterSetterByValue` result → its `obj` operand — vendor
-    /// `acc: inout:top` passthroughs, isa.yaml:1220/1229).
+    /// `acc: inout:top` passthroughs, isa.yaml:1220/1229, plus elided
+    /// `ThisFields` closure-carrier `this` aliases).
     pub(super) alias: HashMap<ValueId, ValueId>,
+    /// Elided `Mov` / identity `StaticCast` / safe-upcast `CheckCast` SSA
+    /// results aliasing `this` inside a `LambdaCaptureBinding::ThisFields`
+    /// closure body.
+    pub(super) this_param_aliases: HashSet<ValueId>,
     /// Minted temporary names per SSA value.
     pub(super) temp_names: HashMap<ValueId, String>,
     /// Legalized parameter names (`this` slot named `this`).
@@ -1039,7 +1055,7 @@ pub(super) struct Recover<'m> {
     pub(super) owned_descendant_globals: BTreeSet<String>,
     /// Fallback static closure-class registry when no [`DecompileIndex`] was supplied.
     pub(super) owned_static_lambdas: Option<crate::static_folds::StaticLambdaRegistry>,
-    /// Shared compilation-unit static identifier table (`W4-B1`, `W4-B2`).
+    /// Shared compilation-unit static identifier table.
     pub(super) static_names: Option<&'m crate::static_folds::StaticNameTable>,
     /// Fallback static identifier table built for standalone Stage-A calls with an active overlay.
     pub(super) owned_static_names: Option<crate::static_folds::StaticNameTable>,
@@ -1049,8 +1065,19 @@ pub(super) struct Recover<'m> {
     pub(super) paired_new_objects: HashMap<InstId, InstId>,
     /// Same-block `<ctor>` `CallStatic` instruction → `(new_obj_iid, obj_vid, class_id)` (`#68`).
     pub(super) paired_ctor_calls: HashMap<InstId, (InstId, ValueId, erek_ir::ClassId)>,
+    /// Paired `<ctor>` `CallStatic` instructions whose constructed receiver (or `Mov` alias tree)
+    /// has at least one live user outside the `<ctor>` call itself.
+    pub(super) paired_ctor_has_outside_users: HashSet<InstId>,
+    /// Pre-`<ctor>` `Op::Mov` alias `(mov_res, obj_vid)` pairs inside paired `NewObject..<ctor>` spans.
+    pub(super) paired_pre_ctor_mov_aliases: Vec<(ValueId, ValueId)>,
+    /// Single-pass path-compressed `Op::Mov` root table for `func` (`O(1)` per lookup).
+    pub(super) mov_roots: HashMap<ValueId, ValueId>,
+    /// Precomputed `SplitValueDom` dominated static cast & non-null proofs for `func` (`#146`).
+    pub(super) dom_casts: erek_ir::query::DominatedStaticCasts,
     /// Lazily-cached mutated local/lexical/global/module identifier names in `func` (`#68`).
     pub(super) mutated_ident_names: Option<HashSet<String>>,
+    /// Per-function memoized `StaticArkTS` `undefined`-reachability cache (`#146`).
+    pub(super) static_val_cache: std::cell::RefCell<RecoverStaticValCache>,
     /// Enclosing [`erek_ir::ClassId`] of `func`.
     pub(super) class_id: erek_ir::ClassId,
     /// Optional zero-mutation display symbolication overlay (`#148`).
@@ -1128,6 +1155,17 @@ impl<'m> Recover<'m> {
                     crate::static_folds::StaticGlobalGrouping::PerClass,
                 )
             });
+        let dom_casts = if is_static_dialect {
+            index
+                .map(|idx| &idx.static_lambdas)
+                .or(owned_static_lambdas.as_ref())
+                .map(|reg| {
+                    erek_ir::query::DominatedStaticCasts::analyze(module, &reg.type_index, func)
+                })
+                .unwrap_or_default()
+        } else {
+            erek_ir::query::DominatedStaticCasts::default()
+        };
         let mut r = Recover {
             hidden_params: 0,
             module,
@@ -1139,6 +1177,7 @@ impl<'m> Recover<'m> {
             inline: HashSet::new(),
             env_only_values: HashSet::new(),
             alias: HashMap::new(),
+            this_param_aliases: HashSet::new(),
             temp_names: HashMap::new(),
             param_names: Vec::new(),
             frame_slots: None,
@@ -1158,7 +1197,14 @@ impl<'m> Recover<'m> {
             local_method_refs: std::cell::OnceCell::new(),
             paired_new_objects: HashMap::new(),
             paired_ctor_calls: HashMap::new(),
+            paired_ctor_has_outside_users: HashSet::new(),
+            paired_pre_ctor_mov_aliases: Vec::new(),
+            mov_roots: module.func(func).map_or_else(HashMap::new, |fd| {
+                crate::static_folds::precompute_func_mov_roots(module, fd)
+            }),
+            dom_casts,
             mutated_ident_names: None,
+            static_val_cache: std::cell::RefCell::new(RecoverStaticValCache::default()),
             class_id,
             overlay: active_overlay,
             split_mode_override,
@@ -1188,15 +1234,85 @@ impl<'m> Recover<'m> {
             && inst.result.is_some_and(|r| self.has_live_users(r))
     }
 
+    pub(super) fn is_elided_redundant_static_null_check(
+        &self,
+        iid: InstId,
+        inst: &erek_ir::function::Inst,
+    ) -> bool {
+        if !self.is_static_dialect || inst.result.is_some() {
+            return false;
+        }
+        let Op::EtsNullCheck { val } = &inst.op else {
+            return false;
+        };
+        if !self.dom_casts.is_redundant_check(iid) {
+            return false;
+        }
+        let peeled = self.mov_root(*val);
+        // Preserve single-use `(x as T)!;` inline cast+nonnull expression statements.
+        if let Some(ValueDef::Inst(def_iid)) = self.module.value(peeled).map(|v| v.def)
+            && let Some(def_inst) = self.module.inst(def_iid)
+            && matches!(def_inst.op, Op::CheckCast { .. })
+            && def_inst.block == inst.block
+            && self.chains.users_of(peeled).len() <= 1
+            && self.chains.phi_users(peeled).is_empty()
+        {
+            return false;
+        }
+        let Some(reg) = self.static_lambdas() else {
+            return false;
+        };
+        let ty_forbids_ets_null = |cid: erek_ir::ClassId| -> bool {
+            !reg.type_index.is_object_root(cid)
+                && !crate::static_folds::ty_descriptor_allows_ets_null(
+                    &reg.type_index,
+                    &erek_ir::Ty::Static(erek_ir::StaticTy::Reference(cid)),
+                )
+        };
+        let val_statically_non_nullish = self.module.value(peeled).is_some_and(|vd| match &vd.ty {
+            erek_ir::Ty::Static(erek_ir::StaticTy::Reference(cid)) => ty_forbids_ets_null(*cid),
+            _ => false,
+        }) && !self.val_may_be_static_undefined(peeled);
+        if val_statically_non_nullish {
+            return true;
+        }
+        let entry_bid = self
+            .module
+            .func(self.func)
+            .and_then(|fd| fd.blocks.first().copied());
+        let has_prior_nullcheck_in = |bid: BlockId, stop_at: Option<InstId>| -> bool {
+            let Some(bl) = self.module.block(bid) else {
+                return false;
+            };
+            for &piid in &bl.insts {
+                if Some(piid) == stop_at {
+                    break;
+                }
+                if let Some(pinst) = self.module.inst(piid)
+                    && let Op::EtsNullCheck { val: pv } = &pinst.op
+                    && self.mov_root(*pv) == peeled
+                {
+                    return true;
+                }
+            }
+            false
+        };
+        has_prior_nullcheck_in(inst.block, Some(iid))
+            || entry_bid
+                .filter(|&eb| eb != inst.block)
+                .is_some_and(|eb| has_prior_nullcheck_in(eb, None))
+    }
+
     pub(super) fn live_plain_users_of(&self, v: ValueId) -> Vec<InstId> {
         self.chains
             .users_of(v)
             .iter()
             .copied()
             .filter(|&uid| {
-                self.module
-                    .inst(uid)
-                    .is_none_or(|uinst| !self.is_statically_elided(uinst))
+                self.module.inst(uid).is_none_or(|uinst| {
+                    !self.is_statically_elided(uinst)
+                        && !self.is_elided_redundant_static_null_check(uid, uinst)
+                })
             })
             .collect()
     }
@@ -1205,9 +1321,10 @@ impl<'m> Recover<'m> {
     pub(super) fn has_live_users(&self, v: ValueId) -> bool {
         !self.chains.phi_users(v).is_empty()
             || self.chains.users_of(v).iter().any(|&uid| {
-                self.module
-                    .inst(uid)
-                    .is_none_or(|uinst| !self.is_statically_elided(uinst))
+                self.module.inst(uid).is_none_or(|uinst| {
+                    !self.is_statically_elided(uinst)
+                        && !self.is_elided_redundant_static_null_check(uid, uinst)
+                })
             })
     }
 
@@ -1235,6 +1352,7 @@ impl<'m> Recover<'m> {
                                     .is_some_and(|reg| reg.is_suppressed_class(*class))
                         );
                         if self.is_statically_elided(i)
+                            || self.is_elided_redundant_static_null_check(iid, i)
                             || is_pure_lambda_alloc
                             || self.is_passthrough_define_method(i)
                         {
@@ -1866,6 +1984,7 @@ impl<'m> Recover<'m> {
                                     let owner = ops::static_call_owner_name_with_table(
                                         self.module,
                                         self.active_static_names(),
+                                        self.static_lambdas(),
                                         cfd.class_id,
                                         &owner_desc,
                                     );
@@ -1957,11 +2076,69 @@ impl<'m> Recover<'m> {
         }
     }
 
-    /// `acc: inout:top` passthroughs (see the `alias` field docs).
+    /// `acc: inout:top` passthroughs (see the `alias` field docs), paired
+    /// pre-`<ctor>` `Op::Mov` receiver aliases, and `ThisFields` closure-body
+    /// `this` aliases (`Op::Mov` / identity `StaticCast` / safe-upcast `CheckCast`).
     fn compute_aliases(&mut self) {
+        for &(mov_res, obj_vid) in &self.paired_pre_ctor_mov_aliases {
+            self.alias.insert(mov_res, obj_vid);
+        }
         let Some(f) = self.module.func(self.func) else {
             return;
         };
+        if self.is_static_dialect
+            && !f.modifiers.contains(erek_ir::Modifiers::STATIC)
+            && let Some(&this_param) = f.params.first()
+            && let Some(reg) = self.static_lambdas()
+            && reg.plan_of(f.class_id).is_some_and(|p| {
+                p.body_func == self.func
+                    && matches!(
+                        p.binding,
+                        crate::static_folds::LambdaCaptureBinding::ThisFields { .. }
+                    )
+            })
+        {
+            let this_ctx = Some((this_param, f.class_id));
+            let roots_opt = Some(&self.mov_roots);
+            let mut id_edges: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+            for &b in &f.blocks {
+                let Some(block) = self.module.block(b) else {
+                    continue;
+                };
+                for &iid in &block.insts {
+                    if let Some(inst) = self.module.inst(iid)
+                        && let Some(res) = inst.result
+                        && let Some(src) = crate::static_folds::is_identity_or_safe_upcast_step(
+                            self.module,
+                            &reg.type_index,
+                            &reg.callable_anc,
+                            roots_opt,
+                            this_ctx,
+                            inst,
+                        )
+                    {
+                        id_edges.entry(src).or_default().push(res);
+                    }
+                }
+            }
+            let mut seen: HashSet<ValueId> = HashSet::from([this_param]);
+            let mut work = vec![this_param];
+            while let Some(cur) = work.pop() {
+                if let Some(nexts) = id_edges.get(&cur) {
+                    for &nxt in nexts {
+                        if seen.insert(nxt) {
+                            work.push(nxt);
+                        }
+                    }
+                }
+            }
+            for v in seen {
+                if v != this_param {
+                    self.alias.insert(v, this_param);
+                    self.this_param_aliases.insert(v);
+                }
+            }
+        }
         for &b in &f.blocks {
             let Some(block) = self.module.block(b) else {
                 continue;
@@ -2091,7 +2268,33 @@ impl<'m> Recover<'m> {
                         }
                         _ => false,
                     };
+                    let is_foldable_ctor_passthrough_mov = match &inst.op {
+                        Op::Mov { src } => {
+                            let root = self.mov_root(*src);
+                            match self.module.value(root).map(|v| v.def) {
+                                Some(ValueDef::Param(_) | ValueDef::Const(_)) => true,
+                                Some(ValueDef::Inst(diid)) => {
+                                    self.module.inst(diid).is_some_and(|dinst| match &dinst.op {
+                                        Op::EtsNullValue | Op::LoadConst(_) => true,
+                                        Op::LoadField { obj, class, .. } => {
+                                            self.module
+                                                .func(self.func)
+                                                .is_some_and(|fd| fd.class_id == *class)
+                                                && self.is_this_value(*obj)
+                                                && self
+                                                    .static_lambdas()
+                                                    .is_some_and(|r| r.plan_of(*class).is_some())
+                                        }
+                                        _ => false,
+                                    })
+                                }
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    };
                     let foldable_lambda_ctor_arg = !is_enclosing_lambda_this_field
+                        && !is_foldable_ctor_passthrough_mov
                         && !matches!(inst.op, Op::EtsNullValue | Op::LoadConst(_))
                         && self
                             .static_lambdas()
@@ -2115,7 +2318,7 @@ impl<'m> Recover<'m> {
                     // predecessor block: barrier-free from the def to the
                     // block end (same-block rule, edge use), and coercing /
                     // effectful / throwing ops must NEVER inline into
-                    // conditional or exceptional `PhiAssign`s (`R5-6a`).
+                    // conditional or exceptional `PhiAssign`s.
                     let end = self
                         .barriers
                         .get(&def_block)
@@ -2229,7 +2432,10 @@ impl<'m> Recover<'m> {
                                 .static_lambdas()
                                 .is_some_and(|reg| reg.is_suppressed_class(*class))
                     );
-                if self.is_statically_elided(inst) || is_paired_pure_lambda_alloc {
+                if self.is_statically_elided(inst)
+                    || self.is_elided_redundant_static_null_check(iid, inst)
+                    || is_paired_pure_lambda_alloc
+                {
                     static_skip[pos] = true;
                     continue;
                 }
@@ -2248,6 +2454,12 @@ impl<'m> Recover<'m> {
                     } else {
                         static_stmt_exec[pos] = true;
                     }
+                    continue;
+                }
+                if let Some(cur_val) = inst.result
+                    && self.this_param_aliases.contains(&cur_val)
+                {
+                    static_skip[pos] = true;
                     continue;
                 }
                 if let Some(cur_val) = inst.result
@@ -2634,7 +2846,7 @@ impl<'m> Recover<'m> {
     }
 }
 
-fn insert_referenced_static_type_idents(formatted_ty: &str, out: &mut HashSet<String>) {
+pub(crate) fn insert_referenced_static_type_idents(formatted_ty: &str, out: &mut HashSet<String>) {
     const BUILTIN_LOWER_KEYWORDS: &[&str] = &[
         "boolean",
         "byte",

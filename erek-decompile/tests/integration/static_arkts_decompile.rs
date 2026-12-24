@@ -190,6 +190,11 @@ fn const_str(m: &mut Module, b: BlockId, cls_str: ClassId, s: &str) -> ValueId {
     )
 }
 
+fn const_undef(m: &mut Module, b: BlockId) -> ValueId {
+    let cid = m.consts.intern(Const::Null);
+    push_val(m, b, Ty::Any, Op::LoadConst(cid))
+}
+
 fn assert_verified(m: &Module) {
     let report = erek_ir::verify_module(m);
     assert!(
@@ -2010,7 +2015,7 @@ fn static_arkts_stackless_coroutine_async_await_resolve_reject_fold() {
         );
     }
 
-    // 2. Void-returning `async function ping(p: Promise): Promise<void>` resolving `EtsNullValue`
+    // 2. Void-returning `async function ping(p: Promise): Promise<void>` resolving pooled `undefined` (`lda.null`)
     let (fn_ping, pp) = add_static_func(
         &mut m,
         cls_glob,
@@ -2043,6 +2048,66 @@ fn static_arkts_stackless_coroutine_async_await_resolve_reject_fold() {
             Op::EtsAsyncOp {
                 kind: EtsAsyncKind::Await,
                 arg: Some(pp[0]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_promise)),
+            Op::EtsAsyncOp {
+                kind: EtsAsyncKind::Unpack,
+                arg: Some(aw),
+            },
+        );
+        let uv = const_undef(&mut m, b);
+        let res = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_promise)),
+            Op::EtsAsyncOp {
+                kind: EtsAsyncKind::Resolve,
+                arg: Some(uv),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(res) });
+    }
+
+    // 3. Explicit-null `async function pingNull(p: Promise): Promise<null>` resolving `Op::EtsNullValue`
+    let (fn_ping_null, pnp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "pingNull",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_promise))],
+        Ty::Static(StaticTy::Reference(cls_promise)),
+        &["p"],
+    );
+    m.func_mut(fn_ping_null)
+        .unwrap()
+        .annotations
+        .push(Annotation {
+            class: cls_async_ann,
+            elements: Vec::new(),
+        });
+    {
+        let b = add_block(&mut m, fn_ping_null);
+        push_void(
+            &mut m,
+            b,
+            Op::EtsAsyncOp {
+                kind: EtsAsyncKind::Dispatch,
+                arg: None,
+            },
+        );
+        let aw = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_promise)),
+            Op::EtsAsyncOp {
+                kind: EtsAsyncKind::Await,
+                arg: Some(pnp[0]),
             },
         );
         let _ = push_val(
@@ -2096,6 +2161,13 @@ fn static_arkts_stackless_coroutine_async_await_resolve_reject_fold() {
     assert!(
         dec.text.contains(
             "async function ping(p: Promise<Any>): Promise<void> {\n  await p;\n  return;\n}"
+        ),
+        "{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains(
+            "async function pingNull(p: Promise<Any>): Promise<null> {\n  await p;\n  return null;\n}"
         ),
         "{}",
         dec.text
@@ -3637,6 +3709,91 @@ fn static_arkts_array_literal_fold_never_reorders_intervening_side_effects() {
         push_void(&mut m, b, Op::Return { value: Some(arr) });
     }
 
+    // Inline mutable field read `arr[0] = cell.val` across `barEffect()` MUST NOT fold
+    // (because placing `[cell.val, ...]` at `last_store` would reorder `cell.val` after
+    // `barEffect()`):
+    let cls_cell = add_class(
+        &mut m,
+        "Larr/Cell;",
+        "Cell",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    let fld_val = add_field(
+        &mut m,
+        cls_cell,
+        "val",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_inline_read_hazard, hp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "noReorderMutableFieldRead",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_cell))],
+        Ty::Static(StaticTy::Reference(cls_arr_i32)),
+        &["cell"],
+    );
+    {
+        let b = add_block(&mut m, fn_inline_read_hazard);
+        let len2 = const_i32(&mut m, b, 2);
+        let arr = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_arr_i32)),
+            Op::NewArray {
+                array_class: cls_arr_i32,
+                len: len2,
+            },
+        );
+        let idx0 = const_i32(&mut m, b, 0);
+        let v_fld = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadField {
+                obj: hp[0],
+                class: cls_cell,
+                field: fld_val,
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreElem {
+                arr,
+                idx: idx0,
+                val: v_fld,
+                elem_ty: StaticElemTy::I32,
+            },
+        );
+        let v_bar = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_bar,
+                args: Box::new([]),
+            },
+        );
+        let idx1 = const_i32(&mut m, b, 1);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreElem {
+                arr,
+                idx: idx1,
+                val: v_bar,
+                elem_ty: StaticElemTy::I32,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(arr) });
+    }
+
     assert_verified(&m);
     let dec = decompile_module(&m, &EmitOptions::default());
     assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
@@ -3648,14 +3805,18 @@ fn static_arkts_array_literal_fold_never_reorders_intervening_side_effects() {
         .text
         .find("barEffect()")
         .expect("barEffect() must appear in output");
+    let lit_pos = dec
+        .text
+        .find("[fooEffect$1, barEffect$1] as FixedArray<int>")
+        .expect("const-bound call results must fold at last_store in evaluation order");
     assert!(
-        foo_pos < bar_pos,
-        "`fooEffect()` MUST be evaluated before `barEffect()` (never reordered by array-literal fold):\n{}",
+        foo_pos < bar_pos && bar_pos < lit_pos,
+        "`fooEffect()` MUST be evaluated before `barEffect()` and before the folded array literal:\n{}",
         dec.text
     );
     assert!(
         dec.text.contains("new FixedArray<int>(2)"),
-        "intervening side-effecting `barEffect()` between `arr[0]` and `arr[1]` must prevent unsafe array-literal fold:\n{}",
+        "inline mutable field read `arr[0] = cell.val` across `barEffect()` must prevent unsafe array-literal fold:\n{}",
         dec.text
     );
 }
@@ -8622,6 +8783,27793 @@ fn static_arkts_annotation_nullptr_and_enum_array_null_rendering() {
                 .text
                 .contains("static items: FixedArray<MyEnum> = [MyEnum.A, null];"),
         "static enum array initializers with `[EnumMember, Const::Null]` must render `[MyEnum.A, null]`:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn static_arkts_erased_stdlib_partial_object_literal_and_lambda_union_types() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_bigint = add_class(
+        &mut m,
+        "Lstd/core/BigInt;",
+        "BigInt",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_box = add_class(
+        &mut m,
+        "Lstd/core/Box;",
+        "Box",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_concat = add_class(
+        &mut m,
+        "Lstd/core/ConcatArray;",
+        "ConcatArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_prom_like = add_class(
+        &mut m,
+        "Lstd/core/PromiseLike;",
+        "PromiseLike",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_record = add_class(
+        &mut m,
+        "Lstd/core/Record;",
+        "Record",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_array = add_class(
+        &mut m,
+        "Lstd/core/Array;",
+        "Array",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_boxed_int = add_class(
+        &mut m,
+        "Lstd/core/Int;",
+        "Int",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_null_obj_union = add_class(
+        &mut m,
+        "{ULstd/core/Null;Lstd/core/Object;}",
+        "Union",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_arr_or_int = add_class(
+        &mut m,
+        "{ULstd/core/Array;Lstd/core/Int;}",
+        "Union",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_reified_nested_arr = add_class(
+        &mut m,
+        "[{U[Lstd/core/Object;Lstd/core/String;}",
+        "FixedArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str_arr = add_class(
+        &mut m,
+        "[Lstd/core/String;",
+        "FixedArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+
+    let (fn_str_join, _) = add_static_func(
+        &mut m,
+        cls_str,
+        "join",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_str_arr)),
+            Ty::Static(StaticTy::Reference(cls_str)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["parts", "sep"],
+    );
+    let (fn_bigint_as_int_n, _) = add_static_func(
+        &mut m,
+        cls_bigint,
+        "asIntN",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::I64),
+            Ty::Static(StaticTy::Reference(cls_bigint)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_bigint)),
+        &["bits", "val"],
+    );
+
+    // `interface Item { title: string; note?: string; }` + `%%partial-Item` + `@InterfaceObjectLiteral`:
+    let cls_iol_ann = add_class(
+        &mut m,
+        "Lstd/annotations/InterfaceObjectLiteral;",
+        "InterfaceObjectLiteral",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ANNOTATION | Modifiers::EXTERNAL,
+    );
+    let cls_opt_ann = add_class(
+        &mut m,
+        "Larkruntime/annotation/OptionalParametersAnnotation;",
+        "OptionalParametersAnnotation",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ANNOTATION | Modifiers::EXTERNAL,
+    );
+    let cls_item = add_class(
+        &mut m,
+        "Lpkg/Item;",
+        "Item",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE,
+    );
+    let (_fn_get_title, _) = add_static_func(
+        &mut m,
+        cls_item,
+        "%%get-title",
+        FunctionKind::Getter,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+        vec![Ty::Static(StaticTy::Reference(cls_item))],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["this"],
+    );
+    let (fn_get_note, _) = add_static_func(
+        &mut m,
+        cls_item,
+        "%%get-note",
+        FunctionKind::Getter,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+        vec![Ty::Static(StaticTy::Reference(cls_item))],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["this"],
+    );
+    m.func_mut(fn_get_note)
+        .unwrap()
+        .annotations
+        .push(Annotation {
+            class: cls_opt_ann,
+            elements: Vec::new(),
+        });
+
+    let cls_partial_item = add_class(
+        &mut m,
+        "Lpkg/%%partial-Item;",
+        "%%partial-Item",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE,
+    );
+
+    let cls_item_lit = add_class(
+        &mut m,
+        "Lpkg/pkg$Item$ObjectLiteral;",
+        "pkg$Item$ObjectLiteral",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL,
+    );
+    m.classes[cls_item_lit.index()].super_class = Some(cls_obj);
+    m.classes[cls_item_lit.index()].interfaces.push(cls_item);
+    m.classes[cls_item_lit.index()]
+        .annotations
+        .push(Annotation {
+            class: cls_iol_ann,
+            elements: Vec::new(),
+        });
+    let fld_title = add_field(
+        &mut m,
+        cls_item_lit,
+        "title",
+        Ty::Static(StaticTy::Reference(cls_str)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let fld_note = add_field(
+        &mut m,
+        cls_item_lit,
+        "note",
+        Ty::Static(StaticTy::Reference(cls_str)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_item_lit_ctor, lcp) = add_static_func(
+        &mut m,
+        cls_item_lit,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::SYNTHETIC,
+        vec![Ty::Static(StaticTy::Reference(cls_item_lit))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_item_lit_ctor);
+        let u = const_undef(&mut m, b);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: lcp[0],
+                class: cls_item_lit,
+                field: fld_title,
+                val: u,
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: lcp[0],
+                class: cls_item_lit,
+                field: fld_note,
+                val: u,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let cls_partial_lit = add_class(
+        &mut m,
+        "Lpkg/pkg$__partial_Item$ObjectLiteral;",
+        "pkg$__partial_Item$ObjectLiteral",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL,
+    );
+    m.classes[cls_partial_lit.index()].super_class = Some(cls_obj);
+    m.classes[cls_partial_lit.index()]
+        .interfaces
+        .push(cls_partial_item);
+
+    // Suppressed `%%lambda-*` carrier used in a `Phi` union with `Function0`:
+    let cls_fn0 = add_class(
+        &mut m,
+        "Lstd/core/Function0;",
+        "Function0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_lam0_base = add_class(
+        &mut m,
+        "Lstd/core/Lambda0;",
+        "Lambda0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let cls_lam_carrier = add_class(
+        &mut m,
+        "Lpkg/%%lambda-lambda_invoke-0;",
+        "%%lambda-lambda_invoke-0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_lam_carrier.index()].super_class = Some(cls_lam0_base);
+    m.classes[cls_lam_carrier.index()].interfaces.push(cls_fn0);
+    let (fn_lam_ctor, lam_cp) = add_static_func(
+        &mut m,
+        cls_lam_carrier,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_lam_carrier))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_lam_ctor);
+        let _ = lam_cp;
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_lam_inv0, _) = add_static_func(
+        &mut m,
+        cls_lam_carrier,
+        "invoke0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_lam_carrier))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_lam_inv0);
+        let u = const_undef(&mut m, b);
+        push_void(&mut m, b, Op::Return { value: Some(u) });
+    }
+
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let (fn_probe, pp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "probeTypes",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_box)),
+            Ty::Static(StaticTy::Reference(cls_concat)),
+            Ty::Static(StaticTy::Reference(cls_prom_like)),
+            Ty::Static(StaticTy::Reference(cls_record)),
+            Ty::Static(StaticTy::Reference(cls_partial_item)),
+            Ty::Static(StaticTy::Reference(cls_reified_nested_arr)),
+            Ty::Static(StaticTy::Reference(cls_fn0)),
+            Ty::Static(StaticTy::U1),
+            Ty::Static(StaticTy::Reference(cls_str_arr)),
+            Ty::Static(StaticTy::Reference(cls_bigint)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::U1),
+        &[
+            "bx",
+            "ca",
+            "pl",
+            "rec",
+            "part",
+            "nested",
+            "fallbackFn",
+            "cond",
+            "parts",
+            "bi",
+            "raw",
+        ],
+    );
+    {
+        let b_entry = add_block(&mut m, fn_probe);
+        let b_then = add_block(&mut m, fn_probe);
+        let b_else = add_block(&mut m, fn_probe);
+        let b_join = add_block(&mut m, fn_probe);
+
+        push_void(
+            &mut m,
+            b_entry,
+            Op::CondBranch {
+                cond: pp[7],
+                true_dest: b_then,
+                false_dest: b_else,
+            },
+        );
+        add_normal_edge(&mut m, b_entry, b_then);
+        add_normal_edge(&mut m, b_entry, b_else);
+
+        let lam_obj = push_val(
+            &mut m,
+            b_then,
+            Ty::Static(StaticTy::Reference(cls_lam_carrier)),
+            Op::NewObject {
+                class: cls_lam_carrier,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b_then,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam_ctor,
+                args: Box::new([lam_obj]),
+            },
+        );
+        push_void(&mut m, b_then, Op::Branch { dest: b_join });
+        add_normal_edge(&mut m, b_then, b_join);
+
+        push_void(&mut m, b_else, Op::Branch { dest: b_join });
+        add_normal_edge(&mut m, b_else, b_join);
+
+        let _fn_phi = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::Reference(cls_fn0)),
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(b_then, lam_obj),
+                    PhiInput::normal(b_else, pp[6]),
+                ],
+            },
+        );
+
+        let empty_sym = m.sym.intern("");
+        let empty_cid = m.consts.intern(Const::String(empty_sym));
+        let sep = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::LoadConst(empty_cid),
+        );
+        let joined = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallStatic {
+                callee: fn_str_join,
+                args: Box::new([pp[8], sep]),
+            },
+        );
+        let lit = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::Reference(cls_item_lit)),
+            Op::NewObject {
+                class: cls_item_lit,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_item_lit_ctor,
+                args: Box::new([lit]),
+            },
+        );
+        push_void(
+            &mut m,
+            b_join,
+            Op::StoreField {
+                obj: lit,
+                class: cls_item_lit,
+                field: fld_title,
+                val: joined,
+            },
+        );
+
+        let bits64_cid = m.consts.intern(Const::Int64(64));
+        let bits64 = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::I64),
+            Op::LoadConst(bits64_cid),
+        );
+        let _ = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::Reference(cls_bigint)),
+            Op::CallStatic {
+                callee: fn_bigint_as_int_n,
+                args: Box::new([bits64, pp[9]]),
+            },
+        );
+
+        // Nested TypeAs cast statement `((raw as Array<Any> | Int) as Array<Any>);`
+        let c1 = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::Reference(cls_arr_or_int)),
+            Op::CheckCast {
+                val: pp[10],
+                target: cls_arr_or_int,
+                non_null: true,
+            },
+        );
+        let _c2 = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::Reference(cls_array)),
+            Op::CheckCast {
+                val: c1,
+                target: cls_array,
+                non_null: true,
+            },
+        );
+
+        let io_arr = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::U1),
+            Op::StaticInstanceOf {
+                val: pp[10],
+                target: cls_array,
+            },
+        );
+        let io_null_obj = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::U1),
+            Op::StaticInstanceOf {
+                val: pp[10],
+                target: cls_null_obj_union,
+            },
+        );
+        let _ = cls_boxed_int;
+        let both_io = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Ne,
+                ty: StaticCmpTy::I32,
+                lhs: io_arr,
+                rhs: io_null_obj,
+            },
+        );
+        push_void(
+            &mut m,
+            b_join,
+            Op::Return {
+                value: Some(both_io),
+            },
+        );
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    assert!(
+        dec.text.contains("bx: Box<Any>")
+            && dec.text.contains("ca: ConcatArray<Any>")
+            && dec.text.contains("pl: PromiseLike<Any>")
+            && dec.text.contains(
+                "rec: Record<Numeric | string | BaseEnum<int> | BaseEnum<long> | BaseEnum<string> | BaseEnum<float> | BaseEnum<double> | BaseEnum<byte> | BaseEnum<short>, Any>"
+            )
+            && dec.text.contains("part: Partial<Item>")
+            && dec
+                .text
+                .contains("nested: FixedArray<FixedArray<Object> | string>"),
+        "erased stdlib generics, Partial<T>, and reified FixedArray<Union> must render valid 0.1.0.7 types:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text
+            .contains("class pkg$__partial_Item$ObjectLiteral implements Partial<Item>"),
+        "implements %%partial-Item must format as `implements Partial<Item>`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("  title!: string;\n")
+            && dec
+                .text
+                .contains("  note: string | undefined = undefined;\n"),
+        "@InterfaceObjectLiteral required fields must emit `title!: string;` while optional fields stay `| undefined`:\n{}",
+        dec.text
+    );
+    assert!(
+        !dec.text.contains("__lambda_") && dec.text.contains(": () => Any"),
+        "suppressed lambda carrier in Phi union must format as `() => Any` and deduplicate union arms:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("String.join(parts, \"\")") && dec.text.contains("BigInt.asIntN("),
+        "std.core.String and std.core.BigInt static calls must use uppercase owners:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("instanceof Array")
+            && !dec.text.contains("instanceof Array<")
+            && dec.text.contains("instanceof Object | null")
+            && !dec.text.contains("null | Object"),
+        "instanceof must strip nominal generic args and canonicalize nullish union arms last:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn static_arkts_array_fold_across_control_nullish_widening_varargs_ctor_and_bridges() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_boxed_byte = add_class(
+        &mut m,
+        "Lstd/core/Byte;",
+        "Byte",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_boxed_int = add_class(
+        &mut m,
+        "Lstd/core/Int;",
+        "Int",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_tuple2 = add_class(
+        &mut m,
+        "Lstd/core/Tuple2;",
+        "Tuple2",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_arr_concat = add_class(
+        &mut m,
+        "[Lstd/core/ConcatArray;",
+        "FixedArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_concat = add_class(
+        &mut m,
+        "Lstd/core/ConcatArray;",
+        "ConcatArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_arr_obj = add_class(
+        &mut m,
+        "[Lstd/core/Object;",
+        "FixedArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+
+    let (fn_byte_unbox, _) = add_static_func(
+        &mut m,
+        cls_boxed_byte,
+        "toByte",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_boxed_byte))],
+        Ty::Static(StaticTy::I8),
+        &["this"],
+    );
+    let (fn_byte_ctor, _) = add_static_func(
+        &mut m,
+        cls_boxed_byte,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_boxed_byte)),
+            Ty::Static(StaticTy::I8),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "v"],
+    );
+    let (fn_int_unbox, _) = add_static_func(
+        &mut m,
+        cls_boxed_int,
+        "toInt",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_boxed_int))],
+        Ty::Static(StaticTy::I32),
+        &["this"],
+    );
+    let (fn_obj_tostr, _) = add_static_func(
+        &mut m,
+        cls_obj,
+        "toString",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["this"],
+    );
+
+    // Varargs tuple-rest constructors `Base` + `Sub` (`this(...rest)` and `super(...rest)`):
+    let cls_base = add_class(
+        &mut m,
+        "Lpkg/RestBase;",
+        "RestBase",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_base.index()].super_class = Some(cls_obj);
+    let (fn_base_var_ctor, bcp) = add_static_func(
+        &mut m,
+        cls_base,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::VARARGS,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_base)),
+            Ty::Static(StaticTy::Reference(cls_tuple2)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "rest"],
+    );
+    {
+        let b = add_block(&mut m, fn_base_var_ctor);
+        let _ = bcp;
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_base_alt_ctor, bacp) = add_static_func(
+        &mut m,
+        cls_base,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_base)),
+            Ty::Static(StaticTy::Reference(cls_tuple2)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "tup", "tag"],
+    );
+    {
+        let b = add_block(&mut m, fn_base_alt_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_base_var_ctor,
+                args: Box::new([bacp[0], bacp[1]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let cls_sub = add_class(
+        &mut m,
+        "Lpkg/RestSub;",
+        "RestSub",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_sub.index()].super_class = Some(cls_base);
+    let (fn_sub_ctor, scp) = add_static_func(
+        &mut m,
+        cls_sub,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_sub)),
+            Ty::Static(StaticTy::Reference(cls_tuple2)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "pair"],
+    );
+    {
+        let b = add_block(&mut m, fn_sub_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_base_var_ctor,
+                args: Box::new([scp[0], scp[1]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // `Stage1` -> `Stage2 extends Stage1` (primitive-narrowing shadow `process(x: byte): byte`)
+    // -> `Stage3 implements Stage2` (retains both `process(x: byte)` and `process(x: Object)`):
+    let cls_stage1 = add_class(
+        &mut m,
+        "Lpkg/Stage1;",
+        "Stage1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT,
+    );
+    let (_fn_stage1_proc, _) = add_static_func(
+        &mut m,
+        cls_stage1,
+        "process",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_stage1)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "x"],
+    );
+    let cls_stage2 = add_class(
+        &mut m,
+        "Lpkg/Stage2;",
+        "Stage2",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT,
+    );
+    m.classes[cls_stage2.index()].interfaces.push(cls_stage1);
+    let (_fn_stage2_proc, _) = add_static_func(
+        &mut m,
+        cls_stage2,
+        "process",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_stage2)),
+            Ty::Static(StaticTy::I8),
+        ],
+        Ty::Static(StaticTy::I8),
+        &["this", "x"],
+    );
+
+    let cls_stage3 = add_class(
+        &mut m,
+        "Lpkg/Stage3;",
+        "Stage3",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_stage3.index()].super_class = Some(cls_obj);
+    m.classes[cls_stage3.index()].interfaces.push(cls_stage2);
+    let (fn_proc_concrete, pcp) = add_static_func(
+        &mut m,
+        cls_stage3,
+        "process",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_stage3)),
+            Ty::Static(StaticTy::I8),
+        ],
+        Ty::Static(StaticTy::I8),
+        &["this", "x"],
+    );
+    {
+        let b = add_block(&mut m, fn_proc_concrete);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(pcp[1]),
+            },
+        );
+    }
+    let (fn_proc_bridge, pbp) = add_static_func(
+        &mut m,
+        cls_stage3,
+        "process",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_stage3)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "x"],
+    );
+    {
+        let b = add_block(&mut m, fn_proc_bridge);
+        let casted = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_boxed_byte)),
+            Op::CheckCast {
+                val: pbp[1],
+                target: cls_boxed_byte,
+                non_null: true,
+            },
+        );
+        let unboxed = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I8),
+            Op::CallVirt {
+                callee: fn_byte_unbox,
+                receiver: casted,
+                args: Box::new([]),
+            },
+        );
+        let res = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I8),
+            Op::CallVirt {
+                callee: fn_proc_concrete,
+                receiver: pbp[0],
+                args: Box::new([unboxed]),
+            },
+        );
+        let boxed = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_boxed_byte)),
+            Op::NewObject {
+                class: cls_boxed_byte,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_byte_ctor,
+                args: Box::new([boxed, res]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(boxed) });
+    }
+
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+
+    // 1. Array literal fold across intervening `if` + `[undefined]` widening + trivial nullish `if`:
+    let (fn_arr_ctrl, acp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "foldArrayAndNullish",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::U1),
+            Ty::Static(StaticTy::Reference(cls_concat)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_arr_obj)),
+        &["flag", "item"],
+    );
+    {
+        let b0 = add_block(&mut m, fn_arr_ctrl);
+        let b_if = add_block(&mut m, fn_arr_ctrl);
+        let b_after = add_block(&mut m, fn_arr_ctrl);
+        let b_dead = add_block(&mut m, fn_arr_ctrl);
+        let b_tail = add_block(&mut m, fn_arr_ctrl);
+
+        let len1 = const_i32(&mut m, b0, 1);
+        let arr_ca = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Reference(cls_arr_concat)),
+            Op::NewArray {
+                array_class: cls_arr_concat,
+                len: len1,
+            },
+        );
+        push_void(
+            &mut m,
+            b0,
+            Op::CondBranch {
+                cond: acp[0],
+                true_dest: b_if,
+                false_dest: b_after,
+            },
+        );
+        add_normal_edge(&mut m, b0, b_if);
+        add_normal_edge(&mut m, b0, b_after);
+
+        push_void(&mut m, b_if, Op::Branch { dest: b_after });
+        add_normal_edge(&mut m, b_if, b_after);
+
+        let idx0 = const_i32(&mut m, b_after, 0);
+        push_void(
+            &mut m,
+            b_after,
+            Op::StoreElem {
+                arr: arr_ca,
+                idx: idx0,
+                val: acp[1],
+                elem_ty: StaticElemTy::Ref,
+            },
+        );
+
+        // Trivial `undefined !== undefined` branch guarding dead code:
+        let u1 = const_undef(&mut m, b_after);
+        let u2 = const_undef(&mut m, b_after);
+        let dead_cond = push_val(
+            &mut m,
+            b_after,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Ne,
+                ty: StaticCmpTy::Ref,
+                lhs: u1,
+                rhs: u2,
+            },
+        );
+        push_void(
+            &mut m,
+            b_after,
+            Op::CondBranch {
+                cond: dead_cond,
+                true_dest: b_dead,
+                false_dest: b_tail,
+            },
+        );
+        add_normal_edge(&mut m, b_after, b_dead);
+        add_normal_edge(&mut m, b_after, b_tail);
+
+        let _ = push_val(
+            &mut m,
+            b_dead,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallVirt {
+                callee: fn_obj_tostr,
+                receiver: u1,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_dead, Op::Branch { dest: b_tail });
+        add_normal_edge(&mut m, b_dead, b_tail);
+
+        let _ = arr_ca;
+        let len_u = const_i32(&mut m, b_tail, 1);
+        let arr_u = push_val(
+            &mut m,
+            b_tail,
+            Ty::Static(StaticTy::Reference(cls_arr_obj)),
+            Op::NewArray {
+                array_class: cls_arr_obj,
+                len: len_u,
+            },
+        );
+        let i0_t = const_i32(&mut m, b_tail, 0);
+        let u_elem = const_undef(&mut m, b_tail);
+        push_void(
+            &mut m,
+            b_tail,
+            Op::StoreElem {
+                arr: arr_u,
+                idx: i0_t,
+                val: u_elem,
+                elem_ty: StaticElemTy::Ref,
+            },
+        );
+        push_void(&mut m, b_tail, Op::Return { value: Some(arr_u) });
+    }
+
+    // 2. Contradictory nullish branch `EtsNullCheck` + `String(x)` coercion fold:
+    let (fn_null_smart, nsp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "contradictoryNullCheckAndStringFold",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_boxed_int)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["a", "msg"],
+    );
+    {
+        let b_entry = add_block(&mut m, fn_null_smart);
+        let b_non_undef = add_block(&mut m, fn_null_smart);
+        let b_is_undef = add_block(&mut m, fn_null_smart);
+        let b_s_undef = add_block(&mut m, fn_null_smart);
+        let b_s_obj = add_block(&mut m, fn_null_smart);
+        let b_s_join = add_block(&mut m, fn_null_smart);
+
+        let u0 = const_undef(&mut m, b_entry);
+        let ne_u = push_val(
+            &mut m,
+            b_entry,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Ne,
+                ty: StaticCmpTy::Ref,
+                lhs: nsp[0],
+                rhs: u0,
+            },
+        );
+        push_void(
+            &mut m,
+            b_entry,
+            Op::CondBranch {
+                cond: ne_u,
+                true_dest: b_non_undef,
+                false_dest: b_is_undef,
+            },
+        );
+        add_normal_edge(&mut m, b_entry, b_non_undef);
+        add_normal_edge(&mut m, b_entry, b_is_undef);
+
+        push_void(&mut m, b_non_undef, Op::EtsNullCheck { val: nsp[0] });
+        let _ = push_val(
+            &mut m,
+            b_non_undef,
+            Ty::Static(StaticTy::I32),
+            Op::CallVirt {
+                callee: fn_int_unbox,
+                receiver: nsp[0],
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_non_undef, Op::Branch { dest: b_s_join });
+        add_normal_edge(&mut m, b_non_undef, b_s_join);
+
+        // `else` arm (`a === undefined` smart-cast scope): tail-duplicated `a!; a.toInt();`
+        push_void(&mut m, b_is_undef, Op::EtsNullCheck { val: nsp[0] });
+        let _ = push_val(
+            &mut m,
+            b_is_undef,
+            Ty::Static(StaticTy::I32),
+            Op::CallVirt {
+                callee: fn_int_unbox,
+                receiver: nsp[0],
+                args: Box::new([]),
+            },
+        );
+
+        let u_msg = const_undef(&mut m, b_is_undef);
+        let msg_is_u = push_val(
+            &mut m,
+            b_is_undef,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Eq,
+                ty: StaticCmpTy::Ref,
+                lhs: nsp[1],
+                rhs: u_msg,
+            },
+        );
+        push_void(
+            &mut m,
+            b_is_undef,
+            Op::CondBranch {
+                cond: msg_is_u,
+                true_dest: b_s_undef,
+                false_dest: b_s_obj,
+            },
+        );
+        add_normal_edge(&mut m, b_is_undef, b_s_undef);
+        add_normal_edge(&mut m, b_is_undef, b_s_obj);
+
+        let sym_undef = m.sym.intern("undefined");
+        let cid_undef_s = m.consts.intern(Const::String(sym_undef));
+        let s_lit_u = push_val(
+            &mut m,
+            b_s_undef,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::LoadConst(cid_undef_s),
+        );
+        push_void(&mut m, b_s_undef, Op::Branch { dest: b_s_join });
+        add_normal_edge(&mut m, b_s_undef, b_s_join);
+
+        let s_called = push_val(
+            &mut m,
+            b_s_obj,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallVirt {
+                callee: fn_obj_tostr,
+                receiver: nsp[1],
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_s_obj, Op::Branch { dest: b_s_join });
+        add_normal_edge(&mut m, b_s_obj, b_s_join);
+
+        let sym_ok = m.sym.intern("ok");
+        let cid_ok = m.consts.intern(Const::String(sym_ok));
+        let s_ok = push_val(
+            &mut m,
+            b_non_undef,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::LoadConst(cid_ok),
+        );
+        // Move `s_ok` before terminator in `b_non_undef`:
+        {
+            let insts = &mut m.block_mut(b_non_undef).unwrap().insts;
+            let last = insts.pop().unwrap();
+            let term = insts.pop().unwrap();
+            insts.push(last);
+            insts.push(term);
+        }
+
+        let res_phi = push_val(
+            &mut m,
+            b_s_join,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(b_non_undef, s_ok),
+                    PhiInput::normal(b_s_undef, s_lit_u),
+                    PhiInput::normal(b_s_obj, s_called),
+                ],
+            },
+        );
+        push_void(
+            &mut m,
+            b_s_join,
+            Op::Return {
+                value: Some(res_phi),
+            },
+        );
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    assert!(
+        dec.text.contains("this(...tup);") && dec.text.contains("super(...pair);"),
+        "varargs tuple-rest constructor delegations must emit spread `...`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text
+            .contains("export interface Stage1 {\n  process(x: Object): Object;\n}")
+            && dec
+                .text
+                .contains("export interface Stage2 extends Stage1 {\n}")
+            && dec.text.contains("process(x: byte): byte")
+            && dec.text.contains("process(x: Object): Object"),
+        "Stage2 unreferenced primitive-narrowing shadow must be suppressed while Stage3 keeps both overloaded methods:\n{}",
+        dec.text
+    );
+    let forensic = decompile_module(&m, &EmitOptions::default().with_forensic(true));
+    assert!(
+        forensic
+            .text
+            .contains("export interface Stage2 extends Stage1 {\n  process(x: byte): byte;\n}"),
+        "--forensic mode must retain Stage2 shadow method:\n{}",
+        forensic.text
+    );
+    assert!(
+        !dec.text.contains("new FixedArray<ConcatArray<Any>>")
+            && dec
+                .text
+                .contains("[undefined] as FixedArray<Object | undefined>")
+            && !dec.text.contains("undefined !== undefined"),
+        "FixedArray<ConcatArray<Any>> must fold across control flow, widen `[undefined]`, and fold trivial nullish `if`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("a!.toInt()")
+            && dec.text.contains("(a as Any)!;")
+            && dec.text.contains("((a as Any)! as Int).toInt()")
+            && dec.text.contains("String(msg)"),
+        "non-null check propagation, contradictory nullish-branch cast, and String(msg) coercion fold must trigger:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn static_arkts_fixed_point_nullability_any_to_object_cast_and_higher_order_functions() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_prom = add_class(
+        &mut m,
+        "Lstd/core/Promise;",
+        "Promise",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_fn1 = add_class(
+        &mut m,
+        "Lstd/core/Function1;",
+        "Function1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_fn2 = add_class(
+        &mut m,
+        "Lstd/core/Function2;",
+        "Function2",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_lam1 = add_class(
+        &mut m,
+        "Lstd/core/Lambda1;",
+        "Lambda1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let cls_lam2 = add_class(
+        &mut m,
+        "Lstd/core/Lambda2;",
+        "Lambda2",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+
+    let (fn_fn1_inv1, _) = add_static_func(
+        &mut m,
+        cls_fn1,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "p0"],
+    );
+    let (fn_fn2_inv2, _) = add_static_func(
+        &mut m,
+        cls_fn2,
+        "invoke2",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_fn2)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "p0", "p1"],
+    );
+    let (fn_prom_then, _) = add_static_func(
+        &mut m,
+        cls_prom,
+        "then",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_prom)),
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_prom)),
+        &["this", "onFulfilled"],
+    );
+
+    let cls_item = add_class(
+        &mut m,
+        "Lpkg/Widget;",
+        "Widget",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_item.index()].super_class = Some(cls_obj);
+    let fld_label = add_field(
+        &mut m,
+        cls_item,
+        "label",
+        Ty::Static(StaticTy::Reference(cls_str)),
+        Modifiers::PUBLIC,
+        None,
+    );
+
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let fld_show = add_field(
+        &mut m,
+        cls_glob,
+        "show",
+        Ty::Static(StaticTy::Reference(cls_fn1)),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+    let fld_opt_cb = add_field(
+        &mut m,
+        cls_glob,
+        "optCb",
+        Ty::Static(StaticTy::Reference(cls_fn1)),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+
+    // Top-level helper `consumeObj(x: Object): Object` (will receive `null` via fixed-point
+    // propagation from `Function1.invoke1(lam, null)` -> `lam.invoke1(p1)` -> `consumeObj(p1)`!):
+    let (fn_consume_obj, cop) = add_static_func(
+        &mut m,
+        cls_glob,
+        "consumeObj",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["x"],
+    );
+    {
+        let b = add_block(&mut m, fn_consume_obj);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(cop[0]),
+            },
+        );
+    }
+
+    // 1. Lambda carrier A (`show = (w: Widget): string => w.label`):
+    let cls_lam_show = add_class(
+        &mut m,
+        "Lpkg/%%lambda-show-0;",
+        "%%lambda-show-0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_lam_show.index()].super_class = Some(cls_lam1);
+    m.classes[cls_lam_show.index()].interfaces.push(cls_fn1);
+    let (fn_show_helper, shp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "lambda_invoke_show",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PRIVATE | Modifiers::STATIC | Modifiers::SYNTHETIC,
+        vec![Ty::Static(StaticTy::Reference(cls_item))],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["w"],
+    );
+    {
+        let b = add_block(&mut m, fn_show_helper);
+        let lbl = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::LoadField {
+                obj: shp[0],
+                class: cls_item,
+                field: fld_label,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(lbl) });
+    }
+    let (fn_lam_show_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam_show,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_lam_show))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_lam_show_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_lam_show_inv1, lsip) = add_static_func(
+        &mut m,
+        cls_lam_show,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_lam_show)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "a0"],
+    );
+    {
+        let b = add_block(&mut m, fn_lam_show_inv1);
+        let w = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_item)),
+            Op::CheckCast {
+                val: lsip[1],
+                target: cls_item,
+                non_null: false,
+            },
+        );
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallStatic {
+                callee: fn_show_helper,
+                args: Box::new([w]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+
+    // 2. Optional-arity lambda carrier B (`implements Function1`, `extends Lambda2`, `invoke1` + `invoke2`):
+    let cls_lam_opt = add_class(
+        &mut m,
+        "Lpkg/%%lambda-opt-0;",
+        "%%lambda-opt-0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_lam_opt.index()].super_class = Some(cls_lam2);
+    m.classes[cls_lam_opt.index()].interfaces.push(cls_fn1);
+    let (fn_lam_opt_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam_opt,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_lam_opt))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_lam_opt_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_lam_opt_inv1, lo1) = add_static_func(
+        &mut m,
+        cls_lam_opt,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_lam_opt)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "x"],
+    );
+    let (fn_lam_opt_inv2, lo2) = add_static_func(
+        &mut m,
+        cls_lam_opt,
+        "invoke2",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_lam_opt)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "x", "y"],
+    );
+    {
+        let b1 = add_block(&mut m, fn_lam_opt_inv1);
+        let u = const_undef(&mut m, b1);
+        let r1 = push_val(
+            &mut m,
+            b1,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_lam_opt_inv2,
+                receiver: lo1[0],
+                args: Box::new([lo1[1], u]),
+            },
+        );
+        push_void(&mut m, b1, Op::Return { value: Some(r1) });
+
+        // `invoke2` directly calls `consumeObj(x)` (where `x` has erased arrow type `Any`
+        // while `consumeObj` expects `Object | null`)!
+        let b2 = add_block(&mut m, fn_lam_opt_inv2);
+        let _ = lo2[2];
+        let r2 = push_val(
+            &mut m,
+            b2,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_consume_obj,
+                args: Box::new([lo2[1]]),
+            },
+        );
+        push_void(&mut m, b2, Op::Return { value: Some(r2) });
+    }
+
+    // 3. Lambda carrier C for `Promise<Any>.then((s: string) => s)`:
+    let cls_lam_then = add_class(
+        &mut m,
+        "Lpkg/%%lambda-then-0;",
+        "%%lambda-then-0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_lam_then.index()].super_class = Some(cls_lam1);
+    m.classes[cls_lam_then.index()].interfaces.push(cls_fn1);
+    let (fn_then_helper, thp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "lambda_invoke_then",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PRIVATE | Modifiers::STATIC | Modifiers::SYNTHETIC,
+        vec![Ty::Static(StaticTy::Reference(cls_str))],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["s"],
+    );
+    {
+        let b = add_block(&mut m, fn_then_helper);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(thp[0]),
+            },
+        );
+    }
+    let (fn_lam_then_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam_then,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_lam_then))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_lam_then_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_lam_then_inv1, ltip) = add_static_func(
+        &mut m,
+        cls_lam_then,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_lam_then)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "a0"],
+    );
+    {
+        let b = add_block(&mut m, fn_lam_then_inv1);
+        let s = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CheckCast {
+                val: ltip[1],
+                target: cls_str,
+                non_null: false,
+            },
+        );
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallStatic {
+                callee: fn_then_helper,
+                args: Box::new([s]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+
+    // `<cctor>` initializes `show`:
+    let (fn_cctor, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "<cctor>",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_cctor);
+        let show_obj = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_lam_show)),
+            Op::NewObject {
+                class: cls_lam_show,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam_show_ctor,
+                args: Box::new([show_obj]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_show,
+                val: show_obj,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // `bar(cb: Function1)` invokes `cb` via `Function2.invoke2`; `foo(cb: Function1)` forwards to `bar`:
+    let (fn_bar, barp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "bar",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_fn1))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["cb"],
+    );
+    {
+        let b = add_block(&mut m, fn_bar);
+        let as_fn2 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fn2)),
+            Op::CheckCast {
+                val: barp[0],
+                target: cls_fn2,
+                non_null: true,
+            },
+        );
+        let n1 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::EtsNullValue,
+        );
+        let n2 = const_undef(&mut m, b);
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_fn2_inv2,
+                receiver: as_fn2,
+                args: Box::new([n1, n2]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+
+    let (fn_foo, foop) = add_static_func(
+        &mut m,
+        cls_glob,
+        "foo",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_fn1))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["cb"],
+    );
+    {
+        let b = add_block(&mut m, fn_foo);
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_bar,
+                args: Box::new([foop[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+
+    // `applyWidget(w: Widget, fn: Function1)` contravariantly refines `fn` to `(p0: Widget) => Any`:
+    let (fn_apply_w, awp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "applyWidget",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_item)),
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["w", "fn"],
+    );
+    {
+        let b = add_block(&mut m, fn_apply_w);
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_fn1_inv1,
+                receiver: awp[1],
+                args: Box::new([awp[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+
+    // `driver(p: Object, w: Widget)` exercises `foo(optLam)` + `Function1.invoke1(optLam, null)`
+    // + `optCb = undefined` + `(p as Promise<Any>).then((s: string) => s)`:
+    let (fn_driver, dp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "driver",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_item)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_prom)),
+        &["rawProm", "w"],
+    );
+    {
+        let b = add_block(&mut m, fn_driver);
+        let u = const_undef(&mut m, b);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_opt_cb,
+                val: u,
+            },
+        );
+
+        let opt_obj = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_lam_opt)),
+            Op::NewObject { class: cls_lam_opt },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam_opt_ctor,
+                args: Box::new([opt_obj]),
+            },
+        );
+        let null_v = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::EtsNullValue,
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_fn1_inv1,
+                receiver: opt_obj,
+                args: Box::new([null_v]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_foo,
+                args: Box::new([opt_obj]),
+            },
+        );
+
+        let show_ref = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Op::LoadStaticField {
+                class: cls_glob,
+                field: fld_show,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_apply_w,
+                args: Box::new([dp[1], show_ref]),
+            },
+        );
+
+        let as_prom = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_prom)),
+            Op::CheckCast {
+                val: dp[0],
+                target: cls_prom,
+                non_null: true,
+            },
+        );
+        let then_cb = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_lam_then)),
+            Op::NewObject {
+                class: cls_lam_then,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam_then_ctor,
+                args: Box::new([then_cb]),
+            },
+        );
+        let chained = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_prom)),
+            Op::CallVirt {
+                callee: fn_prom_then,
+                receiver: as_prom,
+                args: Box::new([then_cb]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(chained),
+            },
+        );
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    assert!(
+        dec.text.contains("export let show: (p0: Widget) => string"),
+        "global Function1 field assigned uniform Widget->string lambda must infer exact arrow type:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text
+            .contains("export let optCb: ((p0: Any) => Any) | undefined = undefined;"),
+        "StoreStaticField(undefined) must widen global Function1 field with `| undefined`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text
+            .contains("export function consumeObj(x: Object | null): Object | null"),
+        "fixed-point nullability must propagate Function1.invoke1(optLam, null) -> invoke2 -> consumeObj:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("consumeObj(x as Object | null)"),
+        "erased Any arrow parameter passed to concrete Object|null parameter must cast `as Object | null`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("(x: Any, y?: Any)")
+            && dec
+                .text
+                .contains("export function foo(cb: (p0: Any, p1?: Any) => Any)")
+            && dec
+                .text
+                .contains("export function bar(cb: (p0: Any, p1?: Any) => Any)"),
+        "optional-arity lambda must select invoke2 (`y?: Any`) and refine both foo and bar parameters:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text
+            .contains("export function applyWidget(w: Widget, fn: (p0: Widget) => Any)"),
+        "contravariant concrete invocation `fn(w)` must refine Function1 parameter to `(p0: Widget) => Any`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("as Promise<string>).then(")
+            && !dec.text.contains("cb as (p0: Any, p1: Any) => Any"),
+        "`Promise<Any>.then((s: string) => ...)` must narrow receiver to `Promise<string>` and elide redundant Function2 cast on refined param:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn static_arkts_optional_casts_union_guards_spread_unpack_and_string_join() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_arr = add_class(
+        &mut m,
+        "Lstd/core/Array;",
+        "Array",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_prom = add_class(
+        &mut m,
+        "Lstd/core/Promise;",
+        "Promise",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_fn0 = add_class(
+        &mut m,
+        "Lstd/core/Function0;",
+        "Function0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_fn1 = add_class(
+        &mut m,
+        "Lstd/core/Function1;",
+        "Function1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_null = add_class(
+        &mut m,
+        "Lstd/core/Null;",
+        "Null",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let _ = cls_null;
+    let cls_fn1_or_null = add_class(
+        &mut m,
+        "{ULstd/core/Function1;Lstd/core/Null;}",
+        "Union",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_lam1 = add_class(
+        &mut m,
+        "Lstd/core/Lambda1;",
+        "Lambda1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let cls_lam2 = add_class(
+        &mut m,
+        "Lstd/core/Lambda2;",
+        "Lambda2",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let cls_arr_of_arr = add_class(
+        &mut m,
+        "[Lstd/core/Array;",
+        "FixedArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_fa_obj_or_str = add_class(
+        &mut m,
+        "{U[Lstd/core/Object;Lstd/core/String;}",
+        "Union",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_nested_fa = add_class(
+        &mut m,
+        "[{U[Lstd/core/Object;Lstd/core/String;}",
+        "FixedArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+
+    let (fn_arr_ctor, _) = add_static_func(
+        &mut m,
+        cls_arr,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_arr))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let (fn_arr_concat, _) = add_static_func(
+        &mut m,
+        cls_arr,
+        "concat",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::VARARGS | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Ty::Static(StaticTy::Reference(cls_arr_of_arr)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_arr)),
+        &["this", "items"],
+    );
+    let (fn_str_join_arr, _) = add_static_func(
+        &mut m,
+        cls_str,
+        "join",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Ty::Static(StaticTy::Reference(cls_str)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["arr", "sep"],
+    );
+    let (fn_obj_tostr, _) = add_static_func(
+        &mut m,
+        cls_obj,
+        "toString",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["this"],
+    );
+    let (fn_prom_then_opt, _) = add_static_func(
+        &mut m,
+        cls_prom,
+        "then",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_prom)),
+            Ty::Static(StaticTy::Reference(cls_fn1_or_null)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_prom)),
+        &["this", "onFulfilled"],
+    );
+
+    // `class OptionsA { menuList?: Array<Any>; }`
+    let cls_opts = add_class(
+        &mut m,
+        "Lpkg/OptionsA;",
+        "OptionsA",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_opts.index()].super_class = Some(cls_obj);
+    let fld_menu = add_field(
+        &mut m,
+        cls_opts,
+        "menuList",
+        Ty::Static(StaticTy::Reference(cls_arr)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_opts_ctor, ocp) = add_static_func(
+        &mut m,
+        cls_opts,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::SYNTHETIC,
+        vec![Ty::Static(StaticTy::Reference(cls_opts))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_opts_ctor);
+        let u = const_undef(&mut m, b);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: ocp[0],
+                class: cls_opts,
+                field: fld_menu,
+                val: u,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let fld_func1 = add_field(
+        &mut m,
+        cls_glob,
+        "func1",
+        Ty::Static(StaticTy::Reference(cls_fn0)),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+    let fld_proc_def = add_field(
+        &mut m,
+        cls_glob,
+        "processWithDefaultArray",
+        Ty::Static(StaticTy::Reference(cls_fn1)),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+
+    // 1. Optional-arity lambda `func1: (p0?: Any) => OptionsA | undefined` (Fix 7B: must NOT split
+    //    `=> OptionsA | undefined` into `((p0?: Any) => OptionsA) | undefined`!):
+    let cls_lam_f1 = add_class(
+        &mut m,
+        "Lpkg/%%lambda-f1-0;",
+        "%%lambda-f1-0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_lam_f1.index()].super_class = Some(cls_lam1);
+    m.classes[cls_lam_f1.index()].interfaces.push(cls_fn0);
+    let (fn_lam_f1_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam_f1,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_lam_f1))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_lam_f1_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_f1_helper, f1hp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "lambda_invoke_f1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_opts))],
+        Ty::Static(StaticTy::Reference(cls_opts)),
+        &["p"],
+    );
+    {
+        let b = add_block(&mut m, fn_f1_helper);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(f1hp[0]),
+            },
+        );
+    }
+    let (fn_lam_f1_inv0, lf10) = add_static_func(
+        &mut m,
+        cls_lam_f1,
+        "invoke0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_lam_f1))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this"],
+    );
+    let (fn_lam_f1_inv1, lf11) = add_static_func(
+        &mut m,
+        cls_lam_f1,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_lam_f1)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_opts)),
+        &["this", "p1"],
+    );
+    {
+        let b0 = add_block(&mut m, fn_lam_f1_inv0);
+        let u = const_undef(&mut m, b0);
+        let _ = lf10;
+        let r0 = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Reference(cls_opts)),
+            Op::CallStatic {
+                callee: fn_f1_helper,
+                args: Box::new([u]),
+            },
+        );
+        push_void(&mut m, b0, Op::Return { value: Some(r0) });
+
+        // Fix 1: standalone `CheckCast(non_null: false)` + call to `fn_f1_helper(p1)`
+        // inside optional-arity `invoke1` MUST preserve `OptionsA | undefined`!
+        let b1 = add_block(&mut m, fn_lam_f1_inv1);
+        let _unused_cast = push_val(
+            &mut m,
+            b1,
+            Ty::Static(StaticTy::Reference(cls_opts)),
+            Op::CheckCast {
+                val: lf11[1],
+                target: cls_opts,
+                non_null: false,
+            },
+        );
+        let r1 = push_val(
+            &mut m,
+            b1,
+            Ty::Static(StaticTy::Reference(cls_opts)),
+            Op::CallStatic {
+                callee: fn_f1_helper,
+                args: Box::new([lf11[1]]),
+            },
+        );
+        push_void(&mut m, b1, Op::Return { value: Some(r1) });
+    }
+
+    // 2. Optional-arity lambda `processWithDefaultArray` (`(p1: Any, p2?: Any)` -> `p2 as Array<Any> | undefined`):
+    let cls_lam_pda = add_class(
+        &mut m,
+        "Lpkg/%%lambda-pda-0;",
+        "%%lambda-pda-0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_lam_pda.index()].super_class = Some(cls_lam2);
+    m.classes[cls_lam_pda.index()].interfaces.push(cls_fn1);
+    let (fn_lam_pda_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam_pda,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_lam_pda))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_lam_pda_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_pda_helper, pdahp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "lambda_invoke_pda",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Ty::Static(StaticTy::Reference(cls_arr)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_prom)),
+        &["prefix", "items"],
+    );
+    {
+        let b_check = add_block(&mut m, fn_pda_helper);
+        let b_def = add_block(&mut m, fn_pda_helper);
+        let b_join = add_block(&mut m, fn_pda_helper);
+        let u = const_undef(&mut m, b_check);
+        let is_u = push_val(
+            &mut m,
+            b_check,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Eq,
+                ty: StaticCmpTy::Ref,
+                lhs: pdahp[1],
+                rhs: u,
+            },
+        );
+        push_void(
+            &mut m,
+            b_check,
+            Op::CondBranch {
+                cond: is_u,
+                true_dest: b_def,
+                false_dest: b_join,
+            },
+        );
+        add_normal_edge(&mut m, b_check, b_def);
+        add_normal_edge(&mut m, b_check, b_join);
+
+        let fresh = push_val(
+            &mut m,
+            b_def,
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Op::NewObject { class: cls_arr },
+        );
+        let _ = push_val(
+            &mut m,
+            b_def,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_arr_ctor,
+                args: Box::new([fresh]),
+            },
+        );
+        push_void(&mut m, b_def, Op::Branch { dest: b_join });
+        add_normal_edge(&mut m, b_def, b_join);
+
+        let _arr_phi = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(b_check, pdahp[1]),
+                    PhiInput::normal(b_def, fresh),
+                ],
+            },
+        );
+        let p_res = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::Reference(cls_prom)),
+            Op::CheckCast {
+                val: pdahp[0],
+                target: cls_prom,
+                non_null: true,
+            },
+        );
+        push_void(&mut m, b_join, Op::Return { value: Some(p_res) });
+    }
+    let (fn_lam_pda_inv1, lp1) = add_static_func(
+        &mut m,
+        cls_lam_pda,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_lam_pda)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "p1"],
+    );
+    let (fn_lam_pda_inv2, lp2) = add_static_func(
+        &mut m,
+        cls_lam_pda,
+        "invoke2",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_lam_pda)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "p1", "p2"],
+    );
+    {
+        let b1 = add_block(&mut m, fn_lam_pda_inv1);
+        let s1 = push_val(
+            &mut m,
+            b1,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CheckCast {
+                val: lp1[1],
+                target: cls_str,
+                non_null: true,
+            },
+        );
+        let u = const_undef(&mut m, b1);
+        let r1 = push_val(
+            &mut m,
+            b1,
+            Ty::Static(StaticTy::Reference(cls_prom)),
+            Op::CallStatic {
+                callee: fn_pda_helper,
+                args: Box::new([s1, u]),
+            },
+        );
+        push_void(&mut m, b1, Op::Return { value: Some(r1) });
+
+        let b2 = add_block(&mut m, fn_lam_pda_inv2);
+        let s2 = push_val(
+            &mut m,
+            b2,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CheckCast {
+                val: lp2[1],
+                target: cls_str,
+                non_null: true,
+            },
+        );
+        let _c_arr = push_val(
+            &mut m,
+            b2,
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Op::CheckCast {
+                val: lp2[2],
+                target: cls_arr,
+                non_null: false,
+            },
+        );
+        let r2 = push_val(
+            &mut m,
+            b2,
+            Ty::Static(StaticTy::Reference(cls_prom)),
+            Op::CallStatic {
+                callee: fn_pda_helper,
+                args: Box::new([s2, lp2[2]]),
+            },
+        );
+        push_void(&mut m, b2, Op::Return { value: Some(r2) });
+    }
+
+    // 3. Lambda callback `(s: string) => s` passed to `Promise.then` through `CheckCast({UFunction1,Null})`:
+    let cls_lam_cb = add_class(
+        &mut m,
+        "Lpkg/%%lambda-cb-0;",
+        "%%lambda-cb-0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_lam_cb.index()].super_class = Some(cls_lam1);
+    m.classes[cls_lam_cb.index()].interfaces.push(cls_fn1);
+    let (fn_cb_helper, cbhp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "lambda_invoke_cb",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PRIVATE | Modifiers::STATIC | Modifiers::SYNTHETIC,
+        vec![Ty::Static(StaticTy::Reference(cls_str))],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["s"],
+    );
+    {
+        let b = add_block(&mut m, fn_cb_helper);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(cbhp[0]),
+            },
+        );
+    }
+    let (fn_lam_cb_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam_cb,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_lam_cb))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_lam_cb_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_lam_cb_inv1, cbip) = add_static_func(
+        &mut m,
+        cls_lam_cb,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_lam_cb)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "a0"],
+    );
+    {
+        let b = add_block(&mut m, fn_lam_cb_inv1);
+        let s = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CheckCast {
+                val: cbip[1],
+                target: cls_str,
+                non_null: false,
+            },
+        );
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallStatic {
+                callee: fn_cb_helper,
+                args: Box::new([s]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+
+    // `<cctor>` initializes `func1` and `processWithDefaultArray`:
+    let (fn_cctor, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "<cctor>",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_cctor);
+        let f1_obj = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_lam_f1)),
+            Op::NewObject { class: cls_lam_f1 },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam_f1_ctor,
+                args: Box::new([f1_obj]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_func1,
+                val: f1_obj,
+            },
+        );
+
+        let pda_obj = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_lam_pda)),
+            Op::NewObject { class: cls_lam_pda },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam_pda_ctor,
+                args: Box::new([pda_obj]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_proc_def,
+                val: pda_obj,
+            },
+        );
+        // Also invoke `fn_f1_helper` directly so it stays a standalone top-level helper
+        // and `cls_lam_f1`'s `invoke1` exercises optional-arity `p1 as OptionsA | undefined`:
+        let u_direct = const_undef(&mut m, b);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_opts)),
+            Op::CallStatic {
+                callee: fn_f1_helper,
+                args: Box::new([u_direct]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // Fix 7A: `heeA(opts: OptionsA): Array<Any>` (`menuList !== undefined ? menuList : new Array<Any>()`):
+    let (fn_hee_a, hap) = add_static_func(
+        &mut m,
+        cls_glob,
+        "heeA",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_opts))],
+        Ty::Static(StaticTy::Reference(cls_arr)),
+        &["opts"],
+    );
+    {
+        let b_entry = add_block(&mut m, fn_hee_a);
+        let b_else = add_block(&mut m, fn_hee_a);
+        let b_join = add_block(&mut m, fn_hee_a);
+
+        let menu = push_val(
+            &mut m,
+            b_entry,
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Op::LoadField {
+                obj: hap[0],
+                class: cls_opts,
+                field: fld_menu,
+            },
+        );
+        let u = const_undef(&mut m, b_entry);
+        let ne = push_val(
+            &mut m,
+            b_entry,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Ne,
+                ty: StaticCmpTy::Ref,
+                lhs: menu,
+                rhs: u,
+            },
+        );
+        push_void(
+            &mut m,
+            b_entry,
+            Op::CondBranch {
+                cond: ne,
+                true_dest: b_join,
+                false_dest: b_else,
+            },
+        );
+        add_normal_edge(&mut m, b_entry, b_join);
+        add_normal_edge(&mut m, b_entry, b_else);
+
+        let fresh = push_val(
+            &mut m,
+            b_else,
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Op::NewObject { class: cls_arr },
+        );
+        let _ = push_val(
+            &mut m,
+            b_else,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_arr_ctor,
+                args: Box::new([fresh]),
+            },
+        );
+        push_void(&mut m, b_else, Op::Branch { dest: b_join });
+        add_normal_edge(&mut m, b_else, b_join);
+
+        let out_phi = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(b_entry, menu),
+                    PhiInput::normal(b_else, fresh),
+                ],
+            },
+        );
+        push_void(
+            &mut m,
+            b_join,
+            Op::Return {
+                value: Some(out_phi),
+            },
+        );
+    }
+
+    // Fix 3, 4, 5, 6, 8 combined driver:
+    let (fn_combo, cp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "comboWave2Checks",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_fa_obj_or_str)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_prom)),
+        &["v2", "rawArrA", "rawArrB", "x1", "x2"],
+    );
+    {
+        let b0 = add_block(&mut m, fn_combo);
+        let b1_u = add_block(&mut m, fn_combo);
+        let b1_s = add_block(&mut m, fn_combo);
+        let b1_j = add_block(&mut m, fn_combo);
+        let b2_u = add_block(&mut m, fn_combo);
+        let b2_s = add_block(&mut m, fn_combo);
+        let b2_j = add_block(&mut m, fn_combo);
+
+        // Fix 3: `const v5 = [v2] as FixedArray<FixedArray<Object> | string>; (v5 as FixedArray<Object> | string); v5[0];`
+        let len1 = const_i32(&mut m, b0, 1);
+        let v5 = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Reference(cls_nested_fa)),
+            Op::NewArray {
+                array_class: cls_nested_fa,
+                len: len1,
+            },
+        );
+        let idx0 = const_i32(&mut m, b0, 0);
+        push_void(
+            &mut m,
+            b0,
+            Op::StoreElem {
+                arr: v5,
+                idx: idx0,
+                val: cp[0],
+                elem_ty: StaticElemTy::Ref,
+            },
+        );
+        let _wider_union_cast = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Reference(cls_fa_obj_or_str)),
+            Op::CheckCast {
+                val: v5,
+                target: cls_fa_obj_or_str,
+                non_null: true,
+            },
+        );
+        let idx0_r = const_i32(&mut m, b0, 0);
+        let _elem0 = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Reference(cls_fa_obj_or_str)),
+            Op::LoadElem {
+                arr: v5,
+                idx: idx0_r,
+                elem_ty: StaticElemTy::Ref,
+            },
+        );
+
+        // Fix 5 & 6: dominating `rawArrA as Array<Any>; rawArrB as Array<Any>;` (matching
+        // real `ets2panda` `array_literal_context_matching`) followed by
+        // `const v321 = [rawArrB as Array<Any>] as FixedArray<Any>; const cat = (rawArrA as Array<Any>).concat(...v321); String.join(cat, "");`
+        let _dom_cast_a = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Op::CheckCast {
+                val: cp[1],
+                target: cls_arr,
+                non_null: true,
+            },
+        );
+        let _dom_cast_b = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Op::CheckCast {
+                val: cp[2],
+                target: cls_arr,
+                non_null: true,
+            },
+        );
+        let len_sp = const_i32(&mut m, b0, 1);
+        let v321 = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Reference(cls_arr_of_arr)),
+            Op::NewArray {
+                array_class: cls_arr_of_arr,
+                len: len_sp,
+            },
+        );
+        let cast_b = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Op::CheckCast {
+                val: cp[2],
+                target: cls_arr,
+                non_null: true,
+            },
+        );
+        let i0_sp = const_i32(&mut m, b0, 0);
+        push_void(
+            &mut m,
+            b0,
+            Op::StoreElem {
+                arr: v321,
+                idx: i0_sp,
+                val: cast_b,
+                elem_ty: StaticElemTy::Ref,
+            },
+        );
+        let cast_a = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Op::CheckCast {
+                val: cp[1],
+                target: cls_arr,
+                non_null: true,
+            },
+        );
+        let cat = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Op::CallVirt {
+                callee: fn_arr_concat,
+                receiver: cast_a,
+                args: Box::new([v321]),
+            },
+        );
+        let empty_s = const_str(&mut m, b0, cls_str, "");
+        let _joined = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallStatic {
+                callee: fn_str_join_arr,
+                args: Box::new([cat, empty_s]),
+            },
+        );
+
+        // Fix 4: TWO `if (x_i === undefined)` `toString` diamonds in the SAME function!
+        let u1 = const_undef(&mut m, b0);
+        let c1 = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Eq,
+                ty: StaticCmpTy::Ref,
+                lhs: cp[3],
+                rhs: u1,
+            },
+        );
+        push_void(
+            &mut m,
+            b0,
+            Op::CondBranch {
+                cond: c1,
+                true_dest: b1_u,
+                false_dest: b1_s,
+            },
+        );
+        add_normal_edge(&mut m, b0, b1_u);
+        add_normal_edge(&mut m, b0, b1_s);
+
+        let su1 = const_str(&mut m, b1_u, cls_str, "undefined");
+        push_void(&mut m, b1_u, Op::Branch { dest: b1_j });
+        add_normal_edge(&mut m, b1_u, b1_j);
+
+        let ts1 = push_val(
+            &mut m,
+            b1_s,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallVirt {
+                callee: fn_obj_tostr,
+                receiver: cp[3],
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b1_s, Op::Branch { dest: b1_j });
+        add_normal_edge(&mut m, b1_s, b1_j);
+
+        let _phi1 = push_val(
+            &mut m,
+            b1_j,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::Phi {
+                entries: vec![PhiInput::normal(b1_u, su1), PhiInput::normal(b1_s, ts1)],
+            },
+        );
+        let u2 = const_undef(&mut m, b1_j);
+        let c2 = push_val(
+            &mut m,
+            b1_j,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Eq,
+                ty: StaticCmpTy::Ref,
+                lhs: cp[4],
+                rhs: u2,
+            },
+        );
+        push_void(
+            &mut m,
+            b1_j,
+            Op::CondBranch {
+                cond: c2,
+                true_dest: b2_u,
+                false_dest: b2_s,
+            },
+        );
+        add_normal_edge(&mut m, b1_j, b2_u);
+        add_normal_edge(&mut m, b1_j, b2_s);
+
+        let su2 = const_str(&mut m, b2_u, cls_str, "undefined");
+        push_void(&mut m, b2_u, Op::Branch { dest: b2_j });
+        add_normal_edge(&mut m, b2_u, b2_j);
+
+        let ts2 = push_val(
+            &mut m,
+            b2_s,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallVirt {
+                callee: fn_obj_tostr,
+                receiver: cp[4],
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b2_s, Op::Branch { dest: b2_j });
+        add_normal_edge(&mut m, b2_s, b2_j);
+
+        let phi2 = push_val(
+            &mut m,
+            b2_j,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::Phi {
+                entries: vec![PhiInput::normal(b2_u, su2), PhiInput::normal(b2_s, ts2)],
+            },
+        );
+
+        // Fix 8: `v215` has raw IR `Object` (returned by `Function1.invoke1`), standalone
+        // `v215 as Promise<Any>;`, and `onFulfilled` wrapped in `CheckCast({UFunction1,Null})`!
+        let (fn_fn1_inv1, _) = add_static_func(
+            &mut m,
+            cls_fn1,
+            "invoke1",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_fn1)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "a0"],
+        );
+        let pda_ref = push_val(
+            &mut m,
+            b2_j,
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Op::LoadStaticField {
+                class: cls_glob,
+                field: fld_proc_def,
+            },
+        );
+        let v215 = push_val(
+            &mut m,
+            b2_j,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_fn1_inv1,
+                receiver: pda_ref,
+                args: Box::new([phi2]),
+            },
+        );
+        let _standalone_prom_cast = push_val(
+            &mut m,
+            b2_j,
+            Ty::Static(StaticTy::Reference(cls_prom)),
+            Op::CheckCast {
+                val: v215,
+                target: cls_prom,
+                non_null: true,
+            },
+        );
+        let cb_obj = push_val(
+            &mut m,
+            b2_j,
+            Ty::Static(StaticTy::Reference(cls_lam_cb)),
+            Op::NewObject { class: cls_lam_cb },
+        );
+        let _ = push_val(
+            &mut m,
+            b2_j,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam_cb_ctor,
+                args: Box::new([cb_obj]),
+            },
+        );
+        let cb_union = push_val(
+            &mut m,
+            b2_j,
+            Ty::Static(StaticTy::Reference(cls_fn1_or_null)),
+            Op::CheckCast {
+                val: cb_obj,
+                target: cls_fn1_or_null,
+                non_null: false,
+            },
+        );
+        let v215_as_prom = push_val(
+            &mut m,
+            b2_j,
+            Ty::Static(StaticTy::Reference(cls_prom)),
+            Op::CheckCast {
+                val: v215,
+                target: cls_prom,
+                non_null: true,
+            },
+        );
+        let then_res = push_val(
+            &mut m,
+            b2_j,
+            Ty::Static(StaticTy::Reference(cls_prom)),
+            Op::CallVirt {
+                callee: fn_prom_then_opt,
+                receiver: v215_as_prom,
+                args: Box::new([cb_union]),
+            },
+        );
+        push_void(
+            &mut m,
+            b2_j,
+            Op::Return {
+                value: Some(then_res),
+            },
+        );
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+
+    // Fix 1: `p1 as OptionsA | undefined` and `p2 as Array<Any> | undefined`
+    assert!(
+        dec.text.contains("p1 as OptionsA | undefined")
+            && !dec.text.contains("lambda_invoke_f1(p1 as OptionsA)")
+            && dec.text.contains("p2 as Array<Any> | undefined")
+            && !dec.text.contains("p2 as Array<Any>)"),
+        "optional-arity invokeN CheckCast(non_null: false) and call casts must keep `| undefined`:\n{}",
+        dec.text
+    );
+
+    // Fix 7A & 7B:
+    assert!(
+        dec.text
+            .contains("export function heeA(opts: OptionsA): Array<Any>"),
+        "guarded `menuList !== undefined ? menuList : new Array<Any>()` must NOT widen return to `| undefined`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text
+            .contains("export let func1: (p0?: Any) => OptionsA | undefined =")
+            && !dec.text.contains("((p0?: Any) => OptionsA) | undefined"),
+        "arrow type with nullable return must stay `(p0?: Any) => OptionsA | undefined` (never split at `=>`'s return union):\n{}",
+        dec.text
+    );
+
+    // Fix 3:
+    assert!(
+        !dec.text.contains("as FixedArray<Object> | string)["),
+        "concrete `FixedArray<FixedArray<Object> | string>` base type must NOT be overwritten by top-level union cast:\n{}",
+        dec.text
+    );
+
+    // Fix 4:
+    assert!(
+        dec.text.contains("String(x1)") && dec.text.contains("String(x2)"),
+        "multiple 2-statement `const toString = x.toString(); dst = toString;` branches in one function must all fold to `String(x)`:\n{}",
+        dec.text
+    );
+
+    // Fix 5 & 6:
+    assert!(
+        dec.text
+            .contains("(rawArrA as Array<Any>).concat(rawArrB as Array<Any>)")
+            && !dec.text.contains(".concat(..."),
+        "single-use `FixedArray` spread argument into `.concat(...v)` must unpack directly:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text
+            .contains("String.join(concat as Array<string>, \"\")"),
+        "`String.join(Array, String)` must cast first argument to `Array<string>` without nested `as Array<Any>`:\n{}",
+        dec.text
+    );
+
+    // Fix 8:
+    assert!(
+        dec.text
+            .contains("as Promise<string>).then((s: string): string =>")
+            && !dec.text.contains("as Promise<Any>).then(")
+            && !dec.text.contains("as Promise<Any>) as Promise<string>"),
+        "`Promise.then` on raw `Object` receiver with `{{UFunction1,Null}}`-cast callback must emit `(v as Promise<string>).then((s: string) => ...)`:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn static_arkts_unchecked_cast_null_varargs_rest_cast_any_null_and_undef_param_narrowing() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_null = add_class(
+        &mut m,
+        "Lstd/core/Null;",
+        "Null",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::EXTERNAL,
+    );
+    let cls_fn_r0 = add_class(
+        &mut m,
+        "Lstd/core/FunctionR0;",
+        "FunctionR0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_lam_obj = add_class(
+        &mut m,
+        "Lstd/core/LambdaObject;",
+        "LambdaObject",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let cls_fa_obj = add_class(
+        &mut m,
+        "[Lstd/core/Object;",
+        "FixedArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_fn_r0_invoke, _) = add_static_func(
+        &mut m,
+        cls_fn_r0,
+        "invokeR0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::VARARGS | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_fn_r0)),
+            Ty::Static(StaticTy::Reference(cls_fa_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "p1"],
+    );
+    let cls_a = add_class(
+        &mut m,
+        "Lpkg/TargetA;",
+        "TargetA",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_a.index()].super_class = Some(cls_obj);
+    let (fn_a_ctor, _) = add_static_func(
+        &mut m,
+        cls_a,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_a))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_a_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let fld_v = add_field(
+        &mut m,
+        cls_glob,
+        "v",
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+    let fld_rest_fn = add_field(
+        &mut m,
+        cls_glob,
+        "restFn",
+        Ty::Static(StaticTy::Reference(cls_fn_r0)),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+
+    // Fix 2: Varargs rest-parameter lambda carrier `FunctionR0` (`invokeR0` + `Modifiers::VARARGS`)
+    // must emit `(...p1: FixedArray<Object>): Any => ...`, NEVER `...p1?:` or `| undefined`!
+    let cls_lam_rest = add_class(
+        &mut m,
+        "Lpkg/%%lambda-rest-0;",
+        "%%lambda-rest-0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_lam_rest.index()].super_class = Some(cls_lam_obj);
+    m.classes[cls_lam_rest.index()].interfaces.push(cls_fn_r0);
+    let (fn_lam_rest_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam_rest,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_lam_rest))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_lam_rest_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_lam_rest_inv, lrp) = add_static_func(
+        &mut m,
+        cls_lam_rest,
+        "invokeR0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::VARARGS,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_lam_rest)),
+            Ty::Static(StaticTy::Reference(cls_fa_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "p1"],
+    );
+    {
+        let b = add_block(&mut m, fn_lam_rest_inv);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(lrp[1]),
+            },
+        );
+    }
+
+    // Fix 1: `Op::CheckCast { non_null: false }` on `x: Object | null | undefined`
+    // must emit `x as TargetA | undefined` (NEVER `| null`!).
+    let (fn_unchecked, ucp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "uncheckedCast",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Reference(cls_a)),
+        &["erase"],
+    );
+    {
+        let b = add_block(&mut m, fn_unchecked);
+        let c = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_a)),
+            Op::CheckCast {
+                val: ucp[0],
+                target: cls_a,
+                non_null: false,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(c) });
+    }
+
+    // Fix 3: `anyAsNull(p0)` (`if (null === p0) { p0 as null; v = p0; return; }`)
+    // must preserve `EtsNullValue` on `p0` across `CheckCast(Lstd/core/Null;, non_null: true)`
+    // so `ETSGLOBAL.v` receives `nullable_fields` (`Object | null | undefined`).
+    let (fn_any_as_null, anp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "anyAsNull",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Void),
+        &["p0"],
+    );
+    {
+        let b_entry = add_block(&mut m, fn_any_as_null);
+        let b_then = add_block(&mut m, fn_any_as_null);
+        let b_else = add_block(&mut m, fn_any_as_null);
+
+        let nval = push_val(
+            &mut m,
+            b_entry,
+            Ty::Static(StaticTy::Reference(cls_null)),
+            Op::EtsNullValue,
+        );
+        let eq = push_val(
+            &mut m,
+            b_entry,
+            Ty::Static(StaticTy::U1),
+            Op::EtsEquals {
+                strict: true,
+                lhs: nval,
+                rhs: anp[0],
+            },
+        );
+        push_void(
+            &mut m,
+            b_entry,
+            Op::CondBranch {
+                cond: eq,
+                true_dest: b_then,
+                false_dest: b_else,
+            },
+        );
+        add_normal_edge(&mut m, b_entry, b_then);
+        add_normal_edge(&mut m, b_entry, b_else);
+
+        let _as_null = push_val(
+            &mut m,
+            b_then,
+            Ty::Static(StaticTy::Reference(cls_null)),
+            Op::CheckCast {
+                val: anp[0],
+                target: cls_null,
+                non_null: true,
+            },
+        );
+        push_void(
+            &mut m,
+            b_then,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_v,
+                val: anp[0],
+            },
+        );
+        push_void(&mut m, b_then, Op::Return { value: None });
+
+        push_void(&mut m, b_else, Op::Return { value: None });
+    }
+
+    // Fix 4: `lambda_invoke_6(p0: Object | undefined): Object { p0 as Object; return p0; }`
+    // must propagate `p0 as Object` into `return p0 as Object;`.
+    let (fn_lam_inv6, lip) = add_static_func(
+        &mut m,
+        cls_glob,
+        "lambda_invoke_6",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["p0"],
+    );
+    {
+        let b = add_block(&mut m, fn_lam_inv6);
+        let _standalone_obj = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CheckCast {
+                val: lip[0],
+                target: cls_obj,
+                non_null: true,
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(lip[0]),
+            },
+        );
+    }
+
+    // Item 11: Direct `FunctionR0.invokeR0(restFn, packed)` invocation
+    // must wrap trailing packed `FixedArray<Object>` in `...packed`:
+    let (fn_call_rest, crp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "callRestWithPacked",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_fa_obj))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["packed"],
+    );
+    {
+        let b = add_block(&mut m, fn_call_rest);
+        let fn_ref = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fn_r0)),
+            Op::LoadStaticField {
+                class: cls_glob,
+                field: fld_rest_fn,
+            },
+        );
+        let res = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_fn_r0_invoke,
+                receiver: fn_ref,
+                args: Box::new([crp[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(res) });
+    }
+
+    // `<cctor>` seeds `v = undefined`, `restFn = new %%lambda-rest-0()`, and calls
+    // `uncheckedCast` (with both `null` and `undefined`), `anyAsNull` (with `undefined`),
+    // and `lambda_invoke_6` (with `undefined`):
+    let (fn_cctor, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "<cctor>",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_cctor);
+        let u = const_undef(&mut m, b);
+        let nval = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_null)),
+            Op::EtsNullValue,
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_v,
+                val: u,
+            },
+        );
+
+        let lr_obj = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_lam_rest)),
+            Op::NewObject {
+                class: cls_lam_rest,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam_rest_ctor,
+                args: Box::new([lr_obj]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_rest_fn,
+                val: lr_obj,
+            },
+        );
+
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_a)),
+            Op::CallStatic {
+                callee: fn_unchecked,
+                args: Box::new([u]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_a)),
+            Op::CallStatic {
+                callee: fn_unchecked,
+                args: Box::new([nval]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_any_as_null,
+                args: Box::new([u]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_lam_inv6,
+                args: Box::new([u]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+
+    // Fix 1: `CheckCast { non_null: false }` appends `| undefined` ONLY, NEVER `| null`:
+    assert!(
+        dec.text
+            .contains("export function uncheckedCast(erase: Object | null | undefined)")
+            && dec.text.contains("return erase as TargetA | undefined;")
+            && !dec.text.contains("TargetA | null"),
+        "`CheckCast {{ non_null: false }}` must never append `| null`:\n{}",
+        dec.text
+    );
+
+    // Fix 2: Rest parameter must NEVER be marked optional (`?`) or widened with `| undefined`:
+    assert!(
+        dec.text.contains("(...p1: FixedArray<Object>): Any =>")
+            && !dec.text.contains("FixedArray<Object> | undefined")
+            && !dec.text.contains("...p1?:")
+            && !dec.text.contains("...p0?:"),
+        "varargs rest parameter must never be optional (`?`) or `| undefined`:\n{}",
+        dec.text
+    );
+
+    // Fix 3: `v` in `anyAsNull` (`if (null === p0) { p0 as null; v = p0; }`) must include `| null`:
+    assert!(
+        dec.text
+            .contains("export let v: Object | null | undefined = undefined;"),
+        "`CheckCast(Lstd/core/Null;, non_null: true)` inside `if (null === p0)` must preserve `| null` on `v`:\n{}",
+        dec.text
+    );
+
+    // Fix 4: `lambda_invoke_6(p0: Object | undefined): Object` + `p0 as Object;` must rewrite `return p0 as Object;`:
+    assert!(
+        dec.text
+            .contains("export function lambda_invoke_6(p0: Object | undefined): Object")
+            && dec.text.contains("return p0 as Object;"),
+        "`p0 as Object;` on `p0: Object | undefined` must propagate non-nullish narrowing into `return p0 as Object;`:\n{}",
+        dec.text
+    );
+
+    // Item 11: `FunctionR0.invokeR0` spreads trailing packed array:
+    assert!(
+        dec.text.contains("return restFn(...packed);"),
+        "`FunctionR0.invokeR0(restFn, packed)` must emit `restFn(...packed)`:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn static_arkts_array_and_spread_fold_eval_order_and_scale_soundness() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::EXTERNAL,
+    );
+    let cls_arr = add_class(
+        &mut m,
+        "Lstd/core/Array;",
+        "Array",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_concat_arr = add_class(
+        &mut m,
+        "Lstd/core/ConcatArray;",
+        "ConcatArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_fa_concat = add_class(
+        &mut m,
+        "[Lstd/core/ConcatArray;",
+        "FixedArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_fa_int = add_class(
+        &mut m,
+        "[I",
+        "FixedArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_fa_str = add_class(
+        &mut m,
+        "[Lstd/core/String;",
+        "FixedArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_arr_concat, _) = add_static_func(
+        &mut m,
+        cls_arr,
+        "concat",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::VARARGS | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Ty::Static(StaticTy::Reference(cls_fa_concat)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_arr)),
+        &["this", "items"],
+    );
+
+    // `Cell { val: int }` and `Mutator { value: int; constructor(c: Cell) { c.val += 1; this.value = c.val; } }`
+    let cls_cell = add_class(
+        &mut m,
+        "Lpkg/Cell;",
+        "Cell",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_cell.index()].super_class = Some(cls_obj);
+    let fld_cell_val = add_field(
+        &mut m,
+        cls_cell,
+        "val",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_cell_inc, cip) = add_static_func(
+        &mut m,
+        cls_cell,
+        "inc",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_cell))],
+        Ty::Static(StaticTy::I32),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_cell_inc);
+        let cur = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadField {
+                obj: cip[0],
+                class: cls_cell,
+                field: fld_cell_val,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(cur) });
+    }
+
+    let cls_mut = add_class(
+        &mut m,
+        "Lpkg/Mutator;",
+        "Mutator",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_mut.index()].super_class = Some(cls_obj);
+    let fld_mut_val = add_field(
+        &mut m,
+        cls_mut,
+        "value",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_mut_ctor, _) = add_static_func(
+        &mut m,
+        cls_mut,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_mut)),
+            Ty::Static(StaticTy::Reference(cls_cell)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "c"],
+    );
+
+    let cls_target = add_class(
+        &mut m,
+        "Lpkg/TargetA;",
+        "TargetA",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_target.index()].super_class = Some(cls_obj);
+    let cls_fa_target = add_class(
+        &mut m,
+        "[Lpkg/TargetA;",
+        "FixedArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let (fn_side_effect, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "sideEffect",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    let (fn_take_target, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "takeTarget",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::VARARGS | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_target)),
+            Ty::Static(StaticTy::Reference(cls_fa_int)),
+        ],
+        Ty::Static(StaticTy::I32),
+        &["t", "rest"],
+    );
+
+    // 1A: `arr[0] = cell.val; const t = new Mutator(cell); arr[1] = t.value;` MUST NOT fold!
+    let (fn_mut_arr, map) = add_static_func(
+        &mut m,
+        cls_glob,
+        "noFoldAcrossMutatingNew",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_cell))],
+        Ty::Static(StaticTy::Reference(cls_fa_int)),
+        &["cell"],
+    );
+    {
+        let b = add_block(&mut m, fn_mut_arr);
+        let len2 = const_i32(&mut m, b, 2);
+        let arr = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fa_int)),
+            Op::NewArray {
+                array_class: cls_fa_int,
+                len: len2,
+            },
+        );
+        let cval = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadField {
+                obj: map[0],
+                class: cls_cell,
+                field: fld_cell_val,
+            },
+        );
+        let i0 = const_i32(&mut m, b, 0);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreElem {
+                arr,
+                idx: i0,
+                val: cval,
+                elem_ty: StaticElemTy::I32,
+            },
+        );
+        let mobj = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_mut)),
+            Op::NewObject { class: cls_mut },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_mut_ctor,
+                args: Box::new([mobj, map[0]]),
+            },
+        );
+        let mval = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadField {
+                obj: mobj,
+                class: cls_mut,
+                field: fld_mut_val,
+            },
+        );
+        let i1 = const_i32(&mut m, b, 1);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreElem {
+                arr,
+                idx: i1,
+                val: mval,
+                elem_ty: StaticElemTy::I32,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(arr) });
+    }
+
+    // 1B: `arr[0] = x as TargetA; sideEffect(); arr[1] = y;` MUST NOT fold!
+    let (fn_throw_arr, tap) = add_static_func(
+        &mut m,
+        cls_glob,
+        "noFoldAcrossThrowingCastAndCall",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_target)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_fa_target)),
+        &["x", "y"],
+    );
+    {
+        let b = add_block(&mut m, fn_throw_arr);
+        let len2 = const_i32(&mut m, b, 2);
+        let arr = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fa_target)),
+            Op::NewArray {
+                array_class: cls_fa_target,
+                len: len2,
+            },
+        );
+        let x_cast = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_target)),
+            Op::CheckCast {
+                val: tap[0],
+                target: cls_target,
+                non_null: true,
+            },
+        );
+        let i0 = const_i32(&mut m, b, 0);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreElem {
+                arr,
+                idx: i0,
+                val: x_cast,
+                elem_ty: StaticElemTy::Ref,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_side_effect,
+                args: Box::new([]),
+            },
+        );
+        let i1 = const_i32(&mut m, b, 1);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreElem {
+                arr,
+                idx: i1,
+                val: tap[1],
+                elem_ty: StaticElemTy::Ref,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(arr) });
+    }
+
+    // 1C: 40 (`> 32`) complete `FixedArray<string>` literals
+    // AND 40 incomplete `new FixedArray<string>(2)` allocations in one block!
+    let (fn_many_arrs, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "foldFortyArraysWithoutCap",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Reference(cls_fa_str)),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_many_arrs);
+        let mut last_complete = None;
+        for k in 0..40i32 {
+            let len_inc = const_i32(&mut m, b, 2);
+            let _incomplete = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(cls_fa_str)),
+                Op::NewArray {
+                    array_class: cls_fa_str,
+                    len: len_inc,
+                },
+            );
+            let len1 = const_i32(&mut m, b, 1);
+            let arr = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(cls_fa_str)),
+                Op::NewArray {
+                    array_class: cls_fa_str,
+                    len: len1,
+                },
+            );
+            let s = const_str(&mut m, b, cls_str, &format!("item_{k}"));
+            let i0 = const_i32(&mut m, b, 0);
+            push_void(
+                &mut m,
+                b,
+                Op::StoreElem {
+                    arr,
+                    idx: i0,
+                    val: s,
+                    elem_ty: StaticElemTy::Ref,
+                },
+            );
+            last_complete = Some(arr);
+        }
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: last_complete,
+            },
+        );
+    }
+
+    // 2A: `const arr = [c.val] as FixedArray<int>; return takeTarget(x as TargetA, ...arr);`
+    // (`c.val` is an inlined `PropName` field read and `x as TargetA` is an undominated throwing cast) MUST NOT unpack!
+    let (fn_no_unpack_call, nup) = add_static_func(
+        &mut m,
+        cls_glob,
+        "noUnpackFieldReadSpreadAcrossThrowingCast",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_cell)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::I32),
+        &["c", "x"],
+    );
+    {
+        let b = add_block(&mut m, fn_no_unpack_call);
+        let len1 = const_i32(&mut m, b, 1);
+        let arr = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fa_int)),
+            Op::NewArray {
+                array_class: cls_fa_int,
+                len: len1,
+            },
+        );
+        let fld_v = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadField {
+                obj: nup[0],
+                class: cls_cell,
+                field: fld_cell_val,
+            },
+        );
+        let i0 = const_i32(&mut m, b, 0);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreElem {
+                arr,
+                idx: i0,
+                val: fld_v,
+                elem_ty: StaticElemTy::I32,
+            },
+        );
+        let x_as_t = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_target)),
+            Op::CheckCast {
+                val: nup[1],
+                target: cls_target,
+                non_null: true,
+            },
+        );
+        let res = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_take_target,
+                args: Box::new([x_as_t, arr]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(res) });
+    }
+
+    // 2B: Undominated casts `const arr = [rawB as ConcatArray<Any>]; (rawA as Array<Any>).concat(...arr)` MUST NOT unpack!
+    let (fn_no_unpack_cast, ucp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "noUnpackUndominatedCastSpread",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_arr)),
+        &["rawA", "rawB"],
+    );
+    {
+        let b = add_block(&mut m, fn_no_unpack_cast);
+        let len1 = const_i32(&mut m, b, 1);
+        let arr = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fa_concat)),
+            Op::NewArray {
+                array_class: cls_fa_concat,
+                len: len1,
+            },
+        );
+        let cb = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_concat_arr)),
+            Op::CheckCast {
+                val: ucp[1],
+                target: cls_concat_arr,
+                non_null: true,
+            },
+        );
+        let i0 = const_i32(&mut m, b, 0);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreElem {
+                arr,
+                idx: i0,
+                val: cb,
+                elem_ty: StaticElemTy::Ref,
+            },
+        );
+        let ca = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Op::CheckCast {
+                val: ucp[0],
+                target: cls_arr,
+                non_null: true,
+            },
+        );
+        let res = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Op::CallVirt {
+                callee: fn_arr_concat,
+                receiver: ca,
+                args: Box::new([arr]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(res) });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+
+    // 1A: `noFoldAcrossMutatingNew` keeps `new FixedArray<int>(2)` and `[0] = c.val`:
+    let mut_sec = dec
+        .text
+        .split("export function noFoldAcrossMutatingNew")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .unwrap();
+    assert!(
+        mut_sec.contains("new FixedArray<int>(2)") && mut_sec.contains("[0] = cell.val;"),
+        "mutating `new Mutator(cell)` must block `FixedArray` literal folding:\n{mut_sec}"
+    );
+
+    // 1B: `noFoldAcrossThrowingCastAndCall` keeps `new FixedArray<TargetA>(2)` before `sideEffect()`:
+    let throw_sec = dec
+        .text
+        .split("export function noFoldAcrossThrowingCastAndCall")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .unwrap();
+    assert!(
+        throw_sec.contains("new FixedArray<TargetA>(2)")
+            && throw_sec.contains("[0] = x as TargetA;")
+            && throw_sec.contains("sideEffect();"),
+        "throwing `x as TargetA` must not fold across `sideEffect()`:\n{throw_sec}"
+    );
+
+    // 1C: All 40 complete arrays folded (`"item_0"` .. `"item_39"`), no 32-array cap!
+    for k in [0, 31, 32, 39] {
+        let needle = format!("[\"item_{k}\"] as FixedArray<string>");
+        assert!(
+            dec.text.contains(&needle),
+            "expected array #{k} (`> 32`) to fold without cap, missing `{needle}`:\n{}",
+            dec.text
+        );
+    }
+
+    let _ = fn_cell_inc;
+    // 2A & 2B: Neither `noUnpackFieldReadSpreadAcrossThrowingCast` nor `noUnpackUndominatedCastSpread` unpacks!
+    let sp_call_sec = dec
+        .text
+        .split("export function noUnpackFieldReadSpreadAcrossThrowingCast")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .unwrap();
+    assert!(
+        sp_call_sec.contains("[c.val] as FixedArray<int>")
+            && sp_call_sec.contains("takeTarget(x as TargetA, ..."),
+        "`[c.val]` spread must not commute past throwing `x as TargetA`:\n{sp_call_sec}"
+    );
+
+    let sp_cast_sec = dec
+        .text
+        .split("export function noUnpackUndominatedCastSpread")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .unwrap();
+    assert!(
+        sp_cast_sec.contains("[rawB as ConcatArray<Any>] as FixedArray<Any>")
+            && sp_cast_sec.contains("(rawA as Array<Any>).concat(..."),
+        "undominated `rawB as ConcatArray<Any>` spread must not commute past `rawA as Array<Any>`:\n{sp_cast_sec}"
+    );
+}
+
+#[test]
+fn static_arkts_contradictory_checkcast_independent_union_cast_promise_bang_and_string_coercion_guards()
+ {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::EXTERNAL,
+    );
+    let cls_prom = add_class(
+        &mut m,
+        "Lstd/core/Promise;",
+        "Promise",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_fn1 = add_class(
+        &mut m,
+        "Lstd/core/Function1;",
+        "Function1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_lam1 = add_class(
+        &mut m,
+        "Lstd/core/Lambda1;",
+        "Lambda1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let (fn_prom_then, _) = add_static_func(
+        &mut m,
+        cls_prom,
+        "then",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_prom)),
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_prom)),
+        &["this", "onFulfilled"],
+    );
+    let (fn_obj_tostr, _) = add_static_func(
+        &mut m,
+        cls_obj,
+        "toString",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["this"],
+    );
+
+    let cls_widget = add_class(
+        &mut m,
+        "Lpkg/Widget;",
+        "Widget",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_widget.index()].super_class = Some(cls_obj);
+    let (fn_widget_tostr, _) = add_static_func(
+        &mut m,
+        cls_widget,
+        "toString",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_widget))],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["this"],
+    );
+
+    let cls_ta = add_class(
+        &mut m,
+        "Lpkg/TypeA;",
+        "TypeA",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    let cls_tb = add_class(
+        &mut m,
+        "Lpkg/TypeB;",
+        "TypeB",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE,
+    );
+    let cls_tc = add_class(
+        &mut m,
+        "Lpkg/TypeC;",
+        "TypeC",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE,
+    );
+    let cls_tb_or_tc = add_class(
+        &mut m,
+        "{ULpkg/TypeB;Lpkg/TypeC;}",
+        "{ULpkg/TypeB;Lpkg/TypeC;}",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+
+    // Arrow `(s: string): string => s` for `((p!) as Promise<Any>).then(...)`
+    let cls_cb = add_class(
+        &mut m,
+        "Lpkg/%%lambda-then-0;",
+        "%%lambda-then-0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_cb.index()].super_class = Some(cls_lam1);
+    m.classes[cls_cb.index()].interfaces.push(cls_fn1);
+    let (fn_cb_ctor, _) = add_static_func(
+        &mut m,
+        cls_cb,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_cb))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_cb_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let (fn_cb_body, cbp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "lambda_invoke_then_0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::SYNTHETIC,
+        vec![Ty::Static(StaticTy::Reference(cls_str))],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["s"],
+    );
+    {
+        let b = add_block(&mut m, fn_cb_body);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(cbp[0]),
+            },
+        );
+    }
+    let (fn_cb_inv1, cip1) = add_static_func(
+        &mut m,
+        cls_cb,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_cb)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "p1"],
+    );
+    {
+        let b = add_block(&mut m, fn_cb_inv1);
+        let as_str = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CheckCast {
+                val: cip1[1],
+                target: cls_str,
+                non_null: true,
+            },
+        );
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallStatic {
+                callee: fn_cb_body,
+                args: Box::new([as_str]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+    let (fn_ok, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "ok",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+
+    // Item 3: `if (x === undefined) { x as Widget | undefined; ok(); }`
+    let (fn_contradictory_cast, ccp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "checkCastInNullishBranch",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Void),
+        &["x"],
+    );
+    {
+        let b0 = add_block(&mut m, fn_contradictory_cast);
+        let b_then = add_block(&mut m, fn_contradictory_cast);
+        let b_join = add_block(&mut m, fn_contradictory_cast);
+        let u = const_undef(&mut m, b0);
+        let eq = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::U1),
+            Op::EtsEquals {
+                strict: true,
+                lhs: ccp[0],
+                rhs: u,
+            },
+        );
+        push_void(
+            &mut m,
+            b0,
+            Op::CondBranch {
+                cond: eq,
+                true_dest: b_then,
+                false_dest: b_join,
+            },
+        );
+        add_normal_edge(&mut m, b0, b_then);
+        add_normal_edge(&mut m, b0, b_join);
+
+        let _ = push_val(
+            &mut m,
+            b_then,
+            Ty::Static(StaticTy::Reference(cls_widget)),
+            Op::CheckCast {
+                val: ccp[0],
+                target: cls_widget,
+                non_null: false,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b_then,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_ok,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_then, Op::Branch { dest: b_join });
+        add_normal_edge(&mut m, b_then, b_join);
+
+        push_void(&mut m, b_join, Op::Return { value: None });
+    }
+
+    // Item 4A: `x as TypeA; return x as TypeB | TypeC;` preserves `TypeB | TypeC`!
+    let (fn_indep_cast, icp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "independentUnionRuntimeCast",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Reference(cls_tb_or_tc)),
+        &["x"],
+    );
+    {
+        let b = add_block(&mut m, fn_indep_cast);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_ta)),
+            Op::CheckCast {
+                val: icp[0],
+                target: cls_ta,
+                non_null: true,
+            },
+        );
+        let bc = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_tb_or_tc)),
+            Op::CheckCast {
+                val: icp[0],
+                target: cls_tb_or_tc,
+                non_null: true,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(bc) });
+    }
+
+    // Item 4B: `(p as TargetA as Promise<Any>).then((s: string) => s)`
+    // preserves intermediate non-redundant cast `(p as TargetA)` while upgrading `Promise<Any>` -> `Promise<string>`!
+    let (fn_prom_bang, pbp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "promiseThenPreservesInnerCast",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Reference(cls_prom)),
+        &["p"],
+    );
+    {
+        let b = add_block(&mut m, fn_prom_bang);
+        let cb = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_cb)),
+            Op::NewObject { class: cls_cb },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_cb_ctor,
+                args: Box::new([cb]),
+            },
+        );
+        let as_ta = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_ta)),
+            Op::CheckCast {
+                val: pbp[0],
+                target: cls_ta,
+                non_null: true,
+            },
+        );
+        let as_prom = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_prom)),
+            Op::CheckCast {
+                val: as_ta,
+                target: cls_prom,
+                non_null: true,
+            },
+        );
+        let res = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_prom)),
+            Op::CallVirt {
+                callee: fn_prom_then,
+                receiver: as_prom,
+                args: Box::new([cb]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(res) });
+    }
+
+    // Item 5A: Loose `x == undefined` (`strict: false`) MUST NOT fold to `String(x)`!
+    let (fn_loose_str, lsp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "looseEqDoesNotFoldToString",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["x"],
+    );
+    {
+        let b0 = add_block(&mut m, fn_loose_str);
+        let bu = add_block(&mut m, fn_loose_str);
+        let bs = add_block(&mut m, fn_loose_str);
+        let bj = add_block(&mut m, fn_loose_str);
+        let u = const_undef(&mut m, b0);
+        let eq = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::U1),
+            Op::EtsEquals {
+                strict: false,
+                lhs: lsp[0],
+                rhs: u,
+            },
+        );
+        push_void(
+            &mut m,
+            b0,
+            Op::CondBranch {
+                cond: eq,
+                true_dest: bu,
+                false_dest: bs,
+            },
+        );
+        add_normal_edge(&mut m, b0, bu);
+        add_normal_edge(&mut m, b0, bs);
+
+        let s_u = const_str(&mut m, bu, cls_str, "undefined");
+        push_void(&mut m, bu, Op::Branch { dest: bj });
+        add_normal_edge(&mut m, bu, bj);
+
+        let s_c = push_val(
+            &mut m,
+            bs,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallVirt {
+                callee: fn_obj_tostr,
+                receiver: lsp[0],
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, bs, Op::Branch { dest: bj });
+        add_normal_edge(&mut m, bs, bj);
+
+        let phi = push_val(
+            &mut m,
+            bj,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::Phi {
+                entries: vec![PhiInput::normal(bu, s_u), PhiInput::normal(bs, s_c)],
+            },
+        );
+        push_void(&mut m, bj, Op::Return { value: Some(phi) });
+    }
+
+    // Item 5B: `(x as Widget).toString()` MUST NOT fold to `String(x)`!
+    let (fn_cast_str, csp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "castReceiverDoesNotFoldToString",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["x"],
+    );
+    {
+        let b0 = add_block(&mut m, fn_cast_str);
+        let bu = add_block(&mut m, fn_cast_str);
+        let bs = add_block(&mut m, fn_cast_str);
+        let bj = add_block(&mut m, fn_cast_str);
+        let u = const_undef(&mut m, b0);
+        let eq = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::U1),
+            Op::EtsEquals {
+                strict: true,
+                lhs: csp[0],
+                rhs: u,
+            },
+        );
+        push_void(
+            &mut m,
+            b0,
+            Op::CondBranch {
+                cond: eq,
+                true_dest: bu,
+                false_dest: bs,
+            },
+        );
+        add_normal_edge(&mut m, b0, bu);
+        add_normal_edge(&mut m, b0, bs);
+
+        let s_u = const_str(&mut m, bu, cls_str, "undefined");
+        push_void(&mut m, bu, Op::Branch { dest: bj });
+        add_normal_edge(&mut m, bu, bj);
+
+        let x_w = push_val(
+            &mut m,
+            bs,
+            Ty::Static(StaticTy::Reference(cls_widget)),
+            Op::CheckCast {
+                val: csp[0],
+                target: cls_widget,
+                non_null: true,
+            },
+        );
+        let s_c = push_val(
+            &mut m,
+            bs,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallVirt {
+                callee: fn_widget_tostr,
+                receiver: x_w,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, bs, Op::Branch { dest: bj });
+        add_normal_edge(&mut m, bs, bj);
+
+        let phi = push_val(
+            &mut m,
+            bj,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::Phi {
+                entries: vec![PhiInput::normal(bu, s_u), PhiInput::normal(bs, s_c)],
+            },
+        );
+        push_void(&mut m, bj, Op::Return { value: Some(phi) });
+    }
+
+    // Seed `checkCastInNullishBranch(undefined)` & `promiseThenPreservesNonNull(undefined)`
+    let (fn_cctor, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "<cctor>",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_cctor);
+        let u = const_undef(&mut m, b);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_contradictory_cast,
+                args: Box::new([u]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_prom)),
+            Op::CallStatic {
+                callee: fn_prom_bang,
+                args: Box::new([u]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let _ = (cls_tb, cls_tc);
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+
+    // Item 3: `checkCastInNullishBranch` has NO `!` inside `if (x === undefined)`:
+    let cc_sec = dec
+        .text
+        .split("export function checkCastInNullishBranch")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .unwrap();
+    assert!(
+        cc_sec.contains("x as Widget | undefined;") && !cc_sec.contains('!'),
+        "`Op::CheckCast` in `if (x === undefined)` must never inject `!` (`NullPointerError`):\n{cc_sec}"
+    );
+
+    // Item 4A: `independentUnionRuntimeCast` keeps `return x as TypeB | TypeC;`:
+    assert!(
+        dec.text.contains("return x as TypeB | TypeC;"),
+        "`x as TypeA;` must not overwrite an independent `return x as TypeB | TypeC;`:\n{}",
+        dec.text
+    );
+
+    // Item 4B: `promiseThenPreservesInnerCast` preserves `(p as TypeA)` inside `as Promise<string>`:
+    assert!(
+        dec.text.contains("((p as TypeA) as Promise<string>).then(")
+            || dec.text.contains("(p as TypeA as Promise<string>).then("),
+        "`Promise.then` receiver upgrade must preserve inner distinct `p as TypeA` cast:\n{}",
+        dec.text
+    );
+
+    // Item 5A & 5B: Neither `looseEqDoesNotFoldToString` nor `castReceiverDoesNotFoldToString` emits `String(x)`:
+    let loose_sec = dec
+        .text
+        .split("export function looseEqDoesNotFoldToString")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .unwrap();
+    assert!(
+        !loose_sec.contains("String(x)") && loose_sec.contains("x.toString()"),
+        "loose `x == undefined` must not fold to `String(x)`:\n{loose_sec}"
+    );
+
+    let cast_sec = dec
+        .text
+        .split("export function castReceiverDoesNotFoldToString")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .unwrap();
+    assert!(
+        !cast_sec.contains("String(x)") && cast_sec.contains("(x as Widget).toString()"),
+        "`(x as Widget).toString()` must not fold to `String(x)`:\n{cast_sec}"
+    );
+}
+
+#[test]
+fn static_arkts_deep_worklist_convergence_exact_annotations_bridge_verify_utf8_and_nominal_stateful_lambda()
+ {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_null = add_class(
+        &mut m,
+        "Lstd/core/Null;",
+        "Null",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::EXTERNAL,
+    );
+    let cls_byte_box = add_class(
+        &mut m,
+        "Lstd/core/Byte;",
+        "Byte",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::EXTERNAL,
+    );
+    let cls_fn0 = add_class(
+        &mut m,
+        "Lstd/core/Function0;",
+        "Function0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_fn1 = add_class(
+        &mut m,
+        "Lstd/core/Function1;",
+        "Function1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let (fn_fn0_inv0, _) = add_static_func(
+        &mut m,
+        cls_fn0,
+        "invoke0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_fn0))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this"],
+    );
+    let (fn_fn1_inv1, _) = add_static_func(
+        &mut m,
+        cls_fn1,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "p1"],
+    );
+    let cls_lam0 = add_class(
+        &mut m,
+        "Lstd/core/Lambda0;",
+        "Lambda0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let cls_lam1 = add_class(
+        &mut m,
+        "Lstd/core/Lambda1;",
+        "Lambda1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+
+    // Optional-0-arg `Lambda1` implementing both `Function0` (`invoke0`) and `Function1` (`invoke1`):
+    let cls_opt_lam = add_class(
+        &mut m,
+        "Lpkg/%%lambda-opt-0;",
+        "%%lambda-opt-0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_opt_lam.index()].super_class = Some(cls_lam1);
+    m.classes[cls_opt_lam.index()].interfaces.push(cls_fn0);
+    m.classes[cls_opt_lam.index()].interfaces.push(cls_fn1);
+    let (fn_opt_lam_ctor, _) = add_static_func(
+        &mut m,
+        cls_opt_lam,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_opt_lam))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_opt_lam_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_opt_inv1, oip1) = add_static_func(
+        &mut m,
+        cls_opt_lam,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_opt_lam)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "p1"],
+    );
+    {
+        let b = add_block(&mut m, fn_opt_inv1);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(oip1[1]),
+            },
+        );
+    }
+    let (fn_opt_inv0, oip0) = add_static_func(
+        &mut m,
+        cls_opt_lam,
+        "invoke0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_opt_lam))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_opt_inv0);
+        let u = const_undef(&mut m, b);
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_opt_inv1,
+                receiver: oip0[0],
+                args: Box::new([u]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+
+    // Item 7A: User annotation `@my.app.InterfaceObjectLiteral` (NOT `std.annotations`)
+    // must NOT trigger compiler `@InterfaceObjectLiteral` `req!: string;` emission!
+    let cls_user_ann = add_class(
+        &mut m,
+        "Lmy/app/InterfaceObjectLiteral;",
+        "InterfaceObjectLiteral",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ANNOTATION | Modifiers::EXTERNAL,
+    );
+    let cls_req_iface = add_class(
+        &mut m,
+        "Lpkg/ReqIface;",
+        "ReqIface",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE,
+    );
+    let _ = add_static_func(
+        &mut m,
+        cls_req_iface,
+        "%%get-req",
+        FunctionKind::Getter,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+        vec![Ty::Static(StaticTy::Reference(cls_req_iface))],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["this"],
+    );
+    let cls_user_lit = add_class(
+        &mut m,
+        "Lpkg/UserAnnotatedImpl;",
+        "UserAnnotatedImpl",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_user_lit.index()].super_class = Some(cls_obj);
+    m.classes[cls_user_lit.index()]
+        .interfaces
+        .push(cls_req_iface);
+    m.classes[cls_user_lit.index()]
+        .annotations
+        .push(Annotation {
+            class: cls_user_ann,
+            elements: Vec::new(),
+        });
+    let fld_user_req = add_field(
+        &mut m,
+        cls_user_lit,
+        "req",
+        Ty::Static(StaticTy::Reference(cls_str)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_user_lit_ctor, ulcp) = add_static_func(
+        &mut m,
+        cls_user_lit,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::SYNTHETIC,
+        vec![Ty::Static(StaticTy::Reference(cls_user_lit))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_user_lit_ctor);
+        let u = const_undef(&mut m, b);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: ulcp[0],
+                class: cls_user_lit,
+                field: fld_user_req,
+                val: u,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // Item 7B: `SubIface extends BaseIface` where concrete `BadImpl`
+    // has a NON-forwarding `process(Object): Object` (`return p1;`) MUST NOT suppress `SubIface::process(byte)`!
+    let cls_base_if = add_class(
+        &mut m,
+        "Lpkg/BaseIface;",
+        "BaseIface",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE,
+    );
+    let _ = add_static_func(
+        &mut m,
+        cls_base_if,
+        "process",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_base_if)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "p1"],
+    );
+    let cls_sub_if = add_class(
+        &mut m,
+        "Lpkg/SubIface;",
+        "SubIface",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE,
+    );
+    m.classes[cls_sub_if.index()].interfaces.push(cls_base_if);
+    let _ = add_static_func(
+        &mut m,
+        cls_sub_if,
+        "process",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_sub_if)),
+            Ty::Static(StaticTy::I8),
+        ],
+        Ty::Static(StaticTy::I8),
+        &["this", "p1"],
+    );
+    let cls_bad_impl = add_class(
+        &mut m,
+        "Lpkg/BadImpl;",
+        "BadImpl",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_bad_impl.index()].super_class = Some(cls_obj);
+    m.classes[cls_bad_impl.index()].interfaces.push(cls_sub_if);
+    let (fn_bad_byte, bbp) = add_static_func(
+        &mut m,
+        cls_bad_impl,
+        "process",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_bad_impl)),
+            Ty::Static(StaticTy::I8),
+        ],
+        Ty::Static(StaticTy::I8),
+        &["this", "p1"],
+    );
+    {
+        let b = add_block(&mut m, fn_bad_byte);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(bbp[1]),
+            },
+        );
+    }
+    let (fn_bad_obj, bop) = add_static_func(
+        &mut m,
+        cls_bad_impl,
+        "process",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_bad_impl)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "p1"],
+    );
+    {
+        // Independent overload `return p1;` (does NOT call `fn_bad_byte`!).
+        let b = add_block(&mut m, fn_bad_obj);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(bop[1]),
+            },
+        );
+    }
+
+    // Item 8: Multibyte Unicode class & union descriptors (`猫`, `犬`, `🚀`)
+    let cls_cat = add_class(
+        &mut m,
+        "Lpkg/猫;",
+        "猫",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_cat.index()].super_class = Some(cls_obj);
+    let cls_dog = add_class(
+        &mut m,
+        "Lpkg/犬;",
+        "犬",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_dog.index()].super_class = Some(cls_obj);
+    let cls_cat_or_dog = add_class(
+        &mut m,
+        "{ULpkg/猫;Lpkg/犬;}",
+        "{ULpkg/猫;Lpkg/犬;}",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_malformed_utf8_union = add_class(
+        &mut m,
+        "{ULpkg/猫;🚀Lstd/core/Null;}",
+        "{ULpkg/猫;🚀Lstd/core/Null;}",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+
+    // Item 10: Stateful (field-mutating, non-foldable) local `Lpkg/%%lambda-stateful;`
+    // must emit `export class __lambda_stateful` and type locals as `__lambda_stateful`!
+    let cls_stateful_lam = add_class(
+        &mut m,
+        "Lpkg/%%lambda-stateful;",
+        "%%lambda-stateful",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_stateful_lam.index()].super_class = Some(cls_lam0);
+    m.classes[cls_stateful_lam.index()].interfaces.push(cls_fn0);
+    let fld_count = add_field(
+        &mut m,
+        cls_stateful_lam,
+        "count",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_sl_ctor, slcp) = add_static_func(
+        &mut m,
+        cls_stateful_lam,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_stateful_lam))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_sl_ctor);
+        let z = const_i32(&mut m, b, 0);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: slcp[0],
+                class: cls_stateful_lam,
+                field: fld_count,
+                val: z,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_sl_inv0, slip) = add_static_func(
+        &mut m,
+        cls_stateful_lam,
+        "invoke0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_stateful_lam))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this"],
+    );
+    {
+        // Mutates `this.count` inside `invoke0` -> disqualified from arrow folding!
+        let b = add_block(&mut m, fn_sl_inv0);
+        let one = const_i32(&mut m, b, 1);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: slip[0],
+                class: cls_stateful_lam,
+                field: fld_count,
+                val: one,
+            },
+        );
+        let u = const_undef(&mut m, b);
+        push_void(&mut m, b, Op::Return { value: Some(u) });
+    }
+
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+
+    // Item 6A: 7-hop `Function0` -> optional `(p0?: string) => Any` forwarding chain!
+    let mut hop_fids: Vec<(FuncId, Vec<ValueId>)> = Vec::new();
+    for h in 0..7 {
+        let pair = add_static_func(
+            &mut m,
+            cls_glob,
+            &format!("fnHop{}", h + 1),
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_fn0)),
+                Ty::Static(StaticTy::Reference(cls_str)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["cb", "arg"],
+        );
+        hop_fids.push(pair);
+    }
+    for h in 0..6 {
+        let (fid, hp) = hop_fids[h].clone();
+        let next_fid = hop_fids[h + 1].0;
+        let b = add_block(&mut m, fid);
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: next_fid,
+                args: Box::new([hp[0], hp[1]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+    {
+        // Leaf `fnHop7` invokes `cb.invoke0()` AND `(cb as Function1).invoke1(arg)`:
+        let (fid7, hp7) = hop_fids[6].clone();
+        let b = add_block(&mut m, fid7);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_fn0_inv0,
+                receiver: hp7[0],
+                args: Box::new([]),
+            },
+        );
+        let cb_as_fn1 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Op::CheckCast {
+                val: hp7[0],
+                target: cls_fn1,
+                non_null: true,
+            },
+        );
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_fn1_inv1,
+                receiver: cb_as_fn1,
+                args: Box::new([hp7[1]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+
+    // Item 6B: 8-hop nullability forwarding chain (`> 6` rounds)!
+    let mut null_hops: Vec<(FuncId, Vec<ValueId>)> = Vec::new();
+    for h in 0..8 {
+        let pair = add_static_func(
+            &mut m,
+            cls_glob,
+            &format!("nullHop{}", h + 1),
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+            vec![Ty::Static(StaticTy::Reference(cls_str))],
+            Ty::Static(StaticTy::Reference(cls_str)),
+            &["s"],
+        );
+        null_hops.push(pair);
+    }
+    for h in 0..7 {
+        let (fid, np) = null_hops[h].clone();
+        let next_fid = null_hops[h + 1].0;
+        let b = add_block(&mut m, fid);
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallStatic {
+                callee: next_fid,
+                args: Box::new([np[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+    {
+        let (fid8, np8) = null_hops[7].clone();
+        let b = add_block(&mut m, fid8);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(np8[0]),
+            },
+        );
+    }
+
+    // Unicode + Stateful Lambda user function:
+    let (fn_unicode_and_stateful, usp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "useUnicodeAndStatefulLambda",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_cat_or_dog)),
+            Ty::Static(StaticTy::Reference(cls_malformed_utf8_union)),
+            Ty::Static(StaticTy::Reference(cls_stateful_lam)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_stateful_lam)),
+        &["pet", "weird", "lam"],
+    );
+    {
+        let b = add_block(&mut m, fn_unicode_and_stateful);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(usp[2]),
+            },
+        );
+    }
+
+    // `<cctor>` seeds `fnHop1(new %%lambda-opt-0(), "hi")` and `nullHop1(undefined)`:
+    let (fn_cctor, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "<cctor>",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_cctor);
+        let lam = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_opt_lam)),
+            Op::NewObject { class: cls_opt_lam },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_opt_lam_ctor,
+                args: Box::new([lam]),
+            },
+        );
+        let hi = const_str(&mut m, b, cls_str, "hi");
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: hop_fids[0].0,
+                args: Box::new([lam, hi]),
+            },
+        );
+        let u = const_undef(&mut m, b);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallStatic {
+                callee: null_hops[0].0,
+                args: Box::new([u]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let _ = (
+        cls_null,
+        cls_byte_box,
+        cls_cat,
+        cls_dog,
+        fn_unicode_and_stateful,
+    );
+    assert_verified(&m);
+    let dec1 = decompile_module(&m, &EmitOptions::default());
+    let dec2 = decompile_module(&m, &EmitOptions::default());
+    assert_eq!(
+        dec1.text, dec2.text,
+        "`N20` bit-exact determinism across runs"
+    );
+    assert!(dec1.stats.fallback_comments.is_empty(), "{}", dec1.text);
+
+    // Item 6A: All 7 hops (`fnHop1` .. `fnHop7`) converged to optional `(p0?: Any) => Any`:
+    for h in 1..=7 {
+        let sig = format!("export function fnHop{h}(cb: (p0?: Any) => Any, arg: string)");
+        assert!(
+            dec1.text.contains(&sig),
+            "7-hop functional optional-arity refinement must converge at hop {h} (`{sig}`):\n{}",
+            dec1.text
+        );
+    }
+
+    // Item 6B: All 8 nullability hops (`nullHop1` .. `nullHop8`) converged to `s: string | undefined`:
+    for h in 1..=8 {
+        let sig = format!("export function nullHop{h}(s: string | undefined): string | undefined");
+        assert!(
+            dec1.text.contains(&sig),
+            "8-hop nullability worklist must converge at hop {h} (`{sig}`):\n{}",
+            dec1.text
+        );
+    }
+
+    // Item 7A: User `@InterfaceObjectLiteral` does NOT emit `req!: string;`:
+    assert!(
+        dec1.text.contains("req: string | undefined = undefined;")
+            && !dec1.text.contains("req!: string;"),
+        "user-package `@my.app.InterfaceObjectLiteral` must not trigger compiler `req!: string;`:\n{}",
+        dec1.text
+    );
+
+    // Item 7B: Non-forwarding `BadImpl::process(Object)` does NOT suppress `SubIface::process(byte)`:
+    let sub_if_sec = dec1
+        .text
+        .split("export interface SubIface")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .unwrap();
+    assert!(
+        sub_if_sec.contains("process(p1: byte): byte;"),
+        "non-forwarding `BadImpl::process(Object)` must not suppress `SubIface::process(byte)`:\n{sub_if_sec}"
+    );
+
+    // Item 8: UTF-8 multibyte union descriptors formatted cleanly without panic:
+    assert!(
+        dec1.text.contains("pet: 猫 | 犬"),
+        "UTF-8 multibyte union `{{ULpkg/猫;Lpkg/犬;}}` must format cleanly as `猫 | 犬`:\n{}",
+        dec1.text
+    );
+
+    // Item 10: Unsuppressed stateful local `Lpkg/%%lambda-stateful;` emits nominal `__lambda_stateful`:
+    assert!(
+        dec1.text.contains("export final class __lambda_stateful")
+            && dec1
+                .text
+                .contains("lam: __lambda_stateful): __lambda_stateful")
+            && !dec1.text.contains("class () => Any"),
+        "stateful non-foldable `Lpkg/%%lambda-stateful;` must emit nominal `__lambda_stateful`:\n{}",
+        dec1.text
+    );
+}
+
+#[test]
+fn static_arkts_provenance_anchors_stay_aligned_across_trivial_if_coercion_and_array_folds() {
+    use erek_decompile::anchor::resolve_offset_anchor;
+    use erek_decompile::{AnchorPrecision, AnchorTarget};
+
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::EXTERNAL,
+    );
+    let cls_fa_str = add_class(
+        &mut m,
+        "[Lstd/core/String;",
+        "FixedArray",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_obj_tostr, _) = add_static_func(
+        &mut m,
+        cls_obj,
+        "toString",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["this"],
+    );
+
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let (fn_sink, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "sink",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::Void),
+        &["v"],
+    );
+
+    // Single function combining:
+    // (a) folded `if (undefined === undefined)` (with colliding `dup` local) followed by dynamic `if (p0 > 0)`;
+    // (b) folded `if (x === undefined) { s = "undefined"; } else { const t = x.toString(); s = t; }`
+    //     followed by dynamic `if (p0 > 1)`;
+    // (c) folded `FixedArray<string>` literal (`arr[0] = "a"; arr[1] = "b";`)
+    //     followed by surviving dynamic `otherArr[idx] = s;` `StoreElem`!
+    let (fn_anchor, ap) = add_static_func(
+        &mut m,
+        cls_glob,
+        "anchorSyncProbe",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::I32),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_fa_str)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Reference(cls_fa_str)),
+        &["p0", "x", "otherArr", "idx"],
+    );
+
+    let b_triv_head = add_block(&mut m, fn_anchor);
+    let b_triv_then = add_block(&mut m, fn_anchor);
+    let b_triv_else = add_block(&mut m, fn_anchor);
+    let b_dyn1_head = add_block(&mut m, fn_anchor);
+    let b_dyn1_then = add_block(&mut m, fn_anchor);
+    let b_coerc_head = add_block(&mut m, fn_anchor);
+    let b_coerc_u = add_block(&mut m, fn_anchor);
+    let b_coerc_s = add_block(&mut m, fn_anchor);
+    let b_dyn2_head = add_block(&mut m, fn_anchor);
+    let b_dyn2_then = add_block(&mut m, fn_anchor);
+    let b_arr_tail = add_block(&mut m, fn_anchor);
+
+    // Outer local `dup` (via debug local name or identical SSA name) + folded `if (undefined === undefined)`:
+    let c10 = const_i32(&mut m, b_triv_head, 10);
+    let outer_dup = push_val(
+        &mut m,
+        b_triv_head,
+        Ty::Static(StaticTy::I32),
+        Op::StaticBinary {
+            op: StaticBinOp::Add,
+            ty: StaticScalarTy::I32,
+            lhs: ap[0],
+            rhs: c10,
+        },
+    );
+    let ValueDef::Inst(iid_outer_dup) = m.value(outer_dup).unwrap().def else {
+        unreachable!()
+    };
+    let _ = push_val(
+        &mut m,
+        b_triv_head,
+        Ty::Static(StaticTy::Void),
+        Op::CallStatic {
+            callee: fn_sink,
+            args: Box::new([outer_dup]),
+        },
+    );
+    let u_a = const_undef(&mut m, b_triv_head);
+    let u_b = const_undef(&mut m, b_triv_head);
+    let triv_eq = push_val(
+        &mut m,
+        b_triv_head,
+        Ty::Static(StaticTy::U1),
+        Op::EtsEquals {
+            strict: true,
+            lhs: u_a,
+            rhs: u_b,
+        },
+    );
+    let iid_folded_triv_branch = push_void(
+        &mut m,
+        b_triv_head,
+        Op::CondBranch {
+            cond: triv_eq,
+            true_dest: b_triv_then,
+            false_dest: b_triv_else,
+        },
+    );
+    add_normal_edge(&mut m, b_triv_head, b_triv_then);
+    add_normal_edge(&mut m, b_triv_head, b_triv_else);
+
+    let c20 = const_i32(&mut m, b_triv_then, 20);
+    let inner_dup = push_val(
+        &mut m,
+        b_triv_then,
+        Ty::Static(StaticTy::I32),
+        Op::StaticBinary {
+            op: StaticBinOp::Add,
+            ty: StaticScalarTy::I32,
+            lhs: ap[0],
+            rhs: c20,
+        },
+    );
+    let ValueDef::Inst(iid_inner_dup) = m.value(inner_dup).unwrap().def else {
+        unreachable!()
+    };
+    let _ = push_val(
+        &mut m,
+        b_triv_then,
+        Ty::Static(StaticTy::Void),
+        Op::CallStatic {
+            callee: fn_sink,
+            args: Box::new([inner_dup]),
+        },
+    );
+    push_void(&mut m, b_triv_then, Op::Branch { dest: b_dyn1_head });
+    add_normal_edge(&mut m, b_triv_then, b_dyn1_head);
+
+    // Dead `else` branch with its own `CallStatic` (must be dropped from provenance!):
+    let c99 = const_i32(&mut m, b_triv_else, 99);
+    let _ = push_val(
+        &mut m,
+        b_triv_else,
+        Ty::Static(StaticTy::Void),
+        Op::CallStatic {
+            callee: fn_sink,
+            args: Box::new([c99]),
+        },
+    );
+    push_void(&mut m, b_triv_else, Op::Branch { dest: b_dyn1_head });
+    add_normal_edge(&mut m, b_triv_else, b_dyn1_head);
+
+    // Assign identical debug local name `"dup"` to both `outer_dup` and `inner_dup`!
+    {
+        use erek_ir::function::{LocalName, LocalScope};
+        let dup_sym = m.sym.intern("dup");
+        let dbg = m
+            .func_mut(fn_anchor)
+            .unwrap()
+            .debug
+            .get_or_insert_with(Default::default);
+        dbg.local_names.push(LocalName {
+            name: dup_sym,
+            ty: None,
+            scope: Some(LocalScope {
+                start: iid_outer_dup,
+                end: iid_outer_dup,
+            }),
+        });
+        dbg.local_names.push(LocalName {
+            name: dup_sym,
+            ty: None,
+            scope: Some(LocalScope {
+                start: iid_inner_dup,
+                end: iid_inner_dup,
+            }),
+        });
+    }
+
+    // Surviving dynamic `if (p0 > 0)`:
+    let zero = const_i32(&mut m, b_dyn1_head, 0);
+    let gt0 = push_val(
+        &mut m,
+        b_dyn1_head,
+        Ty::Static(StaticTy::U1),
+        Op::StaticCompare {
+            op: StaticCmpOp::Gt,
+            ty: StaticCmpTy::I32,
+            lhs: ap[0],
+            rhs: zero,
+        },
+    );
+    let iid_surviving_if_gt0 = push_void(
+        &mut m,
+        b_dyn1_head,
+        Op::CondBranch {
+            cond: gt0,
+            true_dest: b_dyn1_then,
+            false_dest: b_coerc_head,
+        },
+    );
+    add_normal_edge(&mut m, b_dyn1_head, b_dyn1_then);
+    add_normal_edge(&mut m, b_dyn1_head, b_coerc_head);
+
+    let c1 = const_i32(&mut m, b_dyn1_then, 1);
+    let _ = push_val(
+        &mut m,
+        b_dyn1_then,
+        Ty::Static(StaticTy::Void),
+        Op::CallStatic {
+            callee: fn_sink,
+            args: Box::new([c1]),
+        },
+    );
+    push_void(&mut m, b_dyn1_then, Op::Branch { dest: b_coerc_head });
+    add_normal_edge(&mut m, b_dyn1_then, b_coerc_head);
+
+    // (b) Folded string-coercion diamond `if (x === undefined) { s = "undefined"; } else { const t = x.toString(); s = t; }`:
+    let u_x = const_undef(&mut m, b_coerc_head);
+    let x_eq_u = push_val(
+        &mut m,
+        b_coerc_head,
+        Ty::Static(StaticTy::U1),
+        Op::EtsEquals {
+            strict: true,
+            lhs: ap[1],
+            rhs: u_x,
+        },
+    );
+    let iid_folded_coerc_branch = push_void(
+        &mut m,
+        b_coerc_head,
+        Op::CondBranch {
+            cond: x_eq_u,
+            true_dest: b_coerc_u,
+            false_dest: b_coerc_s,
+        },
+    );
+    add_normal_edge(&mut m, b_coerc_head, b_coerc_u);
+    add_normal_edge(&mut m, b_coerc_head, b_coerc_s);
+
+    let s_undef = const_str(&mut m, b_coerc_u, cls_str, "undefined");
+    push_void(&mut m, b_coerc_u, Op::Branch { dest: b_dyn2_head });
+    add_normal_edge(&mut m, b_coerc_u, b_dyn2_head);
+
+    let t_str = push_val(
+        &mut m,
+        b_coerc_s,
+        Ty::Static(StaticTy::Reference(cls_str)),
+        Op::CallVirt {
+            callee: fn_obj_tostr,
+            receiver: ap[1],
+            args: Box::new([]),
+        },
+    );
+    let ValueDef::Inst(iid_tostring_call) = m.value(t_str).unwrap().def else {
+        unreachable!()
+    };
+    push_void(&mut m, b_coerc_s, Op::Branch { dest: b_dyn2_head });
+    add_normal_edge(&mut m, b_coerc_s, b_dyn2_head);
+
+    let s_phi = push_val(
+        &mut m,
+        b_dyn2_head,
+        Ty::Static(StaticTy::Reference(cls_str)),
+        Op::Phi {
+            entries: vec![
+                PhiInput::normal(b_coerc_u, s_undef),
+                PhiInput::normal(b_coerc_s, t_str),
+            ],
+        },
+    );
+
+    // Surviving dynamic `if (p0 > 1)` AFTER the folded string-coercion diamond:
+    let one = const_i32(&mut m, b_dyn2_head, 1);
+    let gt1 = push_val(
+        &mut m,
+        b_dyn2_head,
+        Ty::Static(StaticTy::U1),
+        Op::StaticCompare {
+            op: StaticCmpOp::Gt,
+            ty: StaticCmpTy::I32,
+            lhs: ap[0],
+            rhs: one,
+        },
+    );
+    let iid_surviving_if_gt1 = push_void(
+        &mut m,
+        b_dyn2_head,
+        Op::CondBranch {
+            cond: gt1,
+            true_dest: b_dyn2_then,
+            false_dest: b_arr_tail,
+        },
+    );
+    add_normal_edge(&mut m, b_dyn2_head, b_dyn2_then);
+    add_normal_edge(&mut m, b_dyn2_head, b_arr_tail);
+
+    let c2 = const_i32(&mut m, b_dyn2_then, 2);
+    let _ = push_val(
+        &mut m,
+        b_dyn2_then,
+        Ty::Static(StaticTy::Void),
+        Op::CallStatic {
+            callee: fn_sink,
+            args: Box::new([c2]),
+        },
+    );
+    push_void(&mut m, b_dyn2_then, Op::Branch { dest: b_arr_tail });
+    add_normal_edge(&mut m, b_dyn2_then, b_arr_tail);
+
+    // (c) Folded `FixedArray<string>` literal followed by surviving `otherArr[idx] = s_phi;`:
+    let len2 = const_i32(&mut m, b_arr_tail, 2);
+    let lit_arr = push_val(
+        &mut m,
+        b_arr_tail,
+        Ty::Static(StaticTy::Reference(cls_fa_str)),
+        Op::NewArray {
+            array_class: cls_fa_str,
+            len: len2,
+        },
+    );
+    let ValueDef::Inst(iid_newarr) = m.value(lit_arr).unwrap().def else {
+        unreachable!()
+    };
+    let sa = const_str(&mut m, b_arr_tail, cls_str, "alpha");
+    let i0 = const_i32(&mut m, b_arr_tail, 0);
+    let iid_folded_store0 = push_void(
+        &mut m,
+        b_arr_tail,
+        Op::StoreElem {
+            arr: lit_arr,
+            idx: i0,
+            val: sa,
+            elem_ty: StaticElemTy::Ref,
+        },
+    );
+    let sb = const_str(&mut m, b_arr_tail, cls_str, "beta");
+    let i1 = const_i32(&mut m, b_arr_tail, 1);
+    let iid_folded_store1 = push_void(
+        &mut m,
+        b_arr_tail,
+        Op::StoreElem {
+            arr: lit_arr,
+            idx: i1,
+            val: sb,
+            elem_ty: StaticElemTy::Ref,
+        },
+    );
+
+    let iid_surviving_other_store = push_void(
+        &mut m,
+        b_arr_tail,
+        Op::StoreElem {
+            arr: ap[2],
+            idx: ap[3],
+            val: s_phi,
+            elem_ty: StaticElemTy::Ref,
+        },
+    );
+    push_void(
+        &mut m,
+        b_arr_tail,
+        Op::Return {
+            value: Some(lit_arr),
+        },
+    );
+
+    let _ = (
+        iid_folded_triv_branch,
+        iid_folded_coerc_branch,
+        iid_folded_store0,
+        iid_folded_store1,
+    );
+
+    assert_verified(&m);
+    let opts = EmitOptions {
+        capture_anchors: true,
+        ..EmitOptions::default()
+    };
+    let dec = decompile_module(&m, &opts);
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+
+    // Colliding `dup` declarations must retain distinct lexical block scopes `{ const dup = ...; }`
+    // (or disambiguate without duplicate same-scope `const dup`):
+    assert!(
+        !dec.text.contains("undefined === undefined"),
+        "trivial constant nullish `if` must fold away:\n{}",
+        dec.text
+    );
+    let dup_decl_lines: Vec<&str> = dec
+        .text
+        .lines()
+        .filter(|l| l.trim_start().starts_with("const dup ="))
+        .collect();
+    if dup_decl_lines.len() == 2 {
+        // One is at indent 2 spaces (`  const dup =`) and the inner one is inside `{ ... }` (`    const dup =`)!
+        assert_ne!(
+            dup_decl_lines[0].len() - dup_decl_lines[0].trim_start().len(),
+            dup_decl_lines[1].len() - dup_decl_lines[1].trim_start().len(),
+            "colliding `const dup` declarations must stay in distinct lexical block scopes:\n{}",
+            dec.text
+        );
+    }
+
+    // 1. Surviving `if (p0 > 0)` anchor resolves to `iid_surviving_if_gt0` (NOT `iid_folded_triv_branch`)!
+    let off_if_gt0 = dec
+        .text
+        .find("if (p0 > 0)")
+        .expect("expected surviving `if (p0 > 0)`") as u32;
+    let anc_if_gt0 =
+        resolve_offset_anchor(&dec.anchors, off_if_gt0).expect("expected anchor on `if (p0 > 0)`");
+    assert_eq!(
+        anc_if_gt0.target,
+        AnchorTarget::Instruction {
+            func: fn_anchor,
+            inst: iid_surviving_if_gt0,
+        },
+        "`if (p0 > 0)` popped wrong `CondBranch` anchor:\n{}",
+        dec.text
+    );
+
+    // 2. Folded `String(x)` call anchor resolves to `iid_tostring_call` (`AnchorPrecision::Folded`)!
+    let off_str_x = dec
+        .text
+        .find("String(x)")
+        .expect("expected folded `String(x)`") as u32;
+    let anc_str_x =
+        resolve_offset_anchor(&dec.anchors, off_str_x).expect("expected anchor on `String(x)`");
+    assert_eq!(
+        anc_str_x.target,
+        AnchorTarget::Instruction {
+            func: fn_anchor,
+            inst: iid_tostring_call,
+        },
+        "folded `String(x)` must anchor to `x.toString()` call instruction:\n{}",
+        dec.text
+    );
+    assert_eq!(anc_str_x.precision, AnchorPrecision::Folded);
+
+    // 3. Surviving `if (p0 > 1)` anchor resolves to `iid_surviving_if_gt1` (NOT `iid_folded_coerc_branch`)!
+    let off_if_gt1 = dec
+        .text
+        .find("if (p0 > 1)")
+        .expect("expected surviving `if (p0 > 1)`") as u32;
+    let anc_if_gt1 =
+        resolve_offset_anchor(&dec.anchors, off_if_gt1).expect("expected anchor on `if (p0 > 1)`");
+    assert_eq!(
+        anc_if_gt1.target,
+        AnchorTarget::Instruction {
+            func: fn_anchor,
+            inst: iid_surviving_if_gt1,
+        },
+        "`if (p0 > 1)` after folded string-coercion diamond popped wrong `CondBranch` anchor:\n{}",
+        dec.text
+    );
+
+    // 4. Folded `["alpha", "beta"] as FixedArray<string>` declaration resolves to `iid_newarr` (`Folded`)!
+    let off_arr_lit = dec
+        .text
+        .find("[\"alpha\", \"beta\"] as FixedArray<string>")
+        .expect("expected folded `FixedArray<string>` literal") as u32;
+    let anc_arr_lit = resolve_offset_anchor(&dec.anchors, off_arr_lit)
+        .expect("expected anchor on folded `FixedArray` literal");
+    assert_eq!(
+        anc_arr_lit.target,
+        AnchorTarget::Instruction {
+            func: fn_anchor,
+            inst: iid_newarr,
+        },
+        "folded `FixedArray` literal must anchor to `Op::NewArray`:\n{}",
+        dec.text
+    );
+    assert_eq!(anc_arr_lit.precision, AnchorPrecision::Folded);
+
+    // 5. Surviving `otherArr[idx] = ...` resolves to `iid_surviving_other_store` (NOT `iid_folded_store0/1`)!
+    let off_other_store = dec
+        .text
+        .find("otherArr[idx] = ")
+        .expect("expected surviving `otherArr[idx] = ...`") as u32;
+    let anc_other_store = resolve_offset_anchor(&dec.anchors, off_other_store + 12)
+        .expect("expected statement anchor on `otherArr[idx] = ...`");
+    assert_eq!(
+        anc_other_store.target,
+        AnchorTarget::Instruction {
+            func: fn_anchor,
+            inst: iid_surviving_other_store,
+        },
+        "surviving `otherArr[idx] = ...` popped folded `StoreIndex` anchor:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn static_arkts_labeled_break_and_global_checkcast_isolation() {
+    let mut m = new_static_module();
+
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_a = add_class(
+        &mut m,
+        "Lpkg/TypeA;",
+        "TypeA",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_a.index()].super_class = Some(cls_obj);
+    let (fn_a_ctor, _) = add_static_func(
+        &mut m,
+        cls_a,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_a))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_a_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let cls_b = add_class(
+        &mut m,
+        "Lpkg/TypeB;",
+        "TypeB",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_b.index()].super_class = Some(cls_obj);
+    let (fn_b_ctor, _) = add_static_func(
+        &mut m,
+        cls_b,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_b))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_b_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let fld_g = add_field(
+        &mut m,
+        cls_glob,
+        "g",
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+
+    let (fn_side, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "side",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_side);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let (fn_use_obj, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "useObj",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Void),
+        &["v"],
+    );
+    {
+        let b = add_block(&mut m, fn_use_obj);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // 1a. Cross-arm forward merge producing `L$...: { ... break L$...; ... x as TypeA; } useObj(x);`
+    // where `x as TypeA;` executes only when `L` does NOT break early:
+    let (fn_labeled, lp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "labeledBreakDoesNotLeakCast",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::U1),
+            Ty::Static(StaticTy::U1),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["c1", "c2", "x"],
+    );
+    {
+        let b_entry = add_block(&mut m, fn_labeled);
+        let b_left = add_block(&mut m, fn_labeled);
+        let b_right = add_block(&mut m, fn_labeled);
+        let b_cast = add_block(&mut m, fn_labeled);
+        let b_exit = add_block(&mut m, fn_labeled);
+
+        push_void(
+            &mut m,
+            b_entry,
+            Op::CondBranch {
+                cond: lp[0],
+                true_dest: b_left,
+                false_dest: b_right,
+            },
+        );
+        add_normal_edge(&mut m, b_entry, b_left);
+        add_normal_edge(&mut m, b_entry, b_right);
+
+        // `b_left` either falls into `b_cast` or breaks directly to `b_exit`!
+        push_void(
+            &mut m,
+            b_left,
+            Op::CondBranch {
+                cond: lp[1],
+                true_dest: b_cast,
+                false_dest: b_exit,
+            },
+        );
+        add_normal_edge(&mut m, b_left, b_cast);
+        add_normal_edge(&mut m, b_left, b_exit);
+
+        let _ = push_val(
+            &mut m,
+            b_right,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_side,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_right, Op::Branch { dest: b_cast });
+        add_normal_edge(&mut m, b_right, b_cast);
+
+        // Standalone `x as TypeA;` inside the labeled block before `b_exit`:
+        let _ = push_val(
+            &mut m,
+            b_cast,
+            Ty::Static(StaticTy::Reference(cls_a)),
+            Op::CheckCast {
+                val: lp[2],
+                target: cls_a,
+                non_null: true,
+            },
+        );
+        push_void(&mut m, b_cast, Op::Branch { dest: b_exit });
+        add_normal_edge(&mut m, b_cast, b_exit);
+
+        let _ = push_val(
+            &mut m,
+            b_exit,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_use_obj,
+                args: Box::new([lp[2]]),
+            },
+        );
+        push_void(&mut m, b_exit, Op::Return { value: None });
+    }
+
+    // 1b. Module global `g as TypeA; g = new TypeB(); return g;` must NEVER narrow `g`!
+    let (fn_glob_cast, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "globalNotNarrowedAcrossWrite",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_glob_cast);
+        let g1 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::LoadStaticField {
+                class: cls_glob,
+                field: fld_g,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_a)),
+            Op::CheckCast {
+                val: g1,
+                target: cls_a,
+                non_null: true,
+            },
+        );
+        let new_b = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_b)),
+            Op::NewObject { class: cls_b },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_b_ctor,
+                args: Box::new([new_b]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_g,
+                val: new_b,
+            },
+        );
+        let g2 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::LoadStaticField {
+                class: cls_glob,
+                field: fld_g,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(g2) });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    assert!(
+        dec.text.contains(": do {") && dec.text.contains("break L$"),
+        "expected structured labeled block with early break:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("x as TypeA;"),
+        "expected `x as TypeA;` inside labeled block:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("useObj(x);") && !dec.text.contains("useObj(x as TypeA)"),
+        "`x as TypeA;` inside labeled block must not leak past early `break` to `useObj(x)`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("as TypeA;")
+            && dec.text.contains("g = new TypeB();")
+            && dec.text.contains("return g;")
+            && !dec.text.contains("return g as TypeA"),
+        "module global `g` must never be narrowed across writes/reads:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn static_arkts_union_generic_prefix_cast_and_contradictory_nonnull_cast_preserved() {
+    let mut m = new_static_module();
+
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_arr = add_class(
+        &mut m,
+        "Lstd/core/Array;",
+        "Array",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_union_arr_int = add_class(
+        &mut m,
+        "{ULstd/core/Array;Lstd/core/Int;}",
+        "{ULstd/core/Array;Lstd/core/Int;}",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_widget = add_class(
+        &mut m,
+        "Lpkg/Widget;",
+        "Widget",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_widget.index()].super_class = Some(cls_obj);
+    let (fn_w_ctor, _) = add_static_func(
+        &mut m,
+        cls_widget,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_widget))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_w_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+
+    // 2a. `x as Array<Any> | Int; return x as Array<Any>;` MUST preserve `return x as Array<Any>;`!
+    let (fn_union_arr, up) = add_static_func(
+        &mut m,
+        cls_glob,
+        "unionArrayDoesNotImplyArray",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Reference(cls_arr)),
+        &["x"],
+    );
+    {
+        let b = add_block(&mut m, fn_union_arr);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_union_arr_int)),
+            Op::CheckCast {
+                val: up[0],
+                target: cls_union_arr_int,
+                non_null: true,
+            },
+        );
+        let as_arr = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_arr)),
+            Op::CheckCast {
+                val: up[0],
+                target: cls_arr,
+                non_null: true,
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(as_arr),
+            },
+        );
+    }
+
+    // 2b. `if (x === null) { (x as Widget)!; }` MUST preserve `(x as Widget)!;` (NEVER `(x as Any)!;`)!
+    let (fn_null_cast, np) = add_static_func(
+        &mut m,
+        cls_glob,
+        "contradictoryNullBranchKeepsWidgetCast",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Void),
+        &["x"],
+    );
+    {
+        let b_entry = add_block(&mut m, fn_null_cast);
+        let b_then = add_block(&mut m, fn_null_cast);
+        let b_exit = add_block(&mut m, fn_null_cast);
+
+        let is_null = push_val(
+            &mut m,
+            b_entry,
+            Ty::Static(StaticTy::U1),
+            Op::EtsIsNullValue { val: np[0] },
+        );
+        push_void(
+            &mut m,
+            b_entry,
+            Op::CondBranch {
+                cond: is_null,
+                true_dest: b_then,
+                false_dest: b_exit,
+            },
+        );
+        add_normal_edge(&mut m, b_entry, b_then);
+        add_normal_edge(&mut m, b_entry, b_exit);
+
+        let as_w = push_val(
+            &mut m,
+            b_then,
+            Ty::Static(StaticTy::Reference(cls_widget)),
+            Op::CheckCast {
+                val: np[0],
+                target: cls_widget,
+                non_null: true,
+            },
+        );
+        push_void(&mut m, b_then, Op::EtsNullCheck { val: as_w });
+        push_void(&mut m, b_then, Op::Branch { dest: b_exit });
+        add_normal_edge(&mut m, b_then, b_exit);
+
+        push_void(&mut m, b_exit, Op::Return { value: None });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    assert!(
+        dec.text.contains("return x as Array<Any>;")
+            && !dec.text.contains("return x as Array<Any> | Int"),
+        "`x as Array<Any> | Int` must never rewrite `return x as Array<Any>;`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("(x as Widget)!;") && !dec.text.contains("(x as Any)!;"),
+        "`if (x === null) {{ (x as Widget)!; }}` must preserve `(x as Widget)!;`:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn static_arkts_spread_array_cast_preservation_and_50_linear_unpacks() {
+    let mut m = new_static_module();
+
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_fa_int = add_class(
+        &mut m,
+        "[I",
+        "[I",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_fa_str = add_class(
+        &mut m,
+        "[Lstd/core/String;",
+        "[Lstd/core/String;",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_fa_obj = add_class(
+        &mut m,
+        "[Lstd/core/Object;",
+        "[Lstd/core/Object;",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_fa_prom = add_class(
+        &mut m,
+        "[Lstd/core/Promise;",
+        "[Lstd/core/Promise;",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_fa_arr = add_class(
+        &mut m,
+        "[Lstd/core/Array;",
+        "[Lstd/core/Array;",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+
+    let (fn_take_strs, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "takeStrings",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::VARARGS,
+        vec![Ty::Static(StaticTy::Reference(cls_fa_str))],
+        Ty::Static(StaticTy::Void),
+        &["items"],
+    );
+    {
+        let b = add_block(&mut m, fn_take_strs);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let (fn_take_objs, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "takeObjs",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::VARARGS,
+        vec![Ty::Static(StaticTy::Reference(cls_fa_obj))],
+        Ty::Static(StaticTy::Void),
+        &["items"],
+    );
+    {
+        let b = add_block(&mut m, fn_take_objs);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let (fn_take_proms, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "takePromises",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::VARARGS,
+        vec![Ty::Static(StaticTy::Reference(cls_fa_prom))],
+        Ty::Static(StaticTy::Void),
+        &["items"],
+    );
+    {
+        let b = add_block(&mut m, fn_take_proms);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let (fn_take_ints, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "takeInts",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::VARARGS,
+        vec![Ty::Static(StaticTy::Reference(cls_fa_int))],
+        Ty::Static(StaticTy::Void),
+        &["items"],
+    );
+    {
+        let b = add_block(&mut m, fn_take_ints);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // 3a. `const a = [1] as FixedArray<int>; takeStrings(...(a as FixedArray<string>));`
+    // MUST NOT unpack away the `FixedArray<string>` runtime cast!
+    let (fn_mismatch, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "mismatchSpreadCast",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_mismatch);
+        let len1 = const_i32(&mut m, b, 1);
+        let arr = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fa_int)),
+            Op::NewArray {
+                array_class: cls_fa_int,
+                len: len1,
+            },
+        );
+        let i0 = const_i32(&mut m, b, 0);
+        let v1 = const_i32(&mut m, b, 1);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreElem {
+                arr,
+                idx: i0,
+                val: v1,
+                elem_ty: StaticElemTy::I32,
+            },
+        );
+        let cast_str = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fa_str)),
+            Op::CheckCast {
+                val: arr,
+                target: cls_fa_str,
+                non_null: true,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_take_strs,
+                args: Box::new([cast_str]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // 3b. 50 consecutive `const a_i = [i] as FixedArray<int>; takeInts(...a_i);` unpack linearly:
+    let (fn_batch, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "unpack50ConsecutiveSpreads",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_batch);
+        for k in 0..50i32 {
+            let len1 = const_i32(&mut m, b, 1);
+            let arr = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(cls_fa_int)),
+                Op::NewArray {
+                    array_class: cls_fa_int,
+                    len: len1,
+                },
+            );
+            let i0 = const_i32(&mut m, b, 0);
+            let vk = const_i32(&mut m, b, k);
+            push_void(
+                &mut m,
+                b,
+                Op::StoreElem {
+                    arr,
+                    idx: i0,
+                    val: vk,
+                    elem_ty: StaticElemTy::I32,
+                },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: fn_take_ints,
+                    args: Box::new([arr]),
+                },
+            );
+        }
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // 3c. `[I` cast to `[Lstd/core/Promise;` (`FixedArray<Any>`), `[I` cast to `[Lstd/core/Object;`
+    // (`FixedArray<Object>`), and `[Lstd/core/Array;` cast to `[Lstd/core/Promise;` MUST ALL retain
+    // their throwing runtime `CheckCast` instead of unpacking under lossy `FixedArray<Any>` erasure,
+    // while reference `[Lstd/core/String;` cast to `[Lstd/core/Object;` still unpacks cleanly.
+    let (fn_int_to_prom, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "mismatchIntToPromiseSpread",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_int_to_prom);
+        let len1 = const_i32(&mut m, b, 1);
+        let arr = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fa_int)),
+            Op::NewArray {
+                array_class: cls_fa_int,
+                len: len1,
+            },
+        );
+        let i0 = const_i32(&mut m, b, 0);
+        let v7 = const_i32(&mut m, b, 7);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreElem {
+                arr,
+                idx: i0,
+                val: v7,
+                elem_ty: StaticElemTy::I32,
+            },
+        );
+        let cast_prom = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fa_prom)),
+            Op::CheckCast {
+                val: arr,
+                target: cls_fa_prom,
+                non_null: true,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_take_proms,
+                args: Box::new([cast_prom]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let (fn_int_to_obj, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "mismatchIntToObjectSpread",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_int_to_obj);
+        let len1 = const_i32(&mut m, b, 1);
+        let arr = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fa_int)),
+            Op::NewArray {
+                array_class: cls_fa_int,
+                len: len1,
+            },
+        );
+        let i0 = const_i32(&mut m, b, 0);
+        let v8 = const_i32(&mut m, b, 8);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreElem {
+                arr,
+                idx: i0,
+                val: v8,
+                elem_ty: StaticElemTy::I32,
+            },
+        );
+        let cast_obj = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fa_obj)),
+            Op::CheckCast {
+                val: arr,
+                target: cls_fa_obj,
+                non_null: true,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_take_objs,
+                args: Box::new([cast_obj]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let (fn_arr_to_prom, ap_p) = add_static_func(
+        &mut m,
+        cls_glob,
+        "mismatchArrayToPromiseSpread",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Void),
+        &["item"],
+    );
+    {
+        let b = add_block(&mut m, fn_arr_to_prom);
+        let len1 = const_i32(&mut m, b, 1);
+        let arr = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fa_arr)),
+            Op::NewArray {
+                array_class: cls_fa_arr,
+                len: len1,
+            },
+        );
+        let i0 = const_i32(&mut m, b, 0);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreElem {
+                arr,
+                idx: i0,
+                val: ap_p[0],
+                elem_ty: StaticElemTy::Ref,
+            },
+        );
+        let cast_prom = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fa_prom)),
+            Op::CheckCast {
+                val: arr,
+                target: cls_fa_prom,
+                non_null: true,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_take_proms,
+                args: Box::new([cast_prom]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let (fn_str_to_obj, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "safeStringToObjectSpread",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_str_to_obj);
+        let len1 = const_i32(&mut m, b, 1);
+        let arr = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fa_str)),
+            Op::NewArray {
+                array_class: cls_fa_str,
+                len: len1,
+            },
+        );
+        let i0 = const_i32(&mut m, b, 0);
+        let s_ok = const_str(&mut m, b, cls_str, "ok");
+        push_void(
+            &mut m,
+            b,
+            Op::StoreElem {
+                arr,
+                idx: i0,
+                val: s_ok,
+                elem_ty: StaticElemTy::Ref,
+            },
+        );
+        let cast_obj = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fa_obj)),
+            Op::CheckCast {
+                val: arr,
+                target: cls_fa_obj,
+                non_null: true,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_take_objs,
+                args: Box::new([cast_obj]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    let slice_fn = |fn_name: &str| -> &str {
+        dec.text
+            .split(&format!("export function {fn_name}("))
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .unwrap_or_else(|| panic!("missing {fn_name} in:\n{}", dec.text))
+    };
+    assert!(
+        dec.text.contains("as FixedArray<string>") && !dec.text.contains("takeStrings(1)"),
+        "unchecked `as FixedArray<string>` cast around spread source must NOT be stripped:\n{}",
+        dec.text
+    );
+    let s_i2p = slice_fn("mismatchIntToPromiseSpread");
+    assert!(
+        s_i2p.contains("takePromises(...")
+            && s_i2p.contains("as FixedArray<Any>)")
+            && !s_i2p.contains("takePromises(7)"),
+        "`[I` cast to `[Lstd/core/Promise;` must retain throwing cast in spread:\n{s_i2p}"
+    );
+    let s_i2o = slice_fn("mismatchIntToObjectSpread");
+    assert!(
+        s_i2o.contains("takeObjs(...")
+            && s_i2o.contains("as FixedArray<Object>)")
+            && !s_i2o.contains("takeObjs(8)"),
+        "`[I` cast to `[Lstd/core/Object;` must retain throwing cast in spread:\n{s_i2o}"
+    );
+    let s_a2p = slice_fn("mismatchArrayToPromiseSpread");
+    assert!(
+        s_a2p.contains("takePromises(...")
+            && s_a2p.contains("as FixedArray<Any>)")
+            && !s_a2p.contains("takePromises(item)"),
+        "`[Lstd/core/Array;` cast to `[Lstd/core/Promise;` must retain throwing cast in spread:\n{s_a2p}"
+    );
+    let s_s2o = slice_fn("safeStringToObjectSpread");
+    assert!(
+        s_s2o.contains("takeObjs(\"ok\");"),
+        "`[Lstd/core/String;` cast to `[Lstd/core/Object;` must unpack cleanly:\n{s_s2o}"
+    );
+    for k in 0..50i32 {
+        let expected = format!("takeInts({k});");
+        assert!(
+            dec.text.contains(&expected),
+            "expected `{expected}` in unpacked 50-spread sequence:\n{}",
+            dec.text
+        );
+    }
+}
+
+#[test]
+fn static_arkts_user_invoker_non_varargs_vs_verified_function_r1_spread() {
+    let mut m = new_static_module();
+
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_fa_obj = add_class(
+        &mut m,
+        "[Lstd/core/Object;",
+        "[Lstd/core/Object;",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    // External stdlib `FunctionR1` WITHOUT `Modifiers::VARARGS` on its `MethodItem`:
+    let cls_fn_r1 = add_class(
+        &mut m,
+        "Lstd/core/FunctionR1;",
+        "FunctionR1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let (fn_r1_invoke, _) = add_static_func(
+        &mut m,
+        cls_fn_r1,
+        "invokeR1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_fn_r1)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_fa_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "p0", "p1"],
+    );
+
+    // User-defined class `C` with `static invokeR0(x: int): void` and instance `invokeR0(x: int): void`:
+    let cls_c = add_class(&mut m, "Lpkg/C;", "C", ClassRole::Normal, Modifiers::PUBLIC);
+    m.classes[cls_c.index()].super_class = Some(cls_obj);
+    let (fn_c_ctor, _) = add_static_func(
+        &mut m,
+        cls_c,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_c))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_c_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_c_static_inv_r0, _) = add_static_func(
+        &mut m,
+        cls_c,
+        "invokeR0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::Void),
+        &["x"],
+    );
+    {
+        let b = add_block(&mut m, fn_c_static_inv_r0);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_c_inst_inv_r0, _) = add_static_func(
+        &mut m,
+        cls_c,
+        "invokeR0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_c)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "x"],
+    );
+    {
+        let b = add_block(&mut m, fn_c_inst_inv_r0);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let (fn_driver, dp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "driver",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_c)),
+            Ty::Static(StaticTy::Reference(cls_fn_r1)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_fa_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["c", "fnRef", "a", "rest"],
+    );
+    {
+        let b = add_block(&mut m, fn_driver);
+        let c42 = const_i32(&mut m, b, 42);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_c_static_inv_r0,
+                args: Box::new([c42]),
+            },
+        );
+        let c42_b = const_i32(&mut m, b, 42);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallVirt {
+                callee: fn_c_inst_inv_r0,
+                receiver: dp[0],
+                args: Box::new([c42_b]),
+            },
+        );
+        let res = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_r1_invoke,
+                receiver: dp[1],
+                args: Box::new([dp[2], dp[3]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(res) });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    assert!(
+        dec.text.contains("C.invokeR0(42);") && !dec.text.contains("C.invokeR0(...42)"),
+        "user `static invokeR0(x: int)` must emit `C.invokeR0(42);`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("c.invokeR0(42);")
+            && !dec.text.contains("c.invokeR0(...42)")
+            && !dec.text.contains("c(...42)"),
+        "user instance `c.invokeR0(42)` must emit `c.invokeR0(42);`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text
+            .contains("fnRef: (p0: Any, ...p1: FixedArray<Any>) => Any")
+            && dec.text.contains("return fnRef(a, ...rest);"),
+        "verified `FunctionR1` parameter must preserve rest signature `(p0: Any, ...p1: FixedArray<Any>) => Any` and emit `fnRef(a, ...rest)`:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn static_arkts_ctor_prologue_filter_preserves_exact_ordinal_anchors() {
+    use erek_decompile::AnchorTarget;
+    use erek_decompile::anchor::{anchors_for_inst, resolve_offset_anchor};
+    use erek_ir::{BytecodeProvenance, BytecodeSpan};
+
+    let mut m = new_static_module();
+
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+
+    let cls_holder = add_class(
+        &mut m,
+        "Lpkg/Holder;",
+        "Holder",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_holder.index()].super_class = Some(cls_obj);
+    let fld_x = add_field(
+        &mut m,
+        cls_holder,
+        "x",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+
+    let (fn_ctor, cp) = add_static_func(
+        &mut m,
+        cls_holder,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_holder)),
+            Ty::Static(StaticTy::I32),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "p", "q"],
+    );
+    let (iid_a, iid_b, iid_c) = {
+        let b = add_block(&mut m, fn_ctor);
+        let iid_a = push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: cp[0],
+                class: cls_holder,
+                field: fld_x,
+                val: cp[1],
+            },
+        );
+        let undef_v = const_undef(&mut m, b);
+        let iid_b = push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: cp[0],
+                class: cls_holder,
+                field: fld_x,
+                val: undef_v,
+            },
+        );
+        let iid_c = push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: cp[0],
+                class: cls_holder,
+                field: fld_x,
+                val: cp[2],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+        (iid_a, iid_b, iid_c)
+    };
+
+    assert_verified(&m);
+    let mut bc_prov = BytecodeProvenance::with_inst_capacity(m.insts.len());
+    assert!(bc_prov.set(iid_a, BytecodeSpan::new(fn_ctor, 10, 14)));
+    assert!(bc_prov.set(iid_b, BytecodeSpan::new(fn_ctor, 14, 18)));
+    assert!(bc_prov.set(iid_c, BytecodeSpan::new(fn_ctor, 18, 22)));
+
+    let opts = EmitOptions {
+        capture_anchors: true,
+        bytecode_provenance: Some(Arc::new(bc_prov)),
+        ..EmitOptions::default()
+    };
+    let dec = decompile_module(&m, &opts);
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    assert!(
+        !dec.text.contains("this.x = undefined;"),
+        "middle `this.x = undefined;` prologue store must be stripped:\n{}",
+        dec.text
+    );
+
+    let off_p = dec
+        .text
+        .find("this.x = p;")
+        .expect("expected `this.x = p;`") as u32;
+    // Probe ` = ` inside `this.x = p;` so narrowest span is the statement `StoreField` anchor (`iid_a`):
+    let anc_a =
+        resolve_offset_anchor(&dec.anchors, off_p + 7).expect("expected anchor on `this.x = p;`");
+    assert_eq!(
+        anc_a.target,
+        AnchorTarget::Instruction {
+            func: fn_ctor,
+            inst: iid_a,
+        },
+        "`this.x = p;` must retain `iid_a`:\n{}",
+        dec.text
+    );
+    assert_eq!(
+        anc_a.bytecode_span,
+        Some(BytecodeSpan::new(fn_ctor, 10, 14))
+    );
+
+    let off_q = dec
+        .text
+        .find("this.x = q;")
+        .expect("expected `this.x = q;`") as u32;
+    let anc_c =
+        resolve_offset_anchor(&dec.anchors, off_q + 7).expect("expected anchor on `this.x = q;`");
+    assert_eq!(
+        anc_c.target,
+        AnchorTarget::Instruction {
+            func: fn_ctor,
+            inst: iid_c,
+        },
+        "`this.x = q;` must retain `iid_c` (NOT dropped `iid_b`!):\n{}",
+        dec.text
+    );
+    assert_eq!(
+        anc_c.bytecode_span,
+        Some(BytecodeSpan::new(fn_ctor, 18, 22))
+    );
+    assert_eq!(
+        anchors_for_inst(&dec.anchors, iid_b).count(),
+        0,
+        "dropped `this.x = undefined;` (`iid_b`) must emit zero anchors"
+    );
+}
+
+#[test]
+fn static_arkts_non_void_fake_bridge_rejected_and_trivial_if_outer_read_kept_block_scoped() {
+    use erek_ir::function::{LocalName, LocalScope};
+
+    let mut m = new_static_module();
+
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_box_int = add_class(
+        &mut m,
+        "Lstd/core/Int;",
+        "Int",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_unbox_int, _) = add_static_func(
+        &mut m,
+        cls_box_int,
+        "toInt",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_box_int))],
+        Ty::Static(StaticTy::I32),
+        &["this"],
+    );
+
+    // 6a. `BaseIface { foo(x: Object): Object; }` and `SubIface extends BaseIface { foo(x: int): int; }`
+    // where `FakeBridgeImpl` implements `SubIface`, forwards `this.foo((x as Int).toInt())`,
+    // and then discards the non-void `int` return value via `return null;`!
+    let cls_base_iface = add_class(
+        &mut m,
+        "Lpkg/BaseIface;",
+        "BaseIface",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT,
+    );
+    let _ = add_static_func(
+        &mut m,
+        cls_base_iface,
+        "foo",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_base_iface)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "x"],
+    );
+
+    let cls_sub_iface = add_class(
+        &mut m,
+        "Lpkg/SubIface;",
+        "SubIface",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT,
+    );
+    m.classes[cls_sub_iface.index()]
+        .interfaces
+        .push(cls_base_iface);
+    let _ = add_static_func(
+        &mut m,
+        cls_sub_iface,
+        "foo",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_sub_iface)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::I32),
+        &["this", "x"],
+    );
+
+    let cls_fake_impl = add_class(
+        &mut m,
+        "Lpkg/FakeBridgeImpl;",
+        "FakeBridgeImpl",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_fake_impl.index()].super_class = Some(cls_obj);
+    m.classes[cls_fake_impl.index()]
+        .interfaces
+        .push(cls_sub_iface);
+    let (fn_fake_ctor, _) = add_static_func(
+        &mut m,
+        cls_fake_impl,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_fake_impl))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_fake_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_spec_foo, sfp) = add_static_func(
+        &mut m,
+        cls_fake_impl,
+        "foo",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_fake_impl)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::I32),
+        &["this", "x"],
+    );
+    {
+        let b = add_block(&mut m, fn_spec_foo);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(sfp[1]),
+            },
+        );
+    }
+    let (fn_fake_bridge, fbp) = add_static_func(
+        &mut m,
+        cls_fake_impl,
+        "foo",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_fake_impl)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "x"],
+    );
+    {
+        let b = add_block(&mut m, fn_fake_bridge);
+        let as_int_box = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::CheckCast {
+                val: fbp[1],
+                target: cls_box_int,
+                non_null: true,
+            },
+        );
+        let unboxed = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallVirt {
+                callee: fn_unbox_int,
+                receiver: as_int_box,
+                args: Box::new([]),
+            },
+        );
+        // Calls `this.foo(unboxed)` (`int` return), but discards its return value and returns `null`!
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallVirt {
+                callee: fn_spec_foo,
+                receiver: fbp[0],
+                args: Box::new([unboxed]),
+            },
+        );
+        let null_v = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::EtsNullValue,
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(null_v),
+            },
+        );
+    }
+
+    // 6b. Trivial `if (undefined === undefined) { const x = seed + 2; sink(x); sink(x); }`
+    // followed by a nested sibling block `if (seed > 0) { const x = seed + 10; return x; }`
+    // (zero top-level `x` declaration in the outer sequence, only a nested `x` mention outside the branch!):
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let (fn_sink, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "sink",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::Void),
+        &["v"],
+    );
+    {
+        let b = add_block(&mut m, fn_sink);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let (fn_shadow_check, scp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "readOuterAfterTrivialIf",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::I32),
+        &["seed"],
+    );
+    {
+        let b_entry = add_block(&mut m, fn_shadow_check);
+        let b_then = add_block(&mut m, fn_shadow_check);
+        let b_after = add_block(&mut m, fn_shadow_check);
+
+        let u1 = const_undef(&mut m, b_entry);
+        let u2 = const_undef(&mut m, b_entry);
+        let triv_eq = push_val(
+            &mut m,
+            b_entry,
+            Ty::Static(StaticTy::U1),
+            Op::EtsEquals {
+                strict: true,
+                lhs: u1,
+                rhs: u2,
+            },
+        );
+        push_void(
+            &mut m,
+            b_entry,
+            Op::CondBranch {
+                cond: triv_eq,
+                true_dest: b_then,
+                false_dest: b_after,
+            },
+        );
+        add_normal_edge(&mut m, b_entry, b_then);
+        add_normal_edge(&mut m, b_entry, b_after);
+
+        // Multi-use local `const x = seed + 2; sink(x); sink(x);` inside `b_then`:
+        let two = const_i32(&mut m, b_then, 2);
+        let inner_x = push_val(
+            &mut m,
+            b_then,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: scp[0],
+                rhs: two,
+            },
+        );
+        let ValueDef::Inst(iid_inner_x) = m.value(inner_x).unwrap().def else {
+            unreachable!()
+        };
+        let _ = push_val(
+            &mut m,
+            b_then,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_sink,
+                args: Box::new([inner_x]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b_then,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_sink,
+                args: Box::new([inner_x]),
+            },
+        );
+        push_void(&mut m, b_then, Op::Branch { dest: b_after });
+        add_normal_edge(&mut m, b_then, b_after);
+
+        let x_sym = m.sym.intern("x");
+        let dbg = m
+            .func_mut(fn_shadow_check)
+            .unwrap()
+            .debug
+            .get_or_insert_with(Default::default);
+        dbg.local_names.push(LocalName {
+            name: x_sym,
+            ty: None,
+            scope: Some(LocalScope {
+                start: iid_inner_x,
+                end: iid_inner_x,
+            }),
+        });
+
+        let outer_x = push_val(
+            &mut m,
+            b_after,
+            Ty::Static(StaticTy::I32),
+            Op::TryGetGlobal {
+                name: x_sym,
+                default: None,
+            },
+        );
+        push_void(
+            &mut m,
+            b_after,
+            Op::Return {
+                value: Some(outer_x),
+            },
+        );
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+
+    // 6a assertion: `SubIface`'s `foo(x: int): int;` MUST NOT be suppressed by fake bridge returning `null`!
+    let sub_iface_start = dec
+        .text
+        .find("export interface SubIface extends BaseIface {")
+        .expect("expected `SubIface` header");
+    let sub_iface_block = &dec.text[sub_iface_start..];
+    let sub_iface_end = sub_iface_block
+        .find('}')
+        .expect("expected `SubIface` close");
+    assert!(
+        sub_iface_block[..sub_iface_end].contains("foo(x: int): int;"),
+        "fake bridge discarding non-void return must NOT suppress `SubIface.foo(x: int): int;`:\n{}",
+        dec.text
+    );
+
+    // 6b assertion: trivial `undefined === undefined` folded away, AND `const x = seed + 2;`
+    // stayed inside `{ ... }` block scope (`  {\n    const x = seed + 2;\n`) so `  return x;`
+    // outside the block still reads outer `x`!
+    assert!(
+        !dec.text.contains("undefined === undefined"),
+        "trivial `undefined === undefined` condition must fold:\n{}",
+        dec.text
+    );
+    let fn_start = dec
+        .text
+        .find("export function readOuterAfterTrivialIf(")
+        .expect("expected `readOuterAfterTrivialIf`");
+    let fn_slice = &dec.text[fn_start..];
+    assert!(
+        fn_slice.contains("  {\n    const x = seed + 2;\n") && fn_slice.contains("\n  return x;\n"),
+        "inner `const x` must stay block-scoped inside `{{ ... }}` when sibling `return x;` reads outer `x`:\n{fn_slice}"
+    );
+}
+
+#[test]
+fn user_my_lambda_object_invoke_r_by_name_spread_and_box_tostring_bridge_guards() {
+    let mut m = new_static_module();
+
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_box_int = add_class(
+        &mut m,
+        "Lstd/core/Int;",
+        "Int",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_unbox_int, _) = add_static_func(
+        &mut m,
+        cls_box_int,
+        "toInt",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_box_int))],
+        Ty::Static(StaticTy::I32),
+        &["this"],
+    );
+    let (fn_int_ctor, _) = add_static_func(
+        &mut m,
+        cls_box_int,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "v"],
+    );
+    let (fn_int_to_string, _) = add_static_func(
+        &mut m,
+        cls_box_int,
+        "toString",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_box_int))],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["this"],
+    );
+
+    let cls_fn_r1 = add_class(
+        &mut m,
+        "Lstd/core/FunctionR1;",
+        "FunctionR1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let cls_fn_r0 = add_class(
+        &mut m,
+        "Lstd/core/FunctionR0;",
+        "FunctionR0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+
+    // 1. User-defined `class MyLambdaObject { invokeR0(x: Object): void {} }`
+    let cls_user_lambda_obj = add_class(
+        &mut m,
+        "Lpkg/MyLambdaObject;",
+        "MyLambdaObject",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_user_lambda_obj.index()].super_class = Some(cls_obj);
+    let (fn_user_ctor, _) = add_static_func(
+        &mut m,
+        cls_user_lambda_obj,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_user_lambda_obj))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_user_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_user_invoke_r0, _) = add_static_func(
+        &mut m,
+        cls_user_lambda_obj,
+        "invokeR0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_user_lambda_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "x"],
+    );
+    {
+        let b = add_block(&mut m, fn_user_invoke_r0);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // 2. Fake bridge calling `Int.toString()` after `new Int(this.foo(unboxed))`
+    let cls_base_iface = add_class(
+        &mut m,
+        "Lpkg/BaseIface;",
+        "BaseIface",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT,
+    );
+    let _ = add_static_func(
+        &mut m,
+        cls_base_iface,
+        "foo",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_base_iface)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "x"],
+    );
+    let cls_sub_iface = add_class(
+        &mut m,
+        "Lpkg/SubIface;",
+        "SubIface",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT,
+    );
+    m.classes[cls_sub_iface.index()]
+        .interfaces
+        .push(cls_base_iface);
+    let _ = add_static_func(
+        &mut m,
+        cls_sub_iface,
+        "foo",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_sub_iface)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::I32),
+        &["this", "x"],
+    );
+    let cls_fake_tostr = add_class(
+        &mut m,
+        "Lpkg/FakeToStringImpl;",
+        "FakeToStringImpl",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_fake_tostr.index()].super_class = Some(cls_obj);
+    m.classes[cls_fake_tostr.index()]
+        .interfaces
+        .push(cls_sub_iface);
+    let (fn_fts_ctor, _) = add_static_func(
+        &mut m,
+        cls_fake_tostr,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_fake_tostr))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_fts_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_spec_foo, sfp) = add_static_func(
+        &mut m,
+        cls_fake_tostr,
+        "foo",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_fake_tostr)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::I32),
+        &["this", "x"],
+    );
+    {
+        let b = add_block(&mut m, fn_spec_foo);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(sfp[1]),
+            },
+        );
+    }
+    let (fn_fake_tostr_bridge, fbp) = add_static_func(
+        &mut m,
+        cls_fake_tostr,
+        "foo",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_fake_tostr)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "x"],
+    );
+    {
+        let b = add_block(&mut m, fn_fake_tostr_bridge);
+        let as_int_box = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::CheckCast {
+                val: fbp[1],
+                target: cls_box_int,
+                non_null: true,
+            },
+        );
+        let unboxed = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallVirt {
+                callee: fn_unbox_int,
+                receiver: as_int_box,
+                args: Box::new([]),
+            },
+        );
+        let spec_res = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallVirt {
+                callee: fn_spec_foo,
+                receiver: fbp[0],
+                args: Box::new([unboxed]),
+            },
+        );
+        let boxed = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::NewObject { class: cls_box_int },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_int_ctor,
+                args: Box::new([boxed, spec_res]),
+            },
+        );
+        let str_res = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallVirt {
+                callee: fn_int_to_string,
+                receiver: boxed,
+                args: Box::new([]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(str_res),
+            },
+        );
+    }
+
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let (fn_test_calls, tcp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "runCalls",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_user_lambda_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_fn_r1)),
+            Ty::Static(StaticTy::Reference(cls_fn_r0)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["obj", "x", "fn1", "fn0"],
+    );
+    {
+        let b = add_block(&mut m, fn_test_calls);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallVirt {
+                callee: fn_user_invoke_r0,
+                receiver: tcp[0],
+                args: Box::new([tcp[1]]),
+            },
+        );
+        let k42 = const_i32(&mut m, b, 42);
+        let sym_invoke_r1 = m.sym.intern("invokeR1");
+        let sym_invoke_r0 = m.sym.intern("invokeR0");
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Any,
+            Op::EtsCallByName {
+                receiver: tcp[2],
+                method: sym_invoke_r1,
+                args: Box::new([k42]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Any,
+            Op::EtsCallByName {
+                receiver: tcp[3],
+                method: sym_invoke_r0,
+                args: Box::new([k42]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+
+    assert!(
+        dec.text.contains("export class MyLambdaObject"),
+        "user `class MyLambdaObject` must NOT be folded/suppressed as a lambda carrier:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("obj.invokeR0(x);") && !dec.text.contains("obj(...x)"),
+        "`obj.invokeR0(x)` on user `MyLambdaObject` must emit as a regular member call:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("fn1(42);")
+            && dec.text.contains("fn0(42);")
+            && !dec.text.contains("...42"),
+        "by-name `invokeR1(42)` / `invokeR0(42)` must NEVER spread primitive `42`:\n{}",
+        dec.text
+    );
+
+    let sub_start = dec
+        .text
+        .find("export interface SubIface extends BaseIface {")
+        .expect("expected `SubIface` header");
+    let sub_slice = &dec.text[sub_start..];
+    let sub_end = sub_slice.find('}').expect("expected `SubIface` close");
+    assert!(
+        sub_slice[..sub_end].contains("foo(x: int): int;"),
+        "value-transforming `Int.toString()` must NOT qualify as a forwarding bridge:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn optional_field_ctor_trailing_undefined_preserved_and_hundred_trivial_nullish_ifs_fold() {
+    let mut m = new_static_module();
+
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+
+    // 3. Optional field `x?: string` (`string | undefined`) with
+    //    `this.x = p; this.x = undefined;` in `<ctor>` must preserve the
+    //    explicit final `this.x = undefined;`.
+    let cls_opt_holder = add_class(
+        &mut m,
+        "Lpkg/OptHolder;",
+        "OptHolder",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_opt_holder.index()].super_class = Some(cls_obj);
+    let fld_x = add_field(
+        &mut m,
+        cls_opt_holder,
+        "x",
+        Ty::Union(Box::new([
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Ty::DynPrim(erek_ir::DynPrim::Undefined),
+        ])),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_opt_ctor, ocp) = add_static_func(
+        &mut m,
+        cls_opt_holder,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_opt_holder)),
+            Ty::Static(StaticTy::Reference(cls_str)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "p"],
+    );
+    {
+        let b = add_block(&mut m, fn_opt_ctor);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: ocp[0],
+                class: cls_opt_holder,
+                field: fld_x,
+                val: ocp[1],
+            },
+        );
+        let undef_v = const_undef(&mut m, b);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: ocp[0],
+                class: cls_opt_holder,
+                field: fld_x,
+                val: undef_v,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // 4. `100` consecutive `if (undefined === undefined) { sink(i); }` statements
+    //    fold linearly in a single pass.
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let (fn_sink, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "sink",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::Void),
+        &["v"],
+    );
+    {
+        let b = add_block(&mut m, fn_sink);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let (fn_hundred, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "runHundredTrivialIfs",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let mut cur_b = add_block(&mut m, fn_hundred);
+        for step in 0..100i32 {
+            let then_b = add_block(&mut m, fn_hundred);
+            let next_b = add_block(&mut m, fn_hundred);
+            let u1 = const_undef(&mut m, cur_b);
+            let u2 = const_undef(&mut m, cur_b);
+            let cond_v = push_val(
+                &mut m,
+                cur_b,
+                Ty::Static(StaticTy::U1),
+                Op::EtsEquals {
+                    strict: true,
+                    lhs: u1,
+                    rhs: u2,
+                },
+            );
+            push_void(
+                &mut m,
+                cur_b,
+                Op::CondBranch {
+                    cond: cond_v,
+                    true_dest: then_b,
+                    false_dest: next_b,
+                },
+            );
+            add_normal_edge(&mut m, cur_b, then_b);
+            add_normal_edge(&mut m, cur_b, next_b);
+
+            let arg_v = const_i32(&mut m, then_b, step);
+            let _ = push_val(
+                &mut m,
+                then_b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: fn_sink,
+                    args: Box::new([arg_v]),
+                },
+            );
+            push_void(&mut m, then_b, Op::Branch { dest: next_b });
+            add_normal_edge(&mut m, then_b, next_b);
+            cur_b = next_b;
+        }
+        push_void(&mut m, cur_b, Op::Return { value: None });
+    }
+
+    // 5. Erased `Ty::Static(StaticTy::Reference(cls_str))` field (NOT `Ty::Union`)
+    //    on `ErasedOptHolder` with `<ctor>` executing `this.x = p; this.x = undefined;`
+    //    emits `x: string | undefined = undefined;` AND preserves `this.x = p;` +
+    //    `this.x = undefined;` in `constructor`.
+    let cls_erased_opt = add_class(
+        &mut m,
+        "Lpkg/ErasedOptHolder;",
+        "ErasedOptHolder",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_erased_opt.index()].super_class = Some(cls_obj);
+    let fld_erased_x = add_field(
+        &mut m,
+        cls_erased_opt,
+        "x",
+        Ty::Static(StaticTy::Reference(cls_str)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_erased_ctor, ecp) = add_static_func(
+        &mut m,
+        cls_erased_opt,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_erased_opt)),
+            Ty::Static(StaticTy::Reference(cls_str)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "p"],
+    );
+    {
+        let b = add_block(&mut m, fn_erased_ctor);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: ecp[0],
+                class: cls_erased_opt,
+                field: fld_erased_x,
+                val: ecp[1],
+            },
+        );
+        let undef_v = const_undef(&mut m, b);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: ecp[0],
+                class: cls_erased_opt,
+                field: fld_erased_x,
+                val: undef_v,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // 6. `64`-deep nested `if (undefined === undefined) { const v = seed + d; sink(v); sink(v); if (...) { ... } }`
+    //    folds cleanly into `64` flat `const` declarations + `sink` calls.
+    let (fn_nested64, n64p) = add_static_func(
+        &mut m,
+        cls_glob,
+        "runNestedSixtyFourTrivialIfs",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::Void),
+        &["seed"],
+    );
+    {
+        let mut cur_b = add_block(&mut m, fn_nested64);
+        let root_exit_b = add_block(&mut m, fn_nested64);
+        push_void(&mut m, root_exit_b, Op::Return { value: None });
+        let mut cur_exit = root_exit_b;
+        for depth in 0..64i32 {
+            let inner_b = add_block(&mut m, fn_nested64);
+            let level_exit = if depth == 0 {
+                cur_exit
+            } else {
+                let lb = add_block(&mut m, fn_nested64);
+                push_void(&mut m, lb, Op::Branch { dest: cur_exit });
+                add_normal_edge(&mut m, lb, cur_exit);
+                lb
+            };
+            let u1 = const_undef(&mut m, cur_b);
+            let u2 = const_undef(&mut m, cur_b);
+            let cond_v = push_val(
+                &mut m,
+                cur_b,
+                Ty::Static(StaticTy::U1),
+                Op::EtsEquals {
+                    strict: true,
+                    lhs: u1,
+                    rhs: u2,
+                },
+            );
+            push_void(
+                &mut m,
+                cur_b,
+                Op::CondBranch {
+                    cond: cond_v,
+                    true_dest: inner_b,
+                    false_dest: level_exit,
+                },
+            );
+            add_normal_edge(&mut m, cur_b, inner_b);
+            add_normal_edge(&mut m, cur_b, level_exit);
+
+            let depth_c = const_i32(&mut m, inner_b, depth);
+            let local_v = push_val(
+                &mut m,
+                inner_b,
+                Ty::Static(StaticTy::I32),
+                Op::StaticBinary {
+                    op: StaticBinOp::Add,
+                    ty: StaticScalarTy::I32,
+                    lhs: n64p[0],
+                    rhs: depth_c,
+                },
+            );
+            let _ = push_val(
+                &mut m,
+                inner_b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: fn_sink,
+                    args: Box::new([local_v]),
+                },
+            );
+            let _ = push_val(
+                &mut m,
+                inner_b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: fn_sink,
+                    args: Box::new([local_v]),
+                },
+            );
+            cur_b = inner_b;
+            cur_exit = level_exit;
+        }
+        push_void(&mut m, cur_b, Op::Branch { dest: cur_exit });
+        add_normal_edge(&mut m, cur_b, cur_exit);
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+
+    assert!(
+        dec.text.contains("x: string | undefined")
+            && dec
+                .text
+                .contains("    this.x = p;\n    this.x = undefined;\n"),
+        "optional field `<ctor>` with `this.x = p; this.x = undefined;` must preserve trailing `this.x = undefined;`:\n{}",
+        dec.text
+    );
+    let erased_start = dec
+        .text
+        .find("export class ErasedOptHolder {")
+        .expect("expected `ErasedOptHolder`");
+    let erased_slice = &dec.text[erased_start..];
+    let erased_end = erased_slice
+        .find("\n}\n")
+        .expect("expected `ErasedOptHolder` close");
+    let erased_cls_text = &erased_slice[..erased_end];
+    assert!(
+        erased_cls_text.contains("  x: string | undefined = undefined;\n")
+            && erased_cls_text.contains("    this.x = p;\n    this.x = undefined;\n"),
+        "erased `Lstd/core/String;` field with `this.x = p; this.x = undefined;` must emit `x: string | undefined = undefined;` AND preserve trailing `this.x = undefined;`:\n{erased_cls_text}"
+    );
+
+    let nested_start = dec
+        .text
+        .find("export function runNestedSixtyFourTrivialIfs(seed: int): void {")
+        .expect("expected `runNestedSixtyFourTrivialIfs`");
+    let nested_slice = &dec.text[nested_start..];
+    let nested_end = nested_slice
+        .find("\n}\n")
+        .expect("expected `runNestedSixtyFourTrivialIfs` close");
+    let nested_fn_text = &nested_slice[..nested_end];
+    let flat_const_count = nested_fn_text.matches("\n  const ").count();
+    assert_eq!(
+        flat_const_count, 64,
+        "expected 64 flat top-level `const` declarations after folding 64-deep nested trivial ifs:\n{nested_fn_text}"
+    );
+    for depth in [1, 31, 62, 63] {
+        let flat_rhs = format!(" = seed + {depth};\n");
+        assert!(
+            nested_fn_text.contains(&flat_rhs),
+            "expected flat `const ... = seed + {depth};` after folding 64-deep nested trivial ifs:\n{nested_fn_text}"
+        );
+    }
+
+    assert!(
+        !dec.text.contains("undefined === undefined"),
+        "all 100 trivial `if (undefined === undefined)` statements must fold away:\n{}",
+        dec.text
+    );
+    for step in [0, 1, 49, 98, 99] {
+        let call_s = format!("  sink({step});\n");
+        assert!(
+            dec.text.contains(&call_s),
+            "expected `{}` after folding 100 trivial ifs:\n{}",
+            call_s.trim(),
+            dec.text
+        );
+    }
+}
+
+#[test]
+fn truncating_static_cast_and_mismatched_unbox_bridges_do_not_suppress_sub_ifaces() {
+    let mut m = new_static_module();
+
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_box_int = add_class(
+        &mut m,
+        "Lstd/core/Int;",
+        "Int",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_int_to_int, _) = add_static_func(
+        &mut m,
+        cls_box_int,
+        "toInt",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_box_int))],
+        Ty::Static(StaticTy::I32),
+        &["this"],
+    );
+    let (fn_int_to_byte, _) = add_static_func(
+        &mut m,
+        cls_box_int,
+        "toByte",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_box_int))],
+        Ty::Static(StaticTy::I8),
+        &["this"],
+    );
+    let (fn_int_ctor, _) = add_static_func(
+        &mut m,
+        cls_box_int,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "v"],
+    );
+
+    let cls_base = add_class(
+        &mut m,
+        "Lpkg/BaseBridgeIface;",
+        "BaseBridgeIface",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT,
+    );
+    let _ = add_static_func(
+        &mut m,
+        cls_base,
+        "castOp",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_base)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "x"],
+    );
+    let _ = add_static_func(
+        &mut m,
+        cls_base,
+        "byteOp",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_base)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "x"],
+    );
+
+    // 1. SubCastIface + TruncCastImpl (`I32 -> I8 -> I32` truncating `Op::StaticCast`!)
+    let cls_sub_cast = add_class(
+        &mut m,
+        "Lpkg/SubCastIface;",
+        "SubCastIface",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT,
+    );
+    m.classes[cls_sub_cast.index()].interfaces.push(cls_base);
+    let _ = add_static_func(
+        &mut m,
+        cls_sub_cast,
+        "castOp",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_sub_cast)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::I32),
+        &["this", "x"],
+    );
+    let cls_trunc_impl = add_class(
+        &mut m,
+        "Lpkg/TruncCastImpl;",
+        "TruncCastImpl",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_trunc_impl.index()].super_class = Some(cls_obj);
+    m.classes[cls_trunc_impl.index()]
+        .interfaces
+        .push(cls_sub_cast);
+    let (fn_tc_ctor, _) = add_static_func(
+        &mut m,
+        cls_trunc_impl,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_trunc_impl))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_tc_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_spec_cast, scp) = add_static_func(
+        &mut m,
+        cls_trunc_impl,
+        "castOp",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_trunc_impl)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::I32),
+        &["this", "x"],
+    );
+    {
+        let b = add_block(&mut m, fn_spec_cast);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(scp[1]),
+            },
+        );
+    }
+    let (fn_trunc_bridge, tbp) = add_static_func(
+        &mut m,
+        cls_trunc_impl,
+        "castOp",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_trunc_impl)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "x"],
+    );
+    {
+        let b = add_block(&mut m, fn_trunc_bridge);
+        let as_int = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::CheckCast {
+                val: tbp[1],
+                target: cls_box_int,
+                non_null: true,
+            },
+        );
+        let unboxed = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallVirt {
+                callee: fn_int_to_int,
+                receiver: as_int,
+                args: Box::new([]),
+            },
+        );
+        let trunc_i8 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I8),
+            Op::StaticCast {
+                from: StaticScalarTy::I32,
+                to: StaticScalarTy::I8,
+                src: unboxed,
+            },
+        );
+        let widened_i32 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::StaticCast {
+                from: StaticScalarTy::I8,
+                to: StaticScalarTy::I32,
+                src: trunc_i8,
+            },
+        );
+        let res = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallVirt {
+                callee: fn_spec_cast,
+                receiver: tbp[0],
+                args: Box::new([widened_i32]),
+            },
+        );
+        let boxed = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::NewObject { class: cls_box_int },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_int_ctor,
+                args: Box::new([boxed, res]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(boxed) });
+    }
+
+    // 2. SubUnboxIface + MismatchUnboxImpl (`Int.toByte()` on `Lstd/core/Int;`!)
+    let cls_sub_unbox = add_class(
+        &mut m,
+        "Lpkg/SubUnboxIface;",
+        "SubUnboxIface",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT,
+    );
+    m.classes[cls_sub_unbox.index()].interfaces.push(cls_base);
+    let _ = add_static_func(
+        &mut m,
+        cls_sub_unbox,
+        "byteOp",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_sub_unbox)),
+            Ty::Static(StaticTy::I8),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "x"],
+    );
+    let cls_mm_impl = add_class(
+        &mut m,
+        "Lpkg/MismatchUnboxImpl;",
+        "MismatchUnboxImpl",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_mm_impl.index()].super_class = Some(cls_obj);
+    m.classes[cls_mm_impl.index()]
+        .interfaces
+        .push(cls_sub_unbox);
+    let (fn_mm_ctor, _) = add_static_func(
+        &mut m,
+        cls_mm_impl,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_mm_impl))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_mm_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_spec_byte, _) = add_static_func(
+        &mut m,
+        cls_mm_impl,
+        "byteOp",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_mm_impl)),
+            Ty::Static(StaticTy::I8),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "x"],
+    );
+    {
+        let b = add_block(&mut m, fn_spec_byte);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_mm_bridge, mbp) = add_static_func(
+        &mut m,
+        cls_mm_impl,
+        "byteOp",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_mm_impl)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "x"],
+    );
+    {
+        let b = add_block(&mut m, fn_mm_bridge);
+        let as_int = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::CheckCast {
+                val: mbp[1],
+                target: cls_box_int,
+                non_null: true,
+            },
+        );
+        let as_byte = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I8),
+            Op::CallVirt {
+                callee: fn_int_to_byte,
+                receiver: as_int,
+                args: Box::new([]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallVirt {
+                callee: fn_spec_byte,
+                receiver: mbp[0],
+                args: Box::new([as_byte]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+
+    let sub_cast_sec = dec
+        .text
+        .split("export interface SubCastIface extends BaseBridgeIface {")
+        .nth(1)
+        .and_then(|s| s.split('}').next())
+        .expect("expected `SubCastIface`");
+    assert!(
+        sub_cast_sec.contains("castOp(x: int): int;"),
+        "truncating `Op::StaticCast` (`I32 -> I8 -> I32`) must NOT suppress `SubCastIface.castOp(x: int): int;`:\n{}",
+        dec.text
+    );
+
+    let sub_unbox_sec = dec
+        .text
+        .split("export interface SubUnboxIface extends BaseBridgeIface {")
+        .nth(1)
+        .and_then(|s| s.split('}').next())
+        .expect("expected `SubUnboxIface`");
+    assert!(
+        sub_unbox_sec.contains("byteOp(x: byte): void;"),
+        "mismatched `Int.toByte()` unboxing must NOT suppress `SubUnboxIface.byteOp(x: byte): void;`:\n{}",
+        dec.text
+    );
+}
+
+fn assert_exact_call_anchor(
+    dec: &erek_decompile::DecompiledModule,
+    expected_fn: FuncId,
+    call_text: &str,
+    expected_iid: InstId,
+) {
+    use erek_decompile::AnchorTarget;
+    use erek_decompile::anchor::resolve_offset_anchor;
+
+    let with_semi = format!("{call_text};");
+    let matching_spans: Vec<_> = dec
+        .anchors
+        .iter()
+        .filter(|a| {
+            a.target
+                == AnchorTarget::Instruction {
+                    func: expected_fn,
+                    inst: expected_iid,
+                }
+        })
+        .filter(|a| {
+            a.text_span
+                .slice(&dec.text)
+                .is_some_and(|span_s| span_s == call_text || span_s == with_semi)
+        })
+        .map(|a| a.text_span)
+        .collect();
+    assert!(
+        !matching_spans.is_empty(),
+        "expected exact untrimmed span `{call_text}` (or `{with_semi}`) anchored to {expected_iid:?} in:\n{}",
+        dec.text
+    );
+    let ident_len =
+        u32::try_from(call_text.find('(').unwrap_or(call_text.len())).expect("u32 ident_len");
+    assert!(
+        ident_len > 0,
+        "call_text `{call_text}` must start with non-empty callee identifier"
+    );
+    for span in &matching_spans {
+        let call_ident_start = span.start;
+        let call_ident_end = span.start + ident_len;
+        let stmt_end = if dec.text.as_bytes().get(span.end as usize) == Some(&b';') {
+            span.end + 1
+        } else {
+            span.end
+        };
+        let conflicts: Vec<_> = dec
+            .anchors
+            .iter()
+            .filter(|a| {
+                a.text_span.start < call_ident_end
+                    && call_ident_start < a.text_span.end
+                    && (a.text_span.start >= span.start || a.text_span.end <= stmt_end)
+                    && matches!(
+                        a.target,
+                        AnchorTarget::Instruction { func, inst }
+                            if func != expected_fn || inst != expected_iid
+                    )
+            })
+            .collect();
+        assert!(
+            conflicts.is_empty(),
+            "overlapping conflicting instruction anchors on `{call_text}` ([{call_ident_start}, {call_ident_end})): {conflicts:?}"
+        );
+        let resolved = resolve_offset_anchor(&dec.anchors, call_ident_start).unwrap_or_else(|| {
+            panic!("expected offset {call_ident_start} (`{call_text}`) to resolve")
+        });
+        assert_eq!(
+            resolved.target.inst_id(),
+            Some(expected_iid),
+            "resolve_offset_anchor({call_ident_start}) for `{call_text}` resolved wrong inst: {resolved:?}"
+        );
+        assert_eq!(
+            Some(resolved.target.func_id()),
+            Some(expected_fn),
+            "resolve_offset_anchor({call_ident_start}) for `{call_text}` resolved wrong func: {resolved:?}"
+        );
+    }
+}
+
+#[test]
+fn dissolved_rethrow_try_and_thirty_six_flat_trys_preserve_exact_anchors_and_text_parity() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+
+    let mut add_ext_void = |name: &str| -> FuncId {
+        add_static_func(
+            &mut m,
+            cls_glob,
+            name,
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+            vec![],
+            Ty::Static(StaticTy::Void),
+            &[],
+        )
+        .0
+    };
+    let fn_step_a = add_ext_void("stepA");
+    let fn_err_a = add_ext_void("onErrA");
+    let fn_step_b = add_ext_void("stepB");
+    let fn_step_c = add_ext_void("stepC");
+    let fn_err_c = add_ext_void("onErrC");
+    let mut flat_step_fns = Vec::with_capacity(36);
+    let mut flat_err_fns = Vec::with_capacity(36);
+    for k in 0..36 {
+        flat_step_fns.push(add_ext_void(&format!("flatStep{k}")));
+        flat_err_fns.push(add_ext_void(&format!("flatErr{k}")));
+    }
+
+    let inst_of_val = |m_ref: &Module, v: ValueId| -> InstId {
+        match m_ref.value(v).expect("value").def {
+            ValueDef::Inst(iid) => iid,
+            other => panic!("expected ValueDef::Inst, got {other:?}"),
+        }
+    };
+
+    // 1. Mixed retained `try A` + dissolved rethrow-only `try B` + retained `try C`.
+    let (fn_mixed, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "runMixedTrys",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    let (iid_step_a, iid_err_a, iid_step_b, iid_step_c, iid_err_c) = {
+        let b_try_a = add_block(&mut m, fn_mixed);
+        let h_a = add_block(&mut m, fn_mixed);
+        let b_try_b = add_block(&mut m, fn_mixed);
+        let h_b = add_block(&mut m, fn_mixed);
+        let b_try_c = add_block(&mut m, fn_mixed);
+        let h_c = add_block(&mut m, fn_mixed);
+        let b_exit = add_block(&mut m, fn_mixed);
+
+        let va = push_val(
+            &mut m,
+            b_try_a,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_step_a,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_try_a, Op::Branch { dest: b_try_b });
+        add_normal_edge(&mut m, b_try_a, b_try_b);
+        add_exc_edge(&mut m, b_try_a, h_a);
+
+        let exc_a = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(h_a),
+            ty: Ty::Static(StaticTy::Reference(cls_obj)),
+        });
+        let vea = push_val(
+            &mut m,
+            h_a,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_err_a,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, h_a, Op::Branch { dest: b_try_b });
+        add_normal_edge(&mut m, h_a, b_try_b);
+
+        let vb = push_val(
+            &mut m,
+            b_try_b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_step_b,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_try_b, Op::Branch { dest: b_try_c });
+        add_normal_edge(&mut m, b_try_b, b_try_c);
+        add_exc_edge(&mut m, b_try_b, h_b);
+
+        let exc_b = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(h_b),
+            ty: Ty::Static(StaticTy::Reference(cls_obj)),
+        });
+        push_void(&mut m, h_b, Op::Throw { value: exc_b });
+        push_void(&mut m, h_b, Op::Unreachable);
+
+        let vc = push_val(
+            &mut m,
+            b_try_c,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_step_c,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_try_c, Op::Branch { dest: b_exit });
+        add_normal_edge(&mut m, b_try_c, b_exit);
+        add_exc_edge(&mut m, b_try_c, h_c);
+
+        let exc_c = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(h_c),
+            ty: Ty::Static(StaticTy::Reference(cls_obj)),
+        });
+        let vec_err = push_val(
+            &mut m,
+            h_c,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_err_c,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, h_c, Op::Branch { dest: b_exit });
+        add_normal_edge(&mut m, h_c, b_exit);
+        push_void(&mut m, b_exit, Op::Return { value: None });
+
+        m.func_mut(fn_mixed).unwrap().try_regions.extend([
+            TryRegion {
+                protected: vec![b_try_a],
+                catches: vec![Catch {
+                    type_class: None,
+                    handler: h_a,
+                    exception: exc_a,
+                }],
+            },
+            TryRegion {
+                protected: vec![b_try_b],
+                catches: vec![Catch {
+                    type_class: None,
+                    handler: h_b,
+                    exception: exc_b,
+                }],
+            },
+            TryRegion {
+                protected: vec![b_try_c],
+                catches: vec![Catch {
+                    type_class: None,
+                    handler: h_c,
+                    exception: exc_c,
+                }],
+            },
+        ]);
+
+        (
+            inst_of_val(&m, va),
+            inst_of_val(&m, vea),
+            inst_of_val(&m, vb),
+            inst_of_val(&m, vc),
+            inst_of_val(&m, vec_err),
+        )
+    };
+
+    // 2. Flat sequence of 36 distinct retained `try`s with `capture_anchors: true`.
+    let (fn_flat, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "runThirtySixFlatTrys",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    let mut flat_expected: Vec<(String, InstId, String, InstId)> = Vec::with_capacity(36);
+    {
+        let mut try_blocks = Vec::with_capacity(36);
+        let mut err_blocks = Vec::with_capacity(36);
+        for _ in 0..36 {
+            try_blocks.push(add_block(&mut m, fn_flat));
+            err_blocks.push(add_block(&mut m, fn_flat));
+        }
+        let b_done = add_block(&mut m, fn_flat);
+
+        for k in 0..36 {
+            let bt = try_blocks[k];
+            let bh = err_blocks[k];
+            let next_b = if k + 1 < 36 {
+                try_blocks[k + 1]
+            } else {
+                b_done
+            };
+            let vs = push_val(
+                &mut m,
+                bt,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: flat_step_fns[k],
+                    args: Box::new([]),
+                },
+            );
+            push_void(&mut m, bt, Op::Branch { dest: next_b });
+            add_normal_edge(&mut m, bt, next_b);
+            add_exc_edge(&mut m, bt, bh);
+
+            let exc = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::ExceptionParam(bh),
+                ty: Ty::Static(StaticTy::Reference(cls_obj)),
+            });
+            let ve = push_val(
+                &mut m,
+                bh,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: flat_err_fns[k],
+                    args: Box::new([]),
+                },
+            );
+            push_void(&mut m, bh, Op::Branch { dest: next_b });
+            add_normal_edge(&mut m, bh, next_b);
+
+            m.func_mut(fn_flat).unwrap().try_regions.push(TryRegion {
+                protected: vec![bt],
+                catches: vec![Catch {
+                    type_class: None,
+                    handler: bh,
+                    exception: exc,
+                }],
+            });
+            flat_expected.push((
+                format!("flatStep{k}()"),
+                inst_of_val(&m, vs),
+                format!("flatErr{k}()"),
+                inst_of_val(&m, ve),
+            ));
+        }
+        push_void(&mut m, b_done, Op::Return { value: None });
+    }
+
+    assert_verified(&m);
+    let dec_plain = decompile_module(&m, &EmitOptions::default());
+    let dec_anch = decompile_module(
+        &m,
+        &EmitOptions {
+            capture_anchors: true,
+            ..EmitOptions::default()
+        },
+    );
+    assert_eq!(
+        dec_anch.text, dec_plain.text,
+        "anchor tracking must preserve bit-exact emitted source text"
+    );
+    assert!(!dec_anch.text.contains("\0#erek"));
+    assert!(
+        dec_anch.text.contains("rethrow-only try/catch dissolved"),
+        "expected dissolved rethrow honest comment in:\n{}",
+        dec_anch.text
+    );
+    assert_eq!(
+        dec_anch.text.matches("try {").count(),
+        38,
+        "expected 2 retained trys in runMixedTrys + 36 in runThirtySixFlatTrys:\n{}",
+        dec_anch.text
+    );
+
+    assert_exact_call_anchor(&dec_anch, fn_mixed, "stepA()", iid_step_a);
+    assert_exact_call_anchor(&dec_anch, fn_mixed, "onErrA()", iid_err_a);
+    assert_exact_call_anchor(&dec_anch, fn_mixed, "stepB()", iid_step_b);
+    assert_exact_call_anchor(&dec_anch, fn_mixed, "stepC()", iid_step_c);
+    assert_exact_call_anchor(&dec_anch, fn_mixed, "onErrC()", iid_err_c);
+    for (step_s, step_iid, err_s, err_iid) in &flat_expected {
+        assert_exact_call_anchor(&dec_anch, fn_flat, step_s, *step_iid);
+        assert_exact_call_anchor(&dec_anch, fn_flat, err_s, *err_iid);
+    }
+}
+
+#[test]
+fn deep_mov_chain_nullability_and_128_deep_condensed_subtype_dag_and_union_casts() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+
+    // Build 128-deep interface/class hierarchy `I0 <- I1 <- ... <- I63 <- C64 <- ... <- C127`.
+    let mut chain_cids = Vec::with_capacity(128);
+    for d in 0..64 {
+        let icid = add_class(
+            &mut m,
+            &format!("Lpkg/DeepIface{d};"),
+            &format!("DeepIface{d}"),
+            ClassRole::Normal,
+            Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+        );
+        if d > 0 {
+            let prev = chain_cids[d - 1];
+            m.classes[icid.index()].interfaces.push(prev);
+        }
+        chain_cids.push(icid);
+    }
+    for d in 64..128 {
+        let ccid = add_class(
+            &mut m,
+            &format!("Lpkg/DeepCls{d};"),
+            &format!("DeepCls{d}"),
+            ClassRole::Normal,
+            Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        );
+        let prev = chain_cids[d - 1];
+        if d == 64 {
+            m.classes[ccid.index()].super_class = Some(cls_obj);
+            m.classes[ccid.index()].interfaces.push(prev);
+        } else {
+            m.classes[ccid.index()].super_class = Some(prev);
+        }
+        chain_cids.push(ccid);
+    }
+    let root_iface = chain_cids[0];
+    let cls_unrelated = add_class(
+        &mut m,
+        "Lpkg/Unrelated;",
+        "Unrelated",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    m.classes[cls_unrelated.index()].super_class = Some(cls_obj);
+    let cls_union = add_class(
+        &mut m,
+        "{ULpkg/DeepIface0;Lstd/core/String;}",
+        "{ULpkg/DeepIface0;Lstd/core/String;}",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+
+    let (fn_sink_root, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "sinkRoot",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(root_iface))],
+        Ty::Static(StaticTy::Void),
+        &["x"],
+    );
+    let (fn_sink_union, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "sinkUnion",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_union))],
+        Ty::Static(StaticTy::Void),
+        &["x"],
+    );
+
+    let mut mk_leaf = |k: usize| -> FuncId {
+        add_static_func(
+            &mut m,
+            cls_glob,
+            &format!("getLeaf{k}"),
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+            vec![],
+            Ty::Static(StaticTy::Reference(chain_cids[64 + k])),
+            &[],
+        )
+        .0
+    };
+    let leaf_getters: Vec<FuncId> = (0..64).map(&mut mk_leaf).collect();
+
+    let (fn_probe, probe_params) = add_static_func(
+        &mut m,
+        cls_glob,
+        "probeDeepMovAndHierarchy",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(chain_cids[127])),
+            Ty::Static(StaticTy::Reference(cls_unrelated)),
+        ],
+        Ty::Static(StaticTy::I32),
+        &["item", "other"],
+    );
+    {
+        let b = add_block(&mut m, fn_probe);
+        let mut null_chain = push_val(&mut m, b, Ty::Any, Op::EtsNullValue);
+        let mut param_chain = probe_params[0];
+        for _ in 0..128 {
+            null_chain = push_val(&mut m, b, Ty::Any, Op::Mov { src: null_chain });
+            param_chain = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(chain_cids[127])),
+                Op::Mov { src: param_chain },
+            );
+        }
+        let mut acc = const_i32(&mut m, b, 0);
+        for _ in 0..64 {
+            let cmp = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::U1),
+                Op::EtsEquals {
+                    strict: true,
+                    lhs: param_chain,
+                    rhs: null_chain,
+                },
+            );
+            let cmp_i32 = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::I32),
+                Op::StaticCast {
+                    src: cmp,
+                    from: StaticScalarTy::U1,
+                    to: StaticScalarTy::I32,
+                },
+            );
+            acc = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::I32),
+                Op::StaticBinary {
+                    op: StaticBinOp::Add,
+                    ty: StaticScalarTy::I32,
+                    lhs: acc,
+                    rhs: cmp_i32,
+                },
+            );
+        }
+
+        for (k, &getter) in leaf_getters.iter().enumerate() {
+            let leaf_v = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(chain_cids[64 + k])),
+                Op::CallStatic {
+                    callee: getter,
+                    args: Box::new([]),
+                },
+            );
+            let as_root = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(root_iface)),
+                Op::CheckCast {
+                    val: leaf_v,
+                    target: root_iface,
+                    non_null: false,
+                },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: fn_sink_root,
+                    args: Box::new([as_root]),
+                },
+            );
+            let as_union = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(cls_union)),
+                Op::CheckCast {
+                    val: leaf_v,
+                    target: cls_union,
+                    non_null: false,
+                },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: fn_sink_union,
+                    args: Box::new([as_union]),
+                },
+            );
+        }
+
+        let unrelated_cast = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(root_iface)),
+            Op::CheckCast {
+                val: probe_params[1],
+                target: root_iface,
+                non_null: false,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_sink_root,
+                args: Box::new([unrelated_cast]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(acc) });
+    }
+
+    let _ = cls_str;
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    assert!(
+        dec.text.contains(
+            "export function probeDeepMovAndHierarchy(item: DeepCls127 | null, other: Unrelated): int {"
+        ),
+        "expected 128-deep Mov chain null check to infer `item: DeepCls127 | null`:\n{}",
+        dec.text
+    );
+    assert!(
+        !dec.text.contains("$1 as "),
+        "all 64 subtype and union CheckCasts on getLeaf<k> must elide:\n{}",
+        dec.text
+    );
+    for k in [0, 31, 63] {
+        assert!(
+            dec.text
+                .contains(&format!("  const getLeaf{k}$1 = getLeaf{k}();\n"))
+                && dec.text.contains(&format!(
+                    "  sinkRoot(getLeaf{k}$1);\n  sinkUnion(getLeaf{k}$1);\n"
+                )),
+            "expected subtype & union CheckCast elision for 128-deep hierarchy leaf {k}:\n{}",
+            dec.text
+        );
+    }
+    assert!(
+        dec.text.contains("  sinkRoot(other as DeepIface0);\n"),
+        "non-subtype CheckCast must still emit `other as DeepIface0`:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn malformed_panda_array_descriptors_rejected_by_invoke_r_varargs_detection() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_lambda_base = add_class(
+        &mut m,
+        "Lstd/core/LambdaObject;",
+        "LambdaObject",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    m.classes[cls_lambda_base.index()].super_class = Some(cls_obj);
+
+    let cases = [
+        ("BadMultiRef", "[LA;LB;", false),
+        ("BadUnionElem", "[{UX}", false),
+        ("BadEmptyRef", "[L;", false),
+        ("BadLeadSlash", "[L/A;", false),
+        ("BadTrailSlash", "[LA/;", false),
+        ("BadExtraSemiUnion", "[{ULA;;}", false),
+        ("BadEmptyUnion", "[{U}", false),
+        ("GoodObjArr", "[Lstd/core/Object;", true),
+        ("GoodUnionArr", "[{ULstd/core/String;Lstd/core/Null;}", true),
+        ("GoodU8Arr", "[H", true),
+        ("GoodU32Arr", "[U", true),
+        ("GoodU64Arr", "[Q", true),
+        ("GoodAnyArr", "[A", true),
+        ("GoodNestedU32Arr", "[[U", true),
+        ("GoodPrimUnionArr", "[{UH[Q}", true),
+    ];
+
+    for (carrier_name, rest_desc, expect_varargs) in cases {
+        let rest_cid = add_class(
+            &mut m,
+            rest_desc,
+            rest_desc,
+            ClassRole::Normal,
+            Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        );
+        let carrier_cid = add_class(
+            &mut m,
+            &format!("Lpkg/{carrier_name};"),
+            carrier_name,
+            ClassRole::Normal,
+            Modifiers::PUBLIC,
+        );
+        m.classes[carrier_cid.index()].super_class = Some(cls_lambda_base);
+        let (fn_inv, _) = add_static_func(
+            &mut m,
+            carrier_cid,
+            "invokeR0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(carrier_cid)),
+                Ty::Static(StaticTy::Reference(rest_cid)),
+            ],
+            Ty::Static(StaticTy::Void),
+            &["this", "args"],
+        );
+        let b = add_block(&mut m, fn_inv);
+        push_void(&mut m, b, Op::Return { value: None });
+        let _ = expect_varargs;
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    for (carrier_name, rest_desc, expect_varargs) in cases {
+        let sec = dec
+            .text
+            .split(&format!("export class {carrier_name}"))
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .unwrap_or_else(|| panic!("missing class {carrier_name} in:\n{}", dec.text));
+        assert_eq!(
+            sec.contains("invokeR0(...args:"),
+            expect_varargs,
+            "unexpected rest-parameter emission for `{rest_desc}` (`expect_varargs={expect_varargs}`):\n{sec}"
+        );
+    }
+}
+
+#[test]
+fn branching_128_deep_negative_subtype_casts_and_memo_heap_accounting() {
+    use erek_decompile::PreparedDecompile;
+
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+
+    let mut side_ancs = Vec::with_capacity(6);
+    for s in 0..6 {
+        let scid = add_class(
+            &mut m,
+            &format!("Lpkg/SideAnc{s};"),
+            &format!("SideAnc{s}"),
+            ClassRole::Normal,
+            Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+        );
+        if s > 0 {
+            let prev = side_ancs[s - 1];
+            m.classes[scid.index()].interfaces.push(prev);
+        }
+        side_ancs.push(scid);
+    }
+
+    let mut chain_cids = Vec::with_capacity(128);
+    for d in 0..64 {
+        let icid = add_class(
+            &mut m,
+            &format!("Lpkg/BrIface{d};"),
+            &format!("BrIface{d}"),
+            ClassRole::Normal,
+            Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+        );
+        if d > 0 {
+            let prev = chain_cids[d - 1];
+            m.classes[icid.index()].interfaces.push(prev);
+        }
+        chain_cids.push(icid);
+    }
+    for d in 64..128 {
+        let ccid = add_class(
+            &mut m,
+            &format!("Lpkg/BrCls{d};"),
+            &format!("BrCls{d}"),
+            ClassRole::Normal,
+            Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        );
+        let prev = chain_cids[d - 1];
+        if d == 64 {
+            m.classes[ccid.index()].super_class = Some(cls_obj);
+            m.classes[ccid.index()].interfaces.push(prev);
+            m.classes[ccid.index()].interfaces.push(side_ancs[5]);
+        } else {
+            m.classes[ccid.index()].super_class = Some(prev);
+        }
+        chain_cids.push(ccid);
+    }
+    let mut neg_targets = Vec::with_capacity(128);
+    let mut neg_ifaces = Vec::with_capacity(64);
+    for k in 0..64 {
+        let ncid = add_class(
+            &mut m,
+            &format!("Lpkg/NegIface{k};"),
+            &format!("NegIface{k}"),
+            ClassRole::Normal,
+            Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+        );
+        neg_ifaces.push(ncid);
+        neg_targets.push(ncid);
+    }
+    for k in 0..64 {
+        let udesc = format!("{{ULpkg/NegIface{k};Lpkg/NegIface{};}}", (k + 1) % 64);
+        let ucid = add_class(
+            &mut m,
+            &udesc,
+            &udesc,
+            ClassRole::Normal,
+            Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        );
+        neg_targets.push(ucid);
+    }
+
+    let (fn_sink_obj, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "sinkAnyObj",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Void),
+        &["x"],
+    );
+    let leaf_cid = chain_cids[127];
+    let (fn_probe, params) = add_static_func(
+        &mut m,
+        cls_glob,
+        "probe128NegativeAndBranching",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(leaf_cid))],
+        Ty::Static(StaticTy::Void),
+        &["leaf"],
+    );
+    {
+        let b = add_block(&mut m, fn_probe);
+        for &s_anc in &side_ancs {
+            let cv = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(s_anc)),
+                Op::CheckCast {
+                    val: params[0],
+                    target: s_anc,
+                    non_null: false,
+                },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: fn_sink_obj,
+                    args: Box::new([cv]),
+                },
+            );
+        }
+        for &nt in &neg_targets {
+            let cv = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(nt)),
+                Op::CheckCast {
+                    val: params[0],
+                    target: nt,
+                    non_null: false,
+                },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: fn_sink_obj,
+                    args: Box::new([cv]),
+                },
+            );
+        }
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    assert_verified(&m);
+    let opts = EmitOptions::default();
+    let prep = PreparedDecompile::new(&m, &opts);
+    let heap_before = prep.approx_heap_bytes();
+    let dec = prep
+        .try_decompile_module(&m, &opts)
+        .expect("decompile module");
+    let heap_after = prep.approx_heap_bytes();
+    assert!(heap_before > 0);
+    assert_eq!(
+        heap_after, heap_before,
+        "immutable StaticTypeIndex must keep deterministic constant heap footprint across queries ({heap_before} vs {heap_after})"
+    );
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    for s in 0..6 {
+        assert!(
+            !dec.text.contains(&format!("as SideAnc{s}")),
+            "positive secondary-branch ancestor SideAnc{s} CheckCast must elide:\n{}",
+            dec.text
+        );
+    }
+    assert_eq!(
+        dec.text.matches("sinkAnyObj(leaf as ").count(),
+        128,
+        "all 128 distinct negative interface and union CheckCasts must remain explicit:\n{}",
+        dec.text
+    );
+    assert_eq!(dec.text.matches("sinkAnyObj(leaf);").count(), 6);
+}
+
+#[test]
+fn refined_callable_casts_preserve_nullable_lambda_function_r_and_narrow_caller_guards() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_fn1 = add_class(
+        &mut m,
+        "Lstd/core/Function1;",
+        "Function1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_fn2 = add_class(
+        &mut m,
+        "Lstd/core/Function2;",
+        "Function2",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_fnr2 = add_class(
+        &mut m,
+        "Lstd/core/FunctionR2;",
+        "FunctionR2",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_lam2 = add_class(
+        &mut m,
+        "Lstd/core/Lambda2;",
+        "Lambda2",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let (fn_fn2_inv2, _) = add_static_func(
+        &mut m,
+        cls_fn2,
+        "invoke2",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_fn2)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "p0", "p1"],
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+
+    let cls_lam_opt = add_class(
+        &mut m,
+        "Lpkg/%%lambda-v8-opt-0;",
+        "%%lambda-v8-opt-0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_lam_opt.index()].super_class = Some(cls_lam2);
+    m.classes[cls_lam_opt.index()].interfaces.push(cls_fn1);
+    let (fn_lam_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam_opt,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_lam_opt))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_lam_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_lam_inv1, lo1) = add_static_func(
+        &mut m,
+        cls_lam_opt,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_lam_opt)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "x"],
+    );
+    let (fn_lam_inv2, lo2) = add_static_func(
+        &mut m,
+        cls_lam_opt,
+        "invoke2",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_lam_opt)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "x", "y"],
+    );
+    {
+        let b1 = add_block(&mut m, fn_lam_inv1);
+        let u = const_undef(&mut m, b1);
+        let r1 = push_val(
+            &mut m,
+            b1,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_lam_inv2,
+                receiver: lo1[0],
+                args: Box::new([lo1[1], u]),
+            },
+        );
+        push_void(&mut m, b1, Op::Return { value: Some(r1) });
+        let b2 = add_block(&mut m, fn_lam_inv2);
+        let _ = lo2[2];
+        push_void(
+            &mut m,
+            b2,
+            Op::Return {
+                value: Some(lo2[1]),
+            },
+        );
+    }
+    let _ = fn_lam_inv1;
+    let (fn_sink_obj, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "sinkRefObj",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Void),
+        &["v"],
+    );
+    let (fn_get_plain_fn1, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "getPlainFn1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![],
+        Ty::Static(StaticTy::Reference(cls_fn1)),
+        &[],
+    );
+
+    let mut mk_fn2_user = |name: &str| -> FuncId {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_glob,
+            name,
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_fn1)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["cb", "x"],
+        );
+        let b = add_block(&mut m, fid);
+        let as_f2 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fn2)),
+            Op::CheckCast {
+                val: p[0],
+                target: cls_fn2,
+                non_null: true,
+            },
+        );
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_fn2_inv2,
+                receiver: as_f2,
+                args: Box::new([p[1], p[1]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+        fid
+    };
+    let fn_sound = mk_fn2_user("runSoundRefined");
+    let fn_nullable = mk_fn2_user("runNullableRefined");
+    let fn_undef_opt = mk_fn2_user("runUndefRefined");
+    let fn_narrow = mk_fn2_user("runNarrowCallerDisqualified");
+
+    let (fn_lam_fnr, lfp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "runLambdaAndFunctionRRefined",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_fn1))],
+        Ty::Static(StaticTy::Void),
+        &["cb"],
+    );
+    {
+        let b = add_block(&mut m, fn_lam_fnr);
+        let c_lam = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_lam2)),
+            Op::CheckCast {
+                val: lfp[0],
+                target: cls_lam2,
+                non_null: false,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_sink_obj,
+                args: Box::new([c_lam]),
+            },
+        );
+        let c_fnr = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fnr2)),
+            Op::CheckCast {
+                val: lfp[0],
+                target: cls_fnr2,
+                non_null: false,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_sink_obj,
+                args: Box::new([c_fnr]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_driver, dp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "driveAllRefinedCallables",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Void),
+        &["arg"],
+    );
+    {
+        let b = add_block(&mut m, fn_driver);
+        let mk_lam = |m_ref: &mut Module| -> ValueId {
+            let lv = push_val(
+                m_ref,
+                b,
+                Ty::Static(StaticTy::Reference(cls_lam_opt)),
+                Op::NewObject { class: cls_lam_opt },
+            );
+            let _ = push_val(
+                m_ref,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: fn_lam_ctor,
+                    args: Box::new([lv]),
+                },
+            );
+            lv
+        };
+        let l1 = mk_lam(&mut m);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_sound,
+                args: Box::new([l1, dp[0]]),
+            },
+        );
+        let l2 = mk_lam(&mut m);
+        let null_v = push_val(&mut m, b, Ty::Any, Op::EtsNullValue);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_nullable,
+                args: Box::new([l2, dp[0]]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_nullable,
+                args: Box::new([null_v, dp[0]]),
+            },
+        );
+        let l3 = mk_lam(&mut m);
+        let undef_v = const_undef(&mut m, b);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_undef_opt,
+                args: Box::new([l3, dp[0]]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_undef_opt,
+                args: Box::new([undef_v, dp[0]]),
+            },
+        );
+        let l4 = mk_lam(&mut m);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam_fnr,
+                args: Box::new([l4]),
+            },
+        );
+        let plain_f1 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Op::CallStatic {
+                callee: fn_get_plain_fn1,
+                args: Box::new([]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_narrow,
+                args: Box::new([plain_f1, dp[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    let slice_fn = |fn_name: &str| -> &str {
+        dec.text
+            .split(&format!("export function {fn_name}("))
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .unwrap_or_else(|| panic!("missing {fn_name} in:\n{}", dec.text))
+    };
+    let s_sound = slice_fn("runSoundRefined");
+    assert!(
+        !s_sound.contains(" as "),
+        "sound refined Function2 cast must elide:\n{s_sound}"
+    );
+    let s_null = slice_fn("runNullableRefined");
+    assert!(
+        s_null.contains(" as "),
+        "nullable refined callable checkcast.nonnull must remain explicit:\n{s_null}"
+    );
+    let s_undef = slice_fn("runUndefRefined");
+    assert!(
+        s_undef.contains(" as "),
+        "optional/undefined refined callable checkcast.nonnull must remain explicit:\n{s_undef}"
+    );
+    let s_lam_fnr = slice_fn("runLambdaAndFunctionRRefined");
+    assert_eq!(
+        s_lam_fnr.matches("cb as ").count(),
+        2,
+        "Lambda2 and FunctionR2 casts on refined callable param must remain explicit:\n{s_lam_fnr}"
+    );
+    let s_narrow = slice_fn("runNarrowCallerDisqualified");
+    assert!(
+        s_narrow.contains(" as "),
+        "narrower Function1 caller argument must disqualify refinement and preserve cast:\n{s_narrow}"
+    );
+}
+
+#[test]
+fn coalesced_thirty_six_trys_labeled_tail_coalesce_and_finally_nested_try_anchors() {
+    use erek_ir::op::CmpOp;
+    use erek_ir::{SwitchCase as IrSwitchCase, SwitchData};
+
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let add_ext_void = |m_ref: &mut Module, name: &str| -> FuncId {
+        add_static_func(
+            m_ref,
+            cls_glob,
+            name,
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+            vec![],
+            Ty::Static(StaticTy::Void),
+            &[],
+        )
+        .0
+    };
+    let inst_of_val = |m_ref: &Module, v: ValueId| -> InstId {
+        match m_ref.value(v).expect("value").def {
+            ValueDef::Inst(iid) => iid,
+            other => panic!("expected ValueDef::Inst, got {other:?}"),
+        }
+    };
+
+    // 1. 36 adjacent identical-catch abrupt `try`s coalescing into 1 `try`.
+    let fn_coal_err = add_ext_void(&mut m, "onCoalSharedErr");
+    let coal_steps: Vec<FuncId> = (0..36)
+        .map(|k| add_ext_void(&mut m, &format!("coalStep{k}")))
+        .collect();
+    let (fn_coal36, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "runCoalescedThirtySix",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    let mut coal_expected: Vec<(String, InstId)> = Vec::with_capacity(36);
+    let mut iid_coal_err0 = InstId::new(0);
+    {
+        let tbs: Vec<BlockId> = (0..36).map(|_| add_block(&mut m, fn_coal36)).collect();
+        let hbs: Vec<BlockId> = (0..36).map(|_| add_block(&mut m, fn_coal36)).collect();
+        let b_end = add_block(&mut m, fn_coal36);
+        for k in 0..36 {
+            let next_b = if k + 1 < 36 { tbs[k + 1] } else { b_end };
+            let vs = push_val(
+                &mut m,
+                tbs[k],
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: coal_steps[k],
+                    args: Box::new([]),
+                },
+            );
+            push_void(&mut m, tbs[k], Op::Branch { dest: next_b });
+            add_normal_edge(&mut m, tbs[k], next_b);
+            add_exc_edge(&mut m, tbs[k], hbs[k]);
+            let exc = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::ExceptionParam(hbs[k]),
+                ty: Ty::Static(StaticTy::Reference(cls_obj)),
+            });
+            let ve = push_val(
+                &mut m,
+                hbs[k],
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: fn_coal_err,
+                    args: Box::new([]),
+                },
+            );
+            if k == 0 {
+                iid_coal_err0 = inst_of_val(&m, ve);
+            }
+            push_void(&mut m, hbs[k], Op::Return { value: None });
+            m.func_mut(fn_coal36).unwrap().try_regions.push(TryRegion {
+                protected: vec![tbs[k]],
+                catches: vec![Catch {
+                    type_class: None,
+                    handler: hbs[k],
+                    exception: exc,
+                }],
+            });
+            coal_expected.push((format!("coalStep{k}()"), inst_of_val(&m, vs)));
+        }
+        push_void(&mut m, b_end, Op::Return { value: None });
+    }
+    // 2. 1-stmt `try` with 1-stmt `finally` + post-finally call (distinct InstId anchors).
+    let fn_prot_one = add_ext_void(&mut m, "protOneStmt");
+    let fn_fin_one = add_ext_void(&mut m, "finOneStmt");
+    let fn_after_one = add_ext_void(&mut m, "afterFinStmt");
+    let (fn_fin1, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "runOneStmtTryFinally",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    let (iid_prot_one, iid_fin_one, iid_after_one) = {
+        let b_try = add_block(&mut m, fn_fin1);
+        let h_catch = add_block(&mut m, fn_fin1);
+        let b_fin = add_block(&mut m, fn_fin1);
+        let b_rethrow = add_block(&mut m, fn_fin1);
+        let b_after = add_block(&mut m, fn_fin1);
+
+        let vp = push_val(
+            &mut m,
+            b_try,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_prot_one,
+                args: Box::new([]),
+            },
+        );
+        let hole_cid = m.consts.intern(Const::Hole);
+        let hole_try = push_val(&mut m, b_try, Ty::Any, Op::LoadConst(hole_cid));
+        push_void(&mut m, b_try, Op::Branch { dest: b_fin });
+        add_normal_edge(&mut m, b_try, b_fin);
+        add_exc_edge(&mut m, b_try, h_catch);
+
+        let exc = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(h_catch),
+            ty: Ty::Static(StaticTy::Reference(cls_obj)),
+        });
+        push_void(&mut m, h_catch, Op::Branch { dest: b_fin });
+        add_normal_edge(&mut m, h_catch, b_fin);
+
+        let err_phi = push_val(
+            &mut m,
+            b_fin,
+            Ty::Any,
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(b_try, hole_try),
+                    PhiInput::normal(h_catch, exc),
+                ],
+            },
+        );
+        let vf = push_val(
+            &mut m,
+            b_fin,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_fin_one,
+                args: Box::new([]),
+            },
+        );
+        let hole_cmp = push_val(&mut m, b_fin, Ty::Any, Op::LoadConst(hole_cid));
+        let is_err = push_val(
+            &mut m,
+            b_fin,
+            Ty::Static(StaticTy::U1),
+            Op::Compare {
+                op: CmpOp::NotEq,
+                lhs: err_phi,
+                rhs: hole_cmp,
+            },
+        );
+        push_void(
+            &mut m,
+            b_fin,
+            Op::CondBranch {
+                cond: is_err,
+                true_dest: b_rethrow,
+                false_dest: b_after,
+            },
+        );
+        add_normal_edge(&mut m, b_fin, b_rethrow);
+        add_normal_edge(&mut m, b_fin, b_after);
+
+        push_void(&mut m, b_rethrow, Op::Throw { value: err_phi });
+        push_void(&mut m, b_rethrow, Op::Unreachable);
+
+        let va = push_val(
+            &mut m,
+            b_after,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_after_one,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_after, Op::Return { value: None });
+
+        m.func_mut(fn_fin1).unwrap().try_regions.push(TryRegion {
+            protected: vec![b_try],
+            catches: vec![Catch {
+                type_class: None,
+                handler: h_catch,
+                exception: exc,
+            }],
+        });
+        (
+            inst_of_val(&m, vp),
+            inst_of_val(&m, vf),
+            inst_of_val(&m, va),
+        )
+    };
+
+    // 3. Nested `try` inside duplicated `finally` (`capture_anchors: true` vs `false` text parity).
+    let fn_main_work = add_ext_void(&mut m, "mainTryWork");
+    let fn_nfin_body = add_ext_void(&mut m, "nestedFinBody");
+    let fn_nfin_err = add_ext_void(&mut m, "nestedFinCatch");
+    let (fn_nested_fin, nfp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "runNestedTryInFinally",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::U1), Ty::Static(StaticTy::U1)],
+        Ty::Static(StaticTy::I32),
+        &["condA", "early"],
+    );
+    let (iid_main_work, iid_nfin_post, iid_nerr_post) = {
+        let b_head = add_block(&mut m, fn_nested_fin);
+        let b_work_a = add_block(&mut m, fn_nested_fin);
+        let b_check_early = add_block(&mut m, fn_nested_fin);
+        let b_work_b = add_block(&mut m, fn_nested_fin);
+        let h_outer = add_block(&mut m, fn_nested_fin);
+        let b_efin_t = add_block(&mut m, fn_nested_fin);
+        let h_efin = add_block(&mut m, fn_nested_fin);
+        let b_eret = add_block(&mut m, fn_nested_fin);
+        let b_pjoin = add_block(&mut m, fn_nested_fin);
+        let b_pfin_t = add_block(&mut m, fn_nested_fin);
+        let h_pfin = add_block(&mut m, fn_nested_fin);
+        let b_pchk = add_block(&mut m, fn_nested_fin);
+        let b_prethrow = add_block(&mut m, fn_nested_fin);
+        let b_pdone = add_block(&mut m, fn_nested_fin);
+
+        let hole_cid = m.consts.intern(Const::Hole);
+        push_void(
+            &mut m,
+            b_head,
+            Op::CondBranch {
+                cond: nfp[0],
+                true_dest: b_work_a,
+                false_dest: b_check_early,
+            },
+        );
+        add_normal_edge(&mut m, b_head, b_work_a);
+        add_normal_edge(&mut m, b_head, b_check_early);
+
+        let vmw = push_val(
+            &mut m,
+            b_work_a,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_main_work,
+                args: Box::new([]),
+            },
+        );
+        let hole_a = push_val(&mut m, b_work_a, Ty::Any, Op::LoadConst(hole_cid));
+        push_void(&mut m, b_work_a, Op::Branch { dest: b_pjoin });
+        add_normal_edge(&mut m, b_work_a, b_pjoin);
+
+        push_void(
+            &mut m,
+            b_check_early,
+            Op::CondBranch {
+                cond: nfp[1],
+                true_dest: b_efin_t,
+                false_dest: b_work_b,
+            },
+        );
+        add_normal_edge(&mut m, b_check_early, b_efin_t);
+        add_normal_edge(&mut m, b_check_early, b_work_b);
+
+        let hole_b = push_val(&mut m, b_work_b, Ty::Any, Op::LoadConst(hole_cid));
+        push_void(&mut m, b_work_b, Op::Branch { dest: b_pjoin });
+        add_normal_edge(&mut m, b_work_b, b_pjoin);
+
+        for &ob in &[b_head, b_work_a, b_check_early, b_work_b] {
+            add_exc_edge(&mut m, ob, h_outer);
+        }
+        let exc_out = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(h_outer),
+            ty: Ty::Static(StaticTy::Reference(cls_obj)),
+        });
+        push_void(&mut m, h_outer, Op::Branch { dest: b_pjoin });
+        add_normal_edge(&mut m, h_outer, b_pjoin);
+
+        let _ = push_val(
+            &mut m,
+            b_efin_t,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_nfin_body,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_efin_t, Op::Branch { dest: b_eret });
+        add_normal_edge(&mut m, b_efin_t, b_eret);
+        add_exc_edge(&mut m, b_efin_t, h_efin);
+        let exc_ef = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(h_efin),
+            ty: Ty::Static(StaticTy::Reference(cls_obj)),
+        });
+        let _ = push_val(
+            &mut m,
+            h_efin,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_nfin_err,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, h_efin, Op::Branch { dest: b_eret });
+        add_normal_edge(&mut m, h_efin, b_eret);
+        let one = const_i32(&mut m, b_eret, 1);
+        push_void(&mut m, b_eret, Op::Return { value: Some(one) });
+
+        let err_phi = push_val(
+            &mut m,
+            b_pjoin,
+            Ty::Any,
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(b_work_a, hole_a),
+                    PhiInput::normal(b_work_b, hole_b),
+                    PhiInput::normal(h_outer, exc_out),
+                ],
+            },
+        );
+        push_void(&mut m, b_pjoin, Op::Branch { dest: b_pfin_t });
+        add_normal_edge(&mut m, b_pjoin, b_pfin_t);
+
+        let vnf = push_val(
+            &mut m,
+            b_pfin_t,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_nfin_body,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_pfin_t, Op::Branch { dest: b_pchk });
+        add_normal_edge(&mut m, b_pfin_t, b_pchk);
+        add_exc_edge(&mut m, b_pfin_t, h_pfin);
+        let exc_pf = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(h_pfin),
+            ty: Ty::Static(StaticTy::Reference(cls_obj)),
+        });
+        let vne = push_val(
+            &mut m,
+            h_pfin,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_nfin_err,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, h_pfin, Op::Branch { dest: b_pchk });
+        add_normal_edge(&mut m, h_pfin, b_pchk);
+
+        let hole_c = push_val(&mut m, b_pchk, Ty::Any, Op::LoadConst(hole_cid));
+        let is_err = push_val(
+            &mut m,
+            b_pchk,
+            Ty::Static(StaticTy::U1),
+            Op::Compare {
+                op: CmpOp::NotEq,
+                lhs: err_phi,
+                rhs: hole_c,
+            },
+        );
+        push_void(
+            &mut m,
+            b_pchk,
+            Op::CondBranch {
+                cond: is_err,
+                true_dest: b_prethrow,
+                false_dest: b_pdone,
+            },
+        );
+        add_normal_edge(&mut m, b_pchk, b_prethrow);
+        add_normal_edge(&mut m, b_pchk, b_pdone);
+
+        push_void(&mut m, b_prethrow, Op::Throw { value: err_phi });
+        push_void(&mut m, b_prethrow, Op::Unreachable);
+        let zero = const_i32(&mut m, b_pdone, 0);
+        push_void(&mut m, b_pdone, Op::Return { value: Some(zero) });
+
+        m.func_mut(fn_nested_fin).unwrap().try_regions.extend([
+            TryRegion {
+                protected: vec![b_head, b_work_a, b_check_early, b_work_b],
+                catches: vec![Catch {
+                    type_class: None,
+                    handler: h_outer,
+                    exception: exc_out,
+                }],
+            },
+            TryRegion {
+                protected: vec![b_efin_t],
+                catches: vec![Catch {
+                    type_class: None,
+                    handler: h_efin,
+                    exception: exc_ef,
+                }],
+            },
+            TryRegion {
+                protected: vec![b_pfin_t],
+                catches: vec![Catch {
+                    type_class: None,
+                    handler: h_pfin,
+                    exception: exc_pf,
+                }],
+            },
+        ]);
+        (
+            inst_of_val(&m, vmw),
+            inst_of_val(&m, vnf),
+            inst_of_val(&m, vne),
+        )
+    };
+    // 4. `Labeled(Try)` hoist + tail-coalesce (`catches_b` anchor preserved via `keep_right_catches: true`).
+    let fn_hoist_a = add_ext_void(&mut m, "stepHoistA");
+    let fn_tail_b = add_ext_void(&mut m, "stepTailB");
+    let fn_tail_pref = add_ext_void(&mut m, "sharedTailPrefix");
+    let (fn_lbl_tail, lhp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "runLabeledHoistTailCoalesce",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::I32),
+        &["disc"],
+    );
+    let (iid_hoist_a, iid_tail_b, iid_pref_a, iid_pref_b) = {
+        let b_a_sw = add_block(&mut m, fn_lbl_tail);
+        let b_a_after = add_block(&mut m, fn_lbl_tail);
+        let h_a = add_block(&mut m, fn_lbl_tail);
+        let b_try_b = add_block(&mut m, fn_lbl_tail);
+        let h_b = add_block(&mut m, fn_lbl_tail);
+        let b_after_b = add_block(&mut m, fn_lbl_tail);
+
+        let c_zero = m.consts.intern(Const::Int32(0));
+        push_void(
+            &mut m,
+            b_a_sw,
+            Op::Switch(Box::new(SwitchData {
+                discriminant: lhp[0],
+                cases: vec![IrSwitchCase::new(c_zero, b_try_b)],
+                default_dest: b_a_after,
+            })),
+        );
+        add_normal_edge(&mut m, b_a_sw, b_try_b);
+        add_normal_edge(&mut m, b_a_sw, b_a_after);
+        add_exc_edge(&mut m, b_a_sw, h_a);
+
+        let vha = push_val(
+            &mut m,
+            b_a_after,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_hoist_a,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_a_after, Op::Branch { dest: b_try_b });
+        add_normal_edge(&mut m, b_a_after, b_try_b);
+        add_exc_edge(&mut m, b_a_after, h_a);
+
+        let exc_a = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(h_a),
+            ty: Ty::Static(StaticTy::Reference(cls_obj)),
+        });
+        let vpa = push_val(
+            &mut m,
+            h_a,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_tail_pref,
+                args: Box::new([]),
+            },
+        );
+        let c77_a = const_i32(&mut m, h_a, 77);
+        push_void(&mut m, h_a, Op::Return { value: Some(c77_a) });
+
+        let vtb = push_val(
+            &mut m,
+            b_try_b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_tail_b,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_try_b, Op::Branch { dest: b_after_b });
+        add_normal_edge(&mut m, b_try_b, b_after_b);
+        add_exc_edge(&mut m, b_try_b, h_b);
+
+        let exc_b = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(h_b),
+            ty: Ty::Static(StaticTy::Reference(cls_obj)),
+        });
+        let vpb = push_val(
+            &mut m,
+            h_b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_tail_pref,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, h_b, Op::Branch { dest: b_after_b });
+        add_normal_edge(&mut m, h_b, b_after_b);
+
+        let c77_b = const_i32(&mut m, b_after_b, 77);
+        push_void(&mut m, b_after_b, Op::Return { value: Some(c77_b) });
+
+        m.func_mut(fn_lbl_tail).unwrap().try_regions.extend([
+            TryRegion {
+                protected: vec![b_a_sw, b_a_after],
+                catches: vec![Catch {
+                    type_class: None,
+                    handler: h_a,
+                    exception: exc_a,
+                }],
+            },
+            TryRegion {
+                protected: vec![b_try_b],
+                catches: vec![Catch {
+                    type_class: None,
+                    handler: h_b,
+                    exception: exc_b,
+                }],
+            },
+        ]);
+        (
+            inst_of_val(&m, vha),
+            inst_of_val(&m, vtb),
+            inst_of_val(&m, vpa),
+            inst_of_val(&m, vpb),
+        )
+    };
+    let _ = iid_pref_a;
+    assert_verified(&m);
+    let dec_plain = decompile_module(&m, &EmitOptions::default());
+    let dec_anch = decompile_module(
+        &m,
+        &EmitOptions {
+            capture_anchors: true,
+            ..EmitOptions::default()
+        },
+    );
+    assert_eq!(
+        dec_anch.text, dec_plain.text,
+        "capture_anchors must preserve bit-exact text parity across coalesced, hoisted, and nested-try-in-finally folds"
+    );
+    assert!(!dec_anch.text.contains("\0#erek"));
+
+    let slice_fn = |fn_name: &str| -> &str {
+        dec_anch
+            .text
+            .split(&format!("export function {fn_name}("))
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .unwrap_or_else(|| panic!("missing {fn_name} in:\n{}", dec_anch.text))
+    };
+    assert_eq!(
+        slice_fn("runCoalescedThirtySix").matches("try {").count(),
+        1
+    );
+    for (step_s, step_iid) in &coal_expected {
+        assert_exact_call_anchor(&dec_anch, fn_coal36, step_s, *step_iid);
+    }
+    assert_exact_call_anchor(&dec_anch, fn_coal36, "onCoalSharedErr()", iid_coal_err0);
+
+    let s_fin1 = slice_fn("runOneStmtTryFinally");
+    assert!(
+        s_fin1.matches("try {").count() == 1
+            && s_fin1.contains("} finally {")
+            && !s_fin1.contains("catch ("),
+        "{s_fin1}"
+    );
+    assert_ne!(iid_prot_one, iid_fin_one);
+    assert_exact_call_anchor(&dec_anch, fn_fin1, "protOneStmt()", iid_prot_one);
+    assert_exact_call_anchor(&dec_anch, fn_fin1, "finOneStmt()", iid_fin_one);
+    assert_exact_call_anchor(&dec_anch, fn_fin1, "afterFinStmt()", iid_after_one);
+
+    let s_nfin = slice_fn("runNestedTryInFinally");
+    assert!(
+        s_nfin.contains("} finally {") && s_nfin.matches("try {").count() == 2,
+        "{s_nfin}"
+    );
+    assert_exact_call_anchor(&dec_anch, fn_nested_fin, "mainTryWork()", iid_main_work);
+    assert_exact_call_anchor(&dec_anch, fn_nested_fin, "nestedFinBody()", iid_nfin_post);
+    assert_exact_call_anchor(&dec_anch, fn_nested_fin, "nestedFinCatch()", iid_nerr_post);
+
+    let s_lbl = slice_fn("runLabeledHoistTailCoalesce");
+    assert_eq!(
+        s_lbl.matches("try {").count(),
+        1,
+        "Labeled(Try) must hoist and tail-coalesce:\n{s_lbl}"
+    );
+    assert_exact_call_anchor(&dec_anch, fn_lbl_tail, "stepHoistA()", iid_hoist_a);
+    assert_exact_call_anchor(&dec_anch, fn_lbl_tail, "stepTailB()", iid_tail_b);
+    assert_exact_call_anchor(&dec_anch, fn_lbl_tail, "sharedTailPrefix()", iid_pref_b);
+}
+
+#[test]
+fn nested_64_labeled_hoisted_try_and_post_try_finally_layouts_preserve_anchors() {
+    use erek_ir::op::CmpOp;
+    use erek_ir::{SwitchCase as IrSwitchCase, SwitchData};
+
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let add_ext_void = |m_ref: &mut Module, name: &str| -> FuncId {
+        add_static_func(
+            m_ref,
+            cls_glob,
+            name,
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+            vec![],
+            Ty::Static(StaticTy::Void),
+            &[],
+        )
+        .0
+    };
+    let inst_of_val = |m_ref: &Module, v: ValueId| -> InstId {
+        match m_ref.value(v).expect("value").def {
+            ValueDef::Inst(iid) => iid,
+            other => panic!("expected ValueDef::Inst, got {other:?}"),
+        }
+    };
+
+    // 1. 64-deep nested `Labeled` blocks around a hoisted `Try` + adjacent second `Try`.
+    let fn_dh_prot = add_ext_void(&mut m, "deepHoistProt");
+    let fn_dh_tail = add_ext_void(&mut m, "deepHoistInnerTail");
+    let fn_dh_sec = add_ext_void(&mut m, "deepHoistOuterSecond");
+    let fn_dh_catch = add_ext_void(&mut m, "onDeepHoistCatch");
+    let fn_dh_after = add_ext_void(&mut m, "afterDeepHoist");
+    let (fn_deep64, dp64) = add_static_func(
+        &mut m,
+        cls_glob,
+        "runNested64LabeledHoist",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::Void),
+        &["disc"],
+    );
+    let (iid_dh_prot, iid_dh_tail, iid_dh_sec, iid_dh_catch, iid_dh_after) = {
+        let b_try_sw = add_block(&mut m, fn_deep64);
+        let b_try_tail = add_block(&mut m, fn_deep64);
+        let h_catch = add_block(&mut m, fn_deep64);
+        let joins: Vec<BlockId> = (0..64).map(|_| add_block(&mut m, fn_deep64)).collect();
+        let b_try_sec = add_block(&mut m, fn_deep64);
+        let h_catch2 = add_block(&mut m, fn_deep64);
+        let b_after = add_block(&mut m, fn_deep64);
+
+        let vp = push_val(
+            &mut m,
+            b_try_sw,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_dh_prot,
+                args: Box::new([]),
+            },
+        );
+        let mut cases = Vec::with_capacity(64);
+        for (k, &jb) in joins.iter().enumerate() {
+            let cid = m.consts.intern(Const::Int32(k as u32));
+            cases.push(IrSwitchCase::new(cid, jb));
+        }
+        push_void(
+            &mut m,
+            b_try_sw,
+            Op::Switch(Box::new(SwitchData {
+                discriminant: dp64[0],
+                cases,
+                default_dest: b_try_tail,
+            })),
+        );
+        for &jb in &joins {
+            add_normal_edge(&mut m, b_try_sw, jb);
+        }
+        add_normal_edge(&mut m, b_try_sw, b_try_tail);
+        add_exc_edge(&mut m, b_try_sw, h_catch);
+
+        let vt = push_val(
+            &mut m,
+            b_try_tail,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_dh_tail,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_try_tail, Op::Branch { dest: joins[63] });
+        add_normal_edge(&mut m, b_try_tail, joins[63]);
+        add_exc_edge(&mut m, b_try_tail, h_catch);
+
+        let exc = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(h_catch),
+            ty: Ty::Static(StaticTy::Reference(cls_obj)),
+        });
+        let vc = push_val(
+            &mut m,
+            h_catch,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_dh_catch,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, h_catch, Op::Return { value: None });
+
+        for k in (1..64).rev() {
+            push_void(&mut m, joins[k], Op::Branch { dest: joins[k - 1] });
+            add_normal_edge(&mut m, joins[k], joins[k - 1]);
+        }
+        push_void(&mut m, joins[0], Op::Branch { dest: b_try_sec });
+        add_normal_edge(&mut m, joins[0], b_try_sec);
+
+        let vsec = push_val(
+            &mut m,
+            b_try_sec,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_dh_sec,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_try_sec, Op::Branch { dest: b_after });
+        add_normal_edge(&mut m, b_try_sec, b_after);
+        add_exc_edge(&mut m, b_try_sec, h_catch2);
+
+        let exc2 = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(h_catch2),
+            ty: Ty::Static(StaticTy::Reference(cls_obj)),
+        });
+        let _ = push_val(
+            &mut m,
+            h_catch2,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_dh_catch,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, h_catch2, Op::Return { value: None });
+
+        let va = push_val(
+            &mut m,
+            b_after,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_dh_after,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_after, Op::Return { value: None });
+        m.func_mut(fn_deep64).unwrap().try_regions.extend([
+            TryRegion {
+                protected: vec![b_try_sw, b_try_tail],
+                catches: vec![Catch {
+                    type_class: None,
+                    handler: h_catch,
+                    exception: exc,
+                }],
+            },
+            TryRegion {
+                protected: vec![b_try_sec],
+                catches: vec![Catch {
+                    type_class: None,
+                    handler: h_catch2,
+                    exception: exc2,
+                }],
+            },
+        ]);
+        (
+            inst_of_val(&m, vp),
+            inst_of_val(&m, vt),
+            inst_of_val(&m, vsec),
+            inst_of_val(&m, vc),
+            inst_of_val(&m, va),
+        )
+    };
+
+    let build_guarded_multi_fin = |m: &mut Module,
+                                   fn_name: &str,
+                                   use_switch: bool,
+                                   f_prot: FuncId,
+                                   f_fin1: FuncId,
+                                   f_fin2: FuncId,
+                                   f_after: FuncId|
+     -> (FuncId, InstId, InstId, InstId, InstId) {
+        let (fid, fp) = add_static_func(
+            m,
+            cls_glob,
+            fn_name,
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+            vec![Ty::Static(StaticTy::U1)],
+            Ty::Static(StaticTy::Void),
+            &["flag"],
+        );
+        let b_pre = add_block(m, fid);
+        let b_pre_a = add_block(m, fid);
+        let b_pre_b = add_block(m, fid);
+        let b_try = add_block(m, fid);
+        let h_catch = add_block(m, fid);
+        let b_guard = add_block(m, fid);
+        let b_fin1 = add_block(m, fid);
+        let b_fin2 = add_block(m, fid);
+        let b_rchk = add_block(m, fid);
+        let b_rethrow = add_block(m, fid);
+        let b_after = add_block(m, fid);
+        let hole_cid = m.consts.intern(Const::Hole);
+        let undef_cid = m.consts.intern(Const::Undefined);
+
+        push_void(
+            m,
+            b_pre,
+            Op::CondBranch {
+                cond: fp[0],
+                true_dest: b_pre_a,
+                false_dest: b_pre_b,
+            },
+        );
+        add_normal_edge(m, b_pre, b_pre_a);
+        add_normal_edge(m, b_pre, b_pre_b);
+        let u_a = push_val(m, b_pre_a, Ty::Any, Op::LoadConst(undef_cid));
+        push_void(m, b_pre_a, Op::Branch { dest: b_try });
+        add_normal_edge(m, b_pre_a, b_try);
+        let u_b = push_val(m, b_pre_b, Ty::Any, Op::LoadConst(undef_cid));
+        push_void(m, b_pre_b, Op::Branch { dest: b_try });
+        add_normal_edge(m, b_pre_b, b_try);
+
+        let g_phi = push_val(
+            m,
+            b_try,
+            Ty::Any,
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(b_pre_a, u_a),
+                    PhiInput::normal(b_pre_b, u_b),
+                ],
+            },
+        );
+        let vp = push_val(
+            m,
+            b_try,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_prot,
+                args: Box::new([]),
+            },
+        );
+        let hole_t = push_val(m, b_try, Ty::Any, Op::LoadConst(hole_cid));
+        push_void(m, b_try, Op::Branch { dest: b_guard });
+        add_normal_edge(m, b_try, b_guard);
+        add_exc_edge(m, b_try, h_catch);
+
+        let exc = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(h_catch),
+            ty: Ty::Static(StaticTy::Reference(cls_obj)),
+        });
+        push_void(m, h_catch, Op::Branch { dest: b_guard });
+        add_normal_edge(m, h_catch, b_guard);
+        let err_phi = push_val(
+            m,
+            b_guard,
+            Ty::Any,
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(b_try, hole_t),
+                    PhiInput::normal(h_catch, exc),
+                ],
+            },
+        );
+        if use_switch {
+            push_void(
+                m,
+                b_guard,
+                Op::Switch(Box::new(SwitchData {
+                    discriminant: g_phi,
+                    cases: vec![IrSwitchCase::new(undef_cid, b_fin1)],
+                    default_dest: b_rchk,
+                })),
+            );
+        } else {
+            let u_cmp = push_val(m, b_guard, Ty::Any, Op::LoadConst(undef_cid));
+            let eq = push_val(
+                m,
+                b_guard,
+                Ty::Static(StaticTy::U1),
+                Op::Compare {
+                    op: CmpOp::StrictEq,
+                    lhs: g_phi,
+                    rhs: u_cmp,
+                },
+            );
+            push_void(
+                m,
+                b_guard,
+                Op::CondBranch {
+                    cond: eq,
+                    true_dest: b_fin1,
+                    false_dest: b_rchk,
+                },
+            );
+        }
+        add_normal_edge(m, b_guard, b_fin1);
+        add_normal_edge(m, b_guard, b_rchk);
+
+        let vf1 = push_val(
+            m,
+            b_fin1,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_fin1,
+                args: Box::new([]),
+            },
+        );
+        push_void(
+            m,
+            b_fin1,
+            Op::CondBranch {
+                cond: fp[0],
+                true_dest: b_fin2,
+                false_dest: b_rchk,
+            },
+        );
+        add_normal_edge(m, b_fin1, b_fin2);
+        add_normal_edge(m, b_fin1, b_rchk);
+        let vf2 = push_val(
+            m,
+            b_fin2,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_fin2,
+                args: Box::new([]),
+            },
+        );
+        push_void(m, b_fin2, Op::Branch { dest: b_rchk });
+        add_normal_edge(m, b_fin2, b_rchk);
+
+        let h_cmp = push_val(m, b_rchk, Ty::Any, Op::LoadConst(hole_cid));
+        let is_err = push_val(
+            m,
+            b_rchk,
+            Ty::Static(StaticTy::U1),
+            Op::Compare {
+                op: CmpOp::NotEq,
+                lhs: err_phi,
+                rhs: h_cmp,
+            },
+        );
+        push_void(
+            m,
+            b_rchk,
+            Op::CondBranch {
+                cond: is_err,
+                true_dest: b_rethrow,
+                false_dest: b_after,
+            },
+        );
+        add_normal_edge(m, b_rchk, b_rethrow);
+        add_normal_edge(m, b_rchk, b_after);
+        push_void(m, b_rethrow, Op::Throw { value: err_phi });
+        push_void(m, b_rethrow, Op::Unreachable);
+
+        let va = push_val(
+            m,
+            b_after,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_after,
+                args: Box::new([]),
+            },
+        );
+        push_void(m, b_after, Op::Return { value: None });
+        m.func_mut(fid).unwrap().try_regions.push(TryRegion {
+            protected: vec![b_try],
+            catches: vec![Catch {
+                type_class: None,
+                handler: h_catch,
+                exception: exc,
+            }],
+        });
+        (
+            fid,
+            inst_of_val(m, vp),
+            inst_of_val(m, vf1),
+            inst_of_val(m, vf2),
+            inst_of_val(m, va),
+        )
+    };
+
+    let f_gif_p = add_ext_void(&mut m, "protGuardIf");
+    let f_gif_1 = add_ext_void(&mut m, "finIfFirst");
+    let f_gif_2 = add_ext_void(&mut m, "finIfSecond");
+    let f_gif_a = add_ext_void(&mut m, "afterGuardIf");
+    let (fn_gif, iid_gif_p, iid_gif_1, iid_gif_2, iid_gif_a) = build_guarded_multi_fin(
+        &mut m,
+        "runGuardedIfMultiNodeFinally",
+        false,
+        f_gif_p,
+        f_gif_1,
+        f_gif_2,
+        f_gif_a,
+    );
+
+    let f_gsw_p = add_ext_void(&mut m, "protGuardSw");
+    let f_gsw_1 = add_ext_void(&mut m, "finSwFirst");
+    let f_gsw_2 = add_ext_void(&mut m, "finSwSecond");
+    let f_gsw_a = add_ext_void(&mut m, "afterGuardSw");
+    let (fn_gsw, iid_gsw_p, iid_gsw_1, iid_gsw_2, iid_gsw_a) = build_guarded_multi_fin(
+        &mut m,
+        "runGuardedSwitchMultiNodeFinally",
+        true,
+        f_gsw_p,
+        f_gsw_1,
+        f_gsw_2,
+        f_gsw_a,
+    );
+    // 4. Unguarded single-`If` `finally` + dissolved rethrow-only `try` in `after`.
+    let f_ung_p = add_ext_void(&mut m, "protUnguarded");
+    let f_ung_t = add_ext_void(&mut m, "finUngThen");
+    let f_ung_e = add_ext_void(&mut m, "finUngElse");
+    let f_ung_d = add_ext_void(&mut m, "afterInDissolved");
+    let f_ung_z = add_ext_void(&mut m, "afterUngTail");
+    let (fn_ung, up) = add_static_func(
+        &mut m,
+        cls_glob,
+        "runUnguardedIfFinallyWithDissolvedAfter",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::U1)],
+        Ty::Static(StaticTy::Void),
+        &["flag"],
+    );
+    let (iid_ung_p, iid_ung_t, iid_ung_e, iid_ung_d, iid_ung_z) = {
+        let b_try = add_block(&mut m, fn_ung);
+        let h_catch = add_block(&mut m, fn_ung);
+        let b_fhead = add_block(&mut m, fn_ung);
+        let b_fthen = add_block(&mut m, fn_ung);
+        let b_felse = add_block(&mut m, fn_ung);
+        let b_rchk = add_block(&mut m, fn_ung);
+        let b_rethrow = add_block(&mut m, fn_ung);
+        let b_dtry = add_block(&mut m, fn_ung);
+        let h_dcatch = add_block(&mut m, fn_ung);
+        let b_tail = add_block(&mut m, fn_ung);
+        let hole_cid = m.consts.intern(Const::Hole);
+
+        let vp = push_val(
+            &mut m,
+            b_try,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_ung_p,
+                args: Box::new([]),
+            },
+        );
+        let hole_t = push_val(&mut m, b_try, Ty::Any, Op::LoadConst(hole_cid));
+        push_void(&mut m, b_try, Op::Branch { dest: b_fhead });
+        add_normal_edge(&mut m, b_try, b_fhead);
+        add_exc_edge(&mut m, b_try, h_catch);
+
+        let exc1 = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(h_catch),
+            ty: Ty::Static(StaticTy::Reference(cls_obj)),
+        });
+        push_void(&mut m, h_catch, Op::Branch { dest: b_fhead });
+        add_normal_edge(&mut m, h_catch, b_fhead);
+        let err_phi = push_val(
+            &mut m,
+            b_fhead,
+            Ty::Any,
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(b_try, hole_t),
+                    PhiInput::normal(h_catch, exc1),
+                ],
+            },
+        );
+        push_void(
+            &mut m,
+            b_fhead,
+            Op::CondBranch {
+                cond: up[0],
+                true_dest: b_fthen,
+                false_dest: b_felse,
+            },
+        );
+        add_normal_edge(&mut m, b_fhead, b_fthen);
+        add_normal_edge(&mut m, b_fhead, b_felse);
+
+        let vt = push_val(
+            &mut m,
+            b_fthen,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_ung_t,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_fthen, Op::Branch { dest: b_rchk });
+        add_normal_edge(&mut m, b_fthen, b_rchk);
+
+        let ve = push_val(
+            &mut m,
+            b_felse,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_ung_e,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_felse, Op::Branch { dest: b_rchk });
+        add_normal_edge(&mut m, b_felse, b_rchk);
+
+        let h_cmp = push_val(&mut m, b_rchk, Ty::Any, Op::LoadConst(hole_cid));
+        let is_err = push_val(
+            &mut m,
+            b_rchk,
+            Ty::Static(StaticTy::U1),
+            Op::Compare {
+                op: CmpOp::NotEq,
+                lhs: err_phi,
+                rhs: h_cmp,
+            },
+        );
+        push_void(
+            &mut m,
+            b_rchk,
+            Op::CondBranch {
+                cond: is_err,
+                true_dest: b_rethrow,
+                false_dest: b_dtry,
+            },
+        );
+        add_normal_edge(&mut m, b_rchk, b_rethrow);
+        add_normal_edge(&mut m, b_rchk, b_dtry);
+        push_void(&mut m, b_rethrow, Op::Throw { value: err_phi });
+        push_void(&mut m, b_rethrow, Op::Unreachable);
+        let vd = push_val(
+            &mut m,
+            b_dtry,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_ung_d,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_dtry, Op::Branch { dest: b_tail });
+        add_normal_edge(&mut m, b_dtry, b_tail);
+        add_exc_edge(&mut m, b_dtry, h_dcatch);
+
+        let exc2 = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(h_dcatch),
+            ty: Ty::Static(StaticTy::Reference(cls_obj)),
+        });
+        push_void(&mut m, h_dcatch, Op::Throw { value: exc2 });
+        push_void(&mut m, h_dcatch, Op::Unreachable);
+
+        let vz = push_val(
+            &mut m,
+            b_tail,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_ung_z,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_tail, Op::Return { value: None });
+
+        m.func_mut(fn_ung).unwrap().try_regions.extend([
+            TryRegion {
+                protected: vec![b_try],
+                catches: vec![Catch {
+                    type_class: None,
+                    handler: h_catch,
+                    exception: exc1,
+                }],
+            },
+            TryRegion {
+                protected: vec![b_dtry],
+                catches: vec![Catch {
+                    type_class: None,
+                    handler: h_dcatch,
+                    exception: exc2,
+                }],
+            },
+        ]);
+        (
+            inst_of_val(&m, vp),
+            inst_of_val(&m, vt),
+            inst_of_val(&m, ve),
+            inst_of_val(&m, vd),
+            inst_of_val(&m, vz),
+        )
+    };
+    assert_verified(&m);
+    let dec_plain = decompile_module(&m, &EmitOptions::default());
+    let dec_anch = decompile_module(
+        &m,
+        &EmitOptions {
+            capture_anchors: true,
+            ..EmitOptions::default()
+        },
+    );
+    assert_eq!(dec_anch.text, dec_plain.text);
+    assert!(!dec_anch.text.contains("\0#erek"));
+
+    let slice_fn = |fn_name: &str| -> &str {
+        dec_anch
+            .text
+            .split(&format!("export function {fn_name}("))
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .unwrap_or_else(|| panic!("missing {fn_name} in:\n{}", dec_anch.text))
+    };
+    let s64 = slice_fn("runNested64LabeledHoist");
+    assert_eq!(s64.matches("try {").count(), 1, "{s64}");
+    assert!(s64.matches(": do {").count() >= 64, "{s64}");
+    let try_pos = s64.find("try {").expect("try");
+    let first_lbl_pos = s64.find("L$3: do {").expect("64 labels");
+    let sec_pos = s64.find("deepHoistOuterSecond()").expect("second try body");
+    let catch_pos = s64.find("} catch").expect("catch");
+    assert!(
+        try_pos < first_lbl_pos && first_lbl_pos < sec_pos && sec_pos < catch_pos,
+        "coalesced try must hoist outside all 64 L$ labels and merge second try body:\n{s64}"
+    );
+    assert_exact_call_anchor(&dec_anch, fn_deep64, "deepHoistProt()", iid_dh_prot);
+    assert_exact_call_anchor(&dec_anch, fn_deep64, "deepHoistInnerTail()", iid_dh_tail);
+    assert_exact_call_anchor(&dec_anch, fn_deep64, "deepHoistOuterSecond()", iid_dh_sec);
+    assert_exact_call_anchor(&dec_anch, fn_deep64, "onDeepHoistCatch()", iid_dh_catch);
+    assert_exact_call_anchor(&dec_anch, fn_deep64, "afterDeepHoist()", iid_dh_after);
+
+    for (fname, fid, ip, i1, i2, ia, s_p, s_1, s_2, s_a) in [
+        (
+            "runGuardedIfMultiNodeFinally",
+            fn_gif,
+            iid_gif_p,
+            iid_gif_1,
+            iid_gif_2,
+            iid_gif_a,
+            "protGuardIf()",
+            "finIfFirst()",
+            "finIfSecond()",
+            "afterGuardIf()",
+        ),
+        (
+            "runGuardedSwitchMultiNodeFinally",
+            fn_gsw,
+            iid_gsw_p,
+            iid_gsw_1,
+            iid_gsw_2,
+            iid_gsw_a,
+            "protGuardSw()",
+            "finSwFirst()",
+            "finSwSecond()",
+            "afterGuardSw()",
+        ),
+    ] {
+        let sf = slice_fn(fname);
+        assert!(
+            sf.contains("} finally {") && !sf.contains("catch ("),
+            "{sf}"
+        );
+        assert_exact_call_anchor(&dec_anch, fid, s_p, ip);
+        assert_exact_call_anchor(&dec_anch, fid, s_1, i1);
+        assert_exact_call_anchor(&dec_anch, fid, s_2, i2);
+        assert_exact_call_anchor(&dec_anch, fid, s_a, ia);
+    }
+
+    let su = slice_fn("runUnguardedIfFinallyWithDissolvedAfter");
+    assert!(
+        su.contains("} finally {\n    if (flag) {")
+            && !su.contains("catch (")
+            && su.matches("try {").count() == 1,
+        "{su}"
+    );
+    assert_exact_call_anchor(&dec_anch, fn_ung, "protUnguarded()", iid_ung_p);
+    assert_exact_call_anchor(&dec_anch, fn_ung, "finUngThen()", iid_ung_t);
+    assert_exact_call_anchor(&dec_anch, fn_ung, "finUngElse()", iid_ung_e);
+    assert_exact_call_anchor(&dec_anch, fn_ung, "afterInDissolved()", iid_ung_d);
+    assert_exact_call_anchor(&dec_anch, fn_ung, "afterUngTail()", iid_ung_z);
+}
+
+#[test]
+fn uncalled_nullable_and_64_chain_star_callable_refinements_and_subtype_reuse() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let _cls_null = add_class(
+        &mut m,
+        "Lstd/core/Null;",
+        "Null",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_fn1 = add_class(
+        &mut m,
+        "Lstd/core/Function1;",
+        "Function1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_fn2 = add_class(
+        &mut m,
+        "Lstd/core/Function2;",
+        "Function2",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_null = add_class(
+        &mut m,
+        "Lstd/core/Null;",
+        "Null",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let _ = cls_null;
+    let cls_fn1_or_null = add_class(
+        &mut m,
+        "{ULstd/core/Function1;Lstd/core/Null;}",
+        "Union",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_lam2 = add_class(
+        &mut m,
+        "Lstd/core/Lambda2;",
+        "Lambda2",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let (fn_fn2_inv2, _) = add_static_func(
+        &mut m,
+        cls_fn2,
+        "invoke2",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_fn2)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "p0", "p1"],
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let cls_lam_opt = add_class(
+        &mut m,
+        "Lpkg/%%lambda-v9-opt-0;",
+        "%%lambda-v9-opt-0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_lam_opt.index()].super_class = Some(cls_lam2);
+    m.classes[cls_lam_opt.index()].interfaces.push(cls_fn1);
+    let (fn_lam_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam_opt,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_lam_opt))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_lam_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_lam_inv1, lo1) = add_static_func(
+        &mut m,
+        cls_lam_opt,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_lam_opt)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "x"],
+    );
+    let (fn_lam_inv2, lo2) = add_static_func(
+        &mut m,
+        cls_lam_opt,
+        "invoke2",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_lam_opt)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "x", "y"],
+    );
+    {
+        let b1 = add_block(&mut m, fn_lam_inv1);
+        let u = const_undef(&mut m, b1);
+        let r1 = push_val(
+            &mut m,
+            b1,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_lam_inv2,
+                receiver: lo1[0],
+                args: Box::new([lo1[1], u]),
+            },
+        );
+        push_void(&mut m, b1, Op::Return { value: Some(r1) });
+        let b2 = add_block(&mut m, fn_lam_inv2);
+        let _ = lo2[2];
+        push_void(
+            &mut m,
+            b2,
+            Op::Return {
+                value: Some(lo2[1]),
+            },
+        );
+    }
+    let mk_user = |m: &mut Module, name: &str, cb_cls: ClassId, fwd_to: Option<FuncId>| -> FuncId {
+        let (fid, p) = add_static_func(
+            m,
+            cls_glob,
+            name,
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+            vec![
+                Ty::Static(StaticTy::Reference(cb_cls)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["cb", "x"],
+        );
+        let b = add_block(m, fid);
+        if let Some(next_f) = fwd_to {
+            let _ = push_val(
+                m,
+                b,
+                Ty::Static(StaticTy::Reference(cls_obj)),
+                Op::CallStatic {
+                    callee: next_f,
+                    args: Box::new([p[0], p[1]]),
+                },
+            );
+        }
+        let as_f2 = push_val(
+            m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fn2)),
+            Op::CheckCast {
+                val: p[0],
+                target: cls_fn2,
+                non_null: true,
+            },
+        );
+        let r = push_val(
+            m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_fn2_inv2,
+                receiver: as_f2,
+                args: Box::new([p[1], p[1]]),
+            },
+        );
+        push_void(m, b, Op::Return { value: Some(r) });
+        fid
+    };
+
+    let _fn_uncalled = mk_user(&mut m, "uncalledPublic", cls_fn1, None);
+    let fn_decl_null = mk_user(&mut m, "declaredNullUnion", cls_fn1_or_null, None);
+
+    let mut chain_fids = vec![FuncId::new(0); 64];
+    for k in (0..64).rev() {
+        let next = (k + 1 < 64).then(|| chain_fids[k + 1]);
+        chain_fids[k] = mk_user(&mut m, &format!("chainStep{k}"), cls_fn1, next);
+    }
+    let star_leaves: Vec<FuncId> = (0..64)
+        .map(|k| mk_user(&mut m, &format!("starLeaf{k}"), cls_fn1, None))
+        .collect();
+    let (fn_star_hub, shp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "starHub",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["cb", "x"],
+    );
+    {
+        let b = add_block(&mut m, fn_star_hub);
+        for &lf in &star_leaves {
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(cls_obj)),
+                Op::CallStatic {
+                    callee: lf,
+                    args: Box::new([shp[0], shp[1]]),
+                },
+            );
+        }
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let (fn_seed, sp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "seedCallers",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Void),
+        &["x"],
+    );
+    {
+        let b = add_block(&mut m, fn_seed);
+        let lam = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_lam_opt)),
+            Op::NewObject { class: cls_lam_opt },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam_ctor,
+                args: Box::new([lam]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_decl_null,
+                args: Box::new([lam, sp[0]]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: chain_fids[1],
+                args: Box::new([lam, sp[0]]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_star_hub,
+                args: Box::new([lam, sp[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    assert_verified(&m);
+    let opts = EmitOptions::default();
+    let prep = erek_decompile::PreparedDecompile::new(&m, &opts);
+    let heap_before = prep.approx_heap_bytes();
+    assert!(heap_before > 0);
+    let split0 = prep.decompile_split_entry(&m, 0, &opts).unwrap().unwrap();
+    assert!(split0.stats.fallback_comments.is_empty(), "{}", split0.text);
+    assert!(prep.approx_heap_bytes() >= heap_before);
+    let dec = decompile_module(&m, &opts);
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+
+    let slice_fn = |fn_name: &str| -> &str {
+        dec.text
+            .split(&format!("export function {fn_name}("))
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .unwrap_or_else(|| panic!("missing {fn_name} in:\n{}", dec.text))
+    };
+
+    let s_uncalled = slice_fn("uncalledPublic");
+    assert!(
+        s_uncalled.contains("cb: (p0: Any) => Any")
+            && s_uncalled.contains("as (p0: Any, p1: Any) => Any"),
+        "uncalled public Function1 must NOT refine or elide Function2 cast:\n{s_uncalled}"
+    );
+    let s_null = slice_fn("declaredNullUnion");
+    assert!(
+        s_null.contains("| null") && s_null.contains("as (p0: Any, p1: Any) => Any"),
+        "declared {{UFunction1;Null}} must retain `| null` and preserve nonnull Function2 cast:\n{s_null}"
+    );
+    for k in [0usize, 1, 32, 63] {
+        let sc = slice_fn(&format!("chainStep{k}"));
+        assert!(
+            sc.contains("as (p0: Any, p1: Any) => Any"),
+            "64-step chain invalidated at uncalled head must preserve cast at step {k}:\n{sc}"
+        );
+    }
+    assert!(slice_fn("starHub").contains("cb: (p0: Any, p1?: Any) => Any"));
+    for k in [0usize, 31, 63] {
+        let sl = slice_fn(&format!("starLeaf{k}"));
+        assert!(
+            sl.contains("cb: (p0: Any, p1?: Any) => Any")
+                && !sl.contains("as (p0: Any, p1: Any) => Any"),
+            "64-way grounded star leaf {k} must refine and elide cast:\n{sl}"
+        );
+    }
+}
+
+#[test]
+fn branching_64_sources_shared_128_ancestor_chain_decompile_and_heap_bound() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let mut mk_iface = |name: &str, parents: &[ClassId]| -> ClassId {
+        let cid = add_class(
+            &mut m,
+            &format!("Lpkg/{name};"),
+            name,
+            ClassRole::Normal,
+            Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT,
+        );
+        m.classes[cid.index()].interfaces = parents.to_vec();
+        cid
+    };
+    let root_top = mk_iface("RootTop", &[]);
+    let root_pos = mk_iface("RootPos", &[]);
+    let neg_tgt = mk_iface("NegTarget", &[root_top]);
+    let tail_anc = mk_iface("TailAnc", &[root_top]);
+    let mut cur_anc = mk_iface("Chain127", &[root_top, root_pos, tail_anc]);
+    for d in (0..127).rev() {
+        let p = mk_iface(&format!("P{d}"), &[cur_anc]);
+        let q = mk_iface(&format!("Q{d}"), &[cur_anc]);
+        cur_anc = mk_iface(&format!("Chain{d}"), &[p, q]);
+    }
+    let srcs: Vec<ClassId> = (0..64)
+        .map(|k| {
+            let b1 = mk_iface(&format!("BrA{k}"), &[cur_anc]);
+            let b2 = mk_iface(&format!("BrB{k}"), &[cur_anc]);
+            mk_iface(&format!("LeafSrc{k}"), &[b1, b2])
+        })
+        .collect();
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let p_tys: Vec<Ty> = srcs
+        .iter()
+        .map(|&c| Ty::Static(StaticTy::Reference(c)))
+        .collect();
+    let p_names: Vec<String> = (0..64).map(|k| format!("s{k}")).collect();
+    let p_refs: Vec<&str> = p_names.iter().map(String::as_str).collect();
+    let (fn_probe, pp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "probe64BranchingSources",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        p_tys,
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &p_refs,
+    );
+    let (fn_sink, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "sinkPair",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["a", "b"],
+    );
+    {
+        let b = add_block(&mut m, fn_probe);
+        for &pv in &pp {
+            let neg_c = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(neg_tgt)),
+                Op::CheckCast {
+                    val: pv,
+                    target: neg_tgt,
+                    non_null: false,
+                },
+            );
+            let pos_c = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(root_pos)),
+                Op::CheckCast {
+                    val: pv,
+                    target: root_pos,
+                    non_null: false,
+                },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: fn_sink,
+                    args: Box::new([neg_c, pos_c]),
+                },
+            );
+        }
+        push_void(&mut m, b, Op::Return { value: Some(pp[0]) });
+    }
+    assert_verified(&m);
+    let opts = EmitOptions::default();
+    let prep = erek_decompile::PreparedDecompile::new(&m, &opts);
+    let base_bytes = prep.approx_heap_bytes();
+    let dec = prep.decompile_split_entry(&m, 0, &opts).unwrap().unwrap();
+    let after_bytes = prep.approx_heap_bytes();
+    assert!(after_bytes >= base_bytes && after_bytes - base_bytes <= 4 * 1024 * 1024);
+    assert_eq!(dec.text.matches("as NegTarget").count(), 64, "{}", dec.text);
+    assert_eq!(dec.text.matches("as RootPos").count(), 0, "{}", dec.text);
+}
+
+#[test]
+fn buried_phi_join_and_buried_finally_tail_hoists_preserve_exact_anchors() {
+    use erek_ir::op::CmpOp;
+
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let add_ext_void = |m_ref: &mut Module, name: &str| -> FuncId {
+        add_static_func(
+            m_ref,
+            cls_glob,
+            name,
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+            vec![],
+            Ty::Static(StaticTy::Void),
+            &[],
+        )
+        .0
+    };
+    let (fn_after_phi, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "afterPhiJoinUse",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::Void),
+        &["v"],
+    );
+    let inst_of_val = |m_ref: &Module, v: ValueId| -> InstId {
+        match m_ref.value(v).expect("value").def {
+            ValueDef::Inst(iid) => iid,
+            other => panic!("expected ValueDef::Inst, got {other:?}"),
+        }
+    };
+
+    // 1. Split-tagged `Try` absorbing a post-try `PhiAssign` + `PhiDecl` join tail (`hoist_phi_join_tails_in_seq`).
+    let f_pj_early = add_ext_void(&mut m, "protPhiEarlyArm");
+    let f_pj_setup = add_ext_void(&mut m, "unprotPhiSetup");
+    let f_pj_body = add_ext_void(&mut m, "protPhiBody");
+    let (fn_pjoin, pjp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "runBuriedPhiJoinHoist",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::U1)],
+        Ty::Static(StaticTy::Void),
+        &["flag"],
+    );
+    let (iid_pj_early, iid_pj_setup, iid_pj_body, iid_pj_after) = {
+        let b_entry = add_block(&mut m, fn_pjoin);
+        let b_arm_a = add_block(&mut m, fn_pjoin);
+        let b_arm_b = add_block(&mut m, fn_pjoin);
+        let b_prot_b = add_block(&mut m, fn_pjoin);
+        let h_catch = add_block(&mut m, fn_pjoin);
+        let b_join = add_block(&mut m, fn_pjoin);
+        let c11 = m.consts.intern(Const::Int32(11));
+        let c22 = m.consts.intern(Const::Int32(22));
+
+        push_void(
+            &mut m,
+            b_entry,
+            Op::CondBranch {
+                cond: pjp[0],
+                true_dest: b_arm_a,
+                false_dest: b_arm_b,
+            },
+        );
+        add_normal_edge(&mut m, b_entry, b_arm_a);
+        add_normal_edge(&mut m, b_entry, b_arm_b);
+
+        let ve = push_val(
+            &mut m,
+            b_arm_a,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_pj_early,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_arm_a, Op::Return { value: None });
+        add_exc_edge(&mut m, b_arm_a, h_catch);
+
+        let vs = push_val(
+            &mut m,
+            b_arm_b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_pj_setup,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_arm_b, Op::Branch { dest: b_prot_b });
+        add_normal_edge(&mut m, b_arm_b, b_prot_b);
+
+        let vb = push_val(
+            &mut m,
+            b_prot_b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_pj_body,
+                args: Box::new([]),
+            },
+        );
+        let v_ok = push_val(
+            &mut m,
+            b_prot_b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadConst(c11),
+        );
+        push_void(&mut m, b_prot_b, Op::Branch { dest: b_join });
+        add_normal_edge(&mut m, b_prot_b, b_join);
+        add_exc_edge(&mut m, b_prot_b, h_catch);
+
+        let exc = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(h_catch),
+            ty: Ty::Static(StaticTy::Reference(cls_obj)),
+        });
+        let v_err = push_val(
+            &mut m,
+            h_catch,
+            Ty::Static(StaticTy::I32),
+            Op::LoadConst(c22),
+        );
+        push_void(&mut m, h_catch, Op::Branch { dest: b_join });
+        add_normal_edge(&mut m, h_catch, b_join);
+
+        let rphi = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::I32),
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(b_prot_b, v_ok),
+                    PhiInput::normal(h_catch, v_err),
+                ],
+            },
+        );
+        let va = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_after_phi,
+                args: Box::new([rphi]),
+            },
+        );
+        push_void(&mut m, b_join, Op::Return { value: None });
+        add_exc_edge(&mut m, b_join, h_catch);
+
+        m.func_mut(fn_pjoin).unwrap().try_regions.push(TryRegion {
+            protected: vec![b_arm_a, b_prot_b, b_join],
+            catches: vec![Catch {
+                type_class: None,
+                handler: h_catch,
+                exception: exc,
+            }],
+        });
+        (
+            inst_of_val(&m, ve),
+            inst_of_val(&m, vs),
+            inst_of_val(&m, vb),
+            inst_of_val(&m, va),
+        )
+    };
+
+    // 2. Buried post-try `finally` Case A (`LastInnerTry`).
+    let f_ca_prot = add_ext_void(&mut m, "protBuriedCaseA");
+    let f_ca_catch = add_ext_void(&mut m, "catchReturnCaseA");
+    let f_ca_fin = add_ext_void(&mut m, "finBuriedCaseA");
+    let f_ca_after = add_ext_void(&mut m, "afterBuriedCaseA");
+    let (fn_case_a, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "runBuriedCaseAInnerTryFinally",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    let (iid_ca_prot, iid_ca_catch, iid_ca_fin, iid_ca_after) = {
+        let b_itry = add_block(&mut m, fn_case_a);
+        let h_icatch = add_block(&mut m, fn_case_a);
+        let h_ocatch = add_block(&mut m, fn_case_a);
+        let b_fin = add_block(&mut m, fn_case_a);
+        let b_rchk = add_block(&mut m, fn_case_a);
+        let b_rethrow = add_block(&mut m, fn_case_a);
+        let b_after = add_block(&mut m, fn_case_a);
+        let hole_cid = m.consts.intern(Const::Hole);
+
+        let vp = push_val(
+            &mut m,
+            b_itry,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_ca_prot,
+                args: Box::new([]),
+            },
+        );
+        let hole_t = push_val(&mut m, b_itry, Ty::Any, Op::LoadConst(hole_cid));
+        push_void(&mut m, b_itry, Op::Branch { dest: b_fin });
+        add_normal_edge(&mut m, b_itry, b_fin);
+        add_exc_edge(&mut m, b_itry, h_icatch);
+        add_exc_edge(&mut m, b_itry, h_ocatch);
+
+        let exc_in = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(h_icatch),
+            ty: Ty::Static(StaticTy::Reference(cls_obj)),
+        });
+        let vc = push_val(
+            &mut m,
+            h_icatch,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_ca_catch,
+                args: Box::new([]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            h_icatch,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_ca_fin,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, h_icatch, Op::Return { value: None });
+        add_exc_edge(&mut m, h_icatch, h_ocatch);
+
+        let exc_out = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(h_ocatch),
+            ty: Ty::Static(StaticTy::Reference(cls_obj)),
+        });
+        push_void(&mut m, h_ocatch, Op::Branch { dest: b_fin });
+        add_normal_edge(&mut m, h_ocatch, b_fin);
+
+        let err_phi = push_val(
+            &mut m,
+            b_fin,
+            Ty::Any,
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(b_itry, hole_t),
+                    PhiInput::normal(h_ocatch, exc_out),
+                ],
+            },
+        );
+        let vf = push_val(
+            &mut m,
+            b_fin,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_ca_fin,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_fin, Op::Branch { dest: b_rchk });
+        add_normal_edge(&mut m, b_fin, b_rchk);
+
+        let h_cmp = push_val(&mut m, b_rchk, Ty::Any, Op::LoadConst(hole_cid));
+        let is_err = push_val(
+            &mut m,
+            b_rchk,
+            Ty::Static(StaticTy::U1),
+            Op::Compare {
+                op: CmpOp::NotEq,
+                lhs: err_phi,
+                rhs: h_cmp,
+            },
+        );
+        push_void(
+            &mut m,
+            b_rchk,
+            Op::CondBranch {
+                cond: is_err,
+                true_dest: b_rethrow,
+                false_dest: b_after,
+            },
+        );
+        add_normal_edge(&mut m, b_rchk, b_rethrow);
+        add_normal_edge(&mut m, b_rchk, b_after);
+        push_void(&mut m, b_rethrow, Op::Throw { value: err_phi });
+        push_void(&mut m, b_rethrow, Op::Unreachable);
+
+        let va = push_val(
+            &mut m,
+            b_after,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_ca_after,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_after, Op::Return { value: None });
+        for &pb in &[b_fin, b_rchk, b_rethrow, b_after] {
+            add_exc_edge(&mut m, pb, h_icatch);
+            add_exc_edge(&mut m, pb, h_ocatch);
+        }
+
+        m.func_mut(fn_case_a).unwrap().try_regions.extend([
+            TryRegion {
+                protected: vec![b_itry, b_fin, b_rchk, b_rethrow, b_after],
+                catches: vec![Catch {
+                    type_class: None,
+                    handler: h_icatch,
+                    exception: exc_in,
+                }],
+            },
+            TryRegion {
+                protected: vec![b_itry, b_fin, b_rchk, b_rethrow, b_after, h_icatch],
+                catches: vec![Catch {
+                    type_class: None,
+                    handler: h_ocatch,
+                    exception: exc_out,
+                }],
+            },
+        ]);
+        (
+            inst_of_val(&m, vp),
+            inst_of_val(&m, vc),
+            inst_of_val(&m, vf),
+            inst_of_val(&m, va),
+        )
+    };
+
+    // 3. Buried post-try `finally` Case B (`LastIfArm` spine).
+    let f_cb_prot = add_ext_void(&mut m, "protBuriedCaseB");
+    let f_cb_early = add_ext_void(&mut m, "earlyReturnCaseB");
+    let f_cb_fin = add_ext_void(&mut m, "finBuriedCaseB");
+    let f_cb_after = add_ext_void(&mut m, "afterBuriedCaseB");
+    let f_cb_tick = add_ext_void(&mut m, "loopTickCaseB");
+    let (fn_case_b, cbp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "runBuriedCaseBIfSpineFinally",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::U1), Ty::Static(StaticTy::U1)],
+        Ty::Static(StaticTy::Void),
+        &["outerRun", "abortFlag"],
+    );
+    let (iid_cb_prot, iid_cb_early, iid_cb_fin, iid_cb_after) = {
+        let b_outer_head = add_block(&mut m, fn_case_b);
+        let b_try = add_block(&mut m, fn_case_b);
+        let b_abort = add_block(&mut m, fn_case_b);
+        let b_norm = add_block(&mut m, fn_case_b);
+        let h_catch = add_block(&mut m, fn_case_b);
+        let b_fin = add_block(&mut m, fn_case_b);
+        let b_rchk = add_block(&mut m, fn_case_b);
+        let b_rethrow = add_block(&mut m, fn_case_b);
+        let b_after = add_block(&mut m, fn_case_b);
+        let b_outer_mid = add_block(&mut m, fn_case_b);
+        let b_outer_end = add_block(&mut m, fn_case_b);
+        let hole_cid = m.consts.intern(Const::Hole);
+
+        push_void(
+            &mut m,
+            b_outer_head,
+            Op::CondBranch {
+                cond: cbp[0],
+                true_dest: b_try,
+                false_dest: b_outer_mid,
+            },
+        );
+        add_normal_edge(&mut m, b_outer_head, b_try);
+        add_normal_edge(&mut m, b_outer_head, b_outer_mid);
+
+        let vp = push_val(
+            &mut m,
+            b_try,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_cb_prot,
+                args: Box::new([]),
+            },
+        );
+        push_void(
+            &mut m,
+            b_try,
+            Op::CondBranch {
+                cond: cbp[1],
+                true_dest: b_abort,
+                false_dest: b_norm,
+            },
+        );
+        add_normal_edge(&mut m, b_try, b_abort);
+        add_normal_edge(&mut m, b_try, b_norm);
+        add_exc_edge(&mut m, b_try, h_catch);
+
+        let ve = push_val(
+            &mut m,
+            b_abort,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_cb_early,
+                args: Box::new([]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b_abort,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_cb_fin,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_abort, Op::Branch { dest: b_outer_mid });
+        add_normal_edge(&mut m, b_abort, b_outer_mid);
+        add_exc_edge(&mut m, b_abort, h_catch);
+
+        let hole_t = push_val(&mut m, b_norm, Ty::Any, Op::LoadConst(hole_cid));
+        push_void(&mut m, b_norm, Op::Branch { dest: b_fin });
+        add_normal_edge(&mut m, b_norm, b_fin);
+        add_exc_edge(&mut m, b_norm, h_catch);
+
+        let exc = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(h_catch),
+            ty: Ty::Static(StaticTy::Reference(cls_obj)),
+        });
+        push_void(&mut m, h_catch, Op::Branch { dest: b_fin });
+        add_normal_edge(&mut m, h_catch, b_fin);
+
+        let err_phi = push_val(
+            &mut m,
+            b_fin,
+            Ty::Any,
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(b_norm, hole_t),
+                    PhiInput::normal(h_catch, exc),
+                ],
+            },
+        );
+        let vf = push_val(
+            &mut m,
+            b_fin,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_cb_fin,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_fin, Op::Branch { dest: b_rchk });
+        add_normal_edge(&mut m, b_fin, b_rchk);
+
+        let h_cmp = push_val(&mut m, b_rchk, Ty::Any, Op::LoadConst(hole_cid));
+        let is_err = push_val(
+            &mut m,
+            b_rchk,
+            Ty::Static(StaticTy::U1),
+            Op::Compare {
+                op: CmpOp::NotEq,
+                lhs: err_phi,
+                rhs: h_cmp,
+            },
+        );
+        push_void(
+            &mut m,
+            b_rchk,
+            Op::CondBranch {
+                cond: is_err,
+                true_dest: b_rethrow,
+                false_dest: b_after,
+            },
+        );
+        add_normal_edge(&mut m, b_rchk, b_rethrow);
+        add_normal_edge(&mut m, b_rchk, b_after);
+        push_void(&mut m, b_rethrow, Op::Throw { value: err_phi });
+        push_void(&mut m, b_rethrow, Op::Unreachable);
+
+        let va = push_val(
+            &mut m,
+            b_after,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_cb_after,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_after, Op::Branch { dest: b_outer_end });
+        add_normal_edge(&mut m, b_after, b_outer_end);
+        let _ = push_val(
+            &mut m,
+            b_outer_mid,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_cb_tick,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_outer_mid, Op::Branch { dest: b_outer_end });
+        add_normal_edge(&mut m, b_outer_mid, b_outer_end);
+        push_void(&mut m, b_outer_end, Op::Return { value: None });
+
+        for &pb in &[b_fin, b_rchk, b_rethrow, b_after] {
+            add_exc_edge(&mut m, pb, h_catch);
+        }
+
+        m.func_mut(fn_case_b).unwrap().try_regions.push(TryRegion {
+            protected: vec![b_try, b_abort, b_norm, b_fin, b_rchk, b_rethrow, b_after],
+            catches: vec![Catch {
+                type_class: None,
+                handler: h_catch,
+                exception: exc,
+            }],
+        });
+        (
+            inst_of_val(&m, vp),
+            inst_of_val(&m, ve),
+            inst_of_val(&m, vf),
+            inst_of_val(&m, va),
+        )
+    };
+
+    // 4. Coalesced two-`try` inner Case A buried `finally`.
+    let f_c2_r1 = add_ext_void(&mut m, "protCoalRun1");
+    let f_c2_r2 = add_ext_void(&mut m, "protCoalRun2");
+    let f_c2_catch = add_ext_void(&mut m, "catchCoalCaseA");
+    let f_c2_fin = add_ext_void(&mut m, "finCoalCaseA");
+    let f_c2_after = add_ext_void(&mut m, "afterCoalCaseA");
+    let (fn_coal_case_a, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "runCoalescedTwoInnerTryCaseAFinally",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    let (iid_c2_r1, iid_c2_r2, iid_c2_catch, iid_c2_fin, iid_c2_after) = {
+        let b_itry1 = add_block(&mut m, fn_coal_case_a);
+        let b_itry2 = add_block(&mut m, fn_coal_case_a);
+        let h_icatch1 = add_block(&mut m, fn_coal_case_a);
+        let h_icatch2 = add_block(&mut m, fn_coal_case_a);
+        let h_ocatch = add_block(&mut m, fn_coal_case_a);
+        let b_fin = add_block(&mut m, fn_coal_case_a);
+        let b_rchk = add_block(&mut m, fn_coal_case_a);
+        let b_rethrow = add_block(&mut m, fn_coal_case_a);
+        let b_after = add_block(&mut m, fn_coal_case_a);
+        let hole_cid = m.consts.intern(Const::Hole);
+
+        let vr1 = push_val(
+            &mut m,
+            b_itry1,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_c2_r1,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_itry1, Op::Branch { dest: b_itry2 });
+        add_normal_edge(&mut m, b_itry1, b_itry2);
+        add_exc_edge(&mut m, b_itry1, h_icatch1);
+        add_exc_edge(&mut m, b_itry1, h_ocatch);
+
+        let vr2 = push_val(
+            &mut m,
+            b_itry2,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_c2_r2,
+                args: Box::new([]),
+            },
+        );
+        let hole_t = push_val(&mut m, b_itry2, Ty::Any, Op::LoadConst(hole_cid));
+        push_void(&mut m, b_itry2, Op::Branch { dest: b_fin });
+        add_normal_edge(&mut m, b_itry2, b_fin);
+        add_exc_edge(&mut m, b_itry2, h_icatch2);
+        add_exc_edge(&mut m, b_itry2, h_ocatch);
+
+        let mut mk_icatch = |h_ic: BlockId| -> (ValueId, ValueId) {
+            let exc_i = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::ExceptionParam(h_ic),
+                ty: Ty::Static(StaticTy::Reference(cls_obj)),
+            });
+            let vci = push_val(
+                &mut m,
+                h_ic,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: f_c2_catch,
+                    args: Box::new([]),
+                },
+            );
+            let _ = push_val(
+                &mut m,
+                h_ic,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: f_c2_fin,
+                    args: Box::new([]),
+                },
+            );
+            push_void(&mut m, h_ic, Op::Return { value: None });
+            add_exc_edge(&mut m, h_ic, h_ocatch);
+            (exc_i, vci)
+        };
+        let (exc_in1, vc1) = mk_icatch(h_icatch1);
+        let (exc_in2, _) = mk_icatch(h_icatch2);
+
+        let exc_out = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(h_ocatch),
+            ty: Ty::Static(StaticTy::Reference(cls_obj)),
+        });
+        push_void(&mut m, h_ocatch, Op::Branch { dest: b_fin });
+        add_normal_edge(&mut m, h_ocatch, b_fin);
+
+        let err_phi = push_val(
+            &mut m,
+            b_fin,
+            Ty::Any,
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(b_itry2, hole_t),
+                    PhiInput::normal(h_ocatch, exc_out),
+                ],
+            },
+        );
+        let vf = push_val(
+            &mut m,
+            b_fin,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_c2_fin,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_fin, Op::Branch { dest: b_rchk });
+        add_normal_edge(&mut m, b_fin, b_rchk);
+
+        let h_cmp = push_val(&mut m, b_rchk, Ty::Any, Op::LoadConst(hole_cid));
+        let is_err = push_val(
+            &mut m,
+            b_rchk,
+            Ty::Static(StaticTy::U1),
+            Op::Compare {
+                op: CmpOp::NotEq,
+                lhs: err_phi,
+                rhs: h_cmp,
+            },
+        );
+        push_void(
+            &mut m,
+            b_rchk,
+            Op::CondBranch {
+                cond: is_err,
+                true_dest: b_rethrow,
+                false_dest: b_after,
+            },
+        );
+        add_normal_edge(&mut m, b_rchk, b_rethrow);
+        add_normal_edge(&mut m, b_rchk, b_after);
+        push_void(&mut m, b_rethrow, Op::Throw { value: err_phi });
+        push_void(&mut m, b_rethrow, Op::Unreachable);
+
+        let va = push_val(
+            &mut m,
+            b_after,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: f_c2_after,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_after, Op::Return { value: None });
+        for &pb in &[b_fin, b_rchk, b_rethrow, b_after] {
+            add_exc_edge(&mut m, pb, h_icatch2);
+            add_exc_edge(&mut m, pb, h_ocatch);
+        }
+
+        m.func_mut(fn_coal_case_a).unwrap().try_regions.extend([
+            TryRegion {
+                protected: vec![b_itry1],
+                catches: vec![Catch {
+                    type_class: None,
+                    handler: h_icatch1,
+                    exception: exc_in1,
+                }],
+            },
+            TryRegion {
+                protected: vec![b_itry2, b_fin, b_rchk, b_rethrow, b_after],
+                catches: vec![Catch {
+                    type_class: None,
+                    handler: h_icatch2,
+                    exception: exc_in2,
+                }],
+            },
+            TryRegion {
+                protected: vec![
+                    b_itry1, b_itry2, b_fin, b_rchk, b_rethrow, b_after, h_icatch1, h_icatch2,
+                ],
+                catches: vec![Catch {
+                    type_class: None,
+                    handler: h_ocatch,
+                    exception: exc_out,
+                }],
+            },
+        ]);
+        (
+            inst_of_val(&m, vr1),
+            inst_of_val(&m, vr2),
+            inst_of_val(&m, vc1),
+            inst_of_val(&m, vf),
+            inst_of_val(&m, va),
+        )
+    };
+
+    assert_verified(&m);
+    let dec_plain = decompile_module(&m, &EmitOptions::default());
+    let dec_anch = decompile_module(
+        &m,
+        &EmitOptions {
+            capture_anchors: true,
+            ..EmitOptions::default()
+        },
+    );
+    assert_eq!(dec_anch.text, dec_plain.text);
+    assert!(!dec_anch.text.contains("\0#erek"));
+
+    let slice_fn = |fn_name: &str| -> &str {
+        dec_anch
+            .text
+            .split(&format!("export function {fn_name}("))
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .unwrap_or_else(|| panic!("missing {fn_name} in:\n{}", dec_anch.text))
+    };
+    let spj = slice_fn("runBuriedPhiJoinHoist");
+    assert!(
+        spj.find("} catch").expect("catch") < spj.find("afterPhiJoinUse(").expect("hoisted after"),
+        "post-try phi join tail must hoist after catch:\n{spj}"
+    );
+    assert_exact_call_anchor(&dec_anch, fn_pjoin, "protPhiEarlyArm()", iid_pj_early);
+    assert_exact_call_anchor(&dec_anch, fn_pjoin, "unprotPhiSetup()", iid_pj_setup);
+    assert_exact_call_anchor(&dec_anch, fn_pjoin, "protPhiBody()", iid_pj_body);
+    let after_phi_call = spj
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("afterPhiJoinUse("))
+        .and_then(|l| l.strip_suffix(';'))
+        .expect("afterPhiJoinUse call line");
+    assert_exact_call_anchor(&dec_anch, fn_pjoin, after_phi_call, iid_pj_after);
+
+    let sca = slice_fn("runBuriedCaseAInnerTryFinally");
+    assert!(
+        sca.contains("} catch") && sca.contains("} finally {") && sca.matches("try {").count() == 1,
+        "Case A buried finally must fold into single try/catch/finally:\n{sca}"
+    );
+    assert!(
+        sca.find("} finally {").unwrap() < sca.find("afterBuriedCaseA()").unwrap(),
+        "{sca}"
+    );
+    assert_exact_call_anchor(&dec_anch, fn_case_a, "protBuriedCaseA()", iid_ca_prot);
+    assert_exact_call_anchor(&dec_anch, fn_case_a, "catchReturnCaseA()", iid_ca_catch);
+    assert_exact_call_anchor(&dec_anch, fn_case_a, "finBuriedCaseA()", iid_ca_fin);
+    assert_exact_call_anchor(&dec_anch, fn_case_a, "afterBuriedCaseA()", iid_ca_after);
+
+    let scb = slice_fn("runBuriedCaseBIfSpineFinally");
+    assert!(
+        scb.contains("} finally {")
+            && !scb.contains("catch (")
+            && scb.matches("try {").count() == 1,
+        "Case B buried If-spine finally must fold cleanly:\n{scb}"
+    );
+    assert!(
+        scb.find("} finally {").unwrap() < scb.find("afterBuriedCaseB()").unwrap(),
+        "{scb}"
+    );
+    assert_exact_call_anchor(&dec_anch, fn_case_b, "protBuriedCaseB()", iid_cb_prot);
+    assert_exact_call_anchor(&dec_anch, fn_case_b, "earlyReturnCaseB()", iid_cb_early);
+    assert_exact_call_anchor(&dec_anch, fn_case_b, "finBuriedCaseB()", iid_cb_fin);
+    assert_exact_call_anchor(&dec_anch, fn_case_b, "afterBuriedCaseB()", iid_cb_after);
+
+    let sc2 = slice_fn("runCoalescedTwoInnerTryCaseAFinally");
+    assert!(
+        sc2.contains("} catch") && sc2.contains("} finally {") && sc2.matches("try {").count() == 1,
+        "coalesced two-try inner Case A buried finally must fold into single try/catch/finally:\n{sc2}"
+    );
+    assert!(
+        sc2.find("protCoalRun1()").unwrap() < sc2.find("protCoalRun2()").unwrap()
+            && sc2.find("protCoalRun2()").unwrap() < sc2.find("} catch").unwrap()
+            && sc2.find("} finally {").unwrap() < sc2.find("afterCoalCaseA()").unwrap(),
+        "{sc2}"
+    );
+    assert_exact_call_anchor(&dec_anch, fn_coal_case_a, "protCoalRun1()", iid_c2_r1);
+    assert_exact_call_anchor(&dec_anch, fn_coal_case_a, "protCoalRun2()", iid_c2_r2);
+    assert_exact_call_anchor(&dec_anch, fn_coal_case_a, "catchCoalCaseA()", iid_c2_catch);
+    assert_exact_call_anchor(&dec_anch, fn_coal_case_a, "finCoalCaseA()", iid_c2_fin);
+    assert_exact_call_anchor(&dec_anch, fn_coal_case_a, "afterCoalCaseA()", iid_c2_after);
+}
+
+#[test]
+fn cyclic_diamond_phi_growing_carriers_and_virtual_dispatch_override_soundness() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_widget = add_class(
+        &mut m,
+        "Lpkg/Widget;",
+        "Widget",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_fn1 = add_class(
+        &mut m,
+        "Lstd/core/Function1;",
+        "Function1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_fn2 = add_class(
+        &mut m,
+        "Lstd/core/Function2;",
+        "Function2",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_lam1 = add_class(
+        &mut m,
+        "Lstd/core/Lambda1;",
+        "Lambda1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let cls_lam2 = add_class(
+        &mut m,
+        "Lstd/core/Lambda2;",
+        "Lambda2",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let (fn_fn1_inv1, _) = add_static_func(
+        &mut m,
+        cls_fn1,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "p0"],
+    );
+    let (fn_fn2_inv2, _) = add_static_func(
+        &mut m,
+        cls_fn2,
+        "invoke2",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_fn2)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "p0", "p1"],
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+
+    let fld_shared_cb = add_field(
+        &mut m,
+        cls_glob,
+        "sharedOptCb",
+        Ty::Static(StaticTy::Reference(cls_fn1)),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+    let fld_branch_init_cb = add_field(
+        &mut m,
+        cls_glob,
+        "branchInitOptCb",
+        Ty::Static(StaticTy::Reference(cls_fn1)),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+    let mk_opt2_lambda = |m_ref: &mut Module, idx: usize| -> (ClassId, FuncId) {
+        let lcid = add_class(
+            m_ref,
+            &format!("Lpkg/%%lambda-v10-opt-{idx};"),
+            &format!("%%lambda-v10-opt-{idx}"),
+            ClassRole::Normal,
+            Modifiers::FINAL | Modifiers::SYNTHETIC,
+        );
+        m_ref.classes[lcid.index()].super_class = Some(cls_lam2);
+        m_ref.classes[lcid.index()].interfaces.push(cls_fn1);
+        let (ctor, _) = add_static_func(
+            m_ref,
+            lcid,
+            "<ctor>",
+            FunctionKind::Constructor,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![Ty::Static(StaticTy::Reference(lcid))],
+            Ty::Static(StaticTy::Void),
+            &["this"],
+        );
+        let bc = add_block(m_ref, ctor);
+        push_void(m_ref, bc, Op::Return { value: None });
+        let (inv1, p1) = add_static_func(
+            m_ref,
+            lcid,
+            "invoke1",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(lcid)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "p0"],
+        );
+        let (inv2, p2) = add_static_func(
+            m_ref,
+            lcid,
+            "invoke2",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(lcid)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "p0", "p1"],
+        );
+        let b1 = add_block(m_ref, inv1);
+        let u = const_undef(m_ref, b1);
+        let r1 = push_val(
+            m_ref,
+            b1,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: inv2,
+                receiver: p1[0],
+                args: Box::new([p1[1], u]),
+            },
+        );
+        push_void(m_ref, b1, Op::Return { value: Some(r1) });
+        let b2 = add_block(m_ref, inv2);
+        let _ = p2[2];
+        push_void(m_ref, b2, Op::Return { value: Some(p2[1]) });
+        (lcid, ctor)
+    };
+    let opt_lams: Vec<(ClassId, FuncId)> = (0..64).map(|k| mk_opt2_lambda(&mut m, k)).collect();
+    let (cls_strict1, ctor_strict1) = {
+        let lcid = add_class(
+            &mut m,
+            "Lpkg/%%lambda-v10-strict1;",
+            "%%lambda-v10-strict1",
+            ClassRole::Normal,
+            Modifiers::FINAL | Modifiers::SYNTHETIC,
+        );
+        m.classes[lcid.index()].super_class = Some(cls_lam1);
+        m.classes[lcid.index()].interfaces.push(cls_fn1);
+        let (ctor, _) = add_static_func(
+            &mut m,
+            lcid,
+            "<ctor>",
+            FunctionKind::Constructor,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![Ty::Static(StaticTy::Reference(lcid))],
+            Ty::Static(StaticTy::Void),
+            &["this"],
+        );
+        let bc = add_block(&mut m, ctor);
+        push_void(&mut m, bc, Op::Return { value: None });
+        let (inv1, p1) = add_static_func(
+            &mut m,
+            lcid,
+            "invoke1",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(lcid)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "p0"],
+        );
+        let b1 = add_block(&mut m, inv1);
+        push_void(&mut m, b1, Op::Return { value: Some(p1[1]) });
+        (lcid, ctor)
+    };
+    let mk_fn2_cast_helper = |m_ref: &mut Module, name: &str| -> FuncId {
+        let (fid, p) = add_static_func(
+            m_ref,
+            cls_glob,
+            name,
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_fn1)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["cb", "x"],
+        );
+        let b = add_block(m_ref, fid);
+        let as_f2 = push_val(
+            m_ref,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fn2)),
+            Op::CheckCast {
+                val: p[0],
+                target: cls_fn2,
+                non_null: true,
+            },
+        );
+        let r = push_val(
+            m_ref,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_fn2_inv2,
+                receiver: as_f2,
+                args: Box::new([p[1], p[1]]),
+            },
+        );
+        push_void(m_ref, b, Op::Return { value: Some(r) });
+        fid
+    };
+    let fn_cyc_diamond_helper = mk_fn2_cast_helper(&mut m, "cyclicDiamondHelper");
+    let fn_growing_phi_helper = mk_fn2_cast_helper(&mut m, "growingPhiHelper");
+    let fn_static_fld_helper = mk_fn2_cast_helper(&mut m, "staticFieldHelper");
+    let (fn_widget_helper, whp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "concreteWidgetHelper",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Ty::Static(StaticTy::Reference(cls_widget)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["cb", "w"],
+    );
+    {
+        let bw = add_block(&mut m, fn_widget_helper);
+        let rw = push_val(
+            &mut m,
+            bw,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_fn1_inv1,
+                receiver: whp[0],
+                args: Box::new([whp[1]]),
+            },
+        );
+        push_void(&mut m, bw, Op::Return { value: Some(rw) });
+    }
+
+    // 1. Cyclic `Phi` loop + `32`-deep shared diamond `Phi` DAG.
+    let (fn_drive_b1, b1p) = add_static_func(
+        &mut m,
+        cls_glob,
+        "driveCyclicDiamondDag",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::U1),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["flag", "seed"],
+    );
+    {
+        let ty_fn1 = Ty::Static(StaticTy::Reference(cls_fn1));
+        let b_ent = add_block(&mut m, fn_drive_b1);
+        let b_lhead = add_block(&mut m, fn_drive_b1);
+        let b_lbody = add_block(&mut m, fn_drive_b1);
+        let b_dag0 = add_block(&mut m, fn_drive_b1);
+        let lam0 = push_val(
+            &mut m,
+            b_ent,
+            Ty::Static(StaticTy::Reference(opt_lams[0].0)),
+            Op::NewObject {
+                class: opt_lams[0].0,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b_ent,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: opt_lams[0].1,
+                args: Box::new([lam0]),
+            },
+        );
+        push_void(&mut m, b_ent, Op::Branch { dest: b_lhead });
+        add_normal_edge(&mut m, b_ent, b_lhead);
+        let cyc_phi = push_val(
+            &mut m,
+            b_lhead,
+            ty_fn1.clone(),
+            Op::Phi {
+                entries: Vec::new(),
+            },
+        );
+        let cyc_phi_iid = match m.value(cyc_phi).unwrap().def {
+            ValueDef::Inst(iid) => iid,
+            other => panic!("{other:?}"),
+        };
+        push_void(
+            &mut m,
+            b_lhead,
+            Op::CondBranch {
+                cond: b1p[0],
+                true_dest: b_lbody,
+                false_dest: b_dag0,
+            },
+        );
+        add_normal_edge(&mut m, b_lhead, b_lbody);
+        add_normal_edge(&mut m, b_lhead, b_dag0);
+
+        let loop_cast = push_val(
+            &mut m,
+            b_lbody,
+            ty_fn1.clone(),
+            Op::CheckCast {
+                val: cyc_phi,
+                target: cls_fn1,
+                non_null: false,
+            },
+        );
+        push_void(&mut m, b_lbody, Op::Branch { dest: b_lhead });
+        add_normal_edge(&mut m, b_lbody, b_lhead);
+        m.inst_mut(cyc_phi_iid).unwrap().op = Op::Phi {
+            entries: vec![
+                PhiInput::normal(b_ent, lam0),
+                PhiInput::normal(b_lbody, loop_cast),
+            ],
+        };
+
+        let mut cur_b = b_dag0;
+        let mut cur_v = cyc_phi;
+        for _ in 0..32 {
+            let b_left = add_block(&mut m, fn_drive_b1);
+            let b_right = add_block(&mut m, fn_drive_b1);
+            let b_merge = add_block(&mut m, fn_drive_b1);
+            push_void(
+                &mut m,
+                cur_b,
+                Op::CondBranch {
+                    cond: b1p[0],
+                    true_dest: b_left,
+                    false_dest: b_right,
+                },
+            );
+            add_normal_edge(&mut m, cur_b, b_left);
+            add_normal_edge(&mut m, cur_b, b_right);
+            let vl = push_val(
+                &mut m,
+                b_left,
+                ty_fn1.clone(),
+                Op::CheckCast {
+                    val: cur_v,
+                    target: cls_fn1,
+                    non_null: false,
+                },
+            );
+            push_void(&mut m, b_left, Op::Branch { dest: b_merge });
+            add_normal_edge(&mut m, b_left, b_merge);
+            let vr = push_val(
+                &mut m,
+                b_right,
+                ty_fn1.clone(),
+                Op::CheckCast {
+                    val: cur_v,
+                    target: cls_fn1,
+                    non_null: true,
+                },
+            );
+            push_void(&mut m, b_right, Op::Branch { dest: b_merge });
+            add_normal_edge(&mut m, b_right, b_merge);
+            cur_v = push_val(
+                &mut m,
+                b_merge,
+                ty_fn1.clone(),
+                Op::Phi {
+                    entries: vec![PhiInput::normal(b_left, vl), PhiInput::normal(b_right, vr)],
+                },
+            );
+            cur_b = b_merge;
+        }
+        let out_r = push_val(
+            &mut m,
+            cur_b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_cyc_diamond_helper,
+                args: Box::new([cur_v, b1p[1]]),
+            },
+        );
+        push_void(&mut m, cur_b, Op::Return { value: Some(out_r) });
+    }
+    // 2. 64-step growing-carrier `Phi` chain storing every
+    //    intermediate `phi_0 .. phi_63` into both a static field and an instance field.
+    let cls_holder = add_class(
+        &mut m,
+        "Lpkg/CbHolder;",
+        "CbHolder",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_holder.index()].super_class = Some(cls_obj);
+    let fld_inst_cb = add_field(
+        &mut m,
+        cls_holder,
+        "instOptCb",
+        Ty::Static(StaticTy::Reference(cls_fn1)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_holder_ctor, _) = add_static_func(
+        &mut m,
+        cls_holder,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_holder))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let bhc = add_block(&mut m, fn_holder_ctor);
+        push_void(&mut m, bhc, Op::Return { value: None });
+    }
+    let (fn_drive_b2, b2p) = add_static_func(
+        &mut m,
+        cls_glob,
+        "driveGrowingPhiAndStaticField",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::U1),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_widget)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["flag", "seed", "w"],
+    );
+    {
+        let ty_fn1 = Ty::Static(StaticTy::Reference(cls_fn1));
+        let mut cur_b = add_block(&mut m, fn_drive_b2);
+        let holder = push_val(
+            &mut m,
+            cur_b,
+            Ty::Static(StaticTy::Reference(cls_holder)),
+            Op::NewObject { class: cls_holder },
+        );
+        let _ = push_val(
+            &mut m,
+            cur_b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_holder_ctor,
+                args: Box::new([holder]),
+            },
+        );
+        let mut cur_phi = push_val(
+            &mut m,
+            cur_b,
+            Ty::Static(StaticTy::Reference(opt_lams[0].0)),
+            Op::NewObject {
+                class: opt_lams[0].0,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            cur_b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: opt_lams[0].1,
+                args: Box::new([cur_phi]),
+            },
+        );
+        push_void(
+            &mut m,
+            cur_b,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_shared_cb,
+                val: cur_phi,
+            },
+        );
+        push_void(
+            &mut m,
+            cur_b,
+            Op::StoreField {
+                obj: holder,
+                class: cls_holder,
+                field: fld_inst_cb,
+                val: cur_phi,
+            },
+        );
+        for &(lcid, lctor) in &opt_lams[1..] {
+            let b_arm = add_block(&mut m, fn_drive_b2);
+            let b_join = add_block(&mut m, fn_drive_b2);
+            push_void(
+                &mut m,
+                cur_b,
+                Op::CondBranch {
+                    cond: b2p[0],
+                    true_dest: b_arm,
+                    false_dest: b_join,
+                },
+            );
+            add_normal_edge(&mut m, cur_b, b_arm);
+            add_normal_edge(&mut m, cur_b, b_join);
+            let lk = push_val(
+                &mut m,
+                b_arm,
+                Ty::Static(StaticTy::Reference(lcid)),
+                Op::NewObject { class: lcid },
+            );
+            let _ = push_val(
+                &mut m,
+                b_arm,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: lctor,
+                    args: Box::new([lk]),
+                },
+            );
+            push_void(&mut m, b_arm, Op::Branch { dest: b_join });
+            add_normal_edge(&mut m, b_arm, b_join);
+            cur_phi = push_val(
+                &mut m,
+                b_join,
+                ty_fn1.clone(),
+                Op::Phi {
+                    entries: vec![
+                        PhiInput::normal(cur_b, cur_phi),
+                        PhiInput::normal(b_arm, lk),
+                    ],
+                },
+            );
+            let _ = push_val(
+                &mut m,
+                b_join,
+                Ty::Static(StaticTy::Reference(cls_obj)),
+                Op::CallStatic {
+                    callee: fn_growing_phi_helper,
+                    args: Box::new([cur_phi, b2p[1]]),
+                },
+            );
+            push_void(
+                &mut m,
+                b_join,
+                Op::StoreStaticField {
+                    class: cls_glob,
+                    field: fld_shared_cb,
+                    val: cur_phi,
+                },
+            );
+            push_void(
+                &mut m,
+                b_join,
+                Op::StoreField {
+                    obj: holder,
+                    class: cls_holder,
+                    field: fld_inst_cb,
+                    val: cur_phi,
+                },
+            );
+            cur_b = b_join;
+        }
+        let inst_cb_v = push_val(
+            &mut m,
+            cur_b,
+            ty_fn1.clone(),
+            Op::LoadField {
+                obj: holder,
+                class: cls_holder,
+                field: fld_inst_cb,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            cur_b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_fn1_inv1,
+                receiver: inst_cb_v,
+                args: Box::new([b2p[1]]),
+            },
+        );
+        for _ in 0..8 {
+            let loaded = push_val(
+                &mut m,
+                cur_b,
+                ty_fn1.clone(),
+                Op::LoadStaticField {
+                    class: cls_glob,
+                    field: fld_shared_cb,
+                },
+            );
+            let _ = push_val(
+                &mut m,
+                cur_b,
+                Ty::Static(StaticTy::Reference(cls_obj)),
+                Op::CallStatic {
+                    callee: fn_static_fld_helper,
+                    args: Box::new([loaded, b2p[1]]),
+                },
+            );
+        }
+        let s1 = push_val(
+            &mut m,
+            cur_b,
+            Ty::Static(StaticTy::Reference(cls_strict1)),
+            Op::NewObject { class: cls_strict1 },
+        );
+        let _ = push_val(
+            &mut m,
+            cur_b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_strict1,
+                args: Box::new([s1]),
+            },
+        );
+        let wr = push_val(
+            &mut m,
+            cur_b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_widget_helper,
+                args: Box::new([s1, b2p[2]]),
+            },
+        );
+        push_void(&mut m, cur_b, Op::Return { value: Some(wr) });
+    }
+    // 3. `interface Runner` + `class Impl implements Runner` virtual dispatch soundness.
+    let cls_runner = add_class(
+        &mut m,
+        "Lpkg/Runner;",
+        "Runner",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT,
+    );
+    let (fn_runner_run, _) = add_static_func(
+        &mut m,
+        cls_runner,
+        "run",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_runner)),
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "cb", "arg"],
+    );
+    let cls_impl = add_class(
+        &mut m,
+        "Lpkg/Impl;",
+        "Impl",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_impl.index()].super_class = Some(cls_obj);
+    m.classes[cls_impl.index()].interfaces.push(cls_runner);
+    let (fn_impl_ctor, _) = add_static_func(
+        &mut m,
+        cls_impl,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_impl))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let bc = add_block(&mut m, fn_impl_ctor);
+        push_void(&mut m, bc, Op::Return { value: None });
+    }
+    let (fn_impl_run, irp) = add_static_func(
+        &mut m,
+        cls_impl,
+        "run",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_impl)),
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "cb", "arg"],
+    );
+    {
+        let bi = add_block(&mut m, fn_impl_run);
+        let as_f2 = push_val(
+            &mut m,
+            bi,
+            Ty::Static(StaticTy::Reference(cls_fn2)),
+            Op::CheckCast {
+                val: irp[1],
+                target: cls_fn2,
+                non_null: true,
+            },
+        );
+        let r = push_val(
+            &mut m,
+            bi,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_fn2_inv2,
+                receiver: as_f2,
+                args: Box::new([irp[2], irp[2]]),
+            },
+        );
+        push_void(&mut m, bi, Op::Return { value: Some(r) });
+    }
+    let (fn_drive_b3, b3p) = add_static_func(
+        &mut m,
+        cls_glob,
+        "driveVirtualRunnerOverride",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_runner)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["runner", "seed"],
+    );
+    {
+        let b3 = add_block(&mut m, fn_drive_b3);
+        let imp = push_val(
+            &mut m,
+            b3,
+            Ty::Static(StaticTy::Reference(cls_impl)),
+            Op::NewObject { class: cls_impl },
+        );
+        let _ = push_val(
+            &mut m,
+            b3,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_impl_ctor,
+                args: Box::new([imp]),
+            },
+        );
+        let opt0 = push_val(
+            &mut m,
+            b3,
+            Ty::Static(StaticTy::Reference(opt_lams[0].0)),
+            Op::NewObject {
+                class: opt_lams[0].0,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b3,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: opt_lams[0].1,
+                args: Box::new([opt0]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b3,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_impl_run,
+                receiver: imp,
+                args: Box::new([opt0, b3p[1]]),
+            },
+        );
+        let st1 = push_val(
+            &mut m,
+            b3,
+            Ty::Static(StaticTy::Reference(cls_strict1)),
+            Op::NewObject { class: cls_strict1 },
+        );
+        let _ = push_val(
+            &mut m,
+            b3,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_strict1,
+                args: Box::new([st1]),
+            },
+        );
+        let r_virt = push_val(
+            &mut m,
+            b3,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_runner_run,
+                receiver: b3p[0],
+                args: Box::new([st1, b3p[1]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b3,
+            Op::Return {
+                value: Some(r_virt),
+            },
+        );
+    }
+
+    // 4. Uniquely owned method invoked via both `CallVirt(opt2)` and `Op::EtsCallByName(strict1)`.
+    let cls_named_box = add_class(
+        &mut m,
+        "Lpkg/NamedDispBox;",
+        "NamedDispBox",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_named_box.index()].super_class = Some(cls_obj);
+    let (fn_nbox_ctor, _) = add_static_func(
+        &mut m,
+        cls_named_box,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_named_box))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let bc = add_block(&mut m, fn_nbox_ctor);
+        push_void(&mut m, bc, Op::Return { value: None });
+    }
+    let (fn_named_disp, ndp) = add_static_func(
+        &mut m,
+        cls_named_box,
+        "dispatchByName",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_named_box)),
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "cb", "arg"],
+    );
+    {
+        let bnd = add_block(&mut m, fn_named_disp);
+        let as_f2 = push_val(
+            &mut m,
+            bnd,
+            Ty::Static(StaticTy::Reference(cls_fn2)),
+            Op::CheckCast {
+                val: ndp[1],
+                target: cls_fn2,
+                non_null: true,
+            },
+        );
+        let r = push_val(
+            &mut m,
+            bnd,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_fn2_inv2,
+                receiver: as_f2,
+                args: Box::new([ndp[2], ndp[2]]),
+            },
+        );
+        push_void(&mut m, bnd, Op::Return { value: Some(r) });
+    }
+
+    // 5. Synthetic closure carrier implementing ONLY `Lstd/core/Function1;` (not `Function2` or `Lambda2`)
+    //    whose `body_func` has 2 params (`invoke1` bridges `(p0, undefined)` -> `invoke2`).
+    let (cls_fn1_only, ctor_fn1_only) = {
+        let lcid = add_class(
+            &mut m,
+            "Lpkg/%%lambda-v11-fn1only-0;",
+            "%%lambda-v11-fn1only-0",
+            ClassRole::Normal,
+            Modifiers::FINAL | Modifiers::SYNTHETIC,
+        );
+        m.classes[lcid.index()].super_class = Some(cls_obj);
+        m.classes[lcid.index()].interfaces.push(cls_fn1);
+        let (ctor, _) = add_static_func(
+            &mut m,
+            lcid,
+            "<ctor>",
+            FunctionKind::Constructor,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![Ty::Static(StaticTy::Reference(lcid))],
+            Ty::Static(StaticTy::Void),
+            &["this"],
+        );
+        let bc = add_block(&mut m, ctor);
+        push_void(&mut m, bc, Op::Return { value: None });
+        let (inv1, p1) = add_static_func(
+            &mut m,
+            lcid,
+            "invoke1",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(lcid)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "p0"],
+        );
+        let (inv2, p2) = add_static_func(
+            &mut m,
+            lcid,
+            "invoke2",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(lcid)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "p0", "p1"],
+        );
+        let b1 = add_block(&mut m, inv1);
+        let u = const_undef(&mut m, b1);
+        let r1 = push_val(
+            &mut m,
+            b1,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: inv2,
+                receiver: p1[0],
+                args: Box::new([p1[1], u]),
+            },
+        );
+        push_void(&mut m, b1, Op::Return { value: Some(r1) });
+        let b2 = add_block(&mut m, inv2);
+        let _ = p2[2];
+        push_void(&mut m, b2, Op::Return { value: Some(p2[1]) });
+        (lcid, ctor)
+    };
+    let fn_fn1_only_helper = mk_fn2_cast_helper(&mut m, "fn1OnlyCastHelper");
+
+    // 6. `ConstView::MethodRef` address-taken exclusion & non-`Object` external superclass exclusion.
+    let fn_mref_helper = mk_fn2_cast_helper(&mut m, "methodRefTakenHelper");
+    let _ = m.consts.push(Const::method_ref(fn_mref_helper));
+
+    let cls_ext_base = add_class(
+        &mut m,
+        "Lpkg/ExtBase;",
+        "ExtBase",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_ext_base_ctor, _) = add_static_func(
+        &mut m,
+        cls_ext_base,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_ext_base))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_ext_sub = add_class(
+        &mut m,
+        "Lpkg/LocalExtSub;",
+        "LocalExtSub",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_ext_sub.index()].super_class = Some(cls_ext_base);
+    let (fn_ext_sub_ctor, esc_p) = add_static_func(
+        &mut m,
+        cls_ext_sub,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_ext_sub))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let bc = add_block(&mut m, fn_ext_sub_ctor);
+        let _ = push_val(
+            &mut m,
+            bc,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_ext_base_ctor,
+                args: Box::new([esc_p[0]]),
+            },
+        );
+        push_void(&mut m, bc, Op::Return { value: None });
+    }
+    let (fn_ext_sub_run, esp) = add_static_func(
+        &mut m,
+        cls_ext_sub,
+        "extSubRun",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_ext_sub)),
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "cb", "arg"],
+    );
+    {
+        let bes = add_block(&mut m, fn_ext_sub_run);
+        let as_f2 = push_val(
+            &mut m,
+            bes,
+            Ty::Static(StaticTy::Reference(cls_fn2)),
+            Op::CheckCast {
+                val: esp[1],
+                target: cls_fn2,
+                non_null: true,
+            },
+        );
+        let r = push_val(
+            &mut m,
+            bes,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_fn2_inv2,
+                receiver: as_f2,
+                args: Box::new([esp[2], esp[2]]),
+            },
+        );
+        push_void(&mut m, bes, Op::Return { value: Some(r) });
+    }
+
+    let sym_disp_by_name = m.sym.intern("dispatchByName");
+    let (fn_drive_v11, dvp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "driveV11SoundnessExclusions",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["seed"],
+    );
+    {
+        let bv = add_block(&mut m, fn_drive_v11);
+        let opt0 = push_val(
+            &mut m,
+            bv,
+            Ty::Static(StaticTy::Reference(opt_lams[0].0)),
+            Op::NewObject {
+                class: opt_lams[0].0,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            bv,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: opt_lams[0].1,
+                args: Box::new([opt0]),
+            },
+        );
+        let st1 = push_val(
+            &mut m,
+            bv,
+            Ty::Static(StaticTy::Reference(cls_strict1)),
+            Op::NewObject { class: cls_strict1 },
+        );
+        let _ = push_val(
+            &mut m,
+            bv,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_strict1,
+                args: Box::new([st1]),
+            },
+        );
+        let nbox = push_val(
+            &mut m,
+            bv,
+            Ty::Static(StaticTy::Reference(cls_named_box)),
+            Op::NewObject {
+                class: cls_named_box,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            bv,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_nbox_ctor,
+                args: Box::new([nbox]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            bv,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_named_disp,
+                receiver: nbox,
+                args: Box::new([opt0, dvp[0]]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            bv,
+            Ty::Any,
+            Op::EtsCallByName {
+                receiver: nbox,
+                method: sym_disp_by_name,
+                args: Box::new([st1, dvp[0]]),
+            },
+        );
+        let f1_only = push_val(
+            &mut m,
+            bv,
+            Ty::Static(StaticTy::Reference(cls_fn1_only)),
+            Op::NewObject {
+                class: cls_fn1_only,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            bv,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_fn1_only,
+                args: Box::new([f1_only]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            bv,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_fn1_only_helper,
+                args: Box::new([f1_only, dvp[0]]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            bv,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_mref_helper,
+                args: Box::new([opt0, dvp[0]]),
+            },
+        );
+        let esub = push_val(
+            &mut m,
+            bv,
+            Ty::Static(StaticTy::Reference(cls_ext_sub)),
+            Op::NewObject { class: cls_ext_sub },
+        );
+        let _ = push_val(
+            &mut m,
+            bv,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_ext_sub_ctor,
+                args: Box::new([esub]),
+            },
+        );
+        let r_ext = push_val(
+            &mut m,
+            bv,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_ext_sub_run,
+                receiver: esub,
+                args: Box::new([opt0, dvp[0]]),
+            },
+        );
+        push_void(&mut m, bv, Op::Return { value: Some(r_ext) });
+    }
+
+    // 7. Unconditional `<cctor>` entry-block initializer on `fld_shared_cb` vs
+    //    branch-only initializer on `fld_branch_init_cb` (`branchInitStaticFieldHelper`).
+    let (fn_glob_cctor, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "<cctor>",
+        FunctionKind::Function,
+        FuncRole::ClassStaticInit,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b_cc = add_block(&mut m, fn_glob_cctor);
+        let init_lam = push_val(
+            &mut m,
+            b_cc,
+            Ty::Static(StaticTy::Reference(opt_lams[0].0)),
+            Op::NewObject {
+                class: opt_lams[0].0,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b_cc,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: opt_lams[0].1,
+                args: Box::new([init_lam]),
+            },
+        );
+        push_void(
+            &mut m,
+            b_cc,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_shared_cb,
+                val: init_lam,
+            },
+        );
+        push_void(&mut m, b_cc, Op::Return { value: None });
+    }
+    let fn_branch_init_fld_helper = mk_fn2_cast_helper(&mut m, "branchInitStaticFieldHelper");
+    let (fn_drive_branch_fld, dbf_p) = add_static_func(
+        &mut m,
+        cls_glob,
+        "driveBranchInitStaticField",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::U1),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["flag", "seed"],
+    );
+    {
+        let b_ent = add_block(&mut m, fn_drive_branch_fld);
+        let b_then = add_block(&mut m, fn_drive_branch_fld);
+        let b_join = add_block(&mut m, fn_drive_branch_fld);
+        push_void(
+            &mut m,
+            b_ent,
+            Op::CondBranch {
+                cond: dbf_p[0],
+                true_dest: b_then,
+                false_dest: b_join,
+            },
+        );
+        add_normal_edge(&mut m, b_ent, b_then);
+        add_normal_edge(&mut m, b_ent, b_join);
+        let blam = push_val(
+            &mut m,
+            b_then,
+            Ty::Static(StaticTy::Reference(opt_lams[0].0)),
+            Op::NewObject {
+                class: opt_lams[0].0,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b_then,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: opt_lams[0].1,
+                args: Box::new([blam]),
+            },
+        );
+        push_void(
+            &mut m,
+            b_then,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_branch_init_cb,
+                val: blam,
+            },
+        );
+        push_void(&mut m, b_then, Op::Branch { dest: b_join });
+        add_normal_edge(&mut m, b_then, b_join);
+        let loaded_b = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Op::LoadStaticField {
+                class: cls_glob,
+                field: fld_branch_init_cb,
+            },
+        );
+        let rb = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_branch_init_fld_helper,
+                args: Box::new([loaded_b, dbf_p[1]]),
+            },
+        );
+        push_void(&mut m, b_join, Op::Return { value: Some(rb) });
+    }
+
+    // 8. 64-field chained copy (`f0 = undefined; f1 = f0; ...; f63 = f62`)
+    //    and 64-block reverse-ordered loop-carried `Phi` chain propagating `null`.
+    let ty_w = Ty::Static(StaticTy::Reference(cls_widget));
+    let chain_flds: Vec<FieldId> = (0..64)
+        .map(|k| {
+            add_field(
+                &mut m,
+                cls_glob,
+                &format!("chainUndefFld{k}"),
+                ty_w.clone(),
+                Modifiers::PUBLIC | Modifiers::STATIC,
+                None,
+            )
+        })
+        .collect();
+    let (fn_consume_chain_fld63, ccf_p) = add_static_func(
+        &mut m,
+        cls_glob,
+        "consumeChainFld63",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![ty_w.clone()],
+        ty_w.clone(),
+        &["w"],
+    );
+    {
+        let b = add_block(&mut m, fn_consume_chain_fld63);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(ccf_p[0]),
+            },
+        );
+    }
+    let (fn_drive_chain_flds, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "driveChainedFieldUndef64",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        ty_w.clone(),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_drive_chain_flds);
+        let u0 = const_undef(&mut m, b);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: chain_flds[0],
+                val: u0,
+            },
+        );
+        for k in 1..64 {
+            let prev_v = push_val(
+                &mut m,
+                b,
+                ty_w.clone(),
+                Op::LoadStaticField {
+                    class: cls_glob,
+                    field: chain_flds[k - 1],
+                },
+            );
+            push_void(
+                &mut m,
+                b,
+                Op::StoreStaticField {
+                    class: cls_glob,
+                    field: chain_flds[k],
+                    val: prev_v,
+                },
+            );
+        }
+        let v63 = push_val(
+            &mut m,
+            b,
+            ty_w.clone(),
+            Op::LoadStaticField {
+                class: cls_glob,
+                field: chain_flds[63],
+            },
+        );
+        let rc = push_val(
+            &mut m,
+            b,
+            ty_w.clone(),
+            Op::CallStatic {
+                callee: fn_consume_chain_fld63,
+                args: Box::new([v63]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(rc) });
+    }
+    let (fn_consume_loop_null_phi, cln_p) = add_static_func(
+        &mut m,
+        cls_glob,
+        "consumeLoopNullPhi",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![ty_w.clone()],
+        ty_w.clone(),
+        &["w"],
+    );
+    {
+        let b = add_block(&mut m, fn_consume_loop_null_phi);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(cln_p[0]),
+            },
+        );
+    }
+    let (fn_rev_loop_phi, rlp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "driveReverseLoopNullPhi64",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::U1), ty_w.clone()],
+        ty_w.clone(),
+        &["flag", "initW"],
+    );
+    {
+        let b_entry = add_block(&mut m, fn_rev_loop_phi);
+        let b_exit = add_block(&mut m, fn_rev_loop_phi);
+        let b_back = add_block(&mut m, fn_rev_loop_phi);
+        let h_63_only = add_block(&mut m, fn_rev_loop_phi);
+        let rev_step_blocks: Vec<(BlockId, BlockId)> = (0..63)
+            .map(|_| {
+                (
+                    add_block(&mut m, fn_rev_loop_phi),
+                    add_block(&mut m, fn_rev_loop_phi),
+                )
+            })
+            .collect();
+        let h_block_at = |k: usize| -> BlockId {
+            if k == 63 {
+                h_63_only
+            } else {
+                rev_step_blocks[62 - k].0
+            }
+        };
+        let mut phi_vals = Vec::with_capacity(64);
+        let mut phi_iids = Vec::with_capacity(64);
+        for k in 0..64 {
+            let pv = push_val(
+                &mut m,
+                h_block_at(k),
+                ty_w.clone(),
+                Op::Phi {
+                    entries: Vec::new(),
+                },
+            );
+            phi_vals.push(pv);
+            phi_iids.push(match m.value(pv).unwrap().def {
+                ValueDef::Inst(iid) => iid,
+                other => panic!("{other:?}"),
+            });
+        }
+        let h_0 = h_block_at(0);
+        push_void(&mut m, b_entry, Op::Branch { dest: h_0 });
+        add_normal_edge(&mut m, b_entry, h_0);
+        let v_null = push_val(&mut m, b_back, ty_w.clone(), Op::EtsNullValue);
+        push_void(&mut m, b_back, Op::Branch { dest: h_0 });
+        add_normal_edge(&mut m, b_back, h_0);
+        m.inst_mut(phi_iids[0]).unwrap().op = Op::Phi {
+            entries: vec![
+                PhiInput::normal(b_entry, rlp[1]),
+                PhiInput::normal(b_back, v_null),
+            ],
+        };
+        for k in 0..63 {
+            let (h_k, arm_k) = rev_step_blocks[62 - k];
+            let h_next = h_block_at(k + 1);
+            push_void(
+                &mut m,
+                h_k,
+                Op::CondBranch {
+                    cond: rlp[0],
+                    true_dest: h_next,
+                    false_dest: arm_k,
+                },
+            );
+            add_normal_edge(&mut m, h_k, h_next);
+            add_normal_edge(&mut m, h_k, arm_k);
+            push_void(&mut m, arm_k, Op::Branch { dest: h_next });
+            add_normal_edge(&mut m, arm_k, h_next);
+            m.inst_mut(phi_iids[k + 1]).unwrap().op = Op::Phi {
+                entries: vec![
+                    PhiInput::normal(h_k, phi_vals[k]),
+                    PhiInput::normal(arm_k, phi_vals[k]),
+                ],
+            };
+        }
+        let h_63 = h_63_only;
+        push_void(
+            &mut m,
+            h_63,
+            Op::CondBranch {
+                cond: rlp[0],
+                true_dest: b_back,
+                false_dest: b_exit,
+            },
+        );
+        add_normal_edge(&mut m, h_63, b_back);
+        add_normal_edge(&mut m, h_63, b_exit);
+        let r_loop = push_val(
+            &mut m,
+            b_exit,
+            ty_w.clone(),
+            Op::CallStatic {
+                callee: fn_consume_loop_null_phi,
+                args: Box::new([phi_vals[63]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b_exit,
+            Op::Return {
+                value: Some(r_loop),
+            },
+        );
+    }
+
+    // 9. Cross-class & local-superclass reentrant `<cctor>` counterexamples:
+    //    (a) `ReentA.<cctor>` executes `StoreStaticField { class: ReentB, field: flag }`
+    //        BEFORE `StoreStaticField { class: ReentA, field: cb }`, while `ReentB.<cctor>`
+    //        reads `ReentA.cb` and passes it to `reentrantStoreCctorHelper` / `reentrantStoreFn2Helper`.
+    //    (b) `ReentC.<cctor>` executes `NewObject { class: ReentD }` (non-suppressed user class)
+    //        BEFORE `StoreStaticField { class: ReentC, field: cb }`, while `ReentD.<cctor>`
+    //        reads `ReentC.cb` and passes it to `reentrantNewObjCctorHelper` / `reentrantNewObjFn2Helper`.
+    let cls_box_int = add_class(
+        &mut m,
+        "Lstd/core/Int;",
+        "Int",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_int_val_of, _) = add_static_func(
+        &mut m,
+        cls_box_int,
+        "valueOf",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::Reference(cls_box_int)),
+        &["v"],
+    );
+    let (fn_int_unbox, _) = add_static_func(
+        &mut m,
+        cls_box_int,
+        "toInt",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_box_int))],
+        Ty::Static(StaticTy::I32),
+        &["this"],
+    );
+    let cls_int_lam = add_class(
+        &mut m,
+        "Lpkg/%%lambda-v12-int;",
+        "%%lambda-v12-int",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_int_lam.index()].super_class = Some(cls_lam1);
+    m.classes[cls_int_lam.index()].interfaces.push(cls_fn1);
+    let (ctor_int_lam, _) = add_static_func(
+        &mut m,
+        cls_int_lam,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_int_lam))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let bc = add_block(&mut m, ctor_int_lam);
+        push_void(&mut m, bc, Op::Return { value: None });
+    }
+    let (fn_int_lam_body, ilbp) = add_static_func(
+        &mut m,
+        cls_int_lam,
+        "$_invoke",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_int_lam)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::I32),
+        &["this", "p0"],
+    );
+    {
+        let bb = add_block(&mut m, fn_int_lam_body);
+        push_void(
+            &mut m,
+            bb,
+            Op::Return {
+                value: Some(ilbp[1]),
+            },
+        );
+    }
+    let (fn_int_lam_inv1, il1p) = add_static_func(
+        &mut m,
+        cls_int_lam,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_int_lam)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "p0"],
+    );
+    {
+        let b1 = add_block(&mut m, fn_int_lam_inv1);
+        let as_int = push_val(
+            &mut m,
+            b1,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::CheckCast {
+                val: il1p[1],
+                target: cls_box_int,
+                non_null: true,
+            },
+        );
+        let raw_i = push_val(
+            &mut m,
+            b1,
+            Ty::Static(StaticTy::I32),
+            Op::CallVirt {
+                callee: fn_int_unbox,
+                receiver: as_int,
+                args: Box::new([]),
+            },
+        );
+        let res_i = push_val(
+            &mut m,
+            b1,
+            Ty::Static(StaticTy::I32),
+            Op::CallVirt {
+                callee: fn_int_lam_body,
+                receiver: il1p[0],
+                args: Box::new([raw_i]),
+            },
+        );
+        let boxed = push_val(
+            &mut m,
+            b1,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::CallStatic {
+                callee: fn_int_val_of,
+                args: Box::new([res_i]),
+            },
+        );
+        push_void(&mut m, b1, Op::Return { value: Some(boxed) });
+    }
+
+    let mk_int_lam_obj_cast_helper = |m_ref: &mut Module, name: &str| -> FuncId {
+        let (fid, hp) = add_static_func(
+            m_ref,
+            cls_glob,
+            name,
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+            vec![Ty::Static(StaticTy::Reference(cls_fn1))],
+            Ty::Static(StaticTy::I32),
+            &["fnArg"],
+        );
+        let bh = add_block(m_ref, fid);
+        let cast_lam = push_val(
+            m_ref,
+            bh,
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Op::CheckCast {
+                val: hp[0],
+                target: cls_fn1,
+                non_null: true,
+            },
+        );
+        let z0 = const_i32(m_ref, bh, 0);
+        let b0 = push_val(
+            m_ref,
+            bh,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::CallStatic {
+                callee: fn_int_val_of,
+                args: Box::new([z0]),
+            },
+        );
+        let rv_obj = push_val(
+            m_ref,
+            bh,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_fn1_inv1,
+                receiver: cast_lam,
+                args: Box::new([b0]),
+            },
+        );
+        let rv_box = push_val(
+            m_ref,
+            bh,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::CheckCast {
+                val: rv_obj,
+                target: cls_box_int,
+                non_null: true,
+            },
+        );
+        let rv = push_val(
+            m_ref,
+            bh,
+            Ty::Static(StaticTy::I32),
+            Op::CallVirt {
+                callee: fn_int_unbox,
+                receiver: rv_box,
+                args: Box::new([]),
+            },
+        );
+        push_void(m_ref, bh, Op::Return { value: Some(rv) });
+        fid
+    };
+    let fn_reent_store_helper = mk_int_lam_obj_cast_helper(&mut m, "reentrantStoreCctorHelper");
+    let fn_reent_newobj_helper = mk_int_lam_obj_cast_helper(&mut m, "reentrantNewObjCctorHelper");
+    let fn_reent_store_fn2_helper = mk_fn2_cast_helper(&mut m, "reentrantStoreFn2Helper");
+    let fn_reent_newobj_fn2_helper = mk_fn2_cast_helper(&mut m, "reentrantNewObjFn2Helper");
+
+    let cls_reent_a = add_class(
+        &mut m,
+        "Lpkg/ReentA;",
+        "ReentA",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_reent_a.index()].super_class = Some(cls_obj);
+    let fld_reent_a_cb = add_field(
+        &mut m,
+        cls_reent_a,
+        "cb",
+        Ty::Static(StaticTy::Reference(cls_fn1)),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+    let fld_reent_a_opt = add_field(
+        &mut m,
+        cls_reent_a,
+        "optCb",
+        Ty::Static(StaticTy::Reference(cls_fn1)),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+    let cls_reent_b = add_class(
+        &mut m,
+        "Lpkg/ReentB;",
+        "ReentB",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_reent_b.index()].super_class = Some(cls_obj);
+    let fld_reent_b_flag = add_field(
+        &mut m,
+        cls_reent_b,
+        "flag",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+    let (fn_reent_a_cctor, _) = add_static_func(
+        &mut m,
+        cls_reent_a,
+        "<cctor>",
+        FunctionKind::Function,
+        FuncRole::ClassStaticInit,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_reent_a_cctor);
+        let one = const_i32(&mut m, b, 1);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_reent_b,
+                field: fld_reent_b_flag,
+                val: one,
+            },
+        );
+        let ilam = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_int_lam)),
+            Op::NewObject { class: cls_int_lam },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_int_lam,
+                args: Box::new([ilam]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_reent_a,
+                field: fld_reent_a_cb,
+                val: ilam,
+            },
+        );
+        let olam = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(opt_lams[0].0)),
+            Op::NewObject {
+                class: opt_lams[0].0,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: opt_lams[0].1,
+                args: Box::new([olam]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_reent_a,
+                field: fld_reent_a_opt,
+                val: olam,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_reent_b_cctor, _) = add_static_func(
+        &mut m,
+        cls_reent_b,
+        "<cctor>",
+        FunctionKind::Function,
+        FuncRole::ClassStaticInit,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_reent_b_cctor);
+        let cb_v = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Op::LoadStaticField {
+                class: cls_reent_a,
+                field: fld_reent_a_cb,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_reent_store_helper,
+                args: Box::new([cb_v]),
+            },
+        );
+        let opt_v = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Op::LoadStaticField {
+                class: cls_reent_a,
+                field: fld_reent_a_opt,
+            },
+        );
+        let z0 = const_i32(&mut m, b, 0);
+        let b0 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::CallStatic {
+                callee: fn_int_val_of,
+                args: Box::new([z0]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_reent_store_fn2_helper,
+                args: Box::new([opt_v, b0]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let cls_reent_c = add_class(
+        &mut m,
+        "Lpkg/ReentC;",
+        "ReentC",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_reent_c.index()].super_class = Some(cls_obj);
+    let fld_reent_c_cb = add_field(
+        &mut m,
+        cls_reent_c,
+        "cb",
+        Ty::Static(StaticTy::Reference(cls_fn1)),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+    let fld_reent_c_opt = add_field(
+        &mut m,
+        cls_reent_c,
+        "optCb",
+        Ty::Static(StaticTy::Reference(cls_fn1)),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+    let cls_reent_d = add_class(
+        &mut m,
+        "Lpkg/ReentD;",
+        "ReentD",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_reent_d.index()].super_class = Some(cls_obj);
+    let (fn_reent_d_ctor, _) = add_static_func(
+        &mut m,
+        cls_reent_d,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_reent_d))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_reent_d_ctor);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_reent_c_cctor, _) = add_static_func(
+        &mut m,
+        cls_reent_c,
+        "<cctor>",
+        FunctionKind::Function,
+        FuncRole::ClassStaticInit,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_reent_c_cctor);
+        let d_obj = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_reent_d)),
+            Op::NewObject { class: cls_reent_d },
+        );
+        let ilam = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_int_lam)),
+            Op::NewObject { class: cls_int_lam },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_int_lam,
+                args: Box::new([ilam]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_reent_c,
+                field: fld_reent_c_cb,
+                val: ilam,
+            },
+        );
+        let olam = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(opt_lams[0].0)),
+            Op::NewObject {
+                class: opt_lams[0].0,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: opt_lams[0].1,
+                args: Box::new([olam]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_reent_c,
+                field: fld_reent_c_opt,
+                val: olam,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_reent_d_ctor,
+                args: Box::new([d_obj]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_reent_d_cctor, _) = add_static_func(
+        &mut m,
+        cls_reent_d,
+        "<cctor>",
+        FunctionKind::Function,
+        FuncRole::ClassStaticInit,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_reent_d_cctor);
+        let cb_v = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Op::LoadStaticField {
+                class: cls_reent_c,
+                field: fld_reent_c_cb,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_reent_newobj_helper,
+                args: Box::new([cb_v]),
+            },
+        );
+        let opt_v = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Op::LoadStaticField {
+                class: cls_reent_c,
+                field: fld_reent_c_opt,
+            },
+        );
+        let z0 = const_i32(&mut m, b, 0);
+        let b0 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::CallStatic {
+                callee: fn_int_val_of,
+                args: Box::new([z0]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_reent_newobj_fn2_helper,
+                args: Box::new([opt_v, b0]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // (c) `ReentSupOwner.<cctor>` instantiates a suppressed synthetic closure carrier
+    //     `%%lambda-local-super` extending a `<cctor>`-free local superclass `LocalLamBase`
+    //     whose `<ctor>` reads `ReentSupOwner.cb` / `ReentSupOwner.optCb` before
+    //     `ReentSupOwner.<cctor>` initializes them.
+    let fn_reent_local_super_helper =
+        mk_int_lam_obj_cast_helper(&mut m, "reentrantLocalSuperCtorHelper");
+    let fn_reent_local_super_fn2_helper =
+        mk_fn2_cast_helper(&mut m, "reentrantLocalSuperFn2Helper");
+    let cls_reent_sup = add_class(
+        &mut m,
+        "Lpkg/ReentSupOwner;",
+        "ReentSupOwner",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_reent_sup.index()].super_class = Some(cls_obj);
+    let fld_reent_sup_cb = add_field(
+        &mut m,
+        cls_reent_sup,
+        "cb",
+        Ty::Static(StaticTy::Reference(cls_fn1)),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+    let fld_reent_sup_opt = add_field(
+        &mut m,
+        cls_reent_sup,
+        "optCb",
+        Ty::Static(StaticTy::Reference(cls_fn1)),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+    let fld_reent_sup_sink = add_field(
+        &mut m,
+        cls_reent_sup,
+        "supSink",
+        Ty::Static(StaticTy::Reference(cls_fn1)),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+    let cls_local_lam_base = add_class(
+        &mut m,
+        "Lpkg/LocalLamBase;",
+        "LocalLamBase",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_local_lam_base.index()].super_class = Some(cls_lam1);
+    let (ctor_local_lam_base, _) = add_static_func(
+        &mut m,
+        cls_local_lam_base,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_local_lam_base))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, ctor_local_lam_base);
+        let cb_v = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Op::LoadStaticField {
+                class: cls_reent_sup,
+                field: fld_reent_sup_cb,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_reent_local_super_helper,
+                args: Box::new([cb_v]),
+            },
+        );
+        let opt_v = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Op::LoadStaticField {
+                class: cls_reent_sup,
+                field: fld_reent_sup_opt,
+            },
+        );
+        let z0 = const_i32(&mut m, b, 0);
+        let b0 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::CallStatic {
+                callee: fn_int_val_of,
+                args: Box::new([z0]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_reent_local_super_fn2_helper,
+                args: Box::new([opt_v, b0]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let cls_sup_lam = add_class(
+        &mut m,
+        "Lpkg/%%lambda-local-super;",
+        "%%lambda-local-super",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_sup_lam.index()].super_class = Some(cls_local_lam_base);
+    m.classes[cls_sup_lam.index()].interfaces.push(cls_fn1);
+    let (ctor_sup_lam, sl_cp) = add_static_func(
+        &mut m,
+        cls_sup_lam,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_sup_lam))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let bc = add_block(&mut m, ctor_sup_lam);
+        let _ = push_val(
+            &mut m,
+            bc,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_local_lam_base,
+                args: Box::new([sl_cp[0]]),
+            },
+        );
+        push_void(&mut m, bc, Op::Return { value: None });
+    }
+    let (fn_sup_lam_inv1, sl_ip) = add_static_func(
+        &mut m,
+        cls_sup_lam,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_sup_lam)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "p0"],
+    );
+    {
+        let b1 = add_block(&mut m, fn_sup_lam_inv1);
+        push_void(
+            &mut m,
+            b1,
+            Op::Return {
+                value: Some(sl_ip[1]),
+            },
+        );
+    }
+    let (fn_reent_sup_cctor, _) = add_static_func(
+        &mut m,
+        cls_reent_sup,
+        "<cctor>",
+        FunctionKind::Function,
+        FuncRole::ClassStaticInit,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_reent_sup_cctor);
+        let slam = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_sup_lam)),
+            Op::NewObject { class: cls_sup_lam },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_sup_lam,
+                args: Box::new([slam]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_reent_sup,
+                field: fld_reent_sup_sink,
+                val: slam,
+            },
+        );
+        let ilam = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_int_lam)),
+            Op::NewObject { class: cls_int_lam },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_int_lam,
+                args: Box::new([ilam]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_reent_sup,
+                field: fld_reent_sup_cb,
+                val: ilam,
+            },
+        );
+        let olam = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(opt_lams[0].0)),
+            Op::NewObject {
+                class: opt_lams[0].0,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: opt_lams[0].1,
+                args: Box::new([olam]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_reent_sup,
+                field: fld_reent_sup_opt,
+                val: olam,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let fld_reent_anchor = add_field(
+        &mut m,
+        cls_glob,
+        "reentAnchor",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+    let (fn_drive_reent, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "driveReentrantCctors",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::I32),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_drive_reent);
+        let f = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadStaticField {
+                class: cls_reent_b,
+                field: fld_reent_b_flag,
+            },
+        );
+        let d_inst = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_reent_d)),
+            Op::NewObject { class: cls_reent_d },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_reent_d_ctor,
+                args: Box::new([d_inst]),
+            },
+        );
+        let a_cb = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Op::LoadStaticField {
+                class: cls_reent_a,
+                field: fld_reent_a_cb,
+            },
+        );
+        let c_cb = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Op::LoadStaticField {
+                class: cls_reent_c,
+                field: fld_reent_c_cb,
+            },
+        );
+        let r1 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_reent_store_helper,
+                args: Box::new([a_cb]),
+            },
+        );
+        let r2 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_reent_newobj_helper,
+                args: Box::new([c_cb]),
+            },
+        );
+        let sup_cb = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Op::LoadStaticField {
+                class: cls_reent_sup,
+                field: fld_reent_sup_cb,
+            },
+        );
+        let r3 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_reent_local_super_helper,
+                args: Box::new([sup_cb]),
+            },
+        );
+        let sum12 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: r1,
+                rhs: r2,
+            },
+        );
+        let sum = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: sum12,
+                rhs: r3,
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_reent_anchor,
+                val: f,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(sum) });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+
+    let slice_fn = |fn_name: &str| -> &str {
+        dec.text
+            .split(&format!("export function {fn_name}("))
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .unwrap_or_else(|| panic!("missing {fn_name} in:\n{}", dec.text))
+    };
+
+    for helper_name in [
+        "cyclicDiamondHelper",
+        "growingPhiHelper",
+        "staticFieldHelper",
+    ] {
+        let sh = slice_fn(helper_name);
+        assert!(
+            sh.contains("cb: (p0: Any, p1?: Any) => Any")
+                && !sh.contains("as (p0: Any, p1: Any) => Any"),
+            "{helper_name} must refine optional-arity arrow and elide Function2 cast:\n{sh}"
+        );
+    }
+    assert!(
+        slice_fn("concreteWidgetHelper").contains("cb: (p0: Widget) => Any"),
+        "Step 2b slot_compat must refine concreteWidgetHelper:\n{}",
+        slice_fn("concreteWidgetHelper")
+    );
+    let s_impl = dec
+        .text
+        .split("export class Impl implements Runner {")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .unwrap_or_else(|| panic!("missing class Impl in:\n{}", dec.text));
+    assert!(
+        s_impl.contains("cb: (p0: Any) => Any") && s_impl.contains("as (p0: Any, p1: Any) => Any"),
+        "Impl.run overriding Runner.run must retain throwing Function2 cast:\n{s_impl}"
+    );
+    let s_nbox = dec
+        .text
+        .split("export class NamedDispBox {")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .unwrap_or_else(|| panic!("missing class NamedDispBox in:\n{}", dec.text));
+    assert!(
+        s_nbox.contains("cb: (p0: Any) => Any") && s_nbox.contains("as (p0: Any, p1: Any) => Any"),
+        "NamedDispBox.dispatchByName targeted by EtsCallByName must retain Function2 cast:\n{s_nbox}"
+    );
+    assert!(
+        slice_fn("fn1OnlyCastHelper").contains("as (p0: Any, p1: Any) => Any"),
+        "fn1OnlyCastHelper receiving carrier without Function2/Lambda2 must retain Function2 cast:\n{}",
+        slice_fn("fn1OnlyCastHelper")
+    );
+    assert!(
+        slice_fn("methodRefTakenHelper").contains("cb: (p0: Any) => Any")
+            && slice_fn("methodRefTakenHelper").contains("as (p0: Any, p1: Any) => Any"),
+        "methodRefTakenHelper referenced via ConstView::MethodRef must retain Function2 cast:\n{}",
+        slice_fn("methodRefTakenHelper")
+    );
+    let s_ext_sub = dec
+        .text
+        .split("export class LocalExtSub extends ExtBase {")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .unwrap_or_else(|| panic!("missing class LocalExtSub in:\n{}", dec.text));
+    assert!(
+        s_ext_sub.contains("cb: (p0: Any) => Any")
+            && s_ext_sub.contains("as (p0: Any, p1: Any) => Any"),
+        "LocalExtSub.extSubRun under external superclass ExtBase must retain Function2 cast:\n{s_ext_sub}"
+    );
+    let s_branch_fld = slice_fn("branchInitStaticFieldHelper");
+    assert!(
+        s_branch_fld.contains("cb: (p0: Any, p1?: Any) => Any")
+            && s_branch_fld.contains("as (p0: Any, p1: Any) => Any"),
+        "branchInitStaticFieldHelper without unconditional <cctor> init must refine arrow while retaining Function2 cast:\n{s_branch_fld}"
+    );
+    assert!(
+        dec.text.contains("let chainUndefFld63: Widget | undefined")
+            && slice_fn("consumeChainFld63").contains("w: Widget | undefined"),
+        "64-field chained undefined copy must propagate `| undefined` to f63 and its consumer:\n{}",
+        dec.text
+    );
+    assert!(
+        slice_fn("consumeLoopNullPhi").contains("w: Widget | null")
+            && slice_fn("driveReverseLoopNullPhi64").contains("): Widget | null"),
+        "64-block reverse-ordered loop Phi chain must propagate `| null` to consumer and return:\n{}",
+        slice_fn("consumeLoopNullPhi")
+    );
+    assert!(
+        !dec.text.contains("__lambda_v12_int"),
+        "pure external stdlib closure carrier must stay suppressed:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("__lambda_local_super"),
+        "closure carrier extending local LocalLamBase with side-effecting <ctor> must be preserved (not suppressed into an arrow):\n{}",
+        dec.text
+    );
+    for reent_helper in [
+        "reentrantStoreCctorHelper",
+        "reentrantNewObjCctorHelper",
+        "reentrantLocalSuperCtorHelper",
+    ] {
+        let s_reent = slice_fn(reent_helper);
+        assert!(
+            s_reent.contains("as (p0: Any) => Any"),
+            "{reent_helper} must preserve throwing checkcast.nonnull across reentrant <cctor>:\n{s_reent}"
+        );
+    }
+    for reent_fn2_helper in [
+        "reentrantStoreFn2Helper",
+        "reentrantNewObjFn2Helper",
+        "reentrantLocalSuperFn2Helper",
+    ] {
+        let s_reent2 = slice_fn(reent_fn2_helper);
+        assert!(
+            s_reent2.contains("cb: (p0: Any, p1?: Any) => Any")
+                && s_reent2.contains("as (p0: Any, p1: Any) => Any"),
+            "{reent_fn2_helper} must preserve throwing Function2 cast when <cctor> prologue is broken:\n{s_reent2}"
+        );
+    }
+}
+
+#[test]
+fn static_arkts_ctor_undef_init_stripping_stops_across_observable_effects() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let (fn_init_eff, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "initEffect",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::I32),
+        &["self"],
+    );
+    let (fn_observe, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "observeSelf",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Void),
+        &["self"],
+    );
+
+    // 1. `CtorResetAfterEffect`: `other: int; opt?: string;` with
+    //    `this.other = initEffect(this); this.opt = undefined;` MUST retain `this.opt = undefined;`.
+    let cls_reset = add_class(
+        &mut m,
+        "Lpkg/CtorResetAfterEffect;",
+        "CtorResetAfterEffect",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_reset.index()].super_class = Some(cls_obj);
+    let fld_r_other = add_field(
+        &mut m,
+        cls_reset,
+        "other",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let fld_r_opt = add_field(
+        &mut m,
+        cls_reset,
+        "opt",
+        Ty::Static(StaticTy::Reference(cls_str)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (ctor_reset, rp) = add_static_func(
+        &mut m,
+        cls_reset,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_reset))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, ctor_reset);
+        let init_v = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_init_eff,
+                args: Box::new([rp[0]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: rp[0],
+                class: cls_reset,
+                field: fld_r_other,
+                val: init_v,
+            },
+        );
+        let u = const_undef(&mut m, b);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: rp[0],
+                class: cls_reset,
+                field: fld_r_opt,
+                val: u,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // 2. `CtorObserveBeforeOverwrite`: `z: string | undefined` (no `?`, no header `= undefined`)
+    //    with `this.z = undefined; observeSelf(this); this.z = "done";` MUST retain `this.z = undefined;`.
+    let cls_obs = add_class(
+        &mut m,
+        "Lpkg/CtorObserveBeforeOverwrite;",
+        "CtorObserveBeforeOverwrite",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_obs.index()].super_class = Some(cls_obj);
+    let fld_o_z = add_field(
+        &mut m,
+        cls_obs,
+        "z",
+        Ty::Union(Box::new([
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Ty::DynPrim(erek_ir::ty::DynPrim::Undefined),
+        ])),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (ctor_obs, op) = add_static_func(
+        &mut m,
+        cls_obs,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obs))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, ctor_obs);
+        let u = const_undef(&mut m, b);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: op[0],
+                class: cls_obs,
+                field: fld_o_z,
+                val: u,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_observe,
+                args: Box::new([op[0]]),
+            },
+        );
+        let done_v = const_str(&mut m, b, cls_str, "done");
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: op[0],
+                class: cls_obs,
+                field: fld_o_z,
+                val: done_v,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (ctor_obs_alt, op_alt) = add_static_func(
+        &mut m,
+        cls_obs,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_obs)),
+            Ty::Static(StaticTy::Reference(cls_str)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "alt"],
+    );
+    {
+        let b = add_block(&mut m, ctor_obs_alt);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: op_alt[0],
+                class: cls_obs,
+                field: fld_o_z,
+                val: op_alt[1],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // 3. `CtorLeadingPureStrip`: compiler-synthesized leading `this.opt = undefined;`
+    //    BEFORE `this.other = initEffect(this);` on `opt?: string;` IS cleanly stripped.
+    let cls_lead = add_class(
+        &mut m,
+        "Lpkg/CtorLeadingPureStrip;",
+        "CtorLeadingPureStrip",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_lead.index()].super_class = Some(cls_obj);
+    let fld_l_other = add_field(
+        &mut m,
+        cls_lead,
+        "other",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let fld_l_opt = add_field(
+        &mut m,
+        cls_lead,
+        "opt",
+        Ty::Static(StaticTy::Reference(cls_str)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (ctor_lead, lp) = add_static_func(
+        &mut m,
+        cls_lead,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_lead))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, ctor_lead);
+        let u = const_undef(&mut m, b);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: lp[0],
+                class: cls_lead,
+                field: fld_l_opt,
+                val: u,
+            },
+        );
+        let init_v = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_init_eff,
+                args: Box::new([lp[0]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: lp[0],
+                class: cls_lead,
+                field: fld_l_other,
+                val: init_v,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    let slice_cls = |cls_name: &str| -> &str {
+        dec.text
+            .split(&format!("export class {cls_name} "))
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .unwrap_or_else(|| panic!("missing class {cls_name} in:\n{}", dec.text))
+    };
+    let s_reset = slice_cls("CtorResetAfterEffect");
+    assert!(
+        s_reset.contains("opt: string | undefined = undefined;")
+            && s_reset.contains("this.other = initEffect(this);")
+            && s_reset.contains("this.opt = undefined;"),
+        "trailing `this.opt = undefined;` after effectful `initEffect(this)` must be retained:\n{s_reset}"
+    );
+    let s_obs = slice_cls("CtorObserveBeforeOverwrite");
+    assert!(
+        s_obs.contains("z: string | undefined;")
+            && !s_obs.contains("z: string | undefined = undefined;")
+            && s_obs
+                .find("this.z = undefined;")
+                .is_some_and(|p_u| p_u < s_obs.find("observeSelf(this);").unwrap()),
+        "leading `this.z = undefined;` before `observeSelf(this)` must be retained:\n{s_obs}"
+    );
+    let s_lead = slice_cls("CtorLeadingPureStrip");
+    assert!(
+        s_lead.contains("opt: string | undefined = undefined;")
+            && s_lead.contains("this.other = initEffect(this);")
+            && !s_lead.contains("this.opt = undefined;"),
+        "leading compiler-synthesized `this.opt = undefined;` before `initEffect(this)` must still strip:\n{s_lead}"
+    );
+}
+
+#[test]
+fn static_arkts_synth_conditional_multi_closure_and_folded_ident_anchors() {
+    use erek_decompile::AnchorTarget;
+
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_lam1 = add_class(
+        &mut m,
+        "Lstd/core/Lambda1;",
+        "Lambda1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    m.classes[cls_lam1.index()].super_class = Some(cls_obj);
+    let (ctor_lam1, _) = add_static_func(
+        &mut m,
+        cls_lam1,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam1))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_fn1 = add_class(
+        &mut m,
+        "Lstd/core/Function1;",
+        "Function1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+
+    let (fn_hit, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "hitSynthBranch",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    let (fn_take_pair, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "takeArrowPair",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+            Ty::Static(StaticTy::Reference(cls_fn1)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["first", "second"],
+    );
+
+    let inst_of_val = |m_ref: &Module, v: ValueId| -> InstId {
+        match m_ref.value(v).expect("val").def {
+            ValueDef::Inst(iid) => iid,
+            other => panic!("expected ValueDef::Inst, got {other:?}"),
+        }
+    };
+
+    // 1. Standalone `StaticBinOp::FCmpg` + `StaticCast(F64 -> U32)` followed by `if (flag) { hitSynthBranch(); }`.
+    let (fn_synth, sp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "synthCondThenIfAnchors",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::F64),
+            Ty::Static(StaticTy::F64),
+            Ty::Static(StaticTy::U1),
+        ],
+        Ty::Static(StaticTy::I32),
+        &["a", "b", "flag"],
+    );
+    let (iid_fcmpg, iid_f64_u32, iid_if_br, iid_hit_call) = {
+        let b_entry = add_block(&mut m, fn_synth);
+        let b_then = add_block(&mut m, fn_synth);
+        let b_merge = add_block(&mut m, fn_synth);
+        let v_cmp = push_val(
+            &mut m,
+            b_entry,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::FCmpg,
+                ty: StaticScalarTy::F64,
+                lhs: sp[0],
+                rhs: sp[1],
+            },
+        );
+        let v_cast = push_val(
+            &mut m,
+            b_entry,
+            Ty::Static(StaticTy::I32),
+            Op::StaticCast {
+                from: StaticScalarTy::F64,
+                to: StaticScalarTy::U32,
+                src: sp[0],
+            },
+        );
+        let v_sum = push_val(
+            &mut m,
+            b_entry,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: v_cmp,
+                rhs: v_cast,
+            },
+        );
+        let br_iid = push_void(
+            &mut m,
+            b_entry,
+            Op::CondBranch {
+                cond: sp[2],
+                true_dest: b_then,
+                false_dest: b_merge,
+            },
+        );
+        add_normal_edge(&mut m, b_entry, b_then);
+        add_normal_edge(&mut m, b_entry, b_merge);
+
+        let v_hit = push_val(
+            &mut m,
+            b_then,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_hit,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_then, Op::Branch { dest: b_merge });
+        add_normal_edge(&mut m, b_then, b_merge);
+
+        push_void(&mut m, b_merge, Op::Return { value: Some(v_sum) });
+        (
+            inst_of_val(&m, v_cmp),
+            inst_of_val(&m, v_cast),
+            br_iid,
+            inst_of_val(&m, v_hit),
+        )
+    };
+
+    // 2. Two `NewObject + <ctor>` sites of the SAME suppressed closure carrier class.
+    let cls_shared_lam = add_class(
+        &mut m,
+        "Lpkg/%%lambda-shared-pair;",
+        "%%lambda-shared-pair",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_shared_lam.index()].super_class = Some(cls_lam1);
+    m.classes[cls_shared_lam.index()].interfaces.push(cls_fn1);
+    let fld_cap = add_field(
+        &mut m,
+        cls_shared_lam,
+        "cap",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PRIVATE,
+        None,
+    );
+    let (ctor_shared_lam, lcp) = add_static_func(
+        &mut m,
+        cls_shared_lam,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_shared_lam)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "cap"],
+    );
+    {
+        let b = add_block(&mut m, ctor_shared_lam);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_lam1,
+                args: Box::new([lcp[0]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: lcp[0],
+                class: cls_shared_lam,
+                field: fld_cap,
+                val: lcp[1],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_shared_inv, lip) = add_static_func(
+        &mut m,
+        cls_shared_lam,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_shared_lam)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "x"],
+    );
+    {
+        let b = add_block(&mut m, fn_shared_inv);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadField {
+                obj: lip[0],
+                class: cls_shared_lam,
+                field: fld_cap,
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(lip[1]),
+            },
+        );
+    }
+
+    let (fn_two_clos, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "twoSitesSameSuppressedCarrier",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    let (iid_ctor_1, iid_ctor_2) = {
+        let b = add_block(&mut m, fn_two_clos);
+        let c10 = const_i32(&mut m, b, 10);
+        let obj1 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_shared_lam)),
+            Op::NewObject {
+                class: cls_shared_lam,
+            },
+        );
+        let v_ctor1 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_shared_lam,
+                args: Box::new([obj1, c10]),
+            },
+        );
+        let c20 = const_i32(&mut m, b, 20);
+        let obj2 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_shared_lam)),
+            Op::NewObject {
+                class: cls_shared_lam,
+            },
+        );
+        let v_ctor2 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_shared_lam,
+                args: Box::new([obj2, c20]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_take_pair,
+                args: Box::new([obj1, obj2]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+        (inst_of_val(&m, v_ctor1), inst_of_val(&m, v_ctor2))
+    };
+
+    // 3. Folded conditional diamond `flag ? gAlpha : gBeta` reading two global static fields (`Expr::Ident`).
+    let fld_g_alpha = add_field(
+        &mut m,
+        cls_glob,
+        "gAlpha",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+    let fld_g_beta = add_field(
+        &mut m,
+        cls_glob,
+        "gBeta",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+    let (fn_diamond, dp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "foldedDiamondStaticFieldIdents",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::U1)],
+        Ty::Static(StaticTy::I32),
+        &["flag"],
+    );
+    let (iid_load_alpha, iid_load_beta) = {
+        let b_head = add_block(&mut m, fn_diamond);
+        let b_t = add_block(&mut m, fn_diamond);
+        let b_f = add_block(&mut m, fn_diamond);
+        let b_join = add_block(&mut m, fn_diamond);
+        push_void(
+            &mut m,
+            b_head,
+            Op::CondBranch {
+                cond: dp[0],
+                true_dest: b_t,
+                false_dest: b_f,
+            },
+        );
+        add_normal_edge(&mut m, b_head, b_t);
+        add_normal_edge(&mut m, b_head, b_f);
+
+        let va = push_val(
+            &mut m,
+            b_t,
+            Ty::Static(StaticTy::I32),
+            Op::LoadStaticField {
+                class: cls_glob,
+                field: fld_g_alpha,
+            },
+        );
+        push_void(&mut m, b_t, Op::Branch { dest: b_join });
+        add_normal_edge(&mut m, b_t, b_join);
+
+        let vb = push_val(
+            &mut m,
+            b_f,
+            Ty::Static(StaticTy::I32),
+            Op::LoadStaticField {
+                class: cls_glob,
+                field: fld_g_beta,
+            },
+        );
+        push_void(&mut m, b_f, Op::Branch { dest: b_join });
+        add_normal_edge(&mut m, b_f, b_join);
+
+        let vphi = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::I32),
+            Op::Phi {
+                entries: vec![
+                    PhiInput {
+                        edge: Edge {
+                            from: b_t,
+                            kind: EdgeKind::Normal,
+                        },
+                        value: va,
+                    },
+                    PhiInput {
+                        edge: Edge {
+                            from: b_f,
+                            kind: EdgeKind::Normal,
+                        },
+                        value: vb,
+                    },
+                ],
+            },
+        );
+        push_void(&mut m, b_join, Op::Return { value: Some(vphi) });
+        (inst_of_val(&m, va), inst_of_val(&m, vb))
+    };
+
+    assert_verified(&m);
+    let dec = decompile_module(
+        &m,
+        &EmitOptions {
+            capture_anchors: true,
+            ..EmitOptions::default()
+        },
+    );
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    assert!(!dec.text.contains("__lambda_shared_pair"), "{}", dec.text);
+
+    // Verify Item 4 anchors (`FCmpg`, `F64->U32`, `if (flag)`, and `hitSynthBranch()`):
+    let spans_for = |func: FuncId, iid: InstId| -> Vec<&str> {
+        dec.anchors
+            .iter()
+            .filter(|a| a.target == AnchorTarget::Instruction { func, inst: iid })
+            .filter_map(|a| a.text_span.slice(&dec.text))
+            .collect()
+    };
+    let fcmpg_spans = spans_for(fn_synth, iid_fcmpg);
+    assert!(
+        fcmpg_spans.iter().any(|s| s.contains("? -1 :")),
+        "FCmpg ternary must anchor to {iid_fcmpg:?}, got {fcmpg_spans:?} in:\n{}",
+        dec.text
+    );
+    let f64u32_spans = spans_for(fn_synth, iid_f64_u32);
+    assert!(
+        f64u32_spans.iter().any(|s| s.contains("4294967295")),
+        "F64->U32 clamp ternary must anchor to {iid_f64_u32:?}, got {f64u32_spans:?} in:\n{}",
+        dec.text
+    );
+    let if_spans = spans_for(fn_synth, iid_if_br);
+    assert!(
+        if_spans
+            .iter()
+            .any(|s| s.starts_with("if (flag)") && s.contains("hitSynthBranch()")),
+        "subsequent `if (flag)` must retain exact CondBranch anchor {iid_if_br:?}, got {if_spans:?} in:\n{}",
+        dec.text
+    );
+    assert_exact_call_anchor(&dec, fn_synth, "hitSynthBranch()", iid_hit_call);
+
+    // Verify Item 5a anchors (two distinct arrow spans for `iid_ctor_1` and `iid_ctor_2`):
+    let c1_spans: Vec<_> = dec
+        .anchors
+        .iter()
+        .filter(|a| {
+            a.target
+                == AnchorTarget::Instruction {
+                    func: fn_two_clos,
+                    inst: iid_ctor_1,
+                }
+        })
+        .collect();
+    let c2_spans: Vec<_> = dec
+        .anchors
+        .iter()
+        .filter(|a| {
+            a.target
+                == AnchorTarget::Instruction {
+                    func: fn_two_clos,
+                    inst: iid_ctor_2,
+                }
+        })
+        .collect();
+    assert!(
+        c1_spans.iter().any(|a| a
+            .text_span
+            .slice(&dec.text)
+            .is_some_and(|s| s.contains("=>") && s.contains("10"))),
+        "first suppressed carrier site must anchor arrow capturing 10, got {c1_spans:?} in:\n{}",
+        dec.text
+    );
+    assert!(
+        c2_spans.iter().any(|a| a
+            .text_span
+            .slice(&dec.text)
+            .is_some_and(|s| s.contains("=>") && s.contains("20"))),
+        "second suppressed carrier site must anchor arrow capturing 20, got {c2_spans:?} in:\n{}",
+        dec.text
+    );
+
+    // Verify Item 5b anchors (both `gAlpha` and `gBeta` `Expr::Ident` origins survive diamond fold):
+    let alpha_spans = spans_for(fn_diamond, iid_load_alpha);
+    let beta_spans = spans_for(fn_diamond, iid_load_beta);
+    assert!(
+        alpha_spans.contains(&"gAlpha"),
+        "folded diamond `gAlpha` Ident origin must survive, got {alpha_spans:?} in:\n{}",
+        dec.text
+    );
+    assert!(
+        beta_spans.contains(&"gBeta"),
+        "folded diamond `gBeta` Ident origin must survive, got {beta_spans:?} in:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn static_arkts_lambda_ctor_and_cross_carrier_checkcast_safety() {
+    let mut m = new_static_module();
+
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_arr_obj = add_class(
+        &mut m,
+        "[Lstd/core/Object;",
+        "Object[]",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_lam0 = add_class(
+        &mut m,
+        "Lstd/core/Lambda0;",
+        "Lambda0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let (fn_lam0_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam0,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam0))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_lam_r1 = add_class(
+        &mut m,
+        "Lstd/core/LambdaR1;",
+        "LambdaR1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let (fn_lam_r1_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam_r1,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam_r1))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_fn_r1 = add_class(
+        &mut m,
+        "Lstd/core/FunctionR1;",
+        "FunctionR1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let cls_fn_r0 = add_class(
+        &mut m,
+        "Lstd/core/FunctionR0;",
+        "FunctionR0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let cls_global = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL,
+    );
+
+    // Interface extending `FunctionR0` + type reference to unsuppressed `LambdaR1` subclass.
+    let cls_rest_sub_iface = add_class(
+        &mut m,
+        "Lpkg/RestHookIface;",
+        "RestHookIface",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT,
+    );
+    m.classes[cls_rest_sub_iface.index()]
+        .interfaces
+        .push(cls_fn_r0);
+
+    let cls_rest_carrier = add_class(
+        &mut m,
+        "Lpkg/%%lambda-rest-1;",
+        "%%lambda-rest-1",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_rest_carrier.index()].super_class = Some(cls_lam_r1);
+    let (fn_rest_carrier_ctor, rccp) = add_static_func(
+        &mut m,
+        cls_rest_carrier,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_rest_carrier))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_rest_carrier_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam_r1_ctor,
+                args: Box::new([rccp[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_rest_carrier_inv, rc_params) = add_static_func(
+        &mut m,
+        cls_rest_carrier,
+        "invokeR1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_rest_carrier)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_arr_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "a", "rest"],
+    );
+    {
+        let b = add_block(&mut m, fn_rest_carrier_inv);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(rc_params[1]),
+            },
+        );
+    }
+
+    // `<ctor>(p: Object)` with narrowing `CheckCast(p, String)` MUST NOT fold into an arrow!
+    let cls_cast_ctor = add_class(
+        &mut m,
+        "Lpkg/LambdaCastCtor$0;",
+        "LambdaCastCtor$0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_cast_ctor.index()].super_class = Some(cls_lam0);
+    let fld_cc_s = add_field(
+        &mut m,
+        cls_cast_ctor,
+        "s",
+        Ty::Static(StaticTy::Reference(cls_str)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_cc_ctor, ccp) = add_static_func(
+        &mut m,
+        cls_cast_ctor,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_cast_ctor)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "p"],
+    );
+    {
+        let b = add_block(&mut m, fn_cc_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([ccp[0]]),
+            },
+        );
+        let narrowed = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CheckCast {
+                val: ccp[1],
+                target: cls_str,
+                non_null: false,
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: ccp[0],
+                class: cls_cast_ctor,
+                field: fld_cc_s,
+                val: narrowed,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_cc_inv, ccip) = add_static_func(
+        &mut m,
+        cls_cast_ctor,
+        "invoke0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_cast_ctor))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_cc_inv);
+        let lv = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::LoadField {
+                obj: ccip[0],
+                class: cls_cast_ctor,
+                field: fld_cc_s,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(lv) });
+    }
+
+    // `<ctor>(p: String)` with `this.s = p; this.s = undefined;` MUST NOT fold as capturing `p`!
+    let cls_ov_ctor = add_class(
+        &mut m,
+        "Lpkg/LambdaOverwriteCtor$0;",
+        "LambdaOverwriteCtor$0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_ov_ctor.index()].super_class = Some(cls_lam0);
+    let fld_ov_s = add_field(
+        &mut m,
+        cls_ov_ctor,
+        "s",
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_ov_ctor, ovp) = add_static_func(
+        &mut m,
+        cls_ov_ctor,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_ov_ctor)),
+            Ty::Static(StaticTy::Reference(cls_str)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "p"],
+    );
+    {
+        let b = add_block(&mut m, fn_ov_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([ovp[0]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: ovp[0],
+                class: cls_ov_ctor,
+                field: fld_ov_s,
+                val: ovp[1],
+            },
+        );
+        let u = const_undef(&mut m, b);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: ovp[0],
+                class: cls_ov_ctor,
+                field: fld_ov_s,
+                val: u,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_ov_inv, ovip) = add_static_func(
+        &mut m,
+        cls_ov_ctor,
+        "invoke0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_ov_ctor))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_ov_inv);
+        let lv = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::LoadField {
+                obj: ovip[0],
+                class: cls_ov_ctor,
+                field: fld_ov_s,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(lv) });
+    }
+
+    // `invoke0` forwarding to static `lambda$invoke$ret` with a return-value `CheckCast(..., String)`
+    // must fall back to `primary_invoke` (`ThisFields`) so `as string` is preserved inside the arrow!
+    let (fn_ret_helper, rhp) = add_static_func(
+        &mut m,
+        cls_global,
+        "lambda$invoke$ret",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["v"],
+    );
+    {
+        let b = add_block(&mut m, fn_ret_helper);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(rhp[0]),
+            },
+        );
+    }
+    let cls_ret_cast = add_class(
+        &mut m,
+        "Lpkg/%%lambda-ret-cast-0;",
+        "%%lambda-ret-cast-0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_ret_cast.index()].super_class = Some(cls_lam0);
+    let fld_rc_v = add_field(
+        &mut m,
+        cls_ret_cast,
+        "v",
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_rc_ctor, rcp) = add_static_func(
+        &mut m,
+        cls_ret_cast,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_ret_cast)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "v"],
+    );
+    {
+        let b = add_block(&mut m, fn_rc_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([rcp[0]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: rcp[0],
+                class: cls_ret_cast,
+                field: fld_rc_v,
+                val: rcp[1],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_rc_inv, rcip) = add_static_func(
+        &mut m,
+        cls_ret_cast,
+        "invoke0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_ret_cast))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_rc_inv);
+        let fv = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::LoadField {
+                obj: rcip[0],
+                class: cls_ret_cast,
+                field: fld_rc_v,
+            },
+        );
+        let raw_ret = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_ret_helper,
+                args: Box::new([fv]),
+            },
+        );
+        let str_ret = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CheckCast {
+                val: raw_ret,
+                target: cls_str,
+                non_null: false,
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(str_ret),
+            },
+        );
+    }
+
+    // `<ctor>(s: String)` called with an `Any`-erased (`Object`) arg must keep carrier emitted.
+    let cls_erased_cap = add_class(
+        &mut m,
+        "Lpkg/LambdaErasedCap$0;",
+        "LambdaErasedCap$0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_erased_cap.index()].super_class = Some(cls_lam0);
+    let fld_ec_s = add_field(
+        &mut m,
+        cls_erased_cap,
+        "s",
+        Ty::Static(StaticTy::Reference(cls_str)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_ec_ctor, ecp) = add_static_func(
+        &mut m,
+        cls_erased_cap,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_erased_cap)),
+            Ty::Static(StaticTy::Reference(cls_str)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "s"],
+    );
+    {
+        let b = add_block(&mut m, fn_ec_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([ecp[0]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: ecp[0],
+                class: cls_erased_cap,
+                field: fld_ec_s,
+                val: ecp[1],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_ec_inv, ecip) = add_static_func(
+        &mut m,
+        cls_erased_cap,
+        "invoke0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_erased_cap))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_ec_inv);
+        let lv = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::LoadField {
+                obj: ecip[0],
+                class: cls_erased_cap,
+                field: fld_ec_s,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(lv) });
+    }
+
+    // Cross-carrier `CheckCast<CarrierA>(unrelated)` + cross-carrier helper call inside `CarrierB.invoke0`,
+    // plus `checkcast.nonnull CarrierC` on an unproven-non-null parameter!
+    let (fn_helper_a, _) = add_static_func(
+        &mut m,
+        cls_global,
+        "sharedHelperA",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_helper_a);
+        let s = const_str(&mut m, b, cls_str, "fromA");
+        push_void(&mut m, b, Op::Return { value: Some(s) });
+    }
+    let cls_carrier_a = add_class(
+        &mut m,
+        "Lpkg/CrossCarrierA$0;",
+        "CrossCarrierA$0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_carrier_a.index()].super_class = Some(cls_lam0);
+    let (fn_ca_ctor, cap) = add_static_func(
+        &mut m,
+        cls_carrier_a,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_carrier_a))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_ca_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([cap[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_ca_inv, _) = add_static_func(
+        &mut m,
+        cls_carrier_a,
+        "invoke0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_carrier_a))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_ca_inv);
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_helper_a,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+
+    let cls_carrier_b = add_class(
+        &mut m,
+        "Lpkg/CrossCarrierB$0;",
+        "CrossCarrierB$0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_carrier_b.index()].super_class = Some(cls_lam0);
+    let fld_cb_x = add_field(
+        &mut m,
+        cls_carrier_b,
+        "x",
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_cb_ctor, cbp) = add_static_func(
+        &mut m,
+        cls_carrier_b,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_carrier_b)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "x"],
+    );
+    {
+        let b = add_block(&mut m, fn_cb_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([cbp[0]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: cbp[0],
+                class: cls_carrier_b,
+                field: fld_cb_x,
+                val: cbp[1],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_cb_inv, cbip) = add_static_func(
+        &mut m,
+        cls_carrier_b,
+        "invoke0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_carrier_b))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_cb_inv);
+        let xv = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::LoadField {
+                obj: cbip[0],
+                class: cls_carrier_b,
+                field: fld_cb_x,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_carrier_a)),
+            Op::CheckCast {
+                val: xv,
+                target: cls_carrier_a,
+                non_null: false,
+            },
+        );
+        let hr = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_helper_a,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(hr) });
+    }
+
+    let cls_carrier_c = add_class(
+        &mut m,
+        "Lpkg/NonNullCarrierC$0;",
+        "NonNullCarrierC$0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_carrier_c.index()].super_class = Some(cls_lam0);
+    let (fn_cc3_ctor, cc3p) = add_static_func(
+        &mut m,
+        cls_carrier_c,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_carrier_c))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_cc3_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([cc3p[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_cc3_inv, _) = add_static_func(
+        &mut m,
+        cls_carrier_c,
+        "invoke0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_carrier_c))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_cc3_inv);
+        let s = const_str(&mut m, b, cls_str, "c");
+        push_void(&mut m, b, Op::Return { value: Some(s) });
+    }
+
+    // B1d caller: `FunctionKind::Arrow` whose `Object` parameter is `Any`-erased in `Recover`,
+    // so `expr_of_callee_arg` wraps `erasedParam` in `erasedParam as string` when calling
+    // `LambdaErasedCap$0.<ctor>(String)` — `capture_arg_requires_recover_coercion` must mark
+    // `has_unfolded_site` so `class LambdaErasedCap$0` stays emitted!
+    let (fn_arrow_caller, acp) = add_static_func(
+        &mut m,
+        cls_global,
+        "erasedArrowCaller",
+        FunctionKind::Arrow,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["erasedParam"],
+    );
+    {
+        let b = add_block(&mut m, fn_arrow_caller);
+        let o4 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_erased_cap)),
+            Op::NewObject {
+                class: cls_erased_cap,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_ec_ctor,
+                args: Box::new([o4, acp[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(o4) });
+    }
+
+    let (fn_driver, dp) = add_static_func(
+        &mut m,
+        cls_global,
+        "exerciseCarriers",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Ty::Static(StaticTy::Reference(cls_carrier_c)),
+            Ty::Static(StaticTy::Reference(cls_fn_r1)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["anyVal", "strVal", "maybeC", "restCb"],
+    );
+    {
+        let b = add_block(&mut m, fn_driver);
+        // B1a site:
+        let o1 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_cast_ctor)),
+            Op::NewObject {
+                class: cls_cast_ctor,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_cc_ctor,
+                args: Box::new([o1, dp[0]]),
+            },
+        );
+        // B1b site:
+        let o2 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_ov_ctor)),
+            Op::NewObject { class: cls_ov_ctor },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_ov_ctor,
+                args: Box::new([o2, dp[1]]),
+            },
+        );
+        // B1c site (folds via `ThisFields`, preserving `as string` inside arrow):
+        let o3 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_ret_cast)),
+            Op::NewObject {
+                class: cls_ret_cast,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_rc_ctor,
+                args: Box::new([o3, dp[0]]),
+            },
+        );
+        let r3 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_rc_inv,
+                receiver: o3,
+                args: Box::new([]),
+            },
+        );
+        // B11 rest-callable carrier construction site:
+        let o_rest = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_rest_carrier)),
+            Op::NewObject {
+                class: cls_rest_carrier,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_rest_carrier_ctor,
+                args: Box::new([o_rest]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_arrow_caller,
+                args: Box::new([o_rest]),
+            },
+        );
+        // B2 sites:
+        let ob = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_carrier_b)),
+            Op::NewObject {
+                class: cls_carrier_b,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_cb_ctor,
+                args: Box::new([ob, dp[0]]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_cb_inv,
+                receiver: ob,
+                args: Box::new([]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_carrier_c)),
+            Op::CheckCast {
+                val: dp[2],
+                target: cls_carrier_c,
+                non_null: true,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r3) });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    // carriers with throwing `<ctor>`, overwritten field, or `Any`-coerced capture stay emitted!
+    assert!(
+        dec.text.contains("class LambdaCastCtor$0") && dec.text.contains("new LambdaCastCtor$0("),
+        "B1a narrowing `<ctor>` carrier must not fold:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("class LambdaOverwriteCtor$0")
+            && dec.text.contains("new LambdaOverwriteCtor$0("),
+        "B1b post-capture sentinel overwrite `<ctor>` must not fold:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("class LambdaErasedCap$0")
+            && dec
+                .text
+                .contains("new LambdaErasedCap$0(erasedParam as string)"),
+        "B1d `Any`-coerced capture site must keep carrier class emitted:\n{}",
+        dec.text
+    );
+    // return cast preserved via `ThisFields` fallback!
+    assert!(
+        dec.text.contains("as string"),
+        "B1c return narrowing cast must survive inside arrow body:\n{}",
+        dec.text
+    );
+    // cross-carrier `CheckCast<CrossCarrierA$0>`, `sharedHelperA`, and `checkcast.nonnull NonNullCarrierC$0` preserved!
+    assert!(
+        dec.text.contains("class CrossCarrierA$0") && dec.text.contains("as CrossCarrierA$0"),
+        "B2 cross-carrier CheckCast inside another lambda must keep target carrier & cast:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("function sharedHelperA("),
+        "B2 helper called from another carrier must not be suppressed:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("class NonNullCarrierC$0")
+            && dec.text.contains("maybeC as NonNullCarrierC$0"),
+        "B2 checkcast.nonnull on unproven-non-null carrier param must survive:\n{}",
+        dec.text
+    );
+    // `FunctionR0<Any>` heritage and rest-callable carrier type `(p0: Any, ...p1: FixedArray<Any>) => Any`:
+    assert!(
+        dec.text
+            .contains("interface RestHookIface extends FunctionR0<Any>")
+            && dec
+                .text
+                .contains("restCb: (p0: Any, ...p1: FixedArray<Any>) => Any"),
+        "B11 rest-callable FunctionR0 heritage & LambdaR1 parameter arrow type must survive:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn static_arkts_array_descriptor_cast_ctor_own_store_promise_then_and_call_scaling() {
+    let mut m = new_static_module();
+
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_arr_i32 = add_class(
+        &mut m,
+        "[I",
+        "int[]",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_arr_u32 = add_class(
+        &mut m,
+        "[U",
+        "uint[]",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_arr_str = add_class(
+        &mut m,
+        "[Lstd/core/String;",
+        "String[]",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_arr_obj = add_class(
+        &mut m,
+        "[Lstd/core/Object;",
+        "Object[]",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_lam1 = add_class(
+        &mut m,
+        "Lstd/core/Lambda1;",
+        "Lambda1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let (fn_lam1_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam1,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam1))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_global = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL,
+    );
+
+    // Rest callee `takeU32Rest(...nums: FixedArray<int>)` backed by `[U` + spread call on `[I -> [U` cast!
+    let (fn_take_u32_rest, _) = add_static_func(
+        &mut m,
+        cls_global,
+        "takeU32Rest",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::VARARGS,
+        vec![Ty::Static(StaticTy::Reference(cls_arr_u32))],
+        Ty::Static(StaticTy::Void),
+        &["nums"],
+    );
+    {
+        let b = add_block(&mut m, fn_take_u32_rest);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let (fn_take_obj_arr, _) = add_static_func(
+        &mut m,
+        cls_global,
+        "takeObjArr",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_arr_obj))],
+        Ty::Static(StaticTy::Void),
+        &["arr"],
+    );
+    {
+        let b = add_block(&mut m, fn_take_obj_arr);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let (fn_test_arr_casts, ap) = add_static_func(
+        &mut m,
+        cls_global,
+        "testArrayCasts",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_arr_i32)),
+            Ty::Static(StaticTy::Reference(cls_arr_str)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["signedArr", "strArr"],
+    );
+    {
+        let b = add_block(&mut m, fn_test_arr_casts);
+        // `[I` -> `[U` must NOT be elided in Stage A and must NOT be stripped by `...` spread!
+        let u_arr = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_arr_u32)),
+            Op::CheckCast {
+                val: ap[0],
+                target: cls_arr_u32,
+                non_null: false,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_take_u32_rest,
+                args: Box::new([u_arr]),
+            },
+        );
+        // `[I` -> `[Lstd/core/Object;` must NOT be elided (`[I` is a primitive 1D array, not covariant Object[])!
+        let bad_obj_arr = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_arr_obj)),
+            Op::CheckCast {
+                val: ap[0],
+                target: cls_arr_obj,
+                non_null: false,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_take_obj_arr,
+                args: Box::new([bad_obj_arr]),
+            },
+        );
+        // `[Lstd/core/String;` -> `[Lstd/core/Object;` (`non_null: false`) IS covariant and MUST elide!
+        let cov_obj_arr = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_arr_obj)),
+            Op::CheckCast {
+                val: ap[1],
+                target: cls_arr_obj,
+                non_null: false,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_take_obj_arr,
+                args: Box::new([cov_obj_arr]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // B4 + MINOR-2: Superclass `this.opt = undefined` + virtual setter `this.prop = undefined` retained in `Derived.<ctor>`,
+    // plus throwing `x / y` division stopping `<ctor>` pure prologue in both nullability hints & emission!
+    let cls_base = add_class(
+        &mut m,
+        "Lpkg/BaseWithOpt;",
+        "BaseWithOpt",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_base.index()].super_class = Some(cls_obj);
+    let fld_base_opt = add_field(
+        &mut m,
+        cls_base,
+        "opt",
+        Ty::Static(StaticTy::Reference(cls_str)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_base_ctor, bcp) = add_static_func(
+        &mut m,
+        cls_base,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_base)),
+            Ty::Static(StaticTy::Reference(cls_str)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "initOpt"],
+    );
+    {
+        let b = add_block(&mut m, fn_base_ctor);
+        let u = const_undef(&mut m, b);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: bcp[0],
+                class: cls_base,
+                field: fld_base_opt,
+                val: u,
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: bcp[0],
+                class: cls_base,
+                field: fld_base_opt,
+                val: bcp[1],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let cls_derived = add_class(
+        &mut m,
+        "Lpkg/DerivedWithSetter;",
+        "DerivedWithSetter",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_derived.index()].super_class = Some(cls_base);
+    let fld_side = add_field(
+        &mut m,
+        cls_derived,
+        "setterHits",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_set_prop, spp) = add_static_func(
+        &mut m,
+        cls_derived,
+        "%%set-prop",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_derived)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "v"],
+    );
+    {
+        let b = add_block(&mut m, fn_set_prop);
+        let one = const_i32(&mut m, b, 1);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: spp[0],
+                class: cls_derived,
+                field: fld_side,
+                val: one,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_der_ctor, dcp) = add_static_func(
+        &mut m,
+        cls_derived,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_derived)),
+            Ty::Static(StaticTy::Reference(cls_str)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "s"],
+    );
+    {
+        let b = add_block(&mut m, fn_der_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_base_ctor,
+                args: Box::new([dcp[0], dcp[1]]),
+            },
+        );
+        let u = const_undef(&mut m, b);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: dcp[0],
+                class: cls_base,
+                field: fld_base_opt,
+                val: u,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallVirt {
+                callee: fn_set_prop,
+                receiver: dcp[0],
+                args: Box::new([u]),
+            },
+        );
+        let zero = const_i32(&mut m, b, 0);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: dcp[0],
+                class: cls_derived,
+                field: fld_side,
+                val: zero,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let cls_div_box = add_class(
+        &mut m,
+        "Lpkg/DivPrologueBox;",
+        "DivPrologueBox",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_div_box.index()].super_class = Some(cls_obj);
+    let fld_q = add_field(
+        &mut m,
+        cls_div_box,
+        "q",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let fld_msg = add_field(
+        &mut m,
+        cls_div_box,
+        "msg",
+        Ty::Static(StaticTy::Reference(cls_str)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_div_ctor, dvp) = add_static_func(
+        &mut m,
+        cls_div_box,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_div_box)),
+            Ty::Static(StaticTy::I32),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "x", "y"],
+    );
+    {
+        let b = add_block(&mut m, fn_div_ctor);
+        let quot = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::Div,
+                ty: StaticScalarTy::I32,
+                lhs: dvp[1],
+                rhs: dvp[2],
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: dvp[0],
+                class: cls_div_box,
+                field: fld_q,
+                val: quot,
+            },
+        );
+        let u = const_undef(&mut m, b);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: dvp[0],
+                class: cls_div_box,
+                field: fld_msg,
+                val: u,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // `(x as Object).then((s: string) => ...)` via `EtsCallByName` MUST keep `x as Object`, NOT `Promise<string>`!
+    let (fn_then_helper, thp) = add_static_func(
+        &mut m,
+        cls_global,
+        "lambda_invoke$thenable",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_str))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["s"],
+    );
+    {
+        let b = add_block(&mut m, fn_then_helper);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(thp[0]),
+            },
+        );
+    }
+    let cls_then_lam = add_class(
+        &mut m,
+        "Lpkg/%%lambda-thenable-0;",
+        "%%lambda-thenable-0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_then_lam.index()].super_class = Some(cls_lam1);
+    let (fn_tl_ctor, tlp) = add_static_func(
+        &mut m,
+        cls_then_lam,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_then_lam))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_tl_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam1_ctor,
+                args: Box::new([tlp[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_tl_inv, tlip) = add_static_func(
+        &mut m,
+        cls_then_lam,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_then_lam)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "a0"],
+    );
+    {
+        let b = add_block(&mut m, fn_tl_inv);
+        let cs = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CheckCast {
+                val: tlip[1],
+                target: cls_str,
+                non_null: false,
+            },
+        );
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_then_helper,
+                args: Box::new([cs]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+
+    let (fn_call_thenable, ctp) = add_static_func(
+        &mut m,
+        cls_global,
+        "callUserThenable",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["x"],
+    );
+    {
+        let b = add_block(&mut m, fn_call_thenable);
+        let as_obj = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CheckCast {
+                val: ctp[0],
+                target: cls_obj,
+                non_null: true,
+            },
+        );
+        let cb = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_then_lam)),
+            Op::NewObject {
+                class: cls_then_lam,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_tl_ctor,
+                args: Box::new([cb]),
+            },
+        );
+        let then_sym = m.sym.intern("then");
+        let res = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::EtsCallByName {
+                receiver: as_obj,
+                method: then_sym,
+                args: Box::new([cb]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(res) });
+    }
+
+    // `256` calls passing `Any` (`Object`) to a synchronous `sinkInt(x: int)` with a `256`-inst body.
+    let (fn_sink, skp) = add_static_func(
+        &mut m,
+        cls_global,
+        "sinkInt256",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::I32),
+        &["x"],
+    );
+    {
+        let b = add_block(&mut m, fn_sink);
+        let one = const_i32(&mut m, b, 1);
+        let mut acc = skp[0];
+        for _ in 0..255 {
+            acc = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::I32),
+                Op::StaticBinary {
+                    op: StaticBinOp::Add,
+                    ty: StaticScalarTy::I32,
+                    lhs: acc,
+                    rhs: one,
+                },
+            );
+        }
+        push_void(&mut m, b, Op::Return { value: Some(acc) });
+    }
+    let (fn_fan, fp) = add_static_func(
+        &mut m,
+        cls_global,
+        "fanCalls256",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::Void),
+        &["n"],
+    );
+    {
+        let b = add_block(&mut m, fn_fan);
+        for _ in 0..256 {
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::I32),
+                Op::CallStatic {
+                    callee: fn_sink,
+                    args: Box::new([fp[0]]),
+                },
+            );
+        }
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert_eq!(dec.stats.functions, 10);
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    assert!(
+        !dec.text.contains("/*own*/"),
+        "StaticArkTS must never emit DynamicEcma `/*own*/` tag:\n{}",
+        dec.text
+    );
+    // B3 assertions:
+    assert!(
+        dec.text
+            .contains("takeU32Rest(...signedArr as FixedArray<int>);"),
+        "B3 `[I -> [U` CheckCast must survive spread call:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text
+            .contains("takeObjArr(signedArr as FixedArray<Object>);")
+            && dec.text.contains("takeObjArr(strArr);"),
+        "B3 `[I -> [Lstd/core/Object;` must keep cast while covariant `[Lstd/core/String; -> [Lstd/core/Object;` elides:\n{}",
+        dec.text
+    );
+    // B4 + MINOR-2 assertions:
+    assert!(
+        dec.text
+            .contains("super(s);\n    this.opt = undefined;\n    this.prop = undefined;"),
+        "B4 inherited superclass field reset & virtual setter `= undefined` after `super(s)` must survive:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("msg: string | undefined")
+            && dec
+                .text
+                .contains("this.q = x / y;\n    this.msg = undefined;"),
+        "B4/MINOR-2 throwing `x / y` must halt `<ctor>` prologue in both nullability inference and undef stripping:\n{}",
+        dec.text
+    );
+    // B12 assertions:
+    assert!(
+        !dec.text.contains("Promise<string>") && dec.text.contains(".then((s: string)"),
+        "B12 non-Promise `(x as Object).then(...)` must never rewrite receiver to `Promise<string>`:\n{}",
+        dec.text
+    );
+
+    // Module declaring a local non-external `class Promise` must skip `Promise<...>` receiver refinement!
+    let mut m_local_prom = m.clone();
+    let cls_local_promise = add_class(
+        &mut m_local_prom,
+        "Lpkg/Promise;",
+        "Promise",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m_local_prom.classes[cls_local_promise.index()].super_class = Some(cls_obj);
+    let (fn_lp_then, lpp) = add_static_func(
+        &mut m_local_prom,
+        cls_local_promise,
+        "then",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_local_promise)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_local_promise)),
+        &["this", "cb"],
+    );
+    {
+        let b = add_block(&mut m_local_prom, fn_lp_then);
+        push_void(
+            &mut m_local_prom,
+            b,
+            Op::Return {
+                value: Some(lpp[0]),
+            },
+        );
+    }
+    let (fn_use_lp, ulp) = add_static_func(
+        &mut m_local_prom,
+        cls_global,
+        "useLocalPromise",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Reference(cls_local_promise)),
+        &["raw"],
+    );
+    {
+        let b = add_block(&mut m_local_prom, fn_use_lp);
+        let lp = push_val(
+            &mut m_local_prom,
+            b,
+            Ty::Static(StaticTy::Reference(cls_local_promise)),
+            Op::CheckCast {
+                val: ulp[0],
+                target: cls_local_promise,
+                non_null: false,
+            },
+        );
+        let cb = push_val(
+            &mut m_local_prom,
+            b,
+            Ty::Static(StaticTy::Reference(cls_then_lam)),
+            Op::NewObject {
+                class: cls_then_lam,
+            },
+        );
+        let _ = push_val(
+            &mut m_local_prom,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_tl_ctor,
+                args: Box::new([cb]),
+            },
+        );
+        let r = push_val(
+            &mut m_local_prom,
+            b,
+            Ty::Static(StaticTy::Reference(cls_local_promise)),
+            Op::CallVirt {
+                callee: fn_lp_then,
+                receiver: lp,
+                args: Box::new([cb]),
+            },
+        );
+        push_void(&mut m_local_prom, b, Op::Return { value: Some(r) });
+    }
+    assert_verified(&m_local_prom);
+    let dec_lp = decompile_module(&m_local_prom, &EmitOptions::default());
+    assert!(
+        !dec_lp.text.contains("Promise<string>")
+            && !dec_lp.text.contains("Promise<Any>")
+            && dec_lp.text.contains("raw as Promise"),
+        "B12b local `class Promise` must not be rewritten to generic `Promise<string>`:\n{}",
+        dec_lp.text
+    );
+}
+
+#[test]
+fn static_arkts_stdlib_invoke_bridge_idioms_and_own_false_store_prop_abi() {
+    use erek_decompile::recover::{Stmt as RecStmt, recover_func};
+
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_err = add_class(
+        &mut m,
+        "Lstd/core/Error;",
+        "Error",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_int_box = add_class(
+        &mut m,
+        "Lstd/core/Int;",
+        "Int",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_int_box_ctor, _) = add_static_func(
+        &mut m,
+        cls_int_box,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_int_box)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "v"],
+    );
+    let (fn_int_unbox, _) = add_static_func(
+        &mut m,
+        cls_int_box,
+        "toInt",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_int_box))],
+        Ty::Static(StaticTy::I32),
+        &["this"],
+    );
+    let cls_lam0 = add_class(
+        &mut m,
+        "Lstd/core/Lambda0;",
+        "Lambda0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let (fn_lam0_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam0,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam0))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_lam1 = add_class(
+        &mut m,
+        "Lstd/core/Lambda1;",
+        "Lambda1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let (fn_lam1_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam1,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam1))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_global = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL,
+    );
+
+    // 1. Verify `Op::StoreField` recovers `Stmt::StoreProp { own: false }` (required by `erek-model-ohos`).
+    let cls_box = add_class(
+        &mut m,
+        "Lpkg/OwnFalseAbiBox;",
+        "OwnFalseAbiBox",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_box.index()].super_class = Some(cls_obj);
+    let fld_v = add_field(
+        &mut m,
+        cls_box,
+        "val",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_box_ctor, bxp) = add_static_func(
+        &mut m,
+        cls_box,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_box))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_box_ctor);
+        let c7 = const_i32(&mut m, b, 7);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: bxp[0],
+                class: cls_box,
+                field: fld_v,
+                val: c7,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // 2. Idiom 1 (accumulator guard `checkcast.nonnull Error` while passing `a1` directly)
+    //    + Idiom 2 (`void` helper bridged by `invoke0() -> Object` returning `undefined`)
+    //    + Idiom 3 (`checkcast.nonnull Int` + `toInt()` unbox + `new Int(res)` return box).
+    let (fn_void_h, _) = add_static_func(
+        &mut m,
+        cls_global,
+        "lambda_invoke-0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_void_h);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let cls_void_lam = add_class(
+        &mut m,
+        "Lpkg/%%lambda-void-0;",
+        "%%lambda-void-0",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_void_lam.index()].super_class = Some(cls_lam0);
+    let (fn_vl_ctor, vlp) = add_static_func(
+        &mut m,
+        cls_void_lam,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_void_lam))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_vl_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([vlp[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_vl_inv, _) = add_static_func(
+        &mut m,
+        cls_void_lam,
+        "invoke0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_void_lam))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_vl_inv);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_void_h,
+                args: Box::new([]),
+            },
+        );
+        let u = const_undef(&mut m, b);
+        push_void(&mut m, b, Op::Return { value: Some(u) });
+    }
+
+    let (fn_acc_h, ahp) = add_static_func(
+        &mut m,
+        cls_global,
+        "lambda_invoke-1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_err))],
+        Ty::Static(StaticTy::Reference(cls_err)),
+        &["e"],
+    );
+    {
+        let b = add_block(&mut m, fn_acc_h);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(ahp[0]),
+            },
+        );
+    }
+    let cls_acc_lam = add_class(
+        &mut m,
+        "Lpkg/%%lambda-acc-1;",
+        "%%lambda-acc-1",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_acc_lam.index()].super_class = Some(cls_lam1);
+    let (fn_al_ctor, alp) = add_static_func(
+        &mut m,
+        cls_acc_lam,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_acc_lam))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_al_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam1_ctor,
+                args: Box::new([alp[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_al_inv, alip) = add_static_func(
+        &mut m,
+        cls_acc_lam,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_acc_lam)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "a1"],
+    );
+    {
+        let b = add_block(&mut m, fn_al_inv);
+        // Accumulator guard `CheckCast` whose result is unused while `alip[1]` is passed directly!
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_err)),
+            Op::CheckCast {
+                val: alip[1],
+                target: cls_err,
+                non_null: true,
+            },
+        );
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_err)),
+            Op::CallStatic {
+                callee: fn_acc_h,
+                args: Box::new([alip[1]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+
+    let (fn_box_h, bhp) = add_static_func(
+        &mut m,
+        cls_global,
+        "lambda_invoke-2",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_int_box))],
+        Ty::Static(StaticTy::I32),
+        &["n"],
+    );
+    {
+        let b = add_block(&mut m, fn_box_h);
+        let unb = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallVirt {
+                callee: fn_int_unbox,
+                receiver: bhp[0],
+                args: Box::new([]),
+            },
+        );
+        let one = const_i32(&mut m, b, 1);
+        let sum = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: unb,
+                rhs: one,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(sum) });
+    }
+    let cls_box_lam = add_class(
+        &mut m,
+        "Lpkg/%%lambda-box-2;",
+        "%%lambda-box-2",
+        ClassRole::Normal,
+        Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_box_lam.index()].super_class = Some(cls_lam1);
+    let (fn_bl_ctor, blp) = add_static_func(
+        &mut m,
+        cls_box_lam,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_box_lam))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_bl_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam1_ctor,
+                args: Box::new([blp[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_bl_inv, blip) = add_static_func(
+        &mut m,
+        cls_box_lam,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_box_lam)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "a1"],
+    );
+    {
+        let b = add_block(&mut m, fn_bl_inv);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_int_box)),
+            Op::CheckCast {
+                val: blip[1],
+                target: cls_int_box,
+                non_null: true,
+            },
+        );
+        let raw_i32 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_box_h,
+                args: Box::new([blip[1]]),
+            },
+        );
+        let boxed_obj = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_int_box)),
+            Op::NewObject { class: cls_int_box },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_int_box_ctor,
+                args: Box::new([boxed_obj, raw_i32]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(boxed_obj),
+            },
+        );
+    }
+
+    let (fn_sink_cb, _) = add_static_func(
+        &mut m,
+        cls_global,
+        "acceptCallbacks",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["c0", "c1", "c2"],
+    );
+    let (fn_run, _) = add_static_func(
+        &mut m,
+        cls_global,
+        "runBridges",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_run);
+        let c0 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_void_lam)),
+            Op::NewObject {
+                class: cls_void_lam,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_vl_ctor,
+                args: Box::new([c0]),
+            },
+        );
+        let c1 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_acc_lam)),
+            Op::NewObject { class: cls_acc_lam },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_al_ctor,
+                args: Box::new([c1]),
+            },
+        );
+        let c2 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_lam)),
+            Op::NewObject { class: cls_box_lam },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_bl_ctor,
+                args: Box::new([c2]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_sink_cb,
+                args: Box::new([c0, c1, c2]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // Note: `fn_al_inv` passes `alip[1]` (`Object`) directly into `fn_acc_h(Error)` just like
+    // `ets2panda` accumulator-guard bytecode (`lda.obj a1; checkcast.nonnull Error; call ..., a1`)!
+    let rf_box = recover_func(&m, fn_box_ctor);
+    assert!(
+        rf_box.blocks[0]
+            .stmts
+            .iter()
+            .any(|s| matches!(s, RecStmt::StoreProp { own: false, name, .. } if name == "val")),
+        "`Op::StoreField` must emit `Stmt::StoreProp {{ own: false }}` for downstream `erek-model-ohos`"
+    );
+
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+    assert!(
+        dec.text.contains("val: int = 7;"),
+        "own-field initializer must still hoist onto `OwnFalseAbiBox.val`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("(): void =>")
+            && !dec.text.contains("function lambda_invoke_0(")
+            && dec.text.contains("(e: Error): Error =>")
+            && dec.text.contains("(n: Int): int =>"),
+        "all 3 `ets2panda` `invoke<N>` stdlib bridge idioms must fold to typed helpers:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn etsglobal_const_ordering_global_setter_and_ctor_prologue_isomorphism() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_obj_ctor, _) = add_static_func(
+        &mut m,
+        cls_obj,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::EXTERNAL,
+    );
+
+    // 1. `ETSGLOBAL`: `FieldId(0)` = `<cctor>`-hoisted `B = A + 1`, `FieldId(1)` = header
+    //    `initial_value` constant `A = 10` (no `<cctor>` write!), plus global setter `%%set-g`
+    //    invoked in `<cctor>` (`g = 99` must NOT hoist onto backing field `g`).
+    let cls_global = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL,
+    );
+    let fld_b = add_field(
+        &mut m,
+        cls_global,
+        "B",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::FINAL,
+        None,
+    );
+    let cid_10 = m.consts.intern(Const::Int32(10));
+    let fld_a = add_field(
+        &mut m,
+        cls_global,
+        "A",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::FINAL,
+        Some(cid_10),
+    );
+    let fld_g_backing = add_field(
+        &mut m,
+        cls_global,
+        "%%property-g",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PRIVATE | Modifiers::STATIC,
+        None,
+    );
+    let (fn_get_g, _) = add_static_func(
+        &mut m,
+        cls_global,
+        "%%get-g",
+        FunctionKind::Getter,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::I32),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_get_g);
+        let cur = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadStaticField {
+                class: cls_global,
+                field: fld_g_backing,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(cur) });
+    }
+    let (fn_set_g, sgp) = add_static_func(
+        &mut m,
+        cls_global,
+        "%%set-g",
+        FunctionKind::Setter,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::Void),
+        &["v"],
+    );
+    {
+        let b = add_block(&mut m, fn_set_g);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_global,
+                field: fld_g_backing,
+                val: sgp[0],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_cctor, _) = add_static_func(
+        &mut m,
+        cls_global,
+        "<cctor>",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_cctor);
+        let a_val = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadStaticField {
+                class: cls_global,
+                field: fld_a,
+            },
+        );
+        let c1 = const_i32(&mut m, b, 1);
+        let b_val = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: a_val,
+                rhs: c1,
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_global,
+                field: fld_b,
+                val: b_val,
+            },
+        );
+        let c99 = const_i32(&mut m, b, 99);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_set_g,
+                args: Box::new([c99]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // 2. Global getter `Expr::Ident("g")` inside `<ctor>` (`this.a = g; this.b = undefined;`)
+    //    must stop `strip_synthetic_ctor_undef_field_inits` so `this.b = undefined;` is kept.
+    let cls_getter_ctor = add_class(
+        &mut m,
+        "Lpkg/GetterCtorProbe;",
+        "GetterCtorProbe",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_getter_ctor.index()].super_class = Some(cls_obj);
+    let fld_ga = add_field(
+        &mut m,
+        cls_getter_ctor,
+        "a",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let fld_gb = add_field(
+        &mut m,
+        cls_getter_ctor,
+        "b",
+        Ty::Static(StaticTy::Reference(cls_str)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_gc_ctor, gcp) = add_static_func(
+        &mut m,
+        cls_getter_ctor,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_getter_ctor))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_gc_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_obj_ctor,
+                args: Box::new([gcp[0]]),
+            },
+        );
+        let gv = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_get_g,
+                args: Box::new([]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: gcp[0],
+                class: cls_getter_ctor,
+                field: fld_ga,
+                val: gv,
+            },
+        );
+        let u = const_undef(&mut m, b);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: gcp[0],
+                class: cls_getter_ctor,
+                field: fld_gb,
+                val: u,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // 3. Multi-use pure arithmetic value (`sum = 1 + 2` used twice in `<ctor>`) emits
+    //    `Stmt::Declare` in Stage A, so BOTH `populate_static_nullability_hints` and
+    //    `strip_synthetic_ctor_undef_field_inits` must stop before `this.c = undefined;`.
+    let cls_multi = add_class(
+        &mut m,
+        "Lpkg/MultiUsePrologueProbe;",
+        "MultiUsePrologueProbe",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_multi.index()].super_class = Some(cls_obj);
+    let fld_ma = add_field(
+        &mut m,
+        cls_multi,
+        "a",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let fld_mb = add_field(
+        &mut m,
+        cls_multi,
+        "b",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let fld_mc = add_field(
+        &mut m,
+        cls_multi,
+        "c",
+        Ty::Static(StaticTy::Reference(cls_str)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_mc_ctor, mcp) = add_static_func(
+        &mut m,
+        cls_multi,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_multi))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_mc_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_obj_ctor,
+                args: Box::new([mcp[0]]),
+            },
+        );
+        let c1 = const_i32(&mut m, b, 1);
+        let c2 = const_i32(&mut m, b, 2);
+        let sum = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: c1,
+                rhs: c2,
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: mcp[0],
+                class: cls_multi,
+                field: fld_ma,
+                val: sum,
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: mcp[0],
+                class: cls_multi,
+                field: fld_mb,
+                val: sum,
+            },
+        );
+        let u = const_undef(&mut m, b);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: mcp[0],
+                class: cls_multi,
+                field: fld_mc,
+                val: u,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+
+    // Check 1A: `export const A: int = 10;` precedes `<cctor>`-hoisted `export const B: int = A + 1;`.
+    let pos_a = dec
+        .text
+        .find("export const A: int = 10;")
+        .unwrap_or_else(|| panic!("missing `export const A: int = 10;`:\n{}", dec.text));
+    let pos_b = dec
+        .text
+        .find("export const B: int = A + 1;")
+        .unwrap_or_else(|| panic!("missing `export const B: int = A + 1;`:\n{}", dec.text));
+    assert!(
+        pos_a < pos_b,
+        "`initial_value` constant `A` must be emitted before `<cctor>`-hoisted `B`:\n{}",
+        dec.text
+    );
+    // Check 1B: global setter call `g = 99;` in `<cctor>` is never hoisted onto field `g`.
+    assert!(
+        !dec.text.contains("let g: int = 99;")
+            && !dec.text.contains("const g: int = 99;")
+            && dec.text.contains("g = 99;"),
+        "global setter call `g = 99;` must remain executable and not hoist onto a field:\n{}",
+        dec.text
+    );
+
+    // Check 2: global getter `Expr::Ident("g")` stops `<ctor>` undef stripping.
+    let gc_start = dec
+        .text
+        .find("export class GetterCtorProbe")
+        .unwrap_or_else(|| panic!("missing `GetterCtorProbe`:\n{}", dec.text));
+    let gc_slice = &dec.text[gc_start..];
+    assert!(
+        gc_slice.contains("b: string | undefined = undefined;")
+            && gc_slice.contains("this.a = g;")
+            && gc_slice.contains("this.b = undefined;"),
+        "global getter read `this.a = g;` must retain trailing `this.b = undefined;`:\n{}",
+        dec.text
+    );
+
+    // Check 3: multi-use `<ctor>` arithmetic temp keeps `c` nullable AND retains `this.c = undefined;`.
+    let mc_start = dec
+        .text
+        .find("export class MultiUsePrologueProbe")
+        .unwrap_or_else(|| panic!("missing `MultiUsePrologueProbe`:\n{}", dec.text));
+    let mc_slice = &dec.text[mc_start..];
+    assert!(
+        mc_slice.contains("c: string | undefined = undefined;")
+            && mc_slice.contains("this.c = undefined;"),
+        "multi-use `<ctor>` arithmetic temp must stop `ctor_default_undef_stores` in lockstep with undef stripping:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn lambda_bridge_abi_mov_alias_pairing_field_id_captures_and_rest_shape_guards() {
+    use erek_ir::symbol::{SymbolOverlay, SymbolOverlayParts};
+    use std::collections::BTreeMap;
+
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_obj_arr = add_class(
+        &mut m,
+        "[Lstd/core/Object;",
+        "Object[]",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_prom = add_class(
+        &mut m,
+        "Lstd/core/Promise;",
+        "Promise",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_lam0 = add_class(
+        &mut m,
+        "Lstd/core/Lambda0;",
+        "Lambda0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let (fn_lam0_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam0,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam0))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_lam1 = add_class(
+        &mut m,
+        "Lstd/core/Lambda1;",
+        "Lambda1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let (fn_lam1_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam1,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam1))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_lam_r0 = add_class(
+        &mut m,
+        "Lstd/core/LambdaR0;",
+        "LambdaR0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+    let (fn_lam_r0_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam_r0,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam_r0))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+    );
+
+    let (fn_side_effect, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "auditSideEffect",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        Vec::new(),
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_side_effect);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_obs_raw, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "observeRaw",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Void),
+        &["o"],
+    );
+    {
+        let b = add_block(&mut m, fn_obs_raw);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_obs_int, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "observeInt",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::Void),
+        &["n"],
+    );
+    {
+        let b = add_block(&mut m, fn_obs_int);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // 1. `invoke0(): Object` calling `void` helper and returning `Op::EtsNullValue` (`null`)
+    //    must preserve `return null;` (NEVER delegate to `() => void`), and `0.1.0.7` `%%async-*`
+    //    returning `Op::EtsNullValue` must infer `Promise<null>` and retain `return null;`.
+    let (fn_void_helper, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "lambda_invoke$void_null",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        Vec::new(),
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_void_helper);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_side_effect,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let cls_null_bridge = add_class(
+        &mut m,
+        "Lpkg/%%lambda-null-ret-0;",
+        "%%lambda-null-ret-0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL,
+    );
+    m.classes[cls_null_bridge.index()].super_class = Some(cls_lam0);
+    let (fn_nb_ctor, nbp) = add_static_func(
+        &mut m,
+        cls_null_bridge,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_null_bridge))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_nb_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([nbp[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_nb_inv, _) = add_static_func(
+        &mut m,
+        cls_null_bridge,
+        "invoke0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_null_bridge))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_nb_inv);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_void_helper,
+                args: Box::new([]),
+            },
+        );
+        let nv = push_val(&mut m, b, Ty::Any, Op::EtsNullValue);
+        push_void(&mut m, b, Op::Return { value: Some(nv) });
+    }
+
+    let _ = add_static_func(
+        &mut m,
+        cls_glob,
+        "fetchExplicitNull",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::NATIVE,
+        Vec::new(),
+        Ty::Static(StaticTy::Reference(cls_prom)),
+        &[],
+    );
+    let (fn_async_null, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "%%async-fetchExplicitNull",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        Vec::new(),
+        Ty::Static(StaticTy::Reference(cls_prom)),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_async_null);
+        let nv = push_val(&mut m, b, Ty::Any, Op::EtsNullValue);
+        push_void(&mut m, b, Op::Return { value: Some(nv) });
+    }
+
+    // 2. Discarded sibling `invoke0` performing `auditSideEffect()` before calling `invoke1`
+    //    must disqualify `SideEffectSiblingCarrier` from folding!
+    let cls_sib_bad = add_class(
+        &mut m,
+        "Lpkg/SideEffectSiblingCarrier;",
+        "SideEffectSiblingCarrier",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_sib_bad.index()].super_class = Some(cls_lam1);
+    let (fn_sb_ctor, sbp) = add_static_func(
+        &mut m,
+        cls_sib_bad,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_sib_bad))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_sb_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam1_ctor,
+                args: Box::new([sbp[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_sb_inv1, sb1p) = add_static_func(
+        &mut m,
+        cls_sib_bad,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_sib_bad)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "x"],
+    );
+    {
+        let b = add_block(&mut m, fn_sb_inv1);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(sb1p[1]),
+            },
+        );
+    }
+    let (fn_sb_inv0, sb0p) = add_static_func(
+        &mut m,
+        cls_sib_bad,
+        "invoke0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_sib_bad))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_sb_inv0);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_side_effect,
+                args: Box::new([]),
+            },
+        );
+        let u = const_undef(&mut m, b);
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_sb_inv1,
+                receiver: sb0p[0],
+                args: Box::new([u]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+
+    // 3. `v = NewObject(ValidMovAlias); a = Mov(v); <ctor>(a); Return(a)` folds cleanly,
+    //    whereas `v = NewObject(PreCtorObs); observeRaw(v); <ctor>(v); Return(v)` disqualifies!
+    let cls_mov_ok = add_class(
+        &mut m,
+        "Lpkg/%%lambda-mov-ok-0;",
+        "%%lambda-mov-ok-0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL,
+    );
+    m.classes[cls_mov_ok.index()].super_class = Some(cls_lam1);
+    let (fn_mo_ctor, mop) = add_static_func(
+        &mut m,
+        cls_mov_ok,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_mov_ok))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_mo_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam1_ctor,
+                args: Box::new([mop[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_mo_inv, moip) = add_static_func(
+        &mut m,
+        cls_mov_ok,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_mov_ok)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "x"],
+    );
+    {
+        let b = add_block(&mut m, fn_mo_inv);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(moip[1]),
+            },
+        );
+    }
+
+    let cls_pre_obs = add_class(
+        &mut m,
+        "Lpkg/PreCtorObservedCarrier;",
+        "PreCtorObservedCarrier",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_pre_obs.index()].super_class = Some(cls_lam0);
+    let (fn_po_ctor, pop) = add_static_func(
+        &mut m,
+        cls_pre_obs,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_pre_obs))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_po_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([pop[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_po_inv, _) = add_static_func(
+        &mut m,
+        cls_pre_obs,
+        "invoke0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_pre_obs))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_po_inv);
+        let u = const_undef(&mut m, b);
+        push_void(&mut m, b, Op::Return { value: Some(u) });
+    }
+
+    // 4. `ThisFields` carrier with `SymbolOverlay`-colliding captured fields + sentinel-only
+    //    field (`0`-arg sentinel field `unsetTag` initialized to `undefined`) vs escaping-`this` carrier!
+    let cls_cap_col = add_class(
+        &mut m,
+        "Lpkg/%%lambda-cap-col-0;",
+        "%%lambda-cap-col-0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL,
+    );
+    m.classes[cls_cap_col.index()].super_class = Some(cls_lam0);
+    let fld_cap_a = add_field(
+        &mut m,
+        cls_cap_col,
+        "raw_cap_a",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let fld_cap_b = add_field(
+        &mut m,
+        cls_cap_col,
+        "raw_cap_b",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let fld_sent = add_field(
+        &mut m,
+        cls_cap_col,
+        "unset_sent",
+        Ty::Static(StaticTy::Reference(cls_str)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_cc_ctor, ccp) = add_static_func(
+        &mut m,
+        cls_cap_col,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_cap_col)),
+            Ty::Static(StaticTy::I32),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "ca", "cb"],
+    );
+    {
+        let b = add_block(&mut m, fn_cc_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([ccp[0]]),
+            },
+        );
+        let u = const_undef(&mut m, b);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: ccp[0],
+                class: cls_cap_col,
+                field: fld_sent,
+                val: u,
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: ccp[0],
+                class: cls_cap_col,
+                field: fld_cap_a,
+                val: ccp[1],
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: ccp[0],
+                class: cls_cap_col,
+                field: fld_cap_b,
+                val: ccp[2],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_cc_inv, ccip) = add_static_func(
+        &mut m,
+        cls_cap_col,
+        "invoke0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_cap_col))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_cc_inv);
+        let va = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadField {
+                obj: ccip[0],
+                class: cls_cap_col,
+                field: fld_cap_a,
+            },
+        );
+        let vb = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadField {
+                obj: ccip[0],
+                class: cls_cap_col,
+                field: fld_cap_b,
+            },
+        );
+        let diff = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::Sub,
+                ty: StaticScalarTy::I32,
+                lhs: va,
+                rhs: vb,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_obs_int,
+                args: Box::new([diff]),
+            },
+        );
+        let vs = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::LoadField {
+                obj: ccip[0],
+                class: cls_cap_col,
+                field: fld_sent,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(vs) });
+    }
+
+    let cls_esc_this = add_class(
+        &mut m,
+        "Lpkg/EscapingThisCarrier;",
+        "EscapingThisCarrier",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_esc_this.index()].super_class = Some(cls_lam0);
+    let (fn_et_ctor, etp) = add_static_func(
+        &mut m,
+        cls_esc_this,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_esc_this))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_et_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([etp[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_et_inv, etip) = add_static_func(
+        &mut m,
+        cls_esc_this,
+        "invoke0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_esc_this))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_et_inv);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(etip[0]),
+            },
+        );
+    }
+
+    // 5. Malformed `LambdaR0` carrier with `invokeR0(this, args: Object)` stays nominal,
+    //    while `LambdaR0` carrier delegating to static `lambda_invoke` WITHOUT `Modifiers::VARARGS`
+    //    emits `...rest` in arrow parameters!
+    let cls_bad_rest = add_class(
+        &mut m,
+        "Lpkg/MalformedRestCarrier;",
+        "MalformedRestCarrier",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_bad_rest.index()].super_class = Some(cls_lam_r0);
+    let (fn_br_ctor, brp) = add_static_func(
+        &mut m,
+        cls_bad_rest,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_bad_rest))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_br_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam_r0_ctor,
+                args: Box::new([brp[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_br_inv, brip) = add_static_func(
+        &mut m,
+        cls_bad_rest,
+        "invokeR0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_bad_rest)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "args"],
+    );
+    {
+        let b = add_block(&mut m, fn_br_inv);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(brip[1]),
+            },
+        );
+    }
+
+    let (fn_rest_helper, rhp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "lambda_invoke$rest_no_flag",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj_arr))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["restItems"],
+    );
+    {
+        let b = add_block(&mut m, fn_rest_helper);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(rhp[0]),
+            },
+        );
+    }
+    let cls_good_rest = add_class(
+        &mut m,
+        "Lpkg/%%lambda-good-rest-0;",
+        "%%lambda-good-rest-0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL,
+    );
+    m.classes[cls_good_rest.index()].super_class = Some(cls_lam_r0);
+    let (fn_gr_ctor, grp) = add_static_func(
+        &mut m,
+        cls_good_rest,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_good_rest))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_gr_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam_r0_ctor,
+                args: Box::new([grp[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_gr_inv, grip) = add_static_func(
+        &mut m,
+        cls_good_rest,
+        "invokeR0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::VARARGS,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_good_rest)),
+            Ty::Static(StaticTy::Reference(cls_obj_arr)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "args"],
+    );
+    {
+        let b = add_block(&mut m, fn_gr_inv);
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallStatic {
+                callee: fn_rest_helper,
+                args: Box::new([grip[1]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+
+    // Driver exercising all carriers + 128-hop `Mov` chain feeding 16 static calls.
+    let (fn_driver, dp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "exerciseAll",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::I32),
+            Ty::Static(StaticTy::I32),
+            Ty::Static(StaticTy::Reference(cls_obj_arr)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["left", "right", "arr"],
+    );
+    {
+        let b = add_block(&mut m, fn_driver);
+        // `cls_null_bridge` instantiation
+        let nb = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_null_bridge)),
+            Op::NewObject {
+                class: cls_null_bridge,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_nb_ctor,
+                args: Box::new([nb]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_obs_raw,
+                args: Box::new([nb]),
+            },
+        );
+        // `cls_sib_bad` instantiation
+        let sb = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_sib_bad)),
+            Op::NewObject { class: cls_sib_bad },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_sb_ctor,
+                args: Box::new([sb]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_obs_raw,
+                args: Box::new([sb]),
+            },
+        );
+        // `cls_pre_obs`: `observeRaw(po)` BEFORE `<ctor>(po)`!
+        let po = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_pre_obs)),
+            Op::NewObject { class: cls_pre_obs },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_obs_raw,
+                args: Box::new([po]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_po_ctor,
+                args: Box::new([po]),
+            },
+        );
+        // `cls_cap_col` instantiation
+        let cc = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_cap_col)),
+            Op::NewObject { class: cls_cap_col },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_cc_ctor,
+                args: Box::new([cc, dp[0], dp[1]]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_obs_raw,
+                args: Box::new([cc]),
+            },
+        );
+        // `cls_esc_this` instantiation
+        let et = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_esc_this)),
+            Op::NewObject {
+                class: cls_esc_this,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_et_ctor,
+                args: Box::new([et]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_obs_raw,
+                args: Box::new([et]),
+            },
+        );
+        // `cls_bad_rest` instantiation + `invokeR0` call passing `dp[2]` (`Object[]` -> must NOT spread!)
+        let br = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_bad_rest)),
+            Op::NewObject {
+                class: cls_bad_rest,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_br_ctor,
+                args: Box::new([br]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_br_inv,
+                receiver: br,
+                args: Box::new([dp[2]]),
+            },
+        );
+        // `cls_good_rest` instantiation
+        let gr = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_good_rest)),
+            Op::NewObject {
+                class: cls_good_rest,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_gr_ctor,
+                args: Box::new([gr]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_obs_raw,
+                args: Box::new([gr]),
+            },
+        );
+        // 128-hop `Mov` chain feeding 16 calls
+        let mut chain_v = br;
+        for _ in 0..128 {
+            chain_v = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(cls_obj)),
+                Op::Mov { src: chain_v },
+            );
+        }
+        for _ in 0..16 {
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: fn_obs_raw,
+                    args: Box::new([chain_v]),
+                },
+            );
+        }
+        // `v = NewObject(cls_mov_ok); a = Mov(v); <ctor>(a); Return(a)`
+        let mo_raw = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_mov_ok)),
+            Op::NewObject { class: cls_mov_ok },
+        );
+        let mo_alias = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_mov_ok)),
+            Op::Mov { src: mo_raw },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_mo_ctor,
+                args: Box::new([mo_alias]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(mo_alias),
+            },
+        );
+    }
+
+    assert_verified(&m);
+
+    // Rename BOTH `raw_cap_a` and `raw_cap_b` to `"param_0"` via `SymbolOverlay` to test
+    // `$0` collision disambiguation + zero collision with leading-param namespace!
+    let mut prop_ov = BTreeMap::new();
+    prop_ov.insert("raw_cap_a".to_string(), "param_0".to_string());
+    prop_ov.insert("raw_cap_b".to_string(), "param_0".to_string());
+    let overlay = Arc::new(SymbolOverlay::from_parts(SymbolOverlayParts {
+        covered_classes: vec![true; m.classes.len()],
+        properties: prop_ov,
+        ..SymbolOverlayParts::default()
+    }));
+    let dec = decompile_module(
+        &m,
+        &EmitOptions {
+            symbol_overlay: Some(overlay),
+            ..EmitOptions::default()
+        },
+    );
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+
+    // explicit `null` preserved on BOTH void-helper lambda wrapper inside `exerciseAll` AND `%%async-*`!
+    let exercise_slice = dec
+        .text
+        .split("export function exerciseAll(")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .expect("exerciseAll function must be emitted");
+    assert!(
+        exercise_slice.contains("return null;"),
+        "explicit EtsNullValue return on void-helper lambda wrapper in exerciseAll must survive:\n{exercise_slice}"
+    );
+    let async_null_slice = dec
+        .text
+        .split("export async function fetchExplicitNull(): Promise<null>")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .unwrap_or_else(|| {
+            panic!(
+                "0.1.0.7 async returning EtsNullValue must infer Promise<null>:\n{}",
+                dec.text
+            )
+        });
+    assert!(
+        async_null_slice.contains("return null;"),
+        "fetchExplicitNull body must preserve explicit `return null;`:\n{async_null_slice}"
+    );
+    // side-effecting discarded sibling `invoke0` keeps `SideEffectSiblingCarrier` nominal!
+    assert!(
+        dec.text
+            .contains("export final class SideEffectSiblingCarrier"),
+        "discarded sibling invoke0 with extra call must preserve carrier class:\n{}",
+        dec.text
+    );
+    // `ValidMovAlias` folded (`!contains("__lambda_mov_ok_0")`), while `PreCtorObservedCarrier` stays nominal!
+    assert!(
+        !dec.text.contains("lambda_mov_ok_0") && dec.text.contains("return (x: Any)"),
+        "Mov-aliased NewObject + <ctor>(alias) + Return(alias) must fold to arrow:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text
+            .contains("export final class PreCtorObservedCarrier"),
+        "intervening pre-<ctor> observation must disqualify pairing in both registry and Recover:\n{}",
+        dec.text
+    );
+    // `left - right` and `return undefined` emitted inside `cls_cap_col` arrow with zero `this.` leak,
+    //       and `EscapingThisCarrier` kept nominal!
+    assert!(
+        dec.text.contains("left - right")
+            && !dec.text.contains("this.param_0")
+            && !dec.text.contains("this.unset_sent")
+            && dec.text.contains("export final class EscapingThisCarrier"),
+        "FieldId-keyed captures & sentinel substitution must avoid collisions and reject escaping `this`:\n{}",
+        dec.text
+    );
+    // `MalformedRestCarrier` kept nominal without `...args` or `...arr`, while `cls_good_rest` folds to `(...restItems: FixedArray<Object>)`!
+    assert!(
+        dec.text.contains("export final class MalformedRestCarrier")
+            && dec.text.contains("invokeR0(args: Object): Object")
+            && !dec.text.contains("...arr")
+            && dec.text.contains("(...restItems: FixedArray<Object>)"),
+        "rest-callable shape must require array-typed trailing param and propagate to delegated helper:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn adjacent_ambiguous_array_casts_and_field_hoist_order_const_precedence_and_anchors() {
+    use erek_decompile::AnchorTarget;
+
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_obj_ctor, _) = add_static_func(
+        &mut m,
+        cls_obj,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_arr_i32 = add_class(
+        &mut m,
+        "[I",
+        "int[]",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_arr_u32 = add_class(
+        &mut m,
+        "[U",
+        "uint[]",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT,
+    );
+
+    // 1. Adjacent `Object -> [I -> [U` `CheckCast`s must preserve BOTH casts
+    //    `((x as FixedArray<int>) as FixedArray<int>)` and BOTH `TypeAs` anchors!
+    let (fn_cast_chain, cp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "doubleArrayCast",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Reference(cls_arr_u32)),
+        &["x"],
+    );
+    let (iid_cast_i32, iid_cast_u32) = {
+        let b = add_block(&mut m, fn_cast_chain);
+        let iid_1 = InstId::new(m.insts.len() as u32);
+        let c1 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_arr_i32)),
+            Op::CheckCast {
+                val: cp[0],
+                target: cls_arr_i32,
+                non_null: false,
+            },
+        );
+        let iid_2 = InstId::new(m.insts.len() as u32);
+        let c2 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_arr_u32)),
+            Op::CheckCast {
+                val: c1,
+                target: cls_arr_u32,
+                non_null: false,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(c2) });
+        (iid_1, iid_2)
+    };
+
+    // 2. Field `initial_value` precedence, declaration-rank evaluation order
+    //    (`fields = [second, first]` while `<cctor>` executes `first = computeFirst(); second = computeSecond();`),
+    //    multi-`init_fids` global init ordering, and `Call` anchor preservation inside hoisted initializers!
+    let (fn_comp_first, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "computeFirst",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        Vec::new(),
+        Ty::Static(StaticTy::I32),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_comp_first);
+        let v = const_i32(&mut m, b, 11);
+        push_void(&mut m, b, Op::Return { value: Some(v) });
+    }
+    let (fn_comp_second, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "computeSecond",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        Vec::new(),
+        Ty::Static(StaticTy::I32),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_comp_second);
+        let v = const_i32(&mut m, b, 22);
+        push_void(&mut m, b, Op::Return { value: Some(v) });
+    }
+
+    let cls_box = add_class(
+        &mut m,
+        "Lpkg/OrderAndConstBox;",
+        "OrderAndConstBox",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_box.index()].super_class = Some(cls_obj);
+    let cid_const_one = m.consts.intern(Const::Int64(1));
+    let fld_preset = add_field(
+        &mut m,
+        cls_box,
+        "preset",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        Some(cid_const_one),
+    );
+    let fld_glob_preset = add_field(
+        &mut m,
+        cls_glob,
+        "gPreset",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        Some(cid_const_one),
+    );
+    let fld_glob_hoisted = add_field(
+        &mut m,
+        cls_glob,
+        "gHoisted",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+    let fld_glob_after = add_field(
+        &mut m,
+        cls_glob,
+        "gAfterResidual",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+    let (fn_box_ctor, bcp) = add_static_func(
+        &mut m,
+        cls_box,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_box))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_box_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_obj_ctor,
+                args: Box::new([bcp[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_box_cctor, _) = add_static_func(
+        &mut m,
+        cls_box,
+        "<cctor>",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::STATIC,
+        Vec::new(),
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_box_cctor);
+        let v_two = const_i32(&mut m, b, 2);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_box,
+                field: fld_preset,
+                val: v_two,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_glob_cctor, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "<cctor>",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        Modifiers::STATIC,
+        Vec::new(),
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    let iid_hoisted_first_call = {
+        let b = add_block(&mut m, fn_glob_cctor);
+        let call_iid = InstId::new(m.insts.len() as u32);
+        let vg = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_comp_first,
+                args: Box::new([]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_glob_hoisted,
+                val: vg,
+            },
+        );
+        let g_two = const_i32(&mut m, b, 2);
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_glob_preset,
+                val: g_two,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+        call_iid
+    };
+    let (fn_glob_init2, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "_$init$_",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        Modifiers::STATIC,
+        Vec::new(),
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_glob_init2);
+        let vg2 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_comp_second,
+                args: Box::new([]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_glob_after,
+                val: vg2,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(
+        &m,
+        &EmitOptions {
+            capture_anchors: true,
+            ..EmitOptions::default()
+        },
+    );
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+
+    // both `[I` and `[U` casts survive in text AND both instruction anchors are captured!
+    assert!(
+        dec.text
+            .contains("(x as FixedArray<int>) as FixedArray<int>"),
+        "adjacent Object -> [I -> [U casts must not collapse:\n{}",
+        dec.text
+    );
+    let has_cast_1 = dec.anchors.iter().any(|a| {
+        a.target
+            == AnchorTarget::Instruction {
+                func: fn_cast_chain,
+                inst: iid_cast_i32,
+            }
+    });
+    let has_cast_2 = dec.anchors.iter().any(|a| {
+        a.target
+            == AnchorTarget::Instruction {
+                func: fn_cast_chain,
+                inst: iid_cast_u32,
+            }
+    });
+    assert!(
+        has_cast_1 && has_cast_2,
+        "both CheckCast anchors ([I and [U) must survive: has_1={has_cast_1}, has_2={has_cast_2}\n{:?}",
+        dec.anchors
+    );
+
+    // - `static preset: int = 1;` stays on declaration AND `OrderAndConstBox.preset = 2;` stays in `static { ... }`!
+    // - `gHoisted: int = computeFirst();` hoists from `<cctor>`, `gPreset` keeps `= 1` on declaration and `gPreset = 2;`
+    //   in residual `<cctor>`, and subsequent `_$init$_` (`gAfterResidual = computeSecond();`) is NOT hoisted past residual `<cctor>`!
+    assert!(
+        dec.text.contains("static preset: int = 1;")
+            && dec.text.contains("OrderAndConstBox.preset = 2;")
+            && dec.text.contains("let gPreset: int = 1;")
+            && dec.text.contains("let gHoisted: int = computeFirst();")
+            && !dec
+                .text
+                .contains("let gAfterResidual: int = computeSecond();")
+            && dec.text.contains("gPreset = 2;")
+            && dec.text.contains("gAfterResidual = computeSecond();"),
+        "field hoist must respect initial_value precedence and multi-init_fids residual ordering:\n{}",
+        dec.text
+    );
+
+    // `M2`: hoisted `computeFirst()` inside `let gHoisted: int = computeFirst();` preserves its exact `Call` anchor!
+    let hoisted_call_anchor = dec
+        .anchors
+        .iter()
+        .find(|a| {
+            a.target
+                == AnchorTarget::Instruction {
+                    func: fn_glob_cctor,
+                    inst: iid_hoisted_first_call,
+                }
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "missing Call anchor for hoisted `computeFirst()` in `<cctor>`:\n{}\n{:?}",
+                dec.text, dec.anchors
+            )
+        });
+    let hoisted_span = &dec.text
+        [hoisted_call_anchor.text_span.start as usize..hoisted_call_anchor.text_span.end as usize];
+    let decl_line_start = dec
+        .text
+        .find("export let gHoisted: int = computeFirst();")
+        .expect("hoisted gHoisted declaration must exist");
+    let decl_line_end = decl_line_start + "export let gHoisted: int = computeFirst();".len();
+    assert!(
+        matches!(hoisted_span, "computeFirst" | "computeFirst()")
+            && (hoisted_call_anchor.text_span.start as usize) >= decl_line_start
+            && (hoisted_call_anchor.text_span.end as usize) <= decl_line_end,
+        "hoisted initializer Call anchor must point inside hoisted `gHoisted` declaration, got {hoisted_span:?}"
+    );
+}
+
+#[test]
+fn rest_unpacking_sibling_bridges_and_discarded_cast_unbox_guards() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_obj_arr = add_class(
+        &mut m,
+        "[Lstd/core/Object;",
+        "Object[]",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_box_int = add_class(
+        &mut m,
+        "Lstd/core/Int;",
+        "Int",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_int_to_int, _) = add_static_func(
+        &mut m,
+        cls_box_int,
+        "toInt",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_box_int))],
+        Ty::Static(StaticTy::I32),
+        &["v"],
+    );
+    let cls_fn0 = add_class(
+        &mut m,
+        "Lstd/core/Function0;",
+        "Function0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_fn1 = add_class(
+        &mut m,
+        "Lstd/core/Function1;",
+        "Function1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_fn2 = add_class(
+        &mut m,
+        "Lstd/core/Function2;",
+        "Function2",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_lam1 = add_class(
+        &mut m,
+        "Lstd/core/Lambda1;",
+        "Lambda1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    m.classes[cls_lam1.index()].interfaces.push(cls_fn1);
+    let (fn_lam1_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam1,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam1))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_lam2 = add_class(
+        &mut m,
+        "Lstd/core/Lambda2;",
+        "Lambda2",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    m.classes[cls_lam2.index()].interfaces.push(cls_fn2);
+    let (fn_lam2_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam2,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam2))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let (fn_obs_any, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "observeAny",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::NATIVE,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Void),
+        &["v"],
+    );
+    let (fn_concat_strs, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "joinPair",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::NATIVE,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Ty::Static(StaticTy::Reference(cls_str)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["a", "b"],
+    );
+
+    let add_zero_cap_ctor = |m: &mut Module, cid: ClassId, super_ctor: FuncId| -> FuncId {
+        let (ctor_fid, cp) = add_static_func(
+            m,
+            cid,
+            "<ctor>",
+            FunctionKind::Constructor,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![Ty::Static(StaticTy::Reference(cid))],
+            Ty::Static(StaticTy::Void),
+            &["this"],
+        );
+        let b = add_block(m, ctor_fid);
+        let _ = push_val(
+            m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: super_ctor,
+                args: Box::new([cp[0]]),
+            },
+        );
+        push_void(m, b, Op::Return { value: None });
+        ctor_fid
+    };
+
+    // 1a. Negative 1: `SYNTHETIC` carrier whose `invokeR0` permutes `(args[1], args[0])`.
+    let cls_perm_rest = add_class(
+        &mut m,
+        "Lpkg/PermutedRestSiblingCarrier;",
+        "PermutedRestSiblingCarrier",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_perm_rest.index()].super_class = Some(cls_lam2);
+    m.classes[cls_perm_rest.index()].interfaces.push(cls_fn0);
+    let ctor_perm = add_zero_cap_ctor(&mut m, cls_perm_rest, fn_lam2_ctor);
+    let (fn_perm_inv2, p2p) = add_static_func(
+        &mut m,
+        cls_perm_rest,
+        "invoke2",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_perm_rest)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "a", "b"],
+    );
+    {
+        let b = add_block(&mut m, fn_perm_inv2);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(p2p[1]),
+            },
+        );
+    }
+    let (_, prp) = {
+        let (fid, params) = add_static_func(
+            &mut m,
+            cls_perm_rest,
+            "invokeR0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::VARARGS,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_perm_rest)),
+                Ty::Static(StaticTy::Reference(cls_obj_arr)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "args"],
+        );
+        let b_entry = add_block(&mut m, fid);
+        let b_empty = add_block(&mut m, fid);
+        let b_chk_one = add_block(&mut m, fid);
+        let b_one = add_block(&mut m, fid);
+        let b_two = add_block(&mut m, fid);
+        add_normal_edge(&mut m, b_entry, b_empty);
+        add_normal_edge(&mut m, b_entry, b_chk_one);
+        add_normal_edge(&mut m, b_chk_one, b_one);
+        add_normal_edge(&mut m, b_chk_one, b_two);
+
+        let len = push_val(
+            &mut m,
+            b_entry,
+            Ty::Static(StaticTy::I32),
+            Op::ArrayLen { arr: params[1] },
+        );
+        let zero = const_i32(&mut m, b_entry, 0);
+        let cmp0 = push_val(
+            &mut m,
+            b_entry,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Le,
+                ty: StaticCmpTy::I32,
+                lhs: len,
+                rhs: zero,
+            },
+        );
+        push_void(
+            &mut m,
+            b_entry,
+            Op::CondBranch {
+                cond: cmp0,
+                true_dest: b_empty,
+                false_dest: b_chk_one,
+            },
+        );
+
+        let u_s = const_undef(&mut m, b_empty);
+        let r_s = push_val(
+            &mut m,
+            b_empty,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_perm_inv2,
+                receiver: params[0],
+                args: Box::new([u_s, u_s]),
+            },
+        );
+        push_void(&mut m, b_empty, Op::Return { value: Some(r_s) });
+
+        let one = const_i32(&mut m, b_chk_one, 1);
+        let cmp1 = push_val(
+            &mut m,
+            b_chk_one,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Le,
+                ty: StaticCmpTy::I32,
+                lhs: len,
+                rhs: one,
+            },
+        );
+        push_void(
+            &mut m,
+            b_chk_one,
+            Op::CondBranch {
+                cond: cmp1,
+                true_dest: b_one,
+                false_dest: b_two,
+            },
+        );
+
+        // `len == 1` branch validly forwards `(args[0], undefined)` so element-order
+        // permutation on `len >= 2` is the sole rejection cause.
+        let idx0_one = const_i32(&mut m, b_one, 0);
+        let e0_one = push_val(
+            &mut m,
+            b_one,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::LoadElem {
+                arr: params[1],
+                idx: idx0_one,
+                elem_ty: StaticElemTy::Ref,
+            },
+        );
+        let u_one = const_undef(&mut m, b_one);
+        let r_one = push_val(
+            &mut m,
+            b_one,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_perm_inv2,
+                receiver: params[0],
+                args: Box::new([e0_one, u_one]),
+            },
+        );
+        push_void(&mut m, b_one, Op::Return { value: Some(r_one) });
+
+        let idx0 = const_i32(&mut m, b_two, 0);
+        let idx1 = const_i32(&mut m, b_two, 1);
+        let e0 = push_val(
+            &mut m,
+            b_two,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::LoadElem {
+                arr: params[1],
+                idx: idx0,
+                elem_ty: StaticElemTy::Ref,
+            },
+        );
+        let e1 = push_val(
+            &mut m,
+            b_two,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::LoadElem {
+                arr: params[1],
+                idx: idx1,
+                elem_ty: StaticElemTy::Ref,
+            },
+        );
+        // Permuted `(e1, e0)` on `len >= 2`!
+        let r_t = push_val(
+            &mut m,
+            b_two,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_perm_inv2,
+                receiver: params[0],
+                args: Box::new([e1, e0]),
+            },
+        );
+        push_void(&mut m, b_two, Op::Return { value: Some(r_t) });
+        (fid, params)
+    };
+    let _ = prp;
+
+    // 1b. Negative 2: `SYNTHETIC` carrier whose `invokeR0` duplicates `(args[0], args[0])`.
+    let cls_dup_rest = add_class(
+        &mut m,
+        "Lpkg/DuplicatedRestSiblingCarrier;",
+        "DuplicatedRestSiblingCarrier",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_dup_rest.index()].super_class = Some(cls_lam2);
+    m.classes[cls_dup_rest.index()].interfaces.push(cls_fn0);
+    let ctor_dup = add_zero_cap_ctor(&mut m, cls_dup_rest, fn_lam2_ctor);
+    let (fn_dup_inv2, d2p) = add_static_func(
+        &mut m,
+        cls_dup_rest,
+        "invoke2",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_dup_rest)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "a", "b"],
+    );
+    {
+        let b = add_block(&mut m, fn_dup_inv2);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(d2p[2]),
+            },
+        );
+    }
+    {
+        let (fid, params) = add_static_func(
+            &mut m,
+            cls_dup_rest,
+            "invokeR0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::VARARGS,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_dup_rest)),
+                Ty::Static(StaticTy::Reference(cls_obj_arr)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "args"],
+        );
+        let b_entry = add_block(&mut m, fid);
+        let b_empty = add_block(&mut m, fid);
+        let b_load = add_block(&mut m, fid);
+        let b_join = add_block(&mut m, fid);
+        add_normal_edge(&mut m, b_entry, b_empty);
+        add_normal_edge(&mut m, b_entry, b_load);
+        add_normal_edge(&mut m, b_empty, b_join);
+        add_normal_edge(&mut m, b_load, b_join);
+
+        let u0 = const_undef(&mut m, b_entry);
+        let len = push_val(
+            &mut m,
+            b_entry,
+            Ty::Static(StaticTy::I32),
+            Op::ArrayLen { arr: params[1] },
+        );
+        let zero = const_i32(&mut m, b_entry, 0);
+        let cmp = push_val(
+            &mut m,
+            b_entry,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Le,
+                ty: StaticCmpTy::I32,
+                lhs: len,
+                rhs: zero,
+            },
+        );
+        push_void(
+            &mut m,
+            b_entry,
+            Op::CondBranch {
+                cond: cmp,
+                true_dest: b_empty,
+                false_dest: b_load,
+            },
+        );
+        push_void(&mut m, b_empty, Op::Branch { dest: b_join });
+        let idx0 = const_i32(&mut m, b_load, 0);
+        let e0 = push_val(
+            &mut m,
+            b_load,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::LoadElem {
+                arr: params[1],
+                idx: idx0,
+                elem_ty: StaticElemTy::Ref,
+            },
+        );
+        push_void(&mut m, b_load, Op::Branch { dest: b_join });
+
+        let phi0 = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::Phi {
+                entries: vec![
+                    PhiInput {
+                        edge: Edge {
+                            from: b_empty,
+                            kind: EdgeKind::Normal,
+                        },
+                        value: u0,
+                    },
+                    PhiInput {
+                        edge: Edge {
+                            from: b_load,
+                            kind: EdgeKind::Normal,
+                        },
+                        value: e0,
+                    },
+                ],
+            },
+        );
+        // Duplicated `(phi0, phi0)`!
+        let r = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_dup_inv2,
+                receiver: params[0],
+                args: Box::new([phi0, phi0]),
+            },
+        );
+        push_void(&mut m, b_join, Op::Return { value: Some(r) });
+    }
+
+    // 1c. Negative 3: `SYNTHETIC` carrier whose `invokeR0` has bogus `if (args.length == 99) return invoke1(undefined)`.
+    let cls_bogus_len = add_class(
+        &mut m,
+        "Lpkg/BogusLengthGuardRestSiblingCarrier;",
+        "BogusLengthGuardRestSiblingCarrier",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_bogus_len.index()].super_class = Some(cls_lam1);
+    m.classes[cls_bogus_len.index()].interfaces.push(cls_fn0);
+    let ctor_bogus_len = add_zero_cap_ctor(&mut m, cls_bogus_len, fn_lam1_ctor);
+    let (fn_bl_inv1, bl1p) = add_static_func(
+        &mut m,
+        cls_bogus_len,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_bogus_len)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "a"],
+    );
+    {
+        let b = add_block(&mut m, fn_bl_inv1);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(bl1p[1]),
+            },
+        );
+    }
+    {
+        let (fid, params) = add_static_func(
+            &mut m,
+            cls_bogus_len,
+            "invokeR0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::VARARGS,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_bogus_len)),
+                Ty::Static(StaticTy::Reference(cls_obj_arr)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "args"],
+        );
+        let b_entry = add_block(&mut m, fid);
+        let b_eq99 = add_block(&mut m, fid);
+        let b_ne99 = add_block(&mut m, fid);
+        let b_le0 = add_block(&mut m, fid);
+        let b_gt0 = add_block(&mut m, fid);
+        add_normal_edge(&mut m, b_entry, b_eq99);
+        add_normal_edge(&mut m, b_entry, b_ne99);
+        add_normal_edge(&mut m, b_ne99, b_le0);
+        add_normal_edge(&mut m, b_ne99, b_gt0);
+
+        let len = push_val(
+            &mut m,
+            b_entry,
+            Ty::Static(StaticTy::I32),
+            Op::ArrayLen { arr: params[1] },
+        );
+        let c99 = const_i32(&mut m, b_entry, 99);
+        let is99 = push_val(
+            &mut m,
+            b_entry,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Eq,
+                ty: StaticCmpTy::I32,
+                lhs: len,
+                rhs: c99,
+            },
+        );
+        push_void(
+            &mut m,
+            b_entry,
+            Op::CondBranch {
+                cond: is99,
+                true_dest: b_eq99,
+                false_dest: b_ne99,
+            },
+        );
+
+        let u99 = const_undef(&mut m, b_eq99);
+        let r99 = push_val(
+            &mut m,
+            b_eq99,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_bl_inv1,
+                receiver: params[0],
+                args: Box::new([u99]),
+            },
+        );
+        push_void(&mut m, b_eq99, Op::Return { value: Some(r99) });
+
+        let c0 = const_i32(&mut m, b_ne99, 0);
+        let le0 = push_val(
+            &mut m,
+            b_ne99,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Le,
+                ty: StaticCmpTy::I32,
+                lhs: len,
+                rhs: c0,
+            },
+        );
+        push_void(
+            &mut m,
+            b_ne99,
+            Op::CondBranch {
+                cond: le0,
+                true_dest: b_le0,
+                false_dest: b_gt0,
+            },
+        );
+
+        let u0 = const_undef(&mut m, b_le0);
+        let r0 = push_val(
+            &mut m,
+            b_le0,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_bl_inv1,
+                receiver: params[0],
+                args: Box::new([u0]),
+            },
+        );
+        push_void(&mut m, b_le0, Op::Return { value: Some(r0) });
+
+        let idx0 = const_i32(&mut m, b_gt0, 0);
+        let e0 = push_val(
+            &mut m,
+            b_gt0,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::LoadElem {
+                arr: params[1],
+                idx: idx0,
+                elem_ty: StaticElemTy::Ref,
+            },
+        );
+        let r1 = push_val(
+            &mut m,
+            b_gt0,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_bl_inv1,
+                receiver: params[0],
+                args: Box::new([e0]),
+            },
+        );
+        push_void(&mut m, b_gt0, Op::Return { value: Some(r1) });
+    }
+
+    // 1d. `B1` + `B2` positive twin: valid 2-arg `ets2panda`-style `invoke2` + `invoke0` + `invoke1` + 2-stage diamond `invokeR0`!
+    let (fn_valid_helper, vhp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "lambda_invoke$valid_two_opt",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::SYNTHETIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Ty::Static(StaticTy::Reference(cls_str)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["first", "second"],
+    );
+    {
+        let b = add_block(&mut m, fn_valid_helper);
+        let joined = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallStatic {
+                callee: fn_concat_strs,
+                args: Box::new([vhp[0], vhp[1]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(joined),
+            },
+        );
+    }
+    let cls_valid_rest = add_class(
+        &mut m,
+        "Lpkg/%%lambda-valid-two-opt;",
+        "%%lambda-valid-two-opt",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_valid_rest.index()].super_class = Some(cls_lam2);
+    m.classes[cls_valid_rest.index()].interfaces.push(cls_fn0);
+    let ctor_valid_rest = add_zero_cap_ctor(&mut m, cls_valid_rest, fn_lam2_ctor);
+    {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_valid_rest,
+            "invoke0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![Ty::Static(StaticTy::Reference(cls_valid_rest))],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this"],
+        );
+        let b = add_block(&mut m, fid);
+        let _ = p;
+        let u = const_undef(&mut m, b);
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallStatic {
+                callee: fn_valid_helper,
+                args: Box::new([u, u]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+    {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_valid_rest,
+            "invoke1",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_valid_rest)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "a"],
+        );
+        let b = add_block(&mut m, fid);
+        // Accumulator guard `CheckCast` on `p[1]` while forwarding `p[1]` directly!
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CheckCast {
+                val: p[1],
+                target: cls_str,
+                non_null: false,
+            },
+        );
+        let u = const_undef(&mut m, b);
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallStatic {
+                callee: fn_valid_helper,
+                args: Box::new([p[1], u]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+    {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_valid_rest,
+            "invoke2",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_valid_rest)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "a", "b"],
+        );
+        let b = add_block(&mut m, fid);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CheckCast {
+                val: p[1],
+                target: cls_str,
+                non_null: false,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CheckCast {
+                val: p[2],
+                target: cls_str,
+                non_null: false,
+            },
+        );
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallStatic {
+                callee: fn_valid_helper,
+                args: Box::new([p[1], p[2]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+    {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_valid_rest,
+            "invokeR0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::VARARGS,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_valid_rest)),
+                Ty::Static(StaticTy::Reference(cls_obj_arr)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "args"],
+        );
+        let b0 = add_block(&mut m, fid);
+        let b_u0 = add_block(&mut m, fid);
+        let b_l0 = add_block(&mut m, fid);
+        let b_j1 = add_block(&mut m, fid);
+        let b_l1 = add_block(&mut m, fid);
+        let b_j2 = add_block(&mut m, fid);
+        add_normal_edge(&mut m, b0, b_u0);
+        add_normal_edge(&mut m, b0, b_l0);
+        add_normal_edge(&mut m, b_u0, b_j1);
+        add_normal_edge(&mut m, b_l0, b_j1);
+        add_normal_edge(&mut m, b_j1, b_j2);
+        add_normal_edge(&mut m, b_j1, b_l1);
+        add_normal_edge(&mut m, b_l1, b_j2);
+
+        let u_const = const_undef(&mut m, b0);
+        let len = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::I32),
+            Op::ArrayLen { arr: p[1] },
+        );
+        let zero = const_i32(&mut m, b0, 0);
+        let c0 = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Le,
+                ty: StaticCmpTy::I32,
+                lhs: len,
+                rhs: zero,
+            },
+        );
+        push_void(
+            &mut m,
+            b0,
+            Op::CondBranch {
+                cond: c0,
+                true_dest: b_u0,
+                false_dest: b_l0,
+            },
+        );
+        push_void(&mut m, b_u0, Op::Branch { dest: b_j1 });
+
+        let idx0 = const_i32(&mut m, b_l0, 0);
+        let e0 = push_val(
+            &mut m,
+            b_l0,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::LoadElem {
+                arr: p[1],
+                idx: idx0,
+                elem_ty: StaticElemTy::Ref,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b_l0,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CheckCast {
+                val: e0,
+                target: cls_str,
+                non_null: false,
+            },
+        );
+        push_void(&mut m, b_l0, Op::Branch { dest: b_j1 });
+
+        let arg0 = push_val(
+            &mut m,
+            b_j1,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::Phi {
+                entries: vec![
+                    PhiInput {
+                        edge: Edge {
+                            from: b_u0,
+                            kind: EdgeKind::Normal,
+                        },
+                        value: u_const,
+                    },
+                    PhiInput {
+                        edge: Edge {
+                            from: b_l0,
+                            kind: EdgeKind::Normal,
+                        },
+                        value: e0,
+                    },
+                ],
+            },
+        );
+        let one = const_i32(&mut m, b_j1, 1);
+        let c1 = push_val(
+            &mut m,
+            b_j1,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Le,
+                ty: StaticCmpTy::I32,
+                lhs: len,
+                rhs: one,
+            },
+        );
+        push_void(
+            &mut m,
+            b_j1,
+            Op::CondBranch {
+                cond: c1,
+                true_dest: b_j2,
+                false_dest: b_l1,
+            },
+        );
+
+        let idx1 = const_i32(&mut m, b_l1, 1);
+        let e1 = push_val(
+            &mut m,
+            b_l1,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::LoadElem {
+                arr: p[1],
+                idx: idx1,
+                elem_ty: StaticElemTy::Ref,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b_l1,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CheckCast {
+                val: e1,
+                target: cls_str,
+                non_null: false,
+            },
+        );
+        push_void(&mut m, b_l1, Op::Branch { dest: b_j2 });
+
+        let arg1 = push_val(
+            &mut m,
+            b_j2,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::Phi {
+                entries: vec![
+                    PhiInput {
+                        edge: Edge {
+                            from: b_j1,
+                            kind: EdgeKind::Normal,
+                        },
+                        value: u_const,
+                    },
+                    PhiInput {
+                        edge: Edge {
+                            from: b_l1,
+                            kind: EdgeKind::Normal,
+                        },
+                        value: e1,
+                    },
+                ],
+            },
+        );
+        let r = push_val(
+            &mut m,
+            b_j2,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallStatic {
+                callee: fn_valid_helper,
+                args: Box::new([arg0, arg1]),
+            },
+        );
+        push_void(&mut m, b_j2, Op::Return { value: Some(r) });
+    }
+
+    // 2a. Negative 1: `SYNTHETIC` carrier whose discarded `invoke1` executes a mismatched narrowing `CheckCast`.
+    let cls_bad_cast_sib = add_class(
+        &mut m,
+        "Lpkg/MismatchedCastSiblingCarrier;",
+        "MismatchedCastSiblingCarrier",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_bad_cast_sib.index()].super_class = Some(cls_lam2);
+    m.classes[cls_bad_cast_sib.index()].interfaces.push(cls_fn1);
+    let ctor_bad_cast_sib = add_zero_cap_ctor(&mut m, cls_bad_cast_sib, fn_lam2_ctor);
+    let (fn_bc_inv2, bc2p) = add_static_func(
+        &mut m,
+        cls_bad_cast_sib,
+        "invoke2",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_bad_cast_sib)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "a", "b"],
+    );
+    {
+        let b = add_block(&mut m, fn_bc_inv2);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(bc2p[1]),
+            },
+        );
+    }
+    {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_bad_cast_sib,
+            "invoke1",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_bad_cast_sib)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "a"],
+        );
+        let b = add_block(&mut m, fid);
+        // Throwing `CheckCast(String, non_null=true)` NOT present on `invoke2`!
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CheckCast {
+                val: p[1],
+                target: cls_str,
+                non_null: true,
+            },
+        );
+        let u = const_undef(&mut m, b);
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_bc_inv2,
+                receiver: p[0],
+                args: Box::new([p[1], u]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+
+    // 2b. Negative 2: `SYNTHETIC` carrier whose discarded `invoke1` executes a dead primitive unbox.
+    let cls_dead_unbox_sib = add_class(
+        &mut m,
+        "Lpkg/DeadUnboxSiblingCarrier;",
+        "DeadUnboxSiblingCarrier",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_dead_unbox_sib.index()].super_class = Some(cls_lam2);
+    m.classes[cls_dead_unbox_sib.index()]
+        .interfaces
+        .push(cls_fn1);
+    let ctor_dead_unbox_sib = add_zero_cap_ctor(&mut m, cls_dead_unbox_sib, fn_lam2_ctor);
+    let (fn_du_inv2, du2p) = add_static_func(
+        &mut m,
+        cls_dead_unbox_sib,
+        "invoke2",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_dead_unbox_sib)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "a", "b"],
+    );
+    {
+        let b = add_block(&mut m, fn_du_inv2);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(du2p[1]),
+            },
+        );
+    }
+    {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_dead_unbox_sib,
+            "invoke1",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_dead_unbox_sib)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "a"],
+        );
+        let b = add_block(&mut m, fid);
+        // Dead unbox `Int.toInt(a)` whose `i32` result is ignored while `a` is forwarded!
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_int_to_int,
+                args: Box::new([p[1]]),
+            },
+        );
+        let u = const_undef(&mut m, b);
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_du_inv2,
+                receiver: p[0],
+                args: Box::new([p[1], u]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+
+    let (fn_driver, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "driveRestAndCastBridges",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        Vec::new(),
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_driver);
+        for (cid, ctor_fid) in [
+            (cls_perm_rest, ctor_perm),
+            (cls_dup_rest, ctor_dup),
+            (cls_bogus_len, ctor_bogus_len),
+            (cls_valid_rest, ctor_valid_rest),
+            (cls_bad_cast_sib, ctor_bad_cast_sib),
+            (cls_dead_unbox_sib, ctor_dead_unbox_sib),
+        ] {
+            let inst = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(cid)),
+                Op::NewObject { class: cid },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: ctor_fid,
+                    args: Box::new([inst]),
+                },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: fn_obs_any,
+                    args: Box::new([inst]),
+                },
+            );
+        }
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+
+    for bad_cls in [
+        "PermutedRestSiblingCarrier",
+        "DuplicatedRestSiblingCarrier",
+        "BogusLengthGuardRestSiblingCarrier",
+        "MismatchedCastSiblingCarrier",
+        "DeadUnboxSiblingCarrier",
+    ] {
+        assert!(
+            dec.text.contains(&format!("export final class {bad_cls}")),
+            "{bad_cls} must be rejected as a nominal class:\n{}",
+            dec.text
+        );
+    }
+    assert!(
+        !dec.text.contains("lambda_valid_two_opt")
+            && !dec.text.contains("lambda_invoke$valid_two_opt")
+            && dec
+                .text
+                .contains("(first?: string, second?: string): string =>"),
+        "valid 2-stage length-guarded invokeR0 + accumulator CheckCast twin must fold cleanly to optional arrow:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn multi_use_this_aliases_mov_float32_captures_mixed_async_null_undef_rest_field_refinement_and_forensic_global_order()
+ {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_int_arr = add_class(
+        &mut m,
+        "[I",
+        "int[]",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_prom = add_class(
+        &mut m,
+        "Lstd/core/Promise;",
+        "Promise",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_box_int = add_class(
+        &mut m,
+        "Lstd/core/Int;",
+        "Int",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_int_box_ctor, _) = add_static_func(
+        &mut m,
+        cls_box_int,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "v"],
+    );
+    let cls_fn0 = add_class(
+        &mut m,
+        "Lstd/core/Function0;",
+        "Function0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_fn1 = add_class(
+        &mut m,
+        "Lstd/core/Function1;",
+        "Function1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_fn_r0 = add_class(
+        &mut m,
+        "Lstd/core/FunctionR0;",
+        "FunctionR0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_lam_obj = add_class(
+        &mut m,
+        "Lstd/core/LambdaObject;",
+        "LambdaObject",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_lam0 = add_class(
+        &mut m,
+        "Lstd/core/Lambda0;",
+        "Lambda0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    m.classes[cls_lam0.index()].super_class = Some(cls_lam_obj);
+    m.classes[cls_lam0.index()].interfaces.push(cls_fn0);
+    let (fn_lam0_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam0,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam0))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_lam1 = add_class(
+        &mut m,
+        "Lstd/core/Lambda1;",
+        "Lambda1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    m.classes[cls_lam1.index()].super_class = Some(cls_lam_obj);
+    m.classes[cls_lam1.index()].interfaces.push(cls_fn1);
+    let (fn_lam1_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam1,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam1))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_lam_r0 = add_class(
+        &mut m,
+        "Lstd/core/LambdaR0;",
+        "LambdaR0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    m.classes[cls_lam_r0.index()].super_class = Some(cls_lam_obj);
+    m.classes[cls_lam_r0.index()].interfaces.push(cls_fn_r0);
+    let (fn_lam_r0_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam_r0,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam_r0))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let (fn_compute_first, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "computeFirst",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::NATIVE,
+        Vec::new(),
+        Ty::Static(StaticTy::I32),
+        &[],
+    );
+    let (fn_compute_second, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "computeSecond",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::NATIVE,
+        Vec::new(),
+        Ty::Static(StaticTy::I32),
+        &[],
+    );
+    let (fn_use_f32, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "observeIntAndFloat",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::NATIVE,
+        vec![Ty::Static(StaticTy::I32), Ty::Static(StaticTy::F32)],
+        Ty::Static(StaticTy::Void),
+        &["n", "f"],
+    );
+    let (fn_obs_cb, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "observeCallback",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::NATIVE,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Void),
+        &["cb"],
+    );
+
+    // 1. Declared global fields `[secondDecl, firstDecl]`, `<cctor>` executes
+    //    `firstDecl = computeFirst(); secondDecl = computeSecond();`!
+    let fld_second_decl = add_field(
+        &mut m,
+        cls_glob,
+        "secondDecl",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+    let fld_first_decl = add_field(
+        &mut m,
+        cls_glob,
+        "firstDecl",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+    // 2. Static field `mixedRestOrArrCb` receiving BOTH an unflagged delegated rest
+    //    helper `(...xs: FixedArray<int>) => int` AND an ordinary single-array helper `(xs: FixedArray<int>) => int`.
+    let fld_mixed_cb = add_field(
+        &mut m,
+        cls_glob,
+        "mixedRestOrArrCb",
+        Ty::Static(StaticTy::Reference(cls_lam_obj)),
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        None,
+    );
+
+    let (fn_rest_int_helper, rip) = add_static_func(
+        &mut m,
+        cls_glob,
+        "lambda_invoke$unflagged_rest_ints",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::SYNTHETIC,
+        vec![Ty::Static(StaticTy::Reference(cls_int_arr))],
+        Ty::Static(StaticTy::I32),
+        &["xs"],
+    );
+    {
+        let b = add_block(&mut m, fn_rest_int_helper);
+        let len = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::ArrayLen { arr: rip[0] },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(len) });
+    }
+    let cls_rest_ints_lam = add_class(
+        &mut m,
+        "Lpkg/%%lambda-rest-ints;",
+        "%%lambda-rest-ints",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_rest_ints_lam.index()].super_class = Some(cls_lam_r0);
+    let (ctor_rest_ints, crip) = add_static_func(
+        &mut m,
+        cls_rest_ints_lam,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_rest_ints_lam))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, ctor_rest_ints);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam_r0_ctor,
+                args: Box::new([crip[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_rest_ints_lam,
+            "invokeR0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::VARARGS,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_rest_ints_lam)),
+                Ty::Static(StaticTy::Reference(cls_int_arr)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "args"],
+        );
+        let b = add_block(&mut m, fid);
+        let n = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_rest_int_helper,
+                args: Box::new([p[1]]),
+            },
+        );
+        let bx = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::NewObject { class: cls_box_int },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_int_box_ctor,
+                args: Box::new([bx, n]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(bx) });
+    }
+
+    let (fn_arr_int_helper, aip) = add_static_func(
+        &mut m,
+        cls_glob,
+        "lambda_invoke$single_arr_ints",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::SYNTHETIC,
+        vec![Ty::Static(StaticTy::Reference(cls_int_arr))],
+        Ty::Static(StaticTy::I32),
+        &["xs"],
+    );
+    {
+        let b = add_block(&mut m, fn_arr_int_helper);
+        let len = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::ArrayLen { arr: aip[0] },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(len) });
+    }
+    let cls_arr_ints_lam = add_class(
+        &mut m,
+        "Lpkg/%%lambda-single-arr-ints;",
+        "%%lambda-single-arr-ints",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_arr_ints_lam.index()].super_class = Some(cls_lam1);
+    let (ctor_arr_ints, caip) = add_static_func(
+        &mut m,
+        cls_arr_ints_lam,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_arr_ints_lam))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, ctor_arr_ints);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam1_ctor,
+                args: Box::new([caip[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_arr_ints_lam,
+            "invoke1",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_arr_ints_lam)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "xs"],
+        );
+        let b = add_block(&mut m, fid);
+        let casted = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_int_arr)),
+            Op::CheckCast {
+                val: p[1],
+                target: cls_int_arr,
+                non_null: false,
+            },
+        );
+        let n = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_arr_int_helper,
+                args: Box::new([casted]),
+            },
+        );
+        let bx = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::NewObject { class: cls_box_int },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_int_box_ctor,
+                args: Box::new([bx, n]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(bx) });
+    }
+
+    let (fn_cctor, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "<cctor>",
+        FunctionKind::Function,
+        FuncRole::ClassStaticInit,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        Vec::new(),
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_cctor);
+        let v_first = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_compute_first,
+                args: Box::new([]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_first_decl,
+                val: v_first,
+            },
+        );
+        let v_second = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_compute_second,
+                args: Box::new([]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_second_decl,
+                val: v_second,
+            },
+        );
+        let rl = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_rest_ints_lam)),
+            Op::NewObject {
+                class: cls_rest_ints_lam,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_rest_ints,
+                args: Box::new([rl]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_mixed_cb,
+                val: rl,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // 3. `ThisFields` carrier capturing `(capInt: i32, capFloat: f32)` whose
+    //    `invoke0` uses a multi-use cross-block `a = Mov(this)` feeding BOTH field loads,
+    //    instantiated with `Mov(outerParam)` and negative finite `Float32` `-1.5f`!
+    let cls_this_alias_lam = add_class(
+        &mut m,
+        "Lpkg/%%lambda-multi-use-this-alias;",
+        "%%lambda-multi-use-this-alias",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_this_alias_lam.index()].super_class = Some(cls_lam0);
+    let fld_cap_i = add_field(
+        &mut m,
+        cls_this_alias_lam,
+        "capInt",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let fld_cap_f = add_field(
+        &mut m,
+        cls_this_alias_lam,
+        "capFloat",
+        Ty::Static(StaticTy::F32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (ctor_this_alias, ctap) = add_static_func(
+        &mut m,
+        cls_this_alias_lam,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_this_alias_lam)),
+            Ty::Static(StaticTy::I32),
+            Ty::Static(StaticTy::F32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "ci", "cf"],
+    );
+    {
+        let b = add_block(&mut m, ctor_this_alias);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([ctap[0]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: ctap[0],
+                class: cls_this_alias_lam,
+                field: fld_cap_i,
+                val: ctap[1],
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: ctap[0],
+                class: cls_this_alias_lam,
+                field: fld_cap_f,
+                val: ctap[2],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_this_alias_lam,
+            "invoke0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![Ty::Static(StaticTy::Reference(cls_this_alias_lam))],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this"],
+        );
+        let b0 = add_block(&mut m, fid);
+        let b1 = add_block(&mut m, fid);
+        add_normal_edge(&mut m, b0, b1);
+
+        // Multi-use cross-block `self_mov = Mov(this)` defined in `b0` and read twice in `b1`!
+        let self_mov = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Reference(cls_this_alias_lam)),
+            Op::Mov { src: p[0] },
+        );
+        push_void(&mut m, b0, Op::Branch { dest: b1 });
+
+        let vi = push_val(
+            &mut m,
+            b1,
+            Ty::Static(StaticTy::I32),
+            Op::LoadField {
+                obj: self_mov,
+                class: cls_this_alias_lam,
+                field: fld_cap_i,
+            },
+        );
+        let vf = push_val(
+            &mut m,
+            b1,
+            Ty::Static(StaticTy::F32),
+            Op::LoadField {
+                obj: self_mov,
+                class: cls_this_alias_lam,
+                field: fld_cap_f,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b1,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_use_f32,
+                args: Box::new([vi, vf]),
+            },
+        );
+        let u = const_undef(&mut m, b1);
+        push_void(&mut m, b1, Op::Return { value: Some(u) });
+    }
+
+    // 4. Mixed async `Op::EtsNullValue` (`return null;`) and pooled `undefined` return
+    //    on BOTH a `0.1.0.7` `%%async-*` function AND an `EtsAsyncKind::Resolve` async function!
+    let _ = add_static_func(
+        &mut m,
+        cls_glob,
+        "fetchNullOrUndef",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::NATIVE,
+        vec![Ty::Static(StaticTy::U1)],
+        Ty::Static(StaticTy::Reference(cls_prom)),
+        &["pickNull"],
+    );
+    let (fn_async_0107, ap) = add_static_func(
+        &mut m,
+        cls_glob,
+        "%%async-fetchNullOrUndef",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::U1)],
+        Ty::Static(StaticTy::Reference(cls_prom)),
+        &["pickNull"],
+    );
+    {
+        let b_entry = add_block(&mut m, fn_async_0107);
+        let b_null = add_block(&mut m, fn_async_0107);
+        let b_undef = add_block(&mut m, fn_async_0107);
+        add_normal_edge(&mut m, b_entry, b_null);
+        add_normal_edge(&mut m, b_entry, b_undef);
+
+        push_void(
+            &mut m,
+            b_entry,
+            Op::CondBranch {
+                cond: ap[0],
+                true_dest: b_null,
+                false_dest: b_undef,
+            },
+        );
+        let nv = push_val(&mut m, b_null, Ty::Any, Op::EtsNullValue);
+        push_void(&mut m, b_null, Op::Return { value: Some(nv) });
+
+        let uv = const_undef(&mut m, b_undef);
+        push_void(&mut m, b_undef, Op::Return { value: Some(uv) });
+    }
+
+    let (fn_async_resolve, arp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "resolveNullOrUndef",
+        FunctionKind::Async,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::U1)],
+        Ty::Static(StaticTy::Reference(cls_prom)),
+        &["pickNull"],
+    );
+    {
+        let b_entry = add_block(&mut m, fn_async_resolve);
+        let b_null = add_block(&mut m, fn_async_resolve);
+        let b_undef = add_block(&mut m, fn_async_resolve);
+        add_normal_edge(&mut m, b_entry, b_null);
+        add_normal_edge(&mut m, b_entry, b_undef);
+
+        push_void(
+            &mut m,
+            b_entry,
+            Op::CondBranch {
+                cond: arp[0],
+                true_dest: b_null,
+                false_dest: b_undef,
+            },
+        );
+        let nv = push_val(&mut m, b_null, Ty::Any, Op::EtsNullValue);
+        let r_null = push_val(
+            &mut m,
+            b_null,
+            Ty::Static(StaticTy::Reference(cls_prom)),
+            Op::EtsAsyncOp {
+                kind: EtsAsyncKind::Resolve,
+                arg: Some(nv),
+            },
+        );
+        push_void(
+            &mut m,
+            b_null,
+            Op::Return {
+                value: Some(r_null),
+            },
+        );
+
+        let uv = const_undef(&mut m, b_undef);
+        let r_undef = push_val(
+            &mut m,
+            b_undef,
+            Ty::Static(StaticTy::Reference(cls_prom)),
+            Op::EtsAsyncOp {
+                kind: EtsAsyncKind::Resolve,
+                arg: Some(uv),
+            },
+        );
+        push_void(
+            &mut m,
+            b_undef,
+            Op::Return {
+                value: Some(r_undef),
+            },
+        );
+    }
+
+    let (fn_driver, dp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "exerciseCapturesAndCallbacks",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::Void),
+        &["outerParam"],
+    );
+    {
+        let b = add_block(&mut m, fn_driver);
+        // `Mov(outerParam)` (single-use) AND `-1.5f` (`Const::Float32`) passed to `<ctor>`!
+        let mov_param = push_val(&mut m, b, Ty::Static(StaticTy::I32), Op::Mov { src: dp[0] });
+        let neg_f32_cid = m.consts.intern(Const::Float32((-1.5_f32).to_bits()));
+        let neg_f32 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F32),
+            Op::LoadConst(neg_f32_cid),
+        );
+        let lam = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_this_alias_lam)),
+            Op::NewObject {
+                class: cls_this_alias_lam,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_this_alias,
+                args: Box::new([lam, mov_param, neg_f32]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_obs_cb,
+                args: Box::new([lam]),
+            },
+        );
+
+        // Store second carrier (`cls_arr_ints_lam`, `(xs: FixedArray<int>) => int`) into `mixedRestOrArrCb`!
+        let al = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_arr_ints_lam)),
+            Op::NewObject {
+                class: cls_arr_ints_lam,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_arr_ints,
+                args: Box::new([al]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_mixed_cb,
+                val: al,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    assert_verified(&m);
+
+    let dec_default = decompile_module(&m, &EmitOptions::default());
+    assert!(
+        dec_default.stats.fallback_comments.is_empty(),
+        "{}",
+        dec_default.text
+    );
+
+    // `cls_this_alias_lam` folds cleanly to inline arrow `observeIntAndFloat(outerParam, -1.5f)`
+    // with ZERO `= this` temporary and ZERO nominal carrier class!
+    let driver_slice = dec_default
+        .text
+        .split("export function exerciseCapturesAndCallbacks(")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .expect("exerciseCapturesAndCallbacks must be emitted");
+    assert!(
+        !dec_default.text.contains("multi_use_this_alias")
+            && !driver_slice.contains("= this")
+            && driver_slice.contains("observeIntAndFloat(outerParam, -1.5f)"),
+        "multi-use Mov(this) + Mov(outerParam) + -1.5f capture must fold cleanly:\n{}",
+        dec_default.text
+    );
+
+    // Both `fetchNullOrUndef` (`0.1.0.7` `%%async-*`) and `resolveNullOrUndef` (`EtsAsyncKind::Resolve`)
+    // emit `: Promise<null | undefined>` and preserve BOTH `return null;` and `return undefined;`!
+    for async_name in ["fetchNullOrUndef", "resolveNullOrUndef"] {
+        let header = format!(
+            "export async function {async_name}(pickNull: boolean): Promise<null | undefined>"
+        );
+        let aslice = dec_default
+            .text
+            .split(&header)
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .unwrap_or_else(|| panic!("missing `{header}` in:\n{}", dec_default.text));
+        assert!(
+            aslice.contains("return null;") && aslice.contains("return undefined;"),
+            "{async_name} must preserve both `return null;` and `return undefined;`:\n{aslice}"
+        );
+    }
+
+    // `mixedRestOrArrCb` receives both `(...xs: FixedArray<int>) => int` and `(xs: FixedArray<int>) => int`,
+    // so it must NOT collapse to a single uniform arrow type (`export let mixedRestOrArrCb: (...p0: FixedArray<int>) => int` or `(p0: FixedArray<int>) => int`)!
+    assert!(
+        !dec_default
+            .text
+            .contains("export let mixedRestOrArrCb: (p0: FixedArray<int>) =>")
+            && !dec_default
+                .text
+                .contains("export let mixedRestOrArrCb: (...p0: FixedArray<int>) =>"),
+        "rest vs single-array lambda carriers must not collapse into a uniform refined static field arrow type:\n{}",
+        dec_default.text
+    );
+    assert!(
+        !dec_default
+            .text
+            .contains("lambda_invoke$unflagged_rest_ints")
+            && !dec_default.text.contains("lambda_invoke$single_arr_ints")
+            && dec_default.text.contains("(...xs: FixedArray<int>)")
+            && dec_default.text.contains("(xs: FixedArray<int>)"),
+        "both rest and single-array helpers must fold to inline arrows with distinct signatures:\n{}",
+        dec_default.text
+    );
+
+    // Default mode reorders globals to preserve `computeFirst()` before `computeSecond()`:
+    let pos_first_def = dec_default
+        .text
+        .find("computeFirst()")
+        .expect("computeFirst in default mode");
+    let pos_second_def = dec_default
+        .text
+        .find("computeSecond()")
+        .expect("computeSecond in default mode");
+    assert!(
+        pos_first_def < pos_second_def,
+        "default mode must execute computeFirst() before computeSecond():\n{}",
+        dec_default.text
+    );
+
+    // Forensic mode keeps declared field order `[secondDecl, firstDecl]`, hoisting `firstDecl = computeFirst()`
+    // while keeping out-of-rank `secondDecl = computeSecond()` inside `<cctor>` so `computeFirst()` STILL executes before `computeSecond()`!
+    let dec_forensic = decompile_module(&m, &EmitOptions::default().with_forensic(true));
+    assert!(
+        dec_forensic.stats.fallback_comments.is_empty(),
+        "{}",
+        dec_forensic.text
+    );
+    let pos_decl_second = dec_forensic
+        .text
+        .find("export let secondDecl: int;")
+        .unwrap_or_else(|| {
+            panic!(
+                "forensic mode must leave out-of-rank `secondDecl` unhoisted:\n{}",
+                dec_forensic.text
+            )
+        });
+    let pos_decl_first = dec_forensic
+        .text
+        .find("export let firstDecl: int = computeFirst();")
+        .unwrap_or_else(|| {
+            panic!(
+                "forensic mode must hoist in-order `firstDecl = computeFirst()`:\n{}",
+                dec_forensic.text
+            )
+        });
+    let pos_cctor_second = dec_forensic
+        .text
+        .find("secondDecl = computeSecond();")
+        .unwrap_or_else(|| {
+            panic!(
+                "forensic mode must retain `secondDecl = computeSecond();` inside `<cctor>`:\n{}",
+                dec_forensic.text
+            )
+        });
+    assert!(
+        pos_decl_second < pos_decl_first && pos_decl_first < pos_cctor_second,
+        "forensic mode must preserve declaration order AND execute computeFirst() before computeSecond():\n{}",
+        dec_forensic.text
+    );
+}
+
+#[test]
+fn bridge_try_regions_partial_branch_rest_casts_unbox_guards_rejected_carrier_dispatch_and_shared_helper_mismatch()
+ {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_obj_arr = add_class(
+        &mut m,
+        "[Lstd/core/Object;",
+        "Object[]",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_box_int = add_class(
+        &mut m,
+        "Lstd/core/Int;",
+        "Int",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_int_box_ctor, _) = add_static_func(
+        &mut m,
+        cls_box_int,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "v"],
+    );
+    let (fn_int_unbox_virt, _) = add_static_func(
+        &mut m,
+        cls_box_int,
+        "toInt",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_box_int))],
+        Ty::Static(StaticTy::I32),
+        &["this"],
+    );
+    let cls_fn0 = add_class(
+        &mut m,
+        "Lstd/core/Function0;",
+        "Function0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_fn1 = add_class(
+        &mut m,
+        "Lstd/core/Function1;",
+        "Function1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_fn_r0 = add_class(
+        &mut m,
+        "Lstd/core/FunctionR0;",
+        "FunctionR0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_lam_obj = add_class(
+        &mut m,
+        "Lstd/core/LambdaObject;",
+        "LambdaObject",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_lam0 = add_class(
+        &mut m,
+        "Lstd/core/Lambda0;",
+        "Lambda0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    m.classes[cls_lam0.index()].super_class = Some(cls_lam_obj);
+    m.classes[cls_lam0.index()].interfaces.push(cls_fn0);
+    let (fn_lam0_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam0,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam0))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_lam1 = add_class(
+        &mut m,
+        "Lstd/core/Lambda1;",
+        "Lambda1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    m.classes[cls_lam1.index()].super_class = Some(cls_lam_obj);
+    m.classes[cls_lam1.index()].interfaces.push(cls_fn1);
+    let (fn_lam1_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam1,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam1))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_lam2 = add_class(
+        &mut m,
+        "Lstd/core/Lambda2;",
+        "Lambda2",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    m.classes[cls_lam2.index()].super_class = Some(cls_lam_obj);
+    let (fn_lam2_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam2,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam2))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let (fn_coin, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "coinFlip",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::NATIVE,
+        Vec::new(),
+        Ty::Static(StaticTy::U1),
+        &[],
+    );
+
+    let add_zero_cap_ctor = |m: &mut Module, cid: ClassId, super_ctor: FuncId| -> FuncId {
+        let (ctor_fid, params) = add_static_func(
+            m,
+            cid,
+            "<ctor>",
+            FunctionKind::Constructor,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![Ty::Static(StaticTy::Reference(cid))],
+            Ty::Static(StaticTy::Void),
+            &["this"],
+        );
+        let b = add_block(m, ctor_fid);
+        let _ = push_val(
+            m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: super_ctor,
+                args: Box::new([params[0]]),
+            },
+        );
+        push_void(m, b, Op::Return { value: None });
+        ctor_fid
+    };
+
+    // 1. Discarded `invoke1` bridge containing a `TryRegion` (`try` around
+    //    forwarding `invoke2` with a `catch` handler swallowing exceptions) MUST be rejected
+    //    as nominal `class CatchingBridgeSiblingCarrier` and preserve named method dispatch!
+    let cls_try_sib = add_class(
+        &mut m,
+        "Lpkg/CatchingBridgeSiblingCarrier;",
+        "CatchingBridgeSiblingCarrier",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_try_sib.index()].super_class = Some(cls_lam2);
+    m.classes[cls_try_sib.index()].interfaces.push(cls_fn1);
+    let ctor_try_sib = add_zero_cap_ctor(&mut m, cls_try_sib, fn_lam2_ctor);
+    let (fn_try_inv2, ti2p) = add_static_func(
+        &mut m,
+        cls_try_sib,
+        "invoke2",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_try_sib)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "a", "b"],
+    );
+    {
+        let b = add_block(&mut m, fn_try_inv2);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(ti2p[1]),
+            },
+        );
+    }
+    let fn_try_inv1 = {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_try_sib,
+            "invoke1",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_try_sib)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "a"],
+        );
+        // Single-block (`blocks.len() == 1`) sibling bridge with non-empty `try_regions`,
+        // isolating `!fd.try_regions.is_empty()` rejection independent of `blocks.len() != 1`.
+        let b_try = add_block(&mut m, fid);
+
+        let u = const_undef(&mut m, b_try);
+        let r = push_val(
+            &mut m,
+            b_try,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_try_inv2,
+                receiver: p[0],
+                args: Box::new([p[1], u]),
+            },
+        );
+        push_void(&mut m, b_try, Op::Return { value: Some(r) });
+
+        m.func_mut(fid).unwrap().try_regions.push(TryRegion {
+            protected: vec![b_try],
+            catches: Vec::new(),
+        });
+        assert_eq!(m.func(fid).unwrap().blocks.len(), 1);
+        fid
+    };
+
+    // 2. `HalfGuardedRestBranchCarrier` loads `e0 = args[0]` once, casts `e0`
+    //    to `String` on ONLY one branch, joins without a `Phi`, and forwards `e0` to a
+    //    `String`-requiring helper — must be rejected and preserve `hg.invokeR0(...arr)`!
+    let (fn_str_opt_helper, shp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "lambda_invoke$half_guarded_str",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::SYNTHETIC,
+        vec![Ty::Static(StaticTy::Reference(cls_str))],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["s"],
+    );
+    {
+        let b = add_block(&mut m, fn_str_opt_helper);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(shp[0]),
+            },
+        );
+    }
+    let cls_half_guard = add_class(
+        &mut m,
+        "Lpkg/HalfGuardedRestBranchCarrier;",
+        "HalfGuardedRestBranchCarrier",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_half_guard.index()].super_class = Some(cls_lam1);
+    m.classes[cls_half_guard.index()].interfaces.push(cls_fn_r0);
+    let ctor_half_guard = add_zero_cap_ctor(&mut m, cls_half_guard, fn_lam1_ctor);
+    {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_half_guard,
+            "invoke1",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_half_guard)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "a"],
+        );
+        let b = add_block(&mut m, fid);
+        let cs = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CheckCast {
+                val: p[1],
+                target: cls_str,
+                non_null: false,
+            },
+        );
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallStatic {
+                callee: fn_str_opt_helper,
+                args: Box::new([cs]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+    let fn_half_guard_inv_r0 = {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_half_guard,
+            "invokeR0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::VARARGS,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_half_guard)),
+                Ty::Static(StaticTy::Reference(cls_obj_arr)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "args"],
+        );
+        let b_entry = add_block(&mut m, fid);
+        let b_empty = add_block(&mut m, fid);
+        let b_nonempty = add_block(&mut m, fid);
+        let b_cast = add_block(&mut m, fid);
+        let b_nocast = add_block(&mut m, fid);
+        let b_join = add_block(&mut m, fid);
+        add_normal_edge(&mut m, b_entry, b_empty);
+        add_normal_edge(&mut m, b_entry, b_nonempty);
+        add_normal_edge(&mut m, b_nonempty, b_cast);
+        add_normal_edge(&mut m, b_nonempty, b_nocast);
+        add_normal_edge(&mut m, b_cast, b_join);
+        add_normal_edge(&mut m, b_nocast, b_join);
+
+        let len = push_val(
+            &mut m,
+            b_entry,
+            Ty::Static(StaticTy::I32),
+            Op::ArrayLen { arr: p[1] },
+        );
+        let zero = const_i32(&mut m, b_entry, 0);
+        let cmp0 = push_val(
+            &mut m,
+            b_entry,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Le,
+                ty: StaticCmpTy::I32,
+                lhs: len,
+                rhs: zero,
+            },
+        );
+        push_void(
+            &mut m,
+            b_entry,
+            Op::CondBranch {
+                cond: cmp0,
+                true_dest: b_empty,
+                false_dest: b_nonempty,
+            },
+        );
+
+        let u_e = const_undef(&mut m, b_empty);
+        let r_e = push_val(
+            &mut m,
+            b_empty,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallStatic {
+                callee: fn_str_opt_helper,
+                args: Box::new([u_e]),
+            },
+        );
+        push_void(&mut m, b_empty, Op::Return { value: Some(r_e) });
+
+        let idx0 = const_i32(&mut m, b_nonempty, 0);
+        let e0 = push_val(
+            &mut m,
+            b_nonempty,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::LoadElem {
+                arr: p[1],
+                idx: idx0,
+                elem_ty: StaticElemTy::Ref,
+            },
+        );
+        // Note: use a length check `len <= 1` (`b_cast` vs `b_nocast`) so the bridge stays pure
+        // without external calls, casting `e0` ONLY when `len <= 1` and skipping the cast when `len >= 2`!
+        let one = const_i32(&mut m, b_nonempty, 1);
+        let cmp1 = push_val(
+            &mut m,
+            b_nonempty,
+            Ty::Static(StaticTy::U1),
+            Op::StaticCompare {
+                op: StaticCmpOp::Le,
+                ty: StaticCmpTy::I32,
+                lhs: len,
+                rhs: one,
+            },
+        );
+        push_void(
+            &mut m,
+            b_nonempty,
+            Op::CondBranch {
+                cond: cmp1,
+                true_dest: b_cast,
+                false_dest: b_nocast,
+            },
+        );
+
+        let _ = push_val(
+            &mut m,
+            b_cast,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CheckCast {
+                val: e0,
+                target: cls_str,
+                non_null: false,
+            },
+        );
+        push_void(&mut m, b_cast, Op::Branch { dest: b_join });
+        push_void(&mut m, b_nocast, Op::Branch { dest: b_join });
+
+        let r_j = push_val(
+            &mut m,
+            b_join,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallStatic {
+                callee: fn_str_opt_helper,
+                args: Box::new([e0]),
+            },
+        );
+        push_void(&mut m, b_join, Op::Return { value: Some(r_j) });
+        fid
+    };
+    let _ = fn_coin;
+
+    // 3. Primary `invoke1` executes nullable `CheckCast(a, Int, non_null=false)`
+    //    followed by `Int.toInt()` unbox into `i32` helper, while `invoke0` passes `undefined`!
+    //    `BridgeTargetSlotGuard` must retain BOTH `cast` AND `unbox_scalar` and reject `invoke0`!
+    let (fn_prim_int_helper, pihp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "lambda_invoke$unbox_prim_int",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::SYNTHETIC,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::I32),
+        &["n"],
+    );
+    {
+        let b = add_block(&mut m, fn_prim_int_helper);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(pihp[0]),
+            },
+        );
+    }
+    let cls_unbox_bridge = add_class(
+        &mut m,
+        "Lpkg/NullableBoxedUnboxBridgeCarrier;",
+        "NullableBoxedUnboxBridgeCarrier",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_unbox_bridge.index()].super_class = Some(cls_lam1);
+    m.classes[cls_unbox_bridge.index()].interfaces.push(cls_fn0);
+    let ctor_unbox_bridge = add_zero_cap_ctor(&mut m, cls_unbox_bridge, fn_lam1_ctor);
+    let fn_unbox_inv1 = {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_unbox_bridge,
+            "invoke1",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_unbox_bridge)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "a"],
+        );
+        let b = add_block(&mut m, fid);
+        let boxed_in = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::CheckCast {
+                val: p[1],
+                target: cls_box_int,
+                non_null: false,
+            },
+        );
+        let prim_in = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallVirt {
+                callee: fn_int_unbox_virt,
+                receiver: boxed_in,
+                args: Box::new([]),
+            },
+        );
+        let prim_res = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_prim_int_helper,
+                args: Box::new([prim_in]),
+            },
+        );
+        let out_box = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::NewObject { class: cls_box_int },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_int_box_ctor,
+                args: Box::new([out_box, prim_res]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(out_box),
+            },
+        );
+        fid
+    };
+    let fn_unbox_inv0 = {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_unbox_bridge,
+            "invoke0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![Ty::Static(StaticTy::Reference(cls_unbox_bridge))],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this"],
+        );
+        let b = add_block(&mut m, fid);
+        let u = const_undef(&mut m, b);
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_unbox_inv1,
+                receiver: p[0],
+                args: Box::new([u]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+        fid
+    };
+
+    // 4. Two `SYNTHETIC` carriers sharing the exact same static helper `sharedStrHelper(s: String)`
+    //    with incompatible `(leading_capture_count, arity)` shapes (`0` captures + `1` formal vs
+    //    `1` leading capture + `0` formals) MUST both be disqualified cleanly without suppressing `sharedStrHelper`!
+    let (fn_shared_helper, sh_ip) = add_static_func(
+        &mut m,
+        cls_glob,
+        "lambda_invoke$shared_incompatible",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::SYNTHETIC,
+        vec![Ty::Static(StaticTy::Reference(cls_str))],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["s"],
+    );
+    {
+        let b = add_block(&mut m, fn_shared_helper);
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(sh_ip[0]),
+            },
+        );
+    }
+    let cls_shared_zero_cap = add_class(
+        &mut m,
+        "Lpkg/SharedHelperZeroCapCarrier;",
+        "SharedHelperZeroCapCarrier",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_shared_zero_cap.index()].super_class = Some(cls_lam1);
+    let ctor_shared_zero = add_zero_cap_ctor(&mut m, cls_shared_zero_cap, fn_lam1_ctor);
+    {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_shared_zero_cap,
+            "invoke1",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_shared_zero_cap)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "x"],
+        );
+        let b = add_block(&mut m, fid);
+        let bx = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CheckCast {
+                val: p[1],
+                target: cls_str,
+                non_null: false,
+            },
+        );
+        let res = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallStatic {
+                callee: fn_shared_helper,
+                args: Box::new([bx]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(res) });
+    }
+
+    let cls_shared_one_cap = add_class(
+        &mut m,
+        "Lpkg/SharedHelperOneCapCarrier;",
+        "SharedHelperOneCapCarrier",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_shared_one_cap.index()].super_class = Some(cls_lam0);
+    let fld_shared_cap = add_field(
+        &mut m,
+        cls_shared_one_cap,
+        "cap0",
+        Ty::Static(StaticTy::Reference(cls_str)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (ctor_shared_one, csop) = add_static_func(
+        &mut m,
+        cls_shared_one_cap,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_shared_one_cap)),
+            Ty::Static(StaticTy::Reference(cls_str)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "cap0"],
+    );
+    {
+        let b = add_block(&mut m, ctor_shared_one);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([csop[0]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: csop[0],
+                class: cls_shared_one_cap,
+                field: fld_shared_cap,
+                val: csop[1],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_shared_one_cap,
+            "invoke0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![Ty::Static(StaticTy::Reference(cls_shared_one_cap))],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this"],
+        );
+        let b = add_block(&mut m, fid);
+        let cv = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::LoadField {
+                obj: p[0],
+                class: cls_shared_one_cap,
+                field: fld_shared_cap,
+            },
+        );
+        let res = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallStatic {
+                callee: fn_shared_helper,
+                args: Box::new([cv]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(res) });
+    }
+
+    let (fn_driver, dp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "exerciseRejectedCarriers",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Ty::Static(StaticTy::Reference(cls_obj_arr)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["item", "arr"],
+    );
+    {
+        let b = add_block(&mut m, fn_driver);
+        let c1 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_try_sib)),
+            Op::NewObject { class: cls_try_sib },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_try_sib,
+                args: Box::new([c1]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_try_inv1,
+                receiver: c1,
+                args: Box::new([dp[0]]),
+            },
+        );
+
+        let c2 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_half_guard)),
+            Op::NewObject {
+                class: cls_half_guard,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_half_guard,
+                args: Box::new([c2]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_half_guard_inv_r0,
+                receiver: c2,
+                args: Box::new([dp[1]]),
+            },
+        );
+
+        let c3 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_unbox_bridge)),
+            Op::NewObject {
+                class: cls_unbox_bridge,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_unbox_bridge,
+                args: Box::new([c3]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_unbox_inv0,
+                receiver: c3,
+                args: Box::new([]),
+            },
+        );
+
+        let c4 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_shared_zero_cap)),
+            Op::NewObject {
+                class: cls_shared_zero_cap,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_shared_zero,
+                args: Box::new([c4]),
+            },
+        );
+
+        let s_lit = m.consts.intern(Const::String(m.sym.intern("cap")));
+        let seven = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::LoadConst(s_lit),
+        );
+        let c5 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_shared_one_cap)),
+            Op::NewObject {
+                class: cls_shared_one_cap,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_shared_one,
+                args: Box::new([c5, seven]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(dec.stats.fallback_comments.is_empty(), "{}", dec.text);
+
+    for rejected in [
+        "CatchingBridgeSiblingCarrier",
+        "HalfGuardedRestBranchCarrier",
+        "NullableBoxedUnboxBridgeCarrier",
+        "SharedHelperZeroCapCarrier",
+        "SharedHelperOneCapCarrier",
+    ] {
+        assert!(
+            dec.text.contains(&format!("export final class {rejected}")),
+            "`{rejected}` must be rejected as a nominal class:\n{}",
+            dec.text
+        );
+    }
+    assert!(
+        dec.text.contains("lambda_invoke$shared_incompatible"),
+        "shared incompatible helper must NOT be suppressed when its candidate carriers are disqualified:\n{}",
+        dec.text
+    );
+    let driver_sec = dec
+        .text
+        .split("export function exerciseRejectedCarriers(")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .expect("exerciseRejectedCarriers must be emitted");
+    assert!(
+        driver_sec.contains(".invoke1(item);")
+            && driver_sec.contains(".invokeR0(...arr);")
+            && driver_sec.contains(".invoke0();"),
+        "rejected nominal carriers must preserve named `.invoke1(...)` / `.invokeR0(...)` / `.invoke0()` dispatch (never operator-call `c(...)`):\n{driver_sec}"
+    );
+}
+
+#[test]
+fn duplicate_debug_param_phi_collision_deferred_readonly_globals_arrow_capture_anchors_and_closure_budgets()
+ {
+    use erek_decompile::AnchorTarget;
+    use erek_ir::function::{LocalName, LocalScope};
+
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_fn0 = add_class(
+        &mut m,
+        "Lstd/core/Function0;",
+        "Function0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_fn1 = add_class(
+        &mut m,
+        "Lstd/core/Function1;",
+        "Function1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_lam_obj = add_class(
+        &mut m,
+        "Lstd/core/LambdaObject;",
+        "LambdaObject",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_lam0 = add_class(
+        &mut m,
+        "Lstd/core/Lambda0;",
+        "Lambda0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    m.classes[cls_lam0.index()].super_class = Some(cls_lam_obj);
+    m.classes[cls_lam0.index()].interfaces.push(cls_fn0);
+    let (fn_lam0_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam0,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam0))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_lam1 = add_class(
+        &mut m,
+        "Lstd/core/Lambda1;",
+        "Lambda1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    m.classes[cls_lam1.index()].super_class = Some(cls_lam_obj);
+    m.classes[cls_lam1.index()].interfaces.push(cls_fn1);
+    let (fn_lam1_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam1,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam1))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_box_int = add_class(
+        &mut m,
+        "Lstd/core/Int;",
+        "Int",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_int_box_ctor, _) = add_static_func(
+        &mut m,
+        cls_box_int,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "v"],
+    );
+    let cls_base_enum = add_class(
+        &mut m,
+        "Lstd/core/BaseEnum;",
+        "BaseEnum",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::ABSTRACT | Modifiers::EXTERNAL,
+    );
+
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let (fn_compute_a, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "computeAlpha",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::NATIVE,
+        Vec::new(),
+        Ty::Static(StaticTy::I32),
+        &[],
+    );
+    let (fn_compute_b, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "computeBeta",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::NATIVE,
+        Vec::new(),
+        Ty::Static(StaticTy::I32),
+        &[],
+    );
+    let (fn_obs_fn, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "observeFn",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::NATIVE,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Void),
+        &["cb"],
+    );
+
+    // 1. `FINAL` (`const` / `readonly`) globals and class static fields initialized out
+    //    of declaration order so forensic mode defers `deferredFinalGlobal` / `deferredStaticReadonly`
+    //    into residual `<cctor>` / `static { ... }` -> MUST downgrade to `let` / non-`readonly`!
+    let fld_deferred_glob = add_field(
+        &mut m,
+        cls_glob,
+        "deferredFinalGlobal",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::FINAL,
+        None,
+    );
+    let fld_first_glob = add_field(
+        &mut m,
+        cls_glob,
+        "firstFinalGlobal",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::FINAL,
+        None,
+    );
+    {
+        let (cctor_glob, _) = add_static_func(
+            &mut m,
+            cls_glob,
+            "<cctor>",
+            FunctionKind::Function,
+            FuncRole::ClassStaticInit,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+            Vec::new(),
+            Ty::Static(StaticTy::Void),
+            &[],
+        );
+        let b = add_block(&mut m, cctor_glob);
+        let va = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_compute_a,
+                args: Box::new([]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_first_glob,
+                val: va,
+            },
+        );
+        let vb = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_compute_b,
+                args: Box::new([]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_glob,
+                field: fld_deferred_glob,
+                val: vb,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    let cls_cfg = add_class(
+        &mut m,
+        "Lpkg/ConfigBox;",
+        "ConfigBox",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    let c_hundred = m.consts.intern(Const::Int32(100));
+    let fld_cfg_deferred = add_field(
+        &mut m,
+        cls_cfg,
+        "deferredStaticReadonly",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::FINAL,
+        None,
+    );
+    let _fld_cfg_first = add_field(
+        &mut m,
+        cls_cfg,
+        "firstStaticReadonly",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::FINAL,
+        Some(c_hundred),
+    );
+    {
+        let (cctor_cfg, _) = add_static_func(
+            &mut m,
+            cls_cfg,
+            "<cctor>",
+            FunctionKind::Function,
+            FuncRole::ClassStaticInit,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+            Vec::new(),
+            Ty::Static(StaticTy::Void),
+            &[],
+        );
+        let b = add_block(&mut m, cctor_cfg);
+        let vb = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallStatic {
+                callee: fn_compute_b,
+                args: Box::new([]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreStaticField {
+                class: cls_cfg,
+                field: fld_cfg_deferred,
+                val: vb,
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    // 2. `BaseEnum` subclass `ColorEnum` (`RED = 10`, `GREEN = 20`, `BLUE = 30`)
+    //    referenced in a `[Lpkg/ColorEnum;` typed array constant.
+    let cls_color_enum = add_class(
+        &mut m,
+        "Lpkg/ColorEnum;",
+        "ColorEnum",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL,
+    );
+    m.classes[cls_color_enum.index()].super_class = Some(cls_base_enum);
+    let cls_color_arr = add_class(
+        &mut m,
+        "[Lpkg/ColorEnum;",
+        "ColorEnum[]",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let fld_red = add_field(
+        &mut m,
+        cls_color_enum,
+        "RED",
+        Ty::Static(StaticTy::Reference(cls_color_enum)),
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::FINAL,
+        None,
+    );
+    let fld_green = add_field(
+        &mut m,
+        cls_color_enum,
+        "GREEN",
+        Ty::Static(StaticTy::Reference(cls_color_enum)),
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::FINAL,
+        None,
+    );
+    let fld_blue = add_field(
+        &mut m,
+        cls_color_enum,
+        "BLUE",
+        Ty::Static(StaticTy::Reference(cls_color_enum)),
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::FINAL,
+        None,
+    );
+    let (ctor_color, _) = add_static_func(
+        &mut m,
+        cls_color_enum,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PRIVATE,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_color_enum)),
+            Ty::Static(StaticTy::I32),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "ord", "val"],
+    );
+    {
+        let b = add_block(&mut m, ctor_color);
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    {
+        let (cctor_color, _) = add_static_func(
+            &mut m,
+            cls_color_enum,
+            "<cctor>",
+            FunctionKind::Function,
+            FuncRole::ClassStaticInit,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+            Vec::new(),
+            Ty::Static(StaticTy::Void),
+            &[],
+        );
+        let b = add_block(&mut m, cctor_color);
+        for (ord, raw_val, fld) in [(0, 10, fld_red), (1, 20, fld_green), (2, 30, fld_blue)] {
+            let inst = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(cls_color_enum)),
+                Op::NewObject {
+                    class: cls_color_enum,
+                },
+            );
+            let o = const_i32(&mut m, b, ord);
+            let v = const_i32(&mut m, b, raw_val);
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: ctor_color,
+                    args: Box::new([inst, o, v]),
+                },
+            );
+            push_void(
+                &mut m,
+                b,
+                Op::StoreStaticField {
+                    class: cls_color_enum,
+                    field: fld,
+                    val: inst,
+                },
+            );
+        }
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let c_30 = m.consts.intern(Const::Int32(30));
+    let c_10 = m.consts.intern(Const::Int32(10));
+    let c_20 = m.consts.intern(Const::Int32(20));
+    let c_color_arr = m.consts.intern(Const::ArrayLiteral(vec![c_30, c_10, c_20]));
+    let _ = add_field(
+        &mut m,
+        cls_glob,
+        "PALETTE",
+        Ty::Static(StaticTy::Reference(cls_color_arr)),
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::FINAL,
+        Some(c_color_arr),
+    );
+
+    // 3. Carrier `DupParamCaptureCarrier` (`ThisFields` capturing `int`) used inside
+    //    `captureDupSecondParam(x: int, x: int, cond: boolean)` where a local `Op::Phi`
+    //    carries debug hint `"x$1"`!
+    let cls_dup_cap = add_class(
+        &mut m,
+        "Lpkg/%%lambda-dup-param-cap;",
+        "%%lambda-dup-param-cap",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_dup_cap.index()].super_class = Some(cls_lam0);
+    let fld_dup_cap = add_field(
+        &mut m,
+        cls_dup_cap,
+        "capVal",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (ctor_dup_cap, cdcp) = add_static_func(
+        &mut m,
+        cls_dup_cap,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_dup_cap)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "capVal"],
+    );
+    {
+        let b = add_block(&mut m, ctor_dup_cap);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([cdcp[0]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: cdcp[0],
+                class: cls_dup_cap,
+                field: fld_dup_cap,
+                val: cdcp[1],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_dup_cap,
+            "invoke0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![Ty::Static(StaticTy::Reference(cls_dup_cap))],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this"],
+        );
+        let b = add_block(&mut m, fid);
+        let cv = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadField {
+                obj: p[0],
+                class: cls_dup_cap,
+                field: fld_dup_cap,
+            },
+        );
+        let ob = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::NewObject { class: cls_box_int },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_int_box_ctor,
+                args: Box::new([ob, cv]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(ob) });
+    }
+    {
+        let (fn_dup_param, dp) = add_static_func(
+            &mut m,
+            cls_glob,
+            "captureDupSecondParam",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+            vec![
+                Ty::Static(StaticTy::I32),
+                Ty::Static(StaticTy::I32),
+                Ty::Static(StaticTy::U1),
+            ],
+            Ty::Static(StaticTy::I32),
+            &["x", "x", "cond"],
+        );
+        let b0 = add_block(&mut m, fn_dup_param);
+        let b1 = add_block(&mut m, fn_dup_param);
+        let b2 = add_block(&mut m, fn_dup_param);
+        let bj = add_block(&mut m, fn_dup_param);
+        add_normal_edge(&mut m, b0, b1);
+        add_normal_edge(&mut m, b0, b2);
+        add_normal_edge(&mut m, b1, bj);
+        add_normal_edge(&mut m, b2, bj);
+
+        push_void(
+            &mut m,
+            b0,
+            Op::CondBranch {
+                cond: dp[2],
+                true_dest: b1,
+                false_dest: b2,
+            },
+        );
+        let c1 = const_i32(&mut m, b1, 10);
+        push_void(&mut m, b1, Op::Branch { dest: bj });
+        let c2 = const_i32(&mut m, b2, 20);
+        push_void(&mut m, b2, Op::Branch { dest: bj });
+
+        let phi_v = push_val(
+            &mut m,
+            bj,
+            Ty::Static(StaticTy::I32),
+            Op::Phi {
+                entries: vec![
+                    PhiInput {
+                        edge: Edge {
+                            from: b1,
+                            kind: EdgeKind::Normal,
+                        },
+                        value: c1,
+                    },
+                    PhiInput {
+                        edge: Edge {
+                            from: b2,
+                            kind: EdgeKind::Normal,
+                        },
+                        value: c2,
+                    },
+                ],
+            },
+        );
+        let ValueDef::Inst(phi_iid) = m.value(phi_v).unwrap().def else {
+            unreachable!();
+        };
+        let sym_x1 = m.sym.intern("x$1");
+        m.func_mut(fn_dup_param)
+            .unwrap()
+            .debug
+            .get_or_insert_with(DebugData::default)
+            .local_names
+            .push(LocalName {
+                name: sym_x1,
+                ty: None,
+                scope: Some(LocalScope {
+                    start: phi_iid,
+                    end: phi_iid,
+                }),
+            });
+
+        let lam = push_val(
+            &mut m,
+            bj,
+            Ty::Static(StaticTy::Reference(cls_dup_cap)),
+            Op::NewObject { class: cls_dup_cap },
+        );
+        let _ = push_val(
+            &mut m,
+            bj,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_dup_cap,
+                args: Box::new([lam, dp[1]]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            bj,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_obs_fn,
+                args: Box::new([lam]),
+            },
+        );
+        push_void(&mut m, bj, Op::Return { value: Some(phi_v) });
+    }
+
+    // 4. `Point` class (`x: int`, `fx: float`) and two `ThisFields` carriers:
+    //    - `cls_pt_int_lam`: `this.capX + other.x` (substituted to `42`)
+    //    - `cls_pt_f32_lam`: `this.capFx + other.fx` (substituted to multi-node `-1.5f` / `(-1.5).toFloat()`)
+    //    verifying `other.x` and `other.fx` preserve exact `AnchorTarget::Instruction` mapping,
+    //    plus a 32-hop shared elidable `CheckCast` chain on `cls_pt_int_lam`!
+    let cls_point = add_class(
+        &mut m,
+        "Lpkg/Point;",
+        "Point",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    let fld_pt_x = add_field(
+        &mut m,
+        cls_point,
+        "x",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let fld_pt_fx = add_field(
+        &mut m,
+        cls_point,
+        "fx",
+        Ty::Static(StaticTy::F32),
+        Modifiers::PUBLIC,
+        None,
+    );
+
+    let cls_pt_int_lam = add_class(
+        &mut m,
+        "Lpkg/%%lambda-point-int-anchor;",
+        "%%lambda-point-int-anchor",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_pt_int_lam.index()].super_class = Some(cls_lam1);
+    let fld_cap_x = add_field(
+        &mut m,
+        cls_pt_int_lam,
+        "capX",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (ctor_pt_int, cpip) = add_static_func(
+        &mut m,
+        cls_pt_int_lam,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_pt_int_lam)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "capX"],
+    );
+    {
+        let b = add_block(&mut m, ctor_pt_int);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam1_ctor,
+                args: Box::new([cpip[0]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: cpip[0],
+                class: cls_pt_int_lam,
+                field: fld_cap_x,
+                val: cpip[1],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_pt_int_inv, iid_other_x) = {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_pt_int_lam,
+            "invoke1",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_pt_int_lam)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "otherObj"],
+        );
+        let b = add_block(&mut m, fid);
+        let pt = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_point)),
+            Op::CheckCast {
+                val: p[1],
+                target: cls_point,
+                non_null: false,
+            },
+        );
+        let mut cur_this = p[0];
+        for _ in 0..32 {
+            cur_this = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(cls_pt_int_lam)),
+                Op::CheckCast {
+                    val: cur_this,
+                    target: cls_pt_int_lam,
+                    non_null: true,
+                },
+            );
+        }
+        let lhs = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadField {
+                obj: cur_this,
+                class: cls_pt_int_lam,
+                field: fld_cap_x,
+            },
+        );
+        let rhs = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadField {
+                obj: pt,
+                class: cls_point,
+                field: fld_pt_x,
+            },
+        );
+        let ValueDef::Inst(other_x_iid) = m.value(rhs).unwrap().def else {
+            unreachable!();
+        };
+        let sum = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs,
+                rhs,
+            },
+        );
+        let ob = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::NewObject { class: cls_box_int },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_int_box_ctor,
+                args: Box::new([ob, sum]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(ob) });
+        (fid, other_x_iid)
+    };
+
+    let (fn_sink_f32, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "sinkFloat",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::NATIVE,
+        vec![Ty::Static(StaticTy::F32)],
+        Ty::Static(StaticTy::Void),
+        &["v"],
+    );
+    let cls_pt_f32_lam = add_class(
+        &mut m,
+        "Lpkg/%%lambda-point-f32-anchor;",
+        "%%lambda-point-f32-anchor",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_pt_f32_lam.index()].super_class = Some(cls_lam1);
+    let fld_cap_fx = add_field(
+        &mut m,
+        cls_pt_f32_lam,
+        "capFx",
+        Ty::Static(StaticTy::F32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (ctor_pt_f32, cpfp) = add_static_func(
+        &mut m,
+        cls_pt_f32_lam,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_pt_f32_lam)),
+            Ty::Static(StaticTy::F32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "capFx"],
+    );
+    {
+        let b = add_block(&mut m, ctor_pt_f32);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam1_ctor,
+                args: Box::new([cpfp[0]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: cpfp[0],
+                class: cls_pt_f32_lam,
+                field: fld_cap_fx,
+                val: cpfp[1],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_pt_f32_inv, iid_other_fx) = {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_pt_f32_lam,
+            "invoke1",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_pt_f32_lam)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "otherObj"],
+        );
+        let b = add_block(&mut m, fid);
+        let pt = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_point)),
+            Op::CheckCast {
+                val: p[1],
+                target: cls_point,
+                non_null: false,
+            },
+        );
+        let lhs = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F32),
+            Op::LoadField {
+                obj: p[0],
+                class: cls_pt_f32_lam,
+                field: fld_cap_fx,
+            },
+        );
+        let rhs = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F32),
+            Op::LoadField {
+                obj: pt,
+                class: cls_point,
+                field: fld_pt_fx,
+            },
+        );
+        let ValueDef::Inst(other_fx_iid) = m.value(rhs).unwrap().def else {
+            unreachable!();
+        };
+        let sum = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F32),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::F32,
+                lhs,
+                rhs,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_sink_f32,
+                args: Box::new([sum]),
+            },
+        );
+        let u = const_undef(&mut m, b);
+        push_void(&mut m, b, Op::Return { value: Some(u) });
+        (fid, other_fx_iid)
+    };
+
+    //    (a) Recursive capturing `SYNTHETIC` carrier constructing TWO instances of itself;
+    //    (b) 35-deep non-cyclic nested capturing chain exceeding `depth > 32` budget.
+    let cls_rec_cap = add_class(
+        &mut m,
+        "Lpkg/%%lambda-rec-cap;",
+        "%%lambda-rec-cap",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_rec_cap.index()].super_class = Some(cls_lam0);
+    let fld_rec_d = add_field(
+        &mut m,
+        cls_rec_cap,
+        "depth",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (ctor_rec_cap, crcp) = add_static_func(
+        &mut m,
+        cls_rec_cap,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_rec_cap)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "depth"],
+    );
+    {
+        let b = add_block(&mut m, ctor_rec_cap);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([crcp[0]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: crcp[0],
+                class: cls_rec_cap,
+                field: fld_rec_d,
+                val: crcp[1],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    {
+        let (fid, p) = add_static_func(
+            &mut m,
+            cls_rec_cap,
+            "invoke0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![Ty::Static(StaticTy::Reference(cls_rec_cap))],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this"],
+        );
+        let b = add_block(&mut m, fid);
+        let d = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadField {
+                obj: p[0],
+                class: cls_rec_cap,
+                field: fld_rec_d,
+            },
+        );
+        for _ in 0..2 {
+            let child = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(cls_rec_cap)),
+                Op::NewObject { class: cls_rec_cap },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: ctor_rec_cap,
+                    args: Box::new([child, d]),
+                },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: fn_obs_fn,
+                    args: Box::new([child]),
+                },
+            );
+        }
+        let u = const_undef(&mut m, b);
+        push_void(&mut m, b, Op::Return { value: Some(u) });
+    }
+
+    let chain_depth = 35usize;
+    let mut chain_classes = Vec::with_capacity(chain_depth);
+    let mut chain_ctors = Vec::with_capacity(chain_depth);
+    let mut chain_fields = Vec::with_capacity(chain_depth);
+    for idx in 0..chain_depth {
+        let cid = add_class(
+            &mut m,
+            &format!("Lpkg/%%lambda-chain-cap-{idx};"),
+            &format!("%%lambda-chain-cap-{idx}"),
+            ClassRole::Normal,
+            Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+        );
+        m.classes[cid.index()].super_class = Some(cls_lam0);
+        let fld = add_field(
+            &mut m,
+            cid,
+            "seed",
+            Ty::Static(StaticTy::I32),
+            Modifiers::PUBLIC,
+            None,
+        );
+        let (cfid, cp) = add_static_func(
+            &mut m,
+            cid,
+            "<ctor>",
+            FunctionKind::Constructor,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(cid)),
+                Ty::Static(StaticTy::I32),
+            ],
+            Ty::Static(StaticTy::Void),
+            &["this", "seed"],
+        );
+        let b = add_block(&mut m, cfid);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([cp[0]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: cp[0],
+                class: cid,
+                field: fld,
+                val: cp[1],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+        chain_classes.push(cid);
+        chain_ctors.push(cfid);
+        chain_fields.push(fld);
+    }
+    for idx in (0..chain_depth).rev() {
+        let cid = chain_classes[idx];
+        let fld = chain_fields[idx];
+        let (fid, p) = add_static_func(
+            &mut m,
+            cid,
+            "invoke0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![Ty::Static(StaticTy::Reference(cid))],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this"],
+        );
+        let b = add_block(&mut m, fid);
+        let sv = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadField {
+                obj: p[0],
+                class: cid,
+                field: fld,
+            },
+        );
+        if idx + 1 < chain_depth {
+            let next_cid = chain_classes[idx + 1];
+            let next_ctor = chain_ctors[idx + 1];
+            let child = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(next_cid)),
+                Op::NewObject { class: next_cid },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: next_ctor,
+                    args: Box::new([child, sv]),
+                },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: fn_obs_fn,
+                    args: Box::new([child]),
+                },
+            );
+            let u = const_undef(&mut m, b);
+            push_void(&mut m, b, Op::Return { value: Some(u) });
+        } else {
+            let ob = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(cls_box_int)),
+                Op::NewObject { class: cls_box_int },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: fn_int_box_ctor,
+                    args: Box::new([ob, sv]),
+                },
+            );
+            push_void(&mut m, b, Op::Return { value: Some(ob) });
+        }
+    }
+
+    {
+        let (fn_anchor_and_budget_driver, _) = add_static_func(
+            &mut m,
+            cls_glob,
+            "runAnchorsAndBudgets",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::STATIC,
+            Vec::new(),
+            Ty::Static(StaticTy::Void),
+            &[],
+        );
+        let b = add_block(&mut m, fn_anchor_and_budget_driver);
+        let c42 = const_i32(&mut m, b, 42);
+        let l_int = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_pt_int_lam)),
+            Op::NewObject {
+                class: cls_pt_int_lam,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_pt_int,
+                args: Box::new([l_int, c42]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_obs_fn,
+                args: Box::new([l_int]),
+            },
+        );
+
+        let c_neg_1_5 = m.consts.intern(Const::Number((-1.5f64).to_bits()));
+        let v_f32 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::F32),
+            Op::LoadConst(c_neg_1_5),
+        );
+        let l_f32 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_pt_f32_lam)),
+            Op::NewObject {
+                class: cls_pt_f32_lam,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_pt_f32,
+                args: Box::new([l_f32, v_f32]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_obs_fn,
+                args: Box::new([l_f32]),
+            },
+        );
+
+        let c5 = const_i32(&mut m, b, 5);
+        let l_rec = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_rec_cap)),
+            Op::NewObject { class: cls_rec_cap },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_rec_cap,
+                args: Box::new([l_rec, c5]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_obs_fn,
+                args: Box::new([l_rec]),
+            },
+        );
+
+        let c9 = const_i32(&mut m, b, 9);
+        let l_chain = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(chain_classes[0])),
+            Op::NewObject {
+                class: chain_classes[0],
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: chain_ctors[0],
+                args: Box::new([l_chain, c9]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_obs_fn,
+                args: Box::new([l_chain]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    assert_verified(&m);
+
+    // Default + anchor-capturing decompilation:
+    let opts_anchors = EmitOptions {
+        capture_anchors: true,
+        ..EmitOptions::default()
+    };
+    let dec = decompile_module(&m, &opts_anchors);
+
+    // Duplicate debug params `(x: int, x$1: int, cond: boolean)` + `Phi` debug hint `"x$1"`
+    // agrees 100% between `StaticLambdaRegistry` and `Recover` — whenever `new __lambda_dup_param_cap`
+    // is emitted, `class __lambda_dup_param_cap` is ALSO emitted (never `new` of a suppressed class!).
+    let uses_dup_cap_new = dec.text.contains("new __lambda_dup_param_cap(");
+    let declares_dup_cap_cls = dec.text.contains("class __lambda_dup_param_cap ");
+    assert!(
+        uses_dup_cap_new == declares_dup_cap_cls
+            && dec.text.contains(
+                "export function captureDupSecondParam(x: int, x$1: int, cond: boolean): int"
+            ),
+        "duplicate debug params + Phi collision must agree 100% between registry and Recover:\n{}",
+        dec.text
+    );
+
+    // Cached `BaseEnum` member formatting resolves `[ColorEnum.BLUE, ColorEnum.RED, ColorEnum.GREEN]`.
+    assert!(
+        dec.text.contains("export enum ColorEnum")
+            && dec
+                .text
+                .contains("[ColorEnum.BLUE, ColorEnum.RED, ColorEnum.GREEN]"),
+        "cached BaseEnum lookup must format enum declaration and typed array initializer:\n{}",
+        dec.text
+    );
+
+    // Both `42 + ... .x` and `-1.5f + ... .fx` preserve exact `AnchorTarget::Instruction`
+    // mapping for `other.x` (`iid_other_x`) and `other.fx` (`iid_other_fx`)!
+    let has_other_x_anchor = dec.anchors.iter().any(|a| {
+        a.target
+            == AnchorTarget::Instruction {
+                func: fn_pt_int_inv,
+                inst: iid_other_x,
+            }
+            && dec
+                .text
+                .get(a.text_span.start as usize..a.text_span.end as usize)
+                .is_some_and(|s| s.ends_with(".x"))
+    });
+    let has_other_fx_anchor = dec.anchors.iter().any(|a| {
+        a.target
+            == AnchorTarget::Instruction {
+                func: fn_pt_f32_inv,
+                inst: iid_other_fx,
+            }
+            && dec
+                .text
+                .get(a.text_span.start as usize..a.text_span.end as usize)
+                .is_some_and(|s| s.ends_with(".fx"))
+    });
+    assert!(
+        has_other_x_anchor && has_other_fx_anchor,
+        "capture substitution (`42` and `-1.5f`) must keep `other.x` and `other.fx` instruction anchors aligned:\n{}",
+        dec.text
+    );
+
+    // Recursive capturing carrier terminates with `DefineFunc(cycle)` and >32 deep chain
+    // emits explicit budget-exceeded fallback counted in `fallback_comments` without leaking `this.seed`!
+    assert!(
+        dec.text
+            .contains("/* fallback DefineFunc(cycle): cyclic inline function reference")
+            && dec.text.contains(
+                "/* [erek: fallback: inline closure capture substitution budget exceeded] */"
+            )
+            && !dec.text.contains("this.seed")
+            && dec
+                .stats
+                .fallback_comments
+                .get("DefineFunc(cycle)")
+                .copied()
+                .unwrap_or(0)
+                >= 1
+            && dec
+                .stats
+                .fallback_comments
+                .get("StaticClosureSubst(budget)")
+                .copied()
+                .unwrap_or(0)
+                >= 1,
+        "recursive and deep (>32) inline closure substitution must terminate with honest fallbacks and zero `this.seed` leak:\n{}",
+        dec.text
+    );
+
+    // Forensic mode downgrades deferred residual `FINAL` globals to `let` and omits `readonly`
+    // on deferred class static fields while keeping `const` / `readonly` on hoisted ones!
+    let dec_forensic = decompile_module(&m, &EmitOptions::default().with_forensic(true));
+    assert!(
+        dec_forensic
+            .text
+            .contains("export let deferredFinalGlobal: int;")
+            && !dec_forensic
+                .text
+                .contains("export const deferredFinalGlobal")
+            && dec_forensic
+                .text
+                .contains("export const firstFinalGlobal: int = computeAlpha();")
+            && dec_forensic
+                .text
+                .contains("deferredFinalGlobal = computeBeta();")
+            && dec_forensic
+                .text
+                .contains("  static deferredStaticReadonly: int;\n")
+            && !dec_forensic
+                .text
+                .contains("static readonly deferredStaticReadonly")
+            && dec_forensic
+                .text
+                .contains("static readonly firstStaticReadonly: int = 100;"),
+        "forensic deferred FINAL globals and class statics must emit `let` / non-`readonly`:\n{}",
+        dec_forensic.text
+    );
+}
+
+#[test]
+fn unconsumed_checkcast_in_erasure_bridge_does_not_suppress_iface_shadow_method() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_box_int = add_class(
+        &mut m,
+        "Lstd/core/Int;",
+        "Int",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_unbox_int, _) = add_static_func(
+        &mut m,
+        cls_box_int,
+        "toInt",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_box_int))],
+        Ty::Static(StaticTy::I32),
+        &["this"],
+    );
+
+    let cls_base_if = add_class(
+        &mut m,
+        "Lpkg/BaseBridgeIf;",
+        "BaseBridgeIf",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT,
+    );
+    for mname in ["cleanOp", "dirtyOp"] {
+        let _ = add_static_func(
+            &mut m,
+            cls_base_if,
+            mname,
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::ABSTRACT,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_base_if)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Void),
+            &["this", "x"],
+        );
+    }
+
+    let cls_sub_if = add_class(
+        &mut m,
+        "Lpkg/SubBridgeIf;",
+        "SubBridgeIf",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::ABSTRACT,
+    );
+    m.classes[cls_sub_if.index()].interfaces.push(cls_base_if);
+    for mname in ["cleanOp", "dirtyOp"] {
+        let _ = add_static_func(
+            &mut m,
+            cls_sub_if,
+            mname,
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::ABSTRACT,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_sub_if)),
+                Ty::Static(StaticTy::I32),
+            ],
+            Ty::Static(StaticTy::Void),
+            &["this", "x"],
+        );
+    }
+
+    let cls_impl = add_class(
+        &mut m,
+        "Lpkg/BridgeImpl;",
+        "BridgeImpl",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_impl.index()].super_class = Some(cls_obj);
+    m.classes[cls_impl.index()].interfaces.push(cls_sub_if);
+
+    for (mname, add_dead_cast) in [("cleanOp", false), ("dirtyOp", true)] {
+        let (fn_spec, _) = add_static_func(
+            &mut m,
+            cls_impl,
+            mname,
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_impl)),
+                Ty::Static(StaticTy::I32),
+            ],
+            Ty::Static(StaticTy::Void),
+            &["this", "x"],
+        );
+        {
+            let b = add_block(&mut m, fn_spec);
+            push_void(&mut m, b, Op::Return { value: None });
+        }
+
+        let (fn_bridge, bp) = add_static_func(
+            &mut m,
+            cls_impl,
+            mname,
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_impl)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Void),
+            &["this", "x"],
+        );
+        {
+            let b = add_block(&mut m, fn_bridge);
+            if add_dead_cast {
+                // Extra unconsumed narrowing CheckCast (`p1 as String`) before valid forwarding!
+                let _ = push_val(
+                    &mut m,
+                    b,
+                    Ty::Static(StaticTy::Reference(cls_str)),
+                    Op::CheckCast {
+                        val: bp[1],
+                        target: cls_str,
+                        non_null: false,
+                    },
+                );
+            }
+            let casted = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(cls_box_int)),
+                Op::CheckCast {
+                    val: bp[1],
+                    target: cls_box_int,
+                    non_null: true,
+                },
+            );
+            let unboxed = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::I32),
+                Op::CallVirt {
+                    callee: fn_unbox_int,
+                    receiver: casted,
+                    args: Box::new([]),
+                },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallVirt {
+                    callee: fn_spec,
+                    receiver: bp[0],
+                    args: Box::new([unboxed]),
+                },
+            );
+            push_void(&mut m, b, Op::Return { value: None });
+        }
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    let sub_sec = dec
+        .text
+        .split("export interface SubBridgeIf extends BaseBridgeIf {")
+        .nth(1)
+        .and_then(|s| s.split('}').next())
+        .expect("SubBridgeIf emitted");
+    assert!(
+        !sub_sec.contains("cleanOp("),
+        "clean erasure bridge must suppress `SubBridgeIf.cleanOp(x: int)`:\n{sub_sec}"
+    );
+    assert!(
+        sub_sec.contains("dirtyOp(x: int): void;"),
+        "forwarding bridge with extra unconsumed narrowing CheckCast must NOT suppress `SubBridgeIf.dirtyOp`:\n{sub_sec}"
+    );
+}
+
+#[test]
+fn invariant_rest_array_packing_rejects_string_array_for_object_rest_both_nonempty_and_empty() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_obj_arr = add_class(
+        &mut m,
+        "[Lstd/core/Object;",
+        "[Lstd/core/Object;",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str_arr = add_class(
+        &mut m,
+        "[Lstd/core/String;",
+        "[Lstd/core/String;",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_fn0 = add_class(
+        &mut m,
+        "Lstd/core/Function0;",
+        "Function0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_fn1 = add_class(
+        &mut m,
+        "Lstd/core/Function1;",
+        "Function1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_fn_r0 = add_class(
+        &mut m,
+        "Lstd/core/FunctionR0;",
+        "FunctionR0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_lam_obj = add_class(
+        &mut m,
+        "Lstd/core/LambdaObject;",
+        "LambdaObject",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_lam_r0 = add_class(
+        &mut m,
+        "Lstd/core/LambdaR0;",
+        "LambdaR0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    m.classes[cls_lam_r0.index()].super_class = Some(cls_lam_obj);
+    m.classes[cls_lam_r0.index()].interfaces.push(cls_fn_r0);
+    let (fn_lam_r0_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam_r0,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam_r0))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+
+    let build_rest_carrier = |m: &mut Module,
+                              name: &str,
+                              alloc_arr_cls: ClassId,
+                              pack_one_arg: bool|
+     -> (ClassId, FuncId, FuncId) {
+        let cid = add_class(
+            m,
+            &format!("Lpkg/{name};"),
+            name,
+            ClassRole::Normal,
+            Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+        );
+        m.classes[cid.index()].super_class = Some(cls_lam_r0);
+        m.classes[cid.index()]
+            .interfaces
+            .push(if pack_one_arg { cls_fn1 } else { cls_fn0 });
+
+        let (ctor_fid, cp) = add_static_func(
+            m,
+            cid,
+            "<ctor>",
+            FunctionKind::Constructor,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![Ty::Static(StaticTy::Reference(cid))],
+            Ty::Static(StaticTy::Void),
+            &["this"],
+        );
+        {
+            let b = add_block(m, ctor_fid);
+            let _ = push_val(
+                m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: fn_lam_r0_ctor,
+                    args: Box::new([cp[0]]),
+                },
+            );
+            push_void(m, b, Op::Return { value: None });
+        }
+
+        let (inv_r0, rp) = add_static_func(
+            m,
+            cid,
+            "invokeR0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC | Modifiers::VARARGS,
+            vec![
+                Ty::Static(StaticTy::Reference(cid)),
+                Ty::Static(StaticTy::Reference(cls_obj_arr)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "args"],
+        );
+        {
+            let b = add_block(m, inv_r0);
+            push_void(m, b, Op::Return { value: Some(rp[1]) });
+        }
+
+        let sib_fid = if pack_one_arg {
+            let (fid, sp) = add_static_func(
+                m,
+                cid,
+                "invoke1",
+                FunctionKind::Function,
+                FuncRole::Normal,
+                Modifiers::PUBLIC,
+                vec![
+                    Ty::Static(StaticTy::Reference(cid)),
+                    Ty::Static(StaticTy::Reference(cls_obj)),
+                ],
+                Ty::Static(StaticTy::Reference(cls_obj)),
+                &["this", "a0"],
+            );
+            let b = add_block(m, fid);
+            let elem_v = if alloc_arr_cls == cls_str_arr {
+                push_val(
+                    m,
+                    b,
+                    Ty::Static(StaticTy::Reference(cls_str)),
+                    Op::CheckCast {
+                        val: sp[1],
+                        target: cls_str,
+                        non_null: false,
+                    },
+                )
+            } else {
+                sp[1]
+            };
+            let len1 = const_i32(m, b, 1);
+            let arr = push_val(
+                m,
+                b,
+                Ty::Static(StaticTy::Reference(alloc_arr_cls)),
+                Op::NewArray {
+                    array_class: alloc_arr_cls,
+                    len: len1,
+                },
+            );
+            let i0 = const_i32(m, b, 0);
+            push_void(
+                m,
+                b,
+                Op::StoreElem {
+                    arr,
+                    idx: i0,
+                    val: elem_v,
+                    elem_ty: StaticElemTy::Ref,
+                },
+            );
+            let res = push_val(
+                m,
+                b,
+                Ty::Static(StaticTy::Reference(cls_obj)),
+                Op::CallVirt {
+                    callee: inv_r0,
+                    receiver: sp[0],
+                    args: Box::new([arr]),
+                },
+            );
+            push_void(m, b, Op::Return { value: Some(res) });
+            fid
+        } else {
+            let (fid, sp) = add_static_func(
+                m,
+                cid,
+                "invoke0",
+                FunctionKind::Function,
+                FuncRole::Normal,
+                Modifiers::PUBLIC,
+                vec![Ty::Static(StaticTy::Reference(cid))],
+                Ty::Static(StaticTy::Reference(cls_obj)),
+                &["this"],
+            );
+            let b = add_block(m, fid);
+            let len0 = const_i32(m, b, 0);
+            let arr = push_val(
+                m,
+                b,
+                Ty::Static(StaticTy::Reference(alloc_arr_cls)),
+                Op::NewArray {
+                    array_class: alloc_arr_cls,
+                    len: len0,
+                },
+            );
+            let res = push_val(
+                m,
+                b,
+                Ty::Static(StaticTy::Reference(cls_obj)),
+                Op::CallVirt {
+                    callee: inv_r0,
+                    receiver: sp[0],
+                    args: Box::new([arr]),
+                },
+            );
+            push_void(m, b, Op::Return { value: Some(res) });
+            fid
+        };
+
+        (cid, ctor_fid, sib_fid)
+    };
+
+    let (cls_ok_empty, ctor_ok_empty, inv0_ok) =
+        build_rest_carrier(&mut m, "%%lambda-ok-obj-empty", cls_obj_arr, false);
+    let (cls_bad_empty, ctor_bad_empty, inv0_bad) =
+        build_rest_carrier(&mut m, "BadEmptyStrForObjRest", cls_str_arr, false);
+    let (cls_bad_one, ctor_bad_one, inv1_bad) =
+        build_rest_carrier(&mut m, "BadNonEmptyStrForObjRest", cls_str_arr, true);
+
+    let (fn_driver, dp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "runRestPackingCheck",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::Reference(cls_obj))],
+        Ty::Static(StaticTy::Void),
+        &["x"],
+    );
+    {
+        let b = add_block(&mut m, fn_driver);
+        for (cid, ctor, inv, pass_arg) in [
+            (cls_ok_empty, ctor_ok_empty, inv0_ok, false),
+            (cls_bad_empty, ctor_bad_empty, inv0_bad, false),
+            (cls_bad_one, ctor_bad_one, inv1_bad, true),
+        ] {
+            let inst_v = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(cid)),
+                Op::NewObject { class: cid },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: ctor,
+                    args: Box::new([inst_v]),
+                },
+            );
+            let args: Box<[ValueId]> = if pass_arg {
+                Box::new([dp[0]])
+            } else {
+                Box::new([])
+            };
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(cls_obj)),
+                Op::CallVirt {
+                    callee: inv,
+                    receiver: inst_v,
+                    args,
+                },
+            );
+        }
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(
+        !dec.text.contains("ok_obj_empty") && !dec.text.contains("ok-obj-empty"),
+        "exact `Object[]` rest-packing bridge must fold and suppress carrier:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text
+            .contains("export final class BadEmptyStrForObjRest")
+            && dec
+                .text
+                .contains("export final class BadNonEmptyStrForObjRest")
+            && dec.text.contains(".invoke0();")
+            && dec.text.contains(".invoke1(x);"),
+        "0-arg and non-empty `String[]` packed for `Object[]` rest param must be rejected and retained as nominal carriers:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn dominated_static_casts_elide_redundant_nullcheck_and_covariant_upcast_preserving_catch_and_narrowing()
+ {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_base = add_class(
+        &mut m,
+        "Lpkg/DomBase;",
+        "DomBase",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_base.index()].super_class = Some(cls_obj);
+    let cls_sub = add_class(
+        &mut m,
+        "Lpkg/DomSub;",
+        "DomSub",
+        ClassRole::Normal,
+        Modifiers::PUBLIC,
+    );
+    m.classes[cls_sub.index()].super_class = Some(cls_base);
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let (fn_step, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "mayThrowStep",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![],
+        Ty::Static(StaticTy::Void),
+        &[],
+    );
+
+    // 1. `s: DomSub` -> `s!; if (flag) { s!; return s as DomBase; } return s as DomBase;`:
+    //    dominated `s!;` in `b_then` and dominated covariant `(s as DomBase)` upcasts elide!
+    let (fn_dom_sub, dsp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "elideDominatedNullCheckAndUpcast",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_sub)),
+            Ty::Static(StaticTy::U1),
+        ],
+        Ty::Static(StaticTy::Reference(cls_base)),
+        &["s", "flag"],
+    );
+    {
+        let b0 = add_block(&mut m, fn_dom_sub);
+        let b_then = add_block(&mut m, fn_dom_sub);
+        let b_else = add_block(&mut m, fn_dom_sub);
+        push_void(&mut m, b0, Op::EtsNullCheck { val: dsp[0] });
+        push_void(
+            &mut m,
+            b0,
+            Op::CondBranch {
+                cond: dsp[1],
+                true_dest: b_then,
+                false_dest: b_else,
+            },
+        );
+        add_normal_edge(&mut m, b0, b_then);
+        add_normal_edge(&mut m, b0, b_else);
+
+        push_void(&mut m, b_then, Op::EtsNullCheck { val: dsp[0] });
+        let up1 = push_val(
+            &mut m,
+            b_then,
+            Ty::Static(StaticTy::Reference(cls_base)),
+            Op::CheckCast {
+                val: dsp[0],
+                target: cls_base,
+                non_null: true,
+            },
+        );
+        push_void(&mut m, b_then, Op::Return { value: Some(up1) });
+
+        let up2 = push_val(
+            &mut m,
+            b_else,
+            Ty::Static(StaticTy::Reference(cls_base)),
+            Op::CheckCast {
+                val: dsp[0],
+                target: cls_base,
+                non_null: true,
+            },
+        );
+        push_void(&mut m, b_else, Op::Return { value: Some(up2) });
+    }
+
+    // 2. `SplitValueDom` pre-throw split + wider `w: Object` narrowing preservation:
+    //    `try { s!; mayThrowStep(); } catch (e) { s!; }` MUST keep `s!;` inside `catch`,
+    //    and `return w as DomSub;` after `w as DomSub;` MUST keep `as DomSub` in Stage A!
+    let (fn_try_narrow, tnp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "preserveCatchNullCheckAndWiderNarrowing",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_sub)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_sub)),
+        &["s", "w"],
+    );
+    {
+        let b_try = add_block(&mut m, fn_try_narrow);
+        let b_catch = add_block(&mut m, fn_try_narrow);
+        let b_tail = add_block(&mut m, fn_try_narrow);
+
+        push_void(&mut m, b_try, Op::EtsNullCheck { val: tnp[0] });
+        let _ = push_val(
+            &mut m,
+            b_try,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_step,
+                args: Box::new([]),
+            },
+        );
+        push_void(&mut m, b_try, Op::Branch { dest: b_tail });
+        add_normal_edge(&mut m, b_try, b_tail);
+        add_exc_edge(&mut m, b_try, b_catch);
+
+        let exc = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(b_catch),
+            ty: Ty::Static(StaticTy::Reference(cls_obj)),
+        });
+        push_void(&mut m, b_catch, Op::EtsNullCheck { val: tnp[0] });
+        push_void(&mut m, b_catch, Op::Branch { dest: b_tail });
+        add_normal_edge(&mut m, b_catch, b_tail);
+
+        m.func_mut(fn_try_narrow)
+            .unwrap()
+            .try_regions
+            .push(TryRegion {
+                protected: vec![b_try],
+                catches: vec![Catch {
+                    type_class: Some(cls_obj),
+                    handler: b_catch,
+                    exception: exc,
+                }],
+            });
+
+        let _ = push_val(
+            &mut m,
+            b_tail,
+            Ty::Static(StaticTy::Reference(cls_sub)),
+            Op::CheckCast {
+                val: tnp[1],
+                target: cls_sub,
+                non_null: true,
+            },
+        );
+        let nar = push_val(
+            &mut m,
+            b_tail,
+            Ty::Static(StaticTy::Reference(cls_sub)),
+            Op::CheckCast {
+                val: tnp[1],
+                target: cls_sub,
+                non_null: true,
+            },
+        );
+        push_void(&mut m, b_tail, Op::Return { value: Some(nar) });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+
+    let sec_dom = dec
+        .text
+        .split("export function elideDominatedNullCheckAndUpcast(")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .expect("elideDominatedNullCheckAndUpcast emitted");
+    assert_eq!(
+        sec_dom.matches("  s!;\n").count(),
+        1,
+        "dominated second standalone `s!;` statement inside `if (flag)` must be elided:\n{sec_dom}"
+    );
+    assert!(
+        !sec_dom.contains("    s!;\n") && !sec_dom.contains("as DomBase"),
+        "dominated non-null check and covariant `s as DomBase` upcast must be elided:\n{sec_dom}"
+    );
+
+    let sec_try = dec
+        .text
+        .split("export function preserveCatchNullCheckAndWiderNarrowing(")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .expect("preserveCatchNullCheckAndWiderNarrowing emitted");
+    assert_eq!(
+        sec_try.matches("s!;").count(),
+        2,
+        "`SplitValueDom` must NOT let throwing `s!;` inside `try` elide `s!;` in `catch`:\n{sec_try}"
+    );
+    assert!(
+        sec_try.contains("return w as DomSub;"),
+        "narrowing CheckCast on wider `w: Any` (`Object`) must be preserved in Stage A:\n{sec_try}"
+    );
+}
+
+#[test]
+fn all_or_nothing_concrete_carrier_folding_keeps_mixed_invariant_and_mutable_sites_nominal() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_box_int = add_class(
+        &mut m,
+        "Lstd/core/Int;",
+        "Int",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_box_int_val, _) = add_static_func(
+        &mut m,
+        cls_box_int,
+        "valueOf",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::Reference(cls_box_int)),
+        &["v"],
+    );
+    let cls_fn0 = add_class(
+        &mut m,
+        "Lstd/core/Function0;",
+        "Function0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_lam_obj = add_class(
+        &mut m,
+        "Lstd/core/LambdaObject;",
+        "LambdaObject",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_lam0 = add_class(
+        &mut m,
+        "Lstd/core/Lambda0;",
+        "Lambda0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    m.classes[cls_lam0.index()].super_class = Some(cls_lam_obj);
+    m.classes[cls_lam0.index()].interfaces.push(cls_fn0);
+    let (fn_lam0_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam0,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam0))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+
+    let cls_mixed = add_class(
+        &mut m,
+        "Lpkg/MixedCaptureSiteCarrier;",
+        "MixedCaptureSiteCarrier",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_mixed.index()].super_class = Some(cls_lam0);
+    let fld_cap = add_field(
+        &mut m,
+        cls_mixed,
+        "cap",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (fn_mixed_ctor, mcp) = add_static_func(
+        &mut m,
+        cls_mixed,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_mixed)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "cap"],
+    );
+    {
+        let b = add_block(&mut m, fn_mixed_ctor);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([mcp[0]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: mcp[0],
+                class: cls_mixed,
+                field: fld_cap,
+                val: mcp[1],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_mixed_inv0, mip) = add_static_func(
+        &mut m,
+        cls_mixed,
+        "invoke0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_mixed))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_mixed_inv0);
+        let ld = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadField {
+                obj: mip[0],
+                class: cls_mixed,
+                field: fld_cap,
+            },
+        );
+        let boxed = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::CallStatic {
+                callee: fn_box_int_val,
+                args: Box::new([ld]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(boxed) });
+    }
+
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+    let (fn_test, tp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "testMixedSites",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![Ty::Static(StaticTy::I32), Ty::Static(StaticTy::U1)],
+        Ty::Static(StaticTy::Void),
+        &["invArg", "cond"],
+    );
+    {
+        let b0 = add_block(&mut m, fn_test);
+        let b_loop = add_block(&mut m, fn_test);
+        let b_exit = add_block(&mut m, fn_test);
+
+        // Site 1: invariant capture `invArg`
+        let c_inv = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Reference(cls_mixed)),
+            Op::NewObject { class: cls_mixed },
+        );
+        let _ = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_mixed_ctor,
+                args: Box::new([c_inv, tp[0]]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_mixed_inv0,
+                receiver: c_inv,
+                args: Box::new([]),
+            },
+        );
+        let zero = const_i32(&mut m, b0, 0);
+        push_void(&mut m, b0, Op::Branch { dest: b_loop });
+        add_normal_edge(&mut m, b0, b_loop);
+        add_normal_edge(&mut m, b_loop, b_loop);
+        add_normal_edge(&mut m, b_loop, b_exit);
+
+        let phi_iid = InstId::new(m.insts.len() as u32);
+        let phi_v = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Inst(phi_iid),
+            ty: Ty::Static(StaticTy::I32),
+        });
+        // Reserve placeholder phi, fill entries once `next_v` is created.
+        m.insts.push(Inst {
+            op: Op::Phi {
+                entries: Vec::new(),
+            },
+            result: Some(phi_v),
+            block: b_loop,
+            loc: None,
+        });
+        m.block_mut(b_loop).unwrap().insts.push(phi_iid);
+
+        // Site 2: mutable `Phi` capture `phi_v`!
+        let c_mut = push_val(
+            &mut m,
+            b_loop,
+            Ty::Static(StaticTy::Reference(cls_mixed)),
+            Op::NewObject { class: cls_mixed },
+        );
+        let _ = push_val(
+            &mut m,
+            b_loop,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_mixed_ctor,
+                args: Box::new([c_mut, phi_v]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b_loop,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_mixed_inv0,
+                receiver: c_mut,
+                args: Box::new([]),
+            },
+        );
+        let one = const_i32(&mut m, b_loop, 1);
+        let next_v = push_val(
+            &mut m,
+            b_loop,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: phi_v,
+                rhs: one,
+            },
+        );
+        m.insts[phi_iid.index()].op = Op::Phi {
+            entries: vec![
+                PhiInput {
+                    edge: Edge {
+                        from: b0,
+                        kind: EdgeKind::Normal,
+                    },
+                    value: zero,
+                },
+                PhiInput {
+                    edge: Edge {
+                        from: b_loop,
+                        kind: EdgeKind::Normal,
+                    },
+                    value: next_v,
+                },
+            ],
+        };
+        push_void(
+            &mut m,
+            b_loop,
+            Op::CondBranch {
+                cond: tp[1],
+                true_dest: b_loop,
+                false_dest: b_exit,
+            },
+        );
+        push_void(&mut m, b_exit, Op::Return { value: None });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(
+        dec.text
+            .contains("export final class MixedCaptureSiteCarrier"),
+        "carrier with one mutable site must remain a nominal class:\n{}",
+        dec.text
+    );
+    let body_sec = dec
+        .text
+        .split("export function testMixedSites(")
+        .nth(1)
+        .and_then(|s| s.split("\n}\n").next())
+        .expect("testMixedSites emitted");
+    assert_eq!(
+        body_sec.matches("new MixedCaptureSiteCarrier(").count(),
+        2,
+        "all-or-nothing carrier folding must keep BOTH sites nominal `new MixedCaptureSiteCarrier(...)`:\n{body_sec}"
+    );
+    assert_eq!(
+        body_sec.matches(".invoke0();").count(),
+        2,
+        "both call sites must emit `.invoke0()` on nominal instances (never `.invoke0()` on an arrow):\n{body_sec}"
+    );
+    assert!(
+        !body_sec.contains("=>"),
+        "no site of disqualified carrier may fold to an inline arrow:\n{body_sec}"
+    );
+}
+
+#[test]
+fn deep_34_uncaptured_arrow_chain_ending_in_capturing_arrows_emits_honest_budget_fallback_without_leaks()
+ {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_box_int = add_class(
+        &mut m,
+        "Lstd/core/Int;",
+        "Int",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_box_int_val, _) = add_static_func(
+        &mut m,
+        cls_box_int,
+        "valueOf",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::Reference(cls_box_int)),
+        &["v"],
+    );
+    let cls_fn0 = add_class(
+        &mut m,
+        "Lstd/core/Function0;",
+        "Function0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_lam_obj = add_class(
+        &mut m,
+        "Lstd/core/LambdaObject;",
+        "LambdaObject",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_lam0 = add_class(
+        &mut m,
+        "Lstd/core/Lambda0;",
+        "Lambda0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    m.classes[cls_lam0.index()].super_class = Some(cls_lam_obj);
+    m.classes[cls_lam0.index()].interfaces.push(cls_fn0);
+    let (fn_lam0_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam0,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam0))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+
+    // Leaf A (`ThisFields` capturing `leakedFieldCap`) and Leaf B (`LeadingParams` capturing `leakedParamCap`).
+    let cls_leaf_field = add_class(
+        &mut m,
+        "Lpkg/%%lambda-deep-leaf-field;",
+        "%%lambda-deep-leaf-field",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_leaf_field.index()].super_class = Some(cls_lam0);
+    let fld_secret = add_field(
+        &mut m,
+        cls_leaf_field,
+        "leakedFieldCap",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (ctor_leaf_field, lfp) = add_static_func(
+        &mut m,
+        cls_leaf_field,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_leaf_field)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "c"],
+    );
+    {
+        let b = add_block(&mut m, ctor_leaf_field);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([lfp[0]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: lfp[0],
+                class: cls_leaf_field,
+                field: fld_secret,
+                val: lfp[1],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    {
+        let (inv_fid, ip) = add_static_func(
+            &mut m,
+            cls_leaf_field,
+            "invoke0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![Ty::Static(StaticTy::Reference(cls_leaf_field))],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this"],
+        );
+        let b = add_block(&mut m, inv_fid);
+        let ld = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadField {
+                obj: ip[0],
+                class: cls_leaf_field,
+                field: fld_secret,
+            },
+        );
+        let bx = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::CallStatic {
+                callee: fn_box_int_val,
+                args: Box::new([ld]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(bx) });
+    }
+
+    let (fn_leaf_helper, lhp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "lambda_invoke$deep_leaf_param",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::SYNTHETIC,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::Reference(cls_box_int)),
+        &["leakedParamCap"],
+    );
+    {
+        let b = add_block(&mut m, fn_leaf_helper);
+        let bx = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::CallStatic {
+                callee: fn_box_int_val,
+                args: Box::new([lhp[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(bx) });
+    }
+    let cls_leaf_param = add_class(
+        &mut m,
+        "Lpkg/%%lambda-deep-leaf-param;",
+        "%%lambda-deep-leaf-param",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_leaf_param.index()].super_class = Some(cls_lam0);
+    let fld_p = add_field(
+        &mut m,
+        cls_leaf_param,
+        "capP",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (ctor_leaf_param, lpp) = add_static_func(
+        &mut m,
+        cls_leaf_param,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_leaf_param)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "c"],
+    );
+    {
+        let b = add_block(&mut m, ctor_leaf_param);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([lpp[0]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: lpp[0],
+                class: cls_leaf_param,
+                field: fld_p,
+                val: lpp[1],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    {
+        let (inv_fid, ip) = add_static_func(
+            &mut m,
+            cls_leaf_param,
+            "invoke0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![Ty::Static(StaticTy::Reference(cls_leaf_param))],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this"],
+        );
+        let b = add_block(&mut m, inv_fid);
+        let ld = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadField {
+                obj: ip[0],
+                class: cls_leaf_param,
+                field: fld_p,
+            },
+        );
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::CallStatic {
+                callee: fn_leaf_helper,
+                args: Box::new([ld]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+
+    // Build 34-deep chain of UNCAPTURED arrows (`u_0 -> u_1 -> ... -> u_33`),
+    // where `u_33` constructs BOTH `cls_leaf_field(77)` and `cls_leaf_param(88)` at depth 34 > 32!
+    const CHAIN_LEN: usize = 34;
+    let mut uncap_cids = Vec::with_capacity(CHAIN_LEN);
+    let mut uncap_ctors = Vec::with_capacity(CHAIN_LEN);
+    for d in 0..CHAIN_LEN {
+        let cid = add_class(
+            &mut m,
+            &format!("Lpkg/%%lambda-uncap-chain-{d};"),
+            &format!("%%lambda-uncap-chain-{d}"),
+            ClassRole::Normal,
+            Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+        );
+        m.classes[cid.index()].super_class = Some(cls_lam0);
+        let (ctor, cp) = add_static_func(
+            &mut m,
+            cid,
+            "<ctor>",
+            FunctionKind::Constructor,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![Ty::Static(StaticTy::Reference(cid))],
+            Ty::Static(StaticTy::Void),
+            &["this"],
+        );
+        let cb = add_block(&mut m, ctor);
+        let _ = push_val(
+            &mut m,
+            cb,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([cp[0]]),
+            },
+        );
+        push_void(&mut m, cb, Op::Return { value: None });
+        uncap_cids.push(cid);
+        uncap_ctors.push(ctor);
+    }
+    for d in 0..CHAIN_LEN {
+        let cid = uncap_cids[d];
+        let (inv_fid, _) = add_static_func(
+            &mut m,
+            cid,
+            "invoke0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![Ty::Static(StaticTy::Reference(cid))],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this"],
+        );
+        let b = add_block(&mut m, inv_fid);
+        if d + 1 < CHAIN_LEN {
+            let nxt_cid = uncap_cids[d + 1];
+            let nxt_v = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(nxt_cid)),
+                Op::NewObject { class: nxt_cid },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: uncap_ctors[d + 1],
+                    args: Box::new([nxt_v]),
+                },
+            );
+            push_void(&mut m, b, Op::Return { value: Some(nxt_v) });
+        } else {
+            let k77 = const_i32(&mut m, b, 77);
+            let lf = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(cls_leaf_field)),
+                Op::NewObject {
+                    class: cls_leaf_field,
+                },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: ctor_leaf_field,
+                    args: Box::new([lf, k77]),
+                },
+            );
+            let k88 = const_i32(&mut m, b, 88);
+            let lp = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(cls_leaf_param)),
+                Op::NewObject {
+                    class: cls_leaf_param,
+                },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: ctor_leaf_param,
+                    args: Box::new([lp, k88]),
+                },
+            );
+            push_void(&mut m, b, Op::Return { value: Some(lp) });
+        }
+    }
+
+    let (fn_entry, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "buildDeepUncapturedChainToCapturing",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_entry);
+        let r0 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(uncap_cids[0])),
+            Op::NewObject {
+                class: uncap_cids[0],
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: uncap_ctors[0],
+                args: Box::new([r0]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r0) });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(
+        dec.text.contains(
+            "/* [erek: fallback: inline closure capture substitution budget exceeded] */"
+        ),
+        ">32-deep uncaptured arrow chain ending in capturing arrows must emit honest budget fallback:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.stats
+            .fallback_comments
+            .get("StaticClosureSubst(budget)")
+            .copied()
+            .unwrap_or(0)
+            >= 1,
+        "budget fallback must be counted in DecompileStats::fallback_comments: {:?}",
+        dec.stats.fallback_comments
+    );
+    assert!(
+        !dec.text.contains("leakedFieldCap") && !dec.text.contains("leakedParamCap"),
+        "deep uncaptured chain must NEVER leak raw `this.leakedFieldCap` or hidden `leakedParamCap`:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn shared_uncaptured_arrow_body_expands_capturing_child_across_distinct_contexts_and_depths() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_box_int = add_class(
+        &mut m,
+        "Lstd/core/Int;",
+        "Int",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let (fn_unbox_int, _) = add_static_func(
+        &mut m,
+        cls_box_int,
+        "toInt",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_box_int))],
+        Ty::Static(StaticTy::I32),
+        &["this"],
+    );
+    let (fn_box_int_val, _) = add_static_func(
+        &mut m,
+        cls_box_int,
+        "valueOf",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::I32)],
+        Ty::Static(StaticTy::Reference(cls_box_int)),
+        &["v"],
+    );
+    let cls_fn0 = add_class(
+        &mut m,
+        "Lstd/core/Function0;",
+        "Function0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_fn1 = add_class(
+        &mut m,
+        "Lstd/core/Function1;",
+        "Function1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_lam_obj = add_class(
+        &mut m,
+        "Lstd/core/LambdaObject;",
+        "LambdaObject",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_lam0 = add_class(
+        &mut m,
+        "Lstd/core/Lambda0;",
+        "Lambda0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    m.classes[cls_lam0.index()].super_class = Some(cls_lam_obj);
+    m.classes[cls_lam0.index()].interfaces.push(cls_fn0);
+    let (fn_lam0_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam0,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam0))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_lam1 = add_class(
+        &mut m,
+        "Lstd/core/Lambda1;",
+        "Lambda1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    m.classes[cls_lam1.index()].super_class = Some(cls_lam_obj);
+    m.classes[cls_lam1.index()].interfaces.push(cls_fn1);
+    let (fn_lam1_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam1,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam1))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+
+    // Capturing leaf arrow `(y: Int) => midSeed + y` constructed inside shared uncaptured `cls_shared_mid`.
+    let cls_inner_cap = add_class(
+        &mut m,
+        "Lpkg/%%lambda-shared-inner-cap;",
+        "%%lambda-shared-inner-cap",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_inner_cap.index()].super_class = Some(cls_lam1);
+    let fld_seed = add_field(
+        &mut m,
+        cls_inner_cap,
+        "rawInnerSeedField",
+        Ty::Static(StaticTy::I32),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (ctor_inner_cap, icp) = add_static_func(
+        &mut m,
+        cls_inner_cap,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_inner_cap)),
+            Ty::Static(StaticTy::I32),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "seed"],
+    );
+    {
+        let b = add_block(&mut m, ctor_inner_cap);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam1_ctor,
+                args: Box::new([icp[0]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: icp[0],
+                class: cls_inner_cap,
+                field: fld_seed,
+                val: icp[1],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    {
+        let (inv_fid, ip) = add_static_func(
+            &mut m,
+            cls_inner_cap,
+            "invoke1",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![
+                Ty::Static(StaticTy::Reference(cls_inner_cap)),
+                Ty::Static(StaticTy::Reference(cls_obj)),
+            ],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this", "yObj"],
+        );
+        let b = add_block(&mut m, inv_fid);
+        let ld = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::LoadField {
+                obj: ip[0],
+                class: cls_inner_cap,
+                field: fld_seed,
+            },
+        );
+        let y_box = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::CheckCast {
+                val: ip[1],
+                target: cls_box_int,
+                non_null: true,
+            },
+        );
+        let y_i32 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallVirt {
+                callee: fn_unbox_int,
+                receiver: y_box,
+                args: Box::new([]),
+            },
+        );
+        let sum = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: ld,
+                rhs: y_i32,
+            },
+        );
+        let bx = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::CallStatic {
+                callee: fn_box_int_val,
+                args: Box::new([sum]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(bx) });
+    }
+
+    // Shared UNCAPTURED arrow `cls_shared_mid`: `(midSeedObj) => ((yObj) => midSeed + y)`.
+    let cls_shared_mid = add_class(
+        &mut m,
+        "Lpkg/%%lambda-shared-uncap-mid;",
+        "%%lambda-shared-uncap-mid",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_shared_mid.index()].super_class = Some(cls_lam1);
+    let (ctor_shared_mid, smp) = add_static_func(
+        &mut m,
+        cls_shared_mid,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_shared_mid))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, ctor_shared_mid);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam1_ctor,
+                args: Box::new([smp[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_shared_mid_inv1, mip) = add_static_func(
+        &mut m,
+        cls_shared_mid,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_shared_mid)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "midSeedObj"],
+    );
+    {
+        let b = add_block(&mut m, fn_shared_mid_inv1);
+        let seed_box = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::CheckCast {
+                val: mip[1],
+                target: cls_box_int,
+                non_null: true,
+            },
+        );
+        let seed_i32 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::I32),
+            Op::CallVirt {
+                callee: fn_unbox_int,
+                receiver: seed_box,
+                args: Box::new([]),
+            },
+        );
+        let leaf = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_inner_cap)),
+            Op::NewObject {
+                class: cls_inner_cap,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_inner_cap,
+                args: Box::new([leaf, seed_i32]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(leaf) });
+    }
+
+    // Outer capturing carrier `cls_outer_ctx`: captures `ctxVal`, constructs shared `cls_shared_mid`
+    // and invokes it with `ctxVal` (`(() => sharedMid(ctxVal))`), instantiated twice in `runSharedContexts`
+    // under `ctxAlpha` and `ctxBeta`!
+    let cls_outer_ctx = add_class(
+        &mut m,
+        "Lpkg/%%lambda-outer-ctx;",
+        "%%lambda-outer-ctx",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_outer_ctx.index()].super_class = Some(cls_lam0);
+    let fld_ctx = add_field(
+        &mut m,
+        cls_outer_ctx,
+        "rawOuterCtxField",
+        Ty::Static(StaticTy::Reference(cls_box_int)),
+        Modifiers::PUBLIC,
+        None,
+    );
+    let (ctor_outer_ctx, ocp) = add_static_func(
+        &mut m,
+        cls_outer_ctx,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_outer_ctx)),
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+        ],
+        Ty::Static(StaticTy::Void),
+        &["this", "ctx"],
+    );
+    {
+        let b = add_block(&mut m, ctor_outer_ctx);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([ocp[0]]),
+            },
+        );
+        push_void(
+            &mut m,
+            b,
+            Op::StoreField {
+                obj: ocp[0],
+                class: cls_outer_ctx,
+                field: fld_ctx,
+                val: ocp[1],
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    {
+        let (inv_fid, ip) = add_static_func(
+            &mut m,
+            cls_outer_ctx,
+            "invoke0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![Ty::Static(StaticTy::Reference(cls_outer_ctx))],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this"],
+        );
+        let b = add_block(&mut m, inv_fid);
+        let mid_v = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_shared_mid)),
+            Op::NewObject {
+                class: cls_shared_mid,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_shared_mid,
+                args: Box::new([mid_v]),
+            },
+        );
+        let ld_ctx = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Op::LoadField {
+                obj: ip[0],
+                class: cls_outer_ctx,
+                field: fld_ctx,
+            },
+        );
+        let res = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_shared_mid_inv1,
+                receiver: mid_v,
+                args: Box::new([ld_ctx]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(res) });
+    }
+
+    let (fn_run, rp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "runSharedContexts",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+            Ty::Static(StaticTy::Reference(cls_box_int)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["ctxAlpha", "ctxBeta"],
+    );
+    {
+        let b = add_block(&mut m, fn_run);
+        let o1 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_outer_ctx)),
+            Op::NewObject {
+                class: cls_outer_ctx,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_outer_ctx,
+                args: Box::new([o1, rp[0]]),
+            },
+        );
+        let fn_outer_inv0 = m.classes[cls_outer_ctx.index()].methods[1];
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_outer_inv0,
+                receiver: o1,
+                args: Box::new([]),
+            },
+        );
+
+        let o2 = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_outer_ctx)),
+            Op::NewObject {
+                class: cls_outer_ctx,
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_outer_ctx,
+                args: Box::new([o2, rp[1]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(o2) });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(
+        dec.stats.fallback_comments.is_empty(),
+        "both outer capture contexts must expand shared uncaptured body + inner capturing child without fallback:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("(ctxAlpha)")
+            && dec.text.contains("(ctxBeta)")
+            && !dec.text.contains("this.rawOuterCtxField")
+            && !dec.text.contains("this.rawInnerSeedField")
+            && dec.text.matches("const rawInnerSeedField = toInt;").count() == 2,
+        "shared uncaptured body must substitute `this.rawInnerSeedField` inside inner capturing child under both `ctxAlpha` and `ctxBeta` with zero `this.` leak:\n{}",
+        dec.text
+    );
+}
+
+#[test]
+fn diamond_dag_24_levels_of_uncaptured_arrows_terminates_fast_within_inline_budget() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_fn0 = add_class(
+        &mut m,
+        "Lstd/core/Function0;",
+        "Function0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_lam_obj = add_class(
+        &mut m,
+        "Lstd/core/LambdaObject;",
+        "LambdaObject",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_lam0 = add_class(
+        &mut m,
+        "Lstd/core/Lambda0;",
+        "Lambda0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    m.classes[cls_lam0.index()].super_class = Some(cls_lam_obj);
+    m.classes[cls_lam0.index()].interfaces.push(cls_fn0);
+    let (fn_lam0_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam0,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam0))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+
+    // 25 levels (`0..=24`, 24-edge acyclic diamond DAG -> `2^24 = 16,777,216` virtual paths)
+    // where each `f_i` invokes one `f_{i+1}` and returns a second `f_{i+1}`!
+    const LEVELS: usize = 25;
+    let mut cids = Vec::with_capacity(LEVELS);
+    let mut ctors = Vec::with_capacity(LEVELS);
+    let mut invs = Vec::with_capacity(LEVELS);
+    for i in 0..LEVELS {
+        let cid = add_class(
+            &mut m,
+            &format!("Lpkg/%%lambda-diamond-{i};"),
+            &format!("%%lambda-diamond-{i}"),
+            ClassRole::Normal,
+            Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+        );
+        m.classes[cid.index()].super_class = Some(cls_lam0);
+        let (ctor, cp) = add_static_func(
+            &mut m,
+            cid,
+            "<ctor>",
+            FunctionKind::Constructor,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![Ty::Static(StaticTy::Reference(cid))],
+            Ty::Static(StaticTy::Void),
+            &["this"],
+        );
+        let cb = add_block(&mut m, ctor);
+        let _ = push_val(
+            &mut m,
+            cb,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam0_ctor,
+                args: Box::new([cp[0]]),
+            },
+        );
+        push_void(&mut m, cb, Op::Return { value: None });
+
+        let (inv, _) = add_static_func(
+            &mut m,
+            cid,
+            "invoke0",
+            FunctionKind::Function,
+            FuncRole::Normal,
+            Modifiers::PUBLIC,
+            vec![Ty::Static(StaticTy::Reference(cid))],
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            &["this"],
+        );
+        cids.push(cid);
+        ctors.push(ctor);
+        invs.push(inv);
+    }
+    for i in 0..LEVELS {
+        let b = add_block(&mut m, invs[i]);
+        if i + 1 < LEVELS {
+            let nxt = cids[i + 1];
+            let a = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(nxt)),
+                Op::NewObject { class: nxt },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: ctors[i + 1],
+                    args: Box::new([a]),
+                },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(cls_obj)),
+                Op::CallVirt {
+                    callee: invs[i + 1],
+                    receiver: a,
+                    args: Box::new([]),
+                },
+            );
+            let b_inst = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Reference(nxt)),
+                Op::NewObject { class: nxt },
+            );
+            let _ = push_val(
+                &mut m,
+                b,
+                Ty::Static(StaticTy::Void),
+                Op::CallStatic {
+                    callee: ctors[i + 1],
+                    args: Box::new([b_inst]),
+                },
+            );
+            push_void(
+                &mut m,
+                b,
+                Op::Return {
+                    value: Some(b_inst),
+                },
+            );
+        } else {
+            let u = const_undef(&mut m, b);
+            push_void(&mut m, b, Op::Return { value: Some(u) });
+        }
+    }
+
+    let (fn_top, _) = add_static_func(
+        &mut m,
+        cls_glob,
+        "runDiamond24",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &[],
+    );
+    {
+        let b = add_block(&mut m, fn_top);
+        let root = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cids[0])),
+            Op::NewObject { class: cids[0] },
+        );
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctors[0],
+                args: Box::new([root]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(root) });
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    let budget_count = dec
+        .stats
+        .fallback_comments
+        .get("StaticClosureSubst(budget)")
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        budget_count > 0,
+        "24-level uncaptured diamond DAG (`2^24` virtual paths) must enforce inline closure budget and record fallback stats: {:?}",
+        dec.stats.fallback_comments
+    );
+    assert!(
+        dec.text.len() < 512 * 1024,
+        "24-level uncaptured diamond DAG output must stay bounded (< 512 KiB), got {} bytes",
+        dec.text.len()
+    );
+}
+
+#[test]
+fn strengthened_non_null_bridge_slot_guard_and_parenthesized_arrow_return_union() {
+    let mut m = new_static_module();
+    let cls_obj = add_class(
+        &mut m,
+        "Lstd/core/Object;",
+        "Object",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_str = add_class(
+        &mut m,
+        "Lstd/core/String;",
+        "String",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_fn0 = add_class(
+        &mut m,
+        "Lstd/core/Function0;",
+        "Function0",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_fn1 = add_class(
+        &mut m,
+        "Lstd/core/Function1;",
+        "Function1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::INTERFACE | Modifiers::EXTERNAL,
+    );
+    let cls_lam_obj = add_class(
+        &mut m,
+        "Lstd/core/LambdaObject;",
+        "LambdaObject",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    let cls_lam1 = add_class(
+        &mut m,
+        "Lstd/core/Lambda1;",
+        "Lambda1",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+    );
+    m.classes[cls_lam1.index()].super_class = Some(cls_lam_obj);
+    m.classes[cls_lam1.index()].interfaces.push(cls_fn1);
+    let (fn_lam1_ctor, _) = add_static_func(
+        &mut m,
+        cls_lam1,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::EXTERNAL,
+        vec![Ty::Static(StaticTy::Reference(cls_lam1))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    let cls_glob = add_class(
+        &mut m,
+        "Lpkg/ETSGLOBAL;",
+        "ETSGLOBAL",
+        ClassRole::Global,
+        Modifiers::PUBLIC,
+    );
+
+    // 1. `build_bridge_target_slot_guards`: helper declares `p: String` (`non_null: false` declared guard)
+    //    AND its entry block executes `Op::EtsNullCheck { val: p }` (strengthening `non_null |= true`!).
+    //    Sibling `invoke0` passing `undefined` MUST be rejected (`forbids_undefined_arg() == true`)!
+    let (fn_nonnull_str_helper, nhp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "lambda_invoke$nonnull_str_guard",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::SYNTHETIC,
+        vec![Ty::Static(StaticTy::Reference(cls_str))],
+        Ty::Static(StaticTy::Reference(cls_str)),
+        &["s"],
+    );
+    {
+        let b = add_block(&mut m, fn_nonnull_str_helper);
+        push_void(&mut m, b, Op::EtsNullCheck { val: nhp[0] });
+        push_void(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(nhp[0]),
+            },
+        );
+    }
+
+    let cls_guarded = add_class(
+        &mut m,
+        "Lpkg/StrengthenedNonNullGuardCarrier;",
+        "StrengthenedNonNullGuardCarrier",
+        ClassRole::Normal,
+        Modifiers::PUBLIC | Modifiers::FINAL | Modifiers::SYNTHETIC,
+    );
+    m.classes[cls_guarded.index()].super_class = Some(cls_lam1);
+    m.classes[cls_guarded.index()].interfaces.push(cls_fn0);
+    let (ctor_guarded, gcp) = add_static_func(
+        &mut m,
+        cls_guarded,
+        "<ctor>",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_guarded))],
+        Ty::Static(StaticTy::Void),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, ctor_guarded);
+        let _ = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: fn_lam1_ctor,
+                args: Box::new([gcp[0]]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: None });
+    }
+    let (fn_guarded_inv1, g1p) = add_static_func(
+        &mut m,
+        cls_guarded,
+        "invoke1",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![
+            Ty::Static(StaticTy::Reference(cls_guarded)),
+            Ty::Static(StaticTy::Reference(cls_obj)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this", "a"],
+    );
+    {
+        let b = add_block(&mut m, fn_guarded_inv1);
+        let casted = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CheckCast {
+                val: g1p[1],
+                target: cls_str,
+                non_null: true,
+            },
+        );
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_str)),
+            Op::CallStatic {
+                callee: fn_nonnull_str_helper,
+                args: Box::new([casted]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+    let (fn_guarded_inv0, g0p) = add_static_func(
+        &mut m,
+        cls_guarded,
+        "invoke0",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC,
+        vec![Ty::Static(StaticTy::Reference(cls_guarded))],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["this"],
+    );
+    {
+        let b = add_block(&mut m, fn_guarded_inv0);
+        let u = const_undef(&mut m, b);
+        let r = push_val(
+            &mut m,
+            b,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_guarded_inv1,
+                receiver: g0p[0],
+                args: Box::new([u]),
+            },
+        );
+        push_void(&mut m, b, Op::Return { value: Some(r) });
+    }
+
+    // 2. Signatureless function returning both `Function0` (`() => Any`) and `String` (`string`)
+    //    must parenthesize the arrow arm via `join_canonical_static_union`: `(() => Any) | string`.
+    let (fn_union_ret, urp) = add_static_func(
+        &mut m,
+        cls_glob,
+        "inferArrowOrStringReturn",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        Modifiers::PUBLIC | Modifiers::STATIC,
+        vec![
+            Ty::Static(StaticTy::U1),
+            Ty::Static(StaticTy::Reference(cls_fn0)),
+            Ty::Static(StaticTy::Reference(cls_str)),
+        ],
+        Ty::Static(StaticTy::Reference(cls_obj)),
+        &["flag", "cb", "label"],
+    );
+    // Drop `sig.return_ty` so `infer_return_ty_from_body` infers the union return type!
+    m.func_mut(fn_union_ret)
+        .unwrap()
+        .sig
+        .as_mut()
+        .unwrap()
+        .return_ty = None;
+    {
+        let b0 = add_block(&mut m, fn_union_ret);
+        let b_t = add_block(&mut m, fn_union_ret);
+        let b_f = add_block(&mut m, fn_union_ret);
+        let g = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Reference(cls_guarded)),
+            Op::NewObject { class: cls_guarded },
+        );
+        let _ = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Void),
+            Op::CallStatic {
+                callee: ctor_guarded,
+                args: Box::new([g]),
+            },
+        );
+        let _ = push_val(
+            &mut m,
+            b0,
+            Ty::Static(StaticTy::Reference(cls_obj)),
+            Op::CallVirt {
+                callee: fn_guarded_inv0,
+                receiver: g,
+                args: Box::new([]),
+            },
+        );
+        push_void(
+            &mut m,
+            b0,
+            Op::CondBranch {
+                cond: urp[0],
+                true_dest: b_t,
+                false_dest: b_f,
+            },
+        );
+        add_normal_edge(&mut m, b0, b_t);
+        add_normal_edge(&mut m, b0, b_f);
+        push_void(
+            &mut m,
+            b_t,
+            Op::Return {
+                value: Some(urp[1]),
+            },
+        );
+        push_void(
+            &mut m,
+            b_f,
+            Op::Return {
+                value: Some(urp[2]),
+            },
+        );
+    }
+
+    assert_verified(&m);
+    let dec = decompile_module(&m, &EmitOptions::default());
+    assert!(
+        dec.text
+            .contains("export final class StrengthenedNonNullGuardCarrier"),
+        "entry-block `EtsNullCheck` strengthening `non_null |= true` over declared `String` param must reject `invoke0` forwarding `undefined`:\n{}",
+        dec.text
+    );
+    assert!(
+        dec.text.contains("): (() => Any) | string {"),
+        "inferred multi-return union with arrow arm must parenthesize `(() => Any) | string`:\n{}",
         dec.text
     );
 }

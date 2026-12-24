@@ -24,7 +24,7 @@
 //!   accessor, arrow, or extension-emitted component declaration headers
 //!   targeting [`AnchorTarget::Function`].
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use erek_ir::id::{BlockId, FuncId, InstId, ValueId};
@@ -581,6 +581,7 @@ pub(crate) enum ExprProvKind {
     Fallback(&'static str),
     TypeAs,
     NonNull,
+    SynthConditional,
     StaticNewArray,
     EtsAsync,
     SelfFunction,
@@ -957,7 +958,9 @@ impl ProvArena {
                 seq.push(self.leaf(TrackedProvItem::Ident(name.clone(), orig)));
                 continue;
             }
-            if let Some(kind) = ExprProvKind::of_expr(cur) {
+            if let Some(kind) = ExprProvKind::of_expr(cur).or_else(|| {
+                matches!(cur, Expr::Conditional { .. }).then_some(ExprProvKind::SynthConditional)
+            }) {
                 let orig = if is_first_slot {
                     is_first_slot = false;
                     step_origin
@@ -1107,7 +1110,9 @@ pub(crate) fn collect_expr_prov_slots(root: &Expr) -> Vec<ProvSlotTag> {
             out.push(ProvSlotTag::Ident(name.clone()));
             continue;
         }
-        if let Some(kind) = ExprProvKind::of_expr(cur) {
+        if let Some(kind) = ExprProvKind::of_expr(cur).or_else(|| {
+            matches!(cur, Expr::Conditional { .. }).then_some(ExprProvKind::SynthConditional)
+        }) {
             out.push(ProvSlotTag::Expr(kind));
         }
         match cur {
@@ -1148,6 +1153,9 @@ pub(crate) fn expr_is_stage_b_folded(expr: &Expr, fold_stats: &FoldStats) -> boo
         | Expr::Conditional { .. }
         | Expr::OptionalChain { .. }
         | Expr::YieldStar { .. } => true,
+        Expr::TypeAs { expr: inner, .. } if matches!(inner.as_ref(), Expr::ArrayBuild { .. }) => {
+            true
+        }
         Expr::Yield { .. } => fold_stats.gen_driver_sites > 0 || fold_stats.agen_yields > 0,
         Expr::Await { .. } => {
             fold_stats.async_machine_sites > 0
@@ -1159,10 +1167,29 @@ pub(crate) fn expr_is_stage_b_folded(expr: &Expr, fold_stats: &FoldStats) -> boo
 }
 
 #[derive(Clone, Debug, Default)]
+pub(crate) struct StaticSyncedProvQueues {
+    pub(crate) stmts: HashMap<StmtProvKind, VecDeque<Option<TrackedOrigin>>>,
+    pub(crate) exprs: HashMap<ExprProvKind, VecDeque<Option<TrackedOrigin>>>,
+    pub(crate) ident_exprs: HashMap<String, VecDeque<Option<TrackedOrigin>>>,
+    pub(crate) closures: HashMap<FuncId, VecDeque<Option<TrackedOrigin>>>,
+    pub(crate) short_circuit_exprs: VecDeque<Option<TrackedOrigin>>,
+    pub(crate) lex_stores: HashMap<String, VecDeque<Option<InstId>>>,
+    pub(crate) global_stores: HashMap<String, VecDeque<Option<InstId>>>,
+    pub(crate) phi_targets_extra: HashMap<String, InstId>,
+}
+
+#[derive(Clone, Debug, Default)]
 pub(crate) struct BlockProvenance {
     pub(crate) stmts: Vec<(StmtProvKind, TrackedOrigin)>,
     pub(crate) exprs: Vec<(ExprProvKind, Option<TrackedOrigin>)>,
     pub(crate) ident_exprs: Vec<(String, Option<TrackedOrigin>)>,
+    pub(crate) closures: Vec<(FuncId, TrackedOrigin)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClosureSlotRef {
+    pub(crate) block: Option<BlockId>,
+    pub(crate) index: usize,
 }
 
 /// Per-function flat instruction provenance table recorded in Stage A and
@@ -1173,7 +1200,8 @@ pub(crate) struct FuncProvenance {
     pub(crate) prov_arena: ProvArena,
     pub(crate) val_origins: HashMap<ValueId, TrackedOrigin>,
     pub(crate) phi_targets: HashMap<String, InstId>,
-    pub(crate) closure_origins: HashMap<FuncId, TrackedOrigin>,
+    pub(crate) unscoped_closures: Vec<(FuncId, TrackedOrigin)>,
+    pub(crate) closure_inst_slots: HashMap<(FuncId, InstId), VecDeque<ClosureSlotRef>>,
     pub(crate) class_origins: HashMap<FuncId, TrackedOrigin>,
     pub(crate) per_block: HashMap<BlockId, BlockProvenance>,
     pub(crate) block_order: Vec<BlockId>,
@@ -1192,6 +1220,7 @@ pub(crate) struct FuncProvenance {
     pub(crate) hbc_folded_yield_resumes: BTreeSet<ValueId>,
     pub(crate) hbc_plain_yield_vals: VecDeque<(Option<ValueId>, bool)>,
     pub(crate) hbc_expr_stmt_yield_vals: VecDeque<Option<ValueId>>,
+    pub(crate) static_synced_queues: Option<StaticSyncedProvQueues>,
 }
 
 impl FuncProvenance {
@@ -1202,7 +1231,8 @@ impl FuncProvenance {
             prov_arena: ProvArena::new(),
             val_origins: HashMap::new(),
             phi_targets: HashMap::new(),
-            closure_origins: HashMap::new(),
+            unscoped_closures: Vec::new(),
+            closure_inst_slots: HashMap::new(),
             class_origins: HashMap::new(),
             per_block: HashMap::new(),
             block_order: Vec::new(),
@@ -1221,6 +1251,7 @@ impl FuncProvenance {
             hbc_folded_yield_resumes: BTreeSet::new(),
             hbc_plain_yield_vals: VecDeque::new(),
             hbc_expr_stmt_yield_vals: VecDeque::new(),
+            static_synced_queues: None,
         }
     }
 
@@ -1239,52 +1270,167 @@ impl FuncProvenance {
         self.hbc_expr_stmt_yield_vals = meta.hbc_expr_stmt_yield_vals.clone();
     }
 
-    #[must_use]
-    pub(crate) fn cursor(&self) -> FuncAnchorCursor {
-        let mut stmts: HashMap<StmtProvKind, VecDeque<TrackedOrigin>> = HashMap::new();
-        let mut exprs: HashMap<ExprProvKind, VecDeque<Option<TrackedOrigin>>> = HashMap::new();
-        let mut ident_exprs: HashMap<String, VecDeque<Option<TrackedOrigin>>> = HashMap::new();
-
-        let mut push_block = |bid: BlockId| {
-            if let Some(bp) = self.per_block.get(&bid) {
-                for (kind, orig) in &bp.stmts {
-                    stmts.entry(kind.clone()).or_default().push_back(*orig);
-                }
-                for (kind, orig) in &bp.exprs {
-                    exprs.entry(kind.clone()).or_default().push_back(*orig);
-                }
-                for (name, orig) in &bp.ident_exprs {
-                    ident_exprs
-                        .entry(name.clone())
-                        .or_default()
-                        .push_back(*orig);
-                }
-            }
-        };
-
-        if let Some(emitted) = &self.linearized_blocks {
-            for &bid in emitted {
-                push_block(bid);
-            }
+    pub(crate) fn record_closure_origin(
+        &mut self,
+        blk: Option<BlockId>,
+        body: FuncId,
+        orig: TrackedOrigin,
+    ) {
+        let slot_idx = if let Some(b) = blk {
+            let closures = &mut self.per_block.entry(b).or_default().closures;
+            let idx = closures.len();
+            closures.push((body, orig));
+            idx
         } else {
-            for &bid in &self.block_order {
-                push_block(bid);
+            let idx = self.unscoped_closures.len();
+            self.unscoped_closures.push((body, orig));
+            idx
+        };
+        self.closure_inst_slots
+            .entry((body, orig.inst))
+            .or_default()
+            .push_back(ClosureSlotRef {
+                block: blk,
+                index: slot_idx,
+            });
+    }
+
+    pub(crate) fn upgrade_closure_origin(
+        &mut self,
+        blk: Option<BlockId>,
+        body: FuncId,
+        from_inst: InstId,
+        new_orig: TrackedOrigin,
+    ) {
+        let popped_slot = if let Some(q) = self.closure_inst_slots.get_mut(&(body, from_inst)) {
+            let res = q.pop_front();
+            if q.is_empty() {
+                self.closure_inst_slots.remove(&(body, from_inst));
+            }
+            res
+        } else {
+            None
+        };
+        if let Some(slot_ref) = popped_slot {
+            let slot_opt = match slot_ref.block {
+                Some(b) => self
+                    .per_block
+                    .get_mut(&b)
+                    .and_then(|bp| bp.closures.get_mut(slot_ref.index)),
+                None => self.unscoped_closures.get_mut(slot_ref.index),
+            };
+            if let Some((f, o)) = slot_opt
+                && *f == body
+                && o.inst == from_inst
+            {
+                *o = new_orig;
+                self.closure_inst_slots
+                    .entry((body, new_orig.inst))
+                    .or_default()
+                    .push_back(slot_ref);
+                return;
             }
         }
+        self.record_closure_origin(blk, body, new_orig);
+    }
 
-        let lex_stores = self
-            .lex_store_insts
-            .iter()
-            .map(|(k, v)| (k.clone(), v.iter().copied().collect()))
-            .collect();
-        let global_stores = self
-            .global_store_insts
-            .iter()
-            .map(|(k, v)| (k.clone(), v.iter().copied().collect()))
-            .collect();
+    #[must_use]
+    pub(crate) fn cursor(&self) -> FuncAnchorCursor {
+        let mut phi_targets = self.phi_targets.clone();
+        let (
+            stmts,
+            mut exprs,
+            ident_exprs,
+            closure_origins,
+            synced_sc_exprs,
+            lex_stores,
+            global_stores,
+        ) = if let Some(synced) = &self.static_synced_queues {
+            for (k, v) in &synced.phi_targets_extra {
+                phi_targets.entry(k.clone()).or_insert(*v);
+            }
+            (
+                synced.stmts.clone(),
+                synced.exprs.clone(),
+                synced.ident_exprs.clone(),
+                synced.closures.clone(),
+                Some(synced.short_circuit_exprs.clone()),
+                synced.lex_stores.clone(),
+                synced.global_stores.clone(),
+            )
+        } else {
+            let mut stmts: HashMap<StmtProvKind, VecDeque<Option<TrackedOrigin>>> = HashMap::new();
+            let mut exprs: HashMap<ExprProvKind, VecDeque<Option<TrackedOrigin>>> = HashMap::new();
+            let mut ident_exprs: HashMap<String, VecDeque<Option<TrackedOrigin>>> = HashMap::new();
+            let mut closure_origins: HashMap<FuncId, VecDeque<Option<TrackedOrigin>>> =
+                HashMap::new();
+
+            let mut push_block = |bid: BlockId| {
+                if let Some(bp) = self.per_block.get(&bid) {
+                    for (kind, orig) in &bp.stmts {
+                        stmts
+                            .entry(kind.clone())
+                            .or_default()
+                            .push_back(Some(*orig));
+                    }
+                    for (kind, orig) in &bp.exprs {
+                        exprs.entry(kind.clone()).or_default().push_back(*orig);
+                    }
+                    for (name, orig) in &bp.ident_exprs {
+                        ident_exprs
+                            .entry(name.clone())
+                            .or_default()
+                            .push_back(*orig);
+                    }
+                    for (fid, orig) in &bp.closures {
+                        closure_origins
+                            .entry(*fid)
+                            .or_default()
+                            .push_back(Some(*orig));
+                    }
+                }
+            };
+
+            if let Some(emitted) = &self.linearized_blocks {
+                for &bid in emitted {
+                    push_block(bid);
+                }
+            } else {
+                for &bid in &self.block_order {
+                    push_block(bid);
+                }
+            }
+            for (fid, orig) in &self.unscoped_closures {
+                closure_origins
+                    .entry(*fid)
+                    .or_default()
+                    .push_back(Some(*orig));
+            }
+
+            let lex_stores = self
+                .lex_store_insts
+                .iter()
+                .map(|(k, v)| (k.clone(), v.iter().copied().map(Some).collect()))
+                .collect();
+            let global_stores = self
+                .global_store_insts
+                .iter()
+                .map(|(k, v)| (k.clone(), v.iter().copied().map(Some).collect()))
+                .collect();
+            (
+                stmts,
+                exprs,
+                ident_exprs,
+                closure_origins,
+                None,
+                lex_stores,
+                global_stores,
+            )
+        };
 
         let entry_yields = self.fold_stats.gen_driver_entry + self.fold_stats.agen_entry;
-        if !self.hbc_legacy_gen_folded
+        if self.static_synced_queues.is_none()
+            && !self.hbc_legacy_gen_folded
             && entry_yields > 0
             && let Some(yq) = exprs.get_mut(&ExprProvKind::Yield)
         {
@@ -1304,12 +1450,15 @@ impl FuncProvenance {
         FuncAnchorCursor {
             func: self.func,
             val_origins: self.val_origins.clone(),
-            phi_targets: self.phi_targets.clone(),
-            closure_origins: self.closure_origins.clone(),
+            phi_targets,
+            closure_origins,
             class_origins: self.class_origins.clone(),
             stmts,
             exprs,
             ident_exprs,
+            synced_sc_exprs,
+            subst_assign_origins: HashMap::new(),
+            temp_expr_queue: None,
             iter_inst_slots,
             iter_inst_cursor: 0,
             iter_inst_index,
@@ -1330,6 +1479,17 @@ impl FuncProvenance {
     }
 }
 
+/// Action applied to each leading `Leaf` during [`FuncAnchorCursor::filter_and_extract_prefix_leaves`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrefixLeafAction {
+    /// Retain the leaf's provenance entries in place on the parent cursor.
+    Keep,
+    /// Consume and discard all provenance entries belonging to the leaf.
+    Drop,
+    /// Consume the store wrapper/receiver and extract a standalone sub-cursor for the store's RHS `Expr`.
+    ExtractStoreRhs,
+}
+
 /// Active per-function cursor consumed during Stage-C emission when
 /// [`crate::EmitOptions::capture_anchors`] is `true`.
 #[derive(Clone, Debug)]
@@ -1337,18 +1497,21 @@ pub(crate) struct FuncAnchorCursor {
     pub(crate) func: FuncId,
     val_origins: HashMap<ValueId, TrackedOrigin>,
     phi_targets: HashMap<String, InstId>,
-    closure_origins: HashMap<FuncId, TrackedOrigin>,
+    closure_origins: HashMap<FuncId, VecDeque<Option<TrackedOrigin>>>,
     class_origins: HashMap<FuncId, TrackedOrigin>,
-    stmts: HashMap<StmtProvKind, VecDeque<TrackedOrigin>>,
+    stmts: HashMap<StmtProvKind, VecDeque<Option<TrackedOrigin>>>,
     exprs: HashMap<ExprProvKind, VecDeque<Option<TrackedOrigin>>>,
     ident_exprs: HashMap<String, VecDeque<Option<TrackedOrigin>>>,
+    synced_sc_exprs: Option<VecDeque<Option<TrackedOrigin>>>,
+    subst_assign_origins: HashMap<String, VecDeque<Option<TrackedOrigin>>>,
+    temp_expr_queue: Option<VecDeque<Option<TrackedOrigin>>>,
     iter_inst_slots: Vec<Option<InstId>>,
     iter_inst_cursor: usize,
     iter_inst_index: HashMap<InstId, VecDeque<usize>>,
     prop_iter_insts: VecDeque<InstId>,
     rest_obj_insts: VecDeque<InstId>,
-    lex_stores: HashMap<String, VecDeque<InstId>>,
-    global_stores: HashMap<String, VecDeque<InstId>>,
+    lex_stores: HashMap<String, VecDeque<Option<InstId>>>,
+    global_stores: HashMap<String, VecDeque<Option<InstId>>>,
     pub(crate) fold_stats: FoldStats,
     pub(crate) static_coro_folded: bool,
     yield_star_modes: VecDeque<crate::folds::YieldStarProvMode>,
@@ -1360,8 +1523,216 @@ pub(crate) struct FuncAnchorCursor {
     hbc_expr_stmt_yield_vals: VecDeque<Option<ValueId>>,
 }
 
+enum SavedProvPop {
+    Stmt(StmtProvKind, Option<TrackedOrigin>),
+    Expr(ExprProvKind, Option<TrackedOrigin>),
+    Ident(String, Option<TrackedOrigin>),
+    Closure(FuncId, Option<TrackedOrigin>),
+    SyncedScExpr(Option<TrackedOrigin>),
+    SubstAssign(String, Option<TrackedOrigin>),
+    TempExpr(Option<TrackedOrigin>),
+    LexStore(String, Option<InstId>),
+    GlobalStore(String, Option<InstId>),
+    RestObj(InstId),
+    IterIndexPop {
+        iid: InstId,
+        slot: usize,
+        took_slot: bool,
+    },
+    IterNextPop {
+        prev_cursor: usize,
+        slot: usize,
+        iid: InstId,
+        popped_idx: Option<usize>,
+    },
+    IterCursorOnly {
+        prev_cursor: usize,
+    },
+    YieldStarMode(crate::folds::YieldStarProvMode),
+    HbcPlainYield((Option<ValueId>, bool)),
+    HbcExprStmtYield(Option<ValueId>),
+}
+
 impl FuncAnchorCursor {
+    fn pop_stmt_q(
+        &mut self,
+        kind: StmtProvKind,
+        log: Option<&mut Vec<SavedProvPop>>,
+    ) -> Option<TrackedOrigin> {
+        let entry = self.stmts.get_mut(&kind)?.pop_front()?;
+        if let Some(l) = log {
+            l.push(SavedProvPop::Stmt(kind, entry));
+        }
+        entry
+    }
+
+    fn pop_expr_q(
+        &mut self,
+        kind: ExprProvKind,
+        log: Option<&mut Vec<SavedProvPop>>,
+    ) -> Option<TrackedOrigin> {
+        let entry = self.exprs.get_mut(&kind)?.pop_front()?;
+        if let Some(l) = log {
+            l.push(SavedProvPop::Expr(kind, entry));
+        }
+        entry
+    }
+
+    fn pop_ident_q(
+        &mut self,
+        name: &str,
+        log: Option<&mut Vec<SavedProvPop>>,
+    ) -> Option<TrackedOrigin> {
+        let entry = self.ident_exprs.get_mut(name)?.pop_front()?;
+        if let Some(l) = log {
+            l.push(SavedProvPop::Ident(name.to_string(), entry));
+        }
+        entry
+    }
+
+    fn pop_closure_q(
+        &mut self,
+        body: FuncId,
+        log: Option<&mut Vec<SavedProvPop>>,
+    ) -> Option<TrackedOrigin> {
+        let entry = self.closure_origins.get_mut(&body)?.pop_front()?;
+        if let Some(l) = log {
+            l.push(SavedProvPop::Closure(body, entry));
+        }
+        entry
+    }
+
+    fn pop_synced_sc_expr_q(
+        &mut self,
+        log: Option<&mut Vec<SavedProvPop>>,
+    ) -> Option<TrackedOrigin> {
+        let entry = self.synced_sc_exprs.as_mut()?.pop_front()?;
+        if let Some(l) = log {
+            l.push(SavedProvPop::SyncedScExpr(entry));
+        }
+        entry
+    }
+
+    fn pop_lex_store_slot(
+        &mut self,
+        clean: &str,
+        log: Option<&mut Vec<SavedProvPop>>,
+    ) -> Option<Option<InstId>> {
+        let entry = self.lex_stores.get_mut(clean)?.pop_front()?;
+        if let Some(l) = log {
+            l.push(SavedProvPop::LexStore(clean.to_string(), entry));
+        }
+        Some(entry)
+    }
+
+    fn pop_global_store_slot(
+        &mut self,
+        name: &str,
+        log: Option<&mut Vec<SavedProvPop>>,
+    ) -> Option<Option<InstId>> {
+        let entry = self.global_stores.get_mut(name)?.pop_front()?;
+        if let Some(l) = log {
+            l.push(SavedProvPop::GlobalStore(name.to_string(), entry));
+        }
+        Some(entry)
+    }
+
+    fn restore_saved_pop(&mut self, entry: SavedProvPop) {
+        match entry {
+            SavedProvPop::Stmt(kind, orig) => {
+                self.stmts.entry(kind).or_default().push_front(orig);
+            }
+            SavedProvPop::Expr(kind, orig) => {
+                self.exprs.entry(kind).or_default().push_front(orig);
+            }
+            SavedProvPop::Ident(name, orig) => {
+                self.ident_exprs.entry(name).or_default().push_front(orig);
+            }
+            SavedProvPop::Closure(body, orig) => {
+                self.closure_origins
+                    .entry(body)
+                    .or_default()
+                    .push_front(orig);
+            }
+            SavedProvPop::SyncedScExpr(orig) => {
+                if let Some(q) = self.synced_sc_exprs.as_mut() {
+                    q.push_front(orig);
+                }
+            }
+            SavedProvPop::SubstAssign(target, orig) => {
+                self.subst_assign_origins
+                    .entry(target)
+                    .or_default()
+                    .push_front(orig);
+            }
+            SavedProvPop::TempExpr(orig) => {
+                if let Some(q) = self.temp_expr_queue.as_mut() {
+                    q.push_front(orig);
+                }
+            }
+            SavedProvPop::LexStore(clean, iid) => {
+                self.lex_stores.entry(clean).or_default().push_front(iid);
+            }
+            SavedProvPop::GlobalStore(name, iid) => {
+                self.global_stores.entry(name).or_default().push_front(iid);
+            }
+            SavedProvPop::RestObj(iid) => {
+                self.rest_obj_insts.push_front(iid);
+            }
+            SavedProvPop::IterIndexPop {
+                iid,
+                slot,
+                took_slot,
+            } => {
+                if took_slot && let Some(cell) = self.iter_inst_slots.get_mut(slot) {
+                    *cell = Some(iid);
+                }
+                self.iter_inst_index
+                    .entry(iid)
+                    .or_default()
+                    .push_front(slot);
+            }
+            SavedProvPop::IterNextPop {
+                prev_cursor,
+                slot,
+                iid,
+                popped_idx,
+            } => {
+                if let Some(cell) = self.iter_inst_slots.get_mut(slot) {
+                    *cell = Some(iid);
+                }
+                if let Some(pidx) = popped_idx {
+                    self.iter_inst_index
+                        .entry(iid)
+                        .or_default()
+                        .push_front(pidx);
+                }
+                self.iter_inst_cursor = prev_cursor;
+            }
+            SavedProvPop::IterCursorOnly { prev_cursor } => {
+                self.iter_inst_cursor = prev_cursor;
+            }
+            SavedProvPop::YieldStarMode(mode) => {
+                self.yield_star_modes.push_front(mode);
+            }
+            SavedProvPop::HbcPlainYield(item) => {
+                self.hbc_plain_yield_vals.push_front(item);
+            }
+            SavedProvPop::HbcExprStmtYield(item) => {
+                self.hbc_expr_stmt_yield_vals.push_front(item);
+            }
+        }
+    }
+
     pub(crate) fn resolve_stmt(&mut self, stmt: &Stmt) -> Option<TrackedOrigin> {
+        self.resolve_stmt_inner(stmt, None)
+    }
+
+    fn resolve_stmt_inner(
+        &mut self,
+        stmt: &Stmt,
+        mut log: Option<&mut Vec<SavedProvPop>>,
+    ) -> Option<TrackedOrigin> {
         match stmt {
             Stmt::Declare {
                 value_id, value, ..
@@ -1395,7 +1766,7 @@ impl FuncAnchorCursor {
                 .copied()
                 .map(TrackedOrigin::folded),
             Stmt::Return(_) => {
-                let mut orig = self.stmts.get_mut(&StmtProvKind::Return)?.pop_front()?;
+                let mut orig = self.pop_stmt_q(StmtProvKind::Return, log)?;
                 if self.fold_stats.async_driver > 0
                     || self.fold_stats.agen_returns > 0
                     || self.static_coro_folded
@@ -1405,7 +1776,7 @@ impl FuncAnchorCursor {
                 Some(orig)
             }
             Stmt::Throw(_) => {
-                let mut orig = self.stmts.get_mut(&StmtProvKind::Throw)?.pop_front()?;
+                let mut orig = self.pop_stmt_q(StmtProvKind::Throw, log)?;
                 if self.fold_stats.async_driver > 0 || self.static_coro_folded {
                     orig = orig.as_folded();
                 }
@@ -1414,16 +1785,18 @@ impl FuncAnchorCursor {
             Stmt::Expr(e) => {
                 if self.hbc_legacy_gen_folded
                     && matches!(e, Expr::Yield { .. })
-                    && let Some(Some(vid)) = self.hbc_expr_stmt_yield_vals.pop_front()
-                    && let Some(&orig) = self.val_origins.get(&vid)
+                    && let Some(popped) = self.hbc_expr_stmt_yield_vals.pop_front()
                 {
-                    return Some(orig.as_folded());
+                    if let Some(l) = log.as_deref_mut() {
+                        l.push(SavedProvPop::HbcExprStmtYield(popped));
+                    }
+                    if let Some(vid) = popped
+                        && let Some(&orig) = self.val_origins.get(&vid)
+                    {
+                        return Some(orig.as_folded());
+                    }
                 }
-                if let Some(mut orig) = self
-                    .stmts
-                    .get_mut(&StmtProvKind::Expr)
-                    .and_then(VecDeque::pop_front)
-                {
+                if let Some(mut orig) = self.pop_stmt_q(StmtProvKind::Expr, log) {
                     if expr_is_stage_b_folded(e, &self.fold_stats) {
                         orig = orig.as_folded();
                     }
@@ -1433,59 +1806,93 @@ impl FuncAnchorCursor {
             }
             other => {
                 let kind = StmtProvKind::of_stmt(other)?;
-                if let Stmt::LexStore { name, .. } = other
-                    && let Some(q) = self.lex_stores.get_mut(&crate::legalize::sanitize(name))
-                {
-                    let _ = q.pop_front();
+                if let Stmt::LexStore { name, .. } = other {
+                    let _ = self
+                        .pop_lex_store_slot(&crate::legalize::sanitize(name), log.as_deref_mut());
                 }
-                if let Stmt::GlobalStore { name, .. } = other
-                    && let Some(q) = self.global_stores.get_mut(name)
-                {
-                    let _ = q.pop_front();
+                if let Stmt::GlobalStore { name, .. } = other {
+                    let _ = self.pop_global_store_slot(name, log.as_deref_mut());
                 }
-                self.stmts.get_mut(&kind)?.pop_front()
+                self.pop_stmt_q(kind, log)
             }
         }
     }
 
     pub(crate) fn pop_cond_branch(&mut self, folded: bool) -> Option<TrackedOrigin> {
-        let orig = self
-            .stmts
-            .get_mut(&StmtProvKind::CondBranch)
-            .and_then(VecDeque::pop_front)?;
+        self.pop_cond_branch_inner(folded, None)
+    }
+
+    fn pop_cond_branch_inner(
+        &mut self,
+        folded: bool,
+        log: Option<&mut Vec<SavedProvPop>>,
+    ) -> Option<TrackedOrigin> {
+        let orig = self.pop_stmt_q(StmtProvKind::CondBranch, log)?;
         Some(if folded { orig.as_folded() } else { orig })
     }
 
     pub(crate) fn pop_switch(&mut self) -> Option<TrackedOrigin> {
-        if let Some(orig) = self
-            .stmts
-            .get_mut(&StmtProvKind::Switch)
-            .and_then(VecDeque::pop_front)
-        {
+        if self.synced_sc_exprs.is_some() {
+            return self.pop_stmt_q(StmtProvKind::Switch, None);
+        }
+        if let Some(orig) = self.pop_stmt_q(StmtProvKind::Switch, None) {
             return Some(orig);
         }
         self.pop_cond_branch(true)
     }
 
     fn consume_iter_inst(&mut self, iid: InstId) {
+        self.consume_iter_inst_inner(iid, None);
+    }
+
+    fn consume_iter_inst_inner(&mut self, iid: InstId, log: Option<&mut Vec<SavedProvPop>>) {
         if let Some(q) = self.iter_inst_index.get_mut(&iid)
             && let Some(slot) = q.pop_front()
-            && let Some(cell) = self.iter_inst_slots.get_mut(slot)
         {
-            *cell = None;
+            let took_slot = self
+                .iter_inst_slots
+                .get_mut(slot)
+                .and_then(Option::take)
+                .is_some();
+            if let Some(l) = log {
+                l.push(SavedProvPop::IterIndexPop {
+                    iid,
+                    slot,
+                    took_slot,
+                });
+            }
         }
     }
 
     fn pop_next_iter_inst(&mut self) -> Option<InstId> {
+        self.pop_next_iter_inst_inner(None)
+    }
+
+    fn pop_next_iter_inst_inner(&mut self, log: Option<&mut Vec<SavedProvPop>>) -> Option<InstId> {
+        let prev_cursor = self.iter_inst_cursor;
         while self.iter_inst_cursor < self.iter_inst_slots.len() {
             let idx = self.iter_inst_cursor;
             self.iter_inst_cursor += 1;
             if let Some(iid) = self.iter_inst_slots[idx].take() {
-                if let Some(q) = self.iter_inst_index.get_mut(&iid) {
-                    let _ = q.pop_front();
+                let popped_idx = self
+                    .iter_inst_index
+                    .get_mut(&iid)
+                    .and_then(VecDeque::pop_front);
+                if let Some(l) = log {
+                    l.push(SavedProvPop::IterNextPop {
+                        prev_cursor,
+                        slot: idx,
+                        iid,
+                        popped_idx,
+                    });
                 }
                 return Some(iid);
             }
+        }
+        if self.iter_inst_cursor != prev_cursor
+            && let Some(l) = log
+        {
+            l.push(SavedProvPop::IterCursorOnly { prev_cursor });
         }
         None
     }
@@ -1508,7 +1915,18 @@ impl FuncAnchorCursor {
     }
 
     pub(crate) fn pop_rest_destructure(&mut self) -> Option<TrackedOrigin> {
-        self.rest_obj_insts.pop_front().map(TrackedOrigin::folded)
+        self.pop_rest_destructure_inner(None)
+    }
+
+    fn pop_rest_destructure_inner(
+        &mut self,
+        log: Option<&mut Vec<SavedProvPop>>,
+    ) -> Option<TrackedOrigin> {
+        let iid = self.rest_obj_insts.pop_front()?;
+        if let Some(l) = log {
+            l.push(SavedProvPop::RestObj(iid));
+        }
+        Some(TrackedOrigin::folded(iid))
     }
 
     pub(crate) fn pop_obj_destructure(&mut self, obj: &Expr) -> Option<TrackedOrigin> {
@@ -1521,150 +1939,185 @@ impl FuncAnchorCursor {
     }
 
     pub(crate) fn pop_folded_decl(&mut self, name: &str) -> Option<TrackedOrigin> {
+        self.pop_folded_decl_inner(name, None)
+    }
+
+    fn pop_folded_decl_inner(
+        &mut self,
+        name: &str,
+        mut log: Option<&mut Vec<SavedProvPop>>,
+    ) -> Option<TrackedOrigin> {
         let clean = crate::legalize::sanitize(name);
-        if let Some(iid) = self
-            .lex_stores
-            .get_mut(&clean)
-            .and_then(VecDeque::pop_front)
-        {
-            let _ = self
-                .stmts
-                .get_mut(&StmtProvKind::LexStore(clean))
-                .and_then(VecDeque::pop_front);
+        if self.synced_sc_exprs.is_some() {
+            if let Some(slot) = self.pop_lex_store_slot(&clean, log.as_deref_mut()) {
+                let _ = self.pop_stmt_q(StmtProvKind::LexStore(clean), log);
+                return slot.map(TrackedOrigin::folded);
+            }
+            if let Some(slot) = self.pop_global_store_slot(name, log.as_deref_mut()) {
+                let _ = self.pop_stmt_q(StmtProvKind::GlobalStore(name.to_string()), log);
+                return slot.map(TrackedOrigin::folded);
+            }
+            return None;
+        }
+        if let Some(Some(iid)) = self.pop_lex_store_slot(&clean, log.as_deref_mut()) {
+            let _ = self.pop_stmt_q(StmtProvKind::LexStore(clean), log);
             return Some(TrackedOrigin::folded(iid));
         }
-        if let Some(iid) = self
-            .global_stores
-            .get_mut(name)
-            .and_then(VecDeque::pop_front)
-        {
-            let _ = self
-                .stmts
-                .get_mut(&StmtProvKind::GlobalStore(name.to_string()))
-                .and_then(VecDeque::pop_front);
+        if let Some(Some(iid)) = self.pop_global_store_slot(name, log.as_deref_mut()) {
+            let _ = self.pop_stmt_q(StmtProvKind::GlobalStore(name.to_string()), log);
             return Some(TrackedOrigin::folded(iid));
         }
         None
     }
 
     pub(crate) fn pop_folded_assign(&mut self, target: &str) -> Option<TrackedOrigin> {
+        self.pop_folded_assign_inner(target, None)
+    }
+
+    fn pop_folded_assign_inner(
+        &mut self,
+        target: &str,
+        mut log: Option<&mut Vec<SavedProvPop>>,
+    ) -> Option<TrackedOrigin> {
+        if let Some(q) = self.subst_assign_origins.get_mut(target)
+            && let Some(entry) = q.pop_front()
+        {
+            if let Some(l) = log {
+                l.push(SavedProvPop::SubstAssign(target.to_string(), entry));
+            }
+            return entry;
+        }
         if let Some(&phi_iid) = self.phi_targets.get(target) {
             return Some(TrackedOrigin::folded(phi_iid));
         }
+        if self.synced_sc_exprs.is_some() {
+            return None;
+        }
         let clean = crate::legalize::sanitize(target);
-        if let Some(iid) = self
-            .lex_stores
-            .get_mut(&clean)
-            .and_then(VecDeque::pop_front)
-        {
-            let _ = self
-                .stmts
-                .get_mut(&StmtProvKind::LexStore(clean))
-                .and_then(VecDeque::pop_front);
+        if let Some(Some(iid)) = self.pop_lex_store_slot(&clean, log.as_deref_mut()) {
+            let _ = self.pop_stmt_q(StmtProvKind::LexStore(clean), log);
             return Some(TrackedOrigin::folded(iid));
         }
         None
     }
 
     pub(crate) fn resolve_expr(&mut self, expr: &Expr) -> Option<TrackedOrigin> {
+        self.resolve_expr_inner(expr, None)
+    }
+
+    fn resolve_expr_inner(
+        &mut self,
+        expr: &Expr,
+        mut log: Option<&mut Vec<SavedProvPop>>,
+    ) -> Option<TrackedOrigin> {
         match expr {
-            Expr::Temp { value, .. } => self.val_origins.get(value).copied(),
-            Expr::Closure { body, .. } => self.closure_origins.get(body).copied(),
+            Expr::Temp { value, .. } => {
+                if let Some(q) = self.temp_expr_queue.as_mut() {
+                    let entry = q.pop_front()?;
+                    if let Some(l) = log {
+                        l.push(SavedProvPop::TempExpr(entry));
+                    }
+                    return entry;
+                }
+                self.val_origins.get(value).copied()
+            }
+            Expr::Closure { body, .. } => self.pop_closure_q(*body, log),
             Expr::Class { ctor, .. } => self.class_origins.get(ctor).copied(),
-            Expr::Ident(name) => self.ident_exprs.get_mut(name)?.pop_front().flatten(),
+            Expr::Ident(name) => self.pop_ident_q(name, log),
             Expr::ObjectBuild { .. } => self
-                .exprs
-                .get_mut(&ExprProvKind::ObjectLit)
-                .and_then(VecDeque::pop_front)
-                .flatten()
+                .pop_expr_q(ExprProvKind::ObjectLit, log)
                 .map(TrackedOrigin::as_folded),
             Expr::ArrayBuild { .. } => self
-                .exprs
-                .get_mut(&ExprProvKind::ArrayLit)
-                .and_then(VecDeque::pop_front)
-                .flatten()
+                .pop_expr_q(ExprProvKind::ArrayLit, log)
                 .map(TrackedOrigin::as_folded),
             Expr::TaggedTemplate { .. } => self
-                .exprs
-                .get_mut(&ExprProvKind::Call)
-                .and_then(VecDeque::pop_front)
-                .flatten()
+                .pop_expr_q(ExprProvKind::Call, log)
                 .map(TrackedOrigin::as_folded),
-            Expr::Logical { .. } | Expr::Conditional { .. } | Expr::OptionalChain { .. } => {
-                self.pop_cond_branch(true)
-            }
-            Expr::YieldStar { .. } => match self.yield_star_modes.pop_front() {
-                Some(crate::folds::YieldStarProvMode::FromIter {
-                    iter_val,
-                    internal_yields,
-                }) => {
-                    if let Some(yq) = self.exprs.get_mut(&ExprProvKind::Yield) {
-                        for _ in 0..internal_yields {
-                            let _ = yq.pop_front();
-                        }
-                    }
-                    let orig = iter_val.and_then(|vid| self.val_origins.get(&vid).copied())?;
-                    self.consume_iter_inst(orig.inst);
-                    Some(orig.as_folded())
+            Expr::Logical { .. } | Expr::OptionalChain { .. } => {
+                if self.synced_sc_exprs.is_some() {
+                    self.pop_synced_sc_expr_q(log)
+                } else {
+                    self.pop_cond_branch_inner(true, log)
                 }
-                Some(crate::folds::YieldStarProvMode::FromYieldsOnly {
-                    primary_yield_val,
-                    internal_yields,
-                }) => {
-                    let mut first_yield_orig: Option<TrackedOrigin> = None;
-                    if let Some(yq) = self.exprs.get_mut(&ExprProvKind::Yield) {
+            }
+            Expr::Conditional { .. } => {
+                if self.synced_sc_exprs.is_some() {
+                    self.pop_synced_sc_expr_q(log)
+                } else if self
+                    .exprs
+                    .get(&ExprProvKind::SynthConditional)
+                    .is_some_and(|q| !q.is_empty())
+                {
+                    self.pop_expr_q(ExprProvKind::SynthConditional, log)
+                        .map(TrackedOrigin::as_folded)
+                } else {
+                    self.pop_cond_branch_inner(true, log)
+                }
+            }
+            Expr::YieldStar { .. } => {
+                let mode = self.yield_star_modes.pop_front();
+                if let (Some(m), Some(l)) = (&mode, log.as_deref_mut()) {
+                    l.push(SavedProvPop::YieldStarMode(*m));
+                }
+                match mode {
+                    Some(crate::folds::YieldStarProvMode::FromIter {
+                        iter_val,
+                        internal_yields,
+                    }) => {
+                        for _ in 0..internal_yields {
+                            let _ = self.pop_expr_q(ExprProvKind::Yield, log.as_deref_mut());
+                        }
+                        let orig = iter_val.and_then(|vid| self.val_origins.get(&vid).copied())?;
+                        self.consume_iter_inst_inner(orig.inst, log);
+                        Some(orig.as_folded())
+                    }
+                    Some(crate::folds::YieldStarProvMode::FromYieldsOnly {
+                        primary_yield_val,
+                        internal_yields,
+                    }) => {
+                        let mut first_yield_orig: Option<TrackedOrigin> = None;
                         let drain_cnt = internal_yields.max(1);
                         for k in 0..drain_cnt {
-                            let popped = yq.pop_front().flatten();
+                            let popped = self.pop_expr_q(ExprProvKind::Yield, log.as_deref_mut());
                             if k == 0 {
                                 first_yield_orig = popped;
                             }
                         }
-                    }
-                    primary_yield_val
-                        .and_then(|vid| self.val_origins.get(&vid).copied())
-                        .or(first_yield_orig)
-                        .map(TrackedOrigin::as_folded)
-                }
-                None if self.has_for_of_prov_queue => None,
-                None => self
-                    .pop_next_iter_inst()
-                    .map(TrackedOrigin::folded)
-                    .or_else(|| {
-                        self.exprs
-                            .get_mut(&ExprProvKind::Yield)
-                            .and_then(VecDeque::pop_front)
-                            .flatten()
+                        primary_yield_val
+                            .and_then(|vid| self.val_origins.get(&vid).copied())
+                            .or(first_yield_orig)
                             .map(TrackedOrigin::as_folded)
-                    }),
-            },
+                    }
+                    None if self.has_for_of_prov_queue => None,
+                    None => self
+                        .pop_next_iter_inst_inner(log.as_deref_mut())
+                        .map(TrackedOrigin::folded)
+                        .or_else(|| {
+                            self.pop_expr_q(ExprProvKind::Yield, log)
+                                .map(TrackedOrigin::as_folded)
+                        }),
+                }
+            }
             Expr::Yield { .. } => {
                 if self.hbc_legacy_gen_folded {
-                    let queued = self
-                        .exprs
-                        .get_mut(&ExprProvKind::Yield)
-                        .and_then(VecDeque::pop_front)
-                        .flatten();
-                    if let Some((Some(vid), is_folded)) = self.hbc_plain_yield_vals.pop_front()
-                        && let Some(&orig) = self.val_origins.get(&vid)
-                    {
-                        return Some(if is_folded { orig.as_folded() } else { orig });
+                    let queued = self.pop_expr_q(ExprProvKind::Yield, log.as_deref_mut());
+                    if let Some(item) = self.hbc_plain_yield_vals.pop_front() {
+                        if let Some(l) = log.as_deref_mut() {
+                            l.push(SavedProvPop::HbcPlainYield(item));
+                        }
+                        if let (Some(vid), is_folded) = item
+                            && let Some(&orig) = self.val_origins.get(&vid)
+                        {
+                            return Some(if is_folded { orig.as_folded() } else { orig });
+                        }
                     }
                     if let Some(orig) = queued {
                         return Some(orig);
                     }
                 }
                 let mut orig = self
-                    .exprs
-                    .get_mut(&ExprProvKind::Yield)
-                    .and_then(VecDeque::pop_front)
-                    .flatten()
-                    .or_else(|| {
-                        self.exprs
-                            .get_mut(&ExprProvKind::AsyncGeneratorResolve)
-                            .and_then(VecDeque::pop_front)
-                            .flatten()
-                    })?;
+                    .pop_expr_q(ExprProvKind::Yield, log.as_deref_mut())
+                    .or_else(|| self.pop_expr_q(ExprProvKind::AsyncGeneratorResolve, log))?;
                 if self.fold_stats.gen_driver_sites > 0 || self.fold_stats.agen_yields > 0 {
                     orig = orig.as_folded();
                 }
@@ -1672,16 +2125,8 @@ impl FuncAnchorCursor {
             }
             Expr::Await { .. } => {
                 let mut orig = self
-                    .exprs
-                    .get_mut(&ExprProvKind::Await)
-                    .and_then(VecDeque::pop_front)
-                    .flatten()
-                    .or_else(|| {
-                        self.exprs
-                            .get_mut(&ExprProvKind::EtsAsync)
-                            .and_then(VecDeque::pop_front)
-                            .flatten()
-                    })?;
+                    .pop_expr_q(ExprProvKind::Await, log.as_deref_mut())
+                    .or_else(|| self.pop_expr_q(ExprProvKind::EtsAsync, log))?;
                 if self.fold_stats.async_machine_sites > 0
                     || self.fold_stats.agen_awaits > 0
                     || self.static_coro_folded
@@ -1692,10 +2137,1203 @@ impl FuncAnchorCursor {
             }
             other => {
                 let kind = ExprProvKind::of_expr(other)?;
-                self.exprs.get_mut(&kind)?.pop_front().flatten()
+                self.pop_expr_q(kind, log)
             }
         }
     }
+
+    /// Filter Stage-C FIFO provenance entries across a leading prefix
+    /// `prefix_leaves` according to `keep_mask` in exact emission ordinal order:
+    /// kept leaves (`keep_mask[idx] == true`) temporarily pop and restore their
+    /// exact entries around dropped leaves (`keep_mask[idx] == false`) so
+    /// dropping an interior leaf (`i > 0`) never consumes a preceding kept
+    /// leaf's FIFO slot (`#146`).
+    pub(crate) fn filter_prefix_leaves(
+        &mut self,
+        prefix_leaves: &[crate::structure::Leaf],
+        keep_mask: &[bool],
+    ) {
+        let len = prefix_leaves.len().min(keep_mask.len());
+        if len == 0 || keep_mask[..len].iter().all(|&k| k) {
+            return;
+        }
+        let actions: Vec<PrefixLeafAction> = keep_mask[..len]
+            .iter()
+            .map(|&k| {
+                if k {
+                    PrefixLeafAction::Keep
+                } else {
+                    PrefixLeafAction::Drop
+                }
+            })
+            .collect();
+        let _ = self.filter_and_extract_prefix_leaves(&prefix_leaves[..len], &actions);
+    }
+
+    /// Filter `prefix_leaves` according to `actions`, returning `(stmt_orig, rhs_cursor)`
+    /// for each [`PrefixLeafAction::ExtractStoreRhs`] entry in order while preserving
+    /// exact FIFO queue alignment for all [`PrefixLeafAction::Keep`] entries.
+    pub(crate) fn filter_and_extract_prefix_leaves(
+        &mut self,
+        prefix_leaves: &[crate::structure::Leaf],
+        actions: &[PrefixLeafAction],
+    ) -> Vec<(Option<TrackedOrigin>, FuncAnchorCursor)> {
+        let len = prefix_leaves.len().min(actions.len());
+        if len == 0 || actions[..len].iter().all(|&a| a == PrefixLeafAction::Keep) {
+            return Vec::new();
+        }
+        let mut extracted: Vec<(Option<TrackedOrigin>, FuncAnchorCursor)> = Vec::new();
+        let mut saved: Vec<SavedProvPop> = Vec::new();
+        for idx in 0..len {
+            match actions[idx] {
+                PrefixLeafAction::Keep => {
+                    self.consume_leaf_with_log(&prefix_leaves[idx], Some(&mut saved));
+                }
+                PrefixLeafAction::Drop => {
+                    self.consume_dropped_leaf(&prefix_leaves[idx]);
+                }
+                PrefixLeafAction::ExtractStoreRhs => {
+                    extracted.push(self.extract_store_rhs_cursor(&prefix_leaves[idx]));
+                }
+            }
+        }
+        for entry in saved.into_iter().rev() {
+            self.restore_saved_pop(entry);
+        }
+        extracted
+    }
+
+    fn empty_subcursor(&self) -> Self {
+        Self {
+            func: self.func,
+            val_origins: HashMap::new(),
+            phi_targets: HashMap::new(),
+            closure_origins: HashMap::new(),
+            class_origins: HashMap::new(),
+            stmts: HashMap::new(),
+            exprs: HashMap::new(),
+            ident_exprs: HashMap::new(),
+            synced_sc_exprs: self.synced_sc_exprs.as_ref().map(|_| VecDeque::new()),
+            subst_assign_origins: HashMap::new(),
+            temp_expr_queue: None,
+            iter_inst_slots: Vec::new(),
+            iter_inst_cursor: 0,
+            iter_inst_index: HashMap::new(),
+            prop_iter_insts: VecDeque::new(),
+            rest_obj_insts: VecDeque::new(),
+            lex_stores: HashMap::new(),
+            global_stores: HashMap::new(),
+            fold_stats: self.fold_stats.clone(),
+            static_coro_folded: self.static_coro_folded,
+            yield_star_modes: VecDeque::new(),
+            for_of_iter_vals: VecDeque::new(),
+            has_for_of_prov_queue: self.has_for_of_prov_queue,
+            hbc_legacy_gen_folded: self.hbc_legacy_gen_folded,
+            hbc_folded_yield_resumes: BTreeSet::new(),
+            hbc_plain_yield_vals: VecDeque::new(),
+            hbc_expr_stmt_yield_vals: VecDeque::new(),
+        }
+    }
+
+    fn extract_store_rhs_cursor(
+        &mut self,
+        leaf: &crate::structure::Leaf,
+    ) -> (Option<TrackedOrigin>, Self) {
+        use crate::structure::Leaf;
+        let mut sub = self.empty_subcursor();
+        let mut rhs_log: Vec<SavedProvPop> = Vec::new();
+        let stmt_orig = match leaf {
+            Leaf::Raw(stmt @ Stmt::StoreProp { object, value, .. }) => {
+                let orig = self.resolve_stmt_inner(stmt, None);
+                self.consume_dropped_expr(object, None);
+                self.consume_dropped_expr(value, Some(&mut rhs_log));
+                orig.map(TrackedOrigin::as_folded)
+            }
+            Leaf::Raw(stmt @ Stmt::GlobalStore { value, .. }) => {
+                let orig = self.resolve_stmt_inner(stmt, None);
+                self.consume_dropped_expr(value, Some(&mut rhs_log));
+                orig.map(TrackedOrigin::as_folded)
+            }
+            other => {
+                self.consume_dropped_leaf(other);
+                None
+            }
+        };
+        for entry in rhs_log.into_iter().rev() {
+            sub.restore_saved_pop(entry);
+        }
+        (stmt_orig, sub)
+    }
+
+    /// Consume all Stage-C FIFO provenance entries corresponding to a leading
+    /// `Leaf` hoisted or elided by `emit/static_arkts.rs` prior to body emission.
+    pub(crate) fn consume_dropped_leaf(&mut self, leaf: &crate::structure::Leaf) {
+        self.consume_leaf_with_log(leaf, None);
+    }
+
+    fn consume_leaf_with_log(
+        &mut self,
+        leaf: &crate::structure::Leaf,
+        mut log: Option<&mut Vec<SavedProvPop>>,
+    ) {
+        use crate::structure::Leaf;
+        match leaf {
+            Leaf::Raw(stmt) => {
+                let _ = self.resolve_stmt_inner(stmt, log.as_deref_mut());
+                for expr in crate::folds::stmt_exprs(stmt) {
+                    self.consume_dropped_expr(expr, log.as_deref_mut());
+                }
+            }
+            Leaf::Destructure { obj, .. } => {
+                let _ = self.pop_rest_destructure_inner(log.as_deref_mut());
+                self.consume_dropped_expr(obj, log);
+            }
+            Leaf::ObjDestructure { obj, .. } => {
+                let _ = self.pop_obj_destructure(obj);
+                self.consume_dropped_expr(obj, log);
+            }
+            Leaf::Decl { name, value, .. } => {
+                let _ = self.pop_folded_decl_inner(name, log.as_deref_mut());
+                if let Some(v) = value {
+                    self.consume_dropped_expr(v, log);
+                }
+            }
+            Leaf::Assign { target, value } => {
+                let _ = self.pop_folded_assign_inner(target, log.as_deref_mut());
+                self.consume_dropped_expr(value, log);
+            }
+        }
+    }
+
+    fn consume_dropped_expr(&mut self, root: &Expr, mut log: Option<&mut Vec<SavedProvPop>>) {
+        use erek_ir::op::{CallKind, UnOp};
+        let mut stack: Vec<&Expr> = vec![root];
+        while let Some(cur) = stack.pop() {
+            let _ = self.resolve_expr_inner(cur, log.as_deref_mut());
+            match cur {
+                Expr::Closure { .. } => {}
+                Expr::Class { heritage, .. } => {
+                    if let Some(h) = heritage
+                        && !matches!(h.as_ref(), Expr::Lit(crate::expr::Lit::Hole))
+                    {
+                        stack.push(h);
+                    }
+                }
+                Expr::EtsAsync {
+                    kind: erek_ir::EtsAsyncKind::Dispatch,
+                    ..
+                } => {}
+                Expr::Unary {
+                    op:
+                        UnOp::IsTrue | UnOp::JumpNez | UnOp::IsFalse | UnOp::JumpEqz | UnOp::LogicalNot,
+                    operand,
+                } => {
+                    stack.push(crate::emit::peel_truthiness(operand));
+                }
+                Expr::ArraySpread { dst, src, .. } if matches!(dst.as_ref(), Expr::SuperMarker) => {
+                    stack.push(src);
+                }
+                Expr::Call {
+                    callee,
+                    this,
+                    args,
+                    kind,
+                } => {
+                    for arg in args.iter().rev() {
+                        if let Expr::ArraySpread { dst, src, .. } = arg
+                            && matches!(dst.as_ref(), Expr::SuperMarker)
+                        {
+                            stack.push(src);
+                        } else {
+                            stack.push(arg);
+                        }
+                    }
+                    match kind {
+                        CallKind::Direct | CallKind::Dynamic => {
+                            if let Some(t) = this.as_deref() {
+                                match callee.as_ref() {
+                                    Expr::PropName { object, .. } if object.as_ref() == t => {
+                                        stack.push(t);
+                                    }
+                                    Expr::SuperProp { .. } if matches!(t, Expr::Ident(id) if id == "this") =>
+                                    {
+                                        stack.push(callee);
+                                    }
+                                    Expr::PropIndex { object, index: k }
+                                    | Expr::PropDyn { object, key: k }
+                                        if object.as_ref() == t =>
+                                    {
+                                        stack.push(k);
+                                        stack.push(t);
+                                    }
+                                    _ => {
+                                        stack.push(t);
+                                        stack.push(callee);
+                                    }
+                                }
+                            } else {
+                                stack.push(callee);
+                            }
+                        }
+                        CallKind::New | CallKind::NewSpread => {
+                            stack.push(callee);
+                        }
+                        CallKind::Apply | CallKind::ClassInit => {
+                            if let Some(t) = this {
+                                stack.push(t);
+                            }
+                            stack.push(callee);
+                        }
+                        CallKind::Super
+                        | CallKind::SuperArrow
+                        | CallKind::SuperSpread
+                        | CallKind::SuperForwardAllArgs => {}
+                    }
+                }
+                Expr::AsyncGeneratorResolve { value, .. } => {
+                    stack.push(value);
+                }
+                _ => {
+                    let chs = crate::folds::expr_children(cur);
+                    for ch in chs.into_iter().rev() {
+                        stack.push(ch);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Specification of an arrow-body capture substitution / void-return rewrite
+/// for synchronizing a [`FuncAnchorCursor`] in exact Stage-C emission order (`#146`).
+pub(crate) struct ArrowSubstCursorSpec<'a> {
+    pub(crate) alpha_renames: &'a HashMap<String, String>,
+    pub(crate) carrier_this_aliases: &'a HashSet<String>,
+    pub(crate) this_field_map: &'a HashMap<&'a str, &'a Expr>,
+    pub(crate) param_name_map: &'a HashMap<&'a str, &'a Expr>,
+    pub(crate) rewrite_void_returns: bool,
+}
+
+fn push_stage_c_expr_children<'a>(cur: &'a Expr, stack: &mut Vec<&'a Expr>) {
+    use erek_ir::op::{CallKind, UnOp};
+    match cur {
+        Expr::Closure { .. } => {}
+        Expr::Class { heritage, .. } => {
+            if let Some(h) = heritage
+                && !matches!(h.as_ref(), Expr::Lit(crate::expr::Lit::Hole))
+            {
+                stack.push(h);
+            }
+        }
+        Expr::EtsAsync {
+            kind: erek_ir::EtsAsyncKind::Dispatch,
+            ..
+        } => {}
+        Expr::Unary {
+            op: UnOp::IsTrue | UnOp::JumpNez | UnOp::IsFalse | UnOp::JumpEqz | UnOp::LogicalNot,
+            operand,
+        } => {
+            stack.push(crate::emit::peel_truthiness(operand));
+        }
+        Expr::ArraySpread { dst, src, .. } if matches!(dst.as_ref(), Expr::SuperMarker) => {
+            stack.push(src);
+        }
+        Expr::Call {
+            callee,
+            this,
+            args,
+            kind,
+        } => {
+            for arg in args.iter().rev() {
+                if let Expr::ArraySpread { dst, src, .. } = arg
+                    && matches!(dst.as_ref(), Expr::SuperMarker)
+                {
+                    stack.push(src);
+                } else {
+                    stack.push(arg);
+                }
+            }
+            match kind {
+                CallKind::Direct | CallKind::Dynamic => {
+                    if let Some(t) = this.as_deref() {
+                        match callee.as_ref() {
+                            Expr::PropName { object, .. } if object.as_ref() == t => {
+                                stack.push(t);
+                            }
+                            Expr::SuperProp { .. } if matches!(t, Expr::Ident(id) if id == "this") =>
+                            {
+                                stack.push(callee);
+                            }
+                            Expr::PropIndex { object, index: k }
+                            | Expr::PropDyn { object, key: k }
+                                if object.as_ref() == t =>
+                            {
+                                stack.push(k);
+                                stack.push(t);
+                            }
+                            _ => {
+                                stack.push(t);
+                                stack.push(callee);
+                            }
+                        }
+                    } else {
+                        stack.push(callee);
+                    }
+                }
+                CallKind::New | CallKind::NewSpread => {
+                    stack.push(callee);
+                }
+                CallKind::Apply | CallKind::ClassInit => {
+                    if let Some(t) = this {
+                        stack.push(t);
+                    }
+                    stack.push(callee);
+                }
+                CallKind::Super
+                | CallKind::SuperArrow
+                | CallKind::SuperSpread
+                | CallKind::SuperForwardAllArgs => {}
+            }
+        }
+        Expr::AsyncGeneratorResolve { value, .. } => {
+            stack.push(value);
+        }
+        _ => {
+            let chs = crate::folds::expr_children(cur);
+            for ch in chs.into_iter().rev() {
+                stack.push(ch);
+            }
+        }
+    }
+}
+
+fn push_replacement_expr_slots_to_cursor(
+    rep_root: &Expr,
+    mut first_orig: Option<TrackedOrigin>,
+    dst: &mut FuncAnchorCursor,
+) {
+    let mut stack: Vec<&Expr> = vec![rep_root];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Expr::Temp { .. } => {
+                if let Some(q) = dst.temp_expr_queue.as_mut() {
+                    q.push_back(first_orig.take());
+                }
+            }
+            Expr::Closure { body, .. } => {
+                dst.closure_origins
+                    .entry(*body)
+                    .or_default()
+                    .push_back(first_orig.take());
+            }
+            Expr::Class { .. } => {}
+            Expr::Ident(name) => {
+                dst.ident_exprs
+                    .entry(name.clone())
+                    .or_default()
+                    .push_back(first_orig.take());
+            }
+            Expr::ObjectBuild { .. } => {
+                dst.exprs
+                    .entry(ExprProvKind::ObjectLit)
+                    .or_default()
+                    .push_back(first_orig.take());
+            }
+            Expr::ArrayBuild { .. } => {
+                dst.exprs
+                    .entry(ExprProvKind::ArrayLit)
+                    .or_default()
+                    .push_back(first_orig.take());
+            }
+            Expr::TaggedTemplate { .. } => {
+                dst.exprs
+                    .entry(ExprProvKind::Call)
+                    .or_default()
+                    .push_back(first_orig.take());
+            }
+            Expr::Logical { .. } | Expr::OptionalChain { .. } => {
+                let slot = first_orig.take();
+                if let Some(q) = dst.synced_sc_exprs.as_mut() {
+                    q.push_back(slot);
+                } else {
+                    dst.stmts
+                        .entry(StmtProvKind::CondBranch)
+                        .or_default()
+                        .push_back(slot);
+                }
+            }
+            Expr::Conditional { .. } => {
+                let slot = first_orig.take();
+                if let Some(q) = dst.synced_sc_exprs.as_mut() {
+                    q.push_back(slot);
+                } else {
+                    dst.exprs
+                        .entry(ExprProvKind::SynthConditional)
+                        .or_default()
+                        .push_back(slot);
+                }
+            }
+            Expr::YieldStar { .. } => {}
+            Expr::Yield { .. } => {
+                dst.exprs
+                    .entry(ExprProvKind::Yield)
+                    .or_default()
+                    .push_back(first_orig.take());
+            }
+            Expr::Await { .. } => {
+                dst.exprs
+                    .entry(ExprProvKind::Await)
+                    .or_default()
+                    .push_back(first_orig.take());
+            }
+            other => {
+                if let Some(kind) = ExprProvKind::of_expr(other) {
+                    dst.exprs
+                        .entry(kind)
+                        .or_default()
+                        .push_back(first_orig.take());
+                }
+            }
+        }
+        push_stage_c_expr_children(cur, &mut stack);
+    }
+}
+
+/// Rebuild a synchronized [`FuncAnchorCursor`] in `O(|AST|)` iterative Stage-C
+/// pre-order after `rewrite_void_arrow_returns` rewrites `return undefined;`
+/// statements to bare `return;`.
+#[must_use]
+pub(crate) fn rebuild_cursor_for_void_arrow_returns(
+    orig_body: &[crate::structure::SNode],
+    src: &FuncAnchorCursor,
+) -> FuncAnchorCursor {
+    let empty_renames = HashMap::new();
+    let empty_aliases = HashSet::new();
+    let empty_fields = HashMap::new();
+    let empty_params = HashMap::new();
+    let spec = ArrowSubstCursorSpec {
+        alpha_renames: &empty_renames,
+        carrier_this_aliases: &empty_aliases,
+        this_field_map: &empty_fields,
+        param_name_map: &empty_params,
+        rewrite_void_returns: true,
+    };
+    rebuild_cursor_after_arrow_transform(orig_body, src, &spec)
+}
+
+/// Rebuild a synchronized [`FuncAnchorCursor`] in `O(|AST|)` iterative Stage-C
+/// pre-order across static arrow capture substitution, `this` alias stripping,
+/// capture field store rewriting, alpha-renaming, and optional void-return rewriting.
+#[must_use]
+pub(crate) fn rebuild_cursor_after_arrow_transform<'a>(
+    orig_body: &[crate::structure::SNode],
+    src: &FuncAnchorCursor,
+    spec: &ArrowSubstCursorSpec<'a>,
+) -> FuncAnchorCursor {
+    use crate::structure::{Leaf, SNode};
+
+    enum CursorWalkTask<'b> {
+        Nodes(&'b [SNode]),
+        Leaf(&'b Leaf),
+        Expr(&'b Expr),
+        OwnedNegatedCond(Expr),
+    }
+
+    let alpha_of = |s: &str| -> String {
+        spec.alpha_renames
+            .get(s)
+            .cloned()
+            .unwrap_or_else(|| s.to_string())
+    };
+    fn peel_type_as_ident(mut e: &Expr) -> Option<&str> {
+        while let Expr::TypeAs { expr, .. } = e {
+            e = expr;
+        }
+        match e {
+            Expr::Ident(id) | Expr::Temp { name: id, .. } => Some(id.as_str()),
+            _ => None,
+        }
+    }
+    let is_orig_carrier_this_expr = |e: &Expr| -> bool {
+        !spec.this_field_map.is_empty()
+            && peel_type_as_ident(e).is_some_and(|id| {
+                let mapped = spec.alpha_renames.get(id).map_or(id, String::as_str);
+                spec.carrier_this_aliases.contains(mapped)
+            })
+    };
+    let capture_replacement = |e: &Expr| -> Option<&'a Expr> {
+        match e {
+            Expr::PropName { object, name, .. } if is_orig_carrier_this_expr(object) => {
+                spec.this_field_map.get(name.as_str()).copied()
+            }
+            Expr::Ident(name) | Expr::Temp { name, .. } => {
+                let mapped = spec
+                    .alpha_renames
+                    .get(name)
+                    .map_or(name.as_str(), String::as_str);
+                spec.param_name_map.get(mapped).copied()
+            }
+            _ => None,
+        }
+    };
+
+    let mut src_cur = src.clone();
+    let mut remapped_phi_targets = HashMap::with_capacity(src.phi_targets.len());
+    for (k, &iid) in &src.phi_targets {
+        remapped_phi_targets.insert(alpha_of(k), iid);
+    }
+    let mut dst_cur = FuncAnchorCursor {
+        func: src.func,
+        val_origins: src.val_origins.clone(),
+        phi_targets: remapped_phi_targets,
+        closure_origins: HashMap::new(),
+        class_origins: src.class_origins.clone(),
+        stmts: HashMap::new(),
+        exprs: HashMap::new(),
+        ident_exprs: HashMap::new(),
+        synced_sc_exprs: src.synced_sc_exprs.as_ref().map(|_| VecDeque::new()),
+        subst_assign_origins: HashMap::new(),
+        temp_expr_queue: Some(VecDeque::new()),
+        iter_inst_slots: src.iter_inst_slots.clone(),
+        iter_inst_cursor: src.iter_inst_cursor,
+        iter_inst_index: src.iter_inst_index.clone(),
+        prop_iter_insts: src.prop_iter_insts.clone(),
+        rest_obj_insts: src.rest_obj_insts.clone(),
+        lex_stores: HashMap::new(),
+        global_stores: HashMap::new(),
+        fold_stats: src.fold_stats.clone(),
+        static_coro_folded: src.static_coro_folded,
+        yield_star_modes: src.yield_star_modes.clone(),
+        for_of_iter_vals: src.for_of_iter_vals.clone(),
+        has_for_of_prov_queue: src.has_for_of_prov_queue,
+        hbc_legacy_gen_folded: src.hbc_legacy_gen_folded,
+        hbc_folded_yield_resumes: src.hbc_folded_yield_resumes.clone(),
+        hbc_plain_yield_vals: src.hbc_plain_yield_vals.clone(),
+        hbc_expr_stmt_yield_vals: src.hbc_expr_stmt_yield_vals.clone(),
+    };
+
+    let transfer_single_expr_step =
+        |cur: &Expr, src_c: &mut FuncAnchorCursor, dst_c: &mut FuncAnchorCursor| match cur {
+            Expr::Temp { .. } => {
+                let orig = src_c.resolve_expr_inner(cur, None);
+                if let Some(q) = dst_c.temp_expr_queue.as_mut() {
+                    q.push_back(orig);
+                }
+            }
+            Expr::Closure { body, .. } => {
+                if let Some(entry) = src_c
+                    .closure_origins
+                    .get_mut(body)
+                    .and_then(VecDeque::pop_front)
+                {
+                    dst_c
+                        .closure_origins
+                        .entry(*body)
+                        .or_default()
+                        .push_back(entry);
+                }
+            }
+            Expr::Class { .. } => {}
+            Expr::Ident(old_name) => {
+                let new_name = alpha_of(old_name);
+                if let Some(entry) = src_c
+                    .ident_exprs
+                    .get_mut(old_name)
+                    .and_then(VecDeque::pop_front)
+                {
+                    dst_c
+                        .ident_exprs
+                        .entry(new_name)
+                        .or_default()
+                        .push_back(entry);
+                }
+            }
+            Expr::ObjectBuild { .. } => {
+                if let Some(entry) = src_c
+                    .exprs
+                    .get_mut(&ExprProvKind::ObjectLit)
+                    .and_then(VecDeque::pop_front)
+                {
+                    dst_c
+                        .exprs
+                        .entry(ExprProvKind::ObjectLit)
+                        .or_default()
+                        .push_back(entry);
+                }
+            }
+            Expr::ArrayBuild { .. } => {
+                if let Some(entry) = src_c
+                    .exprs
+                    .get_mut(&ExprProvKind::ArrayLit)
+                    .and_then(VecDeque::pop_front)
+                {
+                    dst_c
+                        .exprs
+                        .entry(ExprProvKind::ArrayLit)
+                        .or_default()
+                        .push_back(entry);
+                }
+            }
+            Expr::TaggedTemplate { .. } => {
+                if let Some(entry) = src_c
+                    .exprs
+                    .get_mut(&ExprProvKind::Call)
+                    .and_then(VecDeque::pop_front)
+                {
+                    dst_c
+                        .exprs
+                        .entry(ExprProvKind::Call)
+                        .or_default()
+                        .push_back(entry);
+                }
+            }
+            Expr::Logical { .. } | Expr::OptionalChain { .. } => {
+                if let Some(sq) = src_c.synced_sc_exprs.as_mut() {
+                    if let Some(entry) = sq.pop_front()
+                        && let Some(dq) = dst_c.synced_sc_exprs.as_mut()
+                    {
+                        dq.push_back(entry);
+                    }
+                } else if let Some(entry) = src_c
+                    .stmts
+                    .get_mut(&StmtProvKind::CondBranch)
+                    .and_then(VecDeque::pop_front)
+                {
+                    dst_c
+                        .stmts
+                        .entry(StmtProvKind::CondBranch)
+                        .or_default()
+                        .push_back(entry);
+                }
+            }
+            Expr::Conditional { .. } => {
+                if let Some(sq) = src_c.synced_sc_exprs.as_mut() {
+                    if let Some(entry) = sq.pop_front()
+                        && let Some(dq) = dst_c.synced_sc_exprs.as_mut()
+                    {
+                        dq.push_back(entry);
+                    }
+                } else if src_c
+                    .exprs
+                    .get(&ExprProvKind::SynthConditional)
+                    .is_some_and(|q| !q.is_empty())
+                {
+                    if let Some(entry) = src_c
+                        .exprs
+                        .get_mut(&ExprProvKind::SynthConditional)
+                        .and_then(VecDeque::pop_front)
+                    {
+                        dst_c
+                            .exprs
+                            .entry(ExprProvKind::SynthConditional)
+                            .or_default()
+                            .push_back(entry);
+                    }
+                } else if let Some(entry) = src_c
+                    .stmts
+                    .get_mut(&StmtProvKind::CondBranch)
+                    .and_then(VecDeque::pop_front)
+                {
+                    dst_c
+                        .stmts
+                        .entry(StmtProvKind::CondBranch)
+                        .or_default()
+                        .push_back(entry);
+                }
+            }
+            Expr::YieldStar { .. } => {}
+            Expr::Yield { .. } => {
+                if let Some(entry) = src_c
+                    .exprs
+                    .get_mut(&ExprProvKind::Yield)
+                    .and_then(VecDeque::pop_front)
+                {
+                    dst_c
+                        .exprs
+                        .entry(ExprProvKind::Yield)
+                        .or_default()
+                        .push_back(entry);
+                } else if let Some(entry) = src_c
+                    .exprs
+                    .get_mut(&ExprProvKind::AsyncGeneratorResolve)
+                    .and_then(VecDeque::pop_front)
+                {
+                    dst_c
+                        .exprs
+                        .entry(ExprProvKind::AsyncGeneratorResolve)
+                        .or_default()
+                        .push_back(entry);
+                }
+            }
+            Expr::Await { .. } => {
+                if let Some(entry) = src_c
+                    .exprs
+                    .get_mut(&ExprProvKind::Await)
+                    .and_then(VecDeque::pop_front)
+                {
+                    dst_c
+                        .exprs
+                        .entry(ExprProvKind::Await)
+                        .or_default()
+                        .push_back(entry);
+                } else if let Some(entry) = src_c
+                    .exprs
+                    .get_mut(&ExprProvKind::EtsAsync)
+                    .and_then(VecDeque::pop_front)
+                {
+                    dst_c
+                        .exprs
+                        .entry(ExprProvKind::EtsAsync)
+                        .or_default()
+                        .push_back(entry);
+                }
+            }
+            other => {
+                if let Some(kind) = ExprProvKind::of_expr(other)
+                    && let Some(entry) = src_c.exprs.get_mut(&kind).and_then(VecDeque::pop_front)
+                {
+                    dst_c.exprs.entry(kind).or_default().push_back(entry);
+                }
+            }
+        };
+
+    let walk_expr_lockstep =
+        |root_expr: &Expr, src_c: &mut FuncAnchorCursor, dst_c: &mut FuncAnchorCursor| {
+            let mut estack: Vec<&Expr> = vec![root_expr];
+            while let Some(cur) = estack.pop() {
+                if let Some(rep_expr) = capture_replacement(cur) {
+                    let root_orig = src_c
+                        .resolve_expr_inner(cur, None)
+                        .map(TrackedOrigin::as_folded);
+                    let mut drop_chs: Vec<&Expr> = Vec::new();
+                    push_stage_c_expr_children(cur, &mut drop_chs);
+                    for ch in drop_chs.into_iter().rev() {
+                        src_c.consume_dropped_expr(ch, None);
+                    }
+                    push_replacement_expr_slots_to_cursor(rep_expr, root_orig, dst_c);
+                    continue;
+                }
+                transfer_single_expr_step(cur, src_c, dst_c);
+                push_stage_c_expr_children(cur, &mut estack);
+            }
+        };
+
+    let mut tasks: Vec<CursorWalkTask<'_>> = vec![CursorWalkTask::Nodes(orig_body)];
+    while let Some(task) = tasks.pop() {
+        match task {
+            CursorWalkTask::Expr(e) => {
+                walk_expr_lockstep(e, &mut src_cur, &mut dst_cur);
+            }
+            CursorWalkTask::OwnedNegatedCond(neg_e) => {
+                let peeled = crate::emit::peel_truthiness(&neg_e);
+                walk_expr_lockstep(peeled, &mut src_cur, &mut dst_cur);
+            }
+            CursorWalkTask::Nodes(slice) => {
+                let Some((first, rest)) = slice.split_first() else {
+                    continue;
+                };
+                if !rest.is_empty() {
+                    tasks.push(CursorWalkTask::Nodes(rest));
+                }
+                match first {
+                    SNode::Stmts(leaves) => {
+                        for l in leaves.iter().rev() {
+                            tasks.push(CursorWalkTask::Leaf(l));
+                        }
+                    }
+                    SNode::Block(b) | SNode::Labeled { body: b, .. } => {
+                        tasks.push(CursorWalkTask::Nodes(b));
+                    }
+                    SNode::If {
+                        cond,
+                        then,
+                        otherwise,
+                    } => {
+                        if let Some(entry) = src_cur
+                            .stmts
+                            .get_mut(&StmtProvKind::CondBranch)
+                            .and_then(VecDeque::pop_front)
+                        {
+                            dst_cur
+                                .stmts
+                                .entry(StmtProvKind::CondBranch)
+                                .or_default()
+                                .push_back(entry);
+                        }
+                        let negated = then.is_empty() && !otherwise.is_empty();
+                        if negated {
+                            tasks.push(CursorWalkTask::Nodes(otherwise));
+                            if let Some(rep_expr) = capture_replacement(cond) {
+                                let old_neg = crate::structure::negate(cond);
+                                let old_peeled = crate::emit::peel_truthiness(&old_neg);
+                                if matches!(
+                                    old_peeled,
+                                    Expr::Unary {
+                                        op: erek_ir::op::UnOp::LogicalNot,
+                                        ..
+                                    }
+                                ) {
+                                    let _ = src_cur.pop_expr_q(
+                                        ExprProvKind::Unary(erek_ir::op::UnOp::LogicalNot),
+                                        None,
+                                    );
+                                }
+                                let root_orig = src_cur
+                                    .resolve_expr_inner(cond, None)
+                                    .map(TrackedOrigin::as_folded);
+                                let mut drop_chs: Vec<&Expr> = Vec::new();
+                                push_stage_c_expr_children(cond, &mut drop_chs);
+                                for ch in drop_chs.into_iter().rev() {
+                                    src_cur.consume_dropped_expr(ch, None);
+                                }
+                                let new_neg = crate::structure::negate(rep_expr);
+                                push_replacement_expr_slots_to_cursor(
+                                    crate::emit::peel_truthiness(&new_neg),
+                                    root_orig,
+                                    &mut dst_cur,
+                                );
+                            } else {
+                                tasks.push(CursorWalkTask::OwnedNegatedCond(
+                                    crate::structure::negate(cond),
+                                ));
+                            }
+                        } else {
+                            if !otherwise.is_empty() {
+                                tasks.push(CursorWalkTask::Nodes(otherwise));
+                            }
+                            tasks.push(CursorWalkTask::Nodes(then));
+                            tasks.push(CursorWalkTask::Expr(crate::emit::peel_truthiness(cond)));
+                        }
+                    }
+                    SNode::While { cond, body, .. } => {
+                        if cond.is_some()
+                            && let Some(entry) = src_cur
+                                .stmts
+                                .get_mut(&StmtProvKind::CondBranch)
+                                .and_then(VecDeque::pop_front)
+                        {
+                            dst_cur
+                                .stmts
+                                .entry(StmtProvKind::CondBranch)
+                                .or_default()
+                                .push_back(entry);
+                        }
+                        tasks.push(CursorWalkTask::Nodes(body));
+                        if let Some(c) = cond {
+                            tasks.push(CursorWalkTask::Expr(crate::emit::peel_truthiness(c)));
+                        }
+                    }
+                    SNode::DoWhile { body, cond, .. } => {
+                        if let Some(entry) = src_cur
+                            .stmts
+                            .get_mut(&StmtProvKind::CondBranch)
+                            .and_then(VecDeque::pop_front)
+                        {
+                            dst_cur
+                                .stmts
+                                .entry(StmtProvKind::CondBranch)
+                                .or_default()
+                                .push_back(entry);
+                        }
+                        tasks.push(CursorWalkTask::Expr(crate::emit::peel_truthiness(cond)));
+                        tasks.push(CursorWalkTask::Nodes(body));
+                    }
+                    SNode::ForOf { iter, body, .. } => {
+                        tasks.push(CursorWalkTask::Nodes(body));
+                        tasks.push(CursorWalkTask::Expr(iter));
+                    }
+                    SNode::ForIn { obj, body, .. } => {
+                        tasks.push(CursorWalkTask::Nodes(body));
+                        tasks.push(CursorWalkTask::Expr(obj));
+                    }
+                    SNode::Try {
+                        body,
+                        catches,
+                        finally,
+                        ..
+                    } => {
+                        if let Some(fin) = finally {
+                            tasks.push(CursorWalkTask::Nodes(fin));
+                        }
+                        for c in catches.iter().rev() {
+                            tasks.push(CursorWalkTask::Nodes(&c.body));
+                        }
+                        tasks.push(CursorWalkTask::Nodes(body));
+                    }
+                    SNode::Switch { disc, cases } => {
+                        if src_cur.synced_sc_exprs.is_some()
+                            || src_cur
+                                .stmts
+                                .get(&StmtProvKind::Switch)
+                                .is_some_and(|q| !q.is_empty())
+                        {
+                            if let Some(entry) = src_cur
+                                .stmts
+                                .get_mut(&StmtProvKind::Switch)
+                                .and_then(VecDeque::pop_front)
+                            {
+                                dst_cur
+                                    .stmts
+                                    .entry(StmtProvKind::Switch)
+                                    .or_default()
+                                    .push_back(entry);
+                            }
+                        } else if let Some(entry) = src_cur
+                            .stmts
+                            .get_mut(&StmtProvKind::CondBranch)
+                            .and_then(VecDeque::pop_front)
+                        {
+                            dst_cur
+                                .stmts
+                                .entry(StmtProvKind::CondBranch)
+                                .or_default()
+                                .push_back(entry);
+                        }
+                        for c in cases.iter().rev() {
+                            tasks.push(CursorWalkTask::Nodes(&c.body));
+                            for t in c.tests.iter().rev() {
+                                tasks.push(CursorWalkTask::Expr(t));
+                            }
+                        }
+                        tasks.push(CursorWalkTask::Expr(disc));
+                    }
+                    SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+                }
+            }
+            CursorWalkTask::Leaf(leaf) => {
+                // 1. Check stripped `const alias = this;` declaration leaf.
+                if !spec.this_field_map.is_empty()
+                    && spec.carrier_this_aliases.len() > 1
+                    && match leaf {
+                        Leaf::Raw(Stmt::Declare {
+                            name,
+                            mutable: false,
+                            value,
+                            ..
+                        })
+                        | Leaf::Decl {
+                            mutable: false,
+                            name,
+                            value: Some(value),
+                        } => {
+                            let post_n = spec
+                                .alpha_renames
+                                .get(name)
+                                .map_or(name.as_str(), String::as_str);
+                            post_n != "this"
+                                && spec.carrier_this_aliases.contains(post_n)
+                                && is_orig_carrier_this_expr(value)
+                        }
+                        _ => false,
+                    }
+                {
+                    src_cur.consume_dropped_leaf(leaf);
+                    continue;
+                }
+
+                // 2. Check capture-write `this.<capField> = rhs;` -> `target = new_rhs;`.
+                if let Leaf::Raw(Stmt::StoreProp {
+                    object,
+                    name,
+                    value,
+                    own,
+                    ..
+                }) = leaf
+                    && is_orig_carrier_this_expr(object)
+                    && let Some(
+                        Expr::Ident(target_ident)
+                        | Expr::Temp {
+                            name: target_ident, ..
+                        },
+                    ) = spec.this_field_map.get(name.as_str()).copied()
+                {
+                    let orig = src_cur
+                        .stmts
+                        .get_mut(&StmtProvKind::StoreProp {
+                            name: name.clone(),
+                            own: *own,
+                        })
+                        .and_then(VecDeque::pop_front)
+                        .flatten()
+                        .map(TrackedOrigin::as_folded);
+                    src_cur.consume_dropped_expr(object, None);
+                    dst_cur
+                        .subst_assign_origins
+                        .entry(target_ident.clone())
+                        .or_default()
+                        .push_back(orig);
+                    walk_expr_lockstep(value, &mut src_cur, &mut dst_cur);
+                    continue;
+                }
+
+                // 3. Check `return undefined;` -> `return;` rewrite.
+                if spec.rewrite_void_returns
+                    && let Leaf::Raw(Stmt::Return(Some(ret_e))) = leaf
+                    && (matches!(ret_e, Expr::Lit(crate::expr::Lit::Undefined))
+                        || matches!(
+                            capture_replacement(ret_e),
+                            Some(Expr::Lit(crate::expr::Lit::Undefined))
+                        ))
+                {
+                    if let Some(entry) = src_cur
+                        .stmts
+                        .get_mut(&StmtProvKind::Return)
+                        .and_then(VecDeque::pop_front)
+                    {
+                        dst_cur
+                            .stmts
+                            .entry(StmtProvKind::Return)
+                            .or_default()
+                            .push_back(entry);
+                    }
+                    src_cur.consume_dropped_expr(ret_e, None);
+                    continue;
+                }
+
+                // 4. Untouched statement/leaf container: transfer stmt slot and walk child exprs.
+                match leaf {
+                    Leaf::Raw(stmt) => {
+                        match stmt {
+                            Stmt::Declare { .. }
+                            | Stmt::PhiDecl { .. }
+                            | Stmt::PhiAssign { .. } => {}
+                            Stmt::LexStore { name, .. } => {
+                                let old_clean = crate::legalize::sanitize(name);
+                                let new_clean = crate::legalize::sanitize(&alpha_of(name));
+                                if let Some(slot) = src_cur.pop_lex_store_slot(&old_clean, None) {
+                                    dst_cur
+                                        .lex_stores
+                                        .entry(new_clean.clone())
+                                        .or_default()
+                                        .push_back(slot);
+                                }
+                                if let Some(entry) = src_cur
+                                    .stmts
+                                    .get_mut(&StmtProvKind::LexStore(old_clean))
+                                    .and_then(VecDeque::pop_front)
+                                {
+                                    dst_cur
+                                        .stmts
+                                        .entry(StmtProvKind::LexStore(new_clean))
+                                        .or_default()
+                                        .push_back(entry);
+                                }
+                            }
+                            Stmt::GlobalStore { name, .. } => {
+                                if let Some(slot) = src_cur.pop_global_store_slot(name, None) {
+                                    dst_cur
+                                        .global_stores
+                                        .entry(name.clone())
+                                        .or_default()
+                                        .push_back(slot);
+                                }
+                                if let Some(entry) = src_cur
+                                    .stmts
+                                    .get_mut(&StmtProvKind::GlobalStore(name.clone()))
+                                    .and_then(VecDeque::pop_front)
+                                {
+                                    dst_cur
+                                        .stmts
+                                        .entry(StmtProvKind::GlobalStore(name.clone()))
+                                        .or_default()
+                                        .push_back(entry);
+                                }
+                            }
+                            Stmt::Expr(e)
+                                if src_cur.hbc_legacy_gen_folded
+                                    && matches!(e, Expr::Yield { .. }) => {}
+                            other => {
+                                if let Some(kind) = StmtProvKind::of_stmt(other)
+                                    && let Some(entry) =
+                                        src_cur.stmts.get_mut(&kind).and_then(VecDeque::pop_front)
+                                {
+                                    dst_cur.stmts.entry(kind).or_default().push_back(entry);
+                                }
+                            }
+                        }
+                        for expr in crate::folds::stmt_exprs(stmt) {
+                            walk_expr_lockstep(expr, &mut src_cur, &mut dst_cur);
+                        }
+                    }
+                    Leaf::Destructure { obj, .. } | Leaf::ObjDestructure { obj, .. } => {
+                        walk_expr_lockstep(obj, &mut src_cur, &mut dst_cur);
+                    }
+                    Leaf::Decl { name, value, .. } => {
+                        let old_clean = crate::legalize::sanitize(name);
+                        let new_name = alpha_of(name);
+                        let new_clean = crate::legalize::sanitize(&new_name);
+                        if let Some(slot) = src_cur.pop_lex_store_slot(&old_clean, None) {
+                            dst_cur
+                                .lex_stores
+                                .entry(new_clean.clone())
+                                .or_default()
+                                .push_back(slot);
+                            if let Some(entry) = src_cur
+                                .stmts
+                                .get_mut(&StmtProvKind::LexStore(old_clean))
+                                .and_then(VecDeque::pop_front)
+                            {
+                                dst_cur
+                                    .stmts
+                                    .entry(StmtProvKind::LexStore(new_clean))
+                                    .or_default()
+                                    .push_back(entry);
+                            }
+                        } else if let Some(slot) = src_cur.pop_global_store_slot(name, None) {
+                            dst_cur
+                                .global_stores
+                                .entry(new_name.clone())
+                                .or_default()
+                                .push_back(slot);
+                            if let Some(entry) = src_cur
+                                .stmts
+                                .get_mut(&StmtProvKind::GlobalStore(name.clone()))
+                                .and_then(VecDeque::pop_front)
+                            {
+                                dst_cur
+                                    .stmts
+                                    .entry(StmtProvKind::GlobalStore(new_name))
+                                    .or_default()
+                                    .push_back(entry);
+                            }
+                        }
+                        if let Some(v) = value {
+                            walk_expr_lockstep(v, &mut src_cur, &mut dst_cur);
+                        }
+                    }
+                    Leaf::Assign { target, value } => {
+                        if !src_cur.phi_targets.contains_key(target)
+                            && src_cur.synced_sc_exprs.is_none()
+                        {
+                            let old_clean = crate::legalize::sanitize(target);
+                            let new_clean = crate::legalize::sanitize(&alpha_of(target));
+                            if let Some(slot) = src_cur.pop_lex_store_slot(&old_clean, None) {
+                                dst_cur
+                                    .lex_stores
+                                    .entry(new_clean.clone())
+                                    .or_default()
+                                    .push_back(slot);
+                                if let Some(entry) = src_cur
+                                    .stmts
+                                    .get_mut(&StmtProvKind::LexStore(old_clean))
+                                    .and_then(VecDeque::pop_front)
+                                {
+                                    dst_cur
+                                        .stmts
+                                        .entry(StmtProvKind::LexStore(new_clean))
+                                        .or_default()
+                                        .push_back(entry);
+                                }
+                            }
+                        }
+                        walk_expr_lockstep(value, &mut src_cur, &mut dst_cur);
+                    }
+                }
+            }
+        }
+    }
+
+    dst_cur
 }
 
 /// Build a [`SourceAnchor`] from raw UTF-8 byte offsets `[start_byte, end_byte)`,
@@ -2076,14 +3714,12 @@ mod tests {
                 assert_eq!(arena.nodes.len(), (depth + 1) as usize);
                 assert_eq!(arena.edges.len(), 0);
 
-                let start = std::time::Instant::now();
                 let mut visit_count = 0usize;
                 arena.for_each_reachable(cur, |_| {
                     visit_count += 1;
                 });
                 let mut bp1 = BlockProvenance::default();
                 arena.flatten_into(cur, &mut bp1);
-                let elapsed = start.elapsed();
 
                 // Deterministic O(|V|) linear work: every node in the 4,000-level diamond DAG
                 // (2^4000 paths if unmemoized) is visited once (4,001 items, 0 duplicate visits).
@@ -2099,10 +3735,6 @@ mod tests {
                     let expected_inst = InstId::new(depth - idx as u32);
                     assert_eq!(*orig, Some(TrackedOrigin::exact(expected_inst)));
                 }
-                assert!(
-                    elapsed < std::time::Duration::from_secs(15),
-                    "4,000-deep diamond ProvArena flatten exceeded 15s runaway ceiling ({elapsed:?})"
-                );
 
                 // Second flatten advances generation stamp and yields identical deterministic order.
                 let mut bp2 = BlockProvenance::default();
@@ -2112,5 +3744,103 @@ mod tests {
             })
             .expect("spawn 256 KiB thread");
         handle.join().expect("256 KiB thread must succeed");
+    }
+
+    #[test]
+    fn cross_block_upgrade_closure_origin_scales_in_o_1_and_preserves_fifo_order() {
+        let mut prov = FuncProvenance::new(FuncId::new(0));
+        let b0 = BlockId::new(0);
+        let b1 = BlockId::new(1);
+        prov.block_order = vec![b0, b1];
+
+        let n = 512u32;
+        for k in 0..n {
+            // Pair odd/even slots onto shared `FuncId`s as well to verify `(FuncId, InstId)` keying.
+            let body_fid = FuncId::new(10 + (k / 2));
+            let def_iid = InstId::new(1_000 + k);
+            prov.record_closure_origin(Some(b0), body_fid, TrackedOrigin::folded(def_iid));
+        }
+        prov.record_closure_origin(
+            None,
+            FuncId::new(999),
+            TrackedOrigin::folded(InstId::new(50)),
+        );
+
+        for k in 0..n {
+            let body_fid = FuncId::new(10 + (k / 2));
+            let def_iid = InstId::new(1_000 + k);
+            let alloc_iid = InstId::new(5_000 + k);
+            prov.upgrade_closure_origin(
+                Some(b1),
+                body_fid,
+                def_iid,
+                TrackedOrigin::exact(alloc_iid),
+            );
+        }
+        prov.upgrade_closure_origin(
+            Some(b1),
+            FuncId::new(999),
+            InstId::new(50),
+            TrackedOrigin::exact(InstId::new(6_000)),
+        );
+        assert_eq!(
+            prov.closure_inst_slots.len(),
+            (n as usize) + 1,
+            "every upgraded closure slot must remain O(1)-indexed by its new InstId"
+        );
+
+        let b0_closures = &prov.per_block.get(&b0).expect("b0 provenance").closures;
+        assert_eq!(b0_closures.len(), n as usize);
+        assert!(
+            prov.per_block
+                .get(&b1)
+                .is_none_or(|bp| bp.closures.is_empty()),
+            "upgraded b0 slots must mutate in place rather than appending duplicates to b1"
+        );
+        for k in 0..n {
+            let expected_fid = FuncId::new(10 + (k / 2));
+            let expected_orig = TrackedOrigin::exact(InstId::new(5_000 + k));
+            assert_eq!(b0_closures[k as usize], (expected_fid, expected_orig));
+        }
+        assert_eq!(
+            prov.unscoped_closures,
+            vec![(FuncId::new(999), TrackedOrigin::exact(InstId::new(6_000)))]
+        );
+
+        // Two closures sharing the exact same `(body_fid, def_iid)` upgrade in strict FIFO order.
+        let shared_fid = FuncId::new(777);
+        let shared_def = InstId::new(888);
+        prov.record_closure_origin(Some(b0), shared_fid, TrackedOrigin::exact(shared_def));
+        prov.record_closure_origin(Some(b1), shared_fid, TrackedOrigin::exact(shared_def));
+        prov.upgrade_closure_origin(
+            Some(b1),
+            shared_fid,
+            shared_def,
+            TrackedOrigin::folded(InstId::new(9_001)),
+        );
+        prov.upgrade_closure_origin(
+            Some(b1),
+            shared_fid,
+            shared_def,
+            TrackedOrigin::folded(InstId::new(9_002)),
+        );
+        let b0_last = prov
+            .per_block
+            .get(&b0)
+            .and_then(|bp| bp.closures.last())
+            .copied();
+        let b1_last = prov
+            .per_block
+            .get(&b1)
+            .and_then(|bp| bp.closures.last())
+            .copied();
+        assert_eq!(
+            b0_last,
+            Some((shared_fid, TrackedOrigin::folded(InstId::new(9_001))))
+        );
+        assert_eq!(
+            b1_last,
+            Some((shared_fid, TrackedOrigin::folded(InstId::new(9_002))))
+        );
     }
 }

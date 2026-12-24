@@ -1094,6 +1094,12 @@ fn pure_copy_source(module: &Module, op: &Op, res_vid: ValueId) -> Option<ValueI
     }
 }
 
+#[derive(Clone, Copy)]
+enum UnusedAccCast {
+    Unique { pos: usize, target: ClassId },
+    Ambiguous,
+}
+
 /// Verify that `bridge_func` is a single-block, zero-`try_regions`, pure
 /// compiler-synthesized [`Dialect::StaticArkTS`] type-erasure forwarding bridge
 /// on `this` (`params[0]`), returning [`VerifiedStaticErasureBridge`] on success
@@ -1111,16 +1117,19 @@ fn pure_copy_source(module: &Module, op: &Op, res_vid: ValueId) -> Option<ValueI
 ///   `implicit_count() == 1`) on the **exact same** class
 ///   (`fd.class_id == target_fd.class_id` under invariant identity), with
 ///   monotone erasure direction (invariant-equal direct parameter copies,
-///   narrowing [`Op::CheckCast`] or stdlib unboxing on erased parameters) and
-///   positive compiler-bridge provenance ([`StaticCallableRole::ClosureInvoke`],
-///   [`Modifiers::SYNTHETIC`], or supertype/interface method erasure);
+///   narrowing [`Op::CheckCast`]—either threaded via SSA result or guarding the
+///   parameter in the Panda accumulator—or stdlib unboxing on erased parameters)
+///   and positive compiler-bridge provenance
+///   ([`StaticCallableRole::ClosureInvoke`], [`Modifiers::SYNTHETIC`], or
+///   supertype/interface method erasure);
 /// - **Every** non-copy instruction before the forwarding call is 1-to-1
 ///   consumed and semantically required by a formal parameter adaptation, with
 ///   zero dead/unconsumed `CheckCast`s, zero [`Op::EtsNullCheck`]s, and zero
 ///   side-effecting ops;
 /// - Post-call instructions consist solely of pure copies (plus at most one
 ///   1-to-1 consumed exact-signature `STATIC` `valueOf` / `<ctor>` primitive
-///   boxing adaptation, post-call return unboxing adaptation, or `void -> ObjectRoot`
+///   boxing adaptation, post-call return unboxing adaptation with optional
+///   SSA-result or accumulator-only [`Op::CheckCast`], or `void -> ObjectRoot`
 ///   null/undefined sentinel load) and [`Op::Return`].
 #[must_use]
 pub fn verify_static_erasure_bridge(
@@ -1154,6 +1163,7 @@ pub fn verify_static_erasure_bridge(
     let mut is_pure_copy = vec![false; num_insts];
     let mut copy_keys: Vec<ValueId> = Vec::new();
     let mut copy_parents: DetHashMap<ValueId, ValueId> = DetHashMap::default();
+    let mut has_any_check_cast = false;
 
     for (pos, &iid) in block.insts.iter().enumerate() {
         let inst = module.inst(iid)?;
@@ -1170,6 +1180,8 @@ pub fn verify_static_erasure_bridge(
             }
         } else if matches!(inst.op, Op::Mov { .. }) {
             return None;
+        } else if matches!(inst.op, Op::CheckCast { .. }) {
+            has_any_check_cast = true;
         }
     }
 
@@ -1294,6 +1306,72 @@ pub fn verify_static_erasure_bridge(
         Some((pos, iid))
     };
 
+    // Pre-index Panda accumulator-only `Op::CheckCast` guards whose SSA result
+    // is never consumed by any non-copy instruction, keyed by `copy_root_of(val)`
+    // in `O(N)` time (`N = block.insts.len()`).
+    let mut unused_acc_casts: DetHashMap<ValueId, UnusedAccCast> = DetHashMap::default();
+    if has_any_check_cast {
+        let mut used_by_non_copy: DetHashSet<ValueId> = DetHashSet::default();
+        for (pos, &iid) in block.insts.iter().enumerate() {
+            if is_pure_copy[pos] {
+                continue;
+            }
+            let inst = module.inst(iid)?;
+            inst.op.for_each_operand(|op_vid| {
+                used_by_non_copy.insert(copy_root_of(op_vid));
+            });
+        }
+        for (pos, &iid) in block.insts.iter().enumerate() {
+            if is_pure_copy[pos] {
+                continue;
+            }
+            let inst = module.inst(iid)?;
+            if let Op::CheckCast {
+                val: cast_src,
+                target: cast_cid,
+                non_null: _,
+            } = inst.op
+                && inst
+                    .result
+                    .is_none_or(|res| !used_by_non_copy.contains(&res))
+            {
+                let src_root = copy_root_of(cast_src);
+                unused_acc_casts
+                    .entry(src_root)
+                    .and_modify(|slot| *slot = UnusedAccCast::Ambiguous)
+                    .or_insert(UnusedAccCast::Unique {
+                        pos,
+                        target: cast_cid,
+                    });
+            }
+        }
+    }
+
+    let consume_unique_acc_check_cast = |expected_src_vid: ValueId,
+                                         expected_target_cid: ClassId,
+                                         lo_pos: usize,
+                                         hi_pos: usize,
+                                         non_copy_consumed: &mut [bool]|
+     -> bool {
+        let Some(&UnusedAccCast::Unique {
+            pos: cast_pos,
+            target: cast_cid,
+        }) = unused_acc_casts.get(&expected_src_vid)
+        else {
+            return false;
+        };
+        if cast_pos < lo_pos
+            || cast_pos >= hi_pos
+            || is_pure_copy[cast_pos]
+            || non_copy_consumed[cast_pos]
+            || !is_exact_invariant_class(types, cast_cid, expected_target_cid)
+        {
+            return false;
+        }
+        non_copy_consumed[cast_pos] = true;
+        true
+    };
+
     // Verify each explicit formal parameter adaptation `k` in `1..total_params`.
     for k in 1..total_params {
         let param_vid = fd.params[k];
@@ -1302,10 +1380,27 @@ pub fn verify_static_erasure_bridge(
         let arg_vid = explicit_call_args[k - 1];
         let peeled_arg = copy_root_of(arg_vid);
 
-        // 1. Direct copy-only forwarding requires exact invariant type equivalence
-        //    (rejecting narrow-to-wide parameter forwarding like `f(String) -> f(Object)`).
+        // 1. Direct parameter forwarding (`peeled_arg == param_vid`): either
+        //    exact invariant type equivalence (rejecting narrow-to-wide
+        //    parameter forwarding like `f(String) -> f(Object)`), or narrowing
+        //    to `Reference(target_cid)` guarded by a preceding 1-to-1 consumed
+        //    accumulator-only `Op::CheckCast`.
         if peeled_arg == param_vid {
-            if !is_exact_invariant_ty(types, bridge_pty, target_pty) {
+            if is_exact_invariant_ty(types, bridge_pty, target_pty) {
+                continue;
+            }
+            let Ty::Static(StaticTy::Reference(target_cid)) = target_pty else {
+                return None;
+            };
+            if !types.is_ty_subtype(target_pty, bridge_pty, ArrayVariance::Covariant)
+                || !consume_unique_acc_check_cast(
+                    param_vid,
+                    *target_cid,
+                    0,
+                    call_pos,
+                    &mut non_copy_consumed,
+                )
+            {
                 return None;
             }
             continue;
@@ -1358,7 +1453,16 @@ pub fn verify_static_erasure_bridge(
 
                 let peeled_box_in = copy_root_of(boxed_in);
                 if peeled_box_in == param_vid {
-                    if !is_exact_invariant_ty(types, bridge_pty, &box_ref_ty) {
+                    if !is_exact_invariant_ty(types, bridge_pty, &box_ref_ty)
+                        && (!types.is_ty_subtype(&box_ref_ty, bridge_pty, ArrayVariance::Covariant)
+                            || !consume_unique_acc_check_cast(
+                                param_vid,
+                                box_cid,
+                                0,
+                                prod_pos,
+                                &mut non_copy_consumed,
+                            ))
+                    {
                         return None;
                     }
                 } else {
@@ -1584,7 +1688,19 @@ pub fn verify_static_erasure_bridge(
 
                 let peeled_box_in = copy_root_of(boxed_in);
                 if peeled_box_in == call_res_vid {
-                    if !types.is_ty_subtype(&target_ret_ty, &box_ref_ty, ArrayVariance::Invariant) {
+                    if !types.is_ty_subtype(&target_ret_ty, &box_ref_ty, ArrayVariance::Invariant)
+                        && (!types.is_ty_subtype(
+                            &box_ref_ty,
+                            &target_ret_ty,
+                            ArrayVariance::Covariant,
+                        ) || !consume_unique_acc_check_cast(
+                            call_res_vid,
+                            box_cid,
+                            call_pos + 1,
+                            unbox_pos,
+                            &mut non_copy_consumed,
+                        ))
+                    {
                         return None;
                     }
                 } else {
@@ -1639,4 +1755,513 @@ pub fn verify_static_erasure_bridge(
     }
 
     Some(VerifiedStaticErasureBridge { target_func })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build::FuncBuilder;
+    use crate::frame::FrameAbi;
+    use crate::module::{ClassData, Signature};
+    use crate::verify::verify_module;
+
+    fn push_arkts_class(module: &mut Module, descriptor: &str, name: &str) -> ClassId {
+        let desc_sym = module.sym.intern(descriptor);
+        let name_sym = module.sym.intern(name);
+        let cid = ClassId::new(module.classes.len() as u32);
+        module.classes.push(ClassData::new(desc_sym, name_sym));
+        cid
+    }
+
+    fn push_ext_method(
+        module: &mut Module,
+        owner: ClassId,
+        name: &str,
+        kind: FunctionKind,
+        is_static: bool,
+        param_tys: Vec<Ty>,
+        ret_ty: Ty,
+    ) -> FuncId {
+        let sym = module.sym.intern(name);
+        let mods = if is_static {
+            Modifiers::PUBLIC | Modifiers::STATIC | Modifiers::EXTERNAL
+        } else {
+            Modifiers::PUBLIC | Modifiers::EXTERNAL
+        };
+        let mut fd =
+            FunctionData::with_dialect_and_modifiers(owner, sym, kind, Dialect::StaticArkTS, mods);
+        fd.sig = Some(Signature {
+            return_ty: Some(ret_ty),
+            param_tys,
+        });
+        let fid = FuncId::new(module.functions.len() as u32);
+        module.functions.push(fd);
+        module.classes[owner.index()].methods.push(fid);
+        fid
+    }
+
+    #[test]
+    fn verify_erasure_bridge_accepts_accumulator_only_checkcasts_and_rejects_extra_or_misordered() {
+        let mut m = Module::with_dialect(Dialect::StaticArkTS);
+        let obj_cid = push_arkts_class(&mut m, "Lstd/core/Object;", "Object");
+        let byte_cid = push_arkts_class(&mut m, "Lstd/core/Byte;", "Byte");
+        m.classes[byte_cid.index()].super_class = Some(obj_cid);
+        let double_cid = push_arkts_class(&mut m, "Lstd/core/Double;", "Double");
+        m.classes[double_cid.index()].super_class = Some(obj_cid);
+        let item_cid = push_arkts_class(&mut m, "Lpkg/Item;", "Item");
+        m.classes[item_cid.index()].super_class = Some(obj_cid);
+        let sub_item_cid = push_arkts_class(&mut m, "Lpkg/SubItem;", "SubItem");
+        m.classes[sub_item_cid.index()].super_class = Some(item_cid);
+
+        let stage_iface = push_arkts_class(&mut m, "Lpkg/Stage;", "Stage");
+        m.classes[stage_iface.index()].modifiers = Modifiers::PUBLIC | Modifiers::INTERFACE;
+        let stage3_cid = push_arkts_class(&mut m, "Lpkg/Stage3;", "Stage3");
+        m.classes[stage3_cid.index()].super_class = Some(obj_cid);
+        m.classes[stage3_cid.index()].interfaces.push(stage_iface);
+
+        let obj_ty = Ty::Static(StaticTy::Reference(obj_cid));
+        let byte_ty = Ty::Static(StaticTy::Reference(byte_cid));
+        let double_ty = Ty::Static(StaticTy::Reference(double_cid));
+        let item_ty = Ty::Static(StaticTy::Reference(item_cid));
+        let stage_ty = Ty::Static(StaticTy::Reference(stage_iface));
+        let stage3_ty = Ty::Static(StaticTy::Reference(stage3_cid));
+        let i8_ty = Ty::Static(StaticTy::I8);
+        let f64_ty = Ty::Static(StaticTy::F64);
+        let void_ty = Ty::Static(StaticTy::Void);
+
+        // `Stage.process(Stage, Object) -> Object` superinterface declaration:
+        {
+            let sym = m.sym.intern("process");
+            let mut fd = FunctionData::with_dialect_and_modifiers(
+                stage_iface,
+                sym,
+                FunctionKind::Function,
+                Dialect::StaticArkTS,
+                Modifiers::PUBLIC | Modifiers::ABSTRACT,
+            );
+            fd.sig = Some(Signature {
+                return_ty: Some(obj_ty.clone()),
+                param_tys: vec![stage_ty, obj_ty.clone()],
+            });
+            let fid = FuncId::new(m.functions.len() as u32);
+            m.functions.push(fd);
+            m.classes[stage_iface.index()].methods.push(fid);
+        }
+
+        // Stdlib `Byte.toByte`, `Byte.<ctor>`, and `Double.toDouble`:
+        let byte_to_byte = push_ext_method(
+            &mut m,
+            byte_cid,
+            "toByte",
+            FunctionKind::Function,
+            false,
+            vec![byte_ty.clone()],
+            i8_ty.clone(),
+        );
+        let byte_ctor = push_ext_method(
+            &mut m,
+            byte_cid,
+            "<ctor>",
+            FunctionKind::Constructor,
+            false,
+            vec![byte_ty.clone(), i8_ty.clone()],
+            void_ty.clone(),
+        );
+        let double_to_double = push_ext_method(
+            &mut m,
+            double_cid,
+            "toDouble",
+            FunctionKind::Function,
+            false,
+            vec![double_ty.clone()],
+            f64_ty.clone(),
+        );
+
+        // Specialized targets on `Stage3`:
+        let stage3_process_i8 = {
+            let sym = m.sym.intern("process");
+            let mut b = FuncBuilder::in_class(
+                &mut m,
+                stage3_cid,
+                sym,
+                FunctionKind::Function,
+                Dialect::StaticArkTS,
+                FrameAbi::for_static_arkts(false),
+                &[stage3_ty.clone(), i8_ty.clone()],
+            );
+            b.set_modifiers(Modifiers::PUBLIC);
+            b.set_sig(Some(Signature {
+                return_ty: Some(i8_ty.clone()),
+                param_tys: vec![stage3_ty.clone(), i8_ty.clone()],
+            }));
+            let p_val = b.param(1).unwrap();
+            b.ret(Some(p_val));
+            b.finish()
+        };
+        let target_accept_item = push_ext_method(
+            &mut m,
+            stage3_cid,
+            "handleItem",
+            FunctionKind::Function,
+            false,
+            vec![stage3_ty.clone(), item_ty.clone()],
+            item_ty.clone(),
+        );
+        let target_accept_item_and_i8 = push_ext_method(
+            &mut m,
+            stage3_cid,
+            "handlePair",
+            FunctionKind::Function,
+            false,
+            vec![stage3_ty.clone(), item_ty.clone(), i8_ty.clone()],
+            void_ty.clone(),
+        );
+        let target_produce_obj = push_ext_method(
+            &mut m,
+            stage3_cid,
+            "produceMetric",
+            FunctionKind::Function,
+            false,
+            vec![stage3_ty.clone()],
+            obj_ty.clone(),
+        );
+        let target_produce_double = push_ext_method(
+            &mut m,
+            stage3_cid,
+            "produceBoxedMetric",
+            FunctionKind::Function,
+            false,
+            vec![stage3_ty.clone(), item_ty.clone()],
+            double_ty.clone(),
+        );
+
+        // Positive 1 (`GenericBridges_05.Stage3.process` exact IR shape):
+        // nonsynthetic `process(Stage3, Object) -> Object` with accumulator-only
+        // `checkcast.nonnull Byte`, devirtualized `call.short Byte.toByte, a1`,
+        // `call.virt Stage3.process:(Stage3, i8)`, and `NewObject(Byte) + Byte.<ctor>`.
+        let pos_stage3_process = {
+            let sym = m.sym.intern("process");
+            let mut b = FuncBuilder::in_class(
+                &mut m,
+                stage3_cid,
+                sym,
+                FunctionKind::Function,
+                Dialect::StaticArkTS,
+                FrameAbi::for_static_arkts(false),
+                &[stage3_ty.clone(), obj_ty.clone()],
+            );
+            b.set_modifiers(Modifiers::PUBLIC);
+            b.set_sig(Some(Signature {
+                return_ty: Some(obj_ty.clone()),
+                param_tys: vec![stage3_ty.clone(), obj_ty.clone()],
+            }));
+            let p_this = b.param(0).unwrap();
+            let p_a1 = b.param(1).unwrap();
+            let _acc_cast = b.check_cast(p_a1, byte_cid, true);
+            let unb = b.call_static(byte_to_byte, [p_a1]);
+            let raw_res = b.call_virt(stage3_process_i8, p_this, [unb]);
+            let box_obj = b.new_object(byte_cid);
+            let _ = b.call_static(byte_ctor, [box_obj, raw_res]);
+            b.ret(Some(box_obj));
+            b.finish()
+        };
+
+        // Positive 2: Accumulator-only `Op::CheckCast` (even copied to a dead
+        // accumulator `Op::Mov`) for direct reference parameter narrowing
+        // (`Object -> Item` where `CallVirt` passes `a1` directly).
+        let pos_acc_ref_narrow = {
+            let sym = m.sym.intern("handleItem");
+            let mut b = FuncBuilder::in_class(
+                &mut m,
+                stage3_cid,
+                sym,
+                FunctionKind::Function,
+                Dialect::StaticArkTS,
+                FrameAbi::for_static_arkts(false),
+                &[stage3_ty.clone(), obj_ty.clone()],
+            );
+            b.set_modifiers(Modifiers::PUBLIC | Modifiers::SYNTHETIC);
+            b.set_sig(Some(Signature {
+                return_ty: Some(obj_ty.clone()),
+                param_tys: vec![stage3_ty.clone(), obj_ty.clone()],
+            }));
+            let p_this = b.param(0).unwrap();
+            let p_a1 = b.param(1).unwrap();
+            let acc_cast = b.check_cast(p_a1, item_cid, true);
+            let _dead_acc_mov = b.emit_val(Op::Mov { src: acc_cast }, item_ty.clone());
+            let res = b.call_virt(target_accept_item, p_this, [p_a1]);
+            b.ret(Some(res));
+            b.finish()
+        };
+
+        // Positive 3: Accumulator-only `Op::CheckCast` for post-call return
+        // unboxing (`Object -> Double -> f64` where `Double.toDouble` passes
+        // `call_res` directly).
+        let pos_acc_return_unbox = {
+            let sym = m.sym.intern("produceMetric");
+            let mut b = FuncBuilder::in_class(
+                &mut m,
+                stage3_cid,
+                sym,
+                FunctionKind::Function,
+                Dialect::StaticArkTS,
+                FrameAbi::for_static_arkts(false),
+                std::slice::from_ref(&stage3_ty),
+            );
+            b.set_modifiers(Modifiers::PUBLIC | Modifiers::SYNTHETIC);
+            b.set_sig(Some(Signature {
+                return_ty: Some(f64_ty.clone()),
+                param_tys: vec![stage3_ty.clone()],
+            }));
+            let p_this = b.param(0).unwrap();
+            let call_res = b.call_virt(target_produce_obj, p_this, []);
+            let _acc_cast = b.check_cast(call_res, double_cid, false);
+            let unb = b.call_static(double_to_double, [call_res]);
+            b.ret(Some(unb));
+            b.finish()
+        };
+
+        // Negative 1: Accumulator-style `Op::CheckCast` PLUS a second duplicate
+        // `Op::CheckCast(a1, Byte)` -> rejected (`None`).
+        let neg_duplicate_acc_cast = {
+            let sym = m.sym.intern("process");
+            let mut b = FuncBuilder::in_class(
+                &mut m,
+                stage3_cid,
+                sym,
+                FunctionKind::Function,
+                Dialect::StaticArkTS,
+                FrameAbi::for_static_arkts(false),
+                &[stage3_ty.clone(), obj_ty.clone()],
+            );
+            b.set_modifiers(Modifiers::PUBLIC);
+            b.set_sig(Some(Signature {
+                return_ty: Some(obj_ty.clone()),
+                param_tys: vec![stage3_ty.clone(), obj_ty.clone()],
+            }));
+            let p_this = b.param(0).unwrap();
+            let p_a1 = b.param(1).unwrap();
+            let _acc_cast_1 = b.check_cast(p_a1, byte_cid, true);
+            let _acc_cast_2 = b.check_cast(p_a1, byte_cid, false);
+            let unb = b.call_static(byte_to_byte, [p_a1]);
+            let raw_res = b.call_virt(stage3_process_i8, p_this, [unb]);
+            let box_obj = b.new_object(byte_cid);
+            let _ = b.call_static(byte_ctor, [box_obj, raw_res]);
+            b.ret(Some(box_obj));
+            b.finish()
+        };
+
+        // Negative 2: Accumulator-style `Op::CheckCast(a1, Item)` PLUS a second
+        // dead narrowing `Op::CheckCast(a1, SubItem)` -> rejected (`None`).
+        let neg_extra_subtype_acc_cast = {
+            let sym = m.sym.intern("handleItem");
+            let mut b = FuncBuilder::in_class(
+                &mut m,
+                stage3_cid,
+                sym,
+                FunctionKind::Function,
+                Dialect::StaticArkTS,
+                FrameAbi::for_static_arkts(false),
+                &[stage3_ty.clone(), obj_ty.clone()],
+            );
+            b.set_modifiers(Modifiers::PUBLIC | Modifiers::SYNTHETIC);
+            b.set_sig(Some(Signature {
+                return_ty: Some(obj_ty.clone()),
+                param_tys: vec![stage3_ty.clone(), obj_ty.clone()],
+            }));
+            let p_this = b.param(0).unwrap();
+            let p_a1 = b.param(1).unwrap();
+            let _acc_cast_item = b.check_cast(p_a1, item_cid, true);
+            let _dead_sub_cast = b.check_cast(p_a1, sub_item_cid, false);
+            let res = b.call_virt(target_accept_item, p_this, [p_a1]);
+            b.ret(Some(res));
+            b.finish()
+        };
+
+        // Negative 3: Unnecessary accumulator `Op::CheckCast` on an already
+        // invariant-equal parameter (`a1: Item -> Item` while `a2: Object -> i8`)
+        // must remain unconsumed and fail the exactness sweep (`None`).
+        let neg_redundant_invariant_param_cast = {
+            let sym = m.sym.intern("handlePair");
+            let mut b = FuncBuilder::in_class(
+                &mut m,
+                stage3_cid,
+                sym,
+                FunctionKind::Function,
+                Dialect::StaticArkTS,
+                FrameAbi::for_static_arkts(false),
+                &[stage3_ty.clone(), item_ty.clone(), obj_ty.clone()],
+            );
+            b.set_modifiers(Modifiers::PUBLIC | Modifiers::SYNTHETIC);
+            b.set_sig(Some(Signature {
+                return_ty: Some(void_ty.clone()),
+                param_tys: vec![stage3_ty.clone(), item_ty.clone(), obj_ty.clone()],
+            }));
+            let p_this = b.param(0).unwrap();
+            let p_a1 = b.param(1).unwrap();
+            let p_a2 = b.param(2).unwrap();
+            let _unneeded = b.check_cast(p_a1, item_cid, false);
+            let _acc_a2 = b.check_cast(p_a2, byte_cid, true);
+            let u2 = b.call_static(byte_to_byte, [p_a2]);
+            let _ = b.call_virt(target_accept_item_and_i8, p_this, [p_a1, u2]);
+            b.ret(None);
+            b.finish()
+        };
+
+        // Negative 4: Unnecessary accumulator `Op::CheckCast` on an already
+        // invariant-equal boxed parameter (`a2: Byte -> i8` while `a1: Object -> Item`)
+        // must remain unconsumed and fail the exactness sweep (`None`).
+        let neg_redundant_invariant_box_cast = {
+            let sym = m.sym.intern("handlePair");
+            let mut b = FuncBuilder::in_class(
+                &mut m,
+                stage3_cid,
+                sym,
+                FunctionKind::Function,
+                Dialect::StaticArkTS,
+                FrameAbi::for_static_arkts(false),
+                &[stage3_ty.clone(), obj_ty.clone(), byte_ty.clone()],
+            );
+            b.set_modifiers(Modifiers::PUBLIC | Modifiers::SYNTHETIC);
+            b.set_sig(Some(Signature {
+                return_ty: Some(void_ty),
+                param_tys: vec![stage3_ty.clone(), obj_ty.clone(), byte_ty],
+            }));
+            let p_this = b.param(0).unwrap();
+            let p_a1 = b.param(1).unwrap();
+            let p_a2 = b.param(2).unwrap();
+            let _acc_a1 = b.check_cast(p_a1, item_cid, true);
+            let _unneeded_box = b.check_cast(p_a2, byte_cid, true);
+            let u2 = b.call_static(byte_to_byte, [p_a2]);
+            let _ = b.call_virt(target_accept_item_and_i8, p_this, [p_a1, u2]);
+            b.ret(None);
+            b.finish()
+        };
+
+        // Negative 5: Unnecessary post-call accumulator `Op::CheckCast` when
+        // `target` already returns `std.core.Double` -> rejected (`None`).
+        let neg_redundant_postcall_box_cast = {
+            let sym = m.sym.intern("produceBoxedMetric");
+            let mut b = FuncBuilder::in_class(
+                &mut m,
+                stage3_cid,
+                sym,
+                FunctionKind::Function,
+                Dialect::StaticArkTS,
+                FrameAbi::for_static_arkts(false),
+                &[stage3_ty.clone(), obj_ty.clone()],
+            );
+            b.set_modifiers(Modifiers::PUBLIC | Modifiers::SYNTHETIC);
+            b.set_sig(Some(Signature {
+                return_ty: Some(f64_ty.clone()),
+                param_tys: vec![stage3_ty.clone(), obj_ty.clone()],
+            }));
+            let p_this = b.param(0).unwrap();
+            let p_a1 = b.param(1).unwrap();
+            let _acc_a1 = b.check_cast(p_a1, item_cid, true);
+            let call_res = b.call_virt(target_produce_double, p_this, [p_a1]);
+            let _unneeded_ret_cast = b.check_cast(call_res, double_cid, false);
+            let unb = b.call_static(double_to_double, [call_res]);
+            b.ret(Some(unb));
+            b.finish()
+        };
+
+        // Negative 6: Misordered pre-call unboxing (`Byte.toByte(a1)` executed
+        // BEFORE `CheckCast(a1, Byte)`) -> rejected (`None`).
+        let neg_cast_after_unbox = {
+            let sym = m.sym.intern("process");
+            let mut b = FuncBuilder::in_class(
+                &mut m,
+                stage3_cid,
+                sym,
+                FunctionKind::Function,
+                Dialect::StaticArkTS,
+                FrameAbi::for_static_arkts(false),
+                &[stage3_ty.clone(), obj_ty.clone()],
+            );
+            b.set_modifiers(Modifiers::PUBLIC);
+            b.set_sig(Some(Signature {
+                return_ty: Some(obj_ty.clone()),
+                param_tys: vec![stage3_ty.clone(), obj_ty],
+            }));
+            let p_this = b.param(0).unwrap();
+            let p_a1 = b.param(1).unwrap();
+            let unb = b.call_static(byte_to_byte, [p_a1]);
+            let _late_cast = b.check_cast(p_a1, byte_cid, true);
+            let raw_res = b.call_virt(stage3_process_i8, p_this, [unb]);
+            let box_obj = b.new_object(byte_cid);
+            let _ = b.call_static(byte_ctor, [box_obj, raw_res]);
+            b.ret(Some(box_obj));
+            b.finish()
+        };
+
+        // Negative 7: Misordered post-call unboxing (`Double.toDouble(call_res)`
+        // executed BEFORE `CheckCast(call_res, Double)`) -> rejected (`None`).
+        let neg_postcall_cast_after_unbox = {
+            let sym = m.sym.intern("produceMetric");
+            let mut b = FuncBuilder::in_class(
+                &mut m,
+                stage3_cid,
+                sym,
+                FunctionKind::Function,
+                Dialect::StaticArkTS,
+                FrameAbi::for_static_arkts(false),
+                std::slice::from_ref(&stage3_ty),
+            );
+            b.set_modifiers(Modifiers::PUBLIC | Modifiers::SYNTHETIC);
+            b.set_sig(Some(Signature {
+                return_ty: Some(f64_ty),
+                param_tys: vec![stage3_ty],
+            }));
+            let p_this = b.param(0).unwrap();
+            let call_res = b.call_virt(target_produce_obj, p_this, []);
+            let unb = b.call_static(double_to_double, [call_res]);
+            let _late_cast = b.check_cast(call_res, double_cid, false);
+            b.ret(Some(unb));
+            b.finish()
+        };
+
+        let report = verify_module(&m);
+        assert!(
+            report.is_ok(),
+            "accumulator-cast erasure-bridge test module must verify cleanly: {:?}",
+            report.errors
+        );
+
+        let types = StaticTypeIndex::build(&m);
+        assert_eq!(
+            verify_static_erasure_bridge(&m, &types, pos_stage3_process),
+            Some(VerifiedStaticErasureBridge {
+                target_func: stage3_process_i8,
+            })
+        );
+        assert_eq!(
+            verify_static_erasure_bridge(&m, &types, pos_acc_ref_narrow),
+            Some(VerifiedStaticErasureBridge {
+                target_func: target_accept_item,
+            })
+        );
+        assert_eq!(
+            verify_static_erasure_bridge(&m, &types, pos_acc_return_unbox),
+            Some(VerifiedStaticErasureBridge {
+                target_func: target_produce_obj,
+            })
+        );
+
+        for neg_fid in [
+            neg_duplicate_acc_cast,
+            neg_extra_subtype_acc_cast,
+            neg_redundant_invariant_param_cast,
+            neg_redundant_invariant_box_cast,
+            neg_redundant_postcall_box_cast,
+            neg_cast_after_unbox,
+            neg_postcall_cast_after_unbox,
+        ] {
+            assert_eq!(
+                verify_static_erasure_bridge(&m, &types, neg_fid),
+                None,
+                "expected None for unsound/dead-cast bridge {neg_fid}"
+            );
+        }
+    }
 }

@@ -198,7 +198,7 @@ fn assert_valid_sorted_anchors(text: &str, anchors: &[SourceAnchor]) {
     }
 }
 
-// ── 1. Zero-Mutation `SymbolOverlay` Tests (`B4`) ────────────────────────────
+// ── 1. Zero-Mutation `SymbolOverlay` Tests ────────────────────────────────────
 
 #[test]
 fn symbol_overlay_zero_mutation_dynamic_functions_and_covered_vs_uncovered_classes() {
@@ -708,7 +708,7 @@ fn symbol_overlay_split_modules_record_path_map_and_auto_derivation() {
     assert_eq!(modules_structurally_eq(&snapshot_before, &m), Ok(()));
 }
 
-// ── 2. 3-Way `SourceAnchor`, `TextSpan` & `LineColIndex` Tests (`B5`) ────────
+// ── 2. 3-Way `SourceAnchor`, `TextSpan` & `LineColIndex` Tests ────────────────
 
 #[test]
 fn source_anchors_disabled_by_default_and_sorted_valid_utf8_slices_when_enabled() {
@@ -5495,7 +5495,7 @@ fn static_arkts_global_etsglobal_accessors_declaration_and_call_site_parity() {
 
 #[test]
 fn static_global_extension_accessors_force_this_receiver_despite_non_this_debug_param_names() {
-    // Astra-v3-MINOR-B5 regression:
+    // Global extension accessor receiver binding regression:
     // Top-level `*ETSGLOBAL;` extension getters (`1` formal parameter) and setters
     // (`2` formal parameters) must unconditionally bind parameter `0` to `"this"`
     // in BOTH `Recover` parameter minting (bodyful declarations & body `this.n`

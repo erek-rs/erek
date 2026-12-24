@@ -1415,7 +1415,7 @@ fn dissolve_rethrow_trys_variants() {
             ])],
         )],
     )];
-    dissolve_rethrow_trys(&mut nodes);
+    dissolve_rethrow_trys(&mut nodes, None);
     assert_eq!(
         nodes,
         vec![
@@ -1431,7 +1431,7 @@ fn dissolve_rethrow_trys_variants() {
             vec![run(vec![Leaf::Raw(Stmt::Throw(tm("e", 60)))])],
         )],
     )];
-    dissolve_rethrow_trys(&mut nodes);
+    dissolve_rethrow_trys(&mut nodes, None);
     assert_eq!(nodes.len(), 1);
     let mut nodes = vec![try_node(
         vec![run(vec![expr_stmt(ident("protected"))])],
@@ -1443,7 +1443,7 @@ fn dissolve_rethrow_trys_variants() {
             ])],
         )],
     )];
-    dissolve_rethrow_trys(&mut nodes);
+    dissolve_rethrow_trys(&mut nodes, None);
     assert!(matches!(&nodes[0], SNode::Try { .. }));
     // A catch throwing a DIFFERENT temp is not a bare rethrow.
     let mut nodes = vec![try_node(
@@ -1453,14 +1453,14 @@ fn dissolve_rethrow_trys_variants() {
             vec![run(vec![Leaf::Raw(Stmt::Throw(tm("other", 99)))])],
         )],
     )];
-    dissolve_rethrow_trys(&mut nodes);
+    dissolve_rethrow_trys(&mut nodes, None);
     assert!(matches!(&nodes[0], SNode::Try { .. }));
     // A non-run catch body stays.
     let mut nodes = vec![try_node(
         vec![run(vec![expr_stmt(ident("protected"))])],
         vec![catch("e", vec![SNode::Break { label: None }])],
     )];
-    dissolve_rethrow_trys(&mut nodes);
+    dissolve_rethrow_trys(&mut nodes, None);
     assert!(matches!(&nodes[0], SNode::Try { .. }));
     // A bare throw of the binding with NO body…
     let mut nodes = vec![try_node(
@@ -1471,7 +1471,7 @@ fn dissolve_rethrow_trys_variants() {
             body: vec![run(vec![Leaf::Raw(Stmt::Throw(ident("e")))])],
         }],
     )];
-    dissolve_rethrow_trys(&mut nodes);
+    dissolve_rethrow_trys(&mut nodes, None);
     // binding None → "" — the thrown ident "e" ≠ "" → kept.
     assert!(matches!(&nodes[0], SNode::Try { .. }));
 }
@@ -2737,7 +2737,7 @@ fn try_finally_pure_literal_return_tail_coalescing_and_negative_guards() {
         },
         run(vec![Leaf::Raw(Stmt::Return(Some(undef())))]),
     ];
-    coalesce_split_trys_tree_with_opts(&mut pos, true);
+    coalesce_split_trys_tree_with_opts(&mut pos, true, None);
     let SNode::Try {
         body: pos_outer_body,
         ..
@@ -2787,7 +2787,7 @@ fn try_finally_pure_literal_return_tail_coalescing_and_negative_guards() {
             Leaf::Raw(Stmt::Return(Some(undef()))),
         ]),
     ];
-    coalesce_split_trys_tree_with_opts(&mut neg_side_effect, true);
+    coalesce_split_trys_tree_with_opts(&mut neg_side_effect, true, None);
     let SNode::Try {
         body: neg_se_body, ..
     } = &neg_side_effect[0]
@@ -2826,7 +2826,7 @@ fn try_finally_pure_literal_return_tail_coalescing_and_negative_guards() {
         },
         run(vec![Leaf::Raw(Stmt::Throw(ident("err2")))]),
     ];
-    coalesce_split_trys_tree_with_opts(&mut neg_throw, true);
+    coalesce_split_trys_tree_with_opts(&mut neg_throw, true, None);
     let SNode::Try {
         body: neg_th_body, ..
     } = &neg_throw[0]
@@ -2871,7 +2871,7 @@ fn try_finally_pure_literal_return_tail_coalescing_and_negative_guards() {
         },
         run(vec![Leaf::Raw(Stmt::Return(Some(ident("mutVar"))))]),
     ];
-    coalesce_split_trys_tree_with_opts(&mut neg_var_ret, true);
+    coalesce_split_trys_tree_with_opts(&mut neg_var_ret, true, None);
     let SNode::Try {
         body: neg_vr_body, ..
     } = &neg_var_ret[0]
@@ -2910,7 +2910,7 @@ fn try_finally_pure_literal_return_tail_coalescing_and_negative_guards() {
         },
         run(vec![Leaf::Raw(Stmt::Return(Some(undef())))]),
     ];
-    coalesce_split_trys_tree_with_opts(&mut neg_in_finally, true);
+    coalesce_split_trys_tree_with_opts(&mut neg_in_finally, true, None);
     let SNode::Try {
         finally: Some(fin_body),
         ..
@@ -2957,7 +2957,7 @@ fn try_finally_pure_literal_return_tail_coalescing_and_negative_guards() {
             Vec::new(),
         )))))]),
     ];
-    coalesce_split_trys_tree_with_opts(&mut neg_obj_lit, true);
+    coalesce_split_trys_tree_with_opts(&mut neg_obj_lit, true, None);
     let SNode::Try {
         body: neg_obj_body, ..
     } = &neg_obj_lit[0]
@@ -3189,7 +3189,7 @@ fn pure_lit_return_2_tok_ssa_and_yield_star_from_try_catch_ident_binding() {
             Leaf::Raw(Stmt::Return(Some(tm("u_out", 234)))),
         ]),
     ];
-    coalesce_split_trys_tree_with_opts(&mut seq_2tok, true);
+    coalesce_split_trys_tree_with_opts(&mut seq_2tok, true, None);
     let SNode::Try { body: b_2tok, .. } = &seq_2tok[0] else {
         panic!("expected outer Try");
     };
@@ -3239,7 +3239,7 @@ fn pure_lit_return_2_tok_ssa_and_yield_star_from_try_catch_ident_binding() {
             Leaf::Raw(Stmt::Return(Some(tm("other_t", 999)))),
         ]),
     ];
-    coalesce_split_trys_tree_with_opts(&mut seq_bad_2tok, true);
+    coalesce_split_trys_tree_with_opts(&mut seq_bad_2tok, true, None);
     let SNode::Try {
         body: b_bad_2tok, ..
     } = &seq_bad_2tok[0]
@@ -3448,7 +3448,7 @@ fn loose_eq_to_primitive_soundness_in_try_unwrap_and_read_before_write() {
         (CmpOp::NotEq, num(0.0)),
     ] {
         let mut nodes = mk_nested_eq_catch(op, tm("e", 1), rhs);
-        normalize_trys_in_seq_with_opts(&mut nodes, true);
+        normalize_trys_in_seq_with_opts(&mut nodes, true, None);
         let SNode::Try { body, .. } = &nodes[0] else {
             panic!("expected outer Try");
         };
@@ -3466,7 +3466,7 @@ fn loose_eq_to_primitive_soundness_in_try_unwrap_and_read_before_write() {
         (CmpOp::Eq, num(1.0), num(0.0)),
     ] {
         let mut nodes = mk_nested_eq_catch(op, lhs, rhs);
-        normalize_trys_in_seq_with_opts(&mut nodes, true);
+        normalize_trys_in_seq_with_opts(&mut nodes, true, None);
         let SNode::Try { body, .. } = &nodes[0] else {
             panic!("expected outer Try");
         };
@@ -3604,7 +3604,7 @@ fn async_generator_forbids_try_finally_pure_literal_return_and_after_toks_guard(
 
     // Positive control: sync/non-AsyncGenerator (`allow_try_finally_lit_return == true`) coalesces!
     let mut sync_seq = mk_lit_ret_across_finally();
-    coalesce_split_trys_tree_with_opts(&mut sync_seq, true);
+    coalesce_split_trys_tree_with_opts(&mut sync_seq, true, None);
     let SNode::Try {
         body: sync_body, ..
     } = &sync_seq[0]
@@ -3664,7 +3664,7 @@ fn async_generator_forbids_try_finally_pure_literal_return_and_after_toks_guard(
         },
         run(vec![Leaf::Raw(Stmt::Return(Some(tm("u_out", 234))))]),
     ];
-    coalesce_split_trys_tree_with_opts(&mut split_across_finally, true);
+    coalesce_split_trys_tree_with_opts(&mut split_across_finally, true, None);
     let SNode::Try {
         body: split_body, ..
     } = &split_across_finally[0]
@@ -3968,7 +3968,7 @@ fn switch_unlabeled_break_must_define_and_small_bitset_heap_scaling() {
             finally: None,
         })
         .collect();
-    coalesce_split_trys_tree_with_opts(&mut wide_trys, true);
+    coalesce_split_trys_tree_with_opts(&mut wide_trys, true, None);
     assert_eq!(
         wide_trys.len(),
         1,
@@ -4358,7 +4358,7 @@ fn non_abrupt_phi_plumbing_150_fragment_coalescing_and_non_sole_infinite_while_a
             finally: None,
         })
         .collect();
-    coalesce_split_trys_tree_with_opts(&mut frags, true);
+    coalesce_split_trys_tree_with_opts(&mut frags, true, None);
     assert_eq!(
         frags.len(),
         1,
@@ -5467,7 +5467,7 @@ fn yield_star_interior_non_removable_pending_cleanup_blocks_finally_synthesis() 
 
     // 1. `"finally idiom"` outer `try` (`ft_fold_at`) with pending `yield*` cleanup:
     //    - Positive control: `[cleanup(), after()]` (removable prefix) -> `finally_fold == 1`!
-    //    - Negative (v13-B1): `[before(), cleanup(), after()]` (interior non-removable) -> `finally_fold == 0`!
+    //    - Negative case: `[before(), cleanup(), after()]` (interior non-removable) -> `finally_fold == 0`!
     let mk_ft_candidate = |cleanup_seq: Vec<SNode>| -> (Vec<SNode>, FoldStats) {
         let mut meta = CoroFoldMeta::default();
         let ys_marker = meta.register_ys_cleanup(cleanup_seq);
@@ -5506,7 +5506,7 @@ fn yield_star_interior_non_removable_pending_cleanup_blocks_finally_synthesis() 
 
     // 2. Post-try de-absorbed `finally` (`post_try_fold_at`):
     //    - Positive control: `[before(), cleanup()]` (removable suffix) -> `finally_fold == 1`!
-    //    - Negative (v13-B1): `[before(), cleanup(), after()]` (interior non-removable) -> `finally_fold == 0`!
+    //    - Negative case: `[before(), cleanup(), after()]` (interior non-removable) -> `finally_fold == 0`!
     let mk_post_candidate = |cleanup_seq: Vec<SNode>| -> (Vec<SNode>, FoldStats) {
         let mut meta = CoroFoldMeta::default();
         let ys_marker = meta.register_ys_cleanup(cleanup_seq);
@@ -5622,7 +5622,7 @@ fn yield_star_interior_non_removable_pending_cleanup_blocks_finally_synthesis() 
 
     // 3. Hermes `catch (e) { cleanup(); throw e; } cleanup();` (`hbc_legacy_gen`):
     //    - Positive control: `[cleanup(), after()]` -> `finally_fold == 1`!
-    //    - Negative (v13-B1): `[before(), cleanup(), after()]` -> `finally_fold == 0`!
+    //    - Negative case: `[before(), cleanup(), after()]` -> `finally_fold == 0`!
     let mk_hbc_candidate = |cleanup_seq: Vec<SNode>| -> FoldStats {
         let mut meta = CoroFoldMeta::default();
         let ys_marker = meta.register_ys_cleanup(cleanup_seq);

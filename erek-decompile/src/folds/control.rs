@@ -2042,10 +2042,15 @@ pub(in crate::folds) fn try_body_blocks_finally_synthesis(
 /// normal-completion finally copy in the following siblings.
 #[cfg(test)]
 pub(in crate::folds) fn ft_fold_at(nodes: &[SNode], i: usize) -> Option<Vec<SNode>> {
-    ft_fold_at_with_ctx(nodes, i, FinallyEscapeCtx::default())
+    ft_fold_at_with_ctx(nodes, i, FinallyEscapeCtx::default(), None)
 }
 
-fn ft_fold_at_with_ctx(nodes: &[SNode], i: usize, ctx: FinallyEscapeCtx<'_>) -> Option<Vec<SNode>> {
+fn ft_fold_at_with_ctx(
+    nodes: &[SNode],
+    i: usize,
+    ctx: FinallyEscapeCtx<'_>,
+    try_prov: Option<&mut crate::folds::TryProvArena>,
+) -> Option<Vec<SNode>> {
     let SNode::Try {
         body,
         catches,
@@ -2123,30 +2128,35 @@ fn ft_fold_at_with_ctx(nodes: &[SNode], i: usize, ctx: FinallyEscapeCtx<'_>) -> 
     } else {
         None
     };
-    let (folded_try, construct_ft) = if let Some((ibody, icatches, inote)) = inner_try {
-        let ft =
-            ft_list_fallthrough(&ibody) || icatches.iter().any(|c| ft_list_fallthrough(&c.body));
-        (
-            SNode::Try {
-                body: ibody,
-                catches: icatches,
-                note: inote,
-                finally: Some(ft_regroup(idiom.body.clone())),
-            },
-            ft,
-        )
-    } else {
-        let ft = ft_list_fallthrough(&stripped_body);
-        (
-            SNode::Try {
-                body: stripped_body,
-                catches: Vec::new(),
-                note: None,
-                finally: Some(ft_regroup(idiom.body.clone())),
-            },
-            ft,
-        )
-    };
+    let outer_hid = crate::folds::extract_prov_try_handle(note);
+    let (mut folded_try, construct_ft, inner_hid) =
+        if let Some((ibody, icatches, inote)) = inner_try {
+            let ft = ft_list_fallthrough(&ibody)
+                || icatches.iter().any(|c| ft_list_fallthrough(&c.body));
+            let ih = crate::folds::extract_prov_try_handle(&inote);
+            (
+                SNode::Try {
+                    body: ibody,
+                    catches: icatches,
+                    note: crate::folds::strip_prov_try_handle_prefix(&inote),
+                    finally: Some(ft_regroup(idiom.body.clone())),
+                },
+                ft,
+                ih,
+            )
+        } else {
+            let ft = ft_list_fallthrough(&stripped_body);
+            (
+                SNode::Try {
+                    body: stripped_body,
+                    catches: Vec::new(),
+                    note: None,
+                    finally: Some(ft_regroup(idiom.body.clone())),
+                },
+                ft,
+                None,
+            )
+        };
 
     // The normal-completion copy: when the construct can fall through,
     // es2abc placed its finally copy right after the protected span —
@@ -2181,6 +2191,22 @@ fn ft_fold_at_with_ctx(nodes: &[SNode], i: usize, ctx: FinallyEscapeCtx<'_>) -> 
         }
     }
 
+    if let (Some(arena), Some(outer)) = (try_prov, outer_hid) {
+        let consumed_tail = if construct_ft {
+            crate::folds::summarize_snode_tok_range(&nodes[i + 1..], 0, idiom.canon.len())
+        } else {
+            Vec::new()
+        };
+        let hid = arena.push(crate::folds::TryProvOp::FtFinally {
+            outer,
+            inner: inner_hid,
+            consumed_tail,
+        });
+        if let SNode::Try { note: fnote, .. } = &mut folded_try {
+            crate::folds::set_prov_try_handle_on_note(fnote, hid);
+        }
+    }
+
     let mut out: Vec<SNode> = Vec::new();
     if !idiom.decls.is_empty() {
         out.push(SNode::Stmts(idiom.decls.clone()));
@@ -2196,13 +2222,14 @@ fn ft_fold_at_with_ctx(nodes: &[SNode], i: usize, ctx: FinallyEscapeCtx<'_>) -> 
 /// The finally fold driver over one statement list.
 #[cfg(test)]
 pub(in crate::folds) fn fold_finally(nodes: &mut Vec<SNode>, stats: &mut FoldStats) {
-    fold_finally_with_ctx(nodes, FinallyEscapeCtx::default(), stats);
+    fold_finally_with_ctx(nodes, FinallyEscapeCtx::default(), stats, None);
 }
 
 pub(in crate::folds) fn fold_finally_with_ctx(
     nodes: &mut Vec<SNode>,
     ctx: FinallyEscapeCtx<'_>,
     stats: &mut FoldStats,
+    mut try_prov: Option<&mut crate::folds::TryProvArena>,
 ) {
     let mut guard_candidates: BTreeSet<String> = BTreeSet::new();
     let mut i = 0;
@@ -2216,12 +2243,16 @@ pub(in crate::folds) fn fold_finally_with_ctx(
                 ..
             } if n.contains("finally idiom") && catches.len() == 1
         );
-        if idiom && let Some(replacement) = ft_fold_at_with_ctx(nodes, i, ctx) {
+        if idiom
+            && let Some(replacement) = ft_fold_at_with_ctx(nodes, i, ctx, try_prov.as_deref_mut())
+        {
             nodes.splice(i.., replacement);
             stats.finally_fold += 1;
             continue;
         }
-        if let Some((replacement, guard)) = post_try_fold_at_with_ctx(nodes, i, ctx) {
+        if let Some((replacement, guard)) =
+            post_try_fold_at_with_ctx(nodes, i, ctx, try_prov.as_deref_mut())
+        {
             if let Some(g) = guard {
                 guard_candidates.insert(g);
             }
@@ -4463,13 +4494,19 @@ fn put_coalesce_child(node: &mut SNode, slot: usize, child: Vec<SNode>) {
 ///    `Try_b` has `catch (e2) { P }`, and `seq[j + 1..]` begins with a diverging
 ///    `Tail_after` canonically identical to `Tail` where `e1` is not referenced
 ///    in `Tail`).
-pub(in crate::folds) fn coalesce_adjacent_trys_in_seq(seq: &mut Vec<SNode>) {
-    if !seq.iter().any(|n| matches!(n, SNode::Try { .. })) {
+fn coalesce_adjacent_trys_in_seq_with_prov(
+    seq: &mut Vec<SNode>,
+    try_prov: Option<&mut crate::folds::TryProvArena>,
+) {
+    if !seq
+        .iter()
+        .any(|n| matches!(n, SNode::Try { .. } | SNode::Labeled { .. }))
+    {
         return;
     }
     let mut counts = BTreeMap::new();
     adjust_expr_read_counts_for_nodes(seq, &mut counts, true);
-    coalesce_adjacent_trys_in_seq_with_ancestors(seq, &[], &mut counts);
+    coalesce_adjacent_trys_in_seq_with_ancestors(seq, &[], &mut counts, try_prov);
 }
 
 fn is_pure_catch_param_shim(catch: &crate::structure::CatchClause) -> bool {
@@ -4918,7 +4955,10 @@ fn differing_catch_phis_dead_outside_cached(
     })
 }
 
-fn hoist_single_try_labeled_blocks_in_seq(seq: &mut Vec<SNode>) {
+fn hoist_single_try_labeled_blocks_in_seq(
+    seq: &mut Vec<SNode>,
+    mut try_prov: Option<&mut crate::folds::TryProvArena>,
+) {
     if !seq.iter().any(|n| matches!(n, SNode::Labeled { .. })) {
         return;
     }
@@ -4934,7 +4974,10 @@ fn hoist_single_try_labeled_blocks_in_seq(seq: &mut Vec<SNode>) {
             .enumerate()
             .filter_map(|(idx, n)| (!is_non_marker_honest(n)).then_some(idx))
             .collect();
-        let can_hoist = sig_pos.len() == 1
+        let can_hoist = !sig_pos.is_empty()
+            && sig_pos[1..]
+                .iter()
+                .all(|&idx| matches!(&body[idx], SNode::Break { label: Some(bl) } if bl == label))
             && matches!(
                 &body[sig_pos[0]],
                 SNode::Try {
@@ -4951,7 +4994,8 @@ fn hoist_single_try_labeled_blocks_in_seq(seq: &mut Vec<SNode>) {
         let lbl = std::mem::take(label);
         let mut owned_body = std::mem::take(body);
         let try_pos = sig_pos[0];
-        let trailing: Vec<SNode> = owned_body.drain(try_pos + 1..).collect();
+        let mut trailing: Vec<SNode> = owned_body.drain(try_pos + 1..).collect();
+        trailing.retain(|n| !matches!(n, SNode::Break { label: Some(bl) } if bl == &lbl));
         let mut try_node = owned_body.pop().unwrap_or(SNode::Honest(String::new()));
         let SNode::Try {
             body: inner_tb,
@@ -4970,7 +5014,13 @@ fn hoist_single_try_labeled_blocks_in_seq(seq: &mut Vec<SNode>) {
         };
         let taken_tb = std::mem::take(inner_tb);
         let taken_catches = std::mem::take(catches);
-        let taken_note = note.take();
+        let mut taken_note = note.take();
+        if let Some(arena) = try_prov.as_deref_mut()
+            && let Some(inner) = crate::folds::extract_prov_try_handle(&taken_note)
+        {
+            let hid = arena.push(crate::folds::TryProvOp::HoistOutOfLabeled { inner });
+            crate::folds::set_prov_try_handle_on_note(&mut taken_note, hid);
+        }
         // `owned_body` now holds `owned_body[..try_pos]` (leading region-marker honest comments).
         out.extend(owned_body);
         out.push(SNode::Try {
@@ -4991,8 +5041,9 @@ fn coalesce_adjacent_trys_in_seq_with_ancestors(
     seq: &mut Vec<SNode>,
     ancestors: &[CoalesceFrame],
     global_expr_read_counts: &mut BTreeMap<String, usize>,
+    mut try_prov: Option<&mut crate::folds::TryProvArena>,
 ) {
-    hoist_single_try_labeled_blocks_in_seq(seq);
+    hoist_single_try_labeled_blocks_in_seq(seq, try_prov.as_deref_mut());
     if !seq.iter().any(|n| matches!(n, SNode::Try { .. })) {
         return;
     }
@@ -5114,6 +5165,7 @@ fn coalesce_adjacent_trys_in_seq_with_ancestors(
                 let SNode::Try {
                     body: body_b,
                     catches: catches_b,
+                    note: note_b,
                     ..
                 } = &mut node_b
                 else {
@@ -5121,13 +5173,28 @@ fn coalesce_adjacent_trys_in_seq_with_ancestors(
                 };
                 adjust_expr_read_counts_for_catches(catches_b, global_expr_read_counts, false);
                 let mut body_b = std::mem::take(body_b);
+                let note_b = note_b.take();
                 let extra_phi_decls = extract_phi_decls_from_catches(catches_b);
                 if let SNode::Try {
                     body: body_a,
                     catches: catches_a,
+                    note: note_a,
                     ..
                 } = &mut cur
                 {
+                    if let Some(arena) = try_prov.as_deref_mut()
+                        && let (Some(left), Some(right)) = (
+                            crate::folds::extract_prov_try_handle(note_a).filter(|h| h.0 != 0),
+                            crate::folds::extract_prov_try_handle(&note_b).filter(|h| h.0 != 0),
+                        )
+                    {
+                        let new_hid = arena.push(crate::folds::TryProvOp::Coalesce {
+                            left,
+                            right,
+                            keep_right_catches: false,
+                        });
+                        crate::folds::set_prov_try_handle_on_note(note_a, new_hid);
+                    }
                     if let Some(p) = &mut cached_ba_plumbing {
                         *p = *p && seq_is_non_throwing_phi_plumbing(&body_b);
                     }
@@ -5269,6 +5336,7 @@ fn coalesce_adjacent_trys_in_seq_with_ancestors(
                 let SNode::Try {
                     body: body_b,
                     catches: catches_b,
+                    note: note_b,
                     ..
                 } = &mut node_b
                 else {
@@ -5276,12 +5344,27 @@ fn coalesce_adjacent_trys_in_seq_with_ancestors(
                 };
                 let mut body_b = std::mem::take(body_b);
                 let mut catches_b = std::mem::take(catches_b);
+                let note_b = note_b.take();
                 if let SNode::Try {
                     body: body_a,
                     catches: catches_a,
+                    note: note_a,
                     ..
                 } = &mut cur
                 {
+                    if let Some(arena) = try_prov.as_deref_mut()
+                        && let (Some(left), Some(right)) = (
+                            crate::folds::extract_prov_try_handle(note_a).filter(|h| h.0 != 0),
+                            crate::folds::extract_prov_try_handle(&note_b).filter(|h| h.0 != 0),
+                        )
+                    {
+                        let new_hid = arena.push(crate::folds::TryProvOp::Coalesce {
+                            left,
+                            right,
+                            keep_right_catches: true,
+                        });
+                        crate::folds::set_prov_try_handle_on_note(note_a, new_hid);
+                    }
                     adjust_expr_read_counts_for_catches(catches_a, global_expr_read_counts, false);
                     let extra_phi_decls = extract_phi_decls_from_catches(catches_a);
                     merge_missing_phi_decls_into_catches(&mut catches_b, extra_phi_decls);
@@ -5310,8 +5393,9 @@ fn coalesce_adjacent_trys_in_seq_with_ancestors(
 
 /// Top-down iterative `Try` coalescing across the whole AST with conservative
 /// default (`allow_try_finally_lit_return == false`, safe for `AsyncGenerator`).
+#[cfg(test)]
 pub(in crate::folds) fn coalesce_split_trys_tree(nodes: &mut Vec<SNode>) {
-    coalesce_split_trys_tree_with_opts(nodes, false);
+    coalesce_split_trys_tree_with_opts(nodes, false, None);
 }
 
 /// Top-down iterative `Try` coalescing across the whole AST (#147):
@@ -5320,6 +5404,7 @@ pub(in crate::folds) fn coalesce_split_trys_tree(nodes: &mut Vec<SNode>) {
 pub(in crate::folds) fn coalesce_split_trys_tree_with_opts(
     nodes: &mut Vec<SNode>,
     allow_try_finally_lit_return: bool,
+    mut try_prov: Option<&mut crate::folds::TryProvArena>,
 ) {
     if tree_count_trys_up_to(nodes, 2) < 2 {
         return;
@@ -5327,7 +5412,12 @@ pub(in crate::folds) fn coalesce_split_trys_tree_with_opts(
     let mut global_expr_read_counts = BTreeMap::new();
     adjust_expr_read_counts_for_nodes(nodes, &mut global_expr_read_counts, true);
     let mut root_seq = std::mem::take(nodes);
-    coalesce_adjacent_trys_in_seq_with_ancestors(&mut root_seq, &[], &mut global_expr_read_counts);
+    coalesce_adjacent_trys_in_seq_with_ancestors(
+        &mut root_seq,
+        &[],
+        &mut global_expr_read_counts,
+        try_prov.as_deref_mut(),
+    );
     let mut stack = vec![CoalesceFrame {
         seq: root_seq,
         idx: 0,
@@ -5351,6 +5441,7 @@ pub(in crate::folds) fn coalesce_split_trys_tree_with_opts(
                     &mut child_seq,
                     &stack,
                     &mut global_expr_read_counts,
+                    try_prov.as_deref_mut(),
                 );
                 stack.push(CoalesceFrame {
                     seq: child_seq,
@@ -5372,6 +5463,7 @@ pub(in crate::folds) fn coalesce_split_trys_tree_with_opts(
                 &mut done.seq,
                 &stack,
                 &mut global_expr_read_counts,
+                try_prov.as_deref_mut(),
             );
         }
         if stack.is_empty() {
@@ -5385,6 +5477,7 @@ pub(in crate::folds) fn coalesce_split_trys_tree_with_opts(
 fn unwrap_redundant_same_catch_inner_trys_with_opts(
     seq: &mut [SNode],
     allow_unawaited_return: bool,
+    mut try_prov: Option<&mut crate::folds::TryProvArena>,
 ) {
     let seq_len = seq.len();
     for k in 0..seq_len {
@@ -5396,8 +5489,8 @@ fn unwrap_redundant_same_catch_inner_trys_with_opts(
         let SNode::Try {
             body,
             catches,
+            note: outer_note,
             finally: None,
-            ..
         } = node_k
         else {
             continue;
@@ -5448,11 +5541,19 @@ fn unwrap_redundant_same_catch_inner_trys_with_opts(
                 let SNode::Try {
                     body: inner_body,
                     catches: inner_catches,
+                    note: inner_note,
                     ..
                 } = &mut removed_inner
                 else {
                     continue;
                 };
+                if let Some(arena) = try_prov.as_deref_mut()
+                    && let Some(unwrapped) = crate::folds::extract_prov_try_handle(inner_note)
+                    && let Some(outer) = crate::folds::extract_prov_try_handle(outer_note)
+                {
+                    let hid = arena.push(crate::folds::TryProvOp::UnwrapInner { outer, unwrapped });
+                    crate::folds::set_prov_try_handle_on_note(outer_note, hid);
+                }
                 let extra_phi_decls = extract_phi_decls_from_catches(inner_catches);
                 merge_missing_phi_decls_into_catches(catches, extra_phi_decls);
                 let inner_body = std::mem::take(inner_body);
@@ -5630,7 +5731,10 @@ fn leading_phi_decls_cover(nodes: &[SNode], targets: &BTreeSet<String>) -> bool 
     }
 }
 
-fn hoist_phi_join_tails_in_seq(seq: &mut Vec<SNode>) {
+fn hoist_phi_join_tails_in_seq(
+    seq: &mut Vec<SNode>,
+    mut try_prov: Option<&mut crate::folds::TryProvArena>,
+) {
     let mut i = 0;
     while i < seq.len() {
         // Only cut/split Stage-B `Try` regions (marked with a `"try region ..."`
@@ -5640,8 +5744,8 @@ fn hoist_phi_join_tails_in_seq(seq: &mut Vec<SNode>) {
             && let SNode::Try {
                 body,
                 catches,
+                note,
                 finally: None,
-                ..
             } = &mut seq[i]
             && catches.len() == 1
             && let Some((b_join, targets)) = extract_pure_phi_join_catch(&catches[0])
@@ -5690,6 +5794,38 @@ fn hoist_phi_join_tails_in_seq(seq: &mut Vec<SNode>) {
                     }
                     cand_tail.extend_from_slice(&body[split_ni + 1..]);
                     if !cand_tail.is_empty() && leading_phi_decls_cover(&cand_tail, &targets) {
+                        if let Some(arena) = try_prov.as_deref_mut()
+                            && let Some(old_h) =
+                                crate::folds::extract_prov_try_handle(note).filter(|h| h.0 != 0)
+                        {
+                            let before_split_steps = crate::folds::summarize_snode_tok_range(
+                                &body[..split_ni],
+                                0,
+                                usize::MAX,
+                            );
+                            let (split_at_empty_pleaf_ord, kept_head_leaves_when_no_tail_split) =
+                                if end_li < ls.len() {
+                                    let ord = u32::try_from(
+                                        ls[..end_li]
+                                            .iter()
+                                            .filter(|l| crate::folds::leaf_is_empty_pleaf(l))
+                                            .count(),
+                                    )
+                                    .unwrap_or(u32::MAX);
+                                    (Some(ord), 0)
+                                } else {
+                                    (None, u32::try_from(end_li).unwrap_or(u32::MAX))
+                                };
+                            let new_h = arena.push(crate::folds::TryProvOp::HoistBuriedTail {
+                                inner: old_h,
+                                target: crate::folds::HoistBuriedTarget::Spine(Vec::new()),
+                                before_split_steps,
+                                split_at_empty_pleaf_ord,
+                                detached_mid_leaves: 0,
+                                kept_head_leaves_when_no_tail_split,
+                            });
+                            crate::folds::set_prov_try_handle_on_note(note, new_h);
+                        }
                         if end_li < ls.len() {
                             if let SNode::Stmts(mut_ls) = &mut body[split_ni] {
                                 mut_ls.truncate(end_li);
@@ -5776,12 +5912,20 @@ fn extract_err_phi_catch(
     err_phi
 }
 
+struct BuriedSplitRecord {
+    before_split_steps: Vec<crate::folds::ProvConsumeStep>,
+    split_at_empty_pleaf_ord: Option<u32>,
+    detached_mid_leaves: u32,
+    kept_head_leaves_when_no_tail_split: u32,
+}
+
 fn split_buried_err_phi_tail_in_seq(
     cur_seq: &mut Vec<SNode>,
     err_phi: &str,
     b_join: Option<erek_ir::BlockId>,
     detach_hole_leaf: bool,
-) -> Option<(Option<Leaf>, Vec<SNode>)> {
+    record_prov: bool,
+) -> Option<(Vec<Leaf>, Vec<SNode>, Option<BuriedSplitRecord>)> {
     for split_ni in (0..cur_seq.len()).rev() {
         let SNode::Stmts(ls) = &cur_seq[split_ni] else {
             continue;
@@ -5826,12 +5970,37 @@ fn split_buried_err_phi_tail_in_seq(
             if cand_tail.is_empty() || !leading_phi_decls_cover(&cand_tail, &err_set) {
                 continue;
             }
-            let hole_leaf = if detach_hole_leaf {
-                Some(ls[hole_li].clone())
+            let detached_leaves = if detach_hole_leaf {
+                ls[hole_li..end_li].to_vec()
             } else {
-                None
+                Vec::new()
             };
             let trunc_li = if detach_hole_leaf { hole_li } else { end_li };
+            let split_rec = record_prov.then(|| {
+                let before_split_steps =
+                    crate::folds::summarize_snode_tok_range(&cur_seq[..split_ni], 0, usize::MAX);
+                let detached_mid_leaves =
+                    u32::try_from(end_li.saturating_sub(trunc_li)).unwrap_or(u32::MAX);
+                let (split_at_empty_pleaf_ord, kept_head_leaves_when_no_tail_split) =
+                    if end_li < ls.len() {
+                        let ord = u32::try_from(
+                            ls[..end_li]
+                                .iter()
+                                .filter(|l| crate::folds::leaf_is_empty_pleaf(l))
+                                .count(),
+                        )
+                        .unwrap_or(u32::MAX);
+                        (Some(ord), 0)
+                    } else {
+                        (None, u32::try_from(trunc_li).unwrap_or(u32::MAX))
+                    };
+                BuriedSplitRecord {
+                    before_split_steps,
+                    split_at_empty_pleaf_ord,
+                    detached_mid_leaves,
+                    kept_head_leaves_when_no_tail_split,
+                }
+            });
             if let SNode::Stmts(mut_ls) = &mut cur_seq[split_ni] {
                 mut_ls.truncate(trunc_li);
                 if mut_ls.is_empty() {
@@ -5840,24 +6009,33 @@ fn split_buried_err_phi_tail_in_seq(
                     cur_seq.truncate(split_ni + 1);
                 }
             }
-            return Some((hole_leaf, cand_tail));
+            return Some((detached_leaves, cand_tail, split_rec));
         }
     }
     None
 }
 
-fn hoist_buried_post_try_finally_in_seq(seq: &mut Vec<SNode>) {
+fn hoist_buried_post_try_finally_in_seq(
+    seq: &mut Vec<SNode>,
+    mut try_prov: Option<&mut crate::folds::TryProvArena>,
+) {
     let mut i = 0;
     while i < seq.len() {
         let hoisted = if let SNode::Try {
             body,
             catches,
+            note,
             finally: None,
-            ..
         } = &mut seq[i]
             && catches.len() == 1
             && let Some((err_phi, b_join)) = extract_err_phi_catch(&catches[0])
         {
+            let old_h_opt = if try_prov.is_some() {
+                crate::folds::extract_prov_try_handle(note).filter(|h| h.0 != 0)
+            } else {
+                None
+            };
+            let record_prov = old_h_opt.is_some();
             // Case A: sole inner `SNode::Try` whose `body` absorbed `err_phi = Hole; var err_phi; ...`
             // (`star-rhs-iter-rtrn-res-value-final.abc`).
             let sig_positions: Vec<usize> = body
@@ -5865,36 +6043,72 @@ fn hoist_buried_post_try_finally_in_seq(seq: &mut Vec<SNode>) {
                 .enumerate()
                 .filter_map(|(idx, n)| (!is_non_marker_honest(n)).then_some(idx))
                 .collect();
-            let mut extracted: Option<Vec<SNode>> = None;
+            let mut extracted: Option<(
+                Vec<SNode>,
+                crate::folds::HoistBuriedTarget,
+                Option<BuriedSplitRecord>,
+            )> = None;
             if let Some(&inner_pos) = sig_positions.last()
                 && (sig_positions.len() == 1
                     || extract_try_region_info_at(body, inner_pos).is_some())
-                && let SNode::Try {
-                    body: inner_body,
-                    finally: None,
-                    ..
-                } = &mut body[inner_pos]
-                && let Some((Some(hole_leaf), tail)) =
-                    split_buried_err_phi_tail_in_seq(inner_body, &err_phi, b_join, true)
             {
-                body.push(SNode::Stmts(vec![hole_leaf]));
-                extracted = Some(tail);
+                let before_inner_steps = if record_prov {
+                    crate::folds::summarize_snode_tok_range(&body[..inner_pos], 0, usize::MAX)
+                } else {
+                    Vec::new()
+                };
+                if let SNode::Try {
+                    body: inner_body,
+                    catches: inner_catches,
+                    note: inner_try_note,
+                    finally: None,
+                } = &mut body[inner_pos]
+                    && inner_catches
+                        .iter()
+                        .all(|c| crate::folds::machines::async_fn::seq_ends_abruptly(&c.body))
+                {
+                    let inner_hid = if record_prov {
+                        crate::folds::extract_prov_try_handle(inner_try_note).filter(|h| h.0 != 0)
+                    } else {
+                        None
+                    };
+                    if let Some((detached_leaves, tail, rec)) = split_buried_err_phi_tail_in_seq(
+                        inner_body,
+                        &err_phi,
+                        b_join,
+                        true,
+                        record_prov,
+                    ) && !detached_leaves.is_empty()
+                    {
+                        body.push(SNode::Stmts(detached_leaves));
+                        extracted = Some((
+                            tail,
+                            crate::folds::HoistBuriedTarget::CaseAInnerTry {
+                                before_inner_steps,
+                                inner_hid,
+                            },
+                            rec,
+                        ));
+                    }
+                }
             }
             // Case B: walk down the unique non-diverging normal-completion spine of `body`
             // (`try-finally-following-finally.abc`, `try-finally-within-finally.abc`).
             if extracted.is_none() {
+                let mut spine: Vec<crate::folds::BuriedSpineStep> = Vec::new();
                 let mut cur: &mut Vec<SNode> = body;
                 loop {
-                    if let Some((_, tail)) =
-                        split_buried_err_phi_tail_in_seq(cur, &err_phi, b_join, false)
+                    if let Some((_, tail, rec)) =
+                        split_buried_err_phi_tail_in_seq(cur, &err_phi, b_join, false, record_prov)
                     {
-                        extracted = Some(tail);
+                        extracted =
+                            Some((tail, crate::folds::HoistBuriedTarget::Spine(spine), rec));
                         break;
                     }
                     let Some(last_pos) = cur.iter().rposition(|n| !is_non_marker_honest(n)) else {
                         break;
                     };
-                    let step_then = match &cur[last_pos] {
+                    let step_opt = match &cur[last_pos] {
                         SNode::If {
                             then, otherwise, ..
                         } => {
@@ -5902,35 +6116,57 @@ fn hoist_buried_post_try_finally_in_seq(seq: &mut Vec<SNode>) {
                             let o_div =
                                 crate::folds::machines::async_fn::seq_ends_abruptly(otherwise);
                             if t_div && !o_div {
-                                Some(false)
+                                Some(crate::folds::BuriedSpineStep::LastIfArm { take_then: false })
                             } else if o_div && !t_div {
-                                Some(true)
+                                Some(crate::folds::BuriedSpineStep::LastIfArm { take_then: true })
                             } else {
                                 None
                             }
                         }
-                        SNode::Block(_) => Some(true),
+                        SNode::Block(_) => Some(crate::folds::BuriedSpineStep::LastBlock),
                         _ => None,
                     };
-                    let Some(go_first) = step_then else {
+                    let Some(step) = step_opt else {
                         break;
                     };
-                    cur = match &mut cur[last_pos] {
-                        SNode::If {
-                            then, otherwise, ..
-                        } => {
-                            if go_first {
+                    if record_prov {
+                        spine.push(step);
+                    }
+                    cur = match (&mut cur[last_pos], step) {
+                        (
+                            SNode::If {
+                                then, otherwise, ..
+                            },
+                            crate::folds::BuriedSpineStep::LastIfArm { take_then },
+                        ) => {
+                            if take_then {
                                 then
                             } else {
                                 otherwise
                             }
                         }
-                        SNode::Block(b) => b,
+                        (SNode::Block(b), crate::folds::BuriedSpineStep::LastBlock) => b,
                         _ => break,
                     };
                 }
             }
-            extracted
+            extracted.map(|(tail, target, rec_opt)| {
+                if let (Some(arena), Some(old_h), Some(rec)) =
+                    (try_prov.as_deref_mut(), old_h_opt, rec_opt)
+                {
+                    let new_h = arena.push(crate::folds::TryProvOp::HoistBuriedTail {
+                        inner: old_h,
+                        target,
+                        before_split_steps: rec.before_split_steps,
+                        split_at_empty_pleaf_ord: rec.split_at_empty_pleaf_ord,
+                        detached_mid_leaves: rec.detached_mid_leaves,
+                        kept_head_leaves_when_no_tail_split: rec
+                            .kept_head_leaves_when_no_tail_split,
+                    });
+                    crate::folds::set_prov_try_handle_on_note(note, new_h);
+                }
+                tail
+            })
         } else {
             None
         };
@@ -5944,22 +6180,27 @@ fn hoist_buried_post_try_finally_in_seq(seq: &mut Vec<SNode>) {
 
 #[cfg(test)]
 pub(in crate::folds) fn normalize_trys_in_seq(seq: &mut Vec<SNode>) {
-    normalize_trys_in_seq_with_opts(seq, false);
+    normalize_trys_in_seq_with_opts(seq, false, None);
 }
 
 pub(in crate::folds) fn normalize_trys_in_seq_with_opts(
     seq: &mut Vec<SNode>,
     allow_unawaited_return: bool,
+    mut try_prov: Option<&mut crate::folds::TryProvArena>,
 ) {
     if !seq.iter().any(|n| matches!(n, SNode::Try { .. })) {
         return;
     }
-    coalesce_adjacent_trys_in_seq(seq);
-    unwrap_redundant_same_catch_inner_trys_with_opts(seq, allow_unawaited_return);
-    hoist_phi_join_tails_in_seq(seq);
-    hoist_buried_post_try_finally_in_seq(seq);
-    coalesce_adjacent_trys_in_seq(seq);
-    unwrap_redundant_same_catch_inner_trys_with_opts(seq, allow_unawaited_return);
+    coalesce_adjacent_trys_in_seq_with_prov(seq, try_prov.as_deref_mut());
+    unwrap_redundant_same_catch_inner_trys_with_opts(
+        seq,
+        allow_unawaited_return,
+        try_prov.as_deref_mut(),
+    );
+    hoist_phi_join_tails_in_seq(seq, try_prov.as_deref_mut());
+    hoist_buried_post_try_finally_in_seq(seq, try_prov.as_deref_mut());
+    coalesce_adjacent_trys_in_seq_with_prov(seq, try_prov.as_deref_mut());
+    unwrap_redundant_same_catch_inner_trys_with_opts(seq, allow_unawaited_return, try_prov);
 }
 
 fn match_undefined_guard_cond(cond: &Expr) -> Option<(String, bool)> {
@@ -6002,7 +6243,7 @@ fn match_undefined_guard_cond(cond: &Expr) -> Option<(String, bool)> {
     Some((name.to_string(), positive))
 }
 
-fn match_post_try_rethrow_if(node: &SNode, err_phi: &str) -> Option<Vec<SNode>> {
+fn match_post_try_rethrow_if(node: &SNode, err_phi: &str) -> Option<(Vec<SNode>, Option<bool>)> {
     let SNode::If {
         cond,
         then,
@@ -6084,10 +6325,14 @@ fn match_post_try_rethrow_if(node: &SNode, err_phi: &str) -> Option<Vec<SNode>> 
     if !saw_throw {
         return None;
     }
-    Some(normal_arm.clone())
+    let normal_in_then = (!normal_arm.is_empty()).then_some(!positive);
+    Some((normal_arm.clone(), normal_in_then))
 }
 
-fn match_post_try_rethrow_toks(toks: &[FTok], err_phi: &str) -> Option<Vec<SNode>> {
+fn match_post_try_rethrow_toks(
+    toks: &[FTok],
+    err_phi: &str,
+) -> Option<(Vec<SNode>, usize, Option<bool>)> {
     let mut idx = 0;
     while idx < toks.len() {
         match &toks[idx] {
@@ -6099,11 +6344,11 @@ fn match_post_try_rethrow_toks(toks: &[FTok], err_phi: &str) -> Option<Vec<SNode
     let FTok::Node(if_node @ SNode::If { .. }) = toks.get(idx)? else {
         return None;
     };
-    let mut after = match_post_try_rethrow_if(if_node, err_phi)?;
+    let (mut after, rethrow_normal_arm) = match_post_try_rethrow_if(if_node, err_phi)?;
     if idx + 1 < toks.len() {
         after.extend(ft_regroup(toks[idx + 1..].to_vec()));
     }
-    Some(after)
+    Some((after, idx, rethrow_normal_arm))
 }
 
 struct PostTryFinallyTail {
@@ -6111,9 +6356,15 @@ struct PostTryFinallyTail {
     after_nodes: Vec<SNode>,
     guard_temp: Option<String>,
     kept_phi_decls: Vec<Leaf>,
+    before_fin: Vec<crate::folds::ProvConsumeStep>,
+    layout: crate::folds::PostTryFinallyLayout,
 }
 
-fn extract_post_try_finally_tail(tail_toks: &[FTok], err_phi: &str) -> Option<PostTryFinallyTail> {
+fn extract_post_try_finally_tail(
+    tail_nodes: &[SNode],
+    tail_toks: &[FTok],
+    err_phi: &str,
+) -> Option<PostTryFinallyTail> {
     let mut cur = 0;
     let mut kept_phi_decls: Vec<Leaf> = Vec::new();
     while cur < tail_toks.len() {
@@ -6130,6 +6381,7 @@ fn extract_post_try_finally_tail(tail_toks: &[FTok], err_phi: &str) -> Option<Po
     if cur >= tail_toks.len() {
         return None;
     }
+    let before_fin = crate::folds::summarize_snode_tok_range(tail_nodes, 0, cur);
     // Layout A: `if (guard == undefined) { ... }` (either followed by `rethrow_if`
     // or with `rethrow_if` tail-duplicated inside both arms).
     if let FTok::Node(SNode::If {
@@ -6145,24 +6397,37 @@ fn extract_post_try_finally_tail(tail_toks: &[FTok], err_phi: &str) -> Option<Po
             (otherwise, then)
         };
         if body_has_no_executable_stmts(skip_arm)
-            && let Some(after) = match_post_try_rethrow_toks(&tail_toks[cur + 1..], err_phi)
+            && let Some((after, rethrow_pre, rethrow_normal_arm)) =
+                match_post_try_rethrow_toks(&tail_toks[cur + 1..], err_phi)
         {
+            let before_rethrow =
+                crate::folds::summarize_snode_tok_range(tail_nodes, cur + 1, rethrow_pre);
             return Some(PostTryFinallyTail {
                 f_nodes: run_arm.clone(),
                 after_nodes: after,
                 guard_temp: Some(guard),
                 kept_phi_decls,
+                before_fin,
+                layout: crate::folds::PostTryFinallyLayout::GuardedIf {
+                    take_then: positive,
+                    before_rethrow,
+                    rethrow_normal_arm,
+                },
             });
         }
         // Tail-duplicated `rethrow_if` in both `run_arm` and `skip_arm`.
         let skip_toks = ft_flatten(skip_arm);
-        if let Some(after_skip) = match_post_try_rethrow_toks(&skip_toks, err_phi) {
+        if let Some((after_skip, _, _)) = match_post_try_rethrow_toks(&skip_toks, err_phi) {
             let run_toks = ft_flatten(run_arm);
             for r_idx in 1..run_toks.len() {
-                if let Some(after_run) = match_post_try_rethrow_toks(&run_toks[r_idx..], err_phi)
+                if let Some((after_run, rethrow_pre, rethrow_normal_arm)) =
+                    match_post_try_rethrow_toks(&run_toks[r_idx..], err_phi)
                     && canon_nodes_deep(&after_run) == canon_nodes_deep(&after_skip)
                 {
                     let f_nodes = ft_regroup(run_toks[..r_idx].to_vec());
+                    let fin_steps = crate::folds::summarize_snode_tok_range(run_arm, 0, r_idx);
+                    let before_rethrow =
+                        crate::folds::summarize_snode_tok_range(run_arm, r_idx, rethrow_pre);
                     let mut after = after_run;
                     if cur + 1 < tail_toks.len() {
                         after.extend(ft_regroup(tail_toks[cur + 1..].to_vec()));
@@ -6172,6 +6437,13 @@ fn extract_post_try_finally_tail(tail_toks: &[FTok], err_phi: &str) -> Option<Po
                         after_nodes: after,
                         guard_temp: Some(guard),
                         kept_phi_decls,
+                        before_fin,
+                        layout: crate::folds::PostTryFinallyLayout::GuardedIfTailDup {
+                            take_then: positive,
+                            fin_steps,
+                            before_rethrow,
+                            rethrow_normal_arm,
+                        },
                     });
                 }
             }
@@ -6181,32 +6453,49 @@ fn extract_post_try_finally_tail(tail_toks: &[FTok], err_phi: &str) -> Option<Po
     if let FTok::Node(SNode::Switch { disc, cases }) = &tail_toks[cur]
         && let Some(guard) = temp_name(disc)
         && (1..=2).contains(&cases.len())
-        && let Some(undef_case) = cases
+        && let Some((case_idx, undef_case)) = cases
             .iter()
-            .find(|c| c.tests.len() == 1 && matches!(&c.tests[0], Expr::Lit(Lit::Undefined)))
+            .enumerate()
+            .find(|(_, c)| c.tests.len() == 1 && matches!(&c.tests[0], Expr::Lit(Lit::Undefined)))
     {
         let other_ok = cases
             .iter()
-            .filter(|c| !std::ptr::eq(*c, undef_case))
-            .all(|c| {
+            .enumerate()
+            .filter(|&(idx, _)| idx != case_idx)
+            .all(|(_, c)| {
                 c.tests.is_empty()
                     && c.body.iter().all(|n| match n {
                         SNode::Break { label: None } => true,
                         other => body_has_no_executable_stmts(std::slice::from_ref(other)),
                     })
             });
-        if other_ok && let Some(after) = match_post_try_rethrow_toks(&tail_toks[cur + 1..], err_phi)
+        if other_ok
+            && let Some((after, rethrow_pre, rethrow_normal_arm)) =
+                match_post_try_rethrow_toks(&tail_toks[cur + 1..], err_phi)
         {
             let mut f_body = undef_case.body.clone();
-            if matches!(f_body.last(), Some(SNode::Break { label: None })) {
-                f_body.pop();
-            }
+            let popped_trailing_break =
+                if matches!(f_body.last(), Some(SNode::Break { label: None })) {
+                    f_body.pop();
+                    true
+                } else {
+                    false
+                };
             if !arm_has_loop_break(&f_body) {
+                let before_rethrow =
+                    crate::folds::summarize_snode_tok_range(tail_nodes, cur + 1, rethrow_pre);
                 return Some(PostTryFinallyTail {
                     f_nodes: f_body,
                     after_nodes: after,
                     guard_temp: Some(guard.to_string()),
                     kept_phi_decls,
+                    before_fin,
+                    layout: crate::folds::PostTryFinallyLayout::GuardedSwitch {
+                        case_idx,
+                        popped_trailing_break,
+                        before_rethrow,
+                        rethrow_normal_arm,
+                    },
                 });
             }
         }
@@ -6214,14 +6503,21 @@ fn extract_post_try_finally_tail(tail_toks: &[FTok], err_phi: &str) -> Option<Po
     // Layout C: unguarded `F` tokens directly followed by `rethrow_if`.
     for r_idx in (cur + 1)..tail_toks.len() {
         if matches!(&tail_toks[r_idx], FTok::Node(SNode::If { .. }))
-            && let Some(after) = match_post_try_rethrow_toks(&tail_toks[r_idx..], err_phi)
+            && let Some((after, _, rethrow_normal_arm)) =
+                match_post_try_rethrow_toks(&tail_toks[r_idx..], err_phi)
         {
             let f_nodes = ft_regroup(tail_toks[cur..r_idx].to_vec());
+            let fin_steps = crate::folds::summarize_snode_tok_range(tail_nodes, cur, r_idx - cur);
             return Some(PostTryFinallyTail {
                 f_nodes,
                 after_nodes: after,
                 guard_temp: None,
                 kept_phi_decls,
+                before_fin,
+                layout: crate::folds::PostTryFinallyLayout::Unguarded {
+                    fin_steps,
+                    rethrow_normal_arm,
+                },
             });
         }
     }
@@ -6755,12 +7051,13 @@ fn post_try_fold_at_with_ctx(
     nodes: &[SNode],
     i: usize,
     ctx: FinallyEscapeCtx<'_>,
+    try_prov: Option<&mut crate::folds::TryProvArena>,
 ) -> Option<(Vec<SNode>, Option<String>)> {
     let SNode::Try {
         body,
         catches,
+        note: outer_note,
         finally: None,
-        ..
     } = &nodes[i]
     else {
         return None;
@@ -6769,13 +7066,16 @@ fn post_try_fold_at_with_ctx(
         return None;
     }
     let (err_phi, _) = extract_err_phi_catch(&catches[0])?;
-    let tail_toks = ft_flatten(&nodes[i + 1..]);
+    let tail_nodes = &nodes[i + 1..];
+    let tail_toks = ft_flatten(tail_nodes);
     let PostTryFinallyTail {
-        f_nodes,
+        mut f_nodes,
         after_nodes,
         guard_temp,
         kept_phi_decls,
-    } = extract_post_try_finally_tail(&tail_toks, &err_phi)?;
+        before_fin,
+        layout,
+    } = extract_post_try_finally_tail(tail_nodes, &tail_toks, &err_phi)?;
     if let Some(guard) = guard_temp.as_deref()
         && !guard_is_always_undefined(nodes, i, guard)
     {
@@ -6884,7 +7184,18 @@ fn post_try_fold_at_with_ctx(
         .enumerate()
         .filter_map(|(idx, n)| (!is_non_marker_honest(n)).then_some(idx))
         .collect();
-    let folded_try = if let [sole_pos] = sig_positions.as_slice()
+    let outer_hid = crate::folds::extract_prov_try_handle(outer_note);
+    if try_prov.is_some()
+        && outer_hid.is_some()
+        && matches!(
+            &layout,
+            crate::folds::PostTryFinallyLayout::GuardedIfTailDup { .. }
+                | crate::folds::PostTryFinallyLayout::Unguarded { .. }
+        )
+    {
+        crate::folds::strip_top_level_prov_handles(&mut f_nodes);
+    }
+    let (mut folded_try, inner_hid) = if let [sole_pos] = sig_positions.as_slice()
         && matches!(
             &stripped_body[*sole_pos],
             SNode::Try {
@@ -6907,22 +7218,40 @@ fn post_try_fold_at_with_ctx(
         let mut inner_body = std::mem::take(body);
         let inner_catches = std::mem::take(catches);
         let inner_note = note.take();
+        let ih = crate::folds::extract_prov_try_handle(&inner_note);
         prefix_honest.append(&mut inner_body);
         prefix_honest.append(&mut stripped_body);
-        SNode::Try {
-            body: prefix_honest,
-            catches: inner_catches,
-            note: inner_note,
-            finally: Some(f_nodes),
-        }
+        (
+            SNode::Try {
+                body: prefix_honest,
+                catches: inner_catches,
+                note: crate::folds::strip_prov_try_handle_prefix(&inner_note),
+                finally: Some(f_nodes),
+            },
+            ih,
+        )
     } else {
-        SNode::Try {
-            body: stripped_body,
-            catches: Vec::new(),
-            note: None,
-            finally: Some(f_nodes),
-        }
+        (
+            SNode::Try {
+                body: stripped_body,
+                catches: Vec::new(),
+                note: None,
+                finally: Some(f_nodes),
+            },
+            None,
+        )
     };
+    if let (Some(arena), Some(outer)) = (try_prov, outer_hid) {
+        let hid = arena.push(crate::folds::TryProvOp::PostTryFinally {
+            outer,
+            inner: inner_hid,
+            before_fin,
+            layout,
+        });
+        if let SNode::Try { note: fnote, .. } = &mut folded_try {
+            crate::folds::set_prov_try_handle_on_note(fnote, hid);
+        }
+    }
 
     let mut out = Vec::new();
     let mut all_kept_phi_decls = kept_phi_decls;
@@ -8014,8 +8343,8 @@ fn wrap_yield_star_with_return_cleanup(
     name_alloc: &mut YsSynthNameAlloc,
     allow_try_finally_lit_return: bool,
 ) -> Vec<SNode> {
-    dissolve_rethrow_trys(&mut cleanup);
-    coalesce_split_trys_tree_with_opts(&mut cleanup, allow_try_finally_lit_return);
+    dissolve_rethrow_trys(&mut cleanup, None);
+    coalesce_split_trys_tree_with_opts(&mut cleanup, allow_try_finally_lit_return, None);
     let flag_name = name_alloc.ret_flag_for(id);
     let err_name = name_alloc.fresh_err_binding();
     let mut pre_leaves = vec![Leaf::Decl {
@@ -8111,8 +8440,8 @@ fn wrap_scope_node_with_deferred_cleanup(
     name_alloc: &mut YsSynthNameAlloc,
     allow_try_finally_lit_return: bool,
 ) -> Vec<SNode> {
-    dissolve_rethrow_trys(&mut cleanup);
-    coalesce_split_trys_tree_with_opts(&mut cleanup, allow_try_finally_lit_return);
+    dissolve_rethrow_trys(&mut cleanup, None);
+    coalesce_split_trys_tree_with_opts(&mut cleanup, allow_try_finally_lit_return, None);
     let ret_name = name_alloc.ret_flag_for(id);
     vec![
         SNode::Stmts(vec![Leaf::Decl {

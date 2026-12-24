@@ -974,8 +974,18 @@ pub(in crate::folds) struct AbruptFlow {
     pub(in crate::folds) has_uncaught_throw: bool,
 }
 
-/// Single-pass `O(N log N)` bottom-up iterative abrupt/throw flow summary over `nodes`,
-/// avoiding nested subtree re-scans on `Labeled` / `While` chains (#147).
+fn merge_labeled_breaks(dst: &mut BTreeSet<String>, mut src: BTreeSet<String>) {
+    if dst.len() < src.len() {
+        std::mem::swap(dst, &mut src);
+    }
+    for lbl in src {
+        dst.insert(lbl);
+    }
+}
+
+/// Single-pass `O(N log² N)` bottom-up iterative abrupt/throw flow summary over `nodes`
+/// (conservative small-to-large `BTreeSet` merge bound), avoiding nested subtree re-scans
+/// on `Labeled` / `While` chains (#147).
 pub(in crate::folds) fn compute_abrupt_flow(nodes: &[SNode]) -> AbruptFlow {
     enum Step<'a> {
         Seq {
@@ -1017,7 +1027,7 @@ pub(in crate::folds) fn compute_abrupt_flow(nodes: &[SNode]) -> AbruptFlow {
                     });
                     prev.falls_through = child.falls_through;
                     prev.has_unlabeled_break |= child.has_unlabeled_break;
-                    prev.labeled_breaks.extend(child.labeled_breaks);
+                    merge_labeled_breaks(&mut prev.labeled_breaks, child.labeled_breaks);
                     prev.has_uncaught_throw |= child.has_uncaught_throw;
                     if !prev.falls_through {
                         vals.push(prev);
@@ -1203,11 +1213,11 @@ pub(in crate::folds) fn compute_abrupt_flow(nodes: &[SNode]) -> AbruptFlow {
                 }
             },
             Step::FinishIf => {
-                let mut o = vals.pop().unwrap_or_default();
+                let o = vals.pop().unwrap_or_default();
                 let mut t = vals.pop().unwrap_or_default();
                 t.falls_through |= o.falls_through;
                 t.has_unlabeled_break |= o.has_unlabeled_break;
-                t.labeled_breaks.append(&mut o.labeled_breaks);
+                merge_labeled_breaks(&mut t.labeled_breaks, o.labeled_breaks);
                 t.has_uncaught_throw |= o.has_uncaught_throw;
                 vals.push(t);
             }
@@ -1240,8 +1250,8 @@ pub(in crate::folds) fn compute_abrupt_flow(nodes: &[SNode]) -> AbruptFlow {
                     ..AbruptFlow::default()
                 };
                 for _ in 0..case_count {
-                    let mut c = vals.pop().unwrap_or_default();
-                    out.labeled_breaks.append(&mut c.labeled_breaks);
+                    let c = vals.pop().unwrap_or_default();
+                    merge_labeled_breaks(&mut out.labeled_breaks, c.labeled_breaks);
                     out.has_uncaught_throw |= c.has_uncaught_throw;
                 }
                 vals.push(out);
@@ -1257,10 +1267,10 @@ pub(in crate::folds) fn compute_abrupt_flow(nodes: &[SNode]) -> AbruptFlow {
                 let mut catches_labeled_breaks = BTreeSet::new();
                 let mut catches_throw = false;
                 for _ in 0..catch_count {
-                    let mut c = vals.pop().unwrap_or_default();
+                    let c = vals.pop().unwrap_or_default();
                     catches_fall_through |= c.falls_through;
                     catches_unlabeled_break |= c.has_unlabeled_break;
-                    catches_labeled_breaks.append(&mut c.labeled_breaks);
+                    merge_labeled_breaks(&mut catches_labeled_breaks, c.labeled_breaks);
                     catches_throw |= c.has_uncaught_throw;
                 }
                 let mut b = vals.pop().unwrap_or_default();
@@ -1268,9 +1278,9 @@ pub(in crate::folds) fn compute_abrupt_flow(nodes: &[SNode]) -> AbruptFlow {
                 let mut has_uncaught_throw =
                     (!has_catch_all && b.has_uncaught_throw) || catches_throw;
                 let mut has_unlabeled_break = b.has_unlabeled_break || catches_unlabeled_break;
-                b.labeled_breaks.append(&mut catches_labeled_breaks);
+                merge_labeled_breaks(&mut b.labeled_breaks, catches_labeled_breaks);
 
-                let falls_through = if let Some(mut ff) = fin_flow {
+                let falls_through = if let Some(ff) = fin_flow {
                     has_uncaught_throw |= ff.has_uncaught_throw;
                     if !ff.falls_through {
                         has_unlabeled_break = ff.has_unlabeled_break;
@@ -1278,7 +1288,7 @@ pub(in crate::folds) fn compute_abrupt_flow(nodes: &[SNode]) -> AbruptFlow {
                         false
                     } else {
                         has_unlabeled_break |= ff.has_unlabeled_break;
-                        b.labeled_breaks.append(&mut ff.labeled_breaks);
+                        merge_labeled_breaks(&mut b.labeled_breaks, ff.labeled_breaks);
                         try_catch_falls
                     }
                 } else {
@@ -1302,16 +1312,16 @@ pub(in crate::folds) fn compute_abrupt_flow(nodes: &[SNode]) -> AbruptFlow {
 /// Iteratively test whether every execution path through `nodes` terminates
 /// abruptly (`return`, `throw`, `break`, `continue`, or `unreachable`) without
 /// falling through to the following sibling statement.
-pub(in crate::folds) fn seq_ends_abruptly(nodes: &[SNode]) -> bool {
+pub(crate) fn seq_ends_abruptly(nodes: &[SNode]) -> bool {
     !compute_abrupt_flow(nodes).falls_through
 }
 
 /// Precompute `seq_ends_abruptly(slice)` for every non-empty sequence slice in
 /// `root` (keyed by `(slice.as_ptr() as usize, slice.len())`) alongside the set
 /// of individual `SNode` pointers (`node as *const SNode as usize`) that never
-/// fall through, in one bottom-up iterative post-order pass (`O(N log N)` time
-/// over `BTreeMap`/`BTreeSet`, zero recursion).
-pub(in crate::folds) fn precompute_abrupt_seqs(
+/// fall through, in one bottom-up iterative post-order pass (`O(N log² N)`
+/// conservative small-to-large `BTreeSet` merge bound, zero recursion).
+pub(crate) fn precompute_abrupt_seqs(
     root: &[SNode],
 ) -> (BTreeMap<(usize, usize), bool>, BTreeSet<usize>) {
     enum Step<'a> {
@@ -1360,7 +1370,7 @@ pub(in crate::folds) fn precompute_abrupt_seqs(
                     if !frozen {
                         prev.falls_through = child.falls_through;
                         prev.has_unlabeled_break |= child.has_unlabeled_break;
-                        prev.labeled_breaks.extend(child.labeled_breaks);
+                        merge_labeled_breaks(&mut prev.labeled_breaks, child.labeled_breaks);
                         prev.has_uncaught_throw |= child.has_uncaught_throw;
                         if !prev.falls_through {
                             frozen = true;
@@ -1552,11 +1562,11 @@ pub(in crate::folds) fn precompute_abrupt_seqs(
                 }
             },
             Step::FinishIf => {
-                let mut o = vals.pop().unwrap_or_default();
+                let o = vals.pop().unwrap_or_default();
                 let mut t = vals.pop().unwrap_or_default();
                 t.falls_through |= o.falls_through;
                 t.has_unlabeled_break |= o.has_unlabeled_break;
-                t.labeled_breaks.append(&mut o.labeled_breaks);
+                merge_labeled_breaks(&mut t.labeled_breaks, o.labeled_breaks);
                 t.has_uncaught_throw |= o.has_uncaught_throw;
                 vals.push(t);
             }
@@ -1589,8 +1599,8 @@ pub(in crate::folds) fn precompute_abrupt_seqs(
                     ..AbruptFlow::default()
                 };
                 for _ in 0..case_count {
-                    let mut c = vals.pop().unwrap_or_default();
-                    sw.labeled_breaks.append(&mut c.labeled_breaks);
+                    let c = vals.pop().unwrap_or_default();
+                    merge_labeled_breaks(&mut sw.labeled_breaks, c.labeled_breaks);
                     sw.has_uncaught_throw |= c.has_uncaught_throw;
                 }
                 vals.push(sw);
@@ -1606,10 +1616,10 @@ pub(in crate::folds) fn precompute_abrupt_seqs(
                 let mut catches_labeled_breaks = BTreeSet::new();
                 let mut catches_throw = false;
                 for _ in 0..catch_count {
-                    let mut c = vals.pop().unwrap_or_default();
+                    let c = vals.pop().unwrap_or_default();
                     catches_fall_through |= c.falls_through;
                     catches_unlabeled_break |= c.has_unlabeled_break;
-                    catches_labeled_breaks.append(&mut c.labeled_breaks);
+                    merge_labeled_breaks(&mut catches_labeled_breaks, c.labeled_breaks);
                     catches_throw |= c.has_uncaught_throw;
                 }
                 let mut b = vals.pop().unwrap_or_default();
@@ -1617,9 +1627,9 @@ pub(in crate::folds) fn precompute_abrupt_seqs(
                 let mut has_uncaught_throw =
                     (!has_catch_all && b.has_uncaught_throw) || catches_throw;
                 let mut has_unlabeled_break = b.has_unlabeled_break || catches_unlabeled_break;
-                b.labeled_breaks.append(&mut catches_labeled_breaks);
+                merge_labeled_breaks(&mut b.labeled_breaks, catches_labeled_breaks);
 
-                let falls_through = if let Some(mut ff) = fin_flow {
+                let falls_through = if let Some(ff) = fin_flow {
                     has_uncaught_throw |= ff.has_uncaught_throw;
                     if !ff.falls_through {
                         has_unlabeled_break = ff.has_unlabeled_break;
@@ -1627,7 +1637,7 @@ pub(in crate::folds) fn precompute_abrupt_seqs(
                         false
                     } else {
                         has_unlabeled_break |= ff.has_unlabeled_break;
-                        b.labeled_breaks.append(&mut ff.labeled_breaks);
+                        merge_labeled_breaks(&mut b.labeled_breaks, ff.labeled_breaks);
                         try_catch_falls
                     }
                 } else {
