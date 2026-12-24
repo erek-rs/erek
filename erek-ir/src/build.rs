@@ -7,6 +7,7 @@ use crate::function::{Block, Edge, EdgeKind, FunctionData, Inst, Loc, TryRegion,
 use crate::id::{BlockId, ClassId, FieldId, FuncId, InstId, Sym, ValueId};
 use crate::module::{
     ClassData, ClassRole, Dialect, FuncRole, FunctionKind, Modifiers, Module, Signature,
+    StaticCallableRole,
 };
 use crate::op::{
     EtsAsyncKind, Op, PhiInput, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticElemTy,
@@ -190,6 +191,14 @@ impl<'a> FuncBuilder<'a> {
     pub fn set_role(&mut self, role: FuncRole) {
         if let Some(fd) = self.module.functions.get_mut(self.func_id.index()) {
             fd.role = role;
+        }
+    }
+
+    /// Set [`FunctionData::static_role`] on the function being constructed.
+    #[inline]
+    pub fn set_static_role(&mut self, static_role: StaticCallableRole) {
+        if let Some(fd) = self.module.functions.get_mut(self.func_id.index()) {
+            fd.static_role = static_role;
         }
     }
 

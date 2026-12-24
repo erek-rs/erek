@@ -99,6 +99,7 @@ pub(super) struct ClosedEvalCtx<'a> {
     pub(super) coroutines: &'a CoroutineIndex,
     pub(super) reactive: &'a ReactiveModelIndex,
     pub(super) callgraph: &'a CallGraph,
+    pub(super) static_tables: &'a std::sync::Arc<crate::callgraph::SharedStaticTypeTables>,
     pub(super) oracle: &'a dyn ClosedDispatchOracle,
     pub(super) harness_fid: Option<FuncId>,
     pub(super) harvest: &'a ClosedHarvest,

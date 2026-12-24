@@ -32,7 +32,7 @@ use std::sync::Arc;
 use erek_analysis::callgraph::{ClosedDispatchIndex, ClosedDispatchOracle};
 use erek_analysis::dataflow::alias::Rung1AliasOracle;
 use erek_analysis::dataflow::heap::{
-    self, AliasOracle, AllocSiteSet, FieldChain, FieldKey, Rung0AliasOracle,
+    self, AliasOracle, AllocSiteSet, CanonicalEtsNullSite, FieldChain, FieldKey, Rung0AliasOracle,
     SingletonSiteClassifier, SiteInfo,
 };
 use erek_analysis::dataflow::pta::{EnvAnswer, Rung2AliasOracle};
@@ -49,32 +49,52 @@ pub struct ResolveMemo(RefCell<DetHashMap<ValueId, SiteInfo>>);
 
 impl ResolveMemo {
     #[inline]
-    fn resolve_with(&self, module: &Module, value: ValueId) -> SiteInfo {
+    fn resolve_with(
+        &self,
+        module: &Module,
+        value: ValueId,
+        canonical_ets_null_site: CanonicalEtsNullSite,
+    ) -> SiteInfo {
         if let Some(hit) = self.0.borrow().get(&value) {
             return hit.clone();
         }
-        let info = heap::resolve_alloc_sites(module, value);
+        let info =
+            heap::resolve_alloc_sites_with_canonical_null(module, value, canonical_ets_null_site);
         self.0.borrow_mut().insert(value, info.clone());
         info
     }
 
     #[inline]
-    fn resolve_contains(&self, module: &Module, value: ValueId, site: InstId) -> bool {
+    fn resolve_contains(
+        &self,
+        module: &Module,
+        value: ValueId,
+        site: InstId,
+        canonical_ets_null_site: CanonicalEtsNullSite,
+    ) -> bool {
         if let Some(hit) = self.0.borrow().get(&value) {
             return hit.sites.contains(site);
         }
-        let info = heap::resolve_alloc_sites(module, value);
+        let info =
+            heap::resolve_alloc_sites_with_canonical_null(module, value, canonical_ets_null_site);
         let matched = info.sites.contains(site);
         self.0.borrow_mut().insert(value, info);
         matched
     }
 
     #[inline]
-    fn resolve_intersects(&self, module: &Module, value: ValueId, target: &AllocSiteSet) -> bool {
+    fn resolve_intersects(
+        &self,
+        module: &Module,
+        value: ValueId,
+        target: &AllocSiteSet,
+        canonical_ets_null_site: CanonicalEtsNullSite,
+    ) -> bool {
         if let Some(hit) = self.0.borrow().get(&value) {
             return hit.sites.intersects(target);
         }
-        let info = heap::resolve_alloc_sites(module, value);
+        let info =
+            heap::resolve_alloc_sites_with_canonical_null(module, value, canonical_ets_null_site);
         let matched = info.sites.intersects(target);
         self.0.borrow_mut().insert(value, info);
         matched
@@ -113,8 +133,12 @@ impl<'m> Oracle<'m> {
     pub fn resolve(&self, value: ValueId) -> SiteInfo {
         match self {
             Oracle::Rung0(o) => o.resolve(value),
-            Oracle::Rung1(o, memo) => memo.resolve_with(o.module(), value),
-            Oracle::Rung2(o, memo) => memo.resolve_with(o.module(), value),
+            Oracle::Rung1(o, memo) => {
+                memo.resolve_with(o.module(), value, o.canonical_ets_null_site())
+            }
+            Oracle::Rung2(o, memo) => {
+                memo.resolve_with(o.module(), value, o.canonical_ets_null_site())
+            }
         }
     }
 
@@ -134,7 +158,7 @@ impl<'m> Oracle<'m> {
                         has_unknown: false,
                     }
                 } else {
-                    memo.resolve_with(o.module(), value)
+                    memo.resolve_with(o.module(), value, o.canonical_ets_null_site())
                 };
                 o.singletons().gate_site_info(raw)
             }
@@ -147,7 +171,7 @@ impl<'m> Oracle<'m> {
                         has_unknown: false,
                     }
                 } else {
-                    memo.resolve_with(o.module(), value)
+                    memo.resolve_with(o.module(), value, o.canonical_ets_null_site())
                 };
                 o.singletons().gate_site_info(raw)
             }
@@ -217,24 +241,24 @@ impl<'m> Oracle<'m> {
     }
 
     /// Whether `site` is contained in `self.known_sites_at(value, at)`, evaluated
-    /// without unioning or cloning `AllocSiteSet` on fallback-memo hits (`#99`).
+    /// without unioning or cloning `AllocSiteSet` on fallback-memo hits (`#99`, `#146`).
     #[must_use]
     pub fn known_sites_contain(&self, value: ValueId, at: InstId, site: InstId) -> bool {
         match self {
             Oracle::Rung0(o) => o.resolve(value).sites.contains(site),
             Oracle::Rung1(o, memo) => {
-                memo.resolve_contains(o.module(), value, site)
+                memo.resolve_contains(o.module(), value, site, o.canonical_ets_null_site())
                     || o.query(value, at).sites.contains(site)
             }
             Oracle::Rung2(o, memo) => {
-                memo.resolve_contains(o.module(), value, site)
+                memo.resolve_contains(o.module(), value, site, o.canonical_ets_null_site())
                     || o.query(value, at).sites.contains(site)
             }
         }
     }
 
     /// Whether `target` intersects `self.known_sites_at(value, at)`, evaluated
-    /// without unioning or cloning `AllocSiteSet` on fallback-memo hits (`#99`).
+    /// without unioning or cloning `AllocSiteSet` on fallback-memo hits (`#99`, `#146`).
     #[must_use]
     pub fn known_sites_intersect(&self, value: ValueId, at: InstId, target: &AllocSiteSet) -> bool {
         if target.is_empty() {
@@ -243,11 +267,11 @@ impl<'m> Oracle<'m> {
         match self {
             Oracle::Rung0(o) => o.resolve(value).sites.intersects(target),
             Oracle::Rung1(o, memo) => {
-                memo.resolve_intersects(o.module(), value, target)
+                memo.resolve_intersects(o.module(), value, target, o.canonical_ets_null_site())
                     || o.query(value, at).sites.intersects(target)
             }
             Oracle::Rung2(o, memo) => {
-                memo.resolve_intersects(o.module(), value, target)
+                memo.resolve_intersects(o.module(), value, target, o.canonical_ets_null_site())
                     || o.query(value, at).sites.intersects(target)
             }
         }
@@ -586,5 +610,307 @@ impl ClosedDispatchOracle for Oracle<'_> {
             Oracle::Rung1(o, _) => ClosedDispatchOracle::known_sites_ignoring_unknown(o, value, at),
             Oracle::Rung2(o, _) => ClosedDispatchOracle::known_sites_ignoring_unknown(o, value, at),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erek_analysis::callgraph::CallGraph;
+    use erek_analysis::dataflow::pta::{PtaConfig, analyze_with_links_and_roots};
+    use erek_analysis::module_link::ModuleLinkTable;
+    use erek_ir::frame::FrameAbi;
+    use erek_ir::function::{Block, Edge, EdgeKind, FunctionData, Inst, Value};
+    use erek_ir::module::{
+        ClassData, ClassRole, FuncRole, FunctionKind, Modifiers, Signature, SourceLang,
+    };
+    use erek_ir::op::PhiInput;
+    use erek_ir::ty::{StaticTy, Ty};
+    use erek_ir::{BlockId, ClassId, Dialect, Op, ValueDef};
+
+    fn push_inst(
+        m: &mut Module,
+        block: BlockId,
+        op: Op,
+        result_ty: Option<Ty>,
+    ) -> (InstId, Option<ValueId>) {
+        let iid = InstId::new(m.insts.len() as u32);
+        let res = result_ty.map(|ty| {
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Inst(iid),
+                ty,
+            });
+            vid
+        });
+        m.insts.push(Inst {
+            op,
+            result: res,
+            block,
+            loc: None,
+        });
+        m.blocks[block.index()].insts.push(iid);
+        (iid, res)
+    }
+
+    #[test]
+    fn resolve_memo_reuses_canonical_ets_null_site_across_trailing_null_phis() {
+        let mut m = Module::new();
+
+        // Class 0 & Function 0: dynamic function with 2,048 leading dynamic instructions.
+        let dyn_desc = m.sym.intern("L_GLOBAL;");
+        let dyn_name = m.sym.intern("_GLOBAL");
+        let mut dyn_cls = ClassData::new(dyn_desc, dyn_name);
+        dyn_cls.role = ClassRole::Global;
+        let dyn_cid = ClassId::new(m.classes.len() as u32);
+        m.classes.push(dyn_cls);
+
+        let dyn_fn_name = m.sym.intern("func_main_0");
+        let mut dyn_fd = FunctionData::new(dyn_cid, dyn_fn_name, FunctionKind::Function);
+        dyn_fd.role = FuncRole::ModuleInit;
+        let b_dyn = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        dyn_fd.blocks.push(b_dyn);
+        let dyn_fid = FuncId::new(m.functions.len() as u32);
+        m.functions.push(dyn_fd);
+        m.classes[dyn_cid.index()].methods.push(dyn_fid);
+
+        for _ in 0..2_048 {
+            let _ = push_inst(&mut m, b_dyn, Op::LoadGlobalObject, Some(Ty::Any));
+        }
+        let _ = push_inst(&mut m, b_dyn, Op::Return { value: None }, None);
+
+        // Static classes & Function 1: trailing `Op::EtsNullValue` + 256 `Op::Phi` merges (#146).
+        let ets_desc = m.sym.intern("Lpkg/ETSGLOBAL;");
+        let ets_name = m.sym.intern("pkg.ETSGLOBAL");
+        let mut ets_cls = ClassData::new(ets_desc, ets_name);
+        ets_cls.modifiers = Modifiers::PUBLIC;
+        ets_cls.source_lang = SourceLang::ArkTS;
+        ets_cls.role = ClassRole::Global;
+        let ets_cid = ClassId::new(m.classes.len() as u32);
+        m.classes.push(ets_cls);
+
+        let null_desc = m.sym.intern("Lstd/core/Null;");
+        let null_name = m.sym.intern("std.core.Null");
+        let mut null_cls = ClassData::new(null_desc, null_name);
+        null_cls.modifiers = Modifiers::PUBLIC.union(Modifiers::EXTERNAL);
+        null_cls.source_lang = SourceLang::ArkTS;
+        null_cls.role = ClassRole::Normal;
+        let null_cid = ClassId::new(m.classes.len() as u32);
+        m.classes.push(null_cls);
+
+        let bool_ty = Ty::Static(StaticTy::U1);
+        let null_ty = Ty::Static(StaticTy::Reference(null_cid));
+
+        let cond_param = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Param(0),
+            ty: bool_ty.clone(),
+        });
+        let ref_param = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Param(1),
+            ty: null_ty.clone(),
+        });
+
+        let b_entry = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        let b_left = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block {
+            insts: Vec::new(),
+            preds: vec![Edge {
+                from: b_entry,
+                kind: EdgeKind::Normal,
+            }],
+        });
+        let b_right = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block {
+            insts: Vec::new(),
+            preds: vec![Edge {
+                from: b_entry,
+                kind: EdgeKind::Normal,
+            }],
+        });
+        let b_merge = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block {
+            insts: Vec::new(),
+            preds: vec![
+                Edge {
+                    from: b_left,
+                    kind: EdgeKind::Normal,
+                },
+                Edge {
+                    from: b_right,
+                    kind: EdgeKind::Normal,
+                },
+            ],
+        });
+
+        let fn_sym = m.sym.intern("mergeNullPhis");
+        let mut static_fd = FunctionData::with_dialect_and_modifiers(
+            ets_cid,
+            fn_sym,
+            FunctionKind::Function,
+            Dialect::StaticArkTS,
+            Modifiers::PUBLIC.union(Modifiers::STATIC),
+        );
+        static_fd.frame_abi = FrameAbi::for_static_arkts(true);
+        static_fd.params = vec![cond_param, ref_param];
+        static_fd.sig = Some(Signature {
+            return_ty: Some(Ty::Static(StaticTy::Void)),
+            param_tys: vec![bool_ty, null_ty.clone()],
+        });
+        static_fd.blocks = vec![b_entry, b_left, b_right, b_merge];
+        let static_fid = FuncId::new(m.functions.len() as u32);
+        m.functions.push(static_fd);
+        m.classes[ets_cid.index()].methods.push(static_fid);
+
+        let (null_iid, null_opt) =
+            push_inst(&mut m, b_entry, Op::EtsNullValue, Some(null_ty.clone()));
+        let null_val = null_opt.expect("EtsNullValue result");
+        assert!(
+            null_iid.index() >= 2_048,
+            "trailing EtsNullValue must follow the 2,048 leading dynamic instructions"
+        );
+        let _ = push_inst(
+            &mut m,
+            b_entry,
+            Op::CondBranch {
+                cond: cond_param,
+                true_dest: b_left,
+                false_dest: b_right,
+            },
+            None,
+        );
+        let _ = push_inst(&mut m, b_left, Op::Branch { dest: b_merge }, None);
+        let _ = push_inst(&mut m, b_right, Op::Branch { dest: b_merge }, None);
+
+        let mut phi_vals = Vec::with_capacity(256);
+        for _ in 0..256 {
+            let (_, phi_opt) = push_inst(
+                &mut m,
+                b_merge,
+                Op::Phi {
+                    entries: vec![
+                        PhiInput::normal(b_left, ref_param),
+                        PhiInput::normal(b_right, null_val),
+                    ],
+                },
+                Some(null_ty.clone()),
+            );
+            phi_vals.push(phi_opt.expect("Phi result"));
+        }
+        let (ret_iid, _) = push_inst(&mut m, b_merge, Op::Return { value: None }, None);
+
+        let verify = erek_ir::verify_module(&m);
+        assert!(
+            verify.is_ok(),
+            "hybrid fixture must verify cleanly: {verify:?}"
+        );
+
+        let links = ModuleLinkTable::build(&m);
+        let cg = CallGraph::build_with_links(&m, &links);
+        assert_eq!(
+            cg.static_dispatch_for(&m)
+                .canonical_ets_null_site()
+                .inst_id(),
+            Some(null_iid)
+        );
+
+        let pta_parts =
+            analyze_with_links_and_roots(&m, &links, &cg, &PtaConfig::default(), None).into_parts();
+        let target_null_set = AllocSiteSet::one(null_iid);
+        let unrelated_set = AllocSiteSet::one(InstId::new(0));
+
+        // Sample up to 4 fresh-memo passes (stopping immediately on `0`) so parallel
+        // sibling unit tests building unrelated `CallGraph`s cannot cause false
+        // positives while any per-`Phi` fallback scan (`>= 64..768` scans) fails (`#146`).
+        let mut min_scan_delta = usize::MAX;
+        for _ in 0..4 {
+            let r1_oracle = Oracle::rung1(Rung1AliasOracle::with_links(&m, &cg, &links, None));
+            let r1_direct = Oracle::Rung1(
+                Rung1AliasOracle::with_links(&m, &cg, &links, None),
+                ResolveMemo::default(),
+            );
+            let r2_oracle = Oracle::rung2(Rung2AliasOracle::new(
+                &m,
+                pta_parts.tables.clone(),
+                pta_parts.stats,
+            ));
+
+            let scans_before = heap::canonical_ets_null_scan_count();
+            for (label, oracle) in [
+                ("Oracle::rung1", &r1_oracle),
+                ("Oracle::Rung1(..., ResolveMemo::default())", &r1_direct),
+                ("Oracle::rung2", &r2_oracle),
+            ] {
+                // Exercise cold ResolveMemo misses across each entrypoint first on disjoint quarters.
+                for &phi_v in &phi_vals[0..64] {
+                    assert!(
+                        oracle.resolve(phi_v).sites.contains(null_iid),
+                        "{label}: cold resolve must include trailing {null_iid:?}"
+                    );
+                }
+                for &phi_v in &phi_vals[64..128] {
+                    assert!(
+                        oracle.site_info_at(phi_v, ret_iid).sites.contains(null_iid),
+                        "{label}: cold site_info_at must include trailing {null_iid:?}"
+                    );
+                }
+                for &phi_v in &phi_vals[128..192] {
+                    assert!(
+                        oracle.known_sites_contain(phi_v, ret_iid, null_iid),
+                        "{label}: cold known_sites_contain must find trailing {null_iid:?}"
+                    );
+                }
+                for &phi_v in &phi_vals[192..256] {
+                    assert!(
+                        oracle.known_sites_intersect(phi_v, ret_iid, &target_null_set),
+                        "{label}: cold known_sites_intersect must intersect trailing {null_iid:?}"
+                    );
+                }
+
+                // Verify all four queries across all 256 Phi values (warm + cross-method).
+                for &phi_v in &phi_vals {
+                    let resolved = oracle.resolve(phi_v);
+                    assert!(
+                        resolved.sites.contains(null_iid)
+                            && resolved.has_phi
+                            && resolved.has_unknown,
+                        "{label}: resolve({phi_v:?}) unexpected {resolved:?}"
+                    );
+                    let at_ret = oracle.site_info_at(phi_v, ret_iid);
+                    assert!(
+                        at_ret.sites.contains(null_iid) && at_ret.has_phi,
+                        "{label}: site_info_at({phi_v:?}) unexpected {at_ret:?}"
+                    );
+                    assert!(
+                        oracle.known_sites_contain(phi_v, ret_iid, null_iid),
+                        "{label}: known_sites_contain({phi_v:?}) must contain {null_iid:?}"
+                    );
+                    assert!(
+                        !oracle.known_sites_contain(phi_v, ret_iid, InstId::new(0)),
+                        "{label}: known_sites_contain({phi_v:?}) must reject unrelated dynamic inst"
+                    );
+                    assert!(
+                        oracle.known_sites_intersect(phi_v, ret_iid, &target_null_set),
+                        "{label}: known_sites_intersect({phi_v:?}) must intersect {null_iid:?}"
+                    );
+                    assert!(
+                        !oracle.known_sites_intersect(phi_v, ret_iid, &unrelated_set),
+                        "{label}: known_sites_intersect({phi_v:?}) must not intersect unrelated dynamic inst"
+                    );
+                }
+            }
+            let delta = heap::canonical_ets_null_scan_count().saturating_sub(scans_before);
+            min_scan_delta = min_scan_delta.min(delta);
+            if min_scan_delta == 0 {
+                break;
+            }
+        }
+        assert!(
+            min_scan_delta <= 4,
+            "ResolveMemo queries across 256 trailing-null Phis must reuse CanonicalEtsNullSite without rescanning module.insts (observed min delta {min_scan_delta})"
+        );
     }
 }

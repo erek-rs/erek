@@ -26,7 +26,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use erek_analysis::callgraph::{
-    resolve_static_named_method_on_class, resolve_static_virtual_method_on_class,
+    StaticDispatchView, resolve_static_named_method_on_class,
+    resolve_static_virtual_method_on_class,
 };
 pub use erek_analysis::dataflow::call_base_value;
 use erek_analysis::dataflow::{ParamBinding, StaticLexEnvIndex, param_binding};
@@ -4110,8 +4111,31 @@ pub(crate) fn static_call_method_leaf_sym(module: &Module, op: &Op) -> Option<Sy
 
 /// Resolve deterministic callee name candidates for a static call instruction
 /// (`Op::CallStatic`, `Op::CallVirt`, `Op::EtsCallByName`), ordered most-qualified first.
+///
+/// # Performance
+///
+/// Standalone calls run without a pre-bound [`StaticDispatchView`], so resolving
+/// virtual or named dispatch on a receiver whose static class differs from the
+/// declared callee may scan `O(|Module::classes|)` when canonicalizing external
+/// static record stubs and building static subtyping tables (`#146`). Full taint
+/// passes ([`crate::TaintProblem`], [`crate::run_taint`]) bind
+/// [`erek_analysis::callgraph::CallGraph::static_dispatch_for`] once per pass
+/// instead.
 pub fn static_call_name_candidates(
     module: &Module,
+    inst: &Inst,
+    resolved_callees: &[FuncId],
+    name_rules: Option<&dyn PlatformNameRules>,
+) -> Vec<String> {
+    static_call_name_candidates_indexed(module, None, inst, resolved_callees, name_rules)
+}
+
+/// Indexed variant of [`static_call_name_candidates`] reusing an optional
+/// [`StaticDispatchView`]'s pre-indexed [`erek_ir::ty::StaticTypeIndex`] and
+/// canonical class-redirect table in `O(depth)` with zero module-wide scans (`#146`).
+pub(crate) fn static_call_name_candidates_indexed(
+    module: &Module,
+    static_dispatch: Option<&StaticDispatchView<'_>>,
     inst: &Inst,
     resolved_callees: &[FuncId],
     name_rules: Option<&dyn PlatformNameRules>,
@@ -4153,10 +4177,15 @@ pub fn static_call_name_candidates(
                 module.value(recv_root).map(|v| &v.ty)
                 && *rcid != decl_cid
             {
-                let r_native = decl_is_native
-                    || resolve_static_virtual_method_on_class(module, *rcid, *callee)
+                let r_native = decl_is_native || {
+                    let resolved_on_recv = match static_dispatch {
+                        Some(view) => view.resolve_virtual_method(*rcid, *callee),
+                        None => resolve_static_virtual_method_on_class(module, *rcid, *callee),
+                    };
+                    resolved_on_recv
                         .and_then(|rf| module.func(rf))
-                        .is_some_and(|rfd| rfd.modifiers.contains(Modifiers::NATIVE));
+                        .is_some_and(|rfd| rfd.modifiers.contains(Modifiers::NATIVE))
+                };
                 emit_static_class_method_candidates(
                     module,
                     *rcid,
@@ -4189,9 +4218,16 @@ pub fn static_call_name_candidates(
             if let Some(Ty::Static(StaticTy::Reference(rcid))) =
                 module.value(recv_root).map(|v| &v.ty)
             {
-                let r_fd =
-                    resolve_static_named_method_on_class(module, *rcid, *method, Some(args.len()))
-                        .and_then(|rf| module.func(rf));
+                let resolved_on_recv = match static_dispatch {
+                    Some(view) => view.resolve_named_method(*rcid, *method, Some(args.len())),
+                    None => resolve_static_named_method_on_class(
+                        module,
+                        *rcid,
+                        *method,
+                        Some(args.len()),
+                    ),
+                };
+                let r_fd = resolved_on_recv.and_then(|rf| module.func(rf));
                 let r_static = r_fd.is_some_and(|fd| fd.modifiers.contains(Modifiers::STATIC));
                 let r_native = r_fd.is_some_and(|fd| fd.modifiers.contains(Modifiers::NATIVE));
                 emit_static_class_method_candidates(
@@ -4225,8 +4261,60 @@ pub fn static_call_name_candidates(
     out
 }
 
+/// Borrowed module and pre-indexed analysis tables for unified call-site
+/// candidate resolution (`#146`).
+#[derive(Clone, Copy)]
+pub(crate) struct CallInstCandidateCtx<'a> {
+    pub(crate) module: &'a Module,
+    pub(crate) links: &'a ModuleLinkTable,
+    pub(crate) prop_stores: Option<&'a ClassPropStores>,
+    pub(crate) static_dispatch: Option<&'a StaticDispatchView<'a>>,
+    pub(crate) name_rules: Option<&'a dyn PlatformNameRules>,
+}
+
+/// Indexed variant of [`call_inst_name_candidates_with_rules`] threading an
+/// optional [`StaticDispatchView`] into static-dialect virtual and named method
+/// candidate resolution (`#146`).
+pub(crate) fn call_inst_name_candidates_indexed(
+    ctx: CallInstCandidateCtx<'_>,
+    caller_func: FuncId,
+    inst: &Inst,
+    resolved_callees: &[FuncId],
+) -> Vec<String> {
+    match &inst.op {
+        Op::Call { callee, .. } => callee_name_candidates_indexed_with_rules(
+            ctx.module,
+            ctx.links,
+            ctx.prop_stores,
+            ctx.name_rules,
+            caller_func,
+            *callee,
+        ),
+        Op::CallStatic { .. } | Op::CallVirt { .. } | Op::EtsCallByName { .. } => {
+            static_call_name_candidates_indexed(
+                ctx.module,
+                ctx.static_dispatch,
+                inst,
+                resolved_callees,
+                ctx.name_rules,
+            )
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Unified callee name candidate resolver across dynamic (`Op::Call`) and static
 /// (`Op::CallStatic`, `Op::CallVirt`, `Op::EtsCallByName`) call instructions.
+///
+/// # Performance
+///
+/// Standalone calls run without a pre-bound [`StaticDispatchView`], so static
+/// virtual or named call sites (`Op::CallVirt`, `Op::EtsCallByName`) may scan
+/// `O(|Module::classes|)` when canonicalizing external static record stubs and
+/// building static subtyping tables (`#146`). Full taint passes
+/// ([`crate::TaintProblem`], [`crate::run_taint`]) bind
+/// [`erek_analysis::callgraph::CallGraph::static_dispatch_for`] once per pass
+/// instead.
 pub fn call_inst_name_candidates_with_rules(
     module: &Module,
     links: &ModuleLinkTable,
@@ -4236,20 +4324,18 @@ pub fn call_inst_name_candidates_with_rules(
     inst: &Inst,
     resolved_callees: &[FuncId],
 ) -> Vec<String> {
-    match &inst.op {
-        Op::Call { callee, .. } => callee_name_candidates_indexed_with_rules(
+    call_inst_name_candidates_indexed(
+        CallInstCandidateCtx {
             module,
             links,
             prop_stores,
+            static_dispatch: None,
             name_rules,
-            caller_func,
-            *callee,
-        ),
-        Op::CallStatic { .. } | Op::CallVirt { .. } | Op::EtsCallByName { .. } => {
-            static_call_name_candidates(module, inst, resolved_callees, name_rules)
-        }
-        _ => Vec::new(),
-    }
+        },
+        caller_func,
+        inst,
+        resolved_callees,
+    )
 }
 
 #[cfg(test)]
@@ -7881,6 +7967,359 @@ mod tests {
             const_out,
             vec![pre_oob_sentinel, u_fn],
             "collect_const_funcs must filter newly pushed out-of-bounds FuncIds without mutating pre-existing prefix"
+        );
+    }
+
+    #[test]
+    fn static_call_name_candidates_indexed_resolves_multi_interface_default_overrides() {
+        use erek_analysis::callgraph::CallGraph;
+        use erek_analysis::dataflow::ifds::CallGraphOracle;
+        use erek_ir::frame::FrameAbi;
+        use erek_ir::module::{Signature, SourceLang};
+
+        #[derive(Debug)]
+        struct NativeOverrideRules;
+        impl PlatformNameRules for NativeOverrideRules {
+            fn static_callee_candidates(
+                &self,
+                class_descriptor: &str,
+                method_name: &str,
+                is_static: bool,
+                is_native: bool,
+                out: &mut Vec<String>,
+            ) {
+                if class_descriptor == "Lpkg/Impl;" && !is_static && is_native {
+                    out.push(format!("platform.native.{method_name}"));
+                }
+            }
+        }
+
+        let mut m = Module::with_dialect(Dialect::StaticArkTS);
+        let push_cls = |m: &mut Module,
+                        desc: &str,
+                        name: &str,
+                        modifiers: Modifiers,
+                        role: ClassRole,
+                        interfaces: Vec<ClassId>|
+         -> ClassId {
+            let cid = ClassId::new(m.classes.len() as u32);
+            let dsym = m.sym.intern(desc);
+            let nsym = m.sym.intern(name);
+            let mut cls = ClassData::new(dsym, nsym);
+            cls.modifiers = modifiers;
+            cls.source_lang = SourceLang::ArkTS;
+            cls.role = role;
+            cls.interfaces = interfaces;
+            m.classes.push(cls);
+            cid
+        };
+        let push_method = |m: &mut Module,
+                           class_id: ClassId,
+                           name: &str,
+                           modifiers: Modifiers,
+                           role: FuncRole,
+                           explicit_params: Vec<Ty>|
+         -> (FuncId, Vec<ValueId>, Option<BlockId>) {
+            let fid = FuncId::new(m.functions.len() as u32);
+            let nsym = m.sym.intern(name);
+            let is_static = modifiers.contains(Modifiers::STATIC);
+            let mut fd = FunctionData::with_dialect_and_modifiers(
+                class_id,
+                nsym,
+                FunctionKind::Function,
+                Dialect::StaticArkTS,
+                modifiers,
+            );
+            fd.role = role;
+            fd.frame_abi = FrameAbi::for_static_arkts(is_static);
+            let mut full_params =
+                Vec::with_capacity(usize::from(!is_static) + explicit_params.len());
+            if !is_static {
+                full_params.push(Ty::Static(StaticTy::Reference(class_id)));
+            }
+            full_params.extend(explicit_params);
+            let mut pvals = Vec::with_capacity(full_params.len());
+            for (idx, pty) in full_params.iter().enumerate() {
+                let vid = ValueId::new(m.values.len() as u32);
+                m.values.push(Value {
+                    def: ValueDef::Param(idx as u16),
+                    ty: pty.clone(),
+                });
+                pvals.push(vid);
+            }
+            fd.params = pvals.clone();
+            fd.sig = Some(Signature {
+                return_ty: Some(Ty::Static(StaticTy::Void)),
+                param_tys: full_params,
+            });
+            let bodyless = fd.is_bodyless();
+            m.functions.push(fd);
+            m.classes[class_id.index()].methods.push(fid);
+            let bb = (!bodyless).then(|| {
+                let bid = BlockId::new(m.blocks.len() as u32);
+                m.blocks.push(Block::default());
+                m.functions[fid.index()].blocks.push(bid);
+                bid
+            });
+            (fid, pvals, bb)
+        };
+
+        let glob_cid = push_cls(
+            &mut m,
+            "Lpkg/ETSGLOBAL;",
+            "pkg.ETSGLOBAL",
+            Modifiers::PUBLIC,
+            ClassRole::Global,
+            Vec::new(),
+        );
+        let str_cid = push_cls(
+            &mut m,
+            "Lstd/core/String;",
+            "std.core.String",
+            Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+            ClassRole::Normal,
+            Vec::new(),
+        );
+        let str_ty = Ty::Static(StaticTy::Reference(str_cid));
+
+        // `InterfaceA` defines non-native default methods (`!NATIVE`, `!ABSTRACT`).
+        let iface_a = push_cls(
+            &mut m,
+            "Lpkg/InterfaceA;",
+            "pkg.InterfaceA",
+            Modifiers::PUBLIC.union(Modifiers::INTERFACE),
+            ClassRole::Normal,
+            Vec::new(),
+        );
+        let (ia_virt, _, b_ia_virt) = push_method(
+            &mut m,
+            iface_a,
+            "sinkVirt",
+            Modifiers::PUBLIC,
+            FuncRole::Normal,
+            vec![str_ty.clone()],
+        );
+        emit_void(&mut m, b_ia_virt.expect("body"), Op::Return { value: None });
+        let (_, _, b_ia_named) = push_method(
+            &mut m,
+            iface_a,
+            "sinkNamed",
+            Modifiers::PUBLIC,
+            FuncRole::Normal,
+            vec![str_ty.clone()],
+        );
+        emit_void(
+            &mut m,
+            b_ia_named.expect("body"),
+            Op::Return { value: None },
+        );
+
+        // `InterfaceB extends InterfaceA` overrides both as `NATIVE` default interface methods (`#146`).
+        let iface_b = push_cls(
+            &mut m,
+            "Lpkg/InterfaceB;",
+            "pkg.InterfaceB",
+            Modifiers::PUBLIC.union(Modifiers::INTERFACE),
+            ClassRole::Normal,
+            vec![iface_a],
+        );
+        let (ib_virt_native, _, _) = push_method(
+            &mut m,
+            iface_b,
+            "sinkVirt",
+            Modifiers::PUBLIC.union(Modifiers::NATIVE),
+            FuncRole::Normal,
+            vec![str_ty.clone()],
+        );
+        let _ = push_method(
+            &mut m,
+            iface_b,
+            "sinkNamed",
+            Modifiers::PUBLIC.union(Modifiers::NATIVE),
+            FuncRole::Normal,
+            vec![str_ty.clone()],
+        );
+
+        // `Impl` lists `InterfaceA` first so maximally-specific subtyping (`InterfaceB <: InterfaceA`) is required.
+        let impl_cid = push_cls(
+            &mut m,
+            "Lpkg/Impl;",
+            "pkg.Impl",
+            Modifiers::PUBLIC,
+            ClassRole::Normal,
+            vec![iface_a, iface_b],
+        );
+
+        let (caller_fid, _, b_caller_opt) = push_method(
+            &mut m,
+            glob_cid,
+            "<cctor>",
+            Modifiers::PUBLIC.union(Modifiers::STATIC),
+            FuncRole::ModuleInit,
+            Vec::new(),
+        );
+        let b_caller = b_caller_opt.expect("cctor body");
+        let recv_iid = erek_ir::InstId::new(m.insts.len() as u32);
+        let recv_vid = ValueId::new(m.values.len() as u32);
+        m.insts.push(Inst {
+            op: Op::NewObject { class: impl_cid },
+            result: Some(recv_vid),
+            block: b_caller,
+            loc: None,
+        });
+        m.values.push(Value {
+            def: ValueDef::Inst(recv_iid),
+            ty: Ty::Static(StaticTy::Reference(impl_cid)),
+        });
+        m.blocks[b_caller.index()].insts.push(recv_iid);
+
+        let msg_sym = m.sym.intern("payload");
+        let msg_const = m.consts.push(Const::String(msg_sym));
+        let msg_iid = erek_ir::InstId::new(m.insts.len() as u32);
+        let msg_vid = ValueId::new(m.values.len() as u32);
+        m.insts.push(Inst {
+            op: Op::LoadConst(msg_const),
+            result: Some(msg_vid),
+            block: b_caller,
+            loc: None,
+        });
+        m.values.push(Value {
+            def: ValueDef::Inst(msg_iid),
+            ty: str_ty,
+        });
+        m.blocks[b_caller.index()].insts.push(msg_iid);
+
+        let virt_iid = erek_ir::InstId::new(m.insts.len() as u32);
+        let virt_vid = ValueId::new(m.values.len() as u32);
+        m.insts.push(Inst {
+            op: Op::CallVirt {
+                callee: ia_virt,
+                receiver: recv_vid,
+                args: Box::new([msg_vid]),
+            },
+            result: Some(virt_vid),
+            block: b_caller,
+            loc: None,
+        });
+        m.values.push(Value {
+            def: ValueDef::Inst(virt_iid),
+            ty: Ty::Static(StaticTy::Void),
+        });
+        m.blocks[b_caller.index()].insts.push(virt_iid);
+
+        let direct_native_virt_iid = erek_ir::InstId::new(m.insts.len() as u32);
+        let direct_native_virt_vid = ValueId::new(m.values.len() as u32);
+        m.insts.push(Inst {
+            op: Op::CallVirt {
+                callee: ib_virt_native,
+                receiver: recv_vid,
+                args: Box::new([msg_vid]),
+            },
+            result: Some(direct_native_virt_vid),
+            block: b_caller,
+            loc: None,
+        });
+        m.values.push(Value {
+            def: ValueDef::Inst(direct_native_virt_iid),
+            ty: Ty::Static(StaticTy::Void),
+        });
+        m.blocks[b_caller.index()]
+            .insts
+            .push(direct_native_virt_iid);
+
+        let named_sym = m.sym.intern("sinkNamed");
+        let named_iid = erek_ir::InstId::new(m.insts.len() as u32);
+        let named_vid = ValueId::new(m.values.len() as u32);
+        m.insts.push(Inst {
+            op: Op::EtsCallByName {
+                receiver: recv_vid,
+                method: named_sym,
+                args: Box::new([msg_vid]),
+            },
+            result: Some(named_vid),
+            block: b_caller,
+            loc: None,
+        });
+        m.values.push(Value {
+            def: ValueDef::Inst(named_iid),
+            ty: Ty::Static(StaticTy::Void),
+        });
+        m.blocks[b_caller.index()].insts.push(named_iid);
+        emit_void(&mut m, b_caller, Op::Return { value: None });
+
+        let verify = erek_ir::verify_module(&m);
+        assert!(verify.is_ok(), "fixture must verify cleanly: {verify:?}");
+
+        let links = ModuleLinkTable::build(&m);
+        let cg = CallGraph::build_with_links(&m, &links);
+        let static_dispatch = cg.static_dispatch_for(&m);
+        let ps = ClassPropStores::build_with_links(&m, &links);
+        let rules = NativeOverrideRules;
+
+        for iid in [virt_iid, direct_native_virt_iid, named_iid] {
+            let inst = m.inst(iid).expect("call inst");
+            let callees = cg.callees_of_call_at(iid);
+            let indexed = call_inst_name_candidates_indexed(
+                CallInstCandidateCtx {
+                    module: &m,
+                    links: &links,
+                    prop_stores: Some(&ps),
+                    static_dispatch: Some(&static_dispatch),
+                    name_rules: Some(&rules),
+                },
+                caller_fid,
+                inst,
+                callees,
+            );
+            let unindexed = call_inst_name_candidates_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&rules),
+                caller_fid,
+                inst,
+                callees,
+            );
+            assert_eq!(indexed, unindexed);
+        }
+
+        let virt_cands = static_call_name_candidates_indexed(
+            &m,
+            Some(&static_dispatch),
+            m.inst(virt_iid).expect("virt"),
+            cg.callees_of_call_at(virt_iid),
+            Some(&rules),
+        );
+        assert!(
+            virt_cands.contains(&"sinkVirt".to_owned())
+                && virt_cands.contains(&"platform.native.sinkVirt".to_owned()),
+            "CallVirt must observe InterfaceB's overriding NATIVE default method (#146): {virt_cands:?}"
+        );
+
+        let direct_native_cands = static_call_name_candidates_indexed(
+            &m,
+            Some(&static_dispatch),
+            m.inst(direct_native_virt_iid).expect("direct native virt"),
+            cg.callees_of_call_at(direct_native_virt_iid),
+            Some(&rules),
+        );
+        assert!(
+            direct_native_cands.contains(&"sinkVirt".to_owned())
+                && direct_native_cands.contains(&"platform.native.sinkVirt".to_owned()),
+            "CallVirt with decl_is_native=true must short-circuit receiver lookup while preserving native candidates (#146): {direct_native_cands:?}"
+        );
+
+        let named_cands = static_call_name_candidates_indexed(
+            &m,
+            Some(&static_dispatch),
+            m.inst(named_iid).expect("named"),
+            cg.callees_of_call_at(named_iid),
+            Some(&rules),
+        );
+        assert!(
+            named_cands.contains(&"sinkNamed".to_owned())
+                && named_cands.contains(&"platform.native.sinkNamed".to_owned()),
+            "EtsCallByName must observe InterfaceB's overriding NATIVE default method (#146): {named_cands:?}"
         );
     }
 }

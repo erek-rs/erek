@@ -38,10 +38,10 @@ pub use const_strings::{
     AccessorKey, AccessorPair, ConstStringAnalysis, Placement, is_definitely_pure_primitive_val,
 };
 pub use heap::{
-    AliasOracle, AllocSiteSet, FieldChain, FieldKey, HeapRef, Rung0AliasOracle,
-    SingletonSiteClassifier, SiteInfo, Tribool, UpdateKind, is_concrete_singleton_site,
-    is_keyed_alloc, key_may_alias, peel_movs, resolve_alloc_sites, update_kind, update_kind_for,
-    value_has_local_phi,
+    AliasOracle, AllocSiteSet, CanonicalEtsNullSite, FieldChain, FieldKey, HeapRef,
+    Rung0AliasOracle, SingletonSiteClassifier, SiteInfo, Tribool, UpdateKind,
+    is_concrete_singleton_site, is_keyed_alloc, key_may_alias, peel_movs, resolve_alloc_sites,
+    resolve_alloc_sites_with_canonical_null, update_kind, update_kind_for, value_has_local_phi,
 };
 pub use ifds::{FactId, FlowOut, FlowSink, PathEdgeRef, RawPathEdge};
 pub use lex_env::StaticLexEnvIndex;

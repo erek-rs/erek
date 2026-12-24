@@ -678,15 +678,17 @@ impl<'m> Pta<'m> {
         result: Ptr,
     ) {
         let Some(fd) = self.module.func(gfid) else {
+            self.add_fact(result, Obj::Unknown);
             return;
         };
-        if fd.is_external || fd.blocks.is_empty() {
+        if fd.is_bodyless() || fd.blocks.is_empty() {
             self.add_fact(result, Obj::Unknown);
             return;
         }
+        let next_hop = self.handler_next_dyn_hop(handler_id);
         if self.root_keep.is_some()
             && !self.is_base_slice_allowed(gfid)
-            && !self.try_record_dyn_hop(gfid, 1)
+            && !self.try_record_dyn_hop(gfid, next_hop)
         {
             self.hop_cut_fires.insert((handler_id, recv_obj));
             self.add_fact(result, Obj::Unknown);
@@ -718,12 +720,13 @@ impl<'m> Pta<'m> {
         let Some(fd) = self.module.func(sfid) else {
             return;
         };
-        if fd.is_external || fd.blocks.is_empty() {
+        if fd.is_bodyless() || fd.blocks.is_empty() {
             return;
         };
+        let next_hop = self.handler_next_dyn_hop(handler_id);
         if self.root_keep.is_some()
             && !self.is_base_slice_allowed(sfid)
-            && !self.try_record_dyn_hop(sfid, 1)
+            && !self.try_record_dyn_hop(sfid, next_hop)
         {
             self.hop_cut_fires.insert((handler_id, recv_obj));
             return;
@@ -750,6 +753,180 @@ impl<'m> Pta<'m> {
                 }
             }
         }
+    }
+
+    pub(super) fn fire_static_arkts_load_accessor(
+        &mut self,
+        load_id: u32,
+        o: Obj,
+        site: InstId,
+        result: Ptr,
+        read: super::Read,
+    ) {
+        let static_cid_opt = match self.module.inst(site).map(|i| &i.op) {
+            Some(Op::NewObject { class: raw_rcid }) => {
+                Some(crate::callgraph::canonicalize_class_id_in(
+                    *raw_rcid,
+                    &self.static_tables.canonical_static_record,
+                ))
+            }
+            Some(Op::EtsNullValue) => self.ets_null_class_of_inst(site),
+            _ => return,
+        };
+        let Some(cid) = static_cid_opt else {
+            self.taint_escaped_obj_deferred(o);
+            self.add_fact(result, Obj::Unknown);
+            return;
+        };
+        let result_load_op = match result {
+            Ptr::Local(r_vid, _) => match self.module.value(r_vid).map(|v| v.def) {
+                Some(ValueDef::Inst(liid)) => self.module.inst(liid).map(|i| &i.op),
+                _ => None,
+            },
+            _ => None,
+        };
+        match result_load_op {
+            Some(Op::LoadField {
+                class: decl_cls, ..
+            }) => {
+                let canon_decl = crate::callgraph::canonicalize_class_id_in(
+                    *decl_cls,
+                    &self.static_tables.canonical_static_record,
+                );
+                if self.module.class(cid).is_none_or(|c| c.is_external())
+                    || self
+                        .module
+                        .class(canon_decl)
+                        .is_none_or(|c| c.is_external())
+                {
+                    self.add_fact(result, Obj::Unknown);
+                }
+                return;
+            }
+            Some(Op::LoadElem { .. }) => return,
+            _ => {}
+        }
+        if self.static_tables.has_open_external_hierarchy(cid) {
+            self.taint_escaped_obj_deferred(o);
+            self.add_fact(result, Obj::Unknown);
+            return;
+        }
+        let getters: Vec<FuncId> = match self.static_tables.static_accessors_of(cid) {
+            Some(acc) => match read {
+                super::Read::Named(n) => acc.getters_for(n).to_vec(),
+                super::Read::All => acc.all_getters(),
+                super::Read::Index | super::Read::Private(_) => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        for gfid in getters {
+            self.wire_static_arkts_getter_deferred(load_id, gfid, o, result);
+        }
+    }
+
+    pub(super) fn fire_static_arkts_store_accessor(
+        &mut self,
+        store_id: u32,
+        o: Obj,
+        site: InstId,
+        slot: Slot,
+        value: Ptr,
+    ) {
+        let static_cid_opt = match self.module.inst(site).map(|i| &i.op) {
+            Some(Op::NewObject { class: raw_rcid }) => {
+                Some(crate::callgraph::canonicalize_class_id_in(
+                    *raw_rcid,
+                    &self.static_tables.canonical_static_record,
+                ))
+            }
+            Some(Op::EtsNullValue) => self.ets_null_class_of_inst(site),
+            _ => return,
+        };
+        let Some(cid) = static_cid_opt else {
+            self.taint_escaped_obj_deferred(o);
+            if !matches!(slot, Slot::Private(_)) {
+                self.register_deferred(value, Handler::TaintEscape);
+            }
+            return;
+        };
+        if self.static_tables.has_open_external_hierarchy(cid) {
+            self.taint_escaped_obj_deferred(o);
+            if !matches!(slot, Slot::Private(_)) {
+                self.register_deferred(value, Handler::TaintEscape);
+            }
+            return;
+        }
+        let setters: Vec<FuncId> = match self.static_tables.static_accessors_of(cid) {
+            Some(acc) => match slot {
+                Slot::Named(n) => acc.setters_for(n).to_vec(),
+                Slot::Dynamic => acc.all_setters(),
+                Slot::Index | Slot::Private(_) | Slot::ReactiveCellVal => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        for sfid in setters {
+            self.wire_static_arkts_setter_deferred(store_id, sfid, o, value);
+        }
+    }
+
+    fn wire_static_arkts_getter_deferred(
+        &mut self,
+        handler_id: u32,
+        gfid: FuncId,
+        recv_obj: Obj,
+        result: Ptr,
+    ) {
+        let Some(fd) = self.module.func(gfid) else {
+            self.taint_escaped_obj_deferred(recv_obj);
+            self.add_fact(result, Obj::Unknown);
+            return;
+        };
+        if fd.is_bodyless() || fd.blocks.is_empty() {
+            self.taint_escaped_obj_deferred(recv_obj);
+            self.add_fact(result, Obj::Unknown);
+            return;
+        }
+        let next_hop = self.handler_next_dyn_hop(handler_id);
+        if self.root_keep.is_some()
+            && !self.is_base_slice_allowed(gfid)
+            && !self.try_record_dyn_hop(gfid, next_hop)
+        {
+            self.hop_cut_fires.insert((handler_id, recv_obj));
+            self.taint_escaped_obj_deferred(recv_obj);
+            self.add_fact(result, Obj::Unknown);
+            return;
+        }
+        self.wire_implicit_getter_deferred(handler_id, gfid, recv_obj, result);
+    }
+
+    fn wire_static_arkts_setter_deferred(
+        &mut self,
+        handler_id: u32,
+        sfid: FuncId,
+        recv_obj: Obj,
+        value: Ptr,
+    ) {
+        let Some(fd) = self.module.func(sfid) else {
+            self.taint_escaped_obj_deferred(recv_obj);
+            self.register_deferred(value, Handler::TaintEscape);
+            return;
+        };
+        if fd.is_bodyless() || fd.blocks.is_empty() {
+            self.taint_escaped_obj_deferred(recv_obj);
+            self.register_deferred(value, Handler::TaintEscape);
+            return;
+        }
+        let next_hop = self.handler_next_dyn_hop(handler_id);
+        if self.root_keep.is_some()
+            && !self.is_base_slice_allowed(sfid)
+            && !self.try_record_dyn_hop(sfid, next_hop)
+        {
+            self.hop_cut_fires.insert((handler_id, recv_obj));
+            self.taint_escaped_obj_deferred(recv_obj);
+            self.register_deferred(value, Handler::TaintEscape);
+            return;
+        }
+        self.wire_implicit_setter_deferred(handler_id, sfid, recv_obj, value);
     }
 
     #[expect(
@@ -2079,29 +2256,48 @@ impl<'m> Pta<'m> {
         match self.module.inst(load_iid).map(|i| &i.op) {
             Some(Op::LoadField { obj, class, field }) => {
                 let opt_name = crate::callgraph::resolve_field_sym(self.module, *class, *field);
-                if self
-                    .graph
-                    .pts_nonempty_all(Ptr::Local(*obj, ctx), |o| match o {
-                        Obj::Site {
-                            site, ctx: obj_ctx, ..
-                        } => {
-                            let loc = ObjLoc::Site(site, obj_ctx);
-                            matches!(
-                                self.module.inst(site).map(|i| &i.op),
-                                Some(Op::NewObject { .. })
-                            ) && !self.tainted_locs.contains(&loc)
-                                && !self.buckets.get(&loc).is_some_and(|b: &BTreeSet<Slot>| {
-                                    b.contains(&Slot::Dynamic)
-                                        || opt_name.is_none_or(|n| b.contains(&Slot::Named(n)))
-                                })
-                        }
-                        _ => false,
-                    })
+                let tables = self.shared_static_tables();
+                let canon_decl = crate::callgraph::canonicalize_class_id_in(
+                    *class,
+                    &tables.canonical_static_record,
+                );
+                if !self
+                    .module
+                    .class(canon_decl)
+                    .is_none_or(|c| c.is_external())
+                    && self
+                        .graph
+                        .pts_nonempty_all(Ptr::Local(*obj, ctx), |o| match o {
+                            Obj::Site {
+                                site, ctx: obj_ctx, ..
+                            } => {
+                                let loc = ObjLoc::Site(site, obj_ctx);
+                                let Some(Op::NewObject { class: raw_rcid }) =
+                                    self.module.inst(site).map(|i| &i.op)
+                                else {
+                                    return false;
+                                };
+                                let canon_rcid = crate::callgraph::canonicalize_class_id_in(
+                                    *raw_rcid,
+                                    &tables.canonical_static_record,
+                                );
+                                self.module
+                                    .class(canon_rcid)
+                                    .is_some_and(|c| !c.is_external())
+                                    && !self.tainted_locs.contains(&loc)
+                                    && !self.buckets.get(&loc).is_some_and(|b: &BTreeSet<Slot>| {
+                                        b.contains(&Slot::Dynamic)
+                                            || opt_name.is_none_or(|n| b.contains(&Slot::Named(n)))
+                                    })
+                            }
+                            _ => false,
+                        })
                 {
                     return true;
                 }
             }
             Some(Op::EtsLoadByName { obj, field }) => {
+                let tables = self.shared_static_tables();
                 if self
                     .graph
                     .pts_nonempty_all(Ptr::Local(*obj, ctx), |o| match o {
@@ -2109,10 +2305,20 @@ impl<'m> Pta<'m> {
                             site, ctx: obj_ctx, ..
                         } => {
                             let loc = ObjLoc::Site(site, obj_ctx);
-                            matches!(
-                                self.module.inst(site).map(|i| &i.op),
-                                Some(Op::NewObject { .. })
-                            ) && !self.tainted_locs.contains(&loc)
+                            let Some(Op::NewObject { class: raw_rcid }) =
+                                self.module.inst(site).map(|i| &i.op)
+                            else {
+                                return false;
+                            };
+                            let canon_rcid = crate::callgraph::canonicalize_class_id_in(
+                                *raw_rcid,
+                                &tables.canonical_static_record,
+                            );
+                            !tables.has_open_external_hierarchy(canon_rcid)
+                                && tables
+                                    .static_accessors_of(canon_rcid)
+                                    .is_none_or(|acc| acc.getters_for(*field).is_empty())
+                                && !self.tainted_locs.contains(&loc)
                                 && !self.loc_accessors.contains_key(&(loc, *field))
                                 && !self.buckets.get(&loc).is_some_and(|b: &BTreeSet<Slot>| {
                                     b.contains(&Slot::Named(*field)) || b.contains(&Slot::Dynamic)

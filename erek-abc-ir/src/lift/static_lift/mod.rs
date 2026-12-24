@@ -6,19 +6,21 @@
 //!   1. Reserves `ClassId` slots `0..file.classes.len()` in `File::classes`
 //!      (`BTreeMap`) order, then deterministically appends `Modifiers::EXTERNAL`
 //!      stub `ClassData` records for every external class, array descriptor
-//!      (`"[I"`, `"[Lstd/core/String;"`, `"[[D"`, including component array/object
-//!      descriptors), and primitive `lda.type` pseudo-class (`"i32"`, `"f64"`, …)
-//!      referenced anywhere in headers, signatures, annotations, debug locals,
-//!      catch blocks, or `StaticMethodCode::entities`.
+//!      (`"[I"`, `"[Lstd/core/String;"`, `"[[D"`), union descriptor (`"{U...}"` /
+//!      `"L{U...};"`, including nested array/union/object components), and
+//!      primitive `lda.type` pseudo-class (`"i32"`, `"f64"`, …) referenced
+//!      anywhere in headers, signatures, annotations, debug locals, catch blocks,
+//!      or `StaticMethodCode::entities`.
 //!   2. Reserves dense `FuncId` (`0..file_methods`, matching `MethodIdx`) and
 //!      `(ClassId, FieldId)` (`0..file_fields`, matching `FieldIdx`) slots plus
 //!      deterministic forensic `StaticEntityRef::{ExternalMethod, ExternalField}`
 //!      stubs attached to their owning `ClassData`.
-//!   3. Populates `ClassData`, `FieldData` (lifting typed `FieldValue` constants),
-//!      `FunctionData` headers (`Modifiers`, `FuncRole`, `FunctionKind`,
-//!      `FrameAbi::for_static_arkts`, `Signature`, `Annotations`), and pre-interns
-//!      method string/debug symbols so `SymbolTable` and `ClassData` are frozen
-//!      before method-body lifting.
+//!   3. Populates `ClassData` (including lossless `StaticClassType` /
+//!      `StaticNominalRole`, `#146`), `FieldData` (lifting typed `FieldValue`
+//!      constants), `FunctionData` headers (`Modifiers`, `FuncRole`,
+//!      `StaticCallableRole`, `FunctionKind`, `FrameAbi::for_static_arkts`,
+//!      `Signature`, `Annotations`), and pre-interns method string/debug symbols
+//!      so `SymbolTable` and `ClassData` are frozen before method-body lifting.
 //!   4. Validates acyclic `super_class` + `interfaces` inheritance via an
 //!      iterative 3-color DFS workstack (`LiftError::CyclicClassHierarchy`).
 //! - **Pass 2b/2c (sequential or deterministic Rayon-parallel)**:
@@ -42,8 +44,13 @@ use erek_abc::{
     AccessFlags, Class, Field, FieldValue, File, Method, MethodCode, StaticEntityRef, StringId,
     Type,
 };
+use erek_ir::module::{StaticCallableRole, StaticClassType, StaticNominalRole};
 use erek_ir::op::StaticElemTy;
 use erek_ir::ssa_build::LocalArenas;
+use erek_ir::ty::{
+    classify_static_descriptor_bytes, collect_static_descriptor_component_spans,
+    is_composite_static_descriptor_prefix, parse_static_callable_arity_bytes,
+};
 use erek_ir::{
     BlockId, ClassData, ClassId, ClassRole, Const, ConstId, Dialect, FieldData, FieldId, FuncId,
     FuncRole, FunctionData, FunctionKind, IdRemapper, InstId, Modifiers, Module, Signature,
@@ -249,12 +256,88 @@ const fn canonical_non_ref_type_name(ty: &Type) -> Option<&'static str> {
     }
 }
 
+/// Cap total bytes copied into synthesized array/union component class stubs per
+/// module (`16 MiB`) so adversarial multi-descriptor files can never trigger
+/// quadratic memory growth or `SymbolTable` `u32` arena overflow.
+const MAX_SYNTH_COMPONENT_BYTES: usize = 16 * 1024 * 1024;
+
+#[inline]
+const fn non_ref_file_type_to_ty(ty: &Type) -> Option<Ty> {
+    match ty {
+        Type::Void => Some(Ty::Static(StaticTy::Void)),
+        Type::Bool => Some(Ty::Static(StaticTy::U1)),
+        Type::I8 => Some(Ty::Static(StaticTy::I8)),
+        Type::U8 => Some(Ty::Static(StaticTy::U8)),
+        Type::I16 => Some(Ty::Static(StaticTy::I16)),
+        Type::U16 => Some(Ty::Static(StaticTy::U16)),
+        Type::I32 => Some(Ty::Static(StaticTy::I32)),
+        Type::U32 => Some(Ty::Static(StaticTy::U32)),
+        Type::I64 => Some(Ty::Static(StaticTy::I64)),
+        Type::U64 => Some(Ty::Static(StaticTy::U64)),
+        Type::F32 => Some(Ty::Static(StaticTy::F32)),
+        Type::F64 => Some(Ty::Static(StaticTy::F64)),
+        Type::Tagged => Some(Ty::Any),
+        Type::Reference(_) => None,
+    }
+}
+
+/// Decode non-UTF-8 lossless MUTF-8 (`0xC0 0x80` NULs or 6-byte CESU-8 surrogate
+/// pairs) into UTF-8 so read-only byte lookups match
+/// [`erek_ir::SymbolTable::try_intern_raw_mutf8`] (`#72`, `#146`).
+fn decode_non_utf8_mutf8(raw: &[u8]) -> Option<String> {
+    let mut units = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let b0 = raw[i];
+        if b0 == 0 {
+            return None;
+        } else if b0 < 0x80 {
+            units.push(u16::from(b0));
+            i += 1;
+        } else if b0 == 0xC0 && i + 1 < raw.len() && raw[i + 1] == 0x80 {
+            units.push(0);
+            i += 2;
+        } else if (0xC2..0xE0).contains(&b0) && i + 1 < raw.len() && (raw[i + 1] & 0xC0) == 0x80 {
+            let u = (u16::from(b0 & 0x1F) << 6) | u16::from(raw[i + 1] & 0x3F);
+            units.push(u);
+            i += 2;
+        } else if (0xE0..0xF0).contains(&b0)
+            && i + 2 < raw.len()
+            && (raw[i + 1] & 0xC0) == 0x80
+            && (raw[i + 2] & 0xC0) == 0x80
+        {
+            let b1 = raw[i + 1];
+            if b0 == 0xE0 && b1 < 0xA0 {
+                return None;
+            }
+            let u = (u16::from(b0 & 0x0F) << 12)
+                | (u16::from(b1 & 0x3F) << 6)
+                | u16::from(raw[i + 2] & 0x3F);
+            units.push(u);
+            i += 3;
+        } else if (0xF0..=0xF4).contains(&b0)
+            && i + 3 < raw.len()
+            && let Ok(s) = std::str::from_utf8(&raw[i..i + 4])
+            && let Some(ch) = s.chars().next()
+        {
+            let mut pair = [0u16; 2];
+            units.extend_from_slice(ch.encode_utf16(&mut pair));
+            i += 4;
+        } else {
+            return None;
+        }
+    }
+    String::from_utf16(&units).ok()
+}
+
 /// Pass-1 class registry tracking interned descriptor bytes for `O(1)` array
-/// component resolution.
+/// and union component resolution.
 struct Pass1Classes {
     sym_to_class: HashMap<Sym, ClassId>,
     primitive_pseudo_classes: HashMap<Type, ClassId>,
+    prim_reflect_tys: HashMap<ClassId, Ty>,
     desc_bytes: Vec<Vec<u8>>,
+    synth_component_bytes: usize,
 }
 
 impl Pass1Classes {
@@ -262,7 +345,9 @@ impl Pass1Classes {
         Self {
             sym_to_class: HashMap::with_capacity(cap),
             primitive_pseudo_classes: HashMap::new(),
+            prim_reflect_tys: HashMap::new(),
             desc_bytes: Vec::with_capacity(cap),
+            synth_component_bytes: 0,
         }
     }
 
@@ -277,10 +362,41 @@ impl Pass1Classes {
     fn intern_bytes_sym(lf: &mut Lifter<'_>, bytes: &[u8]) -> Sym {
         match std::str::from_utf8(bytes) {
             Ok(s) => lf.sym(s),
-            Err(_) => {
-                let lossy = String::from_utf8_lossy(bytes);
-                lf.module.sym.intern_lossy_raw(&lossy, bytes)
-            }
+            Err(_) => lf.module.sym.intern_raw_mutf8(bytes),
+        }
+    }
+
+    fn try_intern_bytes_sym(lf: &mut Lifter<'_>, bytes: &[u8]) -> Option<Sym> {
+        match std::str::from_utf8(bytes) {
+            Ok(s) => lf.module.sym.try_intern(s).ok(),
+            Err(_) => lf.module.sym.try_intern_raw_mutf8(bytes).ok(),
+        }
+    }
+
+    fn lookup_existing_bytes(&self, lf: &Lifter<'_>, bytes: &[u8]) -> Option<ClassId> {
+        match std::str::from_utf8(bytes) {
+            Ok(s) => lf
+                .module
+                .sym
+                .get(s)
+                .and_then(|sym| self.sym_to_class.get(&sym).copied())
+                .or_else(|| {
+                    bytes
+                        .contains(&0)
+                        .then(|| lf.module.sym.get_raw_mutf8(bytes))
+                        .flatten()
+                        .and_then(|sym| self.sym_to_class.get(&sym).copied())
+                }),
+            Err(_) => lf
+                .module
+                .sym
+                .get_raw_mutf8(bytes)
+                .and_then(|sym| self.sym_to_class.get(&sym).copied())
+                .or_else(|| {
+                    let decoded = decode_non_utf8_mutf8(bytes)?;
+                    let sym = lf.module.sym.get(&decoded)?;
+                    self.sym_to_class.get(&sym).copied()
+                }),
         }
     }
 
@@ -300,23 +416,60 @@ impl Pass1Classes {
         cid
     }
 
-    /// Iteratively peel leading `'['` array rank prefixes and register any
-    /// component array (`"[..."`) or object (`"L...;"`) descriptors as
-    /// `Modifiers::EXTERNAL` classes (stopping at primitive single-letter codes
-    /// so `"[I"` never invents a phantom `"I"` class).
-    fn ensure_array_components(&mut self, lf: &mut Lifter<'_>, bytes: &[u8]) {
-        let mut rest = bytes;
-        while let Some(stripped) = rest.strip_prefix(b"[") {
-            rest = stripped;
-            if rest.starts_with(b"[") {
-                let _ = self.ensure_bytes_stub(lf, rest);
-            } else {
-                if rest.starts_with(b"L") && rest.ends_with(b";") && rest.len() >= 3 {
-                    let _ = self.ensure_bytes_stub(lf, rest);
-                }
-                break;
+    /// Iteratively validate `root_bytes` via
+    /// [`collect_static_descriptor_component_spans`] (`O(|root_bytes|)`, zero
+    /// recursion) and register every leaf `L...;`, `[...`, and
+    /// direct-array-element `{U...}` / `L{U...};` component as a
+    /// `Modifiers::EXTERNAL` stub in deterministic encounter order (`N20`),
+    /// returning [`LiftError::DescriptorComponentBudgetExceeded`] if
+    /// `MAX_SYNTH_COMPONENT_BYTES` (`16 MiB`) or `u32` symbol/class table
+    /// capacity would be exceeded (`#146`).
+    fn ensure_descriptor_components(
+        &mut self,
+        lf: &mut Lifter<'_>,
+        root_bytes: &[u8],
+    ) -> Result<(), LiftError> {
+        let Some(spans) = collect_static_descriptor_component_spans(root_bytes) else {
+            return Ok(());
+        };
+        for (start, end) in spans {
+            let cur = &root_bytes[start..end];
+            if self.lookup_existing_bytes(lf, cur).is_some() {
+                continue;
             }
+            let next_bytes = self
+                .synth_component_bytes
+                .checked_add(cur.len())
+                .filter(|&n| n <= MAX_SYNTH_COMPONENT_BYTES)
+                .ok_or(LiftError::DescriptorComponentBudgetExceeded {
+                    limit_bytes: MAX_SYNTH_COMPONENT_BYTES,
+                })?;
+            let cid_raw = u32::try_from(lf.module.classes.len()).map_err(|_| {
+                LiftError::DescriptorComponentBudgetExceeded {
+                    limit_bytes: MAX_SYNTH_COMPONENT_BYTES,
+                }
+            })?;
+            let sym = Self::try_intern_bytes_sym(lf, cur).ok_or(
+                LiftError::DescriptorComponentBudgetExceeded {
+                    limit_bytes: MAX_SYNTH_COMPONENT_BYTES,
+                },
+            )?;
+            self.synth_component_bytes = next_bytes;
+            let cid = ClassId::new(cid_raw);
+            let mut cls = ClassData::new(sym, sym);
+            cls.modifiers = Modifiers::EXTERNAL;
+            cls.source_lang = SourceLang::ArkTS;
+            cls.role = ClassRole::Normal;
+            lf.module.classes.push(cls);
+            let stored_bytes = lf
+                .module
+                .sym
+                .as_str(sym)
+                .map_or_else(|| cur.to_vec(), |s| s.as_bytes().to_vec());
+            self.sym_to_class.insert(sym, cid);
+            self.desc_bytes.push(stored_bytes);
         }
+        Ok(())
     }
 
     fn ensure_sid(&mut self, lf: &mut Lifter<'_>, sid: StringId) -> Result<ClassId, LiftError> {
@@ -342,9 +495,7 @@ impl Pass1Classes {
             id
         };
         lf.class_to_id.insert(sid, cid);
-        if bytes.starts_with(b"[") {
-            self.ensure_array_components(lf, &bytes);
-        }
+        self.ensure_descriptor_components(lf, &bytes)?;
         Ok(cid)
     }
 
@@ -384,6 +535,9 @@ impl Pass1Classes {
                     self.ensure_bytes_stub(lf, name.as_bytes())
                 };
                 self.primitive_pseudo_classes.entry(ty).or_insert(cid);
+                if let Some(reflect_ty) = non_ref_file_type_to_ty(&ty) {
+                    self.prim_reflect_tys.entry(cid).or_insert(reflect_ty);
+                }
                 lf.class_to_id.entry(descriptor).or_insert(cid);
                 Ok(cid)
             }
@@ -551,6 +705,69 @@ fn method_has_async_signal(file: &File, method: &Method, ignore_body: bool) -> b
     false
 }
 
+fn parse_closure_invoke_name(name_str: &str) -> Option<(Option<u8>, bool)> {
+    if name_str == "invokeN" {
+        return Some((None, true));
+    }
+    if name_str == "$_invoke" {
+        return Some((None, false));
+    }
+    if let Some(rest) = name_str.strip_prefix("invokeR")
+        && let Some(n) = parse_static_callable_arity_bytes(rest.as_bytes())
+    {
+        return Some((Some(n), true));
+    }
+    if let Some(rest) = name_str.strip_prefix("invoke")
+        && let Some(n) = parse_static_callable_arity_bytes(rest.as_bytes())
+    {
+        return Some((Some(n), false));
+    }
+    None
+}
+
+fn classify_static_callable_role(
+    name_str: &str,
+    is_static: bool,
+    owner_is_callable_carrier: bool,
+    explicit_arity: Option<usize>,
+) -> StaticCallableRole {
+    if name_str.starts_with("%%get-") && name_str.len() > 6 {
+        return StaticCallableRole::AccessorGetter;
+    }
+    if name_str.starts_with("%%set-") && name_str.len() > 6 {
+        return StaticCallableRole::AccessorSetter;
+    }
+    if name_str.starts_with("%%async-") && name_str.len() > 8 {
+        return StaticCallableRole::AsyncImpl;
+    }
+    if !is_static
+        && owner_is_callable_carrier
+        && let Some(arity) = explicit_arity
+        && let Some((fixed_arity, has_rest)) = parse_closure_invoke_name(name_str)
+    {
+        let arity_ok = match fixed_arity {
+            Some(n) => arity == usize::from(n) + usize::from(has_rest),
+            None => !has_rest || arity >= 1,
+        };
+        if arity_ok {
+            return StaticCallableRole::ClosureInvoke {
+                fixed_arity,
+                has_rest,
+            };
+        }
+    }
+    if name_str
+        .strip_prefix("lambda$invoke$")
+        .is_some_and(|r| !r.is_empty())
+        || name_str
+            .strip_prefix("lambda_invoke")
+            .is_some_and(|r| matches!(r.as_bytes().first(), Some(b'-' | b'$' | b'0'..=b'9')))
+    {
+        return StaticCallableRole::LambdaBody;
+    }
+    StaticCallableRole::Regular
+}
+
 fn classify_static_function_kind(
     file: &File,
     method: &Method,
@@ -687,41 +904,186 @@ fn verify_acyclic_class_hierarchy(classes: &[ClassData]) -> Result<Vec<u32>, Lif
     Ok(depth)
 }
 
-fn classify_array_descriptor(
+fn terminal_record_segment(bytes: &[u8]) -> &[u8] {
+    let inner = if bytes.len() >= 2 && bytes.first() == Some(&b'L') && bytes.last() == Some(&b';') {
+        &bytes[1..bytes.len() - 1]
+    } else {
+        bytes
+    };
+    match inner.iter().rposition(|&b| b == b'/') {
+        Some(pos) => &inner[pos + 1..],
+        None => inner,
+    }
+}
+
+#[inline]
+fn is_empty_external_stub_class(cls: &ClassData) -> bool {
+    cls.modifiers == Modifiers::EXTERNAL
+        && cls.fields.is_empty()
+        && cls.methods.is_empty()
+        && cls.annotations.is_empty()
+}
+
+fn classify_static_class_type<F>(
+    cid: ClassId,
+    cls: &ClassData,
     bytes: &[u8],
-    sym_to_class: &HashMap<Sym, ClassId>,
-    sym_table: &erek_ir::SymbolTable,
+    prim_reflect_tys: &HashMap<ClassId, Ty>,
+    all_desc_bytes: &[Vec<u8>],
+    resolve_component: F,
+) -> StaticClassType
+where
+    F: FnMut(&[u8]) -> Option<ClassId>,
+{
+    let is_empty_ext_stub = is_empty_external_stub_class(cls);
+    if is_empty_ext_stub
+        && let Some(reflect_ty) = prim_reflect_tys.get(&cid)
+        && !matches!(reflect_ty, Ty::Static(StaticTy::Reference(_)))
+    {
+        return StaticClassType::PrimitiveReflect(reflect_ty.clone());
+    }
+
+    let base =
+        classify_static_descriptor_bytes(bytes, Some(cid), is_empty_ext_stub, resolve_component);
+    if !base.is_default_regular()
+        || bytes.starts_with(b"[")
+        || bytes.starts_with(b"{")
+        || bytes.starts_with(b"L{")
+    {
+        return base;
+    }
+
+    let is_external = cls.modifiers.contains(Modifiers::EXTERNAL);
+    if !is_external
+        && !cls.modifiers.contains(Modifiers::ANNOTATION)
+        && cls.annotations.iter().any(|ann| {
+            all_desc_bytes
+                .get(ann.class.index())
+                .is_some_and(|ann_desc| {
+                    matches!(
+                        ann_desc.as_slice(),
+                        b"Larkruntime/annotation/InterfaceObjectLiteral;"
+                            | b"Lstd/annotations/InterfaceObjectLiteral;"
+                    )
+                })
+        })
+    {
+        return StaticClassType::Nominal(StaticNominalRole::InterfaceObjectLiteral);
+    }
+
+    let seg = terminal_record_segment(bytes);
+    if seg.starts_with(b"%%partial-") {
+        return StaticClassType::Nominal(StaticNominalRole::PartialWrapper);
+    }
+    if !is_external
+        && (seg.starts_with(b"%%lambda-")
+            || seg.windows(b"$Lambda$".len()).any(|w| w == b"$Lambda$"))
+    {
+        return StaticClassType::Nominal(StaticNominalRole::LambdaCarrier);
+    }
+
+    StaticClassType::Nominal(StaticNominalRole::Regular)
+}
+
+fn static_array_elem_from_class_type(
+    static_ty: &StaticClassType,
 ) -> (Option<StaticElemTy>, Option<ClassId>) {
-    let Some(comp) = bytes.strip_prefix(b"[") else {
+    let StaticClassType::FixedArray { elem } = static_ty else {
         return (None, None);
     };
-    let prim = match comp {
-        b"Z" => Some(StaticElemTy::U1),
-        b"B" => Some(StaticElemTy::I8),
-        b"H" => Some(StaticElemTy::U8),
-        b"S" => Some(StaticElemTy::I16),
-        b"C" => Some(StaticElemTy::U16),
-        b"I" => Some(StaticElemTy::I32),
-        b"U" => Some(StaticElemTy::U32),
-        b"J" => Some(StaticElemTy::I64),
-        b"Q" => Some(StaticElemTy::U64),
-        b"F" => Some(StaticElemTy::F32),
-        b"D" => Some(StaticElemTy::F64),
-        b"A" => Some(StaticElemTy::Ref),
-        _ if comp.starts_with(b"[") || (comp.starts_with(b"L") && comp.ends_with(b";")) => {
-            Some(StaticElemTy::Ref)
+    match elem {
+        Ty::Static(StaticTy::U1) => (Some(StaticElemTy::U1), None),
+        Ty::Static(StaticTy::I8) => (Some(StaticElemTy::I8), None),
+        Ty::Static(StaticTy::U8) => (Some(StaticElemTy::U8), None),
+        Ty::Static(StaticTy::I16) => (Some(StaticElemTy::I16), None),
+        Ty::Static(StaticTy::U16) => (Some(StaticElemTy::U16), None),
+        Ty::Static(StaticTy::I32) => (Some(StaticElemTy::I32), None),
+        Ty::Static(StaticTy::U32) => (Some(StaticElemTy::U32), None),
+        Ty::Static(StaticTy::I64) => (Some(StaticElemTy::I64), None),
+        Ty::Static(StaticTy::U64) => (Some(StaticElemTy::U64), None),
+        Ty::Static(StaticTy::F32) => (Some(StaticElemTy::F32), None),
+        Ty::Static(StaticTy::F64) => (Some(StaticElemTy::F64), None),
+        Ty::Any => (Some(StaticElemTy::Ref), None),
+        Ty::Static(StaticTy::Reference(elem_cid)) => (Some(StaticElemTy::Ref), Some(*elem_cid)),
+        _ => (None, None),
+    }
+}
+
+/// Precompute `is_callable_carrier_or_iface[ci]` iteratively in `O(C + E)` time
+/// across `super_class` and `interfaces` (`true` iff `ci` or any transitive
+/// supertype has `LambdaCarrier`, `LambdaBase`, or `FunctionalInterface`).
+fn compute_callable_carrier_classes(classes: &[ClassData]) -> Vec<bool> {
+    let n = classes.len();
+    // 0 = unvisited, 1 = visiting, 2 = false, 3 = true
+    let mut state = vec![0u8; n];
+    for (ci, cls) in classes.iter().enumerate() {
+        if matches!(
+            cls.static_type,
+            StaticClassType::Nominal(
+                StaticNominalRole::LambdaCarrier
+                    | StaticNominalRole::LambdaBase { .. }
+                    | StaticNominalRole::FunctionalInterface { .. }
+            )
+        ) {
+            state[ci] = 3;
         }
-        _ => None,
-    };
-    let elem_cid = if comp.starts_with(b"[") || (comp.starts_with(b"L") && comp.ends_with(b";")) {
-        std::str::from_utf8(comp)
-            .ok()
-            .and_then(|s| sym_table.get(s))
-            .and_then(|sym| sym_to_class.get(&sym).copied())
-    } else {
-        None
-    };
-    (prim, elem_cid)
+    }
+
+    let mut dfs: Vec<(usize, usize)> = Vec::new();
+    for start in 0..n {
+        if state[start] != 0 {
+            continue;
+        }
+        state[start] = 1;
+        dfs.push((start, 0));
+        while let Some((ci_ref, edge_pos)) = dfs.last_mut() {
+            let cur = *ci_ref;
+            if state[cur] == 3 {
+                dfs.pop();
+                if let Some(&(caller, _)) = dfs.last() {
+                    state[caller] = 3;
+                }
+                continue;
+            }
+            let cls = &classes[cur];
+            let next_parent = if *edge_pos == 0 {
+                *edge_pos = 1;
+                if let Some(sup) = cls.super_class {
+                    Some(sup)
+                } else {
+                    continue;
+                }
+            } else {
+                let iface_idx = *edge_pos - 1;
+                if let Some(&iface) = cls.interfaces.get(iface_idx) {
+                    *edge_pos += 1;
+                    Some(iface)
+                } else {
+                    None
+                }
+            };
+            if let Some(parent_cid) = next_parent {
+                let p_idx = parent_cid.index();
+                if p_idx < n {
+                    match state[p_idx] {
+                        3 => {
+                            state[cur] = 3;
+                        }
+                        0 => {
+                            state[p_idx] = 1;
+                            dfs.push((p_idx, 0));
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                state[cur] = 2;
+                dfs.pop();
+            }
+        }
+    }
+
+    state.into_iter().map(|s| s == 3).collect()
 }
 
 pub(crate) fn lift_static_report_impl(
@@ -827,12 +1189,12 @@ fn lift_static_core<'f>(
         }
     }
 
-    // ── Pass 1b: Deterministically discover all external/array/primitive stub classes
-    //    and forensic `ExternalField` / `ExternalMethod` entities ──────────────
+    // ── Pass 1b: Deterministically discover all external/array/union/primitive stub
+    //    classes and forensic `ExternalField` / `ExternalMethod` entities ──────
     for ci in 0..total_file_classes {
-        if p1.desc_bytes[ci].starts_with(b"[") {
+        if is_composite_static_descriptor_prefix(&p1.desc_bytes[ci]) {
             let b = p1.desc_bytes[ci].clone();
-            p1.ensure_array_components(&mut lf, &b);
+            p1.ensure_descriptor_components(&mut lf, &b)?;
         }
     }
 
@@ -1131,6 +1493,7 @@ fn lift_static_core<'f>(
             modifiers: cls_modifiers,
             source_lang: metadata::source_lang(class.source_lang),
             role,
+            static_type: StaticClassType::default(),
             super_class,
             interfaces,
             fields,
@@ -1184,15 +1547,125 @@ fn lift_static_core<'f>(
         );
     }
 
-    // Precompute `O(1)` array component metadata across all `ClassId`s.
+    // Attach forensic `StaticEntityRef::ExternalMethod` `FuncId`s onto their owning
+    // `ClassData::methods` in deterministic encounter order before evaluating
+    // `is_empty_external_stub_class` so class type classification sees the exact
+    // final `ClassData` shape (#146).
+    for &key in &pending_forensic_methods {
+        let owner_cid = lf.class_to_id[&key.0];
+        let fid = forensic_methods[&key];
+        lf.module.classes[owner_cid.index()].methods.push(fid);
+    }
+
+    // Precompute `O(1)` array component metadata and populate `ClassData::static_type`
+    // across all `ClassId`s (`0..num_classes`, both file-defined classes and stubs).
     let num_classes = lf.module.classes.len();
+    debug_assert_eq!(p1.desc_bytes.len(), num_classes);
+    let mut desc_bytes_to_class: HashMap<&[u8], ClassId> = HashMap::with_capacity(num_classes);
+    let mut is_prim_reflect_class = vec![false; num_classes];
+    for (ci, b) in p1.desc_bytes.iter().enumerate() {
+        let cid = ClassId::new(ci as u32);
+        desc_bytes_to_class.entry(b.as_slice()).or_insert(cid);
+        if is_empty_external_stub_class(&lf.module.classes[ci]) {
+            let explicit_prim = p1
+                .prim_reflect_tys
+                .get(&cid)
+                .is_some_and(|t| !matches!(t, Ty::Static(StaticTy::Reference(_))));
+            let desc_prim = matches!(
+                classify_static_descriptor_bytes(b, Some(cid), true, |_| None),
+                StaticClassType::PrimitiveReflect(_)
+            );
+            is_prim_reflect_class[ci] = explicit_prim || desc_prim;
+        }
+    }
+
+    let mut from_composite_desc = vec![false; num_classes];
+    let mut degraded_composite = vec![false; num_classes];
+    let mut has_any_degraded_or_reflect = false;
+    for (ci, bytes) in p1.desc_bytes.iter().enumerate() {
+        let cid = ClassId::new(ci as u32);
+        let is_comp = is_composite_static_descriptor_prefix(bytes);
+        from_composite_desc[ci] = is_comp;
+        let static_ty = classify_static_class_type(
+            cid,
+            &lf.module.classes[ci],
+            bytes,
+            &p1.prim_reflect_tys,
+            &p1.desc_bytes,
+            |slice| {
+                desc_bytes_to_class
+                    .get(slice)
+                    .copied()
+                    .or_else(|| p1.lookup_existing_bytes(&lf, slice))
+                    .filter(|c| {
+                        !is_prim_reflect_class
+                            .get(c.index())
+                            .copied()
+                            .unwrap_or(false)
+                    })
+            },
+        );
+        if matches!(static_ty, StaticClassType::PrimitiveReflect(_))
+            || (is_comp && static_ty.is_default_regular())
+        {
+            degraded_composite[ci] = true;
+            has_any_degraded_or_reflect = true;
+        }
+        lf.module.classes[ci].static_type = static_ty;
+    }
+    drop(is_prim_reflect_class);
+    drop(desc_bytes_to_class);
+
+    // Propagate degradation upward across composite (`[` / `{U` / `L{U`) descriptors:
+    // if an outer array or union resolved a component `ClassId` whose own composite
+    // descriptor degraded to `Nominal(Regular)` (or `PrimitiveReflect`), degrade the
+    // outer composite descriptor to `Nominal(Regular)` as well (`O(C + E)`, zero
+    // recursion), matching `StaticTypeIndex::build` (#146).
+    if has_any_degraded_or_reflect
+        && from_composite_desc
+            .iter()
+            .enumerate()
+            .any(|(ci, &fc)| fc && !degraded_composite[ci])
+    {
+        let mut rev_deps: Vec<Vec<usize>> = vec![Vec::new(); num_classes];
+        for (ci, &fc) in from_composite_desc.iter().enumerate() {
+            if fc && !degraded_composite[ci] {
+                lf.module.classes[ci]
+                    .static_type
+                    .for_each_class_id(|dep_cid| {
+                        if let Some(parents) = rev_deps.get_mut(dep_cid.index()) {
+                            parents.push(ci);
+                        }
+                    });
+            }
+        }
+        let mut worklist: Vec<usize> = degraded_composite
+            .iter()
+            .enumerate()
+            .filter_map(|(ci, &deg)| deg.then_some(ci))
+            .collect();
+        while let Some(bad) = worklist.pop() {
+            for &parent in &rev_deps[bad] {
+                if !degraded_composite[parent] {
+                    degraded_composite[parent] = true;
+                    lf.module.classes[parent].static_type =
+                        StaticClassType::Nominal(StaticNominalRole::Regular);
+                    worklist.push(parent);
+                }
+            }
+        }
+    }
+    drop(from_composite_desc);
+    drop(degraded_composite);
+
     let mut array_prim_elem_ty = Vec::with_capacity(num_classes);
     let mut array_elem_class = Vec::with_capacity(num_classes);
-    for bytes in &p1.desc_bytes {
-        let (prim, elem_cid) = classify_array_descriptor(bytes, &p1.sym_to_class, &lf.module.sym);
+    for cls in &lf.module.classes {
+        let (prim, elem_cid) = static_array_elem_from_class_type(&cls.static_type);
         array_prim_elem_ty.push(prim);
         array_elem_class.push(elem_cid);
     }
+    let is_callable_carrier_or_iface = compute_callable_carrier_classes(&lf.module.classes);
 
     let lookup_known_class = |desc: &str| -> Option<ClassId> {
         lf.module
@@ -1250,6 +1723,12 @@ fn lift_static_core<'f>(
             } else {
                 FuncRole::Normal
             };
+            fd.static_role = classify_static_callable_role(
+                name_str,
+                is_static,
+                is_callable_carrier_or_iface[class_id.index()],
+                Some(method.arg_types.len()),
+            );
             let ret_ty = match &method.return_type {
                 Some(Type::Reference(sid)) => Ty::Static(StaticTy::Reference(lf.class_to_id[sid])),
                 Some(other) => metadata::ty_of(&mut lf, other),
@@ -1285,12 +1764,10 @@ fn lift_static_core<'f>(
         }
     }
 
-    // Append forensic `StaticEntityRef::ExternalMethod` stubs (`total_file_methods..total_funcs`)
-    // and register each stub's `FuncId` on its owning `ClassData::methods`.
+    // Append forensic `StaticEntityRef::ExternalMethod` stubs (`total_file_methods..total_funcs`).
     for key in pending_forensic_methods {
         let (cls_sid, name_sid, _off) = key;
         let owner_cid = lf.class_to_id[&cls_sid];
-        let fid = forensic_methods[&key];
         let name_sym = lf.sym_of_file_sid(name_sid).expect("pre-interned");
         let is_static = !forensic_non_static.contains(&key);
         let is_ctor = forensic_is_ctor.contains(&key);
@@ -1303,14 +1780,20 @@ fn lift_static_core<'f>(
         } else {
             FunctionKind::Function
         };
-        let fd = FunctionData::with_dialect_and_modifiers(
+        let mut fd = FunctionData::with_dialect_and_modifiers(
             owner_cid,
             name_sym,
             kind,
             Dialect::StaticArkTS,
             mods,
         );
-        lf.module.classes[owner_cid.index()].methods.push(fid);
+        let forensic_name_str = file.strings.resolve(name_sid).unwrap_or("");
+        fd.static_role = classify_static_callable_role(
+            forensic_name_str,
+            is_static,
+            is_callable_carrier_or_iface[owner_cid.index()],
+            None,
+        );
         method_infos.push(StaticMethodInfo {
             owner_class: owner_cid,
             name: name_sym,

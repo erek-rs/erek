@@ -26,10 +26,13 @@
 //! `BTreeMap`s. Two builds over the same module are bit-exact equal.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 
-use erek_ir::{CallKind, ConstView, FuncId, InstId, Module, Op, ValueDef, ValueId};
+use erek_ir::ty::ArrayVariance;
+use erek_ir::{CallKind, ClassId, ConstView, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId};
 
 use crate::dataflow::alias::Rung1AliasOracle;
+use crate::dataflow::heap::CanonicalEtsNullSite;
 use crate::dataflow::ifds::CallGraphOracle;
 use crate::execution::{CancelToken, ExecutionError, check_cancel};
 use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
@@ -39,8 +42,16 @@ pub mod closed_dispatch;
 pub mod reactive;
 
 pub(crate) use class_hierarchy::{
-    ClassHierarchyIndex, canonical_static_field_decl_and_key, canonical_static_field_key,
-    canonicalize_static_class_id, is_clean_external_static_super_ctor_call, resolve_field_sym,
+    ClassHierarchyIndex, SharedStaticTypeTables, canonical_static_field_decl_and_key_with,
+    canonical_static_field_key_with, canonicalize_class_id_in, compute_module_static_digest,
+    is_clean_external_static_super_ctor_call, is_static_arkts_getter, is_static_arkts_setter,
+    resolve_ets_null_value_class, resolve_field_sym, resolve_static_named_method_on_class_indexed,
+    resolve_static_virtual_method_on_class_indexed,
+};
+#[cfg(test)]
+pub(crate) use class_hierarchy::{
+    MAX_CACHED_EXPANDED_UNION_ARMS, peak_pers_bitset_arena_nodes, peak_pers_bitset_memo_entries,
+    peak_pers_min_key_arena_nodes, peak_pers_min_key_memo_entries, reset_pers_bitset_arena_stats,
 };
 pub use class_hierarchy::{
     is_static_subtype_of, resolve_static_named_method_on_class,
@@ -126,17 +137,182 @@ impl ResolutionHistogram {
     }
 }
 
+/// Pre-indexed [`SharedStaticTypeTables`] bound to the originating [`Module`]
+/// snapshot (`u128` structural digest check, `#146`).
+#[derive(Clone, Debug)]
+pub(crate) struct BoundStaticTypeTables {
+    pub(crate) tables: Arc<SharedStaticTypeTables>,
+    classes_ptr: usize,
+    classes_len: usize,
+    insts_ptr: usize,
+    insts_len: usize,
+    sym_len: usize,
+    module_digest: u128,
+}
+
+impl BoundStaticTypeTables {
+    #[must_use]
+    pub(crate) fn new(module: &Module, tables: Arc<SharedStaticTypeTables>) -> Self {
+        let module_digest = tables.module_digest;
+        Self {
+            tables,
+            classes_ptr: if module.classes.is_empty() {
+                0
+            } else {
+                module.classes.as_ptr() as usize
+            },
+            classes_len: module.classes.len(),
+            insts_ptr: if module.insts.is_empty() {
+                0
+            } else {
+                module.insts.as_ptr() as usize
+            },
+            insts_len: module.insts.len(),
+            sym_len: module.sym.len(),
+            module_digest,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn ptr_len_matches(&self, module: &Module) -> bool {
+        let classes_ptr = if module.classes.is_empty() {
+            0
+        } else {
+            module.classes.as_ptr() as usize
+        };
+        let insts_ptr = if module.insts.is_empty() {
+            0
+        } else {
+            module.insts.as_ptr() as usize
+        };
+        classes_ptr == self.classes_ptr
+            && module.classes.len() == self.classes_len
+            && insts_ptr == self.insts_ptr
+            && module.insts.len() == self.insts_len
+            && module.sym.len() == self.sym_len
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn matches_with_digest(&self, module: &Module, digest: u128) -> bool {
+        self.ptr_len_matches(module) && digest == self.module_digest
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn matches(&self, module: &Module) -> bool {
+        self.ptr_len_matches(module) && compute_module_static_digest(module) == self.module_digest
+    }
+}
+
+/// Borrow-checked static subtyping and virtual/named method dispatch view
+/// bound to an immutable `&'a Module` snapshot (`#146`).
+///
+/// Constructed once per pass via [`CallGraph::static_dispatch_for`], which
+/// validates `CallGraph`'s cached static type tables against `module`'s full
+/// `u128` structural digest once (transparently rebuilding fresh tables when
+/// `CallGraph` is unbound or `module` was mutated in place since
+/// [`CallGraph::build`]). Because `StaticDispatchView<'a>` holds an active
+/// shared borrow `&'a Module` and [`Module`] has zero interior mutability,
+/// `module` cannot mutate during `'a`, so every query on this view runs
+/// directly against pre-indexed tables with zero per-query digest checks.
+#[derive(Clone, Debug)]
+pub struct StaticDispatchView<'a> {
+    module: &'a Module,
+    tables: Arc<SharedStaticTypeTables>,
+}
+
+impl<'a> StaticDispatchView<'a> {
+    /// Check whether `sub` is equal to or a static subtype of `sup` under
+    /// covariant reference-array assignability (`#146`).
+    #[inline]
+    #[must_use]
+    pub fn is_static_subtype_of(&self, sub: ClassId, sup: ClassId) -> bool {
+        self.tables
+            .static_types
+            .is_class_subtype(sub, sup, ArrayVariance::Covariant)
+    }
+
+    /// Resolve the concrete virtual or default-interface method dispatched
+    /// when invoking `callee` on an instance of `receiver_class` (`#146`).
+    #[inline]
+    #[must_use]
+    pub fn resolve_virtual_method(
+        &self,
+        receiver_class: ClassId,
+        callee: FuncId,
+    ) -> Option<FuncId> {
+        resolve_static_virtual_method_on_class_indexed(
+            self.module,
+            receiver_class,
+            callee,
+            &self.tables.canonical_static_record,
+            &self.tables.static_types,
+        )
+    }
+
+    /// Resolve the concrete instance or default-interface method matching
+    /// `method_name` and optional `explicit_arity` on `receiver_class` (`#146`).
+    #[inline]
+    #[must_use]
+    pub fn resolve_named_method(
+        &self,
+        receiver_class: ClassId,
+        method_name: Sym,
+        explicit_arity: Option<usize>,
+    ) -> Option<FuncId> {
+        resolve_static_named_method_on_class_indexed(
+            self.module,
+            receiver_class,
+            method_name,
+            explicit_arity,
+            &self.tables.canonical_static_record,
+            &self.tables.static_types,
+        )
+    }
+
+    /// Return the module-bound canonical [`Op::EtsNullValue`] singleton site
+    /// (the lowest-index [`Op::EtsNullValue`] instruction in `module.insts`,
+    /// `#146`).
+    #[inline]
+    #[must_use]
+    pub fn canonical_ets_null_site(&self) -> CanonicalEtsNullSite {
+        self.tables.canonical_ets_null_site
+    }
+}
+
 /// The call graph of a module: an immutable, deterministic snapshot.
 ///
 /// Consumed by the IFDS solver through [`CallGraphOracle`] only so batch and
 /// on-the-fly call-graph construction remain swappable.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct CallGraph {
     /// Call instruction → edge.
     sites: BTreeMap<InstId, CallEdge>,
     /// Callee → call sites that target it (sorted by [`InstId`]).
     callers: BTreeMap<FuncId, Vec<InstId>>,
+    /// Pre-indexed static type & canonical class tables bound to the originating
+    /// [`Module`] snapshot (`None` on unbound graphs; `#146`).
+    bound_static_tables: Option<BoundStaticTypeTables>,
 }
+
+impl std::fmt::Debug for CallGraph {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallGraph")
+            .field("sites", &self.sites)
+            .field("callers", &self.callers)
+            .finish()
+    }
+}
+
+impl PartialEq for CallGraph {
+    fn eq(&self, other: &Self) -> bool {
+        self.sites == other.sites && self.callers == other.callers
+    }
+}
+
+impl Eq for CallGraph {}
 
 /// The result of tracing one callee value: the function bodies found and
 /// whether the trace was complete (no dead ends).
@@ -147,6 +323,12 @@ struct Resolution {
 }
 
 impl CallGraph {
+    /// Construct an empty, unbound call graph (`0` edges, no cached module tables).
+    #[must_use]
+    pub fn empty() -> CallGraph {
+        Self::from_edges(BTreeMap::new())
+    }
+
     /// Build the graph: every [`Op::Call`] in the module, resolved by
     /// backward callee-value tracing, in deterministic order.
     ///
@@ -178,7 +360,14 @@ impl CallGraph {
         reactive: &ReactiveModelIndex,
     ) -> CallGraph {
         let hierarchy = ClassHierarchyIndex::build_with_reactive(module, links, reactive);
-        let mut graph = CallGraph::default();
+        let mut graph = CallGraph {
+            sites: BTreeMap::new(),
+            callers: BTreeMap::new(),
+            bound_static_tables: Some(BoundStaticTypeTables::new(
+                module,
+                Arc::clone(hierarchy.shared_static_tables()),
+            )),
+        };
         for (fi, f) in module.functions.iter().enumerate() {
             let caller = FuncId::new(fi as u32);
             for &b in &f.blocks {
@@ -283,11 +472,20 @@ impl CallGraph {
         graph
     }
 
+    /// Assemble an unbound graph from a site table (`bound_static_tables: None`).
+    #[must_use]
+    pub(crate) fn from_edges(sites: BTreeMap<InstId, CallEdge>) -> CallGraph {
+        Self::from_edges_with_bound_tables(sites, None)
+    }
+
     /// Assemble a graph from a complete site table (the rung-2 PTA's
     /// co-evolution output, `crate::dataflow::pta`): the callers index is
     /// rebuilt from the edges, sorted and deduplicated — the same
     /// deterministic contract as [`CallGraph::build`].
-    pub(crate) fn from_edges(sites: BTreeMap<InstId, CallEdge>) -> CallGraph {
+    pub(crate) fn from_edges_with_bound_tables(
+        sites: BTreeMap<InstId, CallEdge>,
+        bound_static_tables: Option<BoundStaticTypeTables>,
+    ) -> CallGraph {
         let mut callers: BTreeMap<FuncId, Vec<InstId>> = BTreeMap::new();
         for (iid, edge) in &sites {
             if let CallTargets::Resolved(targets) = &edge.targets {
@@ -300,7 +498,135 @@ impl CallGraph {
             v.sort();
             v.dedup();
         }
-        CallGraph { sites, callers }
+        CallGraph {
+            sites,
+            callers,
+            bound_static_tables,
+        }
+    }
+
+    /// Borrow `self`'s bound [`SharedStaticTypeTables`] iff `self` was built for
+    /// the exact `module` snapshot (`O(|Module|)` structural digest validation
+    /// with an `O(1)` pointer/length fast-reject on distinct modules, never
+    /// mutating or caching onto unbound graphs; `#146`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn bound_static_tables_for(
+        &self,
+        module: &Module,
+    ) -> Option<&Arc<SharedStaticTypeTables>> {
+        let bound = self.bound_static_tables.as_ref()?;
+        bound.matches(module).then_some(&bound.tables)
+    }
+
+    /// Ensure `self` carries [`BoundStaticTypeTables`] matching `module`
+    /// (`O(|Module|)` structural digest validation or table build) and return
+    /// the bound [`SharedStaticTypeTables`] directly without re-hashing (`#146`).
+    pub(crate) fn ensure_bound_to(&mut self, module: &Module) -> Arc<SharedStaticTypeTables> {
+        let digest = compute_module_static_digest(module);
+        if let Some(bound) = self.bound_static_tables.as_ref()
+            && bound.matches_with_digest(module, digest)
+        {
+            return Arc::clone(&bound.tables);
+        }
+        let tables = SharedStaticTypeTables::build_with_digest(module, digest);
+        self.bound_static_tables = Some(BoundStaticTypeTables::new(module, Arc::clone(&tables)));
+        tables
+    }
+
+    /// Return the [`SharedStaticTypeTables`] for `module`, cloning the bound
+    /// `Arc` after `O(|Module|)` structural digest validation when `self`
+    /// matches `module` and otherwise building a fresh snapshot using the
+    /// already-computed digest without caching onto `self` (`#146`).
+    #[must_use]
+    pub(crate) fn shared_static_tables(&self, module: &Module) -> Arc<SharedStaticTypeTables> {
+        let Some(bound) = self.bound_static_tables.as_ref() else {
+            return SharedStaticTypeTables::build(module);
+        };
+        if !bound.ptr_len_matches(module) {
+            return SharedStaticTypeTables::build(module);
+        }
+        let digest = compute_module_static_digest(module);
+        if bound.matches_with_digest(module, digest) {
+            Arc::clone(&bound.tables)
+        } else {
+            SharedStaticTypeTables::build_with_digest(module, digest)
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn static_types(&self, module: &Module) -> Arc<erek_ir::ty::StaticTypeIndex> {
+        Arc::clone(&self.shared_static_tables(module).static_types)
+    }
+
+    /// Bind a borrow-checked [`StaticDispatchView`] for `module`, validating
+    /// `self`'s cached static type tables against `module`'s `u128` structural
+    /// digest once (or building fresh tables transparently if `self` is unbound
+    /// or `module` was mutated since [`Self::build`]; `#146`).
+    ///
+    /// Multi-query loops should bind `let view = cg.static_dispatch_for(module);`
+    /// once per pass so `O(|Module|)` digest validation runs once rather than
+    /// once per query.
+    #[must_use]
+    pub fn static_dispatch_for<'a>(&'a self, module: &'a Module) -> StaticDispatchView<'a> {
+        StaticDispatchView {
+            module,
+            tables: self.shared_static_tables(module),
+        }
+    }
+
+    /// Check whether `sub` is equal to or a static subtype of `sup` under
+    /// covariant reference-array assignability (`#146`).
+    ///
+    /// Validates `self`'s cached tables against `module`'s structural digest
+    /// (`O(|Module|)`); multi-query loops should bind
+    /// `let view = cg.static_dispatch_for(module);` once per pass instead of
+    /// calling this one-shot convenience wrapper repeatedly.
+    #[must_use]
+    pub fn is_static_subtype_of(&self, module: &Module, sub: ClassId, sup: ClassId) -> bool {
+        self.static_dispatch_for(module)
+            .is_static_subtype_of(sub, sup)
+    }
+
+    /// Resolve the concrete virtual or default-interface method dispatched when
+    /// invoking `declared_callee` on an instance of `concrete_class` (`#146`).
+    ///
+    /// Validates `self`'s cached tables against `module`'s structural digest
+    /// (`O(|Module|)`); multi-query loops should bind
+    /// `let view = cg.static_dispatch_for(module);` once per pass instead of
+    /// calling this one-shot convenience wrapper repeatedly.
+    #[must_use]
+    pub fn resolve_static_virtual_method_on_class(
+        &self,
+        module: &Module,
+        concrete_class: ClassId,
+        declared_callee: FuncId,
+    ) -> Option<FuncId> {
+        self.static_dispatch_for(module)
+            .resolve_virtual_method(concrete_class, declared_callee)
+    }
+
+    /// Resolve the concrete instance or default-interface method matching
+    /// `method_name` and optional `explicit_arity` on `concrete_class` (`#146`).
+    ///
+    /// Validates `self`'s cached tables against `module`'s structural digest
+    /// (`O(|Module|)`); multi-query loops should bind
+    /// `let view = cg.static_dispatch_for(module);` once per pass instead of
+    /// calling this one-shot convenience wrapper repeatedly.
+    #[must_use]
+    pub fn resolve_static_named_method_on_class(
+        &self,
+        module: &Module,
+        concrete_class: ClassId,
+        method_name: Sym,
+        explicit_arity: Option<usize>,
+    ) -> Option<FuncId> {
+        self.static_dispatch_for(module).resolve_named_method(
+            concrete_class,
+            method_name,
+            explicit_arity,
+        )
     }
 
     /// Downgrade `resolution_complete` to `false` on any call edge matching
@@ -442,6 +768,11 @@ impl CallGraph {
         cancel: Option<&CancelToken>,
     ) -> Result<CallGraph, ExecutionError> {
         check_cancel(cancel)?;
+        let tables = if std::ptr::eq(engine.module(), module) {
+            Arc::clone(engine.shared_static_tables())
+        } else {
+            base.shared_static_tables(module)
+        };
         let open_funcs = compute_open_caller_funcs(module, base, cancel)?;
         let mut sites = base.sites.clone();
         for (iid, edge) in base.sites() {
@@ -489,32 +820,75 @@ impl CallGraph {
                     if answer.sites.is_empty() {
                         continue;
                     }
+                    let decl_owner_opt = module.func(*callee).map(|fd| {
+                        canonicalize_class_id_in(fd.class_id, &tables.canonical_static_record)
+                    });
                     let mut funcs = BTreeSet::new();
-                    let mut all_valid = true;
+                    let mut all_sites_internal = true;
                     for site in answer.sites.iter() {
-                        let Some(Op::NewObject { class: ocid }) = module.inst(site).map(|i| &i.op)
-                        else {
-                            all_valid = false;
-                            break;
+                        let Some(site_inst) = module.inst(site) else {
+                            all_sites_internal = false;
+                            continue;
                         };
-                        let Some(tfid) =
-                            resolve_static_virtual_method_on_class(module, *ocid, *callee)
-                        else {
-                            all_valid = false;
-                            break;
+                        let ocid = match &site_inst.op {
+                            Op::NewObject { class }
+                            | Op::NewArray {
+                                array_class: class, ..
+                            } => canonicalize_class_id_in(*class, &tables.canonical_static_record),
+                            Op::EtsNullValue => {
+                                let Some(null_cid) = resolve_ets_null_value_class(
+                                    module,
+                                    site_inst.result,
+                                    &tables.static_types,
+                                    &tables.canonical_static_record,
+                                    tables.null_type_class,
+                                ) else {
+                                    all_sites_internal = false;
+                                    continue;
+                                };
+                                if let Some(decl_owner) = decl_owner_opt
+                                    && !tables.static_types.is_class_subtype(
+                                        null_cid,
+                                        decl_owner,
+                                        ArrayVariance::Covariant,
+                                    )
+                                {
+                                    continue;
+                                }
+                                null_cid
+                            }
+                            _ => {
+                                all_sites_internal = false;
+                                continue;
+                            }
+                        };
+                        if module.class(ocid).is_none_or(|c| c.is_external()) {
+                            all_sites_internal = false;
+                            continue;
+                        }
+                        let Some(tfid) = resolve_static_virtual_method_on_class_indexed(
+                            module,
+                            ocid,
+                            *callee,
+                            &tables.canonical_static_record,
+                            &tables.static_types,
+                        ) else {
+                            all_sites_internal = false;
+                            continue;
                         };
                         if !module.func(tfid).is_some_and(|fd| !fd.is_bodyless()) {
-                            all_valid = false;
-                            break;
+                            all_sites_internal = false;
+                            continue;
                         }
                         funcs.insert(tfid);
                     }
-                    if !all_valid || funcs.is_empty() {
+                    if funcs.is_empty() {
                         continue;
                     }
                     let caller_closed = !answer.unbalanced
                         || !open_funcs.get(edge.caller.index()).copied().unwrap_or(true);
-                    let complete = answer.complete_for_resolution() && caller_closed;
+                    let complete =
+                        all_sites_internal && answer.complete_for_resolution() && caller_closed;
                     if edge.edge_kind != CallEdgeKind::UnknownCallees && !complete {
                         continue;
                     }
@@ -542,34 +916,63 @@ impl CallGraph {
                         continue;
                     }
                     let mut funcs = BTreeSet::new();
-                    let mut all_valid = true;
+                    let mut all_sites_internal = true;
                     for site in answer.sites.iter() {
-                        let Some(Op::NewObject { class: ocid }) = module.inst(site).map(|i| &i.op)
-                        else {
-                            all_valid = false;
-                            break;
+                        let Some(site_inst) = module.inst(site) else {
+                            all_sites_internal = false;
+                            continue;
                         };
-                        let Some(tfid) = resolve_static_named_method_on_class(
+                        let ocid = match &site_inst.op {
+                            Op::NewObject { class }
+                            | Op::NewArray {
+                                array_class: class, ..
+                            } => canonicalize_class_id_in(*class, &tables.canonical_static_record),
+                            Op::EtsNullValue => {
+                                let Some(null_cid) = resolve_ets_null_value_class(
+                                    module,
+                                    site_inst.result,
+                                    &tables.static_types,
+                                    &tables.canonical_static_record,
+                                    tables.null_type_class,
+                                ) else {
+                                    all_sites_internal = false;
+                                    continue;
+                                };
+                                null_cid
+                            }
+                            _ => {
+                                all_sites_internal = false;
+                                continue;
+                            }
+                        };
+                        if module.class(ocid).is_none_or(|c| c.is_external()) {
+                            all_sites_internal = false;
+                            continue;
+                        }
+                        let Some(tfid) = resolve_static_named_method_on_class_indexed(
                             module,
-                            *ocid,
+                            ocid,
                             *method,
                             Some(args.len()),
+                            &tables.canonical_static_record,
+                            &tables.static_types,
                         ) else {
-                            all_valid = false;
-                            break;
+                            all_sites_internal = false;
+                            continue;
                         };
                         if !module.func(tfid).is_some_and(|fd| !fd.is_bodyless()) {
-                            all_valid = false;
-                            break;
+                            all_sites_internal = false;
+                            continue;
                         }
                         funcs.insert(tfid);
                     }
-                    if !all_valid || funcs.is_empty() {
+                    if funcs.is_empty() {
                         continue;
                     }
                     let caller_closed = !answer.unbalanced
                         || !open_funcs.get(edge.caller.index()).copied().unwrap_or(true);
-                    let complete = answer.complete_for_resolution() && caller_closed;
+                    let complete =
+                        all_sites_internal && answer.complete_for_resolution() && caller_closed;
                     if edge.edge_kind != CallEdgeKind::UnknownCallees && !complete {
                         continue;
                     }
@@ -588,7 +991,10 @@ impl CallGraph {
             }
         }
         check_cancel(cancel)?;
-        Ok(Self::from_edges(sites))
+        Ok(Self::from_edges_with_bound_tables(
+            sites,
+            Some(BoundStaticTypeTables::new(module, tables)),
+        ))
     }
 
     /// Refine `base` using whole-module closed class, singleton, lexical-scope,
@@ -604,6 +1010,35 @@ impl CallGraph {
         links: &ModuleLinkTable,
         base: &CallGraph,
         closed: &ClosedDispatchIndex,
+    ) -> CallGraph {
+        let closed_bound = closed.bound_static_tables();
+        let base_bound = base.bound_static_tables.as_ref();
+        let tables = if closed_bound.ptr_len_matches(module)
+            || base_bound.is_some_and(|b| b.ptr_len_matches(module))
+        {
+            let digest = compute_module_static_digest(module);
+            if closed_bound.matches_with_digest(module, digest) {
+                Arc::clone(closed.shared_static_tables())
+            } else if let Some(b) = base_bound
+                && b.matches_with_digest(module, digest)
+            {
+                Arc::clone(&b.tables)
+            } else {
+                SharedStaticTypeTables::build_with_digest(module, digest)
+            }
+        } else {
+            SharedStaticTypeTables::build(module)
+        };
+        Self::refine_with_closed_dispatch_with_static_tables(module, links, base, closed, tables)
+    }
+
+    #[must_use]
+    pub(crate) fn refine_with_closed_dispatch_with_static_tables(
+        module: &Module,
+        links: &ModuleLinkTable,
+        base: &CallGraph,
+        closed: &ClosedDispatchIndex,
+        tables: Arc<SharedStaticTypeTables>,
     ) -> CallGraph {
         let _ = links;
         let mut sites: BTreeMap<InstId, CallEdge> = BTreeMap::new();
@@ -640,7 +1075,7 @@ impl CallGraph {
                 sites.insert(iid, base_edge.clone());
             }
         }
-        Self::from_edges(sites)
+        Self::from_edges_with_bound_tables(sites, Some(BoundStaticTypeTables::new(module, tables)))
     }
 }
 
@@ -668,7 +1103,9 @@ fn compute_open_caller_funcs(
                 | erek_ir::FunctionKind::Setter
                 | erek_ir::FunctionKind::Generator
                 | erek_ir::FunctionKind::AsyncGenerator
-        ) {
+        ) || is_static_arkts_getter(module, fd)
+            || is_static_arkts_setter(module, fd)
+        {
             open[fi] = true;
         }
     }

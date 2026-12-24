@@ -322,9 +322,7 @@ pub(super) fn is_pure_primitive_op(module: &Module, op: &Op) -> bool {
         | Op::EtsEquals { .. }
         | Op::EtsTypeOf { .. }
         | Op::EtsIsTrue { .. }
-        | Op::EtsNullValue
-        | Op::EtsIsNullValue { .. }
-        | Op::EtsNullCheck { .. } => true,
+        | Op::EtsIsNullValue { .. } => true,
         _ => false,
     }
 }
@@ -357,11 +355,12 @@ pub(super) fn is_static_scalar_val(module: &Module, val: ValueId) -> bool {
 pub(super) fn collect_static_class_cctors(
     module: &Module,
     start_class: erek_ir::ClassId,
+    canon_table: &[erek_ir::ClassId],
 ) -> Vec<FuncId> {
     let mut out = Vec::new();
-    let mut cur = Some(crate::callgraph::canonicalize_static_class_id(
-        module,
+    let mut cur = Some(crate::callgraph::canonicalize_class_id_in(
         start_class,
+        canon_table,
     ));
     let mut visited = HashSet::new();
     while let Some(cid) = cur {
@@ -381,7 +380,7 @@ pub(super) fn collect_static_class_cctors(
         }
         cur = cls
             .super_class
-            .map(|sup| crate::callgraph::canonicalize_static_class_id(module, sup));
+            .map(|sup| crate::callgraph::canonicalize_class_id_in(sup, canon_table));
     }
     out
 }
@@ -567,6 +566,7 @@ pub(super) fn compute_sliced_bfs(
     base: &CallGraph,
     reactive: &ReactiveModelIndex,
     env_stack_at: &[Arc<EnvState>],
+    static_tables: &Arc<crate::callgraph::SharedStaticTypeTables>,
     root_funcs: &[FuncId],
     root_keep: &BTreeSet<FuncId>,
     max_base_hop: u8,
@@ -787,7 +787,11 @@ pub(super) fn compute_sliced_bfs(
                         }
                     }
                     Op::LoadStaticField { class, .. } => {
-                        for cctor_fid in collect_static_class_cctors(module, *class) {
+                        for cctor_fid in collect_static_class_cctors(
+                            module,
+                            *class,
+                            &static_tables.canonical_static_record,
+                        ) {
                             enqueue_extra(
                                 cctor_fid,
                                 next_hop,
@@ -1048,6 +1052,7 @@ impl<'m> Pta<'m> {
         let Some(fd) = self.module.func(func) else {
             return;
         };
+        let prev_scan_func = self.active_scan_func.replace(func);
         let func_class_id = fd.class_id;
         let is_harness = is_harness_func(self.module, func, self.config.harness_func);
         // Base-activation parameters are opaque (unrecorded callers —
@@ -1417,6 +1422,27 @@ impl<'m> Pta<'m> {
                             self.add_edge(local(*src), local(r));
                         }
                     }
+                    Op::EtsNullValue => {
+                        if let Some(r) = inst.result {
+                            if let Some(canon_null_iid) = self
+                                .shared_static_tables()
+                                .canonical_ets_null_site
+                                .inst_id()
+                            {
+                                self.add_fact(
+                                    local(r),
+                                    Obj::Site {
+                                        site: canon_null_iid,
+                                        ctx: PackedCtx::NONE,
+                                        callable: PackedFunc::NONE,
+                                        keyed: true,
+                                    },
+                                );
+                            } else {
+                                self.add_fact(local(r), Obj::Unknown);
+                            }
+                        }
+                    }
                     Op::CheckCast { val, target, .. } => {
                         if let Some(r) = inst.result {
                             self.register(
@@ -1473,7 +1499,9 @@ impl<'m> Pta<'m> {
                         }
                     }
                     Op::EtsStoreByName { obj, field, val } => {
-                        if !is_static_scalar_val(self.module, *val) {
+                        if !is_static_scalar_val(self.module, *val)
+                            || self.shared_static_tables().any_static_setter_or_open_ext
+                        {
                             self.register(
                                 local(*obj),
                                 Handler::Store {
@@ -1485,27 +1513,36 @@ impl<'m> Pta<'m> {
                         }
                     }
                     Op::EtsLoadByName { obj, field } => {
-                        if let Some(r) = inst.result
-                            && !is_static_scalar_val(self.module, r)
-                        {
+                        if let Some(r) = inst.result {
                             let result = local(r);
-                            self.load_results.push(result);
-                            self.register(
-                                local(*obj),
-                                Handler::Load {
-                                    result,
-                                    read: Read::Named(*field),
-                                },
-                            );
+                            if !is_static_scalar_val(self.module, r) {
+                                self.load_results.push(result);
+                                self.register(
+                                    local(*obj),
+                                    Handler::Load {
+                                        result,
+                                        read: Read::Named(*field),
+                                    },
+                                );
+                            } else if self.shared_static_tables().any_static_getter_or_open_ext {
+                                self.register(
+                                    local(*obj),
+                                    Handler::Load {
+                                        result,
+                                        read: Read::Named(*field),
+                                    },
+                                );
+                            }
                         }
                     }
                     Op::StoreStaticField { class, field, val } => {
                         if !is_static_scalar_val(self.module, *val)
                             && let Some((desc_sym, fname_sym)) =
-                                crate::callgraph::canonical_static_field_key(
+                                crate::callgraph::canonical_static_field_key_with(
                                     self.module,
                                     *class,
                                     *field,
+                                    &self.shared_static_tables().canonical_static_record,
                                 )
                         {
                             self.add_edge(local(*val), Ptr::StaticField(desc_sym, fname_sym));
@@ -1516,16 +1553,20 @@ impl<'m> Pta<'m> {
                             && !is_static_scalar_val(self.module, r)
                         {
                             if let Some((decl_cid, (desc_sym, fname_sym))) =
-                                crate::callgraph::canonical_static_field_decl_and_key(
+                                crate::callgraph::canonical_static_field_decl_and_key_with(
                                     self.module,
                                     *class,
                                     *field,
+                                    &self.shared_static_tables().canonical_static_record,
                                 )
                             {
                                 if sliced {
-                                    for cctor_fid in
-                                        collect_static_class_cctors(self.module, *class)
-                                    {
+                                    let cctors = collect_static_class_cctors(
+                                        self.module,
+                                        *class,
+                                        &self.shared_static_tables().canonical_static_record,
+                                    );
+                                    for cctor_fid in cctors {
                                         self.activate_sliced(
                                             func,
                                             cctor_fid,
@@ -1601,13 +1642,12 @@ impl<'m> Pta<'m> {
                             self.module,
                             func,
                             target_callee,
-                            args_vec.len(),
+                            &args_vec,
+                            &self.shared_static_tables().static_types,
+                            &self.shared_static_tables().canonical_static_record,
                         ) {
-                            for &a in args_vec.iter().skip(1) {
-                                if !is_static_scalar_val(self.module, a) {
-                                    self.register_deferred(local(a), Handler::TaintEscape);
-                                }
-                            }
+                            // Clean `super(this, scalar...)` initializes base header slots without
+                            // escaping `this` or any heap object (`#67`, `#146`).
                         } else {
                             if self.call_unknown.insert((iid, ctx)) {
                                 self.stats.call_sites_partial += 1;
@@ -2540,5 +2580,6 @@ impl<'m> Pta<'m> {
                 }
             }
         }
+        self.active_scan_func = prev_scan_func;
     }
 }

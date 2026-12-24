@@ -46,9 +46,9 @@
 //! | :--- | :--- |
 //! | [`SymbolTable`] (`module.sym`) | Flat-arena (`Arc`-backed `text` + `offs` + sorted `cold` raw-MUTF-8 side table) string interner ([`Sym`]) with droppable `HashTable<u32>` deduplication index ([`SymbolTable::drop_index`]) and `< u32::MAX` bounds (`ADR-09`, `ADR-23`) |
 //! | [`ConstPool`] (`module.consts`) | Packed flat constant arena (`HashTable<u32>` deduplication index, [`ConstPool::drop_index`], zero per-entry composite `Vec` allocations, borrowed [`ConstView`] access) covering scalars, `Int64`/`UInt64`, `AccessorPlaceholder`, `ArrayLiteral`, `TypedArrayLiteral`, paired [`ObjectEntry`] `ObjectLiteral`, and `MethodRef`, paired with cycle-safe iterative `MethodRef` walkers and whole-pool memoized [`consts::ConstMethodIndex`] (`ADR-17`, `ADR-18`, `ADR-23`) |
-//! | `classes: Vec<`[`ClassData`]`>` | Classes, interfaces, enums, array descriptors, and synthetic carriers with [`ClassRole`] (`Normal`, `Global`, `ModuleRecord`, `Metadata`), [`SourceLang`] (`EcmaScript`, `TypeScript`, `ArkTS`), [`Modifiers`], `super_class`, `interfaces`, `fields` ([`FieldData`]), `methods`, `annotations`, optional `module_record`, and `scope_names` |
+//! | `classes: Vec<`[`ClassData`]`>` | Classes, interfaces, enums, array descriptors, and synthetic carriers with [`ClassRole`] (`Normal`, `Global`, `ModuleRecord`, `Metadata`), [`module::StaticClassType`] (`Nominal(`[`module::StaticNominalRole`]`)`, `FixedArray`, `Union`, `PrimitiveReflect`), [`SourceLang`] (`EcmaScript`, `TypeScript`, `ArkTS`), [`Modifiers`], `super_class`, `interfaces`, `fields` ([`FieldData`]), `methods`, `annotations`, optional `module_record`, and `scope_names` |
 //! | `module_records: Vec<`[`ModuleRecord`]`>` | Frontend-neutral module units ([`ModuleRecordKind`]: `Esm(`[`EsModule`]`)`, `Cjs { module_id }`, `Metro { module_id }`) with optional `owner_class: Option<ClassId>` and `entry_func: Option<FuncId>` (`ADR-26`) |
-//! | `functions: Vec<`[`FunctionData`]`>` | Functions with per-function [`Dialect`], frontend-populated [`FrameAbi`] (`slots`, `has_extra_argc`, `explicit`), [`FuncRole`] (`Normal`, `ModuleInit`, `ClassStaticInit`, `SyntheticHarness`), [`FunctionKind`], [`Signature`], `params`, `frame_init_consts`, `blocks`, `try_regions`, `annotations`, and [`DebugData`] |
+//! | `functions: Vec<`[`FunctionData`]`>` | Functions with per-function [`Dialect`], frontend-populated [`FrameAbi`] (`slots`, `has_extra_argc`, `explicit`), [`FuncRole`] (`Normal`, `ModuleInit`, `ClassStaticInit`, `SyntheticHarness`), [`module::StaticCallableRole`], [`FunctionKind`], [`Signature`], `params`, `frame_init_consts`, `blocks`, `try_regions`, `annotations`, and [`DebugData`] |
 //! | `blocks: Vec<`[`Block`]`>` | Basic blocks holding `preds: Vec<`[`Edge`]`>` ([`EdgeKind::Normal`], [`EdgeKind::Exceptional`]) and ordered `insts: Vec<InstId>` (leading [`Op::Phi`] prefix + body + trailing terminator) |
 //! | `insts: Vec<`[`Inst`]`>` | Instructions (`op: Op`, `result: Option<ValueId>`, `block: BlockId`, `loc: Option<`[`Loc`]`>`) |
 //! | `values: Vec<`[`Value`]`>` | SSA values (`def: `[`ValueDef`] — `Inst(InstId)`, `Param(u16)`, `ExceptionParam(BlockId)`, `Const(ConstId)` — and `ty: `[`Ty`]) |
@@ -114,8 +114,10 @@
 //! `for_each_{const_id,func_id,class_id,field_ref,sym,block_target}[_mut]`,
 //! `effects`, `effects_in`, `has_result`, `is_terminator`, `arity`,
 //! `coroutine_object`, `coroutine_payload`, `coroutine_transfer`,
-//! `async_settlement`) and zero-allocation Floyd cycle-safe carrier peeling in
-//! [`query`] ([`query::CarrierPolicy`], [`query::peel_value`], [`peel_movs`]).
+//! `async_settlement`), zero-allocation Floyd cycle-safe carrier peeling in
+//! [`query`] ([`query::CarrierPolicy`], [`query::peel_value`], [`peel_movs`]),
+//! and [`Dialect::StaticArkTS`] dominated cast / erasure-bridge queries
+//! ([`query::DominatedStaticCasts`], [`query::verify_static_erasure_bridge`]).
 //!
 //! ## Two-Tier Effects & First-Use `<cctor>` Class Initialization Soundness ([`effects`])
 //!
@@ -164,7 +166,10 @@
 //!   entries in [`Module::classes`], keeping [`StaticTy`] `Copy` with zero
 //!   recursive wrappers (`N46`). [`Ty::Union`] normalizes via [`Ty::union`] and
 //!   implements `Clone`, `Drop`, `PartialEq`, `Eq`, `Hash`, and `Debug`
-//!   iteratively over explicit heap workstacks. [`ClassData`], [`FieldData`],
+//!   iteratively over explicit heap workstacks. [`ty::StaticTypeIndex`]
+//!   pre-indexes structured [`module::StaticClassType`] shapes, cycle-safe
+//!   nominal inheritance SCCs, [`ty::ArrayVariance`]-aware fixed-array
+//!   subtyping, and rest-array storage equivalence. [`ClassData`], [`FieldData`],
 //!   and [`FunctionData`] record [`Modifiers::EXTERNAL`] (foreign SDK /
 //!   `etsstdlib` declarations), [`Modifiers::SYNTHETIC`], and standard OOP
 //!   visibility/inheritance flags.

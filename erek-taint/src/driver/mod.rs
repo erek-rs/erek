@@ -56,7 +56,7 @@ use erek_ir::{FuncId, InstId, Loc, Module, Op};
 use crate::fact::{Fact, TaintFact};
 use crate::gap::GapCallGraph;
 use crate::names::{
-    CallSiteView, ClassPropStores, call_inst_name_candidates_with_rules,
+    CallInstCandidateCtx, CallSiteView, ClassPropStores, call_inst_name_candidates_indexed,
     emit_static_class_method_candidates,
 };
 use crate::oracle::Oracle;
@@ -1483,6 +1483,7 @@ fn collect_hits(
     // `ExecutionError::ResourceLimit` cleanly instead of panicking.
     let _ = result.try_has_any_fact_at(InstId::new(0))?;
     let name_rules = config.name_rules();
+    let static_dispatch = callgraph.static_dispatch_for(module);
     let zero = Fact::Zero;
     let mut hits = Vec::new();
     for (idx, (iid, edge)) in callgraph.sites().enumerate() {
@@ -1501,11 +1502,14 @@ fn collect_hits(
         let Some(view) = CallSiteView::from_inst(module, inst) else {
             continue;
         };
-        let mut names = call_inst_name_candidates_with_rules(
-            module,
-            problem.links(),
-            Some(problem.prop_stores()),
-            name_rules,
+        let mut names = call_inst_name_candidates_indexed(
+            CallInstCandidateCtx {
+                module,
+                links: problem.links(),
+                prop_stores: Some(problem.prop_stores()),
+                static_dispatch: Some(&static_dispatch),
+                name_rules,
+            },
             edge.caller,
             inst,
             callgraph.callees_of_call_at(iid),

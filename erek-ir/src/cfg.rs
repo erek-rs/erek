@@ -849,6 +849,13 @@ impl IndexedDom {
         }
         ta <= tb && tb <= self.tout[a]
     }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn tin_tout(&self, node: usize) -> Option<(u32, u32)> {
+        let ta = *self.tin.get(node)?;
+        (ta != UNREACHABLE).then(|| (ta, self.tout[node]))
+    }
 }
 
 /// Iterative Semi-NCA dominator tree with `O(1)` Euler-interval dominance
@@ -1139,6 +1146,7 @@ pub fn natural_loop(
 /// `Normal` and `Exceptional` CFG edges (`R2-D1`, `R2-C1`, `R2-H2`).
 pub(crate) struct SplitValueDom {
     norm_pt: Vec<usize>,
+    split_blocks: Vec<usize>,
     pub(crate) first_throw_pos: Vec<usize>,
     dom: IndexedDom,
 }
@@ -1242,6 +1250,7 @@ impl SplitValueDom {
         let dom = IndexedDom::compute_csr(total_nodes, &offsets, &targets);
         Self {
             norm_pt,
+            split_blocks,
             first_throw_pos,
             dom,
         }
@@ -1250,6 +1259,29 @@ impl SplitValueDom {
     #[inline]
     pub(crate) fn entry_pt(&self, block_idx: usize) -> usize {
         block_idx
+    }
+
+    #[inline]
+    pub(crate) fn norm_pt(&self, block_idx: usize) -> usize {
+        self.norm_pt[block_idx]
+    }
+
+    #[inline]
+    pub(crate) fn split_block_of_norm_pt(&self, pt: usize) -> Option<usize> {
+        let n = self.norm_pt.len();
+        (pt >= n)
+            .then(|| self.split_blocks.get(pt - n).copied())
+            .flatten()
+    }
+
+    #[inline]
+    pub(crate) fn dom_children(&self, pt: usize) -> &[u32] {
+        self.dom.children(pt)
+    }
+
+    #[inline]
+    pub(crate) fn pt_tin_tout(&self, pt: usize) -> Option<(u32, u32)> {
+        self.dom.tin_tout(pt)
     }
 
     #[inline]

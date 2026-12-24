@@ -61,7 +61,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use erek_analysis::callgraph::{CallGraph, ClosedDispatchIndex, ReactiveModelIndex};
+use erek_analysis::callgraph::{
+    CallGraph, ClosedDispatchIndex, ReactiveModelIndex, StaticDispatchView,
+};
 use erek_analysis::control::CoroutineIndex;
 use erek_analysis::dataflow::StaticLexEnvIndex;
 use erek_analysis::dataflow::heap::{
@@ -79,7 +81,7 @@ use crate::fact::Fact;
 use crate::gap;
 pub(crate) use crate::names::effective_param_binding as param_binding;
 use crate::names::{
-    CallSiteView, ClassPropStores, call_inst_name_candidates_with_rules,
+    CallInstCandidateCtx, CallSiteView, ClassPropStores, call_inst_name_candidates_indexed,
     emit_static_class_method_candidates, normalize_specifier_with_rules,
     quick_callee_leaf_sym_with_rules, static_call_method_leaf_sym,
 };
@@ -147,6 +149,7 @@ pub(crate) type DetHashSet<K> = erek_ir::collections::DetHashSet<K>;
 pub struct TaintProblem<'m> {
     module: &'m Module,
     callgraph: &'m CallGraph,
+    pub(super) static_dispatch: StaticDispatchView<'m>,
     links: Cow<'m, ModuleLinkTable>,
     prop_stores: Box<ClassPropStores>,
     global_stores: HashMap<Sym, Vec<ValueId>>,
@@ -566,6 +569,7 @@ fn build_problem_source_seeds(
     links: &ModuleLinkTable,
     prop_stores: &ClassPropStores,
     callgraph: &CallGraph,
+    static_dispatch: &StaticDispatchView<'_>,
     oracle: &Oracle<'_>,
     config: &TaintConfig,
 ) -> Box<ProblemSourceSeeds> {
@@ -727,11 +731,14 @@ fn build_problem_source_seeds(
                     continue;
                 }
             }
-            let mut cands: Vec<String> = call_inst_name_candidates_with_rules(
-                module,
-                links,
-                Some(prop_stores),
-                name_rules,
+            let mut cands: Vec<String> = call_inst_name_candidates_indexed(
+                CallInstCandidateCtx {
+                    module,
+                    links,
+                    prop_stores: Some(prop_stores),
+                    static_dispatch: Some(static_dispatch),
+                    name_rules,
+                },
                 edge.caller,
                 inst,
                 resolved_callees,
@@ -908,6 +915,7 @@ fn alloc_raw_boxed_problem<'m>(
     links: Cow<'m, ModuleLinkTable>,
     prop_stores: Box<ClassPropStores>,
     callgraph: &'m CallGraph,
+    static_dispatch: StaticDispatchView<'m>,
     oracle: Box<Oracle<'m>>,
     registry: &'m SummaryRegistry,
     config: &'m TaintConfig,
@@ -921,6 +929,7 @@ fn alloc_raw_boxed_problem<'m>(
     Box::new(TaintProblem {
         module,
         callgraph,
+        static_dispatch,
         links,
         prop_stores,
         global_stores: core.global_stores,
@@ -1261,14 +1270,23 @@ impl<'m> TaintProblem<'m> {
             static_lex_env,
         );
         crate::driver::check_cancel(cancel)?;
-        let seeds =
-            build_problem_source_seeds(module, &links, &prop_stores, callgraph, &oracle, config);
+        let static_dispatch = callgraph.static_dispatch_for(module);
+        let seeds = build_problem_source_seeds(
+            module,
+            &links,
+            &prop_stores,
+            callgraph,
+            &static_dispatch,
+            &oracle,
+            config,
+        );
         crate::driver::check_cancel(cancel)?;
         let mut problem = alloc_raw_boxed_problem(
             module,
             links,
             prop_stores,
             callgraph,
+            static_dispatch,
             oracle,
             registry,
             config,

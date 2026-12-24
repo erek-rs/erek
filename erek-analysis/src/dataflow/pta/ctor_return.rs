@@ -443,7 +443,7 @@ impl<'m> Pta<'m> {
         }
     }
 
-    /// On-the-fly virtual/interface dispatch for [`Op::CallVirt`] (`#67`).
+    /// On-the-fly virtual/interface dispatch for [`Op::CallVirt`] (`#67`, `#146`).
     pub(super) fn resolve_call_virt_pta(
         &mut self,
         call: InstId,
@@ -451,6 +451,7 @@ impl<'m> Pta<'m> {
         callee: FuncId,
         o: Obj,
     ) {
+        let mut is_ets_null_site = false;
         let static_class_opt = match o {
             Obj::Site { site, .. } => match self.module.inst(site).map(|i| &i.op) {
                 Some(
@@ -458,7 +459,14 @@ impl<'m> Pta<'m> {
                     | Op::NewArray {
                         array_class: ocid, ..
                     },
-                ) => Some(*ocid),
+                ) => Some(crate::callgraph::canonicalize_class_id_in(
+                    *ocid,
+                    &self.shared_static_tables().canonical_static_record,
+                )),
+                Some(Op::EtsNullValue) => {
+                    is_ets_null_site = true;
+                    self.ets_null_class_of_inst(site)
+                }
                 _ => None,
             },
             _ => None,
@@ -473,14 +481,56 @@ impl<'m> Pta<'m> {
             .unwrap_or(u8::MAX)
             .saturating_add(1);
 
-        if let Some(ocid) = static_class_opt {
-            if let Some(tfid) =
-                crate::callgraph::resolve_static_virtual_method_on_class(self.module, ocid, callee)
-                && self
-                    .module
-                    .func(tfid)
-                    .is_some_and(|fd| !fd.is_bodyless() && !fd.blocks.is_empty())
+        if is_ets_null_site && static_class_opt.is_none() {
+            if self.call_unknown.insert((call, caller_ctx)) {
+                self.stats.call_sites_partial += 1;
+                self.activate_incomplete_call_targets(call, caller_ctx);
+            }
+            if let Some(result) = self.module.inst(call).and_then(|i| i.result)
+                && !is_static_scalar_val(self.module, result)
             {
+                self.add_fact(Ptr::Local(result, caller_ctx), Obj::Unknown);
+            }
+            return;
+        }
+
+        if let Some(ocid) = static_class_opt {
+            let tables = self.shared_static_tables();
+            if is_ets_null_site
+                && let Some(decl_owner) = self.module.func(callee).map(|fd| {
+                    crate::callgraph::canonicalize_class_id_in(
+                        fd.class_id,
+                        &tables.canonical_static_record,
+                    )
+                })
+                && !tables.static_types.is_class_subtype(
+                    ocid,
+                    decl_owner,
+                    erek_ir::ty::ArrayVariance::Covariant,
+                )
+            {
+                return;
+            }
+            let resolved_internal = self
+                .module
+                .class(ocid)
+                .is_some_and(|cls| !cls.is_external())
+                .then(|| {
+                    crate::callgraph::resolve_static_virtual_method_on_class_indexed(
+                        self.module,
+                        ocid,
+                        callee,
+                        &tables.canonical_static_record,
+                        &tables.static_types,
+                    )
+                })
+                .flatten()
+                .filter(|&tfid| {
+                    self.module
+                        .func(tfid)
+                        .is_some_and(|fd| !fd.is_bodyless() && !fd.blocks.is_empty())
+                });
+            if let Some(tfid) = resolved_internal {
                 if self
                     .call_targets
                     .entry((call, caller_ctx))
@@ -546,7 +596,7 @@ impl<'m> Pta<'m> {
         }
     }
 
-    /// On-the-fly name-based static/interop method dispatch for [`Op::EtsCallByName`] (`#67`).
+    /// On-the-fly name-based static/interop method dispatch for [`Op::EtsCallByName`] (`#67`, `#146`).
     pub(super) fn resolve_ets_call_by_name_pta(
         &mut self,
         call: InstId,
@@ -555,6 +605,7 @@ impl<'m> Pta<'m> {
         explicit_arity: usize,
         o: Obj,
     ) {
+        let mut is_ets_null_site = false;
         let static_class_opt = match o {
             Obj::Site { site, .. } => match self.module.inst(site).map(|i| &i.op) {
                 Some(
@@ -562,7 +613,14 @@ impl<'m> Pta<'m> {
                     | Op::NewArray {
                         array_class: ocid, ..
                     },
-                ) => Some(*ocid),
+                ) => Some(crate::callgraph::canonicalize_class_id_in(
+                    *ocid,
+                    &self.shared_static_tables().canonical_static_record,
+                )),
+                Some(Op::EtsNullValue) => {
+                    is_ets_null_site = true;
+                    self.ets_null_class_of_inst(site)
+                }
                 _ => None,
             },
             _ => None,
@@ -577,17 +635,42 @@ impl<'m> Pta<'m> {
             .unwrap_or(u8::MAX)
             .saturating_add(1);
 
-        if let Some(ocid) = static_class_opt {
-            if let Some(tfid) = crate::callgraph::resolve_static_named_method_on_class(
-                self.module,
-                ocid,
-                method,
-                Some(explicit_arity),
-            ) && self
-                .module
-                .func(tfid)
-                .is_some_and(|fd| !fd.is_bodyless() && !fd.blocks.is_empty())
+        if is_ets_null_site && static_class_opt.is_none() {
+            if self.call_unknown.insert((call, caller_ctx)) {
+                self.stats.call_sites_partial += 1;
+                self.activate_incomplete_call_targets(call, caller_ctx);
+            }
+            if let Some(result) = self.module.inst(call).and_then(|i| i.result)
+                && !is_static_scalar_val(self.module, result)
             {
+                self.add_fact(Ptr::Local(result, caller_ctx), Obj::Unknown);
+            }
+            return;
+        }
+
+        if let Some(ocid) = static_class_opt {
+            let tables = self.shared_static_tables();
+            let resolved_internal = self
+                .module
+                .class(ocid)
+                .is_some_and(|cls| !cls.is_external())
+                .then(|| {
+                    crate::callgraph::resolve_static_named_method_on_class_indexed(
+                        self.module,
+                        ocid,
+                        method,
+                        Some(explicit_arity),
+                        &tables.canonical_static_record,
+                        &tables.static_types,
+                    )
+                })
+                .flatten()
+                .filter(|&tfid| {
+                    self.module
+                        .func(tfid)
+                        .is_some_and(|fd| !fd.is_bodyless() && !fd.blocks.is_empty())
+                });
+            if let Some(tfid) = resolved_internal {
                 if self
                     .call_targets
                     .entry((call, caller_ctx))
@@ -1238,17 +1321,16 @@ impl<'m> Pta<'m> {
                     return false;
                 }
                 if caller_fn.is_some_and(|cf| {
+                    let tables = self.shared_static_tables();
                     crate::callgraph::is_clean_external_static_super_ctor_call(
                         self.module,
                         cf,
                         *callee,
-                        args.len(),
+                        args,
+                        &tables.static_types,
+                        &tables.canonical_static_record,
                     )
-                }) && args
-                    .iter()
-                    .skip(1)
-                    .all(|&a| is_static_scalar_val(self.module, a))
-                {
+                }) {
                     return false;
                 }
                 return true;

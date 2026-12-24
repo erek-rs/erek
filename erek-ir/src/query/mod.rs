@@ -1,10 +1,11 @@
-//! Cycle-safe (`O(1)` stack and `O(1)` space via Floyd's tortoise-and-hare)
-//! SSA definition-chain and canonical constant property-key query helpers over
-//! [`Module`].
+//! SSA value-carrier peeling (`peel_*`, `O(1)` stack and `O(1)` space via
+//! Floyd's tortoise-and-hare), canonical constant property-key resolution,
+//! CFG-exact dominated static cast analysis, and static erasure-bridge
+//! verification helpers over [`Module`].
 //!
-//! [`CarrierPolicy`] unifies SSA value-carrier peeling across dynamic
-//! ECMAScript and [`crate::Dialect::StaticArkTS`] instructions without heap
-//! allocation or arbitrary hop limits:
+//! [`CarrierPolicy`] unifies `peel_*` SSA value-carrier peeling across dynamic
+//! ECMAScript and [`crate::Dialect::StaticArkTS`] instructions in `O(hops)`
+//! time and `O(1)` space (`0` heap allocations, zero arbitrary hop limits):
 //!
 //! - [`CarrierPolicy::MOVS`] (`empty`) peels [`Op::Mov`] copies only;
 //! - [`CarrierPolicy::STATIC_PASS_THROUGH`] adds [`Op::CheckCast`] and
@@ -21,6 +22,12 @@
 //! - [`CarrierPolicy::CALLABLE`] adds [`CarrierPolicy::GENERATOR_WRAPPERS`]
 //!   ([`Op::CreateGenerator`], [`Op::CreateAsyncGenerator`]) for
 //!   [`peel_closure_func`].
+//!
+//! For [`crate::Dialect::StaticArkTS`], [`DominatedStaticCasts`] computes
+//! exception-split-exact dominated [`ProvenStaticCast`] facts and redundant
+//! [`Op::CheckCast`] / [`Op::EtsNullCheck`] guards over `SplitValueDom`, while
+//! [`verify_static_erasure_bridge`] validates single-block type-erasure
+//! forwarding bridges ([`VerifiedStaticErasureBridge`]).
 //!
 //! ```
 //! use erek_ir::query::{CarrierPolicy, const_str_with_policy, peel_value};
@@ -67,6 +74,13 @@
 //!     Some("payload"),
 //! );
 //! ```
+
+mod static_arkts;
+
+pub use static_arkts::{
+    DominatedStaticCasts, ProvenStaticCast, VerifiedStaticErasureBridge,
+    verify_static_erasure_bridge,
+};
 
 use crate::consts::ConstView;
 use crate::function::ValueDef;

@@ -917,7 +917,7 @@ fn mutf8_to_utf16_lossy(raw: &[u8]) -> Vec<u16> {
     units
 }
 
-fn mutf8_decode_utf8(raw: &[u8]) -> Option<Cow<'_, str>> {
+pub(crate) fn mutf8_decode_utf8(raw: &[u8]) -> Option<Cow<'_, str>> {
     if !raw.contains(&0)
         && let Ok(s) = std::str::from_utf8(raw)
     {

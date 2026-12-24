@@ -26,6 +26,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 
 use erek_ir::cfg::{ExceptionHandlerMap, augmented_succs_throwing};
@@ -654,6 +655,19 @@ impl SingletonSiteClassifier {
                 }
                 if let Some(bb) = module.block(b) {
                     for &iid in &bb.insts {
+                        // Every `Op::EtsNullValue` instruction in `module` maps to the shared
+                        // canonical `canonical_ets_null_site` (`AllocSiteSet::one(canon_null_iid)`)
+                        // so `key_may_alias` recognizes the process-wide `std.core.Null` singleton
+                        // across instructions and `1-CFA` contexts, while remaining deliberately
+                        // excluded from `SingletonSiteClassifier` (`gate_site_info` sets
+                        // `has_phi = true` -> `UpdateKind::Weak`) so stores along one path never
+                        // falsely strong-overwrite facts from another path (`#146`).
+                        if module
+                            .inst(iid)
+                            .is_some_and(|inst| matches!(inst.op, Op::EtsNullValue))
+                        {
+                            continue;
+                        }
                         if let Some(slot) = inst_block.get_mut(iid.index()) {
                             *slot = Some(b);
                         }
@@ -1392,16 +1406,158 @@ pub fn is_keyed_alloc(op: &Op) -> bool {
     )
 }
 
+static CANONICAL_ETS_NULL_SCAN_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static THREAD_CANONICAL_ETS_NULL_SCAN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Total number of `module.insts` linear scans performed by canonical
+/// [`Op::EtsNullValue`] site discovery across the process (`#146`).
+///
+/// Never read by analysis logic; exposed strictly for L1 regression tests
+/// verifying zero-scan / single-scan reuse.
+#[doc(hidden)]
+#[must_use]
+pub fn canonical_ets_null_scan_count() -> usize {
+    CANONICAL_ETS_NULL_SCAN_COUNT.load(AtomicOrdering::Relaxed)
+}
+
+#[cfg(test)]
+#[must_use]
+pub(crate) fn thread_canonical_ets_null_scan_count() -> usize {
+    THREAD_CANONICAL_ETS_NULL_SCAN_COUNT.with(std::cell::Cell::get)
+}
+
+#[inline]
+fn module_insts_identity(module: &Module) -> (usize, usize) {
+    let len = module.insts.len();
+    let ptr = if len == 0 {
+        0
+    } else {
+        module.insts.as_ptr() as usize
+    };
+    (ptr, len)
+}
+
+/// Module-bound handle to a [`Module`]'s canonical `std.core.Null`
+/// ([`Op::EtsNullValue`]) singleton site (`#146`).
+///
+/// Binds the lowest-index [`Op::EtsNullValue`] [`InstId`] (or `None` when the
+/// module contains no [`Op::EtsNullValue`]) to the originating `module.insts`
+/// allocation `(ptr, len)` so callers cannot accidentally inject a foreign or
+/// non-canonical second [`Op::EtsNullValue`] [`InstId`] into
+/// [`resolve_alloc_sites_with_canonical_null`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CanonicalEtsNullSite {
+    insts_ptr: usize,
+    insts_len: usize,
+    site: Option<InstId>,
+}
+
+impl CanonicalEtsNullSite {
+    /// Scan `module.insts` once (`O(|Module::insts|)`) for the lowest-index
+    /// [`Op::EtsNullValue`] instruction and bind the result to `module`.
+    #[must_use]
+    pub fn of_module(module: &Module) -> Self {
+        Self::from_scanned(module, find_canonical_ets_null_site(module))
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_scanned(module: &Module, site: Option<InstId>) -> Self {
+        let (insts_ptr, insts_len) = module_insts_identity(module);
+        Self {
+            insts_ptr,
+            insts_len,
+            site,
+        }
+    }
+
+    /// Return the canonical [`Op::EtsNullValue`] [`InstId`], or `None` when the
+    /// bound module contains no [`Op::EtsNullValue`] instruction.
+    #[inline]
+    #[must_use]
+    pub fn inst_id(self) -> Option<InstId> {
+        self.site
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn matches_module(self, module: &Module) -> bool {
+        let (insts_ptr, insts_len) = module_insts_identity(module);
+        insts_ptr == self.insts_ptr
+            && insts_len == self.insts_len
+            && self
+                .site
+                .is_none_or(|iid| matches!(module.inst(iid).map(|i| &i.op), Some(Op::EtsNullValue)))
+    }
+}
+
+/// Find the canonical module-wide [`InstId`] representing the process-wide
+/// `std.core.Null` singleton (the lowest-index [`Op::EtsNullValue`] instruction
+/// in `module.insts`, `#146`).
+#[must_use]
+pub(crate) fn find_canonical_ets_null_site(module: &Module) -> Option<InstId> {
+    CANONICAL_ETS_NULL_SCAN_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
+    #[cfg(test)]
+    THREAD_CANONICAL_ETS_NULL_SCAN_COUNT.with(|c| c.set(c.get().wrapping_add(1)));
+    module.insts.iter().enumerate().find_map(|(idx, inst)| {
+        matches!(inst.op, Op::EtsNullValue).then(|| InstId::new(idx as u32))
+    })
+}
+
 /// Resolve an SSA value to allocation sites by walking its def chain:
-/// `Mov` passes through, `Phi` merges (marking `has_phi`), the four keyed
-/// `Alloc*` ops contribute their [`InstId`], and everything else
-/// (parameters, loads, call results, non-keyed allocations, exception
-/// params) marks `has_unknown`. Chains are cycle-guarded; a phi cycle
-/// terminates as a phi.
+/// `Mov` passes through, `Phi` merges (marking `has_phi`), the keyed
+/// `Alloc*` / `NewObject` / `NewArray` ops contribute their [`InstId`] (and
+/// [`Op::EtsNullValue`] contributes the module's canonical `std.core.Null`
+/// singleton [`InstId`]), and everything else (parameters, loads, call results,
+/// non-keyed allocations, exception params) marks `has_unknown`. Chains are
+/// cycle-guarded; a phi cycle terminates as a phi.
+///
+/// Multi-query passes that already hold a pre-indexed [`CanonicalEtsNullSite`]
+/// handle (e.g. from [`Rung0AliasOracle::canonical_ets_null_site`],
+/// [`crate::dataflow::alias::Rung1AliasOracle::canonical_ets_null_site`],
+/// [`crate::dataflow::pta::Rung2AliasOracle::canonical_ets_null_site`], or
+/// [`crate::callgraph::StaticDispatchView::canonical_ets_null_site`]) should
+/// prefer [`resolve_alloc_sites_with_canonical_null`] so `O(1)` handle
+/// validation avoids scanning `module.insts` when [`Op::EtsNullValue`] is hit.
 pub fn resolve_alloc_sites(module: &Module, value: ValueId) -> SiteInfo {
+    resolve_alloc_sites_lazy_null(module, value, None)
+}
+
+/// Resolve an SSA value to allocation sites like [`resolve_alloc_sites`],
+/// validating `canonical_ets_null_site` against `module` in `O(1)` and reusing
+/// its canonical [`Op::EtsNullValue`] site without scanning `module.insts`
+/// (falling back to a lazy `O(|Module::insts|)` scan only if the handle does
+/// not match `module`; `#146`).
+#[must_use]
+pub fn resolve_alloc_sites_with_canonical_null(
+    module: &Module,
+    value: ValueId,
+    canonical_ets_null_site: CanonicalEtsNullSite,
+) -> SiteInfo {
+    let prevalidated = canonical_ets_null_site
+        .matches_module(module)
+        .then(|| canonical_ets_null_site.inst_id());
+    resolve_alloc_sites_lazy_null(module, value, prevalidated)
+}
+
+fn resolve_alloc_sites_lazy_null(
+    module: &Module,
+    value: ValueId,
+    mut canonical_null_site: Option<Option<InstId>>,
+) -> SiteInfo {
     let mut info = SiteInfo::default();
     let mut visiting = HashSet::new();
-    resolve_into(module, value, &mut info, &mut visiting);
+    resolve_into(
+        module,
+        value,
+        &mut info,
+        &mut visiting,
+        &mut canonical_null_site,
+    );
     info
 }
 
@@ -1410,6 +1566,7 @@ fn resolve_into(
     value: ValueId,
     info: &mut SiteInfo,
     visiting: &mut HashSet<ValueId>,
+    canonical_null_site: &mut Option<Option<InstId>>,
 ) {
     // Explicit work stack: the def-chain depth is input-driven, so this
     // must not recurse. All side effects are set unions / monotone flags,
@@ -1451,6 +1608,21 @@ fn resolve_into(
                     info.has_phi = true;
                     for entry in entries {
                         stack.push(entry.value);
+                    }
+                }
+                Some(Op::EtsNullValue) => {
+                    let canon = match *canonical_null_site {
+                        Some(Some(null_iid)) if null_iid <= iid => Some(null_iid),
+                        _ => {
+                            let fresh = find_canonical_ets_null_site(module);
+                            *canonical_null_site = Some(fresh);
+                            fresh
+                        }
+                    };
+                    if let Some(null_iid) = canon {
+                        info.sites.insert(null_iid);
+                    } else {
+                        info.has_unknown = true;
                     }
                 }
                 Some(op) if is_keyed_alloc(op) => {
@@ -1550,21 +1722,26 @@ pub struct Rung0AliasOracle<'m> {
     module: &'m Module,
     memo: std::cell::RefCell<HashMap<ValueId, SiteInfo>>,
     singletons: OnceLock<SingletonSiteClassifier>,
+    canonical_ets_null_site: OnceLock<CanonicalEtsNullSite>,
 }
 
 impl<'m> Rung0AliasOracle<'m> {
-    /// An oracle over `module` with an empty memo table.
+    /// An oracle over `module` with an empty memo table and lazy
+    /// [`CanonicalEtsNullSite`] discovery (zero upfront `module.insts` scan).
     pub fn new(module: &'m Module) -> Self {
         Self {
             module,
             memo: std::cell::RefCell::new(HashMap::new()),
             singletons: OnceLock::new(),
+            canonical_ets_null_site: OnceLock::new(),
         }
     }
 
     /// An oracle over `module` with [`SingletonSiteClassifier`] pre-initialized
     /// from prebuilt `links`, `graph`, and optional lifecycle `harness_func`
-    /// (never rebuilding [`ModuleLinkTable`]; `#104`).
+    /// (never rebuilding [`ModuleLinkTable`], and reusing `graph`'s bound
+    /// [`CanonicalEtsNullSite`] without scanning when `graph` matches `module`;
+    /// `#104`, `#146`).
     #[must_use]
     pub fn with_links_and_graph(
         module: &'m Module,
@@ -1572,6 +1749,10 @@ impl<'m> Rung0AliasOracle<'m> {
         graph: &CallGraph,
         harness_func: Option<FuncId>,
     ) -> Self {
+        let canonical_ets_null_site = match graph.bound_static_tables_for(module) {
+            Some(tbl) => OnceLock::from(tbl.canonical_ets_null_site),
+            None => OnceLock::new(),
+        };
         Self {
             module,
             memo: std::cell::RefCell::new(HashMap::new()),
@@ -1581,7 +1762,19 @@ impl<'m> Rung0AliasOracle<'m> {
                 graph,
                 harness_func,
             )),
+            canonical_ets_null_site,
         }
+    }
+
+    /// Return the module-bound canonical [`Op::EtsNullValue`] singleton site
+    /// (`O(1)` after lazy `O(|Module::insts|)` initialization on first query,
+    /// `#146`).
+    #[inline]
+    #[must_use]
+    pub fn canonical_ets_null_site(&self) -> CanonicalEtsNullSite {
+        *self
+            .canonical_ets_null_site
+            .get_or_init(|| CanonicalEtsNullSite::of_module(self.module))
     }
 
     /// Lazily built [`SingletonSiteClassifier`] for `module`.
@@ -1600,7 +1793,17 @@ impl<'m> Rung0AliasOracle<'m> {
         if let Some(hit) = self.memo.borrow().get(&value) {
             return hit.clone();
         }
-        let info = resolve_alloc_sites(self.module, value);
+        let mut canon_opt = self.canonical_ets_null_site.get().map(|c| c.inst_id());
+        let mut info = SiteInfo::default();
+        let mut visiting = HashSet::new();
+        resolve_into(self.module, value, &mut info, &mut visiting, &mut canon_opt);
+        if self.canonical_ets_null_site.get().is_none()
+            && let Some(scanned) = canon_opt
+        {
+            let _ = self
+                .canonical_ets_null_site
+                .set(CanonicalEtsNullSite::from_scanned(self.module, scanned));
+        }
         self.memo.borrow_mut().insert(value, info.clone());
         info
     }

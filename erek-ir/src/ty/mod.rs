@@ -1,4 +1,6 @@
-//! The dialect-aware SSA type lattice (`Ty`, `DynPrim`, `StaticTy`).
+//! The dialect-aware SSA type lattice (`Ty`, `DynPrim`, `StaticTy`) and
+//! canonical [`crate::Dialect::StaticArkTS`] type, subtyping, and fixed-array
+//! storage index ([`StaticTypeIndex`], [`ArrayVariance`], [`ArrayDimInfo`]).
 //!
 //! Dialect-aware type semantics:
 //! - Under [`crate::Dialect::DynamicEcma`], JS/TS values lift to [`Ty::Any`] /
@@ -13,10 +15,35 @@
 //!   [`crate::ClassData`] entries in [`crate::Module::classes`] via
 //!   [`StaticTy::Reference(ClassId)`](StaticTy::Reference), keeping
 //!   [`StaticTy`] `Copy` with zero recursive type wrappers and zero file-pool
-//!   indices (`N46`).
+//!   indices (`N46`). [`StaticTypeIndex`] pre-indexes class descriptors,
+//!   resolves structured [`crate::module::StaticClassType`] shapes, and answers
+//!   cycle-safe nominal, union, and `ArrayVariance`-aware fixed-array subtyping
+//!   queries without recursion.
+//! - Zero-recursion [`crate::Dialect::StaticArkTS`] descriptor grammar
+//!   validation and classification ([`is_composite_static_descriptor_prefix`],
+//!   [`collect_static_descriptor_component_spans`],
+//!   [`classify_static_descriptor_bytes`],
+//!   [`parse_static_callable_arity_bytes`], [`parse_stdlib_nominal_role_bytes`])
+//!   live alongside [`StaticTypeIndex`] in `erek-ir` so `erek-abc-ir` and
+//!   downstream IR/analysis crates share one single grammar and classification
+//!   truth, and so hermetic L1 IR fixtures in `erek-opt`, `erek-analysis`,
+//!   `erek-taint`, and `erek-decompile` can construct typed descriptor classes
+//!   directly without taking any `.abc` container or bridge dependency.
 //!
 //! `Signature` (a declaration, see [`crate::module::Signature`]) is kept
 //! separate from `Ty` (a value's type).
+
+mod static_index;
+
+pub use static_index::{
+    ArrayDimInfo, ArrayVariance, MAX_STATIC_DESCRIPTOR_NESTING, StaticTypeIndex,
+    classify_static_descriptor_bytes, collect_static_descriptor_component_spans,
+    is_composite_static_descriptor_prefix, parse_static_callable_arity_bytes,
+    parse_stdlib_nominal_role_bytes,
+};
+pub(crate) use static_index::{
+    canonicalize_static_class_type_by_desc, classify_module_effective_static_types,
+};
 
 use std::collections::HashSet;
 use std::fmt;

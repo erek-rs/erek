@@ -109,6 +109,10 @@ pub(super) struct Pta<'m> {
     pub(super) scanned: BTreeSet<(FuncId, PackedCtx)>,
     /// Handlers in registration (scan) order — the id is the index.
     pub(super) handlers: Vec<(Ptr, Handler)>,
+    /// Owning scanned function per registered handler (`None` when registered outside `Pta::scan`).
+    pub(super) handler_caller: Vec<Option<FuncId>>,
+    /// Currently active function inside `Pta::scan`.
+    pub(super) active_scan_func: Option<FuncId>,
     /// Explicit LIFO workstack for iterative handler firing and re-arm cascades.
     pub(super) fire_stack: Vec<FireStep>,
     /// Dynamic-read / copy-src `(handler id, object)` pairs indexed by `ObjLoc`
@@ -298,6 +302,9 @@ pub(super) struct Pta<'m> {
     pub(super) load_results: Vec<Ptr>,
     /// Lazily populated `FuncId` → returned values (block/inst order).
     pub(super) returns_of: DetHashMap<FuncId, Vec<ValueId>>,
+    /// Shared pre-indexed static nominal/union/array subtyping tables (`#146`),
+    /// validated once upon constructing the solver.
+    pub(super) static_tables: Arc<crate::callgraph::SharedStaticTypeTables>,
     pub(super) cancelled: bool,
     pub(super) cancel_poll_tick: u32,
     #[cfg(test)]
@@ -435,6 +442,7 @@ impl<'m> Pta<'m> {
             .reactive_model
             .clone()
             .unwrap_or_else(|| default_reactive_model(module, links, &static_lex_env));
+        let static_tables = base.shared_static_tables(module);
         let n_funcs = module.functions.len();
 
         Box::new(Pta {
@@ -461,6 +469,8 @@ impl<'m> Pta<'m> {
             pending_activations: BTreeSet::new(),
             scanned: BTreeSet::new(),
             handlers: Vec::new(),
+            handler_caller: Vec::new(),
+            active_scan_func: None,
             fire_stack: Vec::new(),
             dyn_loads_by_obj: DetHashMap::default(),
             buckets: BTreeMap::new(),
@@ -596,6 +606,7 @@ impl<'m> Pta<'m> {
             tainted_calls: BTreeSet::new(),
             load_results: Vec::new(),
             returns_of: DetHashMap::default(),
+            static_tables,
             cancelled: false,
             cancel_poll_tick: 0,
             #[cfg(test)]
@@ -1409,11 +1420,22 @@ impl<'m> Pta<'m> {
             .attach_handler_and_catch_up(id, base, &mut self.fire_stack);
     }
 
+    #[inline]
+    pub(super) fn handler_next_dyn_hop(&self, handler_id: u32) -> u8 {
+        self.handler_caller
+            .get(handler_id as usize)
+            .copied()
+            .flatten()
+            .and_then(|f| self.func_hop.get(f.index()).copied())
+            .map_or(1, |h| h.saturating_add(1))
+    }
+
     /// Register a handler and enqueue immediate catch-up firings onto
     /// `self.fire_stack` without re-entering `drain_fires`.
     pub(super) fn register_deferred(&mut self, base: Ptr, handler: Handler) {
         let id = self.handlers.len() as u32;
         self.handlers.push((base, handler));
+        self.handler_caller.push(self.active_scan_func);
         self.graph
             .register_handler_and_catch_up(id, base, &mut self.fire_stack);
     }
@@ -1464,6 +1486,9 @@ impl<'m> Pta<'m> {
                                 self.register_deferred(value, Handler::TaintEscape);
                             }
                             continue;
+                        }
+                        if !is_own_define && let Obj::Site { site, .. } = o {
+                            self.fire_static_arkts_store_accessor(id, o, site, slot, value);
                         }
                         if !is_own_define
                             && let Slot::Named(n) = slot
@@ -1564,6 +1589,9 @@ impl<'m> Pta<'m> {
                         if self.is_mega_storage_canary_loc(loc) {
                             self.fire_mega_storage_load_deferred(id, loc, result, read);
                             continue;
+                        }
+                        if let Obj::Site { site, .. } = o {
+                            self.fire_static_arkts_load_accessor(id, o, site, result, read);
                         }
                         if let Read::Named(n) = read {
                             if self.length_syms.contains(&n) && self.is_exotic_array_site(o, loc) {
@@ -2138,7 +2166,21 @@ impl<'m> Pta<'m> {
                                 | Op::NewArray {
                                     array_class: scid, ..
                                 },
-                            ) => crate::callgraph::is_static_subtype_of(self.module, *scid, target),
+                            ) => self.shared_static_tables().static_types.is_class_subtype(
+                                *scid,
+                                target,
+                                erek_ir::ty::ArrayVariance::Covariant,
+                            ),
+                            Some(Op::EtsNullValue) => match self.ets_null_class_of_inst(site) {
+                                Some(null_cid) => {
+                                    self.shared_static_tables().static_types.is_class_subtype(
+                                        null_cid,
+                                        target,
+                                        erek_ir::ty::ArrayVariance::Covariant,
+                                    )
+                                }
+                                None => true,
+                            },
                             _ => true,
                         },
                         _ => true,
@@ -2164,6 +2206,24 @@ impl<'m> Pta<'m> {
                 }
             }
         }
+    }
+
+    #[inline]
+    pub(super) fn shared_static_tables(&self) -> &Arc<crate::callgraph::SharedStaticTypeTables> {
+        &self.static_tables
+    }
+
+    #[inline]
+    pub(super) fn ets_null_class_of_inst(&self, site: InstId) -> Option<ClassId> {
+        let tables = self.shared_static_tables();
+        let result_val = self.module.inst(site).and_then(|i| i.result);
+        crate::callgraph::resolve_ets_null_value_class(
+            self.module,
+            result_val,
+            &tables.static_types,
+            &tables.canonical_static_record,
+            tables.null_type_class,
+        )
     }
 
     /// Record a bucket on `loc` and return any `(handler_id, obj)` dynamic
@@ -2469,11 +2529,14 @@ impl<'m> Pta<'m> {
                                 .map(|e| e.caller)
                                 .or_else(|| self.links.inst_func(self.module, call));
                             let skip_this = caller_fn.is_some_and(|cf| {
+                                let tables = self.shared_static_tables();
                                 crate::callgraph::is_clean_external_static_super_ctor_call(
                                     self.module,
                                     cf,
                                     *callee,
-                                    args.len(),
+                                    args,
+                                    &tables.static_types,
+                                    &tables.canonical_static_record,
                                 )
                             });
                             for (i, &a) in args.iter().enumerate() {

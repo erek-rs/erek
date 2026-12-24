@@ -16,8 +16,8 @@ use crate::callgraph::{
 };
 use crate::dataflow::alias::QueryAnswer;
 use crate::dataflow::heap::{
-    AliasOracle, AllocSiteSet, SingletonSiteClassifier, SiteInfo, resolve_alloc_sites,
-    value_has_local_phi,
+    AliasOracle, AllocSiteSet, CanonicalEtsNullSite, SingletonSiteClassifier, SiteInfo,
+    resolve_alloc_sites_with_canonical_null, value_has_local_phi,
 };
 use crate::dataflow::ifds::CallGraphOracle;
 use crate::execution::{CancelToken, ExecutionError, check_cancel};
@@ -107,6 +107,8 @@ pub struct Rung2Tables {
     /// Precomputed whole-module [`ClosedDispatchIndex`] when PTA ran uncapped
     /// and whole-module (`!stats.capped && !stats.root_sliced`).
     pub(super) closed_dispatch: Option<Arc<ClosedDispatchIndex>>,
+    /// Pre-indexed module-bound canonical [`Op::EtsNullValue`] singleton site (`#146`).
+    pub(super) canonical_ets_null_site: CanonicalEtsNullSite,
 }
 
 impl Rung2Tables {
@@ -120,6 +122,14 @@ impl Rung2Tables {
     #[must_use]
     pub fn closed_dispatch(&self) -> Option<&Arc<ClosedDispatchIndex>> {
         self.closed_dispatch.as_ref()
+    }
+
+    /// Return the pre-indexed module-bound canonical [`Op::EtsNullValue`]
+    /// singleton site (`O(1)`, `#146`).
+    #[inline]
+    #[must_use]
+    pub fn canonical_ets_null_site(&self) -> CanonicalEtsNullSite {
+        self.canonical_ets_null_site
     }
 
     fn answer_for(&self, vid: ValueId) -> ValueAnswer {
@@ -177,6 +187,7 @@ impl<'m> Pta<'m> {
             Box<[u64]>,
             Box<[u64]>,
             Option<Arc<ClosedDispatchIndex>>,
+            CanonicalEtsNullSite,
             PtaStats,
         ),
         ExecutionError,
@@ -284,6 +295,7 @@ impl<'m> Pta<'m> {
             call_unknown,
             hop_cut_calls,
             tainted_calls,
+            static_tables,
             stats: stats_engine,
             ..
         } = *self;
@@ -378,7 +390,10 @@ impl<'m> Pta<'m> {
         }
         drop(pta_targets);
 
-        let mut graph = CallGraph::from_edges(sites);
+        let canonical_ets_null_site = static_tables.canonical_ets_null_site;
+        let bound_tables =
+            crate::callgraph::BoundStaticTypeTables::new(module, Arc::clone(&static_tables));
+        let mut graph = CallGraph::from_edges_with_bound_tables(sites, Some(bound_tables.clone()));
         check_cancel(cancel)?;
 
         // ── Externally-invocable classification & Sparse Value answers ───
@@ -402,6 +417,7 @@ impl<'m> Pta<'m> {
                 &hop_cut_calls,
                 stats_engine.capped,
                 &graph,
+                &static_tables,
                 &recorded_funcs,
                 roots,
                 config.harness_func,
@@ -514,7 +530,7 @@ impl<'m> Pta<'m> {
                 };
                 refined_sites.insert(iid, edge);
             }
-            graph = CallGraph::from_edges(refined_sites);
+            graph = CallGraph::from_edges_with_bound_tables(refined_sites, Some(bound_tables));
         }
         drop((
             base_call_targets,
@@ -931,7 +947,7 @@ impl<'m> Pta<'m> {
                 escaped_site_bits: &escaped_site_bits,
                 known_sites_valid_bits: &known_sites_valid_bits,
             };
-            let closed = Arc::new(ClosedDispatchIndex::build_with_reactive(
+            let closed = Arc::new(ClosedDispatchIndex::build_with_reactive_and_static_tables(
                 module,
                 links,
                 &static_lex_env,
@@ -941,8 +957,15 @@ impl<'m> Pta<'m> {
                 &raw_oracle,
                 config.harness_func,
                 global_dyn_written,
+                Some(Arc::clone(&static_tables)),
             ));
-            graph = CallGraph::refine_with_closed_dispatch(module, links, &graph, &closed);
+            graph = CallGraph::refine_with_closed_dispatch_with_static_tables(
+                module,
+                links,
+                &graph,
+                &closed,
+                Arc::clone(closed.shared_static_tables()),
+            );
             if closed.has_pta_unmodeled_hazard() {
                 graph.mark_edges_incomplete_where(|iid, _edge| {
                     closed.should_reopen_pta_prop_call(iid)
@@ -976,6 +999,7 @@ impl<'m> Pta<'m> {
             known_sites_valid_bits,
             scanned_complete_bits,
             closed_dispatch,
+            canonical_ets_null_site,
             stats,
         ))
     }
@@ -1090,6 +1114,7 @@ fn compute_externally_invocable(
     hop_cut_calls: &BTreeSet<InstId>,
     stats_capped: bool,
     graph: &CallGraph,
+    static_tables: &crate::callgraph::SharedStaticTypeTables,
     recorded_funcs: &BTreeSet<FuncId>,
     roots: Option<&[FuncId]>,
     explicit_harness: Option<FuncId>,
@@ -1365,7 +1390,9 @@ fn compute_externally_invocable(
                             module,
                             cf,
                             *callee,
-                            args.len(),
+                            args,
+                            &static_tables.static_types,
+                            &static_tables.canonical_static_record,
                         )
                     });
                 for (i, &a) in args.iter().enumerate() {
@@ -1896,6 +1923,14 @@ impl<'m> Rung2AliasOracle<'m> {
         self.tables.closed_dispatch.as_ref()
     }
 
+    /// Return the pre-indexed module-bound canonical [`Op::EtsNullValue`]
+    /// singleton site (`O(1)`, `#146`).
+    #[inline]
+    #[must_use]
+    pub fn canonical_ets_null_site(&self) -> CanonicalEtsNullSite {
+        self.tables.canonical_ets_null_site
+    }
+
     /// `O(1)` query: whether `site` executes at most once in a concrete program run (`D5`).
     #[must_use]
     #[inline]
@@ -1962,7 +1997,11 @@ impl<'m> Rung2AliasOracle<'m> {
                 has_unknown: false,
             }
         } else {
-            resolve_alloc_sites(self.module, base)
+            resolve_alloc_sites_with_canonical_null(
+                self.module,
+                base,
+                self.tables.canonical_ets_null_site,
+            )
         };
         self.tables.singletons.gate_site_info(raw)
     }

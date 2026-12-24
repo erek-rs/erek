@@ -1232,6 +1232,9 @@ impl ModuleLinkTable {
             }
             static_by_descriptor.get(desc).copied().unwrap_or(cid)
         };
+        let canon_static_table: Vec<ClassId> = (0..module.classes.len())
+            .map(|ci| canon_static_cid(ClassId::new(ci as u32)))
+            .collect();
         let push_dep = |edges: &mut BTreeMap<ClassId, Vec<ClassId>>, from: ClassId, to: ClassId| {
             if from == to {
                 return;
@@ -1300,8 +1303,11 @@ impl ModuleLinkTable {
                                 | Op::StoreStaticField { class, field, .. } => {
                                     push_dep(target_edges, owner_cid, canon_static_cid(*class));
                                     if let Some((decl_cid, _)) =
-                                        crate::callgraph::canonical_static_field_decl_and_key(
-                                            module, *class, *field,
+                                        crate::callgraph::canonical_static_field_decl_and_key_with(
+                                            module,
+                                            *class,
+                                            *field,
+                                            &canon_static_table,
                                         )
                                     {
                                         push_dep(

@@ -927,3 +927,239 @@ fn hermes_default_frame_abi_binds_this_at_param0_and_formals_at_param1() {
     assert_eq!(ans_arg.as_singleton(), Some(o_arg.inst_of(&m)));
     assert_eq!(ans_this.as_singleton(), Some(o_this.inst_of(&m)));
 }
+
+#[test]
+fn check_cast_to_static_union_preserves_matching_site_in_alias_and_pta() {
+    use crate::dataflow::pta::{PtaConfig, Rung2AliasOracle, analyze};
+    use erek_ir::frame::FrameAbi;
+    use erek_ir::function::{FunctionData, Inst, Value};
+    use erek_ir::module::{
+        ClassData, ClassRole, Dialect, FuncRole, FunctionKind, Modifiers, Signature, SourceLang,
+        StaticClassType, StaticNominalRole,
+    };
+    use erek_ir::ty::{StaticTy, Ty};
+
+    let mut m = Module::with_dialect(Dialect::StaticArkTS);
+    let push_cls = |m: &mut Module,
+                    desc: &str,
+                    modifiers: Modifiers,
+                    role: ClassRole,
+                    static_type: StaticClassType,
+                    super_class: Option<erek_ir::ClassId>| {
+        let cid = erek_ir::ClassId::new(m.classes.len() as u32);
+        let sym = m.sym.intern(desc);
+        let mut cls = ClassData::new(sym, sym);
+        cls.modifiers = modifiers;
+        cls.source_lang = SourceLang::ArkTS;
+        cls.role = role;
+        cls.static_type = static_type;
+        cls.super_class = super_class;
+        m.classes.push(cls);
+        cid
+    };
+
+    let obj_cls = push_cls(
+        &mut m,
+        "Lstd/core/Object;",
+        Modifiers::PUBLIC.union(Modifiers::EXTERNAL),
+        ClassRole::Normal,
+        StaticClassType::Nominal(StaticNominalRole::ObjectRoot),
+        None,
+    );
+    let cat_cls = push_cls(
+        &mut m,
+        "Lpkg/Cat;",
+        Modifiers::PUBLIC.union(Modifiers::FINAL),
+        ClassRole::Normal,
+        StaticClassType::Nominal(StaticNominalRole::Regular),
+        Some(obj_cls),
+    );
+    let dog_cls = push_cls(
+        &mut m,
+        "Lpkg/Dog;",
+        Modifiers::PUBLIC.union(Modifiers::FINAL),
+        ClassRole::Normal,
+        StaticClassType::Nominal(StaticNominalRole::Regular),
+        Some(obj_cls),
+    );
+    let wolf_cls = push_cls(
+        &mut m,
+        "Lpkg/Wolf;",
+        Modifiers::PUBLIC.union(Modifiers::FINAL),
+        ClassRole::Normal,
+        StaticClassType::Nominal(StaticNominalRole::Regular),
+        Some(obj_cls),
+    );
+    let u_cat_dog = push_cls(
+        &mut m,
+        "{ULpkg/Cat;Lpkg/Dog;}",
+        Modifiers::EXTERNAL,
+        ClassRole::Normal,
+        StaticClassType::Union {
+            members: Box::new([
+                Ty::Static(StaticTy::Reference(cat_cls)),
+                Ty::Static(StaticTy::Reference(dog_cls)),
+            ]),
+        },
+        None,
+    );
+    let ets_global = push_cls(
+        &mut m,
+        "LETSGLOBAL;",
+        Modifiers::PUBLIC,
+        ClassRole::Global,
+        StaticClassType::Nominal(StaticNominalRole::Regular),
+        Some(obj_cls),
+    );
+
+    let fid = FuncId::new(m.functions.len() as u32);
+    let main_sym = m.sym.intern("func_main_0");
+    let mut fd = FunctionData::with_dialect_and_modifiers(
+        ets_global,
+        main_sym,
+        FunctionKind::Function,
+        Dialect::StaticArkTS,
+        Modifiers::PUBLIC.union(Modifiers::STATIC),
+    );
+    fd.role = FuncRole::ModuleInit;
+    fd.frame_abi = FrameAbi::for_static_arkts(true);
+    let p_cond = ValueId::new(m.values.len() as u32);
+    m.values.push(Value {
+        def: ValueDef::Param(0),
+        ty: Ty::Static(StaticTy::U1),
+    });
+    fd.params = vec![p_cond];
+    fd.sig = Some(Signature {
+        return_ty: Some(Ty::Static(StaticTy::Void)),
+        param_tys: vec![Ty::Static(StaticTy::U1)],
+    });
+    m.functions.push(fd);
+    m.classes[ets_global.index()].methods.push(fid);
+    let b = add_block(&mut m, fid);
+    let b_then = add_block(&mut m, fid);
+    let b_else = add_block(&mut m, fid);
+    let b_join = add_block(&mut m, fid);
+
+    let emit_typed = |m: &mut Module, bb: erek_ir::BlockId, op: Op, ty: Ty| -> (InstId, ValueId) {
+        let iid = InstId::new(m.insts.len() as u32);
+        let vid = ValueId::new(m.values.len() as u32);
+        m.insts.push(Inst {
+            op,
+            result: Some(vid),
+            block: bb,
+            loc: None,
+        });
+        m.values.push(Value {
+            def: ValueDef::Inst(iid),
+            ty,
+        });
+        m.block_mut(bb).expect("block").insts.push(iid);
+        (iid, vid)
+    };
+
+    let (cat_site, v_cat) = emit_typed(
+        &mut m,
+        b,
+        Op::NewObject { class: cat_cls },
+        Ty::Static(StaticTy::Reference(cat_cls)),
+    );
+    let (cat_cast_iid, v_cat_union) = emit_typed(
+        &mut m,
+        b,
+        Op::CheckCast {
+            val: v_cat,
+            target: u_cat_dog,
+            non_null: false,
+        },
+        Ty::Static(StaticTy::Reference(u_cat_dog)),
+    );
+    let (_wolf_site, v_wolf) = emit_typed(
+        &mut m,
+        b,
+        Op::NewObject { class: wolf_cls },
+        Ty::Static(StaticTy::Reference(wolf_cls)),
+    );
+    let (wolf_cast_iid, v_wolf_union) = emit_typed(
+        &mut m,
+        b,
+        Op::CheckCast {
+            val: v_wolf,
+            target: u_cat_dog,
+            non_null: false,
+        },
+        Ty::Static(StaticTy::Reference(u_cat_dog)),
+    );
+    emit_void(
+        &mut m,
+        b,
+        Op::CondBranch {
+            cond: p_cond,
+            true_dest: b_then,
+            false_dest: b_else,
+        },
+    );
+    link(&mut m, b, b_then);
+    link(&mut m, b, b_else);
+    emit_void(&mut m, b_then, Op::Branch { dest: b_join });
+    link(&mut m, b_then, b_join);
+    emit_void(&mut m, b_else, Op::Branch { dest: b_join });
+    link(&mut m, b_else, b_join);
+
+    let (_, v_phi) = emit_typed(
+        &mut m,
+        b_join,
+        Op::Phi {
+            entries: vec![
+                erek_ir::PhiInput::normal(b_then, v_cat),
+                erek_ir::PhiInput::normal(b_else, v_wolf),
+            ],
+        },
+        Ty::Static(StaticTy::Reference(obj_cls)),
+    );
+    let (phi_cast_iid, v_phi_union) = emit_typed(
+        &mut m,
+        b_join,
+        Op::CheckCast {
+            val: v_phi,
+            target: u_cat_dog,
+            non_null: false,
+        },
+        Ty::Static(StaticTy::Reference(u_cat_dog)),
+    );
+    emit_void(&mut m, b_join, Op::Return { value: None });
+
+    let verify = erek_ir::verify_module(&m);
+    assert!(verify.is_ok(), "valid IR: {:?}", verify.errors);
+
+    // 1) Rung-1 `Rung1AliasOracle` preserves `Cat` across `CheckCast` to `Cat | Dog` and drops `Wolf`.
+    let base_cg = CallGraph::build(&m);
+    let rung1 = Rung1AliasOracle::new(&m, &base_cg);
+    let ans_cat = rung1.query(v_cat_union, cat_cast_iid);
+    assert!(ans_cat.is_single_precise(), "Cat <: Cat | Dog: {ans_cat:?}");
+    assert_eq!(ans_cat.as_singleton(), Some(cat_site));
+
+    let ans_wolf = rung1.query(v_wolf_union, wolf_cast_iid);
+    assert!(
+        ans_wolf.sites.is_empty(),
+        "Wolf is not a subtype of Cat | Dog: {ans_wolf:?}"
+    );
+
+    let ans_phi = rung1.query(v_phi_union, phi_cast_iid);
+    assert!(ans_phi.sites.iter().eq([cat_site]));
+
+    // 2) Rung-2 PTA `Handler::CheckCastFilter` likewise preserves `Cat` and drops `Wolf`.
+    let pta_parts = analyze(&m, &base_cg, &PtaConfig::default()).into_parts();
+    let rung2 = Rung2AliasOracle::new(&m, pta_parts.tables, pta_parts.stats);
+    let info_cat = rung2.site_info_at(v_cat_union, cat_cast_iid);
+    assert_eq!(info_cat.as_singleton(), Some(cat_site));
+
+    let q_wolf = rung2.query(v_wolf_union, wolf_cast_iid);
+    assert!(q_wolf.sites.is_empty());
+
+    let info_phi = rung2.site_info_at(v_phi_union, phi_cast_iid);
+    assert!(!info_phi.has_unknown);
+    assert!(
+        info_phi.sites.iter().eq([cat_site]),
+        "PTA CheckCastFilter must keep Cat and drop Wolf across CheckCast to Cat | Dog: {info_phi:?}"
+    );
+}

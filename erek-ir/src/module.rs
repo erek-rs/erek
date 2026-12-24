@@ -12,7 +12,7 @@ use crate::consts::ConstPool;
 use crate::function::{Block, FunctionData, Inst, Value};
 use crate::id::{BlockId, ClassId, ConstId, FieldId, FuncId, InstId, ModuleRecordId, Sym, ValueId};
 use crate::symbol::SymbolTable;
-use crate::ty::Ty;
+use crate::ty::{StaticTy, Ty};
 
 /// Semantic modifier set (replaces format-layer access-flag bit layouts).
 ///
@@ -166,6 +166,179 @@ impl FuncRole {
     }
 }
 
+/// Exception-throwing contract of a [`Dialect::StaticArkTS`] functional
+/// interface ([`StaticNominalRole::FunctionalInterface`], `#146`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StaticFnThrowKind {
+    /// Non-throwing functional interface (`std.core.Function*`).
+    #[default]
+    NonThrowing,
+    /// Throwing functional interface (`std.core.ThrowingFunction*`).
+    Throwing,
+    /// Rethrowing functional interface (`std.core.RethrowingFunction*`).
+    Rethrowing,
+}
+
+/// Nominal standard-library or compiler-synthesized class role under
+/// [`Dialect::StaticArkTS`] ([`StaticClassType::Nominal`], `#146`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StaticNominalRole {
+    /// Ordinary user or library nominal class, interface, or namespace record.
+    #[default]
+    Regular,
+    /// Universal top object reference class (`std.core.Object`), supertype of
+    /// all nominal classes (including `std.core.Null`) and fixed arrays.
+    ObjectRoot,
+    /// Singleton heap `null` value class (`std.core.Null`, materialized by
+    /// `ets.ldnullvalue`; distinct from VM `nullptr` / `undefined`).
+    NullType,
+    /// Boxed wrapper class for a scalar primitive [`StaticTy`] (`U1`, `I8`,
+    /// `U8`, `I16`, `U16`, `I32`, `U32`, `I64`, `U64`, `F32`, `F64`).
+    BoxedPrimitive(StaticTy),
+    /// Immutable string reference class (`std.core.String`).
+    StringType,
+    /// Arbitrary-precision integer class (`std.core.BigInt` / `escompat.BigInt`).
+    BigIntType,
+    /// Coroutine/promise carrier class (`std.core.Promise`).
+    Promise,
+    /// Resizable generic array class (`std.core.Array` / `std.core.ReadonlyArray`).
+    ResizableArray {
+        /// `true` for read-only array views (`ReadonlyArray`), `false` for mutable `Array`.
+        readonly: bool,
+    },
+    /// Base enumeration wrapper class (`std.core.BaseEnum`).
+    BaseEnum,
+    /// Functional interface (`Function`, `Function{0..16}`, `FunctionR{0..16}`,
+    /// `FunctionN`, and throwing/rethrowing variants).
+    FunctionalInterface {
+        /// Number of fixed formal arguments preceding any rest parameter
+        /// (`Some(0..=16)` for arity-specialized `*Function0..16` / `*FunctionR0..16`;
+        /// `None` for unspecialized `Function` or variadic `*FunctionN`).
+        fixed_arity: Option<u8>,
+        /// Whether the functional interface packs trailing arguments into a rest parameter.
+        has_rest: bool,
+        /// Throwing contract of the functional interface.
+        throwing: StaticFnThrowKind,
+    },
+    /// Abstract lambda base class (`LambdaObject`, `LambdaValue`, `LambdaN`,
+    /// `Lambda{0..16}`, `LambdaR{0..16}`).
+    LambdaBase {
+        /// Fixed formal arity (`None` for `LambdaObject`, `LambdaValue`, and
+        /// variadic `LambdaN`; `Some(0..=16)` for arity-specialized bases).
+        fixed_arity: Option<u8>,
+        /// Whether the lambda base accepts a rest parameter (`LambdaN`, `LambdaR*`).
+        has_rest: bool,
+    },
+    /// Compiler-synthesized concrete closure carrier class.
+    LambdaCarrier,
+    /// Compiler-synthesized anonymous interface object-literal backing class.
+    InterfaceObjectLiteral,
+    /// Compiler-synthesized `Partial<T>` wrapper class.
+    PartialWrapper,
+}
+
+/// Lossless frontend-neutral static type-descriptor shape attached to a
+/// [`ClassData`] record (`#146`).
+///
+/// Format bridges populate [`ClassData::static_type`] once at lift so
+/// downstream optimization, call-graph, taint, and decompilation passes query
+/// structured type shapes directly without re-parsing raw container descriptor
+/// strings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StaticClassType {
+    /// Nominal class, interface, enum, stdlib wrapper, or synthetic carrier.
+    Nominal(StaticNominalRole),
+    /// Fixed-length typed runtime array (`[I`, `[U`, `[L...;`, `[[D`, …),
+    /// preserving signed vs. unsigned element types losslessly.
+    FixedArray {
+        /// Element type (`Ty::Any` for `[A` or non-`Void` [`Ty::Static`] scalar
+        /// / [`StaticTy::Reference`] to a non-`PrimitiveReflect` class).
+        elem: Ty,
+    },
+    /// Non-empty direct union member list (`{U...}`), with inline [`Ty::Union`]
+    /// slices flattened and deduplicated in encounter order (`N20`).
+    Union {
+        /// Non-empty deduplicated member types (`Ty::Any` or non-`Void`
+        /// [`Ty::Static`]) in encounter order.
+        members: Box<[Ty]>,
+    },
+    /// Reflection pseudo-class target for [`crate::Op::LoadType`] on scalar
+    /// primitives, `void`, or `any`.
+    PrimitiveReflect(Ty),
+}
+
+impl Default for StaticClassType {
+    #[inline]
+    fn default() -> Self {
+        Self::Nominal(StaticNominalRole::Regular)
+    }
+}
+
+impl StaticClassType {
+    /// Extract the [`StaticNominalRole`] when `self` is [`Self::Nominal`], or
+    /// `None` for `FixedArray`, `Union`, and `PrimitiveReflect`.
+    #[must_use]
+    #[inline]
+    pub const fn nominal_role(&self) -> Option<StaticNominalRole> {
+        match self {
+            Self::Nominal(role) => Some(*role),
+            Self::FixedArray { .. } | Self::Union { .. } | Self::PrimitiveReflect(_) => None,
+        }
+    }
+
+    /// Return `true` iff `self` is the default [`Self::Nominal`]`(`[`StaticNominalRole::Regular`]`)`.
+    #[must_use]
+    #[inline]
+    pub const fn is_default_regular(&self) -> bool {
+        matches!(self, Self::Nominal(StaticNominalRole::Regular))
+    }
+
+    /// Approximate heap bytes owned by this [`StaticClassType`] payload
+    /// (boxed [`Self::Union`] member slices and any nested [`Ty::Union`] slices).
+    #[must_use]
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        match self {
+            Self::Nominal(_) => 0,
+            Self::FixedArray { elem } | Self::PrimitiveReflect(elem) => Ty::heap_bytes(elem),
+            Self::Union { members } => {
+                let mut bytes = slice_cap_bytes::<Ty>(members.len());
+                for member in members.iter() {
+                    bytes = bytes.saturating_add(Ty::heap_bytes(member));
+                }
+                bytes
+            }
+        }
+    }
+}
+
+/// Compiler-synthesized or semantic callable role of a [`FunctionData`] under
+/// [`Dialect::StaticArkTS`] (`#146`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StaticCallableRole {
+    /// Ordinary user or library method, function, or constructor.
+    #[default]
+    Regular,
+    /// Property getter accessor method (`%%get-*`).
+    AccessorGetter,
+    /// Property setter accessor method (`%%set-*`).
+    AccessorSetter,
+    /// Compiler-lowered stackless coroutine implementation body (`%%async-*`).
+    AsyncImpl,
+    /// Closure / functional-interface `invoke*` / `invokeR*` / `invokeN` /
+    /// `$_invoke` dispatch entry.
+    ClosureInvoke {
+        /// Number of fixed formal parameters preceding any rest parameter
+        /// (`Some(0..=16)` for `invoke0..16` / `invokeR0..16`; `None` for
+        /// `invokeN` or `$_invoke`).
+        fixed_arity: Option<u8>,
+        /// Whether trailing arguments are packed into a rest parameter.
+        has_rest: bool,
+    },
+    /// Compiler-lifted lambda body method invoked by a [`StaticNominalRole::LambdaCarrier`].
+    LambdaBody,
+}
+
 /// Calling-convention and execution dialect of a function or module (`D6`,
 /// `ADR-26`).
 ///
@@ -313,6 +486,10 @@ pub struct ClassData {
     /// Semantic role of this class record (`Normal`, `Global`, `ModuleRecord`,
     /// or `Metadata`).
     pub role: ClassRole,
+    /// Structured static type-descriptor shape (`Nominal`, `FixedArray`,
+    /// `Union`, or `PrimitiveReflect`; defaults to
+    /// `StaticClassType::Nominal(StaticNominalRole::Regular)`).
+    pub static_type: StaticClassType,
     /// Superclass, as an index into the module's own class table.
     pub super_class: Option<ClassId>,
     /// Implemented interfaces, as module class-table indices.
@@ -344,6 +521,7 @@ impl ClassData {
             modifiers: Modifiers::NONE,
             source_lang: SourceLang::EcmaScript,
             role: ClassRole::Normal,
+            static_type: StaticClassType::default(),
             super_class: None,
             interfaces: Vec::new(),
             fields: Vec::new(),
@@ -511,7 +689,7 @@ pub struct Module {
     pub sym: SymbolTable,
     /// Typed constants, incl. array/object literal shapes.
     pub consts: ConstPool,
-    /// Class table. [`StaticTy::Reference`](crate::ty::StaticTy::Reference)
+    /// Class table. [`StaticTy::Reference`]
     /// and [`crate::function::FunctionData::class_id`] index this.
     pub classes: Vec<ClassData>,
     /// Function table (metadata + body graphs).
@@ -687,6 +865,7 @@ impl Module {
 
         for cls in &self.classes {
             bytes = bytes
+                .saturating_add(cls.static_type.heap_bytes())
                 .saturating_add(slice_cap_bytes::<ClassId>(cls.interfaces.capacity()))
                 .saturating_add(slice_cap_bytes::<FieldData>(cls.fields.capacity()))
                 .saturating_add(slice_cap_bytes::<FuncId>(cls.methods.capacity()))
