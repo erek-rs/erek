@@ -41,8 +41,8 @@ use crate::summary::SummaryRegistry;
 
 use super::super::TaintProblem;
 use super::super::channel::{
-    CandInst, DecodedScopeKey, HARNESS_PUB_TAG, OVERFLOW_CASE3_PUB_TAG, POST_ENTRY_POS,
-    PidGroupedPostings,
+    CandInst, DecodedScopeKey, EnterRootsSlice, HARNESS_PUB_TAG, OVERFLOW_CASE3_PUB_TAG,
+    POST_ENTRY_POS, PidGroupedPostings,
 };
 use super::super::lex_env::lex_slot_sym;
 
@@ -1797,6 +1797,707 @@ fn wave44_harness_proj_batch_memo_across_bases_and_min_max_pos_parity() {
                     assert_eq!(sf, df, "sink local fact mismatch at {iid:?}");
                 }
             }
+        }
+    }
+}
+
+/// Suite 4: Pre-indexed `ChannelObserverIndex` harness-root postings (`all_enter_roots`,
+/// `harness_callee_set`, `roots_by_h_call`, `roots_by_callee`, `roots_by_callee_class`)
+/// and `idx_allowed_enter_harness_roots` 100% bit-exact equivalence across `Heap` (harness
+/// alloc, `NewLexEnv` slot-sensitive & non-exiting, Rung-2 `hr`/`ms`/`gl`/`mc`/
+/// `class_container_slots`, non-exiting local site), `Global` (named, unread, and dynamic
+/// `DYN_GLOBAL_ANY_SYM`), `ModuleVar`, `LexVar`, `Heap(Unknown)`, and `Local` at both
+/// Rung 2 and Rung 0.
+#[test]
+fn enter_harness_root_postings_match_naive_across_all_taint_bases_and_escape_labels() {
+    use erek_analysis::dataflow::heap::Rung0AliasOracle;
+
+    use super::super::lex_env::DYN_GLOBAL_ANY_SYM;
+    use crate::reactive::scoped_param_sym;
+
+    let (mut m, cid0) = mk_esm_module("Lpostings/Mod0;");
+    let s_exp0 = m.sym.intern("exp0");
+    let s_exp1 = m.sym.intern("exp1");
+    if let Some(erek_ir::ModuleRecordKind::Esm(esm)) =
+        m.module_records.get_mut(0).map(|r| &mut r.kind)
+    {
+        esm.exports.push(ExportDecl::Local {
+            export_name: s_exp0,
+            local_name: s_exp0,
+        });
+        esm.exports.push(ExportDecl::Local {
+            export_name: s_exp1,
+            local_name: s_exp1,
+        });
+    }
+    let cid1 = ClassId::new(1);
+    let d_mod1 = m.sym.intern("Lpostings/Mod1;");
+    let mut c1 = ClassData::new(d_mod1, d_mod1);
+    c1.role = erek_ir::ClassRole::ModuleRecord;
+    m.classes.push(c1);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_mod1,
+        owner_class: Some(cid1),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule::default()),
+    });
+
+    let cid2 = ClassId::new(2);
+    let d_mod2 = m.sym.intern("Lpostings/Mod2;");
+    let mut c2 = ClassData::new(d_mod2, d_mod2);
+    c2.role = erek_ir::ClassRole::ModuleRecord;
+    m.classes.push(c2);
+    m.add_module_record(erek_ir::ModuleRecord {
+        name: d_mod2,
+        owner_class: Some(cid2),
+        entry_func: None,
+        kind: erek_ir::ModuleRecordKind::Esm(EsModule::default()),
+    });
+
+    let s_src = m.sym.intern("SRC_POSTINGS");
+    let s_sink = m.sym.intern("sink_postings");
+    let s_ext_unk = m.sym.intern("extUnknownProducer");
+    let s_ext_esc = m.sym.intern("extUnknownSink");
+    let s_g_named = m.sym.intern("G_NAMED_POST");
+    let s_g_heap = m.sym.intern("G_HEAP_ESC_POST");
+    let s_g_unread = m.sym.intern("G_UNREAD_POST");
+    let s_dyn_k = m.sym.intern("DYN_KEY_POST");
+    let s_child = m.sym.intern("child");
+    let s_render = m.sym.intern("render");
+    let s_scoped = scoped_param_sym(7);
+    let shape = m.consts.push_object([]);
+
+    let seed_and_sink = |m: &mut Module, b: BlockId| {
+        let vs = get_global(m, b, s_src);
+        let _ = call_sink(m, b, s_sink, vs);
+    };
+
+    // Component A (`cid0`) + `hr` child sites (`site_hr_local` and `site_hr_unk`).
+    let (f_comp_a_ctor, b_ac) = add_fn_in(&mut m, cid0, "CompA_ctor", FunctionKind::Constructor, 3);
+    let p_a_this = m.functions[f_comp_a_ctor.index()].params[2];
+    seed_and_sink(&mut m, b_ac);
+    let (site_hr_local, v_hr_loc) = push_op(&mut m, b_ac, Op::AllocObject { shape }, true);
+    let _ = push_op(
+        &mut m,
+        b_ac,
+        Op::StoreProp {
+            object: p_a_this,
+            name: s_child,
+            value: v_hr_loc,
+        },
+        false,
+    );
+    let (site_hr_unk, v_hr_unk) = push_op(&mut m, b_ac, Op::AllocObject { shape }, true);
+    let _ = push_op(
+        &mut m,
+        b_ac,
+        Op::StoreProp {
+            object: p_a_this,
+            name: s_render,
+            value: v_hr_unk,
+        },
+        false,
+    );
+    let v_ext_esc_a = get_global(&mut m, b_ac, s_ext_esc);
+    let _ = push_op(
+        &mut m,
+        b_ac,
+        Op::Call {
+            callee: v_ext_esc_a,
+            this: None,
+            args: vec![v_hr_unk],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let _ = push_op(
+        &mut m,
+        b_ac,
+        Op::Return {
+            value: Some(p_a_this),
+        },
+        false,
+    );
+
+    let (f_comp_a_render, b_ar) =
+        add_fn_in(&mut m, cid0, "CompA_render", FunctionKind::Function, 3);
+    seed_and_sink(&mut m, b_ar);
+    let _ = push_op(&mut m, b_ar, Op::Return { value: None }, false);
+
+    // Component B (`cid1`).
+    let (f_comp_b_ctor, b_bc) = add_fn_in(&mut m, cid1, "CompB_ctor", FunctionKind::Constructor, 3);
+    let p_b_this = m.functions[f_comp_b_ctor.index()].params[2];
+    seed_and_sink(&mut m, b_bc);
+    let _ = push_op(
+        &mut m,
+        b_bc,
+        Op::Return {
+            value: Some(p_b_this),
+        },
+        false,
+    );
+    let (f_comp_b_render, b_br) =
+        add_fn_in(&mut m, cid1, "CompB_render", FunctionKind::Function, 3);
+    seed_and_sink(&mut m, b_br);
+    let _ = push_op(&mut m, b_br, Op::Return { value: None }, false);
+
+    // Closure readers for `func_main_0` lexical env slots 0 and 1 (`cid0`).
+    let (f_env_s0, b_es0) = add_fn_in(&mut m, cid0, "env_slot0_cb", FunctionKind::Arrow, 3);
+    let (_, v_l0) = push_op(
+        &mut m,
+        b_es0,
+        Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
+            level: 0,
+            slot: 0,
+            kind: LexEnvKind::Plain,
+        },
+        true,
+    );
+    let _ = call_sink(&mut m, b_es0, s_sink, v_l0);
+    let _ = push_op(&mut m, b_es0, Op::Return { value: None }, false);
+
+    let (f_env_s1, b_es1) = add_fn_in(&mut m, cid0, "env_slot1_cb", FunctionKind::Arrow, 3);
+    let (_, v_l1) = push_op(
+        &mut m,
+        b_es1,
+        Op::GetLexVar {
+            env: erek_ir::EnvBase::Current,
+            level: 0,
+            slot: 1,
+            kind: LexEnvKind::Plain,
+        },
+        true,
+    );
+    let _ = call_sink(&mut m, b_es1, s_sink, v_l1);
+    let _ = push_op(&mut m, b_es1, Op::Return { value: None }, false);
+
+    // Non-exiting local `NewLexEnv` owner (`cid0`) + non-exiting local `AllocObject`.
+    let (f_local_helper, b_lh) =
+        add_fn_in(&mut m, cid0, "local_env_helper", FunctionKind::Arrow, 3);
+    let _ = push_op(&mut m, b_lh, Op::Return { value: None }, false);
+
+    let (f_non_exit, b_ne) = add_fn_in(&mut m, cid0, "non_exit_owner", FunctionKind::Function, 3);
+    seed_and_sink(&mut m, b_ne);
+    let (env_non_exit, _) = push_op(
+        &mut m,
+        b_ne,
+        Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
+            num_vars: 1,
+            kind: LexEnvKind::Plain,
+        },
+        false,
+    );
+    let (_, v_lh_fn) = push_op(
+        &mut m,
+        b_ne,
+        Op::DefineFunc {
+            body: f_local_helper,
+            env: erek_ir::EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+        true,
+    );
+    let _ = push_op(
+        &mut m,
+        b_ne,
+        Op::Call {
+            callee: v_lh_fn,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let _ = push_op(&mut m, b_ne, Op::PopLexEnv, false);
+    let (site_non_exit, _) = push_op(&mut m, b_ne, Op::AllocObject { shape }, true);
+    let _ = push_op(&mut m, b_ne, Op::Return { value: None }, false);
+
+    // `cid0` `func_main_0`: allocates `env_main` (`NewLexEnv` slots 0 & 1) + `site_mc` (`ESC_MC`).
+    let (f_main0, b_m0) = add_fn_in(&mut m, cid0, "func_main_0", FunctionKind::Function, 3);
+    seed_and_sink(&mut m, b_m0);
+    let (env_main, _) = push_op(
+        &mut m,
+        b_m0,
+        Op::NewLexEnv {
+            parent: erek_ir::EnvBase::Current,
+            num_vars: 2,
+            kind: LexEnvKind::Plain,
+        },
+        false,
+    );
+    let (_, v_es0_fn) = push_op(
+        &mut m,
+        b_m0,
+        Op::DefineFunc {
+            body: f_env_s0,
+            env: erek_ir::EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+        true,
+    );
+    let (_, v_es1_fn) = push_op(
+        &mut m,
+        b_m0,
+        Op::DefineFunc {
+            body: f_env_s1,
+            env: erek_ir::EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+        true,
+    );
+    let v_ext_m0 = get_global(&mut m, b_m0, s_ext_esc);
+    let _ = push_op(
+        &mut m,
+        b_m0,
+        Op::Call {
+            callee: v_ext_m0,
+            this: None,
+            args: vec![v_es0_fn, v_es1_fn],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let (site_mc, v_mc) = push_op(&mut m, b_m0, Op::AllocObject { shape }, true);
+    let _ = push_op(&mut m, b_m0, Op::Return { value: Some(v_mc) }, false);
+
+    // `ms`, `gl`, and `class_container_slots` publishers in `cid0` (non-`func_main_0`).
+    let (f_pub_esc, b_pe) = add_fn_in(&mut m, cid0, "pub_escape_sites", FunctionKind::Function, 3);
+    seed_and_sink(&mut m, b_pe);
+    let (site_ms, v_ms) = push_op(&mut m, b_pe, Op::AllocObject { shape }, true);
+    let _ = push_op(
+        &mut m,
+        b_pe,
+        Op::StoreModuleVar {
+            index: 0,
+            value: v_ms,
+        },
+        false,
+    );
+    let (site_gl, v_gl) = push_op(&mut m, b_pe, Op::AllocObject { shape }, true);
+    let _ = push_op(
+        &mut m,
+        b_pe,
+        Op::StoreGlobal {
+            name: s_g_heap,
+            value: v_gl,
+        },
+        false,
+    );
+    let v_unk_prod = get_global(&mut m, b_pe, s_ext_unk);
+    let (_, v_unk_container) = push_op(
+        &mut m,
+        b_pe,
+        Op::Call {
+            callee: v_unk_prod,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::Direct,
+        },
+        true,
+    );
+    let _ = push_op(
+        &mut m,
+        b_pe,
+        Op::StoreModuleVar {
+            index: 1,
+            value: v_unk_container,
+        },
+        false,
+    );
+    let (site_cls_cont, v_cc) = push_op(&mut m, b_pe, Op::AllocObject { shape }, true);
+    let v_ext_pe = get_global(&mut m, b_pe, s_ext_esc);
+    let _ = push_op(
+        &mut m,
+        b_pe,
+        Op::Call {
+            callee: v_ext_pe,
+            this: None,
+            args: vec![v_cc],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let _ = push_op(&mut m, b_pe, Op::Return { value: None }, false);
+
+    // Dedicated state readers across `cid0`, `cid1`, and `cid2`.
+    let (f_mod0_rd, b_mr0) = add_fn_in(&mut m, cid0, "mod0_slot0_rd", FunctionKind::Function, 3);
+    let (_, v_mv0) = push_op(
+        &mut m,
+        b_mr0,
+        Op::LoadModuleVar {
+            index: 0,
+            kind: ModuleVarKind::Local,
+        },
+        true,
+    );
+    let _ = call_sink(&mut m, b_mr0, s_sink, v_mv0);
+    seed_and_sink(&mut m, b_mr0);
+    let _ = push_op(&mut m, b_mr0, Op::Return { value: None }, false);
+
+    let (f_cont_rd, b_crd) = add_fn_in(&mut m, cid0, "mod0_slot1_rd", FunctionKind::Function, 3);
+    let (_, v_mv1) = push_op(
+        &mut m,
+        b_crd,
+        Op::LoadModuleVar {
+            index: 1,
+            kind: ModuleVarKind::Local,
+        },
+        true,
+    );
+    let _ = call_sink(&mut m, b_crd, s_sink, v_mv1);
+    seed_and_sink(&mut m, b_crd);
+    let _ = push_op(&mut m, b_crd, Op::Return { value: None }, false);
+
+    let (f_gn_rd, b_gn) = add_fn_in(&mut m, cid1, "glob_named_rd", FunctionKind::Function, 3);
+    let v_gn = get_global(&mut m, b_gn, s_g_named);
+    let _ = call_sink(&mut m, b_gn, s_sink, v_gn);
+    seed_and_sink(&mut m, b_gn);
+    let _ = push_op(&mut m, b_gn, Op::Return { value: None }, false);
+
+    let (f_gh_rd, b_gh) = add_fn_in(&mut m, cid1, "glob_heap_rd", FunctionKind::Function, 3);
+    let v_gh = get_global(&mut m, b_gh, s_g_heap);
+    let _ = call_sink(&mut m, b_gh, s_sink, v_gh);
+    seed_and_sink(&mut m, b_gh);
+    let _ = push_op(&mut m, b_gh, Op::Return { value: None }, false);
+
+    let (f_dyn_g_rd, b_dg) = add_fn_in(&mut m, cid2, "dyn_glob_rd", FunctionKind::Function, 3);
+    let (_, v_gobj) = push_op(&mut m, b_dg, Op::LoadGlobalObject, true);
+    let v_dk = get_global(&mut m, b_dg, s_dyn_k);
+    let (_, v_dg_val) = push_op(
+        &mut m,
+        b_dg,
+        Op::LoadPropDyn {
+            object: v_gobj,
+            key: v_dk,
+        },
+        true,
+    );
+    let _ = call_sink(&mut m, b_dg, s_sink, v_dg_val);
+    seed_and_sink(&mut m, b_dg);
+    let _ = push_op(&mut m, b_dg, Op::Return { value: None }, false);
+
+    let (f_iso_cid2, b_iso) = add_fn_in(&mut m, cid2, "isolated_cid2", FunctionKind::Function, 3);
+    seed_and_sink(&mut m, b_iso);
+    let _ = push_op(&mut m, b_iso, Op::Return { value: None }, false);
+
+    // Synthetic lifecycle harness dispatching all component instances and root callbacks.
+    let (h_fid, b_h) = add_fn_in(
+        &mut m,
+        cid0,
+        "__erek_lifecycle_harness__",
+        FunctionKind::Function,
+        3,
+    );
+    let emit_h_call =
+        |m: &mut Module, b: BlockId, body: FuncId, this_arg: Option<ValueId>, kind: CallKind| {
+            let (_, vf) = push_op(
+                m,
+                b,
+                Op::DefineFunc {
+                    body,
+                    env: erek_ir::EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+                true,
+            );
+            push_op(
+                m,
+                b,
+                Op::Call {
+                    callee: vf,
+                    this: this_arg,
+                    args: Vec::new(),
+                    kind,
+                },
+                matches!(kind, CallKind::New),
+            )
+        };
+    let (h_alloc_a, v_comp_a) = emit_h_call(&mut m, b_h, f_comp_a_ctor, None, CallKind::New);
+    let (h_call_a1, _) = emit_h_call(
+        &mut m,
+        b_h,
+        f_comp_a_render,
+        Some(v_comp_a),
+        CallKind::Dynamic,
+    );
+    let (h_call_a2, _) = emit_h_call(
+        &mut m,
+        b_h,
+        f_comp_a_render,
+        Some(v_comp_a),
+        CallKind::Dynamic,
+    );
+    let (h_call_a_direct, _) = emit_h_call(&mut m, b_h, f_comp_a_render, None, CallKind::Direct);
+    let (h_alloc_b, v_comp_b) = emit_h_call(&mut m, b_h, f_comp_b_ctor, None, CallKind::New);
+    let _ = emit_h_call(
+        &mut m,
+        b_h,
+        f_comp_b_render,
+        Some(v_comp_b),
+        CallKind::Dynamic,
+    );
+    for &target in &[
+        f_main0, f_pub_esc, f_env_s0, f_env_s1, f_non_exit, f_mod0_rd, f_cont_rd, f_gn_rd, f_gh_rd,
+        f_dyn_g_rd, f_iso_cid2,
+    ] {
+        let _ = emit_h_call(&mut m, b_h, target, None, CallKind::Direct);
+    }
+    let _ = push_op(&mut m, b_h, Op::Return { value: None }, false);
+
+    let cfg = TaintConfig {
+        lifecycle_harness: false,
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "SRC_POSTINGS".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "sink_postings".to_owned(),
+        }],
+        ..TaintConfig::default()
+    };
+
+    let links = ModuleLinkTable::build(&m);
+    let prop_stores = ClassPropStores::build(&m);
+    let base_cg = CallGraph::build_with_links(&m, &links);
+    let pta_cfg = PtaConfig {
+        harness_func: Some(h_fid),
+        ..PtaConfig::default()
+    };
+    let PtaParts {
+        graph: cg,
+        tables,
+        stats,
+    } = analyze_with_links_and_roots(&m, &links, &base_cg, &pta_cfg, None).into_parts();
+    let reg = SummaryRegistry::with_builtins();
+
+    let facts = vec![
+        ("Local", TaintFact::local(v_comp_a)),
+        (
+            "LexVar",
+            TaintFact {
+                base: TaintBase::LexVar(0, 0),
+                fields: FieldChain::new(),
+            },
+        ),
+        (
+            "Heap(Unknown)",
+            TaintFact {
+                base: TaintBase::Heap(HeapKey::Unknown),
+                fields: FieldChain::new(),
+            },
+        ),
+        (
+            "Heap(harness_alloc_a)",
+            TaintFact {
+                base: TaintBase::Heap(HeapKey::weak(h_alloc_a)),
+                fields: FieldChain::new(),
+            },
+        ),
+        (
+            "Heap(harness_alloc_b)",
+            TaintFact {
+                base: TaintBase::Heap(HeapKey::weak(h_alloc_b)),
+                fields: FieldChain::new(),
+            },
+        ),
+        (
+            "Heap(hr_local)",
+            TaintFact {
+                base: TaintBase::Heap(HeapKey::weak(site_hr_local)),
+                fields: FieldChain::new(),
+            },
+        ),
+        (
+            "Heap(hr_unk)",
+            TaintFact {
+                base: TaintBase::Heap(HeapKey::weak(site_hr_unk)),
+                fields: FieldChain::new(),
+            },
+        ),
+        (
+            "Heap(ms)",
+            TaintFact {
+                base: TaintBase::Heap(HeapKey::weak(site_ms)),
+                fields: FieldChain::new(),
+            },
+        ),
+        (
+            "Heap(gl)",
+            TaintFact {
+                base: TaintBase::Heap(HeapKey::weak(site_gl)),
+                fields: FieldChain::new(),
+            },
+        ),
+        (
+            "Heap(mc)",
+            TaintFact {
+                base: TaintBase::Heap(HeapKey::weak(site_mc)),
+                fields: FieldChain::new(),
+            },
+        ),
+        (
+            "Heap(class_container_slots)",
+            TaintFact {
+                base: TaintBase::Heap(HeapKey::weak(site_cls_cont)),
+                fields: FieldChain::new(),
+            },
+        ),
+        (
+            "Heap(non_exiting)",
+            TaintFact {
+                base: TaintBase::Heap(HeapKey::weak(site_non_exit)),
+                fields: FieldChain::new(),
+            },
+        ),
+        (
+            "Heap(env_main_slot0)",
+            TaintFact {
+                base: TaintBase::Heap(HeapKey::weak(env_main)),
+                fields: FieldChain::new().pushed(FieldKey::Named(lex_slot_sym(0)), 8),
+            },
+        ),
+        (
+            "Heap(env_main_slot1)",
+            TaintFact {
+                base: TaintBase::Heap(HeapKey::weak(env_main)),
+                fields: FieldChain::new().pushed(FieldKey::Named(lex_slot_sym(1)), 8),
+            },
+        ),
+        (
+            "Heap(env_main_any)",
+            TaintFact {
+                base: TaintBase::Heap(HeapKey::weak(env_main)),
+                fields: FieldChain::new(),
+            },
+        ),
+        (
+            "Heap(env_non_exit)",
+            TaintFact {
+                base: TaintBase::Heap(HeapKey::weak(env_non_exit)),
+                fields: FieldChain::new().pushed(FieldKey::Named(lex_slot_sym(0)), 8),
+            },
+        ),
+        (
+            "Global(named)",
+            TaintFact {
+                base: TaintBase::Global(s_g_named),
+                fields: FieldChain::new(),
+            },
+        ),
+        (
+            "Global(unread)",
+            TaintFact {
+                base: TaintBase::Global(s_g_unread),
+                fields: FieldChain::new(),
+            },
+        ),
+        (
+            "Global(DYN_GLOBAL_ANY_SYM)",
+            TaintFact {
+                base: TaintBase::Global(DYN_GLOBAL_ANY_SYM),
+                fields: FieldChain::new(),
+            },
+        ),
+        (
+            "Global(scoped_param)",
+            TaintFact {
+                base: TaintBase::Global(s_scoped),
+                fields: FieldChain::new(),
+            },
+        ),
+        (
+            "ModuleVar(cid0, 0)",
+            TaintFact {
+                base: TaintBase::ModuleVar(cid0, 0),
+                fields: FieldChain::new(),
+            },
+        ),
+        (
+            "ModuleVar(cid0, 99)",
+            TaintFact {
+                base: TaintBase::ModuleVar(cid0, 99),
+                fields: FieldChain::new(),
+            },
+        ),
+    ];
+
+    for (rung_label, oracle) in [
+        (
+            "Rung2",
+            Oracle::rung2(Rung2AliasOracle::new(&m, tables, stats)),
+        ),
+        ("Rung0", Oracle::Rung0(Rung0AliasOracle::new(&m))),
+    ] {
+        let prob = TaintProblem::new_with_indexed(
+            &m,
+            Cow::Borrowed(&links),
+            prop_stores.clone(),
+            &cg,
+            oracle,
+            &reg,
+            &cfg,
+            Some(h_fid),
+        );
+        let idx = prob.build_channel_observer_index(&m);
+        assert!(
+            idx.harness_roots.len() >= 15,
+            "expected >= 15 harness roots, got {}",
+            idx.harness_roots.len()
+        );
+        assert_eq!(idx.all_enter_roots.len(), idx.harness_roots.len());
+
+        let mut by_tag: super::super::DetHashMap<&str, EnterRootsSlice> =
+            super::super::DetHashMap::default();
+        for &(tag, ref tf) in &facts {
+            let mut naive: Vec<(u32, u32)> = Vec::new();
+            for &(r_idx, h_call, h_idx, callee) in idx.harness_roots.iter() {
+                if prob.allow_state_across_harness(h_call, callee, tf, true) {
+                    naive.push((r_idx, h_idx));
+                }
+            }
+            let fast = prob.idx_allowed_enter_harness_roots(&idx, tf);
+            assert_eq!(
+                fast.as_ref(),
+                naive.as_slice(),
+                "{rung_label} posting mismatch on {tag} ({tf:?})"
+            );
+            // Second lookup hits memo and returns identical slice.
+            let memoed = prob.idx_allowed_enter_harness_roots(&idx, tf);
+            assert_eq!(memoed.as_ref(), naive.as_slice());
+            by_tag.insert(tag, fast);
+        }
+
+        assert_eq!(by_tag["Local"].as_ref(), idx.all_enter_roots.as_ref());
+        assert!(by_tag["LexVar"].is_empty());
+        assert!(by_tag["Heap(Unknown)"].is_empty());
+        assert!(by_tag["Heap(non_exiting)"].is_empty());
+        assert!(by_tag["Heap(env_non_exit)"].is_empty());
+        assert!(by_tag["ModuleVar(cid0, 99)"].is_empty());
+        assert!(by_tag["Global(scoped_param)"].is_empty());
+        assert_eq!(by_tag["Heap(harness_alloc_a)"].len(), 3);
+        assert_ne!(
+            by_tag["Heap(env_main_slot0)"].as_ref(),
+            by_tag["Heap(env_main_slot1)"].as_ref()
+        );
+
+        if rung_label == "Rung2" {
+            let _ = (h_call_a1, h_call_a2, h_call_a_direct);
+            // `hr_local` matches the 3 `v_comp_a` calls (`matches_h_root`), whereas escaped `hr_unk`
+            // additionally matches `h_call_a_direct` (`labels.hr_callees`) and `f_cont_rd`
+            // (`class_container_slots[&cid0]`) = 5 roots!
+            assert_eq!(by_tag["Heap(hr_local)"].len(), 3);
+            assert_eq!(by_tag["Heap(hr_unk)"].len(), 5);
+            assert!(!by_tag["Heap(ms)"].is_empty());
+            assert!(!by_tag["Heap(gl)"].is_empty());
+            assert!(!by_tag["Heap(mc)"].is_empty());
+            assert_eq!(by_tag["Heap(class_container_slots)"].len(), 1);
+            assert!(by_tag["Global(named)"].len() > by_tag["Global(unread)"].len());
+            assert!(by_tag["Global(DYN_GLOBAL_ANY_SYM)"].len() > by_tag["Global(named)"].len());
         }
     }
 }

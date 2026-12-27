@@ -25,6 +25,7 @@ use crate::consts::sym_str;
 use crate::emit::PreparedFunc;
 use crate::expr::{Expr, Lit, ObjEntry};
 use crate::folds::{expr_children, leaf_exprs, stmt_uses_name};
+use crate::names::DecompileIndex;
 use crate::recover::Stmt;
 use crate::structure::{Leaf, SNode, SwitchCase};
 
@@ -32,30 +33,46 @@ use crate::structure::{Leaf, SNode, SwitchCase};
 /// `batch` in deterministic [`FuncId`] order (`N20`).
 pub(crate) fn desugar_hbc_v1_coroutines(
     module: &Module,
+    index: Option<&DecompileIndex>,
     batch: &mut BTreeMap<FuncId, PreparedFunc>,
 ) {
     if batch.len() < 2 {
         return;
     }
-    let mut create_gen_helpers: BTreeSet<FuncId> = BTreeSet::new();
-    let mut spawn_async_helpers: BTreeSet<FuncId> = BTreeSet::new();
-    for (fi, fd) in module.functions.iter().enumerate() {
-        let fid = FuncId::new(fi as u32);
-        let name = sym_str(module, fd.name);
-        if name == "__erek_hbc_create_generator" {
-            create_gen_helpers.insert(fid);
-        } else if name == "__erek_hbc_spawn_async" {
-            spawn_async_helpers.insert(fid);
+    let owned_create_gen;
+    let owned_spawn_async;
+    let (create_gen_helpers, spawn_async_helpers) = match index {
+        Some(idx) => {
+            if idx.hbc_create_gen_helpers.is_empty() {
+                return;
+            }
+            (&idx.hbc_create_gen_helpers, &idx.hbc_spawn_async_helpers)
         }
-    }
-    if create_gen_helpers.is_empty() {
-        return;
-    }
+        None => {
+            let mut cg: BTreeSet<FuncId> = BTreeSet::new();
+            let mut sa: BTreeSet<FuncId> = BTreeSet::new();
+            for (fi, fd) in module.functions.iter().enumerate() {
+                let fid = FuncId::new(fi as u32);
+                let name = sym_str(module, fd.name);
+                if name == "__erek_hbc_create_generator" {
+                    cg.insert(fid);
+                } else if name == "__erek_hbc_spawn_async" {
+                    sa.insert(fid);
+                }
+            }
+            if cg.is_empty() {
+                return;
+            }
+            owned_create_gen = cg;
+            owned_spawn_async = sa;
+            (&owned_create_gen, &owned_spawn_async)
+        }
+    };
 
     // 1. Identify all candidate V1 generator wrappers in deterministic FuncId order.
     let mut gen_wrappers: BTreeMap<FuncId, GenWrapperMatch> = BTreeMap::new();
     for (&fid, prep) in batch.iter() {
-        if let Some(gw) = match_gen_wrapper(prep, &create_gen_helpers) {
+        if let Some(gw) = match_gen_wrapper(prep, create_gen_helpers) {
             gen_wrappers.insert(fid, gw);
         }
     }
@@ -76,7 +93,7 @@ pub(crate) fn desugar_hbc_v1_coroutines(
                 fid,
                 prep,
                 batch,
-                &spawn_async_helpers,
+                spawn_async_helpers,
                 &gen_wrappers,
                 &slot_bindings,
             ) && !claimed_gens.contains(&aw.gen_fid)

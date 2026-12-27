@@ -14,11 +14,13 @@ impl BitSet {
     pub fn new(num_bits: usize) -> Self {
         Self {
             num_bits,
-            words: vec![0u64; num_bits.div_ceil(64)],
+            words: vec![0u64; words_for_bits(num_bits)],
         }
     }
 
     /// Logical bit capacity currently tracked by this bitset.
+    ///
+    /// Saturates at `usize::MAX` if bit index `usize::MAX` is explicitly set.
     #[must_use]
     #[inline]
     pub const fn len_bits(&self) -> usize {
@@ -28,7 +30,7 @@ impl BitSet {
     /// Resize the logical bit capacity to `new_num_bits`, zero-filling newly
     /// grown words or masking out bits `>= new_num_bits` when shrinking.
     pub fn resize(&mut self, new_num_bits: usize) {
-        let new_words = new_num_bits.div_ceil(64);
+        let new_words = words_for_bits(new_num_bits);
         self.words.resize(new_words, 0);
         let rem = new_num_bits & 63;
         if rem != 0
@@ -39,17 +41,25 @@ impl BitSet {
         self.num_bits = new_num_bits;
     }
 
+    /// Ensure `self.words` and `self.num_bits` cover bit position `bit`,
+    /// returning its `64`-bit word index (`bit >> 6`).
+    #[inline]
+    fn ensure_bit_capacity(&mut self, bit: usize) -> usize {
+        let plan = plan_bit_capacity(bit);
+        if plan.req_words > self.words.len() {
+            self.words.resize(plan.req_words, 0);
+        }
+        if plan.next_bits > self.num_bits {
+            self.num_bits = plan.next_bits;
+        }
+        plan.word_idx
+    }
+
     /// Set bit `idx` to `1` (growing the bitset automatically if `idx >= self.len_bits()`),
     /// returning `true` iff the bit transitioned from `0` to `1`.
     #[inline]
     pub fn set(&mut self, idx: usize) -> bool {
-        if idx >= self.num_bits {
-            self.num_bits = idx + 1;
-        }
-        let wi = idx >> 6;
-        if wi >= self.words.len() {
-            self.words.resize(wi + 1, 0);
-        }
+        let wi = self.ensure_bit_capacity(idx);
         let mask = 1u64 << (idx & 63);
         let prev = self.words[wi];
         self.words[wi] = prev | mask;
@@ -60,7 +70,7 @@ impl BitSet {
     /// Out-of-range indices safely return `false` without panicking or growing.
     #[inline]
     pub fn clear(&mut self, idx: usize) -> bool {
-        if idx >= self.num_bits {
+        if self.num_bits < usize::MAX && idx >= self.num_bits {
             return false;
         }
         let Some(slot) = self.words.get_mut(idx >> 6) else {
@@ -76,7 +86,7 @@ impl BitSet {
     #[must_use]
     #[inline]
     pub fn contains(&self, idx: usize) -> bool {
-        if idx >= self.num_bits {
+        if self.num_bits < usize::MAX && idx >= self.num_bits {
             return false;
         }
         self.words
@@ -101,7 +111,9 @@ impl BitSet {
     #[must_use]
     #[inline]
     pub fn count_ones(&self) -> usize {
-        self.words.iter().map(|w| w.count_ones() as usize).sum()
+        self.words
+            .iter()
+            .fold(0usize, |acc, w| acc.saturating_add(w.count_ones() as usize))
     }
 
     /// In-place bitwise OR (`self |= other`), growing `self` if `other` is wider
@@ -188,6 +200,36 @@ impl BitSet {
     }
 }
 
+/// Number of `64`-bit words required to store `num_bits` bit positions (`0..num_bits`).
+///
+/// Uses shift-and-mask arithmetic so `num_bits == usize::MAX` never overflows
+/// `usize` on 32-bit (`0xffff_ffff -> 0x0400_0000` words) or 64-bit targets.
+#[inline(always)]
+const fn words_for_bits(num_bits: usize) -> usize {
+    (num_bits >> 6) + if (num_bits & 63) != 0 { 1 } else { 0 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BitCapacityPlan {
+    word_idx: usize,
+    req_words: usize,
+    next_bits: usize,
+}
+
+/// Compute checked word sizing and saturating logical bit bound for addressing
+/// bit index `bit` without `bit + 1` wrap-around when `bit == usize::MAX`.
+#[inline(always)]
+fn plan_bit_capacity(bit: usize) -> BitCapacityPlan {
+    let word_idx = bit >> 6;
+    let req_words = word_idx.checked_add(1).expect("BitSet bit index overflow");
+    let next_bits = bit.saturating_add(1);
+    BitCapacityPlan {
+        word_idx,
+        req_words,
+        next_bits,
+    }
+}
+
 /// Ascending iterator over `1`-bit positions in a [`BitSet`].
 #[derive(Clone, Debug)]
 pub struct BitSetOnesIter<'a> {
@@ -214,8 +256,12 @@ impl Iterator for BitSetOnesIter<'_> {
         }
         let tz = self.cur_mask.trailing_zeros() as usize;
         self.cur_mask &= self.cur_mask - 1;
-        let bit = self.cur_base + tz;
-        (bit < self.num_bits).then_some(bit)
+        let bit = self.cur_base | tz;
+        if self.num_bits < usize::MAX && bit >= self.num_bits {
+            self.cur_mask = 0;
+            return None;
+        }
+        Some(bit)
     }
 }
 
@@ -275,5 +321,90 @@ mod tests {
         diff.clear_all();
         assert!(diff.is_empty());
         assert_eq!(diff.count_ones(), 0);
+    }
+
+    #[test]
+    fn bitset_word_boundaries_and_high_index_capacity_arithmetic() {
+        // Multi-word boundaries (`63`, `64`, `65`, `127`, `128`, `129`) and high bit indices.
+        assert_eq!(BitSet::new(0).words().len(), 0);
+        assert_eq!(BitSet::new(1).words().len(), 1);
+        assert_eq!(BitSet::new(63).words().len(), 1);
+        assert_eq!(BitSet::new(64).words().len(), 1);
+        assert_eq!(BitSet::new(65).words().len(), 2);
+        assert_eq!(BitSet::new(128).words().len(), 2);
+        assert_eq!(BitSet::new(129).words().len(), 3);
+
+        let mut bs = BitSet::new(0);
+        for &bit in &[
+            63usize, 64, 65, 127, 128, 129, 4095, 4096, 4097, 65_535, 65_536,
+        ] {
+            assert!(!bs.contains(bit));
+            assert!(bs.set(bit));
+            assert!(!bs.set(bit));
+            assert!(bs.contains(bit));
+            assert_eq!(bs.len_bits(), bit + 1);
+            assert_eq!(bs.words().len(), (bit >> 6) + 1);
+        }
+        assert_eq!(
+            bs.iter_ones().collect::<Vec<_>>(),
+            vec![63, 64, 65, 127, 128, 129, 4095, 4096, 4097, 65_535, 65_536]
+        );
+
+        // Shrink across `65 -> 64 -> 63` word boundaries, checking trailing-bit masking.
+        bs.resize(65);
+        assert_eq!(bs.words().len(), 2);
+        assert_eq!(bs.iter_ones().collect::<Vec<_>>(), vec![63, 64]);
+
+        bs.resize(64);
+        assert_eq!(bs.words().len(), 1);
+        assert!(!bs.contains(64));
+        assert_eq!(bs.iter_ones().collect::<Vec<_>>(), vec![63]);
+
+        bs.resize(63);
+        assert_eq!(bs.words().len(), 1);
+        assert!(!bs.contains(63));
+        assert!(bs.is_empty());
+
+        // Boundary arithmetic at `u32::MAX as usize` and `usize::MAX` (32-bit `i686` parity):
+        // `(usize::MAX >> 6) + 1` must never overflow and `next_bits` must never wrap to `0`.
+        assert_eq!(
+            plan_bit_capacity(63),
+            BitCapacityPlan {
+                word_idx: 0,
+                req_words: 1,
+                next_bits: 64,
+            }
+        );
+        assert_eq!(
+            plan_bit_capacity(64),
+            BitCapacityPlan {
+                word_idx: 1,
+                req_words: 2,
+                next_bits: 65,
+            }
+        );
+        assert_eq!(
+            plan_bit_capacity(65),
+            BitCapacityPlan {
+                word_idx: 1,
+                req_words: 2,
+                next_bits: 66,
+            }
+        );
+
+        let u32_max_idx = u32::MAX as usize;
+        let u32_plan = plan_bit_capacity(u32_max_idx);
+        assert_eq!(u32_plan.word_idx, 0x03ff_ffff);
+        assert_eq!(u32_plan.req_words, 0x0400_0000);
+        assert_eq!(u32_plan.next_bits, u32_max_idx.saturating_add(1));
+        assert!(u32_plan.next_bits >= u32_max_idx);
+        assert_eq!(words_for_bits(u32_max_idx), 0x0400_0000);
+
+        let usize_max_plan = plan_bit_capacity(usize::MAX);
+        assert_eq!(usize_max_plan.word_idx, usize::MAX >> 6);
+        assert_eq!(usize_max_plan.req_words, (usize::MAX >> 6) + 1);
+        assert_eq!(usize_max_plan.next_bits, usize::MAX);
+        assert_ne!(usize_max_plan.next_bits, 0);
+        assert_eq!(words_for_bits(usize::MAX), (usize::MAX >> 6) + 1);
     }
 }

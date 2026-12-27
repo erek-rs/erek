@@ -46,6 +46,7 @@ pub(super) struct HarnessHeapEscape {
     site_to_scc: Box<[u32]>,
     scc_labels: Box<[Rc<SiteHarnessLabels>]>,
     scc_ms_gl_cone: std::cell::RefCell<super::DetHashMap<u32, Rc<super::FuncBitSet>>>,
+    non_rung2_multi_esm_cone: std::cell::RefCell<Option<Rc<super::FuncBitSet>>>,
     empty_labels: SiteHarnessLabels,
     pub(super) class_container_slots: HashMap<ClassId, Box<[u32]>>,
     pub(super) is_rung2: bool,
@@ -311,6 +312,7 @@ impl HarnessHeapEscape {
             site_to_scc: site_to_node.into_boxed_slice(),
             scc_labels: scc_labels.into_boxed_slice(),
             scc_ms_gl_cone: std::cell::RefCell::new(super::DetHashMap::default()),
+            non_rung2_multi_esm_cone: std::cell::RefCell::new(None),
             empty_labels: SiteHarnessLabels::empty(),
             class_container_slots,
             is_rung2,
@@ -704,6 +706,83 @@ impl<'m> TaintProblem<'m> {
                 .is_some_and(|cid| esc.class_container_slots.contains_key(&cid))
     }
 
+    pub(super) fn site_ms_gl_cone(
+        &self,
+        esc: &HarnessHeapEscape,
+        site: InstId,
+        labels: &SiteHarnessLabels,
+    ) -> Rc<super::FuncBitSet> {
+        let scc = esc
+            .site_to_scc
+            .get(site.index())
+            .copied()
+            .unwrap_or(u32::MAX);
+        if scc != u32::MAX
+            && let Some(rc) = esc.scc_ms_gl_cone.borrow().get(&scc).cloned()
+        {
+            return rc;
+        }
+        let mut union = super::FuncBitSet::new(self.module.functions.len());
+        for &(cid, slot) in labels.module_slots.iter() {
+            let _ = self.can_callee_read_module_var(cid, slot, FuncId::new(0));
+            if let Some(r) = self.module_var_readers.borrow().get(&(cid, slot)) {
+                union.or_with(r);
+            }
+        }
+        for &sym in labels.globals.iter() {
+            let _ = self.can_callee_read_global(sym, FuncId::new(0));
+            if let Some(r) = self.global_readers.borrow().get(&sym) {
+                union.or_with(r);
+            }
+        }
+        let rc = Rc::new(union);
+        if scc != u32::MAX {
+            esc.scc_ms_gl_cone.borrow_mut().insert(scc, Rc::clone(&rc));
+        }
+        rc
+    }
+
+    pub(super) fn non_rung2_multi_esm_harness_cone(
+        &self,
+        esc: &HarnessHeapEscape,
+    ) -> Rc<super::FuncBitSet> {
+        if let Some(rc) = esc.non_rung2_multi_esm_cone.borrow().as_ref().cloned() {
+            return rc;
+        }
+        let mut union = super::FuncBitSet::new(self.module.functions.len());
+        if !self.global_stores.is_empty() {
+            let mut syms: Vec<Sym> = self.global_stores.keys().copied().collect();
+            syms.sort_unstable();
+            for sym in syms {
+                let _ = self.can_callee_read_global(sym, FuncId::new(0));
+                if let Some(r) = self.global_readers.borrow().get(&sym) {
+                    union.or_with(r);
+                }
+            }
+        }
+        let _ = self.can_callee_read_lex_var(FuncId::new(0));
+        if let Some(r) = self.lex_var_readers.borrow().as_ref() {
+            union.or_with(r);
+        }
+        if !esc.class_container_slots.is_empty() {
+            let mut cids: Vec<ClassId> = esc.class_container_slots.keys().copied().collect();
+            cids.sort_unstable();
+            for cid in cids {
+                if let Some(slots) = esc.class_container_slots.get(&cid) {
+                    for &slot in slots.iter() {
+                        let _ = self.can_callee_read_module_var(cid, slot, FuncId::new(0));
+                        if let Some(r) = self.module_var_readers.borrow().get(&(cid, slot)) {
+                            union.or_with(r);
+                        }
+                    }
+                }
+            }
+        }
+        let rc = Rc::new(union);
+        *esc.non_rung2_multi_esm_cone.borrow_mut() = Some(Rc::clone(&rc));
+        rc
+    }
+
     pub(super) fn site_escapes_across_harness_to(&self, site: InstId, callee: FuncId) -> bool {
         self.ensure_harness_heap_escape();
         let esc_borrow = self.harness_heap_escape.borrow();
@@ -717,36 +796,7 @@ impl<'m> TaintProblem<'m> {
         if has_ms || has_gl || has_mc || has_hr {
             let labels = esc.labels_for(site);
             if has_ms || has_gl {
-                let scc = esc
-                    .site_to_scc
-                    .get(site.index())
-                    .copied()
-                    .unwrap_or(u32::MAX);
-                let cached = (scc != u32::MAX)
-                    .then(|| esc.scc_ms_gl_cone.borrow().get(&scc).cloned())
-                    .flatten();
-                let cone = if let Some(rc) = cached {
-                    rc
-                } else {
-                    let mut union = super::FuncBitSet::new(self.module.functions.len());
-                    for &(cid, slot) in labels.module_slots.iter() {
-                        let _ = self.can_callee_read_module_var(cid, slot, FuncId::new(0));
-                        if let Some(r) = self.module_var_readers.borrow().get(&(cid, slot)) {
-                            union.or_with(r);
-                        }
-                    }
-                    for &sym in labels.globals.iter() {
-                        let _ = self.can_callee_read_global(sym, FuncId::new(0));
-                        if let Some(r) = self.global_readers.borrow().get(&sym) {
-                            union.or_with(r);
-                        }
-                    }
-                    let rc = Rc::new(union);
-                    if scc != u32::MAX {
-                        esc.scc_ms_gl_cone.borrow_mut().insert(scc, Rc::clone(&rc));
-                    }
-                    rc
-                };
+                let cone = self.site_ms_gl_cone(esc, site, labels);
                 if cone.get(callee.index()) {
                     return true;
                 }
@@ -783,22 +833,8 @@ impl<'m> TaintProblem<'m> {
         if !self.links.has_multi_record_esm() {
             return true;
         }
-        if !self.global_stores.is_empty()
-            && self
-                .global_stores
-                .keys()
-                .any(|&sym| self.can_callee_read_global(sym, callee))
-        {
-            return true;
-        }
-        if self.can_callee_read_lex_var(callee) {
-            return true;
-        }
-        esc.class_container_slots.iter().any(|(&cid, slots)| {
-            slots
-                .iter()
-                .any(|&slot| self.can_callee_read_module_var(cid, slot, callee))
-        })
+        self.non_rung2_multi_esm_harness_cone(esc)
+            .get(callee.index())
     }
 
     pub(super) fn harness_call_accepts_state(

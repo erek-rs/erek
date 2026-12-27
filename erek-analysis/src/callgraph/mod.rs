@@ -58,7 +58,8 @@ pub use class_hierarchy::{
     resolve_static_virtual_method_on_class,
 };
 pub use closed_dispatch::{
-    ClosedDispatchIndex, ClosedDispatchOracle, NoAliasOracle, func_or_lit_defines_prop,
+    ClosedDispatchBudget, ClosedDispatchIndex, ClosedDispatchOracle, ClosedDispatchStatus,
+    DEFAULT_CLOSED_DISPATCH_STEP_BUDGET, NoAliasOracle, func_or_lit_defines_prop,
     is_closed_local_cb_arg,
 };
 pub use reactive::{

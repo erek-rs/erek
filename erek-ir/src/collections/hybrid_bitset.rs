@@ -366,6 +366,16 @@ fn trim_trailing_zero_words(words: &mut Vec<u64>) {
 }
 
 #[inline(always)]
+fn push_mask_bits(w: u32, mut mask: u64, out: &mut Vec<u32>) {
+    let base = w << 6;
+    while mask != 0 {
+        let tz = mask.trailing_zeros();
+        mask &= mask - 1;
+        out.push(base | tz);
+    }
+}
+
+#[inline(always)]
 fn find_word_block(blocks: &[(u32, u64)], w: u32) -> Result<usize, usize> {
     if blocks.len() <= 8 {
         for (i, &(bw, _)) in blocks.iter().enumerate() {
@@ -1054,6 +1064,321 @@ impl HybridBitSet {
                     self.repr = spilled_to_dense(*len, blocks);
                 }
                 self.len() - inline_n
+            }
+        }
+    }
+
+    /// Union all elements of `other` into `self` (`self |= other`), appending
+    /// every newly inserted `u32` (`other \ self_before`) to `newly_added` in
+    /// strictly ascending `u32` order without allocating a temporary difference
+    /// set (`N20`), and returning the count of newly inserted elements.
+    ///
+    /// Existing elements in `newly_added` are preserved (`newly_added` is not
+    /// cleared before appending).
+    pub fn union_into_vec(&mut self, other: &Self, newly_added: &mut Vec<u32>) -> usize {
+        if other.is_empty() {
+            return 0;
+        }
+        if let HybridRepr::Inline { len, vals } = &other.repr {
+            let mut added = 0usize;
+            for &id in &vals[..*len as usize] {
+                if self.insert(id) {
+                    newly_added.push(id);
+                    added += 1;
+                }
+            }
+            return added;
+        }
+        if self.is_empty() {
+            let added = other.len();
+            newly_added.reserve(added);
+            newly_added.extend(other.iter());
+            let u_added = self.union_with(other);
+            debug_assert_eq!(added, u_added);
+            return added;
+        }
+
+        match (&mut self.repr, &other.repr) {
+            (_, HybridRepr::Inline { len, vals }) => {
+                let mut added = 0usize;
+                for &id in &vals[..*len as usize] {
+                    if self.insert(id) {
+                        newly_added.push(id);
+                        added += 1;
+                    }
+                }
+                added
+            }
+            (
+                HybridRepr::Dense {
+                    len: s_len,
+                    words: s_words,
+                },
+                HybridRepr::Dense { words: o_words, .. },
+            ) => {
+                if o_words.len() > s_words.len() {
+                    s_words.resize(o_words.len(), 0);
+                }
+                let mut added = 0u32;
+                for (wi, (sw, &ow)) in s_words.iter_mut().zip(o_words.iter()).enumerate() {
+                    let newly = ow & !*sw;
+                    if newly != 0 {
+                        *sw |= ow;
+                        added += newly.count_ones();
+                        push_mask_bits(wi as u32, newly, newly_added);
+                    }
+                }
+                *s_len += added;
+                added as usize
+            }
+            (
+                HybridRepr::Dense {
+                    len: s_len,
+                    words: s_words,
+                },
+                HybridRepr::Spilled {
+                    blocks: o_blocks, ..
+                },
+            ) => {
+                let needed = o_blocks.last().map_or(0, |&(w, _)| w as usize + 1);
+                if needed > s_words.len() {
+                    s_words.resize(needed, 0);
+                }
+                let mut added = 0u32;
+                for &(ow, om) in o_blocks {
+                    let sw = &mut s_words[ow as usize];
+                    let newly = om & !*sw;
+                    if newly != 0 {
+                        *sw |= om;
+                        added += newly.count_ones();
+                        push_mask_bits(ow, newly, newly_added);
+                    }
+                }
+                *s_len += added;
+                added as usize
+            }
+            (
+                HybridRepr::Inline {
+                    len: s_len,
+                    vals: s_vals,
+                },
+                HybridRepr::Dense {
+                    len: o_len,
+                    words: o_words,
+                },
+            ) => {
+                let inline_n = *s_len as usize;
+                let saved = *s_vals;
+                let mut added = 0usize;
+                for (wi, &ow) in o_words.iter().enumerate() {
+                    if ow == 0 {
+                        continue;
+                    }
+                    let w = wi as u32;
+                    let mut sm = 0u64;
+                    for &v in &saved[..inline_n] {
+                        if (v >> 6) == w {
+                            sm |= 1u64 << (v & 63);
+                        }
+                    }
+                    let newly = ow & !sm;
+                    if newly != 0 {
+                        added += newly.count_ones() as usize;
+                        push_mask_bits(w, newly, newly_added);
+                    }
+                }
+                if added == 0 {
+                    return 0;
+                }
+                self.repr = HybridRepr::Dense {
+                    len: *o_len,
+                    words: o_words.clone(),
+                };
+                for &v in &saved[..inline_n] {
+                    self.insert(v);
+                }
+                added
+            }
+            (
+                HybridRepr::Inline {
+                    len: s_len,
+                    vals: s_vals,
+                },
+                HybridRepr::Spilled {
+                    len: o_len,
+                    blocks: o_blocks,
+                },
+            ) => {
+                let inline_n = *s_len as usize;
+                let saved = *s_vals;
+                let mut added = 0usize;
+                for &(ow, om) in o_blocks {
+                    let mut sm = 0u64;
+                    for &v in &saved[..inline_n] {
+                        if (v >> 6) == ow {
+                            sm |= 1u64 << (v & 63);
+                        }
+                    }
+                    let newly = om & !sm;
+                    if newly != 0 {
+                        added += newly.count_ones() as usize;
+                        push_mask_bits(ow, newly, newly_added);
+                    }
+                }
+                if added == 0 {
+                    return 0;
+                }
+                let mut blocks = Vec::with_capacity(o_blocks.len() + inline_n);
+                blocks.extend_from_slice(o_blocks);
+                self.repr = HybridRepr::Spilled {
+                    len: *o_len,
+                    blocks,
+                };
+                for &v in &saved[..inline_n] {
+                    self.insert(v);
+                }
+                if let HybridRepr::Spilled { len, blocks } = &self.repr
+                    && should_upgrade_to_dense(blocks)
+                {
+                    self.repr = spilled_to_dense(*len, blocks);
+                }
+                added
+            }
+            (
+                HybridRepr::Spilled {
+                    len: s_len,
+                    blocks: s_blocks,
+                },
+                HybridRepr::Dense { words: o_words, .. },
+            ) => {
+                let mut s_idx = 0usize;
+                let mut added = 0u32;
+                for (wi, &ow) in o_words.iter().enumerate() {
+                    if ow == 0 {
+                        continue;
+                    }
+                    let w = wi as u32;
+                    let sm = mask_at_word(s_blocks, &mut s_idx, w);
+                    let newly = ow & !sm;
+                    if newly != 0 {
+                        added += newly.count_ones();
+                        push_mask_bits(w, newly, newly_added);
+                    }
+                }
+                if added == 0 {
+                    return 0;
+                }
+                let s_needed = s_blocks.last().map_or(0, |&(w, _)| w as usize + 1);
+                let word_len = o_words.len().max(s_needed);
+                let mut words = Vec::with_capacity(word_len);
+                words.extend_from_slice(o_words);
+                if word_len > words.len() {
+                    words.resize(word_len, 0);
+                }
+                let new_total = *s_len + added;
+                for &(sw, sm) in s_blocks.iter() {
+                    words[sw as usize] |= sm;
+                }
+                self.repr = HybridRepr::Dense {
+                    len: new_total,
+                    words,
+                };
+                added as usize
+            }
+            (
+                HybridRepr::Spilled {
+                    len: s_len,
+                    blocks: s_blocks,
+                },
+                HybridRepr::Spilled {
+                    blocks: o_blocks, ..
+                },
+            ) => {
+                let mut is = 0usize;
+                let mut added_bits = 0u32;
+                let mut new_words = 0usize;
+                for &(ow, om) in o_blocks {
+                    while is < s_blocks.len() && s_blocks[is].0 < ow {
+                        is += 1;
+                    }
+                    if is < s_blocks.len() && s_blocks[is].0 == ow {
+                        let newly = om & !s_blocks[is].1;
+                        if newly != 0 {
+                            added_bits += newly.count_ones();
+                            push_mask_bits(ow, newly, newly_added);
+                        }
+                        is += 1;
+                    } else {
+                        added_bits += om.count_ones();
+                        new_words += 1;
+                        push_mask_bits(ow, om, newly_added);
+                    }
+                }
+                if added_bits == 0 {
+                    return 0;
+                }
+                if new_words == 0 {
+                    let mut is = 0usize;
+                    for &(ow, om) in o_blocks {
+                        while s_blocks[is].0 < ow {
+                            is += 1;
+                        }
+                        s_blocks[is].1 |= om;
+                        is += 1;
+                    }
+                    *s_len += added_bits;
+                    return added_bits as usize;
+                }
+                let old_s_len = s_blocks.len();
+                let new_s_len = old_s_len + new_words;
+                let max_w = s_blocks
+                    .last()
+                    .map_or(0, |&(w, _)| w)
+                    .max(o_blocks.last().map_or(0, |&(w, _)| w))
+                    as usize;
+                if should_upgrade_to_dense_dims(new_s_len, max_w) {
+                    let mut words = vec![0u64; max_w + 1];
+                    for &(w, m) in s_blocks.iter() {
+                        words[w as usize] = m;
+                    }
+                    for &(w, m) in o_blocks {
+                        words[w as usize] |= m;
+                    }
+                    let new_total = *s_len + added_bits;
+                    self.repr = HybridRepr::Dense {
+                        len: new_total,
+                        words,
+                    };
+                    return added_bits as usize;
+                }
+                s_blocks.resize(new_s_len, (0, 0));
+                let mut ia = old_s_len;
+                let mut ib = o_blocks.len();
+                let mut out = new_s_len;
+                while ia > 0 && ib > 0 {
+                    let (wa, ma) = s_blocks[ia - 1];
+                    let (wb, mb) = o_blocks[ib - 1];
+                    out -= 1;
+                    if wa > wb {
+                        s_blocks[out] = (wa, ma);
+                        ia -= 1;
+                    } else if wb > wa {
+                        s_blocks[out] = (wb, mb);
+                        ib -= 1;
+                    } else {
+                        s_blocks[out] = (wa, ma | mb);
+                        ia -= 1;
+                        ib -= 1;
+                    }
+                }
+                while ib > 0 {
+                    out -= 1;
+                    ib -= 1;
+                    s_blocks[out] = o_blocks[ib];
+                }
+                debug_assert_eq!(out, ia);
+                *s_len += added_bits;
+                added_bits as usize
             }
         }
     }
@@ -2112,5 +2437,74 @@ mod tests {
         assert!(!scratch.set.contains(1));
         assert!(scratch.set.remove(700));
         assert!(!scratch.set.remove(700));
+    }
+
+    #[test]
+    fn union_into_vec_matches_oracle_across_all_tier_pairs_and_upgrades() {
+        use std::collections::BTreeSet;
+
+        fn mk_set(items: impl IntoIterator<Item = u32>) -> (HybridBitSet, BTreeSet<u32>) {
+            let mut h = HybridBitSet::new();
+            let mut b = BTreeSet::new();
+            for x in items {
+                h.insert(x);
+                b.insert(x);
+            }
+            (h, b)
+        }
+
+        let empty = mk_set([]);
+        let inline_a = mk_set([3, 65, 130, 500]);
+        let inline_b = mk_set([1, 65, 200, 999]);
+        // Spilled (8 blocks, < 32 blocks -> stays Spilled)
+        let spilled_a = mk_set((0..8u32).map(|w| w * 128 + 5));
+        let spilled_b = mk_set((4..14u32).map(|w| w * 128 + 5).chain([19 * 64 + 7]));
+        // Spilled pair whose union exceeds 32 contiguous blocks -> upgrades to Dense!
+        let spilled_lo = mk_set((0..20u32).map(|w| w * 64 + 1));
+        let spilled_hi = mk_set((15..38u32).map(|w| w * 64 + 2));
+        // Dense (> 32 contiguous blocks)
+        let dense_a = mk_set((0..36u32).map(|w| w * 64 + 9));
+        let dense_b = mk_set((10..45u32).map(|w| w * 64 + (w % 11)));
+
+        assert!(inline_a.0.is_inline_zero_cap());
+        assert!(!spilled_a.0.is_inline_zero_cap() && !spilled_a.0.is_dense());
+        assert!(!spilled_lo.0.is_dense() && !spilled_hi.0.is_dense());
+        assert!(dense_a.0.is_dense() && dense_b.0.is_dense());
+
+        let fixtures = [
+            empty, inline_a, inline_b, spilled_a, spilled_b, spilled_lo, spilled_hi, dense_a,
+            dense_b,
+        ];
+
+        for (lhs_init, lhs_oracle) in &fixtures {
+            for (rhs, rhs_oracle) in &fixtures {
+                let mut lhs = lhs_init.clone();
+                // Pre-populate `newly_added` with a sentinel to verify existing prefix preservation.
+                let mut newly_added = vec![u32::MAX];
+                let count = lhs.union_into_vec(rhs, &mut newly_added);
+
+                let expected_diff: Vec<u32> = rhs_oracle.difference(lhs_oracle).copied().collect();
+                let expected_union: Vec<u32> = lhs_oracle.union(rhs_oracle).copied().collect();
+
+                assert_eq!(count, expected_diff.len());
+                assert_eq!(newly_added[0], u32::MAX);
+                assert_eq!(&newly_added[1..], expected_diff.as_slice());
+                assert_eq!(lhs.len(), expected_union.len());
+                assert_eq!(lhs.iter().collect::<Vec<_>>(), expected_union);
+
+                // Second call with identical `rhs` must add 0 items and append nothing.
+                let prev_vec_len = newly_added.len();
+                assert_eq!(lhs.union_into_vec(rhs, &mut newly_added), 0);
+                assert_eq!(newly_added.len(), prev_vec_len);
+            }
+        }
+
+        // Verify Spilled + Spilled -> Dense upgrade explicitly.
+        let mut up = fixtures[5].0.clone();
+        assert!(!up.is_dense());
+        let mut delta = Vec::new();
+        let added = up.union_into_vec(&fixtures[6].0, &mut delta);
+        assert!(added > 0);
+        assert!(up.is_dense());
     }
 }

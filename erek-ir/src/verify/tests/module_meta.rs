@@ -889,3 +889,261 @@ fn local_abstract_and_native_methods_require_empty_blocks_without_external_flag(
         "MissingBody(non-external plain function)",
     );
 }
+
+#[test]
+fn out_of_arena_u32_max_duplicates_and_cross_function_sharing_do_not_grow_bitmaps() {
+    let oob_block = BlockId::new(u32::MAX);
+    let oob_inst = InstId::new(u32::MAX - 1);
+    let oob_val = ValueId::new(u32::MAX - 2);
+
+    // Build a malformed module with 2 functions sharing both valid in-arena IDs
+    // and extreme out-of-arena IDs (`u32::MAX`, `u32::MAX - 1`, `u32::MAX - 2`).
+    let mut m = mk_module();
+    let f0 = add_func(&mut m);
+    let b0 = entry_of(&m, f0);
+    let shared_param = add_param(&mut m, f0, 0);
+    let shared_ret_iid = emit_void(
+        &mut m,
+        b0,
+        Op::Return {
+            value: Some(shared_param),
+        },
+    );
+
+    // Intra-function duplicate out-of-arena IDs on `f0`:
+    // - `oob_val` listed twice in `f0.params` (and caught in a malformed TryRegion),
+    // - `oob_inst` listed twice in `b0.insts`,
+    // - `oob_block` listed twice in `f0.blocks`.
+    m.func_mut(f0).unwrap().params.extend([oob_val, oob_val]);
+    m.block_mut(b0).unwrap().insts.extend([oob_inst, oob_inst]);
+    m.func_mut(f0)
+        .unwrap()
+        .blocks
+        .extend([oob_block, oob_block]);
+    m.func_mut(f0).unwrap().try_regions.push(TryRegion {
+        protected: vec![b0, oob_block, oob_block],
+        catches: vec![Catch {
+            handler: oob_block,
+            exception: oob_val,
+            type_class: None,
+        }],
+    });
+
+    // Second function `f1` sharing BOTH in-arena (`b0`, `shared_ret_iid`, `shared_param`)
+    // AND out-of-arena (`oob_block`, `oob_inst`, `oob_val`) IDs with `f0`!
+    let f1 = add_func(&mut m);
+    let b1 = entry_of(&m, f1);
+    m.func_mut(f1)
+        .unwrap()
+        .params
+        .extend([shared_param, oob_val]);
+    m.block_mut(b1)
+        .unwrap()
+        .insts
+        .extend([oob_inst, shared_ret_iid]);
+    m.func_mut(f1).unwrap().blocks.extend([b0, oob_block]);
+
+    // Bounded global sets must keep their dense bitmaps strictly capped to arena lengths!
+    let mut g_blocks = BoundedGlobalSet::<BlockId>::new(m.blocks.len());
+    assert!(g_blocks.insert(oob_block));
+    assert!(!g_blocks.insert(oob_block));
+    assert_eq!(g_blocks.in_bounds.len_bits(), m.blocks.len());
+
+    // Dense `for_module` scratch vs sparse `(0, 0, 0)` scratch must produce 100% identical reports!
+    let mut dense_f0 = VerifyReport::default();
+    let mut sparse_f0 = VerifyReport::default();
+    verify_func_with_scratch(&m, f0, &mut VerifyScratch::for_module(&m), &mut dense_f0);
+    verify_func_with_scratch(
+        &m,
+        f0,
+        &mut VerifyScratch::with_limits(0, 0, 0),
+        &mut sparse_f0,
+    );
+    assert_eq!(dense_f0.errors, sparse_f0.errors);
+    assert_eq!(dense_f0.warnings, sparse_f0.warnings);
+    assert_eq!(verify_func(&m, f0).errors, dense_f0.errors);
+
+    let mut dense_f1 = VerifyReport::default();
+    let mut sparse_f1 = VerifyReport::default();
+    verify_func_with_scratch(&m, f1, &mut VerifyScratch::for_module(&m), &mut dense_f1);
+    verify_func_with_scratch(
+        &m,
+        f1,
+        &mut VerifyScratch::with_limits(0, 0, 0),
+        &mut sparse_f1,
+    );
+    assert_eq!(dense_f1.errors, sparse_f1.errors);
+    assert_eq!(verify_func(&m, f1).errors, dense_f1.errors);
+
+    // Full `verify_module` report checks: exact intra-function + cross-function findings!
+    let r = verify_module(&m);
+    assert!(!r.is_ok());
+
+    // `f0` intra-function duplicates & out-of-arena errors:
+    assert!(r.errors.contains(&VerifyError {
+        func: Some(f0),
+        block: None,
+        inst: None,
+        kind: VerifyErrorKind::DuplicateBlock(oob_block),
+    }));
+    assert_eq!(
+        r.errors
+            .iter()
+            .filter(|e| e.func == Some(f0) && e.kind == VerifyErrorKind::BlockOutOfArena(oob_block))
+            .count(),
+        2
+    );
+    assert!(r.errors.contains(&VerifyError {
+        func: Some(f0),
+        block: Some(b0),
+        inst: Some(oob_inst),
+        kind: VerifyErrorKind::DuplicateInst(oob_inst),
+    }));
+    assert_eq!(
+        r.errors
+            .iter()
+            .filter(|e| e.func == Some(f0) && e.kind == VerifyErrorKind::InstOutOfArena(oob_inst))
+            .count(),
+        2
+    );
+    assert_eq!(
+        r.errors
+            .iter()
+            .filter(|e| e.func == Some(f0) && e.kind == VerifyErrorKind::ValueOutOfArena(oob_val))
+            .count(),
+        2
+    );
+    assert!(r.errors.contains(&VerifyError {
+        func: Some(f0),
+        block: Some(oob_block),
+        inst: None,
+        kind: VerifyErrorKind::DuplicateTryBlock(oob_block),
+    }));
+
+    // `f1` cross-function duplicate findings for BOTH valid and `u32::MAX` IDs:
+    assert!(r.errors.contains(&VerifyError {
+        func: Some(f1),
+        block: Some(b0),
+        inst: None,
+        kind: VerifyErrorKind::DuplicateBlock(b0),
+    }));
+    assert!(r.errors.contains(&VerifyError {
+        func: Some(f1),
+        block: Some(oob_block),
+        inst: None,
+        kind: VerifyErrorKind::DuplicateBlock(oob_block),
+    }));
+    assert!(r.errors.contains(&VerifyError {
+        func: Some(f1),
+        block: None,
+        inst: None,
+        kind: VerifyErrorKind::DuplicateValueDef(shared_param),
+    }));
+    assert!(r.errors.contains(&VerifyError {
+        func: Some(f1),
+        block: None,
+        inst: None,
+        kind: VerifyErrorKind::DuplicateValueDef(oob_val),
+    }));
+    assert!(r.errors.contains(&VerifyError {
+        func: Some(f1),
+        block: Some(b1),
+        inst: Some(oob_inst),
+        kind: VerifyErrorKind::DuplicateInst(oob_inst),
+    }));
+    assert!(r.errors.contains(&VerifyError {
+        func: Some(f1),
+        block: Some(b1),
+        inst: Some(shared_ret_iid),
+        kind: VerifyErrorKind::DuplicateInst(shared_ret_iid),
+    }));
+}
+
+#[test]
+fn stamped_set_and_map_wrap_u32_max_generation_and_large_edge_fanin_cleanly() {
+    // 1. Force generation counter to `u32::MAX - 1` and step across `u32::MAX` -> `1` wrap-around.
+    let mut set = StampedSet::<BlockId>::new(4);
+    let mut map = StampedUsizeMap::<BlockId>::new(4);
+    set.cur_gen = u32::MAX - 1;
+    map.cur_gen = u32::MAX - 1;
+
+    let b2 = BlockId::new(2);
+    let b_oob = BlockId::new(u32::MAX);
+
+    set.reset(); // cur_gen == u32::MAX
+    map.reset(); // cur_gen == u32::MAX
+    assert_eq!(set.cur_gen, u32::MAX);
+    assert!(set.insert(b2));
+    assert!(!set.insert(b2));
+    assert!(set.insert(b_oob));
+    map.insert_if_absent(b2, 77);
+    map.insert_if_absent(b2, 99);
+    map.insert_if_absent(b_oob, 123);
+    assert_eq!(map.get(b2), Some(77));
+    assert_eq!(map.get(b_oob), Some(123));
+
+    // Wrap-around reset (`u32::MAX` -> `1`, zeroing `stamps` so old `u32::MAX` entries disappear).
+    set.reset();
+    map.reset();
+    assert_eq!(set.cur_gen, 1);
+    assert!(!set.contains(b2));
+    assert!(!set.contains(b_oob));
+    assert_eq!(map.get(b2), None);
+    assert_eq!(map.get(b_oob), None);
+
+    // 2. High-fan-in join block (`12` predecessors > `SMALL_EDGE_SCAN_LIMIT = 8`) exercises
+    //    `large_pred_sets`, `seen_edges`, and `seen_phi_edges`.
+    let (mut m, f) = minimal_func_module();
+    let entry = entry_of(&m, f);
+    m.block_mut(entry).unwrap().insts.clear();
+    let disc = add_param(&mut m, f, 0);
+    let join = add_block(&mut m, f);
+
+    let mut cases = Vec::new();
+    let mut phi_inputs = Vec::new();
+    let mut default_arm = entry;
+    for arm_idx in 0..12u32 {
+        let arm = add_block(&mut m, f);
+        link(&mut m, entry, arm);
+        let v = load_number(&mut m, arm, f64::from(arm_idx));
+        emit_void(&mut m, arm, Op::Branch { dest: join });
+        link(&mut m, arm, join);
+        phi_inputs.push(PhiInput::normal(arm, v));
+        if arm_idx < 11 {
+            let cid = m.consts.push(Const::Int32(arm_idx));
+            cases.push(SwitchCase::new(cid, arm));
+        } else {
+            default_arm = arm;
+        }
+    }
+    emit_void(
+        &mut m,
+        entry,
+        Op::Switch(Box::new(SwitchData {
+            discriminant: disc,
+            cases,
+            default_dest: default_arm,
+        })),
+    );
+    let joined_v = emit(
+        &mut m,
+        join,
+        Op::Phi {
+            entries: phi_inputs,
+        },
+    );
+    emit_void(
+        &mut m,
+        join,
+        Op::Return {
+            value: Some(joined_v),
+        },
+    );
+
+    let ok_report = verify_module(&m);
+    assert!(
+        ok_report.is_ok(),
+        "12-way switch join must verify clean: {:?}",
+        ok_report.errors
+    );
+}

@@ -389,6 +389,7 @@ fn build_const_string_carriers(
     accessor_lookup: &HashMap<AccessorKey, AccessorPair>,
     decorator_passthrough_calls: &HashSet<InstId>,
 ) -> ConstStringAnalysis {
+    let uses = erek_ir::usedef::ModuleUses::build(module);
     let has_named_main = module
         .functions
         .iter()
@@ -400,7 +401,7 @@ fn build_const_string_carriers(
         calls_of: closed_iife_calls,
         fn_wrappers: closed_iife_wrappers,
         define_method_iife_carriers,
-    } = discover_closed_iifes(module, decorator_passthrough_calls);
+    } = discover_closed_iifes(module, &uses, decorator_passthrough_calls);
     let mut pure_non_ext_calls = decorator_passthrough_calls.clone();
     let mut iife_cfgs: HashMap<FuncId, InitCfgInfo> = HashMap::new();
     for (&iife_fid, call_iids) in &closed_iife_calls {
@@ -659,7 +660,7 @@ fn build_const_string_carriers(
         }
     }
 
-    let ns_imports = NsImportIndex::build(module, links);
+    let ns_imports = NsImportIndex::build(module, &uses, links);
     let poisoned_mod_classes = &ns_imports.poisoned_mod_classes;
 
     let local_mod_load_dominated = |sr: ModuleSlotRef, load_iid: InstId| -> bool {
@@ -1111,6 +1112,19 @@ fn build_const_string_carriers(
                         }
                     }
                 }
+            }
+        }
+        if changed {
+            disqualified_carriers.extend(carrier_sites.iter().copied());
+            for cs_list in val_carriers.values() {
+                disqualified_carriers.extend(cs_list.iter().copied());
+            }
+            must_carrier.fill(ValLat::Poisoned);
+            for slot in lex_must.values_mut() {
+                *slot = ValLat::Poisoned;
+            }
+            for slot in mod_must.values_mut() {
+                *slot = ValLat::Poisoned;
             }
         }
     }
@@ -2144,9 +2158,36 @@ fn build_const_string_carriers(
     }
 
     let mut const_str_vals = HashMap::new();
-    for (vi, lat) in str_state.into_iter().enumerate() {
-        if let ValLat::Const(sym) = lat {
-            const_str_vals.insert(ValueId::new(vi as u32), sym);
+    if !changed {
+        for (vi, lat) in str_state.into_iter().enumerate() {
+            if let ValLat::Const(sym) = lat {
+                const_str_vals.insert(ValueId::new(vi as u32), sym);
+            }
+        }
+    } else {
+        for (vi, val) in module.values.iter().enumerate() {
+            if let ValueDef::Const(cid) = val.def
+                && let Some(ConstView::String(sym)) = module.consts.get(cid)
+            {
+                const_str_vals.insert(ValueId::new(vi as u32), sym);
+            }
+        }
+        for fd in &module.functions {
+            if fd.is_external || fd.blocks.is_empty() {
+                continue;
+            }
+            for &b in &fd.blocks {
+                let Some(bb) = module.block(b) else { continue };
+                for &iid in &bb.insts {
+                    if let Some(inst) = module.inst(iid)
+                        && let Op::LoadConst(cid) = &inst.op
+                        && let Some(r) = inst.result
+                        && let Some(ConstView::String(sym)) = module.consts.get(*cid)
+                    {
+                        const_str_vals.insert(r, sym);
+                    }
+                }
+            }
         }
     }
 
@@ -2399,6 +2440,266 @@ mod tests {
         assert_eq!(
             peel_movs_and_hole_checks(&unverified, after_mov),
             null_checked
+        );
+    }
+
+    #[test]
+    fn deep_mov_chain_ns_import_mutation_poisons_beyond_legacy_8_round_cap() {
+        use erek_ir::module::{
+            ClassData, ClassRole, EsModule, ExportDecl, ImportDecl, Modifiers, ModuleRecord,
+            ModuleRecordKind, ModuleRequest,
+        };
+
+        let mut m = Module::new();
+        let d_lib = m.sym.intern("Lcom.app/ns_lib;");
+        let n_lib = m.sym.intern("com.app/ns_lib");
+        let c_lib = ClassId::new(0);
+        let mut cd_lib = ClassData::new(d_lib, n_lib);
+        cd_lib.role = ClassRole::ModuleRecord;
+        m.classes.push(cd_lib);
+
+        let d_app = m.sym.intern("Lcom.app/ns_app;");
+        let n_app = m.sym.intern("com.app/ns_app");
+        let c_app = ClassId::new(1);
+        let mut cd_app = ClassData::new(d_app, n_app);
+        cd_app.role = ClassRole::ModuleRecord;
+        m.classes.push(cd_app);
+
+        let s_tok = m.sym.intern("TOKEN");
+        let s_rel_lib = m.sym.intern("./ns_lib");
+        m.add_module_record(ModuleRecord {
+            name: n_lib,
+            owner_class: Some(c_lib),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule {
+                imports: Vec::new(),
+                exports: vec![ExportDecl::Local {
+                    local_name: s_tok,
+                    export_name: s_tok,
+                }],
+                module_requests: Vec::new(),
+            }),
+        });
+        m.add_module_record(ModuleRecord {
+            name: n_app,
+            owner_class: Some(c_app),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule {
+                imports: vec![ImportDecl::Namespace {
+                    local_name: s_rel_lib,
+                    module_request: s_rel_lib,
+                }],
+                exports: Vec::new(),
+                module_requests: vec![ModuleRequest {
+                    specifier: s_rel_lib,
+                    lazy: false,
+                }],
+            }),
+        });
+
+        let main_sym = m.sym.intern("func_main_0");
+        let f_lib = FuncId::new(m.functions.len() as u32);
+        let mut fd_lib =
+            erek_ir::function::FunctionData::new(c_lib, main_sym, FunctionKind::Function);
+        fd_lib.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+        fd_lib.role = erek_ir::module::FuncRole::ModuleInit;
+        m.functions.push(fd_lib);
+        m.classes[c_lib.index()].methods.push(f_lib);
+        let b_lib = add_block(&mut m, f_lib);
+        for i in 0..3 {
+            let _ = add_param(&mut m, f_lib, i);
+        }
+        let orig_v = load_string(&mut m, b_lib, "original_token");
+        emit_void(
+            &mut m,
+            b_lib,
+            Op::StoreModuleVar {
+                index: 0,
+                value: orig_v,
+            },
+        );
+        emit_void(&mut m, b_lib, Op::Return { value: None });
+
+        let f_app = FuncId::new(m.functions.len() as u32);
+        let mut fd_app =
+            erek_ir::function::FunctionData::new(c_app, main_sym, FunctionKind::Function);
+        fd_app.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+        fd_app.role = erek_ir::module::FuncRole::ModuleInit;
+        m.functions.push(fd_app);
+        m.classes[c_app.index()].methods.push(f_app);
+        let b_app = add_block(&mut m, f_app);
+        let mut app_params = Vec::new();
+        for i in 0..4 {
+            app_params.push(add_param(&mut m, f_app, i));
+        }
+
+        let ns0 = emit(&mut m, b_app, Op::GetModuleNamespace { index: 0 });
+        let mut ns_cur = ns0;
+        // 16-hop Mov chain (> legacy 8-round namespace alias closure cap!).
+        for _ in 0..16 {
+            ns_cur = emit(&mut m, b_app, Op::Mov { src: ns_cur });
+        }
+        // Mutating `ns_cur.TOKEN = dynamic_param` after 16 hops must poison `c_lib`!
+        emit_void(
+            &mut m,
+            b_app,
+            Op::StoreProp {
+                object: ns_cur,
+                name: s_tok,
+                value: app_params[3],
+            },
+        );
+        let loaded_ns_tok = emit(
+            &mut m,
+            b_app,
+            Op::LoadProp {
+                object: ns_cur,
+                name: s_tok,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_app,
+            Op::Return {
+                value: Some(loaded_ns_tok),
+            },
+        );
+
+        assert!(verify_module(&m).is_ok());
+
+        let links = ModuleLinkTable::build(&m);
+        let cs = ConstStringAnalysis::build(&m, &links);
+        assert_eq!(
+            cs.const_string_sym(&m, loaded_ns_tok),
+            None,
+            "namespace property mutation after 16-hop Mov chain must poison folding"
+        );
+    }
+
+    #[test]
+    fn deep_mov_chain_init_cfg_disqualifies_dyn_read_carrier_and_folds_clean_deep_iife() {
+        let run_case = |with_dyn_read: bool| -> Option<String> {
+            let mut m = mk_module();
+
+            let iife_fid = add_func_named(&mut m, "enum_iife");
+            m.func_mut(iife_fid).unwrap().modifiers =
+                erek_ir::Modifiers::PUBLIC.union(erek_ir::Modifiers::STATIC);
+            let mut iife_params = Vec::new();
+            for i in 0..4 {
+                iife_params.push(add_param(&mut m, iife_fid, i));
+            }
+            let b_iife = entry_of(&m, iife_fid);
+            emit_void(
+                &mut m,
+                b_iife,
+                Op::Return {
+                    value: Some(iife_params[3]),
+                },
+            );
+
+            let main_fid = add_func_named(&mut m, "func_main_0");
+            m.func_mut(main_fid).unwrap().modifiers =
+                erek_ir::Modifiers::PUBLIC.union(erek_ir::Modifiers::STATIC);
+            m.func_mut(main_fid).unwrap().role = erek_ir::module::FuncRole::ModuleInit;
+            let mut main_params = Vec::new();
+            for i in 0..4 {
+                main_params.push(add_param(&mut m, main_fid, i));
+            }
+            let b_main = entry_of(&m, main_fid);
+
+            let carrier0 = alloc_object(&mut m, b_main);
+            let mut carrier_cur = carrier0;
+            // 16-hop Mov chain on `AllocObject` (> legacy 4-round `local_carrier_of` cap).
+            for _ in 0..16 {
+                carrier_cur = emit(&mut m, b_main, Op::Mov { src: carrier_cur });
+            }
+
+            let def_fn = emit(
+                &mut m,
+                b_main,
+                Op::DefineFunc {
+                    body: iife_fid,
+                    env: erek_ir::EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 1,
+                },
+            );
+            let mut fn_cur = emit(&mut m, b_main, Op::AllocClosure { func: def_fn });
+            // 16-hop Mov chain on `DefineFunc`/`AllocClosure` (> legacy 4-round `fn_wrappers` cap).
+            for _ in 0..16 {
+                fn_cur = emit(&mut m, b_main, Op::Mov { src: fn_cur });
+            }
+            let helper_sym = m.sym.intern("__init_helper");
+            let dm_fn = emit(
+                &mut m,
+                b_main,
+                Op::DefineMethod {
+                    object: carrier0,
+                    name: helper_sym,
+                    func: fn_cur,
+                    length: 1,
+                },
+            );
+            if with_dyn_read {
+                // Dynamic read through the 16-hop carrier alias exposes `__init_helper`
+                // to arbitrary callers and MUST disqualify `enum_iife` as a closed IIFE!
+                let dyn_fn = emit(
+                    &mut m,
+                    b_main,
+                    Op::LoadPropDyn {
+                        object: carrier_cur,
+                        key: main_params[3],
+                    },
+                );
+                let bad_arg = load_string(&mut m, b_main, "attacker_override");
+                let _ = emit(
+                    &mut m,
+                    b_main,
+                    Op::Call {
+                        callee: dyn_fn,
+                        this: Some(carrier_cur),
+                        args: vec![bad_arg],
+                        kind: erek_ir::CallKind::Dynamic,
+                    },
+                );
+            }
+
+            let good_arg = load_string(&mut m, b_main, "folded_iife_str");
+            let call_res = emit(
+                &mut m,
+                b_main,
+                Op::Call {
+                    callee: dm_fn,
+                    this: None,
+                    args: vec![good_arg],
+                    kind: erek_ir::CallKind::Dynamic,
+                },
+            );
+            emit_void(
+                &mut m,
+                b_main,
+                Op::Return {
+                    value: Some(call_res),
+                },
+            );
+
+            assert!(verify_module(&m).is_ok());
+            let links = ModuleLinkTable::build(&m);
+            let cs = ConstStringAnalysis::build(&m, &links);
+            cs.const_string_sym(&m, iife_params[3])
+                .and_then(|s| m.sym.resolve(s))
+                .map(str::to_owned)
+        };
+
+        assert_eq!(
+            run_case(false).as_deref(),
+            Some("folded_iife_str"),
+            "clean 16-hop wrapper + DefineMethod IIFE must fold constant parameter"
+        );
+        assert_eq!(
+            run_case(true),
+            None,
+            "dynamic LoadPropDyn on 16-hop Mov alias of DefineMethod carrier must disqualify IIFE folding"
         );
     }
 }

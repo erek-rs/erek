@@ -2297,7 +2297,7 @@ impl PreparedDecompile {
                 .collect()
         };
 
-        folds::desugar_hbc_v1_coroutines(module, &mut prepared_map);
+        folds::desugar_hbc_v1_coroutines(module, Some(&active.index), &mut prepared_map);
         folds::desugar_lexical_this_and_new_target(
             module,
             &active.index.const_method_refs,

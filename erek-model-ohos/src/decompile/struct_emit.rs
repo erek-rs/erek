@@ -2808,6 +2808,29 @@ fn body_is_pure_styles_modifiers(nodes: &[SNode], env: &BTreeMap<String, Expr>) 
     saw_style_call
 }
 
+const MEMO_BODY_MASK: u8 = 0x03;
+const MEMO_BODY_PLAIN: u8 = 1;
+const MEMO_BODY_OBSERVE_CREATION: u8 = 2;
+const MEMO_BODY_PURE_STYLES: u8 = 3;
+const MEMO_NO_HINT_IS_ARKUI: u8 = 0x40;
+
+#[inline]
+fn classify_arkui_top_name(raw_name: &str, body_kind: u8) -> Option<String> {
+    if raw_name == "func_main_0" {
+        return None;
+    }
+    if let Some((_, fn_name)) = parse_extend_func_name(raw_name) {
+        return Some(sanitize(fn_name));
+    }
+    if matches!(
+        body_kind,
+        MEMO_BODY_OBSERVE_CREATION | MEMO_BODY_PURE_STYLES
+    ) {
+        return Some(clean_component_name(raw_name));
+    }
+    None
+}
+
 /// Check whether `func` (with optional binding `name_hint`) is a top-level
 /// ArkUI `@Extend`, `@AnimatableExtend`, `@Styles`, or standalone `@Builder`
 /// function without consuming its [`PreparedFunc`].
@@ -2820,24 +2843,50 @@ pub(super) fn classify_arkui_top_level_func(
     if fd.role.is_module_init() {
         return None;
     }
-    let pre = em.peek_prepared(func, false);
-    let raw_name = name_hint.unwrap_or(&pre.rf().name);
-    if raw_name == "func_main_0" {
-        return None;
+    let tag = em.ext_func_memo(func);
+    if tag != 0 {
+        let body_kind = tag & MEMO_BODY_MASK;
+        if let Some(hint) = name_hint {
+            return classify_arkui_top_name(hint, body_kind);
+        }
+        if (tag & MEMO_NO_HINT_IS_ARKUI) == 0 {
+            return None;
+        }
+        let pre = em.peek_prepared(func, false);
+        return classify_arkui_top_name(&pre.rf().name, body_kind);
     }
-    if let Some((_, fn_name)) = parse_extend_func_name(raw_name) {
-        return Some(sanitize(fn_name));
-    }
-    if body_has_observe_creation(pre.body()) {
-        return Some(clean_component_name(raw_name));
-    }
-    let rf = pre.rf();
-    let visible = &rf.params[rf.hidden_params.min(rf.params.len())..];
-    let env = collect_const_bindings(pre.body());
-    if visible.is_empty() && body_is_pure_styles_modifiers(pre.body(), &env) {
-        return Some(clean_component_name(raw_name));
-    }
-    None
+
+    let (memo_tag, result) = {
+        let pre = em.peek_prepared(func, false);
+        let rf = pre.rf();
+        let body_kind = if body_has_observe_creation(pre.body()) {
+            MEMO_BODY_OBSERVE_CREATION
+        } else {
+            let visible = &rf.params[rf.hidden_params.min(rf.params.len())..];
+            if visible.is_empty() && {
+                let env = collect_const_bindings(pre.body());
+                body_is_pure_styles_modifiers(pre.body(), &env)
+            } {
+                MEMO_BODY_PURE_STYLES
+            } else {
+                MEMO_BODY_PLAIN
+            }
+        };
+        let no_hint_res = classify_arkui_top_name(&rf.name, body_kind);
+        let new_tag = body_kind
+            | if no_hint_res.is_some() {
+                MEMO_NO_HINT_IS_ARKUI
+            } else {
+                0
+            };
+        let res = match name_hint {
+            Some(hint) => classify_arkui_top_name(hint, body_kind),
+            None => no_hint_res,
+        };
+        (new_tag, res)
+    };
+    em.set_ext_func_memo(func, memo_tag);
+    result
 }
 
 /// Attempt to emit a top-level function `func` as `@Extend(<Comp>)`,
@@ -2849,28 +2898,10 @@ pub(super) fn try_emit_arkui_top_level_func(
     count_as_top_func: bool,
     out: &mut String,
 ) -> Option<TopLevelSugarEmit> {
-    let fd = em.module().func(func)?;
-    if fd.role.is_module_init() {
-        return None;
-    }
-    let pre_raw_name = {
-        let pre = em.peek_prepared(func, false);
-        let rn = name_hint
-            .map(str::to_string)
-            .unwrap_or_else(|| pre.rf().name.clone());
-        if rn == "func_main_0" {
-            return None;
-        }
-        let env = collect_const_bindings(pre.body());
-        let rf = pre.rf();
-        let visible = &rf.params[rf.hidden_params.min(rf.params.len())..];
-        let is_ext = parse_extend_func_name(&rn).is_some();
-        let is_bld = body_has_observe_creation(pre.body());
-        let is_sty = visible.is_empty() && body_is_pure_styles_modifiers(pre.body(), &env);
-        if !is_ext && !is_bld && !is_sty {
-            return None;
-        }
-        rn
+    classify_arkui_top_level_func(em, func, name_hint)?;
+    let pre_raw_name = match name_hint {
+        Some(hint) => hint.to_string(),
+        None => em.peek_prepared(func, false).rf().name.clone(),
     };
 
     if count_as_top_func {

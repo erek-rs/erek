@@ -1868,9 +1868,9 @@ fn p3_taint_4e_signed_and_special_numeric_property_keys() {
     }
 }
 
-/// `P3-TAINT-4(f)`: `PreparedModule::owned` (which calls `module.sym.drop_index()`
-/// and `module.consts.drop_index()`) runs cleanly at `--alias-rung 0`, `1`, and `2`
-/// without rebuilding `ModuleLinkTable` over a dropped-index `SymbolTable` and
+/// `P3-TAINT-4(f)`: `PreparedModule::owned` (which drops `module.consts`'s
+/// deduplication index while retaining `module.sym`'s reverse index) runs cleanly
+/// at `--alias-rung 0`, `1`, and `2` reusing pre-linked `ModuleLinkTable` and
 /// honoring `harness_fid` across multi-record ESM + `HostAbility` lifecycle!
 #[test]
 fn p3_taint_4f_prepared_module_dropped_index_runs_cleanly_at_rungs_0_1_2() {
@@ -2107,6 +2107,8 @@ fn p3_taint_4f_prepared_module_dropped_index_runs_cleanly_at_rungs_0_1_2() {
     };
     let base_cfg = mk_preset();
     let prepared = PreparedModule::owned(m, &base_cfg);
+    assert!(prepared.module().sym.has_index());
+    assert!(!prepared.module().consts.has_index());
 
     for rung in [0u8, 1, 2] {
         let mut cfg = mk_preset();

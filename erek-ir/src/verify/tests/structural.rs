@@ -1492,3 +1492,281 @@ fn wide_switch_predecessor_lookup_verifies_targets_and_catches_spurious_pred() {
         "SuccessorMissingPred(wide Switch)",
     );
 }
+
+#[test]
+fn verify_scratch_reclaims_oversized_hash_capacities_after_high_fanin_blocks_and_funcs() {
+    let mut m = mk_module();
+
+    // 1. High-fan-in function (`> 1024` predecessors & Phi edges on `join`,
+    //    followed in the same function by a 10-predecessor `tail_join`, plus a
+    //    throwing block protected by `> 1024` catch handlers).
+    let f_huge = add_func(&mut m);
+    let huge_entry = entry_of(&m, f_huge);
+    let disc = add_param(&mut m, f_huge, 0);
+    let cond = add_param(&mut m, f_huge, 1);
+
+    let high_fanin_cases = 1150u32;
+    let join = add_block(&mut m, f_huge);
+    let mut sw_cases = Vec::with_capacity(high_fanin_cases as usize);
+    let mut phi_a_entries = Vec::with_capacity(high_fanin_cases as usize + 1);
+    let mut phi_b_entries = Vec::with_capacity(high_fanin_cases as usize + 1);
+
+    for i in 0..=high_fanin_cases {
+        let arm = add_block(&mut m, f_huge);
+        link(&mut m, huge_entry, arm);
+        let va = load_number(&mut m, arm, f64::from(i));
+        let vb = load_number(&mut m, arm, f64::from(i + 1));
+        emit_void(&mut m, arm, Op::Branch { dest: join });
+        link(&mut m, arm, join);
+        phi_a_entries.push(PhiInput::normal(arm, va));
+        phi_b_entries.push(PhiInput::normal(arm, vb));
+        if i < high_fanin_cases {
+            let cid = m.consts.push(Const::Int32(i));
+            sw_cases.push(SwitchCase::new(cid, arm));
+        } else {
+            emit_void(
+                &mut m,
+                huge_entry,
+                Op::Switch(Box::new(SwitchData {
+                    discriminant: disc,
+                    cases: sw_cases,
+                    default_dest: arm,
+                })),
+            );
+            break;
+        }
+    }
+
+    let phi_a = emit(
+        &mut m,
+        join,
+        Op::Phi {
+            entries: phi_a_entries,
+        },
+    );
+    let phi_b = emit(
+        &mut m,
+        join,
+        Op::Phi {
+            entries: phi_b_entries,
+        },
+    );
+    let joined_sum = add(&mut m, join, phi_a, phi_b);
+
+    // Intra-function 10-way fan-in (`> SMALL_EDGE_SCAN_LIMIT`, `<= 1024`) after `join`.
+    let tail_join = add_block(&mut m, f_huge);
+    let mut tail_cases = Vec::with_capacity(9);
+    let mut tail_phi_entries = Vec::with_capacity(10);
+    for i in 0..10u32 {
+        let arm = add_block(&mut m, f_huge);
+        link(&mut m, join, arm);
+        let v = add(&mut m, arm, joined_sum, disc);
+        emit_void(&mut m, arm, Op::Branch { dest: tail_join });
+        link(&mut m, arm, tail_join);
+        tail_phi_entries.push(PhiInput::normal(arm, v));
+        if i < 9 {
+            let cid = m.consts.push(Const::Int32(i));
+            tail_cases.push(SwitchCase::new(cid, arm));
+        } else {
+            emit_void(
+                &mut m,
+                join,
+                Op::Switch(Box::new(SwitchData {
+                    discriminant: joined_sum,
+                    cases: tail_cases,
+                    default_dest: arm,
+                })),
+            );
+            break;
+        }
+    }
+    let tail_val = emit(
+        &mut m,
+        tail_join,
+        Op::Phi {
+            entries: tail_phi_entries,
+        },
+    );
+    let p_throw = add_block(&mut m, f_huge);
+    let exit_ok = add_block(&mut m, f_huge);
+    link(&mut m, tail_join, p_throw);
+    link(&mut m, tail_join, exit_ok);
+    emit_void(
+        &mut m,
+        tail_join,
+        Op::CondBranch {
+            cond,
+            true_dest: p_throw,
+            false_dest: exit_ok,
+        },
+    );
+    emit_void(
+        &mut m,
+        exit_ok,
+        Op::Return {
+            value: Some(tail_val),
+        },
+    );
+    emit_void(&mut m, p_throw, Op::Throw { value: tail_val });
+    emit_void(&mut m, p_throw, Op::Unreachable);
+
+    let mut catches = Vec::with_capacity(1050);
+    for _ in 0..1050 {
+        let h = add_block(&mut m, f_huge);
+        let exc = add_exception_param(&mut m, h);
+        link_exc(&mut m, p_throw, h);
+        emit_void(&mut m, h, Op::Return { value: Some(exc) });
+        catches.push(Catch {
+            handler: h,
+            exception: exc,
+            type_class: None,
+        });
+    }
+    m.func_mut(f_huge).unwrap().try_regions.push(TryRegion {
+        protected: vec![p_throw],
+        catches,
+    });
+
+    // 2. Ordinary tiny function (`<= SMALL_EDGE_SCAN_LIMIT` predecessors).
+    let f_tiny = add_func(&mut m);
+    let tiny_entry = entry_of(&m, f_tiny);
+    let tp0 = add_param(&mut m, f_tiny, 0);
+    let tiny_next = add_block(&mut m, f_tiny);
+    link(&mut m, tiny_entry, tiny_next);
+    emit_void(&mut m, tiny_entry, Op::Branch { dest: tiny_next });
+    emit_void(&mut m, tiny_next, Op::Return { value: Some(tp0) });
+
+    // 3. Small 10-way switch join function (`> SMALL_EDGE_SCAN_LIMIT`, `<= 1024`)
+    //    exercising zero-allocation hash-set reuse below the capacity watermark.
+    let f_medium = add_func(&mut m);
+    let med_entry = entry_of(&m, f_medium);
+    let mp0 = add_param(&mut m, f_medium, 0);
+    let med_join = add_block(&mut m, f_medium);
+    let mut med_cases = Vec::with_capacity(9);
+    let mut med_phi_entries = Vec::with_capacity(10);
+    for i in 0..10u32 {
+        let arm = add_block(&mut m, f_medium);
+        link(&mut m, med_entry, arm);
+        let v = load_number(&mut m, arm, f64::from(i));
+        emit_void(&mut m, arm, Op::Branch { dest: med_join });
+        link(&mut m, arm, med_join);
+        med_phi_entries.push(PhiInput::normal(arm, v));
+        if i < 9 {
+            let cid = m.consts.push(Const::Int32(i));
+            med_cases.push(SwitchCase::new(cid, arm));
+        } else {
+            emit_void(
+                &mut m,
+                med_entry,
+                Op::Switch(Box::new(SwitchData {
+                    discriminant: mp0,
+                    cases: med_cases,
+                    default_dest: arm,
+                })),
+            );
+            break;
+        }
+    }
+    let med_phi = emit(
+        &mut m,
+        med_join,
+        Op::Phi {
+            entries: med_phi_entries,
+        },
+    );
+    emit_void(
+        &mut m,
+        med_join,
+        Op::Return {
+            value: Some(med_phi),
+        },
+    );
+
+    // Dense module-mode `VerifyScratch` reuse across `[f_huge, f_tiny, f_huge, f_medium]`.
+    let mut scratch = VerifyScratch::for_module(&m);
+    let mut r_huge = VerifyReport::default();
+    verify_func_with_scratch(&m, f_huge, &mut scratch, &mut r_huge);
+    assert!(
+        r_huge.is_ok(),
+        "high-fan-in function must pass: {:?}",
+        r_huge.errors
+    );
+    assert!(
+        scratch.large_pred_sets[&join].capacity() > SCRATCH_HASH_CAP_WATERMARK,
+        "high-fan-in join pred set must exceed watermark during f_huge"
+    );
+    assert!(
+        scratch.catch_pairs.capacity() > SCRATCH_HASH_CAP_WATERMARK,
+        "catch_pairs must exceed watermark during f_huge"
+    );
+    // Per-block `.clear()` / post-block reclamation must have already dropped the
+    // `> 1024` `seen_edges` & `seen_phi_edges` buffers after `join` and resized
+    // them strictly for `tail_join`'s 10 edges (`> 0` and `<= 1024`).
+    assert!(
+        scratch.seen_edges.capacity() > 0
+            && scratch.seen_edges.capacity() <= SCRATCH_HASH_CAP_WATERMARK,
+        "seen_edges capacity after intra-func reclamation = {}",
+        scratch.seen_edges.capacity()
+    );
+    assert!(
+        scratch.seen_phi_edges.capacity() > 0
+            && scratch.seen_phi_edges.capacity() <= SCRATCH_HASH_CAP_WATERMARK,
+        "seen_phi_edges capacity after intra-func reclamation = {}",
+        scratch.seen_phi_edges.capacity()
+    );
+
+    let mut r_tiny = VerifyReport::default();
+    verify_func_with_scratch(&m, f_tiny, &mut scratch, &mut r_tiny);
+    assert!(
+        r_tiny.is_ok(),
+        "f_tiny after f_huge must pass: {:?}",
+        r_tiny.errors
+    );
+    assert!(
+        scratch.max_retained_hash_capacity() <= SCRATCH_HASH_CAP_WATERMARK,
+        "retained hash capacity after f_tiny must be <= {SCRATCH_HASH_CAP_WATERMARK}, got {}",
+        scratch.max_retained_hash_capacity()
+    );
+
+    let mut r_huge_again = VerifyReport::default();
+    verify_func_with_scratch(&m, f_huge, &mut scratch, &mut r_huge_again);
+    assert!(r_huge_again.is_ok());
+
+    let mut r_med = VerifyReport::default();
+    verify_func_with_scratch(&m, f_medium, &mut scratch, &mut r_med);
+    assert!(
+        r_med.is_ok(),
+        "f_medium after f_huge must pass: {:?}",
+        r_med.errors
+    );
+    assert!(
+        scratch.max_retained_hash_capacity() <= SCRATCH_HASH_CAP_WATERMARK,
+        "retained hash capacity after f_medium must be <= {SCRATCH_HASH_CAP_WATERMARK}, got {}",
+        scratch.max_retained_hash_capacity()
+    );
+    assert!(
+        scratch.seen_edges.capacity() > 0 && scratch.seen_phi_edges.capacity() > 0,
+        "<= 1024 hash buffers must remain reusable on medium fan-in blocks"
+    );
+
+    // Sparse fallback `VerifyScratch::with_limits(0, 0, 0)` (exercising `StampedSet` /
+    // `StampedUsizeMap` `out_of_bounds` hash reclamation past `1024`).
+    let mut sparse = VerifyScratch::with_limits(0, 0, 0);
+    let mut r_sparse_huge = VerifyReport::default();
+    verify_func_with_scratch(&m, f_huge, &mut sparse, &mut r_sparse_huge);
+    assert!(r_sparse_huge.is_ok());
+    assert!(sparse.defined.out_of_bounds.capacity() > SCRATCH_HASH_CAP_WATERMARK);
+    assert!(sparse.inst_pos.out_of_bounds.capacity() > SCRATCH_HASH_CAP_WATERMARK);
+
+    let mut r_sparse_tiny = VerifyReport::default();
+    verify_func_with_scratch(&m, f_tiny, &mut sparse, &mut r_sparse_tiny);
+    assert!(r_sparse_tiny.is_ok());
+    assert!(
+        sparse.max_retained_hash_capacity() <= SCRATCH_HASH_CAP_WATERMARK,
+        "sparse retained hash capacity after f_tiny must be <= {SCRATCH_HASH_CAP_WATERMARK}, got {}",
+        sparse.max_retained_hash_capacity()
+    );
+
+    let full = verify_module(&m);
+    assert!(full.is_ok(), "verify_module must pass: {:?}", full.errors);
+}

@@ -2617,6 +2617,1087 @@ fn swept_dead_block_definefunc_neither_drops_closure_nor_hoists_dead_globals() {
 
 // ── Streaming, batching, orphan equivalence & 256 KiB stack tests (#33) ──
 
+#[test]
+fn emitter_class_funcs_indexed_and_unindexed_without_populated_methods() {
+    let mut m = mk_module();
+    let c1_sym = m.sym.intern("Lempty;");
+    m.classes.push(ClassData::new(c1_sym, c1_sym));
+    let c2_sym = m.sym.intern("Lsecond;");
+    m.classes.push(ClassData::new(c2_sym, c2_sym));
+
+    let add_for_cid = |m: &mut Module, cid: ClassId, name: &str| -> FuncId {
+        let f = add_ret_fn(m, name);
+        m.func_mut(f).unwrap().class_id = cid;
+        f
+    };
+
+    let f0 = add_for_cid(&mut m, ClassId::new(2), "c2_first");
+    let f1 = add_for_cid(&mut m, ClassId::new(0), "c0_first");
+    let _f_oob = add_for_cid(&mut m, ClassId::new(77), "oob_class");
+    let f3 = add_for_cid(&mut m, ClassId::new(2), "c2_second");
+    let f4 = add_for_cid(&mut m, ClassId::new(0), "c0_second");
+
+    // Verify `ClassData::methods` is completely unpopulated on every class.
+    assert!(m.classes.iter().all(|c| c.methods.is_empty()));
+
+    let opts = EmitOptions::default();
+    let idx = DecompileIndex::build(&m);
+    let idx_split = DecompileIndex::build_split(&m);
+    let em_indexed = Emitter::new_internal(&m, Some(&idx), &opts, m.dialect);
+    let em_split = Emitter::new_internal(&m, Some(&idx_split), &opts, m.dialect);
+    let em_unindexed = Emitter::new_internal(&m, None, &opts, m.dialect);
+
+    assert!(matches!(
+        em_indexed.class_funcs(ClassId::new(0)),
+        Cow::Borrowed(_)
+    ));
+    assert!(matches!(
+        em_unindexed.class_funcs(ClassId::new(0)),
+        Cow::Owned(_)
+    ));
+
+    let cases: &[(ClassId, &[FuncId])] = &[
+        (ClassId::new(0), &[f1, f4]),
+        (ClassId::new(1), &[]),
+        (ClassId::new(2), &[f0, f3]),
+        (ClassId::new(3), &[]),
+        (ClassId::new(77), &[]),
+        (ClassId::new(u32::MAX), &[]),
+    ];
+    for &(cid, expected) in cases {
+        assert_eq!(idx.class_funcs(cid), expected);
+        assert_eq!(idx_split.class_funcs(cid), expected);
+        assert_eq!(em_indexed.class_funcs(cid).as_ref(), expected);
+        assert_eq!(em_split.class_funcs(cid).as_ref(), expected);
+        assert_eq!(em_unindexed.class_funcs(cid).as_ref(), expected);
+    }
+}
+
+#[test]
+fn emitter_ext_func_memo_adaptive_sparse_dense_and_oob_safety() {
+    let mut m = mk_module();
+    let f0 = add_ret_fn(&mut m, "f0");
+    let f1 = add_ret_fn(&mut m, "f1");
+    let f2 = add_ret_fn(&mut m, "f2");
+    let opts = EmitOptions::default();
+    let mut em = emitter(&m, &opts);
+
+    // 1. Initially `Sparse` with zero heap allocation (`capacity == 0`), defaulting all reads to `0`.
+    assert!(
+        matches!(&em.ext_func_memo, ExtFuncMemo::Sparse(map) if map.is_empty() && map.capacity() == 0)
+    );
+    for fid in [
+        f0,
+        f1,
+        f2,
+        FuncId::new(3),
+        FuncId::new(999),
+        FuncId::new(u32::MAX),
+    ] {
+        assert_eq!(em.ext_func_memo(fid), 0);
+    }
+
+    // 2. Out-of-bounds writes and `tag == 0` writes on unrecorded slots must not allocate.
+    em.set_ext_func_memo(FuncId::new(3), 9);
+    em.set_ext_func_memo(FuncId::new(999), 42);
+    em.set_ext_func_memo(FuncId::new(u32::MAX), 255);
+    em.set_ext_func_memo(f0, 0);
+    assert!(
+        matches!(&em.ext_func_memo, ExtFuncMemo::Sparse(map) if map.is_empty() && map.capacity() == 0)
+    );
+    assert_eq!(em.ext_func_memo(FuncId::new(3)), 0);
+    assert_eq!(em.ext_func_memo(FuncId::new(u32::MAX)), 0);
+
+    // 3. Sparse reads, writes, overwrites, and `tag == 0` removal.
+    em.set_ext_func_memo(f1, 17);
+    assert!(matches!(&em.ext_func_memo, ExtFuncMemo::Sparse(map) if map.len() == 1));
+    assert_eq!(em.ext_func_memo(f0), 0);
+    assert_eq!(em.ext_func_memo(f1), 17);
+    assert_eq!(em.ext_func_memo(f2), 0);
+
+    em.set_ext_func_memo(f1, 99);
+    assert!(matches!(&em.ext_func_memo, ExtFuncMemo::Sparse(map) if map.len() == 1));
+    assert_eq!(em.ext_func_memo(f1), 99);
+
+    em.set_ext_func_memo(f2, 255);
+    assert!(matches!(&em.ext_func_memo, ExtFuncMemo::Sparse(map) if map.len() == 2));
+    em.set_ext_func_memo(f1, 0);
+    assert!(matches!(&em.ext_func_memo, ExtFuncMemo::Sparse(map) if map.len() == 1));
+    assert_eq!(em.ext_func_memo(f0), 0);
+    assert_eq!(em.ext_func_memo(f1), 0);
+    assert_eq!(em.ext_func_memo(f2), 255);
+    assert_eq!(em.ext_func_memo(FuncId::new(3)), 0);
+
+    // 4. Empty module (`0` functions) ignores every write safely without allocating.
+    let empty_m = Module::new();
+    let mut empty_em = emitter(&empty_m, &opts);
+    empty_em.set_ext_func_memo(FuncId::new(0), 1);
+    assert!(
+        matches!(&empty_em.ext_func_memo, ExtFuncMemo::Sparse(map) if map.is_empty() && map.capacity() == 0)
+    );
+    assert_eq!(empty_em.ext_func_memo(FuncId::new(0)), 0);
+
+    // 5. Sparse-to-dense upgrade at `min_len = 256` when `256 * 8 >= n_funcs` (`n_funcs == 1_000`),
+    //    preserving all prior sparse entries.
+    let mut m1000 = mk_module();
+    for i in 0..1_000 {
+        let _ = add_ret_fn(&mut m1000, &format!("fn_{i}"));
+    }
+    let mut em1000 = emitter(&m1000, &opts);
+    let mut expected1000 = vec![0u8; 1_000];
+    for k in 0..255usize {
+        let idx = (k * 3) % 1_000;
+        let tag = ((k % 254) + 1) as u8;
+        expected1000[idx] = tag;
+        em1000.set_ext_func_memo(FuncId::new(idx as u32), tag);
+    }
+    // The 256th distinct non-zero entry upgrades `Sparse` -> `Dense(1_000)`.
+    let transient_idx = 255 * 3;
+    let upgrade_idx = 256 * 3;
+    assert_eq!(expected1000[transient_idx], 0);
+    assert_eq!(expected1000[upgrade_idx], 0);
+    em1000.set_ext_func_memo(FuncId::new(transient_idx as u32), 77);
+    assert!(matches!(&em1000.ext_func_memo, ExtFuncMemo::Dense(v) if v.len() == 1_000));
+    expected1000[transient_idx] = 77;
+    for (i, &exp) in expected1000.iter().enumerate() {
+        assert_eq!(em1000.ext_func_memo(FuncId::new(i as u32)), exp);
+    }
+    // Dense-mode updates, `tag = 0` clears, and OOB writes remain exact.
+    em1000.set_ext_func_memo(FuncId::new(transient_idx as u32), 0);
+    expected1000[transient_idx] = 0;
+    em1000.set_ext_func_memo(FuncId::new(upgrade_idx as u32), 123);
+    expected1000[upgrade_idx] = 123;
+    em1000.set_ext_func_memo(FuncId::new(1_000), 88);
+    assert_eq!(em1000.ext_func_memo(FuncId::new(1_000)), 0);
+    for (i, &exp) in expected1000.iter().enumerate() {
+        assert_eq!(em1000.ext_func_memo(FuncId::new(i as u32)), exp);
+    }
+
+    // Also verify clearing BEFORE reaching `256` keeps `ExtFuncMemo::Sparse`.
+    let mut em1000_clear = emitter(&m1000, &opts);
+    for i in 0..255u32 {
+        em1000_clear.set_ext_func_memo(FuncId::new(i), 11);
+    }
+    em1000_clear.set_ext_func_memo(FuncId::new(0), 0);
+    assert!(matches!(&em1000_clear.ext_func_memo, ExtFuncMemo::Sparse(map) if map.len() == 254));
+    em1000_clear.set_ext_func_memo(FuncId::new(500), 22);
+    assert!(matches!(&em1000_clear.ext_func_memo, ExtFuncMemo::Sparse(map) if map.len() == 255));
+    em1000_clear.set_ext_func_memo(FuncId::new(501), 33);
+    assert!(matches!(&em1000_clear.ext_func_memo, ExtFuncMemo::Dense(v) if v.len() == 1_000));
+    assert_eq!(em1000_clear.ext_func_memo(FuncId::new(0)), 0);
+    assert_eq!(em1000_clear.ext_func_memo(FuncId::new(1)), 11);
+    assert_eq!(em1000_clear.ext_func_memo(FuncId::new(500)), 22);
+    assert_eq!(em1000_clear.ext_func_memo(FuncId::new(501)), 33);
+
+    // 6. On larger modules (`n_funcs == 4_096`), `map.len() >= 256` alone does NOT upgrade until
+    //    `map.len() * 8 >= n_funcs` (`512` distinct non-zero entries).
+    let mut m4096 = mk_module();
+    for i in 0..4_096 {
+        let _ = add_ret_fn(&mut m4096, &format!("big_{i}"));
+    }
+    let mut em4096 = emitter(&m4096, &opts);
+    for i in 0..511usize {
+        let tag = ((i % 253) + 1) as u8;
+        em4096.set_ext_func_memo(FuncId::new(i as u32), tag);
+    }
+    assert!(
+        matches!(&em4096.ext_func_memo, ExtFuncMemo::Sparse(map) if map.len() == 511),
+        "must remain Sparse below 1/8 of n_funcs even past 256 entries"
+    );
+    em4096.set_ext_func_memo(FuncId::new(511), 254);
+    assert!(matches!(&em4096.ext_func_memo, ExtFuncMemo::Dense(v) if v.len() == 4_096));
+    for i in 0..511usize {
+        let expected = ((i % 253) + 1) as u8;
+        assert_eq!(em4096.ext_func_memo(FuncId::new(i as u32)), expected);
+    }
+    assert_eq!(em4096.ext_func_memo(FuncId::new(511)), 254);
+    assert_eq!(em4096.ext_func_memo(FuncId::new(512)), 0);
+    assert_eq!(em4096.ext_func_memo(FuncId::new(4_095)), 0);
+}
+
+#[test]
+fn split_emission_reuses_sparse_ext_func_memo_across_records_in_batch() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use erek_ir::module::{Dialect, EsModule, FieldData, Modifiers};
+
+    #[derive(Debug)]
+    struct SplitMemoProbeExt {
+        shared_fid: FuncId,
+        shared_misses: Arc<AtomicUsize>,
+        shared_hits: Arc<AtomicUsize>,
+    }
+
+    impl DecompileExtension for SplitMemoProbeExt {
+        fn default_split_ext(&self) -> Option<&'static str> {
+            Some("ets")
+        }
+
+        fn precompute_components(&self, em: &mut Emitter<'_>, func: FuncId) {
+            assert!(
+                matches!(em.ext_func_memo, ExtFuncMemo::Sparse(_)),
+                "per-batch split memo must remain Sparse on low-touch records"
+            );
+            let cached = em.ext_func_memo(self.shared_fid);
+            if cached == 0 {
+                self.shared_misses.fetch_add(1, Ordering::Relaxed);
+                em.set_ext_func_memo(self.shared_fid, 0x5A);
+            } else {
+                assert_eq!(cached, 0x5A);
+                self.shared_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            if em.ext_func_memo(func) == 0 {
+                let tag = ((func.index() % 200) + 1) as u8;
+                em.set_ext_func_memo(func, tag);
+            }
+        }
+
+        fn try_emit_top_level_func(
+            &self,
+            em: &mut Emitter<'_>,
+            func: FuncId,
+            out: &mut String,
+        ) -> Option<TopLevelSugarEmit> {
+            let fd = em.module().func(func)?;
+            let raw_name = sym_str(em.module(), fd.name);
+            if raw_name == "func_main_0" || fd.role.is_module_init() {
+                return None;
+            }
+            let tag = em.ext_func_memo(func);
+            assert_ne!(tag, 0, "precompute_components memo must survive to emit");
+            assert_eq!(em.ext_func_memo(self.shared_fid), 0x5A);
+            let (rf, body) = em.func_nodes(func, true);
+            em.stats_mut().functions += 1;
+            let emitted_name = em.fn_names_mut().mint(&rf.name);
+            out.push_str(&format!("/* memo:{tag} */\nfunction {emitted_name}() {{\n"));
+            em.emit_nodes(&body, 1, out);
+            out.push_str("}\n");
+            Some(TopLevelSugarEmit {
+                emitted_name,
+                raw_name,
+            })
+        }
+    }
+
+    let mut m = Module::with_dialect(Dialect::DynamicEcma);
+    let add_split_cls = |m: &mut Module, desc: &str| -> ClassId {
+        let cid = ClassId::new(m.classes.len() as u32);
+        let sym = m.sym.intern(desc);
+        m.classes.push(ClassData::new(sym, sym));
+        cid
+    };
+    let add_split_ret_fn = |m: &mut Module, cid: ClassId, name: &str| -> FuncId {
+        let sym = m.sym.intern(name);
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::new(cid, sym, FunctionKind::Function);
+        fd.modifiers |= Modifiers::STATIC;
+        m.functions.push(fd);
+        m.classes[cid.index()].methods.push(fid);
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        m.func_mut(fid).unwrap().blocks.push(bid);
+        for _ in 0..3 {
+            let _ = add_param(m, fid);
+        }
+        push_inst(m, bid, Op::Return { value: None });
+        fid
+    };
+    let attach_esm = |m: &mut Module, cid: ClassId, export_ident: &str| {
+        let name = m.classes[cid.index()].descriptor;
+        let exp_sym = m.sym.intern(export_ident);
+        let _ = m.add_module_record(erek_ir::ModuleRecord {
+            name,
+            owner_class: Some(cid),
+            entry_func: None,
+            kind: erek_ir::ModuleRecordKind::Esm(EsModule {
+                module_requests: Vec::new(),
+                imports: Vec::new(),
+                exports: vec![ExportDecl::Local {
+                    local_name: exp_sym,
+                    export_name: exp_sym,
+                }],
+            }),
+        });
+    };
+
+    let cid_shared = add_split_cls(&mut m, "Lapp/Shared;");
+    let shared_fid = add_split_ret_fn(&mut m, cid_shared, "sharedHelper");
+    let _ = add_split_ret_fn(&mut m, cid_shared, "func_main_0");
+    attach_esm(&mut m, cid_shared, "sharedHelper");
+
+    // Add an intervening JSON record between source records in the same batch.
+    let cid_json = add_split_cls(&mut m, "Lapp/config;");
+    {
+        let jf_name = m.sym.intern("jsonFileContent");
+        let jf_val = m.sym.intern("{\"ok\":true}");
+        let jf_cid = m.consts.intern(Const::String(jf_val));
+        m.classes[cid_json.index()].fields.push(FieldData {
+            name: jf_name,
+            ty: Ty::Any,
+            modifiers: Modifiers::NONE,
+            initial_value: Some(jf_cid),
+            annotations: Vec::new(),
+        });
+    }
+
+    let cid_a = add_split_cls(&mut m, "Lapp/PageA;");
+    let fa = add_split_ret_fn(&mut m, cid_a, "renderA");
+    let _ = add_split_ret_fn(&mut m, cid_a, "func_main_0");
+    attach_esm(&mut m, cid_a, "renderA");
+
+    let cid_b = add_split_cls(&mut m, "Lapp/PageB;");
+    let fb = add_split_ret_fn(&mut m, cid_b, "renderB");
+    let _ = add_split_ret_fn(&mut m, cid_b, "func_main_0");
+    attach_esm(&mut m, cid_b, "renderB");
+
+    // Pad with synthetic metadata methods so `m.functions.len() > 256` without
+    // creating extra split files (`L_ESModuleRecord;` is skipped by split planning).
+    let cid_meta = add_split_cls(&mut m, "L_ESModuleRecord;");
+    for i in 0..600 {
+        let _ = add_split_ret_fn(&mut m, cid_meta, &format!("meta_fn_{i}"));
+    }
+
+    let misses_single_batch = Arc::new(AtomicUsize::new(0));
+    let hits_single_batch = Arc::new(AtomicUsize::new(0));
+    let opts_single_batch = EmitOptions {
+        extension: Some(Arc::new(SplitMemoProbeExt {
+            shared_fid,
+            shared_misses: Arc::clone(&misses_single_batch),
+            shared_hits: Arc::clone(&hits_single_batch),
+        })),
+        ..EmitOptions::default()
+    };
+    let split_single_batch = crate::split::decompile_module_split(&m, &opts_single_batch);
+    assert_eq!(split_single_batch.files.len(), 4);
+    assert_eq!(
+        misses_single_batch.load(Ordering::Relaxed),
+        1,
+        "shared function tag must be computed once and reused across all records in the batch (even across intervening JSON records)"
+    );
+    assert!(
+        hits_single_batch.load(Ordering::Relaxed) >= 5,
+        "subsequent functions and sibling records in the batch must hit the cached memo tag"
+    );
+
+    let tag_a = ((fa.index() % 200) + 1) as u8;
+    let tag_b = ((fb.index() % 200) + 1) as u8;
+    let file_a = split_single_batch
+        .files
+        .iter()
+        .find(|f| f.rel_path == "app/PageA.ets")
+        .unwrap();
+    let file_b = split_single_batch
+        .files
+        .iter()
+        .find(|f| f.rel_path == "app/PageB.ets")
+        .unwrap();
+    assert!(file_a.text.contains(&format!("/* memo:{tag_a} */")));
+    assert!(file_b.text.contains(&format!("/* memo:{tag_b} */")));
+
+    // Across 1-record batches (`BatchLimits { max_insts: 1, max_funcs: 1 }`), each source record
+    // runs in its own batch (`misses == 3` across the 3 source records) while producing
+    // byte-for-byte identical output.
+    let misses_tiny_batch = Arc::new(AtomicUsize::new(0));
+    let hits_tiny_batch = Arc::new(AtomicUsize::new(0));
+    let opts_tiny_batch = EmitOptions {
+        extension: Some(Arc::new(SplitMemoProbeExt {
+            shared_fid,
+            shared_misses: Arc::clone(&misses_tiny_batch),
+            shared_hits: Arc::clone(&hits_tiny_batch),
+        })),
+        ..EmitOptions::default()
+    };
+    let split_tiny_batch = crate::split::split_with_limits(
+        &m,
+        &opts_tiny_batch,
+        BatchLimits {
+            max_insts: 1,
+            max_funcs: 1,
+        },
+    );
+    assert_eq!(misses_tiny_batch.load(Ordering::Relaxed), 3);
+    assert_eq!(split_single_batch.files, split_tiny_batch.files);
+    assert_eq!(split_single_batch.stats, split_tiny_batch.stats);
+}
+
+#[test]
+fn desugar_hbc_v1_coroutines_duplicate_helpers_indexed_matches_unindexed() {
+    use erek_ir::function::{Catch, Edge, TryRegion};
+    use erek_ir::op::{EnvBase, LexEnvKind, OwnStoreKind};
+    use erek_ir::{EdgeKind, FrameAbi, SwitchData, verify_module};
+
+    fn link_normal(m: &mut Module, from: BlockId, to: BlockId) {
+        let edge = Edge {
+            from,
+            kind: EdgeKind::Normal,
+        };
+        if !m.block(to).unwrap().preds.contains(&edge) {
+            m.block_mut(to).unwrap().preds.push(edge);
+        }
+    }
+
+    fn emit_throw_term(m: &mut Module, b: BlockId, value: ValueId) {
+        push_inst(m, b, Op::Throw { value });
+        push_inst(m, b, Op::Unreachable);
+    }
+
+    fn add_blk(m: &mut Module, f: FuncId) -> BlockId {
+        let b = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        m.func_mut(f).unwrap().blocks.push(b);
+        b
+    }
+
+    fn add_hermes_fn(m: &mut Module, name: &str, kind: FunctionKind) -> FuncId {
+        let sym = m.sym.intern(name);
+        let id = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::new(ClassId::new(0), sym, kind);
+        fd.frame_abi = FrameAbi::HERMES_DEFAULT;
+        m.functions.push(fd);
+        m.classes[0].methods.push(id);
+        let _ = add_blk(m, id);
+        id
+    }
+
+    fn load_num(m: &mut Module, b: BlockId, x: f64) -> ValueId {
+        let c = m.consts.intern(Const::Number(x.to_bits()));
+        emit_val(m, b, Op::LoadConst(c))
+    }
+
+    fn emit_clo(m: &mut Module, b: BlockId, body: FuncId, env: EnvBase, length: u16) -> ValueId {
+        let df = emit_val(
+            m,
+            b,
+            Op::DefineFunc {
+                body,
+                env,
+                captures: Vec::new(),
+                length,
+            },
+        );
+        emit_val(m, b, Op::AllocClosure { func: df })
+    }
+
+    fn emit_iter_res(m: &mut Module, b: BlockId, val: ValueId, done: bool) -> ValueId {
+        let k_val = m.sym.intern("value");
+        let k_done = m.sym.intern("done");
+        let c_kv = m.consts.intern(Const::String(k_val));
+        let c_kd = m.consts.intern(Const::String(k_done));
+        let c_null = m.consts.intern(Const::Null);
+        let c_done = m.consts.intern(Const::Bool(done));
+        let shape = m.consts.push_object([
+            erek_ir::consts::ObjectEntry::new(c_kv, c_null),
+            erek_ir::consts::ObjectEntry::new(c_kd, c_done),
+        ]);
+        let obj = emit_val(m, b, Op::AllocObject { shape });
+        push_inst(
+            m,
+            b,
+            Op::StoreOwnPropName {
+                object: obj,
+                name: k_val,
+                value: val,
+                kind: OwnStoreKind::OwnProp,
+            },
+        );
+        obj
+    }
+
+    fn emit_sw(
+        m: &mut Module,
+        b: BlockId,
+        disc: ValueId,
+        cases: Vec<(f64, BlockId)>,
+        default_dest: BlockId,
+    ) {
+        let mut ir_cases = Vec::with_capacity(cases.len());
+        for (n, target) in cases {
+            let cid = m.consts.intern(Const::Number(n.to_bits()));
+            link_normal(m, b, target);
+            ir_cases.push(IrSwitchCase::new(cid, target));
+        }
+        link_normal(m, b, default_dest);
+        push_inst(
+            m,
+            b,
+            Op::Switch(Box::new(SwitchData {
+                discriminant: disc,
+                cases: ir_cases,
+                default_dest,
+            })),
+        );
+    }
+
+    fn add_helper_pair(m: &mut Module) -> (FuncId, FuncId) {
+        let cg = add_hermes_fn(m, "__erek_hbc_create_generator", FunctionKind::Function);
+        let cg_b = entry_of(m, cg);
+        let _ = add_param(m, cg);
+        let step = add_param(m, cg);
+        push_inst(m, cg_b, Op::Return { value: Some(step) });
+
+        let sa = add_hermes_fn(m, "__erek_hbc_spawn_async", FunctionKind::Function);
+        let sa_b = entry_of(m, sa);
+        let _ = add_param(m, sa);
+        let g = add_param(m, sa);
+        let _ = add_param(m, sa);
+        let _ = add_param(m, sa);
+        push_inst(m, sa_b, Op::Return { value: Some(g) });
+        (cg, sa)
+    }
+
+    fn build_one_yield_coro(m: &mut Module, cg_helper: FuncId, name: &str) -> (FuncId, FuncId) {
+        let gen_fid = add_hermes_fn(m, name, FunctionKind::Function);
+        let step_fid = add_hermes_fn(m, &format!("{name}_step"), FunctionKind::Function);
+
+        let gb = entry_of(m, gen_fid);
+        let g_this = add_param(m, gen_fid);
+        let g_p1 = add_param(m, gen_fid);
+        let g_e0 = emit_val(
+            m,
+            gb,
+            Op::GetEnv {
+                env: EnvBase::Current,
+                level: 0,
+            },
+        );
+        let g_env = emit_val(
+            m,
+            gb,
+            Op::NewLexEnv {
+                parent: EnvBase::Value(g_e0),
+                num_vars: 7,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        for (slot, val) in [(0u16, g_this), (1u16, g_p1)] {
+            push_inst(
+                m,
+                gb,
+                Op::PutLexVar {
+                    env: EnvBase::Value(g_env),
+                    level: 0,
+                    slot,
+                    value: val,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+        }
+        for slot in [2u16, 3u16] {
+            let z = load_num(m, gb, 0.0);
+            push_inst(
+                m,
+                gb,
+                Op::PutLexVar {
+                    env: EnvBase::Value(g_env),
+                    level: 0,
+                    slot,
+                    value: z,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+        }
+        let cg_clo = emit_clo(m, gb, cg_helper, EnvBase::Current, 1);
+        let step_clo = emit_clo(m, gb, step_fid, EnvBase::Value(g_env), 2);
+        let res = emit_val(
+            m,
+            gb,
+            Op::Call {
+                callee: cg_clo,
+                this: None,
+                args: vec![step_clo],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(m, gb, Op::Return { value: Some(res) });
+
+        // Step closure with 1 suspension point (`state 0 -> yield p1 + 1 -> state 1 -> return recv`).
+        let sb = entry_of(m, step_fid);
+        let _ = add_param(m, step_fid);
+        let act_v = add_param(m, step_fid);
+        let val_v = add_param(m, step_fid);
+        let s_env = emit_val(
+            m,
+            sb,
+            Op::GetEnv {
+                env: EnvBase::Current,
+                level: 0,
+            },
+        );
+        let exec_v = emit_val(
+            m,
+            sb,
+            Op::GetLexVar {
+                env: EnvBase::Value(s_env),
+                level: 0,
+                slot: 2,
+                kind: LexEnvKind::Plain,
+            },
+        );
+
+        let b_exec2 = add_blk(m, step_fid);
+        let b_exec3 = add_blk(m, step_fid);
+        let b_try_head = add_blk(m, step_fid);
+        let b_catch = add_blk(m, step_fid);
+        emit_sw(
+            m,
+            sb,
+            exec_v,
+            vec![(2.0, b_exec2), (3.0, b_exec3)],
+            b_try_head,
+        );
+
+        let c3_2 = load_num(m, b_exec2, 3.0);
+        push_inst(
+            m,
+            b_exec2,
+            Op::PutLexVar {
+                env: EnvBase::Value(s_env),
+                level: 0,
+                slot: 2,
+                value: c3_2,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let msg_sym = m.sym.intern("executing");
+        let msg_cid = m.consts.intern(Const::String(msg_sym));
+        let msg_v = emit_val(m, b_exec2, Op::LoadConst(msg_cid));
+        emit_throw_term(m, b_exec2, msg_v);
+
+        let b_e3_throw = add_blk(m, step_fid);
+        let b_e3_ret = add_blk(m, step_fid);
+        let b_e3_def = add_blk(m, step_fid);
+        emit_sw(
+            m,
+            b_exec3,
+            act_v,
+            vec![(1.0, b_e3_throw), (2.0, b_e3_ret)],
+            b_e3_def,
+        );
+        emit_throw_term(m, b_e3_throw, val_v);
+        let r3 = emit_iter_res(m, b_e3_ret, val_v, true);
+        push_inst(m, b_e3_ret, Op::Return { value: Some(r3) });
+        let undef_cid = m.consts.intern(Const::Undefined);
+        let u3 = emit_val(m, b_e3_def, Op::LoadConst(undef_cid));
+        let r3d = emit_iter_res(m, b_e3_def, u3, true);
+        push_inst(m, b_e3_def, Op::Return { value: Some(r3d) });
+
+        let mut protected = vec![b_try_head];
+        let c2 = load_num(m, b_try_head, 2.0);
+        push_inst(
+            m,
+            b_try_head,
+            Op::PutLexVar {
+                env: EnvBase::Value(s_env),
+                level: 0,
+                slot: 2,
+                value: c2,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let inner_v = emit_val(
+            m,
+            b_try_head,
+            Op::GetLexVar {
+                env: EnvBase::Value(s_env),
+                level: 0,
+                slot: 3,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let st0 = add_blk(m, step_fid);
+        let st1 = add_blk(m, step_fid);
+        emit_sw(m, b_try_head, inner_v, vec![(0.0, st0)], st1);
+
+        for (k, st_bb) in [(0usize, st0), (1usize, st1)] {
+            protected.push(st_bb);
+            let b_throw = add_blk(m, step_fid);
+            let b_def = add_blk(m, step_fid);
+            let b_ret = add_blk(m, step_fid);
+            let b_cont = add_blk(m, step_fid);
+            protected.extend([b_throw, b_def, b_ret, b_cont]);
+
+            emit_sw(m, st_bb, act_v, vec![(1.0, b_throw)], b_def);
+            let c3_t = load_num(m, b_throw, 3.0);
+            push_inst(
+                m,
+                b_throw,
+                Op::PutLexVar {
+                    env: EnvBase::Value(s_env),
+                    level: 0,
+                    slot: 2,
+                    value: c3_t,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            emit_throw_term(m, b_throw, val_v);
+
+            push_inst(
+                m,
+                b_def,
+                Op::PutLexVar {
+                    env: EnvBase::Value(s_env),
+                    level: 0,
+                    slot: 4,
+                    value: val_v,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let recv_tmp = emit_val(
+                m,
+                b_def,
+                Op::GetLexVar {
+                    env: EnvBase::Value(s_env),
+                    level: 0,
+                    slot: 4,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let two = load_num(m, b_def, 2.0);
+            let is_ret = emit_val(
+                m,
+                b_def,
+                Op::Compare {
+                    op: CmpOp::StrictEq,
+                    lhs: act_v,
+                    rhs: two,
+                },
+            );
+            push_inst(
+                m,
+                b_def,
+                Op::PutLexVar {
+                    env: EnvBase::Value(s_env),
+                    level: 0,
+                    slot: 5,
+                    value: is_ret,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let is_ret_r = emit_val(
+                m,
+                b_def,
+                Op::GetLexVar {
+                    env: EnvBase::Value(s_env),
+                    level: 0,
+                    slot: 5,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            link_normal(m, b_def, b_ret);
+            link_normal(m, b_def, b_cont);
+            push_inst(
+                m,
+                b_def,
+                Op::CondBranch {
+                    cond: is_ret_r,
+                    true_dest: b_ret,
+                    false_dest: b_cont,
+                },
+            );
+
+            let c3_r = load_num(m, b_ret, 3.0);
+            push_inst(
+                m,
+                b_ret,
+                Op::PutLexVar {
+                    env: EnvBase::Value(s_env),
+                    level: 0,
+                    slot: 2,
+                    value: c3_r,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let rr = emit_iter_res(m, b_ret, recv_tmp, true);
+            push_inst(m, b_ret, Op::Return { value: Some(rr) });
+
+            if k == 0 {
+                let p1_v = emit_val(
+                    m,
+                    b_cont,
+                    Op::GetLexVar {
+                        env: EnvBase::Value(s_env),
+                        level: 0,
+                        slot: 1,
+                        kind: LexEnvKind::Plain,
+                    },
+                );
+                let one = load_num(m, b_cont, 1.0);
+                let yv = emit_val(
+                    m,
+                    b_cont,
+                    Op::BinaryOp {
+                        op: BinOp::Add,
+                        lhs: p1_v,
+                        rhs: one,
+                    },
+                );
+                let next_st = load_num(m, b_cont, 1.0);
+                push_inst(
+                    m,
+                    b_cont,
+                    Op::PutLexVar {
+                        env: EnvBase::Value(s_env),
+                        level: 0,
+                        slot: 3,
+                        value: next_st,
+                        kind: LexEnvKind::Plain,
+                    },
+                );
+                let c1 = load_num(m, b_cont, 1.0);
+                push_inst(
+                    m,
+                    b_cont,
+                    Op::PutLexVar {
+                        env: EnvBase::Value(s_env),
+                        level: 0,
+                        slot: 2,
+                        value: c1,
+                        kind: LexEnvKind::Plain,
+                    },
+                );
+                let yr = emit_iter_res(m, b_cont, yv, false);
+                push_inst(m, b_cont, Op::Return { value: Some(yr) });
+            } else {
+                let c3_f = load_num(m, b_cont, 3.0);
+                push_inst(
+                    m,
+                    b_cont,
+                    Op::PutLexVar {
+                        env: EnvBase::Value(s_env),
+                        level: 0,
+                        slot: 2,
+                        value: c3_f,
+                        kind: LexEnvKind::Plain,
+                    },
+                );
+                let fr = emit_iter_res(m, b_cont, recv_tmp, true);
+                push_inst(m, b_cont, Op::Return { value: Some(fr) });
+            }
+        }
+
+        let exc = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(b_catch),
+            ty: Ty::Any,
+        });
+        for &pb in &protected {
+            m.block_mut(b_catch).unwrap().preds.push(Edge {
+                from: pb,
+                kind: EdgeKind::Exceptional,
+            });
+        }
+        m.func_mut(step_fid).unwrap().try_regions.push(TryRegion {
+            protected,
+            catches: vec![Catch {
+                handler: b_catch,
+                exception: exc,
+                type_class: None,
+            }],
+        });
+        push_inst(
+            m,
+            b_catch,
+            Op::PutLexVar {
+                env: EnvBase::Value(s_env),
+                level: 0,
+                slot: 6,
+                value: exc,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let c3_c = load_num(m, b_catch, 3.0);
+        push_inst(
+            m,
+            b_catch,
+            Op::PutLexVar {
+                env: EnvBase::Value(s_env),
+                level: 0,
+                slot: 2,
+                value: c3_c,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let err_r = emit_val(
+            m,
+            b_catch,
+            Op::GetLexVar {
+                env: EnvBase::Value(s_env),
+                level: 0,
+                slot: 6,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        emit_throw_term(m, b_catch, err_r);
+
+        (gen_fid, step_fid)
+    }
+
+    // 1. Helper-free module exercises `O(1)` `hbc_create_gen_helpers.is_empty()` early exit.
+    let mut no_helper_m = mk_module();
+    let plain_a = add_ret_fn(&mut no_helper_m, "plainA");
+    let plain_b = add_ret_fn(&mut no_helper_m, "plainB");
+    let no_helper_idx = DecompileIndex::build(&no_helper_m);
+    assert!(no_helper_idx.hbc_create_gen_helpers.is_empty());
+    let mut nh_some: BTreeMap<FuncId, PreparedFunc> = [plain_a, plain_b]
+        .into_iter()
+        .map(|f| {
+            (
+                f,
+                prepare_func_only(&no_helper_m, Some(&no_helper_idx), f, true),
+            )
+        })
+        .collect();
+    let mut nh_none = nh_some.clone();
+    folds::desugar_hbc_v1_coroutines(&no_helper_m, Some(&no_helper_idx), &mut nh_some);
+    folds::desugar_hbc_v1_coroutines(&no_helper_m, None, &mut nh_none);
+    assert_eq!(
+        nh_some[&plain_a].body, nh_none[&plain_a].body,
+        "helper-free early exit must match unindexed path"
+    );
+
+    // 2. Module with TWO duplicate `__erek_hbc_create_generator` and TWO duplicate
+    //    `__erek_hbc_spawn_async` helpers, cross-paired across standalone generators
+    //    and async wrappers.
+    let mut m = mk_module();
+    let main_fn = add_hermes_fn(&mut m, "global", FunctionKind::Function);
+    let (cg_a, sa_a) = add_helper_pair(&mut m);
+    let (cg_b, sa_b) = add_helper_pair(&mut m);
+
+    let mb = entry_of(&m, main_fn);
+    let _ = add_param(&mut m, main_fn);
+
+    let (gen_a, _) = build_one_yield_coro(&mut m, cg_a, "genWithHelperA");
+    let (gen_b, _) = build_one_yield_coro(&mut m, cg_b, "genWithHelperB");
+    let (backing_for_async_a, _) = build_one_yield_coro(&mut m, cg_b, "_backing_cg_b");
+    let (backing_for_arrow_b, _) = build_one_yield_coro(&mut m, cg_a, "_backing_cg_a");
+
+    let async_fn_a = add_hermes_fn(&mut m, "asyncWithSpawnA", FunctionKind::Function);
+    {
+        let ab = entry_of(&m, async_fn_a);
+        let a_this = add_param(&mut m, async_fn_a);
+        let _ = add_param(&mut m, async_fn_a);
+        let g_clo = emit_clo(&mut m, ab, backing_for_async_a, EnvBase::Current, 1);
+        let sa_clo = emit_clo(&mut m, ab, sa_a, EnvBase::Current, 3);
+        let args_v = emit_val(&mut m, ab, Op::GetUnmappedArgs);
+        let prom = emit_val(
+            &mut m,
+            ab,
+            Op::Call {
+                callee: sa_clo,
+                this: None,
+                args: vec![g_clo, a_this, args_v],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(&mut m, ab, Op::Return { value: Some(prom) });
+    }
+
+    let async_arrow_b = add_hermes_fn(&mut m, "", FunctionKind::Arrow);
+    {
+        let ab = entry_of(&m, async_arrow_b);
+        let a_this = add_param(&mut m, async_arrow_b);
+        let _ = add_param(&mut m, async_arrow_b);
+        let g_clo = emit_clo(&mut m, ab, backing_for_arrow_b, EnvBase::Current, 1);
+        let sa_clo = emit_clo(&mut m, ab, sa_b, EnvBase::Current, 3);
+        let args_v = emit_val(&mut m, ab, Op::GetUnmappedArgs);
+        let prom = emit_val(
+            &mut m,
+            ab,
+            Op::Call {
+                callee: sa_clo,
+                this: None,
+                args: vec![g_clo, a_this, args_v],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(&mut m, ab, Op::Return { value: Some(prom) });
+    }
+
+    for (sym_name, fid) in [
+        ("genA", gen_a),
+        ("genB", gen_b),
+        ("asyncA", async_fn_a),
+        ("arrowB", async_arrow_b),
+    ] {
+        let clo = emit_clo(&mut m, mb, fid, EnvBase::Current, 1);
+        let sym = m.sym.intern(sym_name);
+        push_inst(
+            &mut m,
+            mb,
+            Op::StoreGlobal {
+                name: sym,
+                value: clo,
+            },
+        );
+    }
+    push_inst(&mut m, mb, Op::Return { value: None });
+    let vr = verify_module(&m);
+    assert!(vr.is_ok(), "verify_module failed: {:?}", vr.errors);
+
+    let idx = DecompileIndex::build(&m);
+    let idx_split = DecompileIndex::build_split(&m);
+    assert_eq!(idx.hbc_create_gen_helpers, BTreeSet::from([cg_a, cg_b]));
+    assert_eq!(idx.hbc_spawn_async_helpers, BTreeSet::from([sa_a, sa_b]));
+
+    let consumed = consumed_functions_cached(&m, &idx.const_method_refs);
+    let base_batch: BTreeMap<FuncId, PreparedFunc> = (0..m.functions.len())
+        .map(|fi| {
+            let fid = FuncId::new(fi as u32);
+            (
+                fid,
+                prepare_func_only(&m, Some(&idx), fid, !consumed.contains(&fid)),
+            )
+        })
+        .collect();
+
+    let mut batch_some = base_batch.clone();
+    let mut batch_split = base_batch.clone();
+    let mut batch_none = base_batch;
+    folds::desugar_hbc_v1_coroutines(&m, Some(&idx), &mut batch_some);
+    folds::desugar_hbc_v1_coroutines(&m, Some(&idx_split), &mut batch_split);
+    folds::desugar_hbc_v1_coroutines(&m, None, &mut batch_none);
+
+    assert_eq!(batch_some[&gen_a].rf.kind, FunctionKind::Generator);
+    assert_eq!(batch_some[&gen_b].rf.kind, FunctionKind::Generator);
+    assert_eq!(batch_some[&async_fn_a].rf.kind, FunctionKind::Async);
+    assert_eq!(batch_some[&async_arrow_b].rf.kind, FunctionKind::AsyncArrow);
+    assert_eq!(batch_some[&gen_a].fold_stats.gen_driver_sites, 1);
+    assert_eq!(batch_some[&gen_b].fold_stats.gen_driver_sites, 1);
+    assert_eq!(batch_some[&async_fn_a].fold_stats.async_machine_sites, 1);
+    assert_eq!(batch_some[&async_arrow_b].fold_stats.async_machine_sites, 1);
+
+    for (fid, p_some) in &batch_some {
+        let p_split = &batch_split[fid];
+        let p_none = &batch_none[fid];
+        assert_eq!(p_some.rf.kind, p_none.rf.kind, "kind mismatch on {fid:?}");
+        assert_eq!(
+            p_some.rf.params, p_none.rf.params,
+            "params mismatch on {fid:?}"
+        );
+        assert_eq!(
+            p_some.rf.hidden_params, p_none.rf.hidden_params,
+            "hidden_params mismatch on {fid:?}"
+        );
+        assert_eq!(
+            p_some.fold_stats, p_none.fold_stats,
+            "fold_stats mismatch on {fid:?}"
+        );
+        assert_eq!(p_some.body, p_none.body, "body mismatch on {fid:?}");
+        assert_eq!(p_some.body, p_split.body, "split body mismatch on {fid:?}");
+    }
+
+    let decomp = decompile_module(&m, &EmitOptions::default());
+    assert!(
+        decomp.text.contains("function* genWithHelperA(")
+            && decomp.text.contains("function* genWithHelperB(")
+            && decomp.text.contains("async function asyncWithSpawnA(")
+            && decomp.text.contains("arrowB = async ("),
+        "all duplicate-helper V1 coroutines must emit idiomatic generator/async syntax:\n{}",
+        decomp.text
+    );
+}
+
 mod batch_and_stack;
 mod desugaring;
 mod hermes_strict_globals;

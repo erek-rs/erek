@@ -947,18 +947,24 @@ impl<'m> Pta<'m> {
                 escaped_site_bits: &escaped_site_bits,
                 known_sites_valid_bits: &known_sites_valid_bits,
             };
-            let closed = Arc::new(ClosedDispatchIndex::build_with_reactive_and_static_tables(
-                module,
-                links,
-                &static_lex_env,
-                &coroutines,
-                &reactive,
-                &graph,
-                &raw_oracle,
-                config.harness_func,
-                global_dyn_written,
-                Some(Arc::clone(&static_tables)),
-            ));
+            let closed = Arc::new(
+                ClosedDispatchIndex::try_build_with_reactive_and_static_tables(
+                    module,
+                    links,
+                    &static_lex_env,
+                    &coroutines,
+                    &reactive,
+                    &graph,
+                    &raw_oracle,
+                    config.harness_func,
+                    global_dyn_written,
+                    Some(Arc::clone(&static_tables)),
+                    crate::callgraph::ClosedDispatchBudget {
+                        max_steps: Some(crate::callgraph::DEFAULT_CLOSED_DISPATCH_STEP_BUDGET),
+                    },
+                    cancel,
+                )?,
+            );
             graph = CallGraph::refine_with_closed_dispatch_with_static_tables(
                 module,
                 links,
@@ -1024,6 +1030,10 @@ impl RawAnswersOracle<'_> {
 }
 
 impl ClosedDispatchOracle for RawAnswersOracle<'_> {
+    fn is_location_independent(&self) -> bool {
+        true
+    }
+
     fn precise_sites_at(&self, value: ValueId, _at: InstId) -> Option<AllocSiteSet> {
         let ans = self.raw_answer(value)?;
         if ans.has_unknown || ans.sites.is_empty() || value_has_local_phi(self.module, value) {

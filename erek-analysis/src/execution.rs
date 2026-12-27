@@ -205,6 +205,113 @@ pub(crate) fn check_cancel(cancel: Option<&CancelToken>) -> Result<(), Execution
     Ok(())
 }
 
+/// Cooperative step-budget and periodic [`CancelToken`]-polling tracker for
+/// sparse fixed-point solvers (`#166`).
+///
+/// Polls [`CancelToken::check`] on the very first charged step and whenever
+/// accumulated work crosses a `1024`-step boundary, returning
+/// `Err(ExecutionError::Cancelled)` immediately if cancellation was signaled.
+/// When `step_limit` is `Some(limit)`, [`Self::charge`] and [`Self::tick`]
+/// return `Ok(false)` once [`Self::steps_taken`] exceeds `limit`.
+#[derive(Clone, Debug)]
+pub struct SolverBudget<'a> {
+    step_limit: Option<usize>,
+    steps_taken: usize,
+    poll_clock: usize,
+    polled_initial: bool,
+    cancel: Option<&'a CancelToken>,
+}
+
+impl<'a> SolverBudget<'a> {
+    /// Interval (in accumulated steps) between periodic [`CancelToken::check`] polls.
+    const CANCEL_POLL_SHIFT: u32 = 10; // 1024 steps
+
+    /// Create a [`SolverBudget`] with an optional `step_limit` and optional
+    /// cooperative `cancel` token.
+    #[must_use]
+    #[inline]
+    pub const fn new(step_limit: Option<usize>, cancel: Option<&'a CancelToken>) -> Self {
+        Self {
+            step_limit,
+            steps_taken: 0,
+            poll_clock: 0,
+            polled_initial: false,
+            cancel,
+        }
+    }
+
+    /// Create an unbounded [`SolverBudget`] with no step limit and no cancellation token.
+    #[must_use]
+    #[inline]
+    pub const fn unbounded() -> Self {
+        Self::new(None, None)
+    }
+
+    /// Create an unbounded [`SolverBudget`] that polls an optional `cancel` token.
+    #[must_use]
+    #[inline]
+    pub const fn with_cancel(cancel: Option<&'a CancelToken>) -> Self {
+        Self::new(None, cancel)
+    }
+
+    /// Charge `work` solver steps, polling `cancel` on the initial call and
+    /// across every `1024`-step boundary.
+    ///
+    /// Returns `Ok(true)` if the accumulated [`Self::steps_taken`] remains
+    /// within `step_limit` (or when `step_limit` is `None`), and `Ok(false)`
+    /// once `step_limit` has been exceeded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::Cancelled`] immediately when the attached
+    /// [`CancelToken`] has been cancelled.
+    #[inline]
+    pub fn charge(&mut self, work: usize) -> Result<bool, ExecutionError> {
+        let p_clk = self.poll_clock;
+        let n_clk = p_clk.wrapping_add(work);
+        self.poll_clock = n_clk;
+        if let Some(tok) = self.cancel
+            && (!self.polled_initial
+                || work >= (1usize << Self::CANCEL_POLL_SHIFT)
+                || (p_clk >> Self::CANCEL_POLL_SHIFT) != (n_clk >> Self::CANCEL_POLL_SHIFT))
+        {
+            self.polled_initial = true;
+            tok.check()?;
+        }
+        self.steps_taken = self.steps_taken.saturating_add(work);
+        Ok(!self.is_exhausted())
+    }
+
+    /// Charge a single (`1`) solver step. Equivalent to `self.charge(1)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::Cancelled`] when the attached [`CancelToken`]
+    /// triggers on a poll boundary.
+    #[inline]
+    pub fn tick(&mut self) -> Result<bool, ExecutionError> {
+        self.charge(1)
+    }
+
+    /// Total number of solver steps charged so far.
+    #[must_use]
+    #[inline]
+    pub const fn steps_taken(&self) -> usize {
+        self.steps_taken
+    }
+
+    /// Return `true` once [`Self::steps_taken`] has exceeded the configured
+    /// `step_limit` (`false` when unbounded).
+    #[must_use]
+    #[inline]
+    pub const fn is_exhausted(&self) -> bool {
+        match self.step_limit {
+            Some(limit) => self.steps_taken > limit,
+            None => false,
+        }
+    }
+}
+
 /// Error returned when a fallible analysis or module-merge operation aborts
 /// without producing output.
 #[non_exhaustive]
@@ -287,5 +394,55 @@ mod tests {
         assert_eq!(countdown.check(), Err(ExecutionError::Cancelled));
         assert!(countdown.is_cancelled());
         assert_eq!(countdown.check(), Err(ExecutionError::Cancelled));
+    }
+
+    #[test]
+    fn solver_budget_step_limits_and_periodic_cancel_polling() {
+        let mut unbounded = SolverBudget::unbounded();
+        assert_eq!(unbounded.steps_taken(), 0);
+        assert!(!unbounded.is_exhausted());
+        assert_eq!(unbounded.tick(), Ok(true));
+        assert_eq!(unbounded.charge(10_000), Ok(true));
+        assert_eq!(unbounded.steps_taken(), 10_001);
+        assert!(!unbounded.is_exhausted());
+
+        let mut capped = SolverBudget::new(Some(3), None);
+        assert_eq!(capped.tick(), Ok(true));
+        assert_eq!(capped.tick(), Ok(true));
+        assert_eq!(capped.tick(), Ok(true));
+        assert_eq!(capped.steps_taken(), 3);
+        assert!(!capped.is_exhausted());
+        assert_eq!(capped.tick(), Ok(false));
+        assert_eq!(capped.steps_taken(), 4);
+        assert!(capped.is_exhausted());
+
+        // Pre-cancelled token fails on the very first step.
+        let pre_cancelled = CancelToken::new();
+        pre_cancelled.cancel();
+        let mut budget_pre = SolverBudget::with_cancel(Some(&pre_cancelled));
+        assert_eq!(budget_pre.tick(), Err(ExecutionError::Cancelled));
+
+        // Periodic polling fires on step 0->1 and again when crossing 1024 (`1023 -> 1024`).
+        let tok = CancelToken::cancel_after_ok_polls(1);
+        let mut budget_periodic = SolverBudget::new(Some(5000), Some(&tok));
+        for _ in 0..1023 {
+            assert_eq!(budget_periodic.tick(), Ok(true));
+        }
+        assert_eq!(budget_periodic.steps_taken(), 1023);
+        assert_eq!(budget_periodic.tick(), Err(ExecutionError::Cancelled));
+
+        // Cancellation polling remains active even after `steps_taken` saturates at `usize::MAX`.
+        let tok_sat = CancelToken::cancel_after_ok_polls(1);
+        let mut budget_sat = SolverBudget::with_cancel(Some(&tok_sat));
+        assert_eq!(budget_sat.charge(usize::MAX), Ok(true));
+        assert_eq!(budget_sat.steps_taken(), usize::MAX);
+        let mut saw_cancel_after_sat = false;
+        for _ in 0..=1024 {
+            if budget_sat.tick() == Err(ExecutionError::Cancelled) {
+                saw_cancel_after_sat = true;
+                break;
+            }
+        }
+        assert!(saw_cancel_after_sat);
     }
 }

@@ -4,9 +4,13 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use erek_analysis::callgraph::ClosedDispatchIndex;
+use erek_analysis::callgraph::{
+    ClosedDispatchBudget, ClosedDispatchIndex, ClosedDispatchStatus,
+    DEFAULT_CLOSED_DISPATCH_STEP_BUDGET,
+};
 use erek_analysis::dataflow::heap::{AllocSiteSet, FieldKey, is_keyed_alloc};
 use erek_analysis::dataflow::ifds::CallGraphOracle;
+use erek_analysis::execution::{CancelToken, ExecutionError};
 use erek_ir::op::{EtsAsyncKind, SuperKey};
 use erek_ir::{CallKind, ClassId, FuncId, InstId, Op, Sym, ValueDef, ValueId};
 
@@ -437,6 +441,95 @@ impl<'m> TaintProblem<'m> {
             })
     }
 
+    fn try_build_closed_dispatch_inner(
+        &self,
+        cancel: Option<&CancelToken>,
+    ) -> Result<ClosedDispatchIndex, ExecutionError> {
+        let budget = ClosedDispatchBudget {
+            max_steps: Some(DEFAULT_CLOSED_DISPATCH_STEP_BUDGET),
+        };
+        let oracle_ref = self.oracle.borrow();
+        if let Some(reactive_idx) = self.reactive_model.as_deref() {
+            ClosedDispatchIndex::try_build_with_reactive(
+                self.module,
+                &self.links,
+                &self.static_lex_env,
+                &self.coroutine_idx,
+                reactive_idx,
+                self.callgraph,
+                &*oracle_ref,
+                self.harness.fid,
+                self.has_dyn_global_store,
+                budget,
+                cancel,
+            )
+        } else {
+            ClosedDispatchIndex::try_build(
+                self.module,
+                &self.links,
+                &self.static_lex_env,
+                &self.coroutine_idx,
+                self.callgraph,
+                &*oracle_ref,
+                self.harness.fid,
+                self.has_dyn_global_store,
+                budget,
+                cancel,
+            )
+        }
+    }
+
+    pub(crate) fn try_ensure_closed_dispatch(
+        &self,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(), ExecutionError> {
+        if self.closed_dispatch.borrow().is_some() {
+            return crate::driver::check_cancel(cancel);
+        }
+        if let Some(cd) = self.oracle.borrow().closed_dispatch() {
+            crate::driver::check_cancel(cancel)?;
+            *self.closed_dispatch.borrow_mut() = Some(cd);
+            return Ok(());
+        }
+        let mut needs_closed_dispatch = false;
+        for (idx, (call, edge)) in self.callgraph.sites().enumerate() {
+            if ((idx + 1) & 1023) == 0 {
+                crate::driver::check_cancel(cancel)?;
+            }
+            if edge.resolution_complete {
+                continue;
+            }
+            let callees = self.callgraph.callees_of_call_at(call);
+            if !callees.is_empty()
+                && callees.iter().all(|&f| {
+                    self.module
+                        .func(f)
+                        .is_some_and(|fd| !fd.is_external && !fd.blocks.is_empty())
+                })
+            {
+                needs_closed_dispatch = true;
+                break;
+            }
+        }
+        if !needs_closed_dispatch {
+            return crate::driver::check_cancel(cancel);
+        }
+        let built = self.try_build_closed_dispatch_inner(cancel)?;
+        *self.closed_dispatch.borrow_mut() = Some(Arc::new(built));
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn closed_dispatch_status(&self) -> ClosedDispatchStatus {
+        if let Some(cd) = self.closed_dispatch.borrow().as_ref() {
+            return cd.status();
+        }
+        if let Some(cd) = self.oracle.borrow().closed_dispatch() {
+            return cd.status();
+        }
+        ClosedDispatchStatus::NotBuilt
+    }
+
     pub(super) fn ensure_closed_dispatch(&self) {
         if self.closed_dispatch.borrow().is_some() {
             return;
@@ -445,32 +538,9 @@ impl<'m> TaintProblem<'m> {
             *self.closed_dispatch.borrow_mut() = Some(cd);
             return;
         }
-        let built = {
-            let oracle_ref = self.oracle.borrow();
-            if let Some(reactive_idx) = self.reactive_model.as_deref() {
-                ClosedDispatchIndex::build_with_reactive(
-                    self.module,
-                    &self.links,
-                    &self.static_lex_env,
-                    &self.coroutine_idx,
-                    reactive_idx,
-                    self.callgraph,
-                    &*oracle_ref,
-                    self.harness.fid,
-                    self.has_dyn_global_store,
-                )
-            } else {
-                ClosedDispatchIndex::build(
-                    self.module,
-                    &self.links,
-                    &self.static_lex_env,
-                    &self.coroutine_idx,
-                    self.callgraph,
-                    &*oracle_ref,
-                    self.harness.fid,
-                    self.has_dyn_global_store,
-                )
-            }
+        let built = match self.try_build_closed_dispatch_inner(None) {
+            Ok(idx) => idx,
+            Err(_) => unreachable!("uncancelled ClosedDispatchIndex build cannot fail"),
         };
         *self.closed_dispatch.borrow_mut() = Some(Arc::new(built));
     }

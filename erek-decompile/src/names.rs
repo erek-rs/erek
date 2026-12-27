@@ -115,6 +115,15 @@ pub struct DecompileIndex {
     pub(crate) private_method_funcs: HashSet<FuncId>,
     /// Pre-analyzed `Dialect::StaticArkTS` synthesized closure-carrier classes (`#68`).
     pub(crate) static_lambdas: crate::static_folds::StaticLambdaRegistry,
+    /// `class_id.index()` → functions declaring `fd.class_id == class_id` in
+    /// strictly ascending [`FuncId`] order (`0..module.functions.len()`).
+    class_funcs: Vec<Vec<FuncId>>,
+    /// All [`FuncId`]s named `"__erek_hbc_create_generator"` in `module`
+    /// (including duplicate helper definitions across merged bundles).
+    pub(crate) hbc_create_gen_helpers: BTreeSet<FuncId>,
+    /// All [`FuncId`]s named `"__erek_hbc_spawn_async"` in `module`
+    /// (including duplicate helper definitions across merged bundles).
+    pub(crate) hbc_spawn_async_helpers: BTreeSet<FuncId>,
 }
 
 /// Visit every instruction belonging to a live function block (`fd.blocks`
@@ -149,8 +158,23 @@ impl DecompileIndex {
         let mut private_method_funcs = HashSet::new();
         let mut has_load_global_object = false;
         let mut lex_closure_stores: HashMap<(u16, u16), BTreeSet<FuncId>> = HashMap::new();
+        let mut class_funcs: Vec<Vec<FuncId>> = vec![Vec::new(); module.classes.len()];
+        let mut hbc_create_gen_helpers: BTreeSet<FuncId> = BTreeSet::new();
+        let mut hbc_spawn_async_helpers: BTreeSet<FuncId> = BTreeSet::new();
         for (fi, f) in module.functions.iter().enumerate() {
             let p = FuncId::new(fi as u32);
+            if let Some(bucket) = class_funcs.get_mut(f.class_id.index()) {
+                bucket.push(p);
+            }
+            match module.sym.resolve(f.name) {
+                Some("__erek_hbc_create_generator") => {
+                    hbc_create_gen_helpers.insert(p);
+                }
+                Some("__erek_hbc_spawn_async") => {
+                    hbc_spawn_async_helpers.insert(p);
+                }
+                _ => {}
+            }
             for &b in &f.blocks {
                 let Some(block) = module.block(b) else {
                     continue;
@@ -268,6 +292,9 @@ impl DecompileIndex {
             concise_method_funcs,
             private_method_funcs,
             static_lambdas: crate::static_folds::StaticLambdaRegistry::build(module),
+            class_funcs,
+            hbc_create_gen_helpers,
+            hbc_spawn_async_helpers,
         }
     }
 
@@ -341,6 +368,17 @@ impl DecompileIndex {
             .get(func.index())
             .copied()
             .flatten()
+    }
+
+    /// Functions belonging to `class_id` (`fd.class_id == class_id`) in strictly
+    /// ascending [`FuncId`] order (`O(1)` lookup; returns `&[]` if `class_id` is
+    /// out of bounds).
+    #[inline]
+    #[must_use]
+    pub fn class_funcs(&self, class_id: ClassId) -> &[FuncId] {
+        self.class_funcs
+            .get(class_id.index())
+            .map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn index_approx_heap_bytes(&self) -> u64 {
@@ -424,6 +462,11 @@ impl DecompileIndex {
             .saturating_add(hashset_plain_heap_bytes(&self.concise_method_funcs))
             .saturating_add(hashset_plain_heap_bytes(&self.private_method_funcs))
             .saturating_add(self.static_lambdas.static_lambdas_approx_heap_bytes())
+            .saturating_add(vec_heap_bytes(&self.class_funcs, |funcs| {
+                vec_plain_heap_bytes(funcs)
+            }))
+            .saturating_add(btreeset_heap_bytes(&self.hbc_create_gen_helpers, |_| 0))
+            .saturating_add(btreeset_heap_bytes(&self.hbc_spawn_async_helpers, |_| 0))
     }
 }
 
@@ -2591,5 +2634,67 @@ mod tests {
         assert_eq!(index.expected_length_of(fn_with_aff), Some(2));
         assert_eq!(index.expected_length_of(fn_before_trail), None);
         assert_eq!(index.expected_length_of(fn_before_num_key), None);
+    }
+
+    #[test]
+    fn class_funcs_and_duplicate_hbc_helpers_populate_across_all_index_builders() {
+        let mut m = mk_module();
+        let c1_sym = m.sym.intern("Lempty;");
+        m.classes.push(ClassData::new(c1_sym, c1_sym));
+        let c2_sym = m.sym.intern("Lother;");
+        m.classes.push(ClassData::new(c2_sym, c2_sym));
+
+        let add_in_class = |m: &mut Module, cid: ClassId, name: &str| -> FuncId {
+            let f = add_fn(m, name);
+            m.func_mut(f).unwrap().class_id = cid;
+            let b = entry_of(m, f);
+            push_inst(m, b, Op::Return { value: None });
+            f
+        };
+
+        let f0_c2 = add_in_class(&mut m, ClassId::new(2), "first_c2");
+        let cg0_c0 = add_in_class(&mut m, ClassId::new(0), "__erek_hbc_create_generator");
+        let sa0_c2 = add_in_class(&mut m, ClassId::new(2), "__erek_hbc_spawn_async");
+        let f_oob = add_in_class(&mut m, ClassId::new(99), "dangling_class_fn");
+        let f1_c0 = add_in_class(&mut m, ClassId::new(0), "mid_c0");
+        let cg1_c2 = add_in_class(&mut m, ClassId::new(2), "__erek_hbc_create_generator");
+        let sa1_c0 = add_in_class(&mut m, ClassId::new(0), "__erek_hbc_spawn_async");
+        let _ = f_oob;
+
+        // Intentionally leave every `ClassData::methods` empty so `class_funcs`
+        // must derive strictly from `FunctionData::class_id` in ascending `FuncId` order.
+        assert!(m.classes.iter().all(|c| c.methods.is_empty()));
+
+        for idx in [
+            DecompileIndex::build(&m),
+            DecompileIndex::build_split(&m),
+            DecompileIndex::build_unified(&m),
+        ] {
+            assert_eq!(
+                idx.class_funcs(ClassId::new(0)),
+                &[cg0_c0, f1_c0, sa1_c0],
+                "ClassId(0) functions must be in strictly ascending FuncId order"
+            );
+            assert_eq!(idx.class_funcs(ClassId::new(1)), &[]);
+            assert_eq!(
+                idx.class_funcs(ClassId::new(2)),
+                &[f0_c2, sa0_c2, cg1_c2],
+                "ClassId(2) functions must be in strictly ascending FuncId order"
+            );
+            assert_eq!(idx.class_funcs(ClassId::new(3)), &[]);
+            assert_eq!(idx.class_funcs(ClassId::new(99)), &[]);
+            assert_eq!(idx.class_funcs(ClassId::new(u32::MAX)), &[]);
+            assert_eq!(idx.hbc_create_gen_helpers, BTreeSet::from([cg0_c0, cg1_c2]));
+            assert_eq!(
+                idx.hbc_spawn_async_helpers,
+                BTreeSet::from([sa0_c2, sa1_c0])
+            );
+            assert!(idx.index_approx_heap_bytes() > 0);
+        }
+
+        let empty_idx = DecompileIndex::default();
+        assert_eq!(empty_idx.class_funcs(ClassId::new(0)), &[]);
+        assert!(empty_idx.hbc_create_gen_helpers.is_empty());
+        assert!(empty_idx.hbc_spawn_async_helpers.is_empty());
     }
 }

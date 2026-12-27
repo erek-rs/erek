@@ -282,16 +282,12 @@ fn module_has_sibling_arkui_top_func(em: &mut Emitter<'_>, main_func: FuncId) ->
     let Some(main_cid) = em.module().func(main_func).map(|fd| fd.class_id) else {
         return false;
     };
-    let n = em.module().functions.len();
-    for fi in 0..n {
-        let fid = FuncId::new(fi as u32);
+    let siblings: Vec<FuncId> = em.class_funcs(main_cid).into_owned();
+    for fid in siblings {
         if fid == main_func {
             continue;
         }
-        let Some(fd) = em.module().func(fid) else {
-            continue;
-        };
-        if fd.class_id == main_cid && classify_arkui_top_level_func(em, fid, None).is_some() {
+        if classify_arkui_top_level_func(em, fid, None).is_some() {
             return true;
         }
     }
@@ -1534,5 +1530,534 @@ fn emit_arkui_main_leaf(
             _ => em.emit_leaf(leaf, indent, out),
         },
         _ => em.emit_leaf(leaf, indent, out),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use erek_decompile::{decompile_module, decompile_module_split};
+    use erek_ir::consts::Const;
+    use erek_ir::function::{Block, FunctionData, Inst, Value};
+    use erek_ir::module::{
+        ClassData, EsModule, ExportDecl, FuncRole, ModuleRecord, ModuleRecordKind,
+    };
+    use erek_ir::op::{CallKind, EnvBase, Op};
+    use erek_ir::ty::Ty;
+    use erek_ir::{BlockId, ClassId, FuncId, Module, ValueDef, ValueId, verify_module};
+
+    use super::*;
+
+    fn add_record_class(m: &mut Module, desc: &str, local_exports: Vec<ExportDecl>) -> ClassId {
+        let cid = ClassId::new(m.classes.len() as u32);
+        let dsym = m.sym.intern(desc);
+        m.classes.push(ClassData::new(dsym, dsym));
+        let _ = m.add_module_record(ModuleRecord {
+            name: dsym,
+            owner_class: Some(cid),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule {
+                module_requests: Vec::new(),
+                imports: Vec::new(),
+                exports: local_exports,
+            }),
+        });
+        cid
+    }
+
+    fn add_fn_in_class(
+        m: &mut Module,
+        cid: ClassId,
+        name: &str,
+        role: FuncRole,
+        param_count: u16,
+    ) -> (FuncId, BlockId) {
+        let nsym = m.sym.intern(name);
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::new(cid, nsym, FunctionKind::Function);
+        fd.role = role;
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        for idx in 0..param_count {
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(idx),
+                ty: Ty::Any,
+            });
+            fd.params.push(vid);
+        }
+        m.functions.push(fd);
+        m.classes[cid.index()].methods.push(fid);
+        (fid, bid)
+    }
+
+    fn emit_val(m: &mut Module, b: BlockId, op: Op) -> ValueId {
+        let iid = erek_ir::InstId::new(m.insts.len() as u32);
+        let vid = ValueId::new(m.values.len() as u32);
+        m.insts.push(Inst {
+            op,
+            result: Some(vid),
+            block: b,
+            loc: None,
+        });
+        m.values.push(Value {
+            def: ValueDef::Inst(iid),
+            ty: Ty::Any,
+        });
+        m.blocks[b.index()].insts.push(iid);
+        vid
+    }
+
+    fn emit_void(m: &mut Module, b: BlockId, op: Op) {
+        let iid = erek_ir::InstId::new(m.insts.len() as u32);
+        m.insts.push(Inst {
+            op,
+            result: None,
+            block: b,
+            loc: None,
+        });
+        m.blocks[b.index()].insts.push(iid);
+    }
+
+    fn emit_builder_body(m: &mut Module, fid: FuncId, b: BlockId, label: &str) {
+        // Inner `observeComponentCreation2` creation callback `(elmtId, isInitialRender) => { Text.create(label); Text.pop(); }`
+        let cid = m.functions[fid.index()].class_id;
+        let (cb_fid, cb_b) = add_fn_in_class(m, cid, "", FuncRole::Normal, 3);
+        let s_text = m.sym.intern("Text");
+        let text_obj = emit_val(
+            m,
+            cb_b,
+            Op::TryGetGlobal {
+                name: s_text,
+                default: None,
+            },
+        );
+        let s_create = m.sym.intern("create");
+        let create_fn = emit_val(
+            m,
+            cb_b,
+            Op::LoadProp {
+                object: text_obj,
+                name: s_create,
+            },
+        );
+        let lsym = m.sym.intern(label);
+        let lcid = m.consts.push(Const::String(lsym));
+        let lval = emit_val(m, cb_b, Op::LoadConst(lcid));
+        let _ = emit_val(
+            m,
+            cb_b,
+            Op::Call {
+                callee: create_fn,
+                this: Some(text_obj),
+                args: vec![lval],
+                kind: CallKind::Direct,
+            },
+        );
+        let s_pop = m.sym.intern("pop");
+        let pop_fn = emit_val(
+            m,
+            cb_b,
+            Op::LoadProp {
+                object: text_obj,
+                name: s_pop,
+            },
+        );
+        let _ = emit_val(
+            m,
+            cb_b,
+            Op::Call {
+                callee: pop_fn,
+                this: Some(text_obj),
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(m, cb_b, Op::Return { value: None });
+
+        let this_v = m.functions[fid.index()].params[0];
+        let s_obs = m.sym.intern("observeComponentCreation2");
+        let obs_fn = emit_val(
+            m,
+            b,
+            Op::LoadProp {
+                object: this_v,
+                name: s_obs,
+            },
+        );
+        let df = emit_val(
+            m,
+            b,
+            Op::DefineFunc {
+                body: cb_fid,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 2,
+            },
+        );
+        let cl = emit_val(m, b, Op::AllocClosure { func: df });
+        let outer_text = emit_val(
+            m,
+            b,
+            Op::TryGetGlobal {
+                name: s_text,
+                default: None,
+            },
+        );
+        let _ = emit_val(
+            m,
+            b,
+            Op::Call {
+                callee: obs_fn,
+                this: Some(this_v),
+                args: vec![cl, outer_text],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(m, b, Op::Return { value: None });
+    }
+
+    fn emit_styles_body(m: &mut Module, b: BlockId, width_px: u32) {
+        let s_common = m.sym.intern("CommonInstance");
+        let common_obj = emit_val(
+            m,
+            b,
+            Op::TryGetGlobal {
+                name: s_common,
+                default: None,
+            },
+        );
+        let s_width = m.sym.intern("width");
+        let width_fn = emit_val(
+            m,
+            b,
+            Op::LoadProp {
+                object: common_obj,
+                name: s_width,
+            },
+        );
+        let wcid = m.consts.push(Const::Int32(width_px));
+        let wval = emit_val(m, b, Op::LoadConst(wcid));
+        let _ = emit_val(
+            m,
+            b,
+            Op::Call {
+                callee: width_fn,
+                this: Some(common_obj),
+                args: vec![wval],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(m, b, Op::Return { value: None });
+    }
+
+    fn emit_extend_body(m: &mut Module, b: BlockId, comp: &str, prop: &str, val: u32) {
+        let s_comp = m.sym.intern(comp);
+        let comp_obj = emit_val(
+            m,
+            b,
+            Op::TryGetGlobal {
+                name: s_comp,
+                default: None,
+            },
+        );
+        let s_prop = m.sym.intern(prop);
+        let prop_fn = emit_val(
+            m,
+            b,
+            Op::LoadProp {
+                object: comp_obj,
+                name: s_prop,
+            },
+        );
+        let vcid = m.consts.push(Const::Int32(val));
+        let vval = emit_val(m, b, Op::LoadConst(vcid));
+        let _ = emit_val(
+            m,
+            b,
+            Op::Call {
+                callee: prop_fn,
+                this: Some(comp_obj),
+                args: vec![vval],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(m, b, Op::Return { value: None });
+    }
+
+    #[test]
+    fn multi_record_sibling_arkui_top_funcs_and_non_arkui_record_short_circuit() {
+        let mut m = Module::new();
+        let s_ver = m.sym.intern("PLAIN_UTIL_READY");
+        let cid_ui = add_record_class(
+            &mut m,
+            "L@bundle:com.demo/entry/ets/pages/Builders;",
+            Vec::new(),
+        );
+        let cid_util = add_record_class(
+            &mut m,
+            "L@bundle:com.demo/entry/ets/utils/PlainUtil;",
+            vec![ExportDecl::Local {
+                local_name: s_ver,
+                export_name: s_ver,
+            }],
+        );
+        let cid_ext = add_record_class(
+            &mut m,
+            "L@bundle:com.demo/entry/ets/pages/ButtonExt;",
+            Vec::new(),
+        );
+
+        // Record 0 (`cid_ui`): `func_main_0` has no class/closure of its own, only sibling
+        // top-level `@Builder`, `@Styles`, and `@Extend(Text)` functions in `cid_ui`.
+        let (_main_ui, b_main_ui) =
+            add_fn_in_class(&mut m, cid_ui, "func_main_0", FuncRole::ModuleInit, 1);
+        emit_void(&mut m, b_main_ui, Op::Return { value: None });
+
+        let (f_bld, b_bld) = add_fn_in_class(&mut m, cid_ui, "cardBuilder", FuncRole::Normal, 1);
+        emit_builder_body(&mut m, f_bld, b_bld, "hello");
+
+        let (_f_sty, b_sty) = add_fn_in_class(&mut m, cid_ui, "boxStyles", FuncRole::Normal, 1);
+        emit_styles_body(&mut m, b_sty, 120);
+
+        let (_f_ext, b_ext) =
+            add_fn_in_class(&mut m, cid_ui, "__Text__accentText", FuncRole::Normal, 1);
+        emit_extend_body(&mut m, b_ext, "Text", "fontSize", 18);
+
+        // Record 1 (`cid_util`): pure non-ArkUI record with a side-effecting `func_main_0`
+        // and plain sibling helper functions. Must NOT pick up siblings from `cid_ui`/`cid_ext`.
+        let (_main_util, b_main_util) =
+            add_fn_in_class(&mut m, cid_util, "func_main_0", FuncRole::ModuleInit, 1);
+        let c_ver = m.consts.push(Const::Int32(42));
+        let v_ver = emit_val(&mut m, b_main_util, Op::LoadConst(c_ver));
+        emit_void(
+            &mut m,
+            b_main_util,
+            Op::StoreModuleVar {
+                index: 0,
+                value: v_ver,
+            },
+        );
+        emit_void(&mut m, b_main_util, Op::Return { value: None });
+
+        let (f_add, b_add) = add_fn_in_class(&mut m, cid_util, "identityVal", FuncRole::Normal, 2);
+        let p_arg = m.functions[f_add.index()].params[1];
+        emit_void(&mut m, b_add, Op::Return { value: Some(p_arg) });
+
+        // Record 2 (`cid_ext`): sibling `@Extend(Button)` only.
+        let (_main_ext, b_main_ext) =
+            add_fn_in_class(&mut m, cid_ext, "func_main_0", FuncRole::ModuleInit, 1);
+        emit_void(&mut m, b_main_ext, Op::Return { value: None });
+        let (_f_btn_ext, b_btn_ext) =
+            add_fn_in_class(&mut m, cid_ext, "__Button__pillBtn", FuncRole::Normal, 1);
+        emit_extend_body(&mut m, b_btn_ext, "Button", "height", 44);
+
+        let rep = verify_module(&m);
+        assert!(rep.is_ok(), "{rep:?}");
+
+        let split = decompile_module_split(&m, &arkui_emit_options());
+        let files_by_path: BTreeMap<&str, &str> = split
+            .files
+            .iter()
+            .map(|f| (f.rel_path.as_str(), f.text.as_str()))
+            .collect();
+
+        let builders_src = files_by_path
+            .get("com.demo/entry/ets/pages/Builders.ets")
+            .copied()
+            .expect("Builders.ets present");
+        assert!(
+            builders_src.contains("@Builder\nfunction cardBuilder()")
+                && builders_src.contains("@Styles\nfunction boxStyles()")
+                && builders_src.contains("@Extend(Text)\nfunction accentText()"),
+            "Record 0 sibling @Builder/@Styles/@Extend must be emitted:\n{builders_src}"
+        );
+        assert!(
+            !builders_src.contains("function func_main_0"),
+            "Record 0 func_main_0 must be unwrapped when sibling ArkUI top funcs exist:\n{builders_src}"
+        );
+
+        let util_src = files_by_path
+            .get("com.demo/entry/ets/utils/PlainUtil.ets")
+            .copied()
+            .expect("PlainUtil.ets present");
+        assert!(
+            util_src.contains("function func_main_0()")
+                && util_src.contains("PLAIN_UTIL_READY = 42")
+                && util_src.contains("function identityVal(")
+                && !util_src.contains("@Builder")
+                && !util_src.contains("@Styles")
+                && !util_src.contains("@Extend"),
+            "Non-ArkUI Record 1 must short-circuit without cross-record ArkUI leakage:\n{util_src}"
+        );
+
+        let btn_src = files_by_path
+            .get("com.demo/entry/ets/pages/ButtonExt.ets")
+            .copied()
+            .expect("ButtonExt.ets present");
+        assert!(
+            btn_src.contains("@Extend(Button)\nfunction pillBtn()")
+                && !btn_src.contains("function func_main_0"),
+            "Record 2 sibling @Extend(Button) must unwrap func_main_0:\n{btn_src}"
+        );
+    }
+
+    #[test]
+    fn classify_arkui_top_level_func_memoizes_none_then_some_hint_identically() {
+        let mut m = Module::new();
+        let cid = add_record_class(
+            &mut m,
+            "L@bundle:com.demo/entry/ets/pages/MemoProbe;",
+            Vec::new(),
+        );
+
+        let (f_main, b_main) = add_fn_in_class(&mut m, cid, "func_main_0", FuncRole::ModuleInit, 1);
+        emit_void(&mut m, b_main, Op::Return { value: None });
+
+        // 1. `@Builder` closure with regular IR name.
+        let (f_builder, b_bld) = add_fn_in_class(&mut m, cid, "rawBuilder", FuncRole::Normal, 1);
+        emit_builder_body(&mut m, f_builder, b_bld, "item");
+
+        // 2. `@Builder` closure whose IR name happens to be `"func_main_0"` (non-ModuleInit):
+        //    `None` must return `None` (`0x40` clear, low bits = 2), while subsequent `Some(bname)`
+        //    must still return `Some("aliasedBuilder")` from cached body kind!
+        let (f_main_named_bld, b_mbld) =
+            add_fn_in_class(&mut m, cid, "func_main_0", FuncRole::Normal, 1);
+        emit_builder_body(&mut m, f_main_named_bld, b_mbld, "hidden");
+
+        // 3. `@Styles` closure.
+        let (f_styles, b_sty) = add_fn_in_class(&mut m, cid, "rawStyles", FuncRole::Normal, 1);
+        emit_styles_body(&mut m, b_sty, 88);
+
+        // 4. `@Extend` function by IR name with a plain body: `None` returns `Some("headline")`,
+        //    `Some("__Button__cta")` returns `Some("cta")`, `Some("plainAlias")` returns `None`.
+        let (f_extend_plain, b_ext) =
+            add_fn_in_class(&mut m, cid, "__Text__headline", FuncRole::Normal, 1);
+        emit_void(&mut m, b_ext, Op::Return { value: None });
+
+        // 5. Plain helper function: `None` returns `None`, `Some("plainAlias")` returns `None`,
+        //    `Some("__Row__rowStyle")` returns `Some("rowStyle")`.
+        let (f_plain, b_plain) = add_fn_in_class(&mut m, cid, "plainHelper", FuncRole::Normal, 2);
+        let p = m.functions[f_plain.index()].params[1];
+        emit_void(&mut m, b_plain, Op::Return { value: Some(p) });
+
+        let rep = verify_module(&m);
+        assert!(rep.is_ok(), "{rep:?}");
+
+        let queries: Vec<(FuncId, Option<&'static str>, Option<&'static str>, u8)> = vec![
+            (f_builder, None, Some("rawBuilder"), 0x42),
+            (f_builder, Some("boundCard"), Some("boundCard"), 0x42),
+            (f_builder, Some("func_main_0"), None, 0x42),
+            (f_builder, None, Some("rawBuilder"), 0x42),
+            (f_main_named_bld, None, None, 0x02),
+            (
+                f_main_named_bld,
+                Some("aliasedBuilder"),
+                Some("aliasedBuilder"),
+                0x02,
+            ),
+            (f_main_named_bld, None, None, 0x02),
+            (f_styles, None, Some("rawStyles"), 0x43),
+            (f_styles, Some("cardBoxStyle"), Some("cardBoxStyle"), 0x43),
+            (f_extend_plain, None, Some("headline"), 0x41),
+            (f_extend_plain, Some("__Button__cta"), Some("cta"), 0x41),
+            (f_extend_plain, Some("plainAlias"), None, 0x41),
+            (f_plain, None, None, 0x01),
+            (f_plain, Some("plainAlias"), None, 0x01),
+            (f_plain, Some("__Row__rowStyle"), Some("rowStyle"), 0x01),
+            (f_plain, None, None, 0x01),
+            (f_main, None, None, 0x00),
+            (f_main, Some("boundMain"), None, 0x00),
+        ];
+
+        // 1. Run every query sequentially on ONE shared `Emitter` (exercising `None` -> `Some(bname)`
+        //    and `Some(bname)` -> `None` memo hits).
+        #[derive(Debug)]
+        struct SharedMemoProbe {
+            main_fid: FuncId,
+            queries: Vec<(FuncId, Option<&'static str>, Option<&'static str>, u8)>,
+            ran: Arc<Mutex<bool>>,
+        }
+        impl DecompileExtension for SharedMemoProbe {
+            fn try_emit_module_init(
+                &self,
+                em: &mut Emitter<'_>,
+                func: FuncId,
+                _out: &mut String,
+            ) -> bool {
+                if func != self.main_fid {
+                    return false;
+                }
+                for &(fid, hint, expected, expected_tag) in &self.queries {
+                    let got = classify_arkui_top_level_func(em, fid, hint);
+                    assert_eq!(
+                        got.as_deref(),
+                        expected,
+                        "memoized classify mismatch for {fid:?} with hint {hint:?}"
+                    );
+                    assert_eq!(
+                        em.ext_func_memo(fid),
+                        expected_tag,
+                        "memo tag mismatch for {fid:?}"
+                    );
+                }
+                *self.ran.lock().unwrap() = true;
+                false
+            }
+        }
+
+        let ran = Arc::new(Mutex::new(false));
+        let opts = EmitOptions {
+            extension: Some(Arc::new(SharedMemoProbe {
+                main_fid: f_main,
+                queries: queries.clone(),
+                ran: Arc::clone(&ran),
+            })),
+            ..EmitOptions::default()
+        };
+        let _ = decompile_module(&m, &opts);
+        assert!(*ran.lock().unwrap(), "SharedMemoProbe must execute");
+
+        // 2. Cross-check each `(fid, hint)` query on a fresh uncached `Emitter` (`tag == 0`) to
+        //    prove 100% parity between first-visit and cached-visit results.
+        for (fid, hint, expected, expected_tag) in queries {
+            #[derive(Debug)]
+            struct FreshSingleProbe {
+                main_fid: FuncId,
+                fid: FuncId,
+                hint: Option<&'static str>,
+                expected: Option<&'static str>,
+                expected_tag: u8,
+            }
+            impl DecompileExtension for FreshSingleProbe {
+                fn try_emit_module_init(
+                    &self,
+                    em: &mut Emitter<'_>,
+                    func: FuncId,
+                    _out: &mut String,
+                ) -> bool {
+                    if func == self.main_fid {
+                        assert_eq!(em.ext_func_memo(self.fid), 0);
+                        let got = classify_arkui_top_level_func(em, self.fid, self.hint);
+                        assert_eq!(got.as_deref(), self.expected);
+                        assert_eq!(em.ext_func_memo(self.fid), self.expected_tag);
+                    }
+                    false
+                }
+            }
+            let fresh_opts = EmitOptions {
+                extension: Some(Arc::new(FreshSingleProbe {
+                    main_fid: f_main,
+                    fid,
+                    hint,
+                    expected,
+                    expected_tag,
+                })),
+                ..EmitOptions::default()
+            };
+            let _ = decompile_module(&m, &fresh_opts);
+        }
     }
 }

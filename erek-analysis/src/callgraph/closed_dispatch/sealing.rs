@@ -3,8 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+use erek_ir::collections::BitSet;
 use erek_ir::op::SuperKey;
 use erek_ir::query::{ConstPropKey, const_id_of, peel_closure_func, resolve_const_prop_key};
+use erek_ir::usedef::ModuleUses;
 use erek_ir::{
     CallKind, ClassId, ConstView, FuncId, FunctionKind, InstId, LexEnvKind, Module, Op, Sym,
     ValueDef, ValueId,
@@ -25,7 +27,7 @@ use super::harvest::{
 use super::param_flow::{FuncParamFlowSummaries, ParamFlowBuildEnv};
 use super::pta_sealing::{OwnerSlices, compute_pta_mutated_sites, is_proxy_callee};
 use super::reactive_sealing::{
-    CallerEscape, CallerEscapeEnv, CallerUsesMap, build_func_uses_map, caller_escapes_call_result,
+    CallerEscape, CallerEscapeEnv, FuncUsesView, caller_escapes_call_result,
     certify_fresh_array_result_if_unshadowed, func_escaped_as_val_for_ret,
     is_accessor_or_open_define_method, is_bound_declare_watch_cb_operand,
     is_clean_builtin_member_sym, is_clean_plain_container_val, is_non_mutating_clean_builtin_call,
@@ -44,6 +46,7 @@ use crate::dataflow::callable::{
 use crate::dataflow::heap::{FieldKey, peel_movs};
 use crate::dataflow::ifds::CallGraphOracle;
 use crate::dataflow::lex_env::StaticLexEnvIndex;
+use crate::execution::{ExecutionError, SolverBudget};
 use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 
 struct CarrierGroundCtx<'a> {
@@ -55,7 +58,7 @@ struct CarrierGroundCtx<'a> {
     unsealed_lex_env_sites: &'a HashSet<InstId>,
     unmapped_lex_put_classes: &'a HashSet<ClassId>,
     class_by_inst: &'a [Option<u32>],
-    this_param_of: &'a [Option<ValueId>],
+    this_param_func: &'a HashMap<ValueId, usize>,
     inst_or_ctor_classes_of: &'a [Vec<u32>],
     static_owner_classes_of: &'a [Vec<u32>],
     classes: &'a [ClosedClassInfo],
@@ -242,26 +245,22 @@ impl CarrierGroundCtx<'_> {
         let ok = self.verify_all_paths(raw_v, true, |v| {
             let leaf_cidx = match self.module.value(v).map(|val| val.def) {
                 Some(ValueDef::Inst(iid)) => self.class_by_inst.get(iid.index()).copied().flatten(),
-                Some(ValueDef::Param(_)) => self
-                    .this_param_of
-                    .iter()
-                    .position(|&tp| tp == Some(v))
-                    .and_then(|fi| {
-                        if !self
-                            .inst_or_ctor_classes_of
-                            .get(fi)
-                            .is_some_and(Vec::is_empty)
-                        {
-                            return None;
-                        }
-                        let [cidx] = self.static_owner_classes_of.get(fi)?.as_slice() else {
-                            return None;
-                        };
-                        self.classes
-                            .get(*cidx as usize)
-                            .is_some_and(|c| c.class_obj_sealed)
-                            .then_some(*cidx)
-                    }),
+                Some(ValueDef::Param(_)) => self.this_param_func.get(&v).copied().and_then(|fi| {
+                    if !self
+                        .inst_or_ctor_classes_of
+                        .get(fi)
+                        .is_some_and(Vec::is_empty)
+                    {
+                        return None;
+                    }
+                    let [cidx] = self.static_owner_classes_of.get(fi)?.as_slice() else {
+                        return None;
+                    };
+                    self.classes
+                        .get(*cidx as usize)
+                        .is_some_and(|c| c.class_obj_sealed)
+                        .then_some(*cidx)
+                }),
                 _ => None,
             }?;
             match unique_cidx {
@@ -289,24 +288,20 @@ impl CarrierGroundCtx<'_> {
                 {
                     Some(true)
                 }
-                Some(ValueDef::Param(_)) => self
-                    .this_param_of
-                    .iter()
-                    .position(|&tp| tp == Some(v))
-                    .and_then(|fi| {
-                        let scs = self.static_owner_classes_of.get(fi)?;
-                        (!scs.is_empty()
-                            && self
-                                .inst_or_ctor_classes_of
-                                .get(fi)
-                                .is_some_and(Vec::is_empty)
-                            && scs.iter().all(|&cidx| {
-                                self.classes
-                                    .get(cidx as usize)
-                                    .is_some_and(|c| c.class_obj_sealed)
-                            }))
-                        .then_some(true)
-                    }),
+                Some(ValueDef::Param(_)) => self.this_param_func.get(&v).copied().and_then(|fi| {
+                    let scs = self.static_owner_classes_of.get(fi)?;
+                    (!scs.is_empty()
+                        && self
+                            .inst_or_ctor_classes_of
+                            .get(fi)
+                            .is_some_and(Vec::is_empty)
+                        && scs.iter().all(|&cidx| {
+                            self.classes
+                                .get(cidx as usize)
+                                .is_some_and(|c| c.class_obj_sealed)
+                        }))
+                    .then_some(true)
+                }),
                 _ => None,
             }
         })
@@ -340,6 +335,7 @@ impl CarrierGroundCtx<'_> {
 )]
 pub(super) fn seal_carriers_and_instances(
     module: &Module,
+    uses: &ModuleUses,
     links: &ModuleLinkTable,
     static_lex_env: &StaticLexEnvIndex,
     _coroutines: &CoroutineIndex,
@@ -348,6 +344,7 @@ pub(super) fn seal_carriers_and_instances(
     oracle: &dyn ClosedDispatchOracle,
     harness_fid: Option<FuncId>,
     has_dyn_global_store: bool,
+    solver_budget: &mut SolverBudget<'_>,
     func_entry_inst: Vec<Option<InstId>>,
     this_param_of: Vec<Option<ValueId>>,
     mut classes: Vec<ClosedClassInfo>,
@@ -367,6 +364,7 @@ pub(super) fn seal_carriers_and_instances(
     global_written_syms: HashSet<Sym>,
     mut open_callable_written_base: HashSet<Sym>,
     mut all_named_stores: Vec<(FuncId, ValueId, Sym, ValueId)>,
+    func_own_prop_names: HashSet<(FuncId, Sym)>,
     proto_loads_cand: Vec<(FuncId, InstId, ValueId, ValueId)>,
     mut member_attach_cands: Vec<MemberAttachCand>,
     mut accessor_attach_cands: Vec<AccessorAttachCand>,
@@ -376,7 +374,7 @@ pub(super) fn seal_carriers_and_instances(
     func_is_async_or_gen: Vec<bool>,
     func_has_variadic: Vec<bool>,
     apply_calls: Vec<ApplyCallSite>,
-) -> ClosedHarvest {
+) -> Result<ClosedHarvest, ExecutionError> {
     let n_funcs = module.functions.len();
     let n_classes = classes.len();
 
@@ -388,6 +386,12 @@ pub(super) fn seal_carriers_and_instances(
     let mut pta_unmodeled_unsealed_class_objs: HashSet<u32> = HashSet::new();
 
     if n_classes > 0 || !obj_lits.is_empty() {
+        let mut this_param_func: HashMap<ValueId, usize> = HashMap::new();
+        for (fi, &tp_opt) in this_param_of.iter().enumerate() {
+            if let Some(tp) = tp_opt {
+                this_param_func.entry(tp).or_insert(fi);
+            }
+        }
         let mut lex_cls: HashMap<(u32, u16), Vec<u32>> = HashMap::new();
         let mut mod_cls: HashMap<ModuleSlotRef, Vec<u32>> = HashMap::new();
         let mut val_lit: HashMap<ValueId, Vec<InstId>> = HashMap::new();
@@ -806,7 +810,7 @@ pub(super) fn seal_carriers_and_instances(
                 unsealed_lex_env_sites: &unsealed_lex_env_sites,
                 unmapped_lex_put_classes: &unmapped_lex_put_classes,
                 class_by_inst: &class_by_inst,
-                this_param_of: &this_param_of,
+                this_param_func: &this_param_func,
                 inst_or_ctor_classes_of: inst_or_ctor_slice,
                 static_owner_classes_of: static_owner_slice,
                 classes: cls_slice,
@@ -1264,7 +1268,23 @@ pub(super) fn seal_carriers_and_instances(
                                     Op::DefineClass(sub) | Op::DefineSendableClass(sub)
                                         if sub.heritage == Some(v) =>
                                     {
-                                        true
+                                        if let Some(sub_cidx) =
+                                            class_by_inst.get(iid.index()).copied().flatten()
+                                            && let Some(sub_cls) =
+                                                classes.get_mut(sub_cidx as usize)
+                                        {
+                                            for &c in cs {
+                                                if c != sub_cidx {
+                                                    push_unique_u32(
+                                                        &mut sub_cls.heritage_carrier_classes,
+                                                        c,
+                                                    );
+                                                }
+                                            }
+                                            true
+                                        } else {
+                                            false
+                                        }
                                     }
                                     Op::Call {
                                         callee,
@@ -1334,7 +1354,7 @@ pub(super) fn seal_carriers_and_instances(
                                                             unmapped_lex_put_classes:
                                                                 &unmapped_lex_put_classes,
                                                             class_by_inst: &class_by_inst,
-                                                            this_param_of: &this_param_of,
+                                                            this_param_func: &this_param_func,
                                                             inst_or_ctor_classes_of:
                                                                 &inst_or_ctor_classes_of,
                                                             static_owner_classes_of:
@@ -1516,7 +1536,7 @@ pub(super) fn seal_carriers_and_instances(
                                                         unmapped_lex_put_classes:
                                                             &unmapped_lex_put_classes,
                                                         class_by_inst: &class_by_inst,
-                                                        this_param_of: &this_param_of,
+                                                        this_param_func: &this_param_func,
                                                         inst_or_ctor_classes_of:
                                                             &inst_or_ctor_classes_of,
                                                         static_owner_classes_of:
@@ -1604,6 +1624,17 @@ pub(super) fn seal_carriers_and_instances(
             }
         }
     }
+    // Soundness of bounded `MAX_MUST_CLS_ROUNDS = 32` truncation (`#166`):
+    // `must_cls_carriers` is a monotonically growing grounded under-approximation
+    // seeded strictly by `DefineClass` / `DefineSendableClass` values and `this`
+    // parameters of sealed static-only methods, admitting a derived value only
+    // when *every* live incoming SSA / lexical / module-slot path is already in
+    // `must_cls_carriers`. Downstream consumers (`is_must_user_cls`,
+    // `is_non_fresh_open_target`) treat membership in `must_cls_carriers` as a
+    // precision exemption proving a target is a sealed user class rather than an
+    // open/shared object; omitting values beyond round 32 yields a strict subset
+    // of the true grounded `must` fixed point and therefore degrades strictly in
+    // the conservative direction (treating unreached values as potentially open).
     if !must_cls_carriers.is_empty() {
         const MAX_MUST_CLS_ROUNDS: usize = 32;
         for _ in 0..MAX_MUST_CLS_ROUNDS {
@@ -2237,7 +2268,7 @@ pub(super) fn seal_carriers_and_instances(
             }
             let mut is_mut = false;
             let mut is_pta_unmodeled = false;
-            let mut func_uses_lazy: Option<CallerUsesMap> = None;
+            let func_uses_view = FuncUsesView::new(uses, fid);
             for &b in &fd.blocks {
                 let Some(bb) = module.block(b) else { continue };
                 for &iid in &bb.insts {
@@ -2539,11 +2570,12 @@ pub(super) fn seal_carriers_and_instances(
                                             && is_object_or_reflect_global(module, object) =>
                                     {
                                         let args0_clean = args.first().is_some_and(|&t| {
-                                            let uses_ref =
-                                                func_uses_lazy.get_or_insert_with(|| {
-                                                    build_func_uses_map(module, fd)
-                                                });
-                                            is_clean_plain_container_val(module, uses_ref, t, iid)
+                                            is_clean_plain_container_val(
+                                                module,
+                                                &func_uses_view,
+                                                t,
+                                                iid,
+                                            )
                                         });
                                         if !args0_clean {
                                             is_mut = true;
@@ -2758,26 +2790,30 @@ pub(super) fn seal_carriers_and_instances(
                     }
                 }
             }
-            let param_flow = FuncParamFlowSummaries::build(&ParamFlowBuildEnv {
-                module,
-                links,
-                static_lex_env,
-                unsealed_lex_env_sites: &unsealed_lex_env_sites,
-                reactive,
-                callgraph,
-                harness_fid,
-                global_written_syms: &global_written_syms,
-                shadowed_clean_builtin_props: &shadowed_clean_builtin_props,
-                mutator_prop_syms: &mutator_prop_syms,
-                method_by_sym: &method_by_sym,
-                effective_dyn_global_or_proto_mut,
-                may_have_open_inherited_setter,
-                has_pta_unmodeled_proto_or_global_mut,
-                has_pta_unmodeled_hazard,
-                inst_mutator_funcs: &inst_mutator_funcs,
-                func_writes_shared_nonprim: &func_writes_shared_nonprim,
-                func_has_pta_unmodeled_mut: &func_has_pta_unmodeled_mut,
-            });
+            let param_flow = FuncParamFlowSummaries::build(
+                &ParamFlowBuildEnv {
+                    module,
+                    links,
+                    static_lex_env,
+                    unsealed_lex_env_sites: &unsealed_lex_env_sites,
+                    reactive,
+                    callgraph,
+                    harness_fid,
+                    global_written_syms: &global_written_syms,
+                    shadowed_clean_builtin_props: &shadowed_clean_builtin_props,
+                    mutator_prop_syms: &mutator_prop_syms,
+                    method_by_sym: &method_by_sym,
+                    effective_dyn_global_or_proto_mut,
+                    may_have_open_inherited_setter,
+                    has_pta_unmodeled_proto_or_global_mut,
+                    has_pta_unmodeled_hazard,
+                    inst_mutator_funcs: &inst_mutator_funcs,
+                    func_writes_shared_nonprim: &func_writes_shared_nonprim,
+                    func_has_pta_unmodeled_mut: &func_has_pta_unmodeled_mut,
+                },
+                uses,
+                solver_budget,
+            )?;
             let need_pta_unmodeled_track =
                 has_pta_unmodeled_hazard && pta_mutated_sites_opt.is_some();
             let ctor_needs_pass3_scan =
@@ -2795,7 +2831,6 @@ pub(super) fn seal_carriers_and_instances(
                         })
                     })
                 };
-            let mut caller_uses_cache: Vec<Option<CallerUsesMap>> = vec![None; n_funcs];
             for (fi, fd) in module.functions.iter().enumerate() {
                 let fid = FuncId::new(fi as u32);
                 if Some(fid) == harness_fid || fd.blocks.is_empty() {
@@ -2858,7 +2893,7 @@ pub(super) fn seal_carriers_and_instances(
                     func_has_pta_unmodeled_mut: &func_has_pta_unmodeled_mut,
                     param_flow: &param_flow,
                 };
-                let uses_of = build_func_uses_map(module, fd);
+                let uses_of = FuncUsesView::new(uses, fid);
                 for (iid, rv, new_cals) in new_sites {
                     if !new_cals.iter().any(|&cf| {
                         ctor_needs_pass3_scan(cf, &classes, &pta_unmodeled_unsealed_ctors)
@@ -2875,10 +2910,10 @@ pub(super) fn seal_carriers_and_instances(
                     let mut not_unshadowed_arrays: HashSet<ValueId> = HashSet::new();
                     let mut vq: VecDeque<ValueId> = VecDeque::from([rv]);
                     while let Some(cur_v) = vq.pop_front() {
-                        let Some(u_list) = uses_of.get(&cur_v) else {
-                            continue;
-                        };
-                        for &ai in u_list {
+                        for &ai in uses_of.raw_all_users(cur_v) {
+                            if !uses_of.owns_inst(ai) {
+                                continue;
+                            }
                             let Some(ainst) = module.inst(ai) else {
                                 continue;
                             };
@@ -3242,10 +3277,10 @@ pub(super) fn seal_carriers_and_instances(
                     let mut escapes_to_mut = false;
                     let mut escapes_via_pta_unmodeled = false;
                     'check_esc: for &av in &rv_alias_list {
-                        let Some(u_list) = uses_of.get(&av) else {
-                            continue;
-                        };
-                        for &ui in u_list {
+                        for &ui in uses_of.raw_all_users(av) {
+                            if !uses_of.owns_inst(ui) {
+                                continue;
+                            }
                             if ui == iid
                                 || !seen_ui.insert(ui)
                                 || is_non_mutating_reactive_call(module, reactive, ui)
@@ -3415,7 +3450,7 @@ pub(super) fn seal_carriers_and_instances(
                                                             &caller_esc_env,
                                                             cf,
                                                             ciid,
-                                                            &mut caller_uses_cache[cf.index()],
+                                                            uses,
                                                         );
                                                         if inst_mutator_funcs.get(cf.index())
                                                             || func_writes_shared_nonprim
@@ -4252,6 +4287,14 @@ pub(super) fn seal_carriers_and_instances(
         }
     }
 
+    let mut methods_by_sym: HashMap<Sym, Vec<FuncId>> = HashMap::new();
+    for (mfi, msyms) in method_syms_of.iter().enumerate() {
+        let mf = FuncId::new(mfi as u32);
+        for &sym in msyms {
+            methods_by_sym.entry(sym).or_default().push(mf);
+        }
+    }
+
     // Baseline conservative `base_method_this_open`: any `CallKind::Apply` with
     // `this == None` or primitive/nullish `this` immediately opens its target methods'
     // `this`; per-round evaluation in `mod.rs` refines receiver provenance checks
@@ -4275,14 +4318,21 @@ pub(super) fn seal_carriers_and_instances(
             let pcal = peel_movs(module, ac.callee);
             if let Some(ValueDef::Inst(ciid)) = module.value(pcal).map(|v| v.def)
                 && let Some(Op::LoadProp { name, .. }) = module.inst(ciid).map(|i| &i.op)
+                && let Some(mfs) = methods_by_sym.get(name)
             {
-                for (mfi, msyms) in method_syms_of.iter().enumerate() {
-                    if msyms.contains(name) {
-                        base_method_this_open[mfi] = true;
-                    }
+                for &mf in mfs {
+                    base_method_this_open[mf.index()] = true;
                 }
             }
         }
+    }
+
+    let mut named_stores_by_prop: HashMap<Sym, Vec<(FuncId, ValueId, ValueId)>> = HashMap::new();
+    for &(sfid, sobj, sname, sval) in &all_named_stores {
+        named_stores_by_prop
+            .entry(sname)
+            .or_default()
+            .push((sfid, sobj, sval));
     }
 
     let sync_return_funcs: Vec<FuncId> = (0..n_funcs)
@@ -4290,13 +4340,14 @@ pub(super) fn seal_carriers_and_instances(
         .map(|fi| FuncId::new(fi as u32))
         .collect();
 
-    ClosedHarvest {
+    Ok(ClosedHarvest {
         func_entry_inst,
         this_param_of,
         classes,
         class_by_inst,
         method_owner,
         method_syms_of,
+        methods_by_sym,
         ctor_owner,
         all_owner_classes_of,
         obj_lit_method_funcs,
@@ -4310,10 +4361,12 @@ pub(super) fn seal_carriers_and_instances(
         mod_slot_keys,
         has_dyn_global_store,
         pta_unmodeled_unsealed_ctors,
-        pta_unmodeled_reopened_calls: HashSet::new(),
+        pta_unmodeled_reopened_calls: BitSet::new(0),
         global_written_syms,
         open_callable_written_base,
         all_named_stores,
+        named_stores_by_prop,
+        func_own_prop_names,
         func_sync_returns,
         sync_return_funcs,
         func_ret_nullish_only,
@@ -4330,5 +4383,5 @@ pub(super) fn seal_carriers_and_instances(
         wrapper_this_store_funcs,
         wrapper_escape_sites,
         plain_container_entries,
-    }
+    })
 }

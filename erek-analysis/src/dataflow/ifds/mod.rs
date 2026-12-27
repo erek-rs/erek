@@ -66,12 +66,14 @@ pub use self::global_lane::GlobalOrigin;
 use std::hash::Hash;
 use std::sync::OnceLock;
 
+use erek_ir::collections::det_hash;
 use erek_ir::{FuncId, InstId, Module};
+use hashbrown::HashTable;
 
 use crate::dataflow::pta::HybridBitSet;
 use crate::execution::{CancelToken, ExecutionError, Outcome, check_cancel};
 
-use factored::{EdgeCsr, FuncAnchorTable, NodeCsr};
+use factored::{CompactAnchors, EdgeCsr, FuncAnchorTable, NodeCsr};
 use solver::{DetHashMap, Supergraph, TabulationState};
 
 /// Local `AnchorId` always assigned to [`IfdsProblem::zero`] (`fact_id == 0`; `#99`).
@@ -772,16 +774,18 @@ pub struct PathEdge<D> {
 pub struct IfdsResult<D> {
     /// Interned fact ID → client fact.
     facts: Vec<D>,
-    /// Client fact → interned fact ID (lookup-only deterministic integer mixer; `N20`).
-    fact_ids: DetHashMap<D, u32>,
+    /// Client fact → interned `u32` index into `facts` (lookup-only deterministic integer mixer; `N20`).
+    fact_table: HashTable<u32>,
     /// Per-function local `AnchorId` bijection (`AnchorId(0)` is always `zero`; `#99`).
     anchors: FuncAnchorTable,
     /// Owning `FuncId::raw()` (`u32::MAX` if `None`) per entry in `node_facts` (`#99`).
     node_funcs: Box<[u32]>,
     /// Reached `(target_node, target_fact_id)` vertices in deterministic first-arrival order (`#99`).
     node_facts: Vec<(InstId, u32)>,
-    /// Merged `d1` local `AnchorId` bitsets per entry in `node_facts` (`v_anchors ∪ unc_anchors`; `#99`).
-    node_anchors: Vec<HybridBitSet>,
+    /// Merged `d1` local `AnchorId` 8-byte compact sets per entry in `node_facts` (`v_anchors ∪ unc_anchors`; `#99`).
+    node_anchors: Vec<CompactAnchors>,
+    /// Shared spilled `HybridBitSet` slab indexed by `node_anchors` entries exceeding local `AnchorId` `62`.
+    anchor_slab: Vec<HybridBitSet>,
     /// Precomputed total number of `(source_id, target_node, target_id)` path edges (`#99`).
     total_path_edges: usize,
     /// Packed `InstId::index()` bitset of `Op::Call` nodes bypassed by sparse jumps (`#99`).
@@ -824,11 +828,12 @@ impl<D: Clone> Clone for IfdsResult<D> {
         };
         Self {
             facts: self.facts.clone(),
-            fact_ids: self.fact_ids.clone(),
+            fact_table: self.fact_table.clone(),
             anchors: self.anchors.clone(),
             node_funcs: self.node_funcs.clone(),
             node_facts: self.node_facts.clone(),
             node_anchors: self.node_anchors.clone(),
+            anchor_slab: self.anchor_slab.clone(),
             total_path_edges: self.total_path_edges,
             sparse_bypassed_calls: self.sparse_bypassed_calls.clone(),
             global_origins: self.global_origins.clone(),
@@ -898,7 +903,7 @@ impl<D> IfdsResult<D> {
                 .enumerate()
             {
                 let func = Self::raw_func_opt(self.node_funcs[idx]);
-                for aid in anchors.iter() {
+                anchors.try_for_each(&self.anchor_slab, |aid| {
                     push_raw_edge(
                         edges,
                         RawPathEdge {
@@ -906,8 +911,8 @@ impl<D> IfdsResult<D> {
                             target_node: inst,
                             target_fact_id: dst_id,
                         },
-                    )?;
-                }
+                    )
+                })?;
             }
         } else {
             let mut seen_in_node_facts = Vec::new();
@@ -931,7 +936,7 @@ impl<D> IfdsResult<D> {
                     *slot = true;
                 }
                 let func = Self::raw_func_opt(self.node_funcs[idx]);
-                for aid in anchors.iter() {
+                anchors.try_for_each(&self.anchor_slab, |aid| {
                     push_raw_edge(
                         edges,
                         RawPathEdge {
@@ -939,8 +944,8 @@ impl<D> IfdsResult<D> {
                             target_node: inst,
                             target_fact_id: dst_id,
                         },
-                    )?;
-                }
+                    )
+                })?;
             }
             for &(fact_id, origin) in self.global_origins.iter() {
                 if !seen_in_node_facts
@@ -1112,7 +1117,7 @@ impl<D> IfdsResult<D> {
             if self.node_facts[idx].1 != target_fact_id {
                 break;
             }
-            if self.node_anchors[idx].contains(aid) {
+            if self.node_anchors[idx].contains(&self.anchor_slab, aid) {
                 return true;
             }
         }
@@ -1140,9 +1145,9 @@ impl<D> IfdsResult<D> {
                 break;
             }
             let func = Self::raw_func_opt(self.node_funcs[idx]);
-            for aid in self.node_anchors[idx].iter() {
+            self.node_anchors[idx].for_each(&self.anchor_slab, |aid| {
                 f(self.anchors.fact_of(func, aid));
-            }
+            });
         }
     }
 
@@ -1185,12 +1190,14 @@ impl<D> IfdsResult<D> {
                 break;
             }
             let func = Self::raw_func_opt(self.node_funcs[idx]);
-            for (bit_step, aid) in self.node_anchors[idx].iter().enumerate() {
+            let mut bit_step = 0usize;
+            self.node_anchors[idx].try_for_each(&self.anchor_slab, |aid| {
                 if (bit_step & 1023) == 0 {
                     check_cancel(cancel)?;
                 }
-                f(self.anchors.fact_of(func, aid))?;
-            }
+                bit_step += 1;
+                f(self.anchors.fact_of(func, aid))
+            })?;
         }
         Ok(())
     }
@@ -1219,7 +1226,7 @@ impl<D> IfdsResult<D> {
         };
         nidxs
             .iter()
-            .any(|&ni| self.node_anchors[ni as usize].contains(aid))
+            .any(|&ni| self.node_anchors[ni as usize].contains(&self.anchor_slab, aid))
     }
 
     /// Fallibly check whether at least one reached fact at `node` carries
@@ -1261,7 +1268,7 @@ impl<D> IfdsResult<D> {
                 check_cancel(cancel)?;
             }
             let idx = ni as usize;
-            if self.node_anchors[idx].contains(aid) {
+            if self.node_anchors[idx].contains(&self.anchor_slab, aid) {
                 return Ok(true);
             }
         }
@@ -1295,7 +1302,7 @@ impl<D> IfdsResult<D> {
         };
         for &ni in nidxs {
             let idx = ni as usize;
-            if self.node_anchors[idx].contains(aid) {
+            if self.node_anchors[idx].contains(&self.anchor_slab, aid) {
                 f(self.node_facts[idx].1);
             }
         }
@@ -1343,7 +1350,7 @@ impl<D> IfdsResult<D> {
                 check_cancel(cancel)?;
             }
             let idx = ni as usize;
-            if self.node_anchors[idx].contains(aid) {
+            if self.node_anchors[idx].contains(&self.anchor_slab, aid) {
                 f(self.node_facts[idx].1)?;
             }
         }
@@ -1504,7 +1511,10 @@ impl<D: Clone + Eq + Hash> IfdsResult<D> {
     /// Look up the interned `u32` ID of `fact`, if `fact` was interned during tabulation.
     #[must_use]
     pub fn id_of_fact(&self, fact: &D) -> Option<u32> {
-        self.fact_ids.get(fact).copied()
+        let hash = det_hash(fact);
+        self.fact_table
+            .find(hash, |&idx| self.facts[idx as usize] == *fact)
+            .copied()
     }
 
     /// Whether at least one non-`zero` fact reached `node`, queried without
@@ -1521,7 +1531,7 @@ impl<D: Clone + Eq + Hash> IfdsResult<D> {
         if nidxs.is_empty() {
             return false;
         }
-        let zero_id = self.fact_ids.get(zero).copied();
+        let zero_id = self.id_of_fact(zero);
         nidxs
             .iter()
             .any(|&ni| Some(self.node_facts[ni as usize].1) != zero_id)
@@ -1540,7 +1550,7 @@ impl<D: Clone + Eq + Hash> IfdsResult<D> {
         if nidxs.is_empty() {
             return Vec::new();
         }
-        let zero_id = self.fact_ids.get(zero).copied();
+        let zero_id = self.id_of_fact(zero);
         let mut out = Vec::with_capacity(nidxs.len());
         for &ni in nidxs {
             let dst_id = self.node_facts[ni as usize].1;
@@ -1563,7 +1573,7 @@ impl<D: Clone + Eq + Hash> IfdsResult<D> {
     /// pre-check via [`Self::try_has_any_fact_at`].
     #[must_use]
     pub fn is_reached(&self, node: InstId, fact: &D) -> bool {
-        let Some(&id) = self.fact_ids.get(fact) else {
+        let Some(id) = self.id_of_fact(fact) else {
             return false;
         };
         let sidxs = self.ensure_node_csr().sorted_indices_at(node);
@@ -1604,8 +1614,8 @@ pub struct IfdsSolver<'m, 'p, P: IfdsProblem, C: CallGraphOracle> {
     shared_block_func: Option<&'m [Option<FuncId>]>,
     /// Interned facts table (`u32` id → `P::Fact`).
     facts: Vec<P::Fact>,
-    /// Reverse interning map (`P::Fact` → `u32` id; lookup-only).
-    fact_ids: DetHashMap<P::Fact, u32>,
+    /// Reverse interning index (`P::Fact` hash → `u32` id into `facts`; lookup-only).
+    fact_table: HashTable<u32>,
     /// Interned ID of `problem.zero()` (always `0`).
     zero_id: u32,
 }
@@ -1615,10 +1625,11 @@ impl<'m, 'p, P: IfdsProblem, C: CallGraphOracle> IfdsSolver<'m, 'p, P, C> {
     /// per visited function during [`Self::solve`] / [`Self::solve_with_block_func`].
     pub fn new(module: &'m Module, problem: &'p P, callgraph: &'p C, config: IfdsConfig) -> Self {
         let zero = problem.zero();
-        let mut facts = Vec::new();
-        let mut fact_ids = DetHashMap::default();
-        facts.push(zero.clone());
-        fact_ids.insert(zero, 0);
+        let zero_hash = det_hash(&zero);
+        let mut facts = Vec::with_capacity(1);
+        let mut fact_table = HashTable::with_capacity(1);
+        facts.push(zero);
+        fact_table.insert_unique(zero_hash, 0, |&idx| det_hash(&facts[idx as usize]));
         IfdsSolver {
             module,
             problem,
@@ -1626,7 +1637,7 @@ impl<'m, 'p, P: IfdsProblem, C: CallGraphOracle> IfdsSolver<'m, 'p, P, C> {
             config,
             shared_block_func: None,
             facts,
-            fact_ids,
+            fact_table,
             zero_id: 0,
         }
     }
@@ -1723,7 +1734,7 @@ impl<'m, 'p, P: IfdsProblem, C: CallGraphOracle> IfdsSolver<'m, 'p, P, C> {
             self.config,
             graph,
             self.facts,
-            self.fact_ids,
+            self.fact_table,
             self.zero_id,
         );
         let res = state.try_run()?;

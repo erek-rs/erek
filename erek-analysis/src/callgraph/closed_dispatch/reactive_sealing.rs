@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use erek_ir::query::{ConstPropKey, peel_closure_func, resolve_const_prop_key};
+use erek_ir::usedef::ModuleUses;
 use erek_ir::{
     CallKind, ConstView, FuncId, FunctionKind, InstId, Module, Op, Sym, ValueDef, ValueId,
 };
@@ -517,27 +518,41 @@ pub(super) fn func_escaped_as_val_for_ret(
             .is_some_and(|fd| crate::module_link::is_singleton_init_func(module, fd))
 }
 
-pub(super) type CallerUsesMap = HashMap<ValueId, Vec<InstId>>;
+/// Zero-allocation function-scoped consumer view over [`ModuleUses`].
+#[derive(Clone, Copy)]
+pub(super) struct FuncUsesView<'a> {
+    uses: &'a ModuleUses,
+    func: FuncId,
+}
 
-pub(super) fn build_func_uses_map(module: &Module, fd: &erek_ir::FunctionData) -> CallerUsesMap {
-    let mut map: CallerUsesMap = HashMap::new();
-    for &b in &fd.blocks {
-        let Some(bb) = module.block(b) else {
-            continue;
-        };
-        for &iid in &bb.insts {
-            let Some(inst) = module.inst(iid) else {
-                continue;
-            };
-            inst.op.for_each_operand(|ov| {
-                let list = map.entry(ov).or_default();
-                if list.last() != Some(&iid) {
-                    list.push(iid);
-                }
-            });
-        }
+impl<'a> FuncUsesView<'a> {
+    #[inline]
+    pub(super) const fn new(uses: &'a ModuleUses, func: FuncId) -> Self {
+        Self { uses, func }
     }
-    map
+
+    #[inline]
+    pub(super) fn raw_all_users(self, val: ValueId) -> &'a [InstId] {
+        self.uses.all_user_insts(val)
+    }
+
+    #[inline]
+    pub(super) fn owns_inst(self, iid: InstId) -> bool {
+        self.uses.inst_owner(iid) == Some(self.func)
+    }
+
+    #[inline]
+    pub(super) fn has_users_in_func(self, val: ValueId) -> bool {
+        self.uses
+            .all_user_insts(val)
+            .iter()
+            .any(|&iid| self.uses.inst_owner(iid) == Some(self.func))
+    }
+
+    #[inline]
+    pub(super) fn mov_root(self, val: ValueId) -> ValueId {
+        self.uses.mov_root(val)
+    }
 }
 
 pub(super) fn is_reflective_mut_call(
@@ -730,7 +745,7 @@ pub(super) fn must_be_user_cls_or_sealed_proto(
 
 fn collect_unshadowed_array_mov_aliases(
     module: &Module,
-    uses_of: &CallerUsesMap,
+    uses_of: &FuncUsesView<'_>,
     root: ValueId,
 ) -> Option<Vec<ValueId>> {
     let mut mov_aliases: HashSet<ValueId> = HashSet::from([root]);
@@ -739,10 +754,10 @@ fn collect_unshadowed_array_mov_aliases(
     while cursor < alias_vec.len() {
         let cur = alias_vec[cursor];
         cursor += 1;
-        let Some(u_list) = uses_of.get(&cur) else {
-            continue;
-        };
-        for &ui in u_list {
+        for &ui in uses_of.raw_all_users(cur) {
+            if !uses_of.owns_inst(ui) {
+                continue;
+            }
             let Some(inst) = module.inst(ui) else {
                 continue;
             };
@@ -762,10 +777,10 @@ fn collect_unshadowed_array_mov_aliases(
         }
     }
     for &mv in &alias_vec {
-        let Some(u_list) = uses_of.get(&mv) else {
-            continue;
-        };
-        for &ui in u_list {
+        for &ui in uses_of.raw_all_users(mv) {
+            if !uses_of.owns_inst(ui) {
+                continue;
+            }
             let Some(inst) = module.inst(ui) else {
                 continue;
             };
@@ -837,7 +852,7 @@ fn collect_unshadowed_array_mov_aliases(
 
 pub(super) fn is_clean_plain_container_val(
     module: &Module,
-    uses_of: &CallerUsesMap,
+    uses_of: &FuncUsesView<'_>,
     raw_v: ValueId,
     current_store_iid: InstId,
 ) -> bool {
@@ -859,17 +874,17 @@ pub(super) fn is_clean_plain_container_val(
             }
         }
     }
-    let root = peel_movs(module, raw_v);
+    let root = uses_of.mov_root(raw_v);
     let mut mov_aliases: HashSet<ValueId> = HashSet::from([root]);
     let mut alias_vec: Vec<ValueId> = vec![root];
     let mut cursor = 0usize;
     while cursor < alias_vec.len() {
         let cur = alias_vec[cursor];
         cursor += 1;
-        let Some(u_list) = uses_of.get(&cur) else {
-            continue;
-        };
-        for &ui in u_list {
+        for &ui in uses_of.raw_all_users(cur) {
+            if !uses_of.owns_inst(ui) {
+                continue;
+            }
             let Some(inst) = module.inst(ui) else {
                 continue;
             };
@@ -889,10 +904,10 @@ pub(super) fn is_clean_plain_container_val(
         }
     }
     for &mv in &alias_vec {
-        let Some(u_list) = uses_of.get(&mv) else {
-            continue;
-        };
-        for &ui in u_list {
+        for &ui in uses_of.raw_all_users(mv) {
+            if !uses_of.owns_inst(ui) {
+                continue;
+            }
             let Some(inst) = module.inst(ui) else {
                 continue;
             };
@@ -977,7 +992,7 @@ pub(super) fn is_clean_plain_container_val(
 
 pub(super) fn may_reach_unclean_fresh_alloc_val(
     module: &Module,
-    uses_of: &CallerUsesMap,
+    uses_of: &FuncUsesView<'_>,
     raw_v: ValueId,
     exclude_iid: InstId,
 ) -> bool {
@@ -1016,12 +1031,12 @@ pub(super) fn may_reach_unclean_fresh_alloc_val(
 
 pub(super) fn is_verified_unshadowed_fresh_array(
     module: &Module,
-    uses_of: &CallerUsesMap,
+    uses_of: &FuncUsesView<'_>,
     raw_v: ValueId,
     unshadowed_fresh_arrays: &mut HashSet<ValueId>,
     not_unshadowed_arrays: &mut HashSet<ValueId>,
 ) -> bool {
-    let root = peel_movs(module, raw_v);
+    let root = uses_of.mov_root(raw_v);
     if unshadowed_fresh_arrays.contains(&root) {
         return true;
     }
@@ -1053,12 +1068,12 @@ pub(super) fn is_verified_unshadowed_fresh_array(
 
 pub(super) fn certify_fresh_array_result_if_unshadowed(
     module: &Module,
-    uses_of: &CallerUsesMap,
+    uses_of: &FuncUsesView<'_>,
     res_v: ValueId,
     unshadowed_fresh_arrays: &mut HashSet<ValueId>,
     not_unshadowed_arrays: &mut HashSet<ValueId>,
 ) {
-    let root = peel_movs(module, res_v);
+    let root = uses_of.mov_root(res_v);
     if unshadowed_fresh_arrays.contains(&root) || not_unshadowed_arrays.contains(&root) {
         return;
     }
@@ -1078,7 +1093,7 @@ pub(super) fn certify_fresh_array_result_if_unshadowed(
 )]
 pub(super) fn is_unshadowed_fresh_array_builtin_prop_load(
     module: &Module,
-    uses_of: &CallerUsesMap,
+    uses_of: &FuncUsesView<'_>,
     global_written_syms: &HashSet<Sym>,
     shadowed_clean_builtin_props: &HashSet<Sym>,
     has_dyn_global_store: bool,
@@ -1132,7 +1147,7 @@ pub(super) fn is_unshadowed_fresh_array_builtin_prop_load(
 )]
 pub(super) fn is_unshadowed_fresh_array_method_call<'a>(
     module: &'a Module,
-    uses_of: &CallerUsesMap,
+    uses_of: &FuncUsesView<'_>,
     global_written_syms: &HashSet<Sym>,
     shadowed_clean_builtin_props: &HashSet<Sym>,
     has_dyn_global_store: bool,
@@ -1234,7 +1249,7 @@ pub(super) fn caller_escapes_call_result(
     env: &CallerEscapeEnv<'_>,
     caller_fn: FuncId,
     call_iid: InstId,
-    caller_uses_slot: &mut Option<CallerUsesMap>,
+    uses: &ModuleUses,
 ) -> CallerEscape {
     let module = env.module;
     let reactive = env.reactive;
@@ -1258,8 +1273,9 @@ pub(super) fn caller_escapes_call_result(
             pta_unmodeled: has_pta_unmodeled_hazard,
         };
     };
-    let uses_of = caller_uses_slot.get_or_insert_with(|| build_func_uses_map(module, fd));
-    if !uses_of.contains_key(&res_v) {
+    let uses_view = FuncUsesView::new(uses, caller_fn);
+    let uses_of = &uses_view;
+    if !uses_of.has_users_in_func(res_v) {
         return CallerEscape::default();
     }
     let mut aliases: HashSet<ValueId> = HashSet::from([res_v]);
@@ -1272,10 +1288,10 @@ pub(super) fn caller_escapes_call_result(
     let mut alias_list: Vec<ValueId> = vec![res_v];
     let mut work_q: VecDeque<ValueId> = VecDeque::from([res_v]);
     while let Some(v) = work_q.pop_front() {
-        let Some(u_list) = uses_of.get(&v) else {
-            continue;
-        };
-        for &iid in u_list {
+        for &iid in uses_of.raw_all_users(v) {
+            if !uses_of.owns_inst(iid) {
+                continue;
+            }
             let Some(inst) = module.inst(iid) else {
                 continue;
             };
@@ -1600,16 +1616,15 @@ pub(super) fn caller_escapes_call_result(
     }
     let mut may_hold_container = holds_direct;
     may_hold_container.extend(holds_container);
-    let is_local_cont = |v: ValueId| {
-        local_containers.contains(&v) || local_containers.contains(&peel_movs(module, v))
-    };
+    let is_local_cont =
+        |v: ValueId| local_containers.contains(&v) || local_containers.contains(&uses.mov_root(v));
     let mut seen_iid: HashSet<InstId> = HashSet::new();
     let mut out = CallerEscape::default();
     'scan_esc: for &av in &alias_list {
-        let Some(u_list) = uses_of.get(&av) else {
-            continue;
-        };
-        for &iid in u_list {
+        for &iid in uses_of.raw_all_users(av) {
+            if !uses_of.owns_inst(iid) {
+                continue;
+            }
             if !seen_iid.insert(iid) {
                 continue;
             }

@@ -20,7 +20,7 @@ use crate::anchor::{AnchorOverflowError, SourceAnchor};
 use crate::consts::{render_pool_string, render_sym_string, sym_str};
 use crate::emit::{
     BatchLimits, DecompileExtension, DecompileStats, EmitOptions, Emitter, ExportLocalIndex,
-    ORPHAN_SCAN_BATCH, OrphanScopeTable, PreparedFunc, accumulate_decompile_stats,
+    ExtFuncMemo, ORPHAN_SCAN_BATCH, OrphanScopeTable, PreparedFunc, accumulate_decompile_stats,
     collect_orphans_for_funcs, collect_root_init_decls, consumed_functions_cached,
     emit_esm_imports, func_may_have_orphan_lexenv, index_has_fallback_module_slot,
     module_facing_name, next_bounded_top_batch_split_cached, precompute_func_inst_weights,
@@ -991,7 +991,7 @@ pub(crate) fn render_dynamic_split_entry(
                         )
                     })
                     .collect();
-                crate::folds::desugar_hbc_v1_coroutines(module, &mut init_prep);
+                crate::folds::desugar_hbc_v1_coroutines(module, Some(index), &mut init_prep);
                 crate::folds::desugar_lexical_this_and_new_target(
                     module,
                     &index.const_method_refs,
@@ -1072,7 +1072,7 @@ pub(crate) fn render_dynamic_split_entry(
             })
             .collect();
         batch_prepared.extend(prepared_items);
-        crate::folds::desugar_hbc_v1_coroutines(module, &mut batch_prepared);
+        crate::folds::desugar_hbc_v1_coroutines(module, Some(index), &mut batch_prepared);
         crate::folds::desugar_lexical_this_and_new_target(
             module,
             &index.const_method_refs,
@@ -1394,6 +1394,7 @@ where
         let batch_plans = &planned[batch_start..batch_end];
         let mut batch_prepared: BTreeMap<FuncId, PreparedFunc> = BTreeMap::new();
         let mut batch_ts_enums: BTreeMap<FuncId, crate::ts_enum::TsEnumDecl> = BTreeMap::new();
+        let mut batch_ext_func_memo = ExtFuncMemo::default();
         let mut batch_orphans: HashMap<ClassId, BTreeSet<String>> = HashMap::new();
 
         if single_oversized {
@@ -1443,7 +1444,7 @@ where
                             )
                         })
                         .collect();
-                    crate::folds::desugar_hbc_v1_coroutines(module, &mut init_prep);
+                    crate::folds::desugar_hbc_v1_coroutines(module, Some(index), &mut init_prep);
                     crate::folds::desugar_lexical_this_and_new_target(
                         module,
                         &index.const_method_refs,
@@ -1536,7 +1537,7 @@ where
                 .collect();
 
             batch_prepared.extend(prepared_items);
-            crate::folds::desugar_hbc_v1_coroutines(module, &mut batch_prepared);
+            crate::folds::desugar_hbc_v1_coroutines(module, Some(index), &mut batch_prepared);
             crate::folds::desugar_lexical_this_and_new_target(
                 module,
                 &index.const_method_refs,
@@ -1648,6 +1649,7 @@ where
             em.prepared = std::mem::take(&mut batch_prepared);
             em.split_mode_override = Some(true);
             em.ts_enums = std::mem::take(&mut batch_ts_enums);
+            em.ext_func_memo = std::mem::take(&mut batch_ext_func_memo);
             em.split_rewrite = Some(SplitRequireContext {
                 module,
                 my_idx,
@@ -1682,6 +1684,7 @@ where
             );
             batch_prepared = std::mem::take(&mut em.prepared);
             batch_ts_enums = std::mem::take(&mut em.ts_enums);
+            batch_ext_func_memo = std::mem::take(&mut em.ext_func_memo);
             let file_stats = em.stats;
             let anchors = match crate::anchor::finalize_anchors(
                 text.len(),
@@ -1711,7 +1714,7 @@ where
             })?;
         }
 
-        // `batch_prepared` and `batch_orphans` drop here before the next batch.
+        // `batch_prepared`, `batch_ts_enums`, `batch_ext_func_memo`, and `batch_orphans` drop here before the next batch.
         batch_start = batch_end;
     }
 
@@ -2112,7 +2115,7 @@ fn emit_single_record(
                 reused_batch.extend(prepared_batch);
             }
             em.prepared = reused_batch;
-            crate::folds::desugar_hbc_v1_coroutines(module, &mut em.prepared);
+            crate::folds::desugar_hbc_v1_coroutines(module, em.index, &mut em.prepared);
             crate::folds::desugar_lexical_this_and_new_target(
                 module,
                 method_refs,

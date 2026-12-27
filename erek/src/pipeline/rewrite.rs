@@ -155,6 +155,15 @@ fn rewrite_core(
             .with_module(&name, &provenance)
             .with_source(e)
         })?;
+    if let Some(start) = t_lift {
+        observer.on_phase_timing(PhaseTiming {
+            label: name.clone(),
+            phase: "lift",
+            elapsed: start.elapsed(),
+        });
+    }
+
+    let t_ver = timings.then(Instant::now);
     let report = verify_module(&lifted.module);
     if !report.is_ok() {
         return Err(ErekError::new(
@@ -164,10 +173,10 @@ fn rewrite_core(
         )
         .with_module(&name, &provenance));
     }
-    if let Some(start) = t_lift {
+    if let Some(start) = t_ver {
         observer.on_phase_timing(PhaseTiming {
             label: name.clone(),
-            phase: "lift",
+            phase: "verify",
             elapsed: start.elapsed(),
         });
     }
@@ -338,6 +347,15 @@ fn rewrite_hbc(
         .with_source(e)
     })?;
     drop(file);
+    if let Some(start) = t_lift {
+        observer.on_phase_timing(PhaseTiming {
+            label: name.clone(),
+            phase: "lift",
+            elapsed: start.elapsed(),
+        });
+    }
+
+    let t_ver = timings.then(Instant::now);
     let report = verify_module(&ir);
     if !report.is_ok() {
         return Err(ErekError::new(
@@ -347,10 +365,10 @@ fn rewrite_hbc(
         )
         .with_module(&name, &provenance));
     }
-    if let Some(start) = t_lift {
+    if let Some(start) = t_ver {
         observer.on_phase_timing(PhaseTiming {
             label: name.clone(),
-            phase: "lift",
+            phase: "verify",
             elapsed: start.elapsed(),
         });
     }
@@ -1221,5 +1239,86 @@ mod tests {
             err_owned.to_string().contains("0.0.0.5") && err_owned.to_string().contains("0.0.0.6")
         );
         assert!(!out_dir.exists());
+    }
+
+    #[test]
+    fn rewrite_abc_and_hbc_emit_distinct_lift_and_verify_phase_timings() {
+        use crate::observer::{PhaseTiming, PipelineObserver};
+        use erek_abc::isa::Bytecode;
+        use erek_abc::{AccessFlags, Builder, Type};
+        use erek_hbc::{FunctionSpec, HbcBuilder, HbcOp, HbcVersion, Reg};
+
+        #[derive(Default)]
+        struct TimingCollector(Vec<&'static str>);
+
+        impl PipelineObserver for TimingCollector {
+            fn wants_timings(&self) -> bool {
+                true
+            }
+            fn on_phase_timing(&mut self, timing: PhaseTiming) {
+                self.0.push(timing.phase);
+            }
+        }
+
+        let mut b = Builder::new();
+        b.set_api(12, "");
+        let cls = b.add_global_class();
+        let proto = b.create_proto(Type::Void, &[]);
+        let code = erek_abc::isa::encode(&[Bytecode::Returnundefined])
+            .unwrap()
+            .code;
+        b.class_add_method(cls, "func_main_0", proto, AccessFlags::STATIC, &code, 1, 3);
+        b.deduplicate();
+        let abc_mod = InputModule {
+            name: "m".to_string(),
+            kind: erek_pkg::BytecodeKind::Abc,
+            abc: Arc::from(b.finalize().unwrap()),
+            module_json: None,
+            provenance: "m.abc".to_string(),
+        };
+        let mut abc_obs = TimingCollector::default();
+        rewrite_owned(
+            abc_mod,
+            RewriteOptions {
+                optimize: false,
+                check: true,
+            },
+            &mut abc_obs,
+        )
+        .expect("rewrite abc");
+        assert_eq!(abc_obs.0, vec!["decode", "lift", "verify", "rewrite"]);
+
+        let mut hb = HbcBuilder::new(HbcVersion::V99);
+        let g_str = hb.add_string("global");
+        hb.add_function(FunctionSpec::new(
+            g_str,
+            1,
+            2,
+            vec![
+                HbcOp::LoadConstUndefined { dst: Reg(0) },
+                HbcOp::Ret { value: Reg(0) },
+            ],
+        ));
+        let hbc_mod = InputModule {
+            name: "h".to_string(),
+            kind: erek_pkg::BytecodeKind::Hbc,
+            abc: Arc::from(hb.build().unwrap()),
+            module_json: None,
+            provenance: "h.hbc".to_string(),
+        };
+        let mut hbc_obs = TimingCollector::default();
+        rewrite_owned(
+            hbc_mod,
+            RewriteOptions {
+                optimize: false,
+                check: true,
+            },
+            &mut hbc_obs,
+        )
+        .expect("rewrite hbc");
+        assert_eq!(
+            hbc_obs.0,
+            vec!["decode", "lift", "verify", "rewrite", "check"]
+        );
     }
 }
