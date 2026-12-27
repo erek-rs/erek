@@ -2,10 +2,12 @@
 //! oracle site-to-provenance mapping, and iterative provenance evaluation (`#97`).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use erek_ir::collections::{BitSet, DetHashMap, DetHashSet};
 use erek_ir::op::SuperKey;
 use erek_ir::query::{ConstPropKey, resolve_const_prop_key};
+use erek_ir::usedef::ModuleUses;
 use erek_ir::{
     CallKind, ClassId, ConstView, EdgeKind, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef,
     ValueId,
@@ -71,6 +73,7 @@ pub(super) struct ClosedClassInfo {
     pub(super) ctor_assigned_props: HashSet<Sym>,
     pub(super) super_ref: ClosedSuperRef,
     pub(super) sub_classes: Vec<u32>,
+    pub(super) heritage_carrier_classes: Vec<u32>,
     pub(super) class_obj_sealed: bool,
     pub(super) all_subclasses_sealed: bool,
     pub(super) class_inst_sealed: bool,
@@ -90,10 +93,53 @@ pub(super) enum ClosedSelfSlot {
     Mod(ModuleSlotRef),
 }
 
-pub(super) type ClosedEvalMemo = HashMap<(FuncId, ValueId), Option<BTreeSet<ClosedProvItem>>>;
+pub(super) type ClosedEvalMemo = DetHashMap<(FuncId, ValueId), Option<BTreeSet<ClosedProvItem>>>;
+
+#[derive(Clone, Copy)]
+pub(super) struct TrackedClosedCalls<'a> {
+    map: &'a BTreeMap<InstId, Vec<FuncId>>,
+    closed_bits: &'a BitSet,
+    queried_unclosed: Option<&'a RefCell<BitSet>>,
+}
+
+impl<'a> TrackedClosedCalls<'a> {
+    #[inline]
+    pub(super) const fn new(
+        map: &'a BTreeMap<InstId, Vec<FuncId>>,
+        closed_bits: &'a BitSet,
+        queried_unclosed: Option<&'a RefCell<BitSet>>,
+    ) -> Self {
+        Self {
+            map,
+            closed_bits,
+            queried_unclosed,
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, iid: &InstId) -> Option<&'a Vec<FuncId>> {
+        if !self.closed_bits.contains(iid.index()) {
+            if let Some(q) = self.queried_unclosed {
+                q.borrow_mut().set(iid.index());
+            }
+            return None;
+        }
+        self.map.get(iid)
+    }
+
+    #[inline]
+    pub(super) fn contains_key(&self, iid: &InstId) -> bool {
+        let has = self.closed_bits.contains(iid.index());
+        if !has && let Some(q) = self.queried_unclosed {
+            q.borrow_mut().set(iid.index());
+        }
+        has
+    }
+}
 
 pub(super) struct ClosedEvalCtx<'a> {
     pub(super) module: &'a Module,
+    pub(super) uses: &'a ModuleUses,
     pub(super) links: &'a ModuleLinkTable,
     pub(super) static_lex_env: &'a StaticLexEnvIndex,
     pub(super) coroutines: &'a CoroutineIndex,
@@ -115,8 +161,9 @@ pub(super) struct ClosedEvalCtx<'a> {
     pub(super) param_prov: &'a BTreeMap<ValueId, BTreeSet<ClosedProvItem>>,
     pub(super) wrapper_prov: &'a BTreeMap<InstId, BTreeSet<ClosedProvItem>>,
     pub(super) func_ret_prov: &'a [Option<BTreeSet<ClosedProvItem>>],
-    pub(super) call_closed_callees: &'a BTreeMap<InstId, Vec<FuncId>>,
-    pub(super) memo: RefCell<ClosedEvalMemo>,
+    pub(super) call_closed_callees: TrackedClosedCalls<'a>,
+    pub(super) memo: &'a RefCell<ClosedEvalMemo>,
+    pub(super) in_heritage_eval: bool,
 }
 
 enum ClosedEvalCont {
@@ -1315,7 +1362,7 @@ pub(super) fn eval_closed_prov_iter(
     root_val: ValueId,
 ) -> Option<BTreeSet<ClosedProvItem>> {
     let module = ctx.module;
-    let root_pv = peel_movs(module, root_val);
+    let root_pv = ctx.uses.mov_root(root_val);
     if is_nullish_const_peeled(module, root_pv) {
         return Some(BTreeSet::new());
     }
@@ -1355,7 +1402,9 @@ fn eval_closed_prov_uncached(
         },
     ];
     let mut accum_stack: Vec<BTreeSet<ClosedProvItem>> = vec![BTreeSet::new()];
-    let mut visited: HashSet<(FuncId, ValueId)> = HashSet::new();
+    let mut vis_inline = [(FuncId::new(0), ValueId::new(0)); 16];
+    let mut vis_len = 0usize;
+    let mut vis_spill: Option<DetHashSet<(FuncId, ValueId)>> = None;
     let mut hit_self_slot = false;
     let mut hit_clean_nullish = false;
     let mut budget = 0usize;
@@ -1553,14 +1602,31 @@ fn eval_closed_prov_uncached(
                 }
             },
             ClosedEvalStep::EnterVal { func, val } => {
-                let pv = peel_movs(module, val);
+                let pv = ctx.uses.mov_root(val);
                 if is_nullish_const_peeled(module, pv) {
                     if accum_stack.len() == 1 {
                         hit_clean_nullish = true;
                     }
                     continue;
                 }
-                if !visited.insert((func, pv)) {
+                let already_visited = if let Some(ref mut set) = vis_spill {
+                    !set.insert((func, pv))
+                } else if vis_inline[..vis_len].contains(&(func, pv)) {
+                    true
+                } else if vis_len < vis_inline.len() {
+                    vis_inline[vis_len] = (func, pv);
+                    vis_len += 1;
+                    false
+                } else {
+                    let mut set = DetHashSet::default();
+                    for &item in &vis_inline {
+                        set.insert(item);
+                    }
+                    set.insert((func, pv));
+                    vis_spill = Some(set);
+                    false
+                };
+                if already_visited {
                     return None;
                 }
                 let f_cid = links
@@ -1619,6 +1685,9 @@ fn eval_closed_prov_uncached(
                                 func.index(),
                             ) {
                                 if is_static {
+                                    if ctx.in_heritage_eval {
+                                        return None;
+                                    }
                                     let cls = ctx.classes.get(cidx as usize)?;
                                     if !cls.class_obj_sealed {
                                         return None;

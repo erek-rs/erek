@@ -522,7 +522,7 @@ fn build_problem_core_tables(
         PrivateFieldIndex::build(module, links, &static_lex_env, &explicit_lex_env);
     let reactive_model = reactive_model.unwrap_or_else(|| {
         Arc::new(match config.platform_model.as_deref() {
-            Some(model) => model.build_reactive_model(module, links),
+            Some(model) => model.build_reactive_model_with_lex_env(module, links, &static_lex_env),
             None => ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(
                 module,
                 links,
@@ -1350,7 +1350,6 @@ impl<'m> TaintProblem<'m> {
             let view_ctx = ReactiveTaintViewCtx::new(self);
             model.populate_reactive_view_edges(&view_ctx, &mut next_reactive, &mut edges);
             self.reactive = next_reactive;
-            crate::driver::check_cancel(cancel)?;
         }
         let (rev_gap_callers, rev_gap_call_insts) = build_rev_gap(&edges, &self.links);
         self.harness
@@ -1361,6 +1360,8 @@ impl<'m> TaintProblem<'m> {
         self.rev_gap_call_insts = rev_gap_call_insts;
         self.gap_resolved = resolved;
         self.gap_unresolved = unresolved;
+        self.try_ensure_closed_dispatch(cancel)?;
+        crate::driver::check_cancel(cancel)?;
         self.direct_zero_sources = self.compute_direct_zero_sources();
         self.specialize_thin_channel_wrappers();
         self.finalize_reactive_tables();
@@ -1436,6 +1437,11 @@ impl<'m> TaintProblem<'m> {
     #[cfg(test)]
     pub(crate) fn set_disable_sparse_for_test(&mut self, disable: bool) {
         self.disable_sparse_for_test = disable;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_closed_dispatch_for_test(&self) {
+        *self.closed_dispatch.borrow_mut() = None;
     }
 
     #[inline]

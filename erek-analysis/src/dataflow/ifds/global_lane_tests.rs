@@ -1132,7 +1132,7 @@ fn consecutive_identical_projected_facts_cached_without_reinterning() {
     .solve();
     let hashes_during_solve = PROJ_HASHES.with(Cell::get);
     assert!(res.is_reached(r_inst, &CountedFact(999)));
-    // Without `last_proj` caching, 120 identical projections hash `CountedFact(999)` >= 121 times;
-    // with `last_proj` caching, `intern_fact` runs once (`get` miss + `insert` = 2 hashes).
-    assert_eq!(hashes_during_solve, 2);
+    // Without `last_proj` caching, 120 identical projections hash `CountedFact(999)` >= 120 times;
+    // with `last_proj` caching and single-hash `HashTable<u32>` interning, `try_intern_fact` hashes it once.
+    assert_eq!(hashes_during_solve, 1);
 }

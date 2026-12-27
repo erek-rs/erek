@@ -460,6 +460,12 @@ pub(super) struct ChannelObserverIndex {
     pub(super) profile_roots: Box<[Box<[u32]>]>,
     pub(super) pids_of_root_bits: Box<[FuncBitSet]>,
     pub(super) harness_roots: Box<[(u32, InstId, u32, FuncId)]>,
+    pub(super) all_enter_roots: EnterRootsSlice,
+    pub(super) harness_callee_set: FuncBitSet,
+    pub(super) roots_by_h_call: DetHashMap<InstId, Box<[(u32, u32)]>>,
+    pub(super) roots_by_callee: DetHashMap<FuncId, Box<[(u32, u32)]>>,
+    pub(super) roots_by_callee_class: DetHashMap<ClassId, Box<[(u32, u32)]>>,
+    pub(super) roots_no_callee_class: Box<[(u32, u32)]>,
     pub(super) pid_harness_h_indices: Box<[Box<[u32]>]>,
     pub(super) user_call_roots_of_func: UserCallRootMap,
     pub(super) pid_user_call_roots: DetHashMap<u32, Box<[u32]>>,
@@ -1109,19 +1115,209 @@ impl<'m> TaintProblem<'m> {
         })
     }
 
+    fn compute_enter_harness_roots_fast(
+        &self,
+        idx: &ChannelObserverIndex,
+        tf: &TaintFact,
+    ) -> EnterRootsSlice {
+        if idx.harness_roots.is_empty() {
+            return std::rc::Rc::clone(&idx.all_enter_roots);
+        }
+        let push_cone = |cone: &FuncBitSet, out: &mut Vec<(u32, u32)>| {
+            cone.for_each_in(&idx.harness_callee_set, |fi| {
+                if let Some(rs) = idx.roots_by_callee.get(&FuncId::new(fi as u32)) {
+                    out.extend_from_slice(rs);
+                }
+            });
+        };
+        let finalize = |mut out: Vec<(u32, u32)>| -> EnterRootsSlice {
+            if out.is_empty() {
+                return std::rc::Rc::from([]);
+            }
+            if out.len() > 1 {
+                out.sort_unstable_by_key(|&(r, _)| r);
+                out.dedup();
+            }
+            std::rc::Rc::from(out)
+        };
+
+        match &tf.base {
+            TaintBase::Local(_) => std::rc::Rc::clone(&idx.all_enter_roots),
+            TaintBase::LexVar(_, _) | TaintBase::Heap(HeapKey::Unknown) => std::rc::Rc::from([]),
+            TaintBase::Global(sym) => {
+                let _ = self.can_callee_read_global(*sym, FuncId::new(0));
+                let readers = self.global_readers.borrow();
+                let Some(cone) = readers.get(sym) else {
+                    return std::rc::Rc::from([]);
+                };
+                let mut out: Vec<(u32, u32)> = Vec::new();
+                push_cone(cone, &mut out);
+                drop(readers);
+                finalize(out)
+            }
+            TaintBase::ModuleVar(src_cid, src_slot) => {
+                let _ = self.can_callee_read_module_var(*src_cid, *src_slot, FuncId::new(0));
+                let readers = self.module_var_readers.borrow();
+                let Some(cone) = readers.get(&(*src_cid, *src_slot)) else {
+                    return std::rc::Rc::from([]);
+                };
+                let mut out: Vec<(u32, u32)> = Vec::new();
+                push_cone(cone, &mut out);
+                drop(readers);
+                finalize(out)
+            }
+            TaintBase::Heap(HeapKey::Site { site, .. }) => {
+                let s = *site;
+                if self.harness.alloc_sites.contains(&s) {
+                    let mut out: Vec<(u32, u32)> = Vec::new();
+                    if let Some(calls) = self.harness.site_to_calls.get(&s) {
+                        for &hc in calls.iter() {
+                            if let Some(rs) = idx.roots_by_h_call.get(&hc) {
+                                out.extend_from_slice(rs);
+                            }
+                        }
+                    }
+                    return finalize(out);
+                }
+                if self.is_env_alloc_site(s) {
+                    if !self.site_can_exit_to_harness(s) {
+                        return std::rc::Rc::from([]);
+                    }
+                    if self.in_path_replay {
+                        return std::rc::Rc::clone(&idx.all_enter_roots);
+                    }
+                    let lex_slot = extract_lex_slot(tf);
+                    self.ensure_outside_env_slot_cone(s, lex_slot);
+                    let cones = self.outside_env_slot_cone.borrow();
+                    let Some(cone) = cones.get(&(s, lex_slot)) else {
+                        return std::rc::Rc::clone(&idx.all_enter_roots);
+                    };
+                    let mut out: Vec<(u32, u32)> = Vec::new();
+                    push_cone(cone, &mut out);
+                    drop(cones);
+                    return finalize(out);
+                }
+
+                self.ensure_harness_heap_escape();
+                let mut out: Vec<(u32, u32)> = Vec::new();
+                {
+                    let esc_borrow = self.harness_heap_escape.borrow();
+                    if let Some(esc) = esc_borrow.as_ref()
+                        && esc.has_hr(s)
+                    {
+                        for &hr in esc.labels_for(s).hr_roots.iter() {
+                            if let Some(calls) = self.harness.site_to_calls.get(&hr) {
+                                for &hc in calls.iter() {
+                                    if let Some(rs) = idx.roots_by_h_call.get(&hc) {
+                                        out.extend_from_slice(rs);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !self.site_can_exit_to_harness(s) {
+                    return finalize(out);
+                }
+                let esc_borrow = self.harness_heap_escape.borrow();
+                let Some(esc) = esc_borrow.as_ref() else {
+                    return std::rc::Rc::clone(&idx.all_enter_roots);
+                };
+                if esc.is_rung2 {
+                    let has_ms = esc.has_ms(s);
+                    let has_gl = esc.has_gl(s);
+                    let has_mc = esc.has_mc(s);
+                    let has_hr = esc.has_hr(s);
+                    let inst_cid = self.links.inst_class(self.module, s);
+                    let cls_slots = inst_cid.and_then(|cid| esc.class_container_slots.get(&cid));
+                    let may_unk = (has_hr || cls_slots.is_some()) && self.site_may_reach_unknown(s);
+                    if has_ms || has_gl || has_mc || has_hr {
+                        let labels = esc.labels_for(s);
+                        if has_ms || has_gl {
+                            let cone = self.site_ms_gl_cone(esc, s, labels);
+                            push_cone(&cone, &mut out);
+                        }
+                        if has_mc && !labels.main_classes.is_empty() {
+                            for &mc in labels.main_classes.iter() {
+                                if let Some(rs) = idx.roots_by_callee_class.get(&mc) {
+                                    out.extend_from_slice(rs);
+                                }
+                            }
+                            let _ = self.explicit_callee_uses_heap_site(s, FuncId::new(0));
+                            if let Some(cone) = self.heap_site_cone.borrow().get(&s) {
+                                push_cone(cone, &mut out);
+                            }
+                        }
+                        if has_hr && may_unk {
+                            for &cal in labels.hr_callees.iter() {
+                                if let Some(rs) = idx.roots_by_callee.get(&cal) {
+                                    out.extend_from_slice(rs);
+                                }
+                            }
+                        }
+                    }
+                    if may_unk && let (Some(src_cid), Some(slots)) = (inst_cid, cls_slots) {
+                        for &slot in slots.iter() {
+                            let _ = self.can_callee_read_module_var(src_cid, slot, FuncId::new(0));
+                            if let Some(cone) =
+                                self.module_var_readers.borrow().get(&(src_cid, slot))
+                            {
+                                push_cone(cone, &mut out);
+                            }
+                        }
+                    }
+                } else {
+                    if !self.links.has_multi_record_esm() {
+                        return std::rc::Rc::clone(&idx.all_enter_roots);
+                    }
+                    let _ = self.explicit_callee_uses_heap_site(s, FuncId::new(0));
+                    if let Some(cone) = self.heap_site_cone.borrow().get(&s) {
+                        push_cone(cone, &mut out);
+                    }
+                    match self.links.inst_class(self.module, s) {
+                        Some(cid) => {
+                            if let Some(rs) = idx.roots_by_callee_class.get(&cid) {
+                                out.extend_from_slice(rs);
+                            }
+                        }
+                        None => out.extend_from_slice(&idx.roots_no_callee_class),
+                    }
+                    if esc.has_ms(s) || esc.has_gl(s) {
+                        let labels = esc.labels_for(s);
+                        let cone = self.site_ms_gl_cone(esc, s, labels);
+                        push_cone(&cone, &mut out);
+                    }
+                    let shared_cone = self.non_rung2_multi_esm_harness_cone(esc);
+                    push_cone(&shared_cone, &mut out);
+                }
+                drop(esc_borrow);
+                finalize(out)
+            }
+        }
+    }
+
     pub(super) fn idx_allowed_enter_harness_roots(
         &self,
         idx: &ChannelObserverIndex,
         tf: &TaintFact,
     ) -> EnterRootsSlice {
         let compute = || -> EnterRootsSlice {
-            let mut out: Vec<(u32, u32)> = Vec::new();
-            for &(r_idx, h_call, h_idx, callee) in idx.harness_roots.iter() {
-                if self.allow_state_across_harness(h_call, callee, tf, true) {
-                    out.push((r_idx, h_idx));
+            let fast_slice = self.compute_enter_harness_roots_fast(idx, tf);
+            #[cfg(debug_assertions)]
+            if idx.harness_roots.len() <= 512 {
+                let mut naive: Vec<(u32, u32)> = Vec::new();
+                for &(r_idx, h_call, h_idx, callee) in idx.harness_roots.iter() {
+                    if self.allow_state_across_harness(h_call, callee, tf, true) {
+                        naive.push((r_idx, h_idx));
+                    }
                 }
+                assert_eq!(
+                    fast_slice.as_ref(),
+                    naive.as_slice(),
+                    "idx_allowed_enter_harness_roots posting mismatch for {tf:?}"
+                );
             }
-            std::rc::Rc::from(out)
+            fast_slice
         };
         match &tf.base {
             TaintBase::Heap(HeapKey::Site { site, .. }) => {

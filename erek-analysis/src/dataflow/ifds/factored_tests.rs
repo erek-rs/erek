@@ -2332,3 +2332,225 @@ fn wave22_zero_unc_vid_self_passthrough_and_other_uncaught_cache() {
         assert_eq!(got_node_facts, exp_node_facts);
     }
 }
+
+#[test]
+fn compact_anchors_inline_63_spill_boundary_propagation_and_settled_roundtrip() {
+    use super::factored::{CompactAnchors, FactoredGraph};
+    use crate::dataflow::pta::{DeltaScratch, HybridBitSet};
+
+    assert_eq!(std::mem::size_of::<CompactAnchors>(), 8);
+
+    let collect_ca = |ca: CompactAnchors, slab: &[HybridBitSet]| -> Vec<u32> {
+        let mut out = Vec::new();
+        ca.for_each(slab, |aid| out.push(aid));
+        out
+    };
+
+    // 1. Inline `0..=62` (all 63 inline bit positions) stays 100% inline with zero slab entries.
+    let mut slab: Vec<HybridBitSet> = Vec::new();
+    let mut ca = CompactAnchors::new();
+    assert!(ca.is_empty(&slab));
+    assert!(!ca.is_spilled());
+    assert_eq!(ca.len(&slab), 0);
+
+    for aid in 0..63u32 {
+        assert!(ca.insert(&mut slab, aid));
+        assert!(!ca.insert(&mut slab, aid));
+        assert!(ca.contains(&slab, aid));
+    }
+    assert!(!ca.is_spilled());
+    assert!(slab.is_empty());
+    assert_eq!(ca.len(&slab), 63);
+    assert!(!ca.contains(&slab, 63));
+    assert_eq!(collect_ca(ca, &slab), (0..63u32).collect::<Vec<_>>());
+
+    // 2. Boundary `62` -> `63` spill transition preserves all 63 inline bits + `63`.
+    assert!(ca.insert(&mut slab, 63));
+    assert!(ca.is_spilled());
+    assert_eq!(slab.len(), 1);
+    assert!(!ca.insert(&mut slab, 63));
+    assert!(ca.contains(&slab, 62));
+    assert!(ca.contains(&slab, 63));
+    assert_eq!(ca.len(&slab), 64);
+    assert_eq!(collect_ca(ca, &slab), (0..=63u32).collect::<Vec<_>>());
+
+    // 3. `propagate_from_hybrid` & `propagate_from_compact` across inline/spilled combinations:
+    //    (a) >4-element `HybridBitSet` whose elements are all `< 63` keeps dst inline (`0` slab push)!
+    let mut low_hybrid = HybridBitSet::new();
+    for id in [0u32, 7, 19, 31, 45, 58, 62] {
+        low_hybrid.insert(id);
+    }
+    let mut dst_inline = CompactAnchors::new();
+    assert!(dst_inline.insert(&mut slab, 7));
+    assert!(dst_inline.insert(&mut slab, 62));
+    let mut delta = HybridBitSet::new();
+    let prev_slab_len = slab.len();
+    assert_eq!(
+        dst_inline.propagate_from_hybrid(&mut slab, &low_hybrid, &mut delta),
+        5
+    );
+    assert!(!dst_inline.is_spilled());
+    assert_eq!(slab.len(), prev_slab_len);
+    assert_eq!(delta.iter().collect::<Vec<_>>(), vec![0, 19, 31, 45, 58]);
+    assert_eq!(
+        collect_ca(dst_inline, &slab),
+        vec![0, 7, 19, 31, 45, 58, 62]
+    );
+
+    //    (b) Inline -> Inline `propagate_from_compact`
+    let mut src_inline = CompactAnchors::new();
+    for id in [1u32, 19, 60, 62] {
+        src_inline.insert(&mut slab, id);
+    }
+    delta.clear();
+    assert_eq!(
+        CompactAnchors::propagate_from_compact(src_inline, &mut dst_inline, &mut slab, &mut delta),
+        2
+    );
+    assert!(!dst_inline.is_spilled());
+    assert_eq!(delta.iter().collect::<Vec<_>>(), vec![1, 60]);
+
+    //    (c) Inline -> Spilled `propagate_from_compact`
+    let mut dst_spilled = CompactAnchors::new();
+    dst_spilled.insert(&mut slab, 19);
+    dst_spilled.insert(&mut slab, 63);
+    assert!(dst_spilled.is_spilled());
+    delta.clear();
+    assert_eq!(
+        CompactAnchors::propagate_from_compact(src_inline, &mut dst_spilled, &mut slab, &mut delta),
+        3
+    );
+    assert_eq!(delta.iter().collect::<Vec<_>>(), vec![1, 60, 62]);
+    assert_eq!(collect_ca(dst_spilled, &slab), vec![1, 19, 60, 62, 63]);
+
+    //    (d) Spilled -> Inline `propagate_from_compact` (spills dst, emits only diff)
+    let mut dst_from_inline = CompactAnchors::new();
+    dst_from_inline.insert(&mut slab, 1);
+    dst_from_inline.insert(&mut slab, 5);
+    delta.clear();
+    assert_eq!(
+        CompactAnchors::propagate_from_compact(
+            dst_spilled,
+            &mut dst_from_inline,
+            &mut slab,
+            &mut delta
+        ),
+        4
+    );
+    assert!(dst_from_inline.is_spilled());
+    assert_eq!(delta.iter().collect::<Vec<_>>(), vec![19, 60, 62, 63]);
+    assert_eq!(
+        collect_ca(dst_from_inline, &slab),
+        vec![1, 5, 19, 60, 62, 63]
+    );
+
+    //    (e) Spilled -> Spilled `propagate_from_compact` (both `dst_idx < src_idx` and `src_idx < dst_idx`)
+    let mut other_spilled = CompactAnchors::new();
+    for id in [5u32, 63, 128, 300] {
+        other_spilled.insert(&mut slab, id);
+    }
+    delta.clear();
+    assert_eq!(
+        CompactAnchors::propagate_from_compact(
+            other_spilled,
+            &mut dst_from_inline,
+            &mut slab,
+            &mut delta
+        ),
+        2
+    );
+    assert_eq!(delta.iter().collect::<Vec<_>>(), vec![128, 300]);
+    delta.clear();
+    assert_eq!(
+        CompactAnchors::propagate_from_compact(
+            dst_from_inline,
+            &mut other_spilled,
+            &mut slab,
+            &mut delta
+        ),
+        4
+    );
+    assert_eq!(delta.iter().collect::<Vec<_>>(), vec![1, 19, 60, 62]);
+    assert_eq!(
+        collect_ca(other_spilled, &slab),
+        vec![1, 5, 19, 60, 62, 63, 128, 300]
+    );
+
+    // 4. `FactoredGraph` -> staggered `SettledFactoredGraph` round-trip with inline, spilled,
+    //    and dual `VId` + `UncVId` vertices (both inline+spilled and spilled+spilled dual merges).
+    let mut fg = FactoredGraph::new();
+    let mut scratch = DeltaScratch::new();
+    let v_in = fg.intern_vid(InstId::new(10), 1);
+    let v_sp = fg.intern_vid(InstId::new(20), 2);
+    let v_dual = fg.intern_vid(InstId::new(30), 3);
+    let v_dual_both_sp = fg.intern_vid(InstId::new(35), 35);
+    fg.begin_out_edges();
+    fg.push_out_edge(v_sp);
+    fg.push_out_edge(v_dual);
+    fg.push_out_edge(v_dual_both_sp);
+    fg.finish_out_edges(v_in);
+
+    assert!(fg.seed_vid_anchor(v_in, 0));
+    assert!(fg.seed_vid_anchor(v_in, 62));
+    assert!(fg.seed_vid_anchor(v_sp, 63));
+    assert!(fg.seed_vid_anchor(v_dual_both_sp, 65));
+    let uv_dual = fg.intern_unc_vid(InstId::new(30), 3);
+    assert!(fg.insert_unc_anchor(uv_dual, 64));
+    let uv_dual_both_sp = fg.intern_unc_vid(InstId::new(35), 35);
+    assert!(fg.insert_unc_anchor(uv_dual_both_sp, 66));
+    let uv_only = fg.intern_unc_vid(InstId::new(40), 4);
+    assert!(fg.insert_unc_anchor(uv_only, 62));
+
+    while let Some(vid) = fg.pop_work() {
+        fg.drain_vertex_delta(vid, &mut scratch);
+    }
+
+    let settled = fg.try_into_settled(None).unwrap();
+    assert_eq!(
+        settled.node_facts,
+        vec![
+            (InstId::new(10), 1),
+            (InstId::new(20), 2),
+            (InstId::new(35), 35),
+            (InstId::new(30), 3),
+            (InstId::new(40), 4),
+        ]
+    );
+    assert!(!settled.node_anchors[0].is_spilled());
+    assert!(settled.node_anchors[1].is_spilled());
+    assert!(settled.node_anchors[2].is_spilled());
+    assert!(settled.node_anchors[3].is_spilled());
+    assert!(!settled.node_anchors[4].is_spilled());
+    let spilled_settled_count = settled
+        .node_anchors
+        .iter()
+        .filter(|ca| ca.is_spilled())
+        .count();
+    assert_eq!(spilled_settled_count, 3);
+    assert_eq!(
+        settled.anchor_slab.len(),
+        spilled_settled_count,
+        "settled anchor_slab must contain zero orphaned HybridBitSet slots after dual uncaught-into-normal merging"
+    );
+    assert_eq!(
+        collect_ca(settled.node_anchors[0], &settled.anchor_slab),
+        vec![0, 62]
+    );
+    assert_eq!(
+        collect_ca(settled.node_anchors[1], &settled.anchor_slab),
+        vec![0, 62, 63]
+    );
+    assert_eq!(
+        collect_ca(settled.node_anchors[2], &settled.anchor_slab),
+        vec![0, 62, 65, 66]
+    );
+    assert_eq!(
+        collect_ca(settled.node_anchors[3], &settled.anchor_slab),
+        vec![0, 62, 64]
+    );
+    assert_eq!(
+        collect_ca(settled.node_anchors[4], &settled.anchor_slab),
+        vec![62]
+    );
+    assert_eq!(settled.total_path_edges, 2 + 3 + 4 + 3 + 1);
+}

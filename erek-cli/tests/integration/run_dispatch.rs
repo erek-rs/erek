@@ -640,6 +640,8 @@ fn stdout_helpers_and_binary_treat_broken_pipe_as_clean_exit_zero() {
     for subcmd in [
         vec!["dis", big_abc.as_str()],
         vec!["analyze", big_abc.as_str(), "--dominators", "--json"],
+        vec!["taint", big_abc.as_str(), "--preset", "ohos", "--json"],
+        vec!["info", big_abc.as_str(), "--verify", "--json"],
     ] {
         let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_erek"))
             .args(&subcmd)

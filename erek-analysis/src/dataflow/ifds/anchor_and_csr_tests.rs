@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use erek_ir::{BlockId, CallKind, FuncId, InstId, Modifiers, Module, Op, ValueDef, ValueId};
 
-use super::factored::{CompactU32Set, FactoredGraph, FuncAnchorTable};
+use super::factored::{CompactAnchors, CompactU32Set, FactoredGraph, FuncAnchorTable};
 use super::factored_tests::reference_two_phase_rhs;
 use super::{
     CallGraphOracle, FactId, FlowSink, IfdsConfig, IfdsProblem, IfdsSolver, ZERO_ANCHOR_ID,
@@ -1020,15 +1020,20 @@ fn wave42_delta_scratch_zero_copy_ultra_sparse_spilled_and_factored_slab_settlin
     while let Some(vid) = fg.pop_work() {
         fg.drain_vertex_delta(vid, &mut scratch);
     }
-    let (settled_nf, settled_anc, total_edges) = fg.into_settled();
+    let settled = fg.into_settled();
+    let collect_anc = |ca: CompactAnchors| {
+        let mut v = Vec::new();
+        ca.for_each(&settled.anchor_slab, |aid| v.push(aid));
+        v
+    };
     assert_eq!(
-        settled_nf,
+        settled.node_facts,
         vec![(i_norm_first, 1), (i_unc_first, 2), (i_unc_only, 3)]
     );
-    assert_eq!(settled_anc[0].iter().collect::<Vec<_>>(), vec![1, 2]);
-    assert_eq!(settled_anc[1].iter().collect::<Vec<_>>(), vec![1, 3]);
-    assert_eq!(settled_anc[2].iter().collect::<Vec<_>>(), vec![4]);
-    assert_eq!(total_edges, 5);
+    assert_eq!(collect_anc(settled.node_anchors[0]), vec![1, 2]);
+    assert_eq!(collect_anc(settled.node_anchors[1]), vec![1, 3]);
+    assert_eq!(collect_anc(settled.node_anchors[2]), vec![4]);
+    assert_eq!(settled.total_path_edges, 5);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2275,7 +2280,7 @@ fn try_for_each_anchor_queries_parity_short_circuit_non_matching_cancel_and_csr_
         let mut funcs = bad_csr.node_funcs.to_vec();
         funcs.push(target_fn.raw());
         bad_csr.node_funcs = funcs.into_boxed_slice();
-        bad_csr.node_anchors.push(HybridBitSet::new());
+        bad_csr.node_anchors.push(CompactAnchors::default());
 
         for _ in 0..2 {
             let err1 = bad_csr

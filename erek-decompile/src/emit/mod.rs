@@ -47,7 +47,7 @@ use erek_ir::function::Loc;
 use erek_ir::module::{ExportDecl, FunctionKind, ImportDecl, Module, Signature};
 use erek_ir::op::{BinOp, CallKind, CmpOp, UnOp};
 use erek_ir::ty::{DynPrim, StaticTy, Ty};
-use erek_ir::{FuncId, Op, ValueDef};
+use erek_ir::{ClassId, FuncId, Op, ValueDef};
 use rayon::prelude::*;
 
 use crate::consts::{
@@ -926,7 +926,7 @@ pub(crate) fn decompile_module_to_writer_capturing<W: Write>(
                     .collect()
             };
             pre_prepared_inits.extend(prepared_tree);
-            folds::desugar_hbc_v1_coroutines(module, &mut pre_prepared_inits);
+            folds::desugar_hbc_v1_coroutines(module, Some(index), &mut pre_prepared_inits);
             folds::desugar_lexical_this_and_new_target(
                 module,
                 &index.const_method_refs,
@@ -1054,7 +1054,7 @@ pub(crate) fn decompile_module_to_writer_capturing<W: Write>(
                 .collect();
             reused_batch.extend(prepared_batch);
         }
-        folds::desugar_hbc_v1_coroutines(module, &mut reused_batch);
+        folds::desugar_hbc_v1_coroutines(module, Some(index), &mut reused_batch);
         folds::desugar_lexical_this_and_new_target(
             module,
             &index.const_method_refs,
@@ -1779,6 +1779,80 @@ pub(crate) struct CachedSugarComponent {
     pub(crate) anchors: Vec<crate::anchor::SourceAnchor>,
 }
 
+/// Adaptive sparse-to-dense per-function single-byte extension memo table
+/// (`0` = unrecorded).
+///
+/// Starts in [`Self::Sparse`] with zero heap allocation so per-record or
+/// small-touch passes only allocate `O(touched_funcs)` rather than
+/// `O(|Module::functions|)`, and upgrades once to [`Self::Dense`] (`O(1)`
+/// direct-index lookup) when at least `256` distinct functions (`>= 1/8` of
+/// `n_funcs`) carry non-zero tags.
+#[derive(Clone, Debug)]
+pub(crate) enum ExtFuncMemo {
+    Sparse(erek_ir::collections::DetHashMap<FuncId, u8>),
+    Dense(Vec<u8>),
+}
+
+impl Default for ExtFuncMemo {
+    #[inline]
+    fn default() -> Self {
+        Self::Sparse(erek_ir::collections::DetHashMap::default())
+    }
+}
+
+impl ExtFuncMemo {
+    pub(crate) const SPARSE_TO_DENSE_MIN_LEN: usize = 256;
+    pub(crate) const SPARSE_TO_DENSE_INV_LOAD: usize = 8;
+
+    #[inline]
+    pub(crate) fn get(&self, func: FuncId, n_funcs: usize) -> u8 {
+        let idx = func.index();
+        if idx >= n_funcs {
+            return 0;
+        }
+        match self {
+            Self::Sparse(map) => map.get(&func).copied().unwrap_or(0),
+            Self::Dense(slots) => slots.get(idx).copied().unwrap_or(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, func: FuncId, tag: u8, n_funcs: usize) {
+        let idx = func.index();
+        if idx >= n_funcs {
+            return;
+        }
+        match self {
+            Self::Sparse(map) => {
+                if tag == 0 {
+                    map.remove(&func);
+                    return;
+                }
+                map.insert(func, tag);
+                if map.len() >= Self::SPARSE_TO_DENSE_MIN_LEN
+                    && map.len().saturating_mul(Self::SPARSE_TO_DENSE_INV_LOAD) >= n_funcs
+                {
+                    let mut dense = vec![0u8; n_funcs];
+                    for (&k, &v) in map.iter() {
+                        if let Some(slot) = dense.get_mut(k.index()) {
+                            *slot = v;
+                        }
+                    }
+                    *self = Self::Dense(dense);
+                }
+            }
+            Self::Dense(slots) => {
+                if slots.len() < n_funcs {
+                    slots.resize(n_funcs, 0);
+                }
+                if let Some(slot) = slots.get_mut(idx) {
+                    *slot = tag;
+                }
+            }
+        }
+    }
+}
+
 /// Stateful Stage-C source emitter shared across top-level functions, inline
 /// closures/classes, and [`DecompileExtension`] syntax-sugar hooks.
 pub struct Emitter<'m> {
@@ -1860,6 +1934,9 @@ pub struct Emitter<'m> {
     pub(crate) pending_inline_header_starts: Vec<usize>,
     /// Precomputed `Dialect::StaticArkTS` legalized identifier table (`W4-B1`, `W4-B2`).
     pub(crate) static_names: Option<std::sync::Arc<crate::static_folds::StaticNameTable>>,
+    /// Adaptive sparse-to-dense engine-neutral per-function single-byte extension
+    /// memo table (`0` = unrecorded).
+    pub(crate) ext_func_memo: ExtFuncMemo,
 }
 
 /// Precomputed per-function Stage A → Stage B → desugar-folds bundle.
@@ -2305,6 +2382,7 @@ impl<'m> Emitter<'m> {
             anchor_capture_paused: 0,
             pending_inline_header_starts: Vec::new(),
             static_names: None,
+            ext_func_memo: ExtFuncMemo::default(),
         }
     }
 
@@ -2467,6 +2545,63 @@ impl<'m> Emitter<'m> {
     #[must_use]
     pub fn index(&self) -> Option<&'m DecompileIndex> {
         self.index
+    }
+
+    /// Functions belonging to `class_id` (`fd.class_id == class_id`) in strictly
+    /// ascending [`FuncId`] order.
+    ///
+    /// Borrows directly in `O(1)` from [`DecompileIndex::class_funcs`] when an
+    /// index is present, or falls back to collecting matching [`FuncId`]s from
+    /// `self.module.functions` when unindexed (returning an empty slice if
+    /// `class_id` is out of bounds).
+    #[must_use]
+    pub fn class_funcs(&self, class_id: ClassId) -> Cow<'_, [FuncId]> {
+        match self.index {
+            Some(idx) => Cow::Borrowed(idx.class_funcs(class_id)),
+            None => {
+                if class_id.index() >= self.module.classes.len() {
+                    return Cow::Owned(Vec::new());
+                }
+                let funcs = self
+                    .module
+                    .functions
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(fi, fd)| {
+                        (fd.class_id == class_id).then_some(FuncId::new(fi as u32))
+                    })
+                    .collect();
+                Cow::Owned(funcs)
+            }
+        }
+    }
+
+    /// Read the engine-neutral per-function single-byte extension memo slot for
+    /// `func` (`0` when unrecorded or when `func` is out of bounds).
+    ///
+    /// Backed by an adaptive sparse-to-dense table (`0` initial heap allocation)
+    /// that stays sparse (`O(touched_funcs)`) for small/per-record working sets
+    /// and upgrades to a dense `O(1)` byte table once at least `256` distinct
+    /// functions (`>= 1/8` of `self.module.functions.len()`) carry non-zero
+    /// tags.
+    #[must_use]
+    #[inline]
+    pub fn ext_func_memo(&self, func: FuncId) -> u8 {
+        self.ext_func_memo.get(func, self.module.functions.len())
+    }
+
+    /// Record a single-byte extension memo `tag` for `func` (`0` clears any
+    /// previously recorded entry), safely ignoring out-of-bounds [`FuncId`]s.
+    ///
+    /// Stores non-zero tags in a sparse map initially (keeping memory
+    /// proportional to touched functions during split emission) and upgrades to
+    /// a dense `self.module.functions.len()`-byte table once at least `256`
+    /// distinct functions (`>= 1/8` of `self.module.functions.len()`) carry
+    /// non-zero tags.
+    #[inline]
+    pub fn set_ext_func_memo(&mut self, func: FuncId, tag: u8) {
+        self.ext_func_memo
+            .set(func, tag, self.module.functions.len());
     }
 
     /// Active [`EmitOptions`] governing this emission pass.

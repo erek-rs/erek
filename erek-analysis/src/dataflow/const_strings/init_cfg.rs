@@ -11,7 +11,6 @@ use erek_ir::{
 };
 
 use crate::dataflow::callable::const_string_sym;
-use crate::dataflow::heap::peel_movs;
 use crate::frame::frame_slots_of;
 use crate::module_link::ModuleLinkTable;
 
@@ -382,6 +381,7 @@ pub(super) struct ClosedIifeDiscovery {
 /// and `es2abc` class `#static_initializer`s).
 pub(super) fn discover_closed_iifes(
     module: &Module,
+    uses: &erek_ir::usedef::ModuleUses,
     decorator_passthrough_calls: &HashSet<InstId>,
 ) -> ClosedIifeDiscovery {
     let mut disqualified: HashSet<FuncId> = HashSet::new();
@@ -422,6 +422,7 @@ pub(super) fn discover_closed_iifes(
     let mut loaded_prop_syms: HashSet<Sym> = HashSet::new();
     let mut has_any_load_prop_idx = false;
     let mut local_carrier_of: HashMap<ValueId, InstId> = HashMap::new();
+    let mut carrier_q: Vec<ValueId> = Vec::new();
     for fd in &module.functions {
         for &b in &fd.blocks {
             let Some(bb) = module.block(b) else { continue };
@@ -431,8 +432,10 @@ pub(super) fn discover_closed_iifes(
                 };
                 match &inst.op {
                     Op::AllocObject { .. } | Op::DefineClass(_) | Op::DefineSendableClass(_) => {
-                        if let Some(r) = inst.result {
-                            local_carrier_of.insert(r, iid);
+                        if let Some(r) = inst.result
+                            && local_carrier_of.insert(r, iid).is_none()
+                        {
+                            carrier_q.push(r);
                         }
                     }
                     Op::LoadProp { name, .. } => {
@@ -458,23 +461,28 @@ pub(super) fn discover_closed_iifes(
         }
     }
     if !local_carrier_of.is_empty() {
-        for _ in 0..4 {
-            for fd in &module.functions {
-                for &b in &fd.blocks {
-                    let Some(bb) = module.block(b) else { continue };
-                    for &iid in &bb.insts {
-                        let Some(inst) = module.inst(iid) else {
-                            continue;
-                        };
-                        let Some(r) = inst.result else { continue };
-                        if let Op::Mov { src }
-                        | Op::ThrowUndefinedIfHole { value: src, .. }
-                        | Op::ThrowUndefinedIfHoleWithName { value: src, .. } = &inst.op
-                            && let Some(&cs) = local_carrier_of.get(src)
-                        {
-                            local_carrier_of.insert(r, cs);
-                        }
-                    }
+        let mut q_idx = 0usize;
+        while q_idx < carrier_q.len() {
+            let cur_v = carrier_q[q_idx];
+            q_idx += 1;
+            let Some(&cs) = local_carrier_of.get(&cur_v) else {
+                continue;
+            };
+            for &ui in uses.all_user_insts(cur_v) {
+                let Some(uinst) = module.inst(ui) else {
+                    continue;
+                };
+                let Some(r) = uinst.result else {
+                    continue;
+                };
+                if let Op::Mov { src }
+                | Op::ThrowUndefinedIfHole { value: src, .. }
+                | Op::ThrowUndefinedIfHoleWithName { value: src, .. } = &uinst.op
+                    && *src == cur_v
+                    && !local_carrier_of.contains_key(&r)
+                {
+                    local_carrier_of.insert(r, cs);
+                    carrier_q.push(r);
                 }
             }
         }
@@ -494,7 +502,7 @@ pub(super) fn discover_closed_iifes(
                         {
                             if let Some(&cs) = local_carrier_of
                                 .get(object)
-                                .or_else(|| local_carrier_of.get(&peel_movs(module, *object)))
+                                .or_else(|| local_carrier_of.get(&uses.mov_root(*object)))
                             {
                                 dyn_read_local_carriers.insert(cs);
                             }
@@ -505,7 +513,7 @@ pub(super) fn discover_closed_iifes(
                         | Op::CreateObjectWithExcludedKeys { obj: object, .. } => {
                             if let Some(&cs) = local_carrier_of
                                 .get(object)
-                                .or_else(|| local_carrier_of.get(&peel_movs(module, *object)))
+                                .or_else(|| local_carrier_of.get(&uses.mov_root(*object)))
                             {
                                 dyn_read_local_carriers.insert(cs);
                             }
@@ -525,12 +533,16 @@ pub(super) fn discover_closed_iifes(
     };
 
     let mut fn_wrappers: HashMap<ValueId, FuncId> = HashMap::new();
+    let mut wrapper_worklist: erek_ir::collections::Worklist<ValueId> =
+        erek_ir::collections::Worklist::with_domain(module.values.len());
     for (vi, val) in module.values.iter().enumerate() {
         if let ValueDef::Const(cid) = val.def
             && let Some(ConstView::MethodRef { func, .. }) = module.consts.get(cid)
             && !disqualified.contains(&func)
         {
-            fn_wrappers.insert(ValueId::new(vi as u32), func);
+            let v = ValueId::new(vi as u32);
+            fn_wrappers.insert(v, func);
+            wrapper_worklist.push(v);
         }
     }
 
@@ -557,6 +569,7 @@ pub(super) fn discover_closed_iifes(
                             && let Some(r) = inst.result
                         {
                             fn_wrappers.insert(r, *body);
+                            wrapper_worklist.push(r);
                         }
                     }
                     Op::LoadConst(cid) => {
@@ -565,6 +578,7 @@ pub(super) fn discover_closed_iifes(
                             && let Some(r) = inst.result
                         {
                             fn_wrappers.insert(r, func);
+                            wrapper_worklist.push(r);
                         }
                     }
                     _ => {}
@@ -588,49 +602,49 @@ pub(super) fn discover_closed_iifes(
             }
             let cs = local_carrier_of
                 .get(&object)
-                .or_else(|| local_carrier_of.get(&peel_movs(module, object)))
+                .or_else(|| local_carrier_of.get(&uses.mov_root(object)))
                 .copied()?;
             (!dyn_read_local_carriers.contains(&cs)).then_some(cs)
         };
 
     let mut define_method_carriers_by_fn: HashMap<FuncId, Vec<InstId>> = HashMap::new();
-    for _pass in 0..4 {
-        for fd in &module.functions {
-            for &b in &fd.blocks {
-                let Some(bb) = module.block(b) else { continue };
-                for &iid in &bb.insts {
-                    let Some(inst) = module.inst(iid) else {
+    while let Some(cur_v) = wrapper_worklist.pop() {
+        let Some(&fid) = fn_wrappers.get(&cur_v) else {
+            continue;
+        };
+        for &ui in uses.all_user_insts(cur_v) {
+            let Some(inst) = module.inst(ui) else {
+                continue;
+            };
+            let Some(r) = inst.result else {
+                continue;
+            };
+            let dm_cs = match &inst.op {
+                Op::Mov { src } | Op::AllocClosure { func: src } if *src == cur_v => None,
+                Op::DefineMethod {
+                    object, name, func, ..
+                } if *func == cur_v => {
+                    let Some(cs) = valid_define_method_carrier(*object, *name, *func) else {
                         continue;
                     };
-                    let Some(r) = inst.result else { continue };
-                    let src_and_dm = match &inst.op {
-                        Op::Mov { src } | Op::AllocClosure { func: src } => Some((*src, None)),
-                        Op::DefineMethod {
-                            object, name, func, ..
-                        } => valid_define_method_carrier(*object, *name, *func)
-                            .map(|cs| (*func, Some(cs))),
-                        _ => None,
-                    };
-                    let Some((src, dm_cs)) = src_and_dm else {
-                        continue;
-                    };
-                    if let Some(&fid) = fn_wrappers.get(&src) {
-                        if let Some(cs) = dm_cs {
-                            let list = define_method_carriers_by_fn.entry(fid).or_default();
-                            if !list.contains(&cs) {
-                                list.push(cs);
-                            }
-                        }
-                        if let Some(&prev) = fn_wrappers.get(&r) {
-                            if prev != fid {
-                                disqualified.insert(prev);
-                                disqualified.insert(fid);
-                            }
-                        } else {
-                            fn_wrappers.insert(r, fid);
-                        }
-                    }
+                    Some(cs)
                 }
+                _ => continue,
+            };
+            if let Some(cs) = dm_cs {
+                let list = define_method_carriers_by_fn.entry(fid).or_default();
+                if !list.contains(&cs) {
+                    list.push(cs);
+                }
+            }
+            if let Some(&prev) = fn_wrappers.get(&r) {
+                if prev != fid {
+                    disqualified.insert(prev);
+                    disqualified.insert(fid);
+                }
+            } else {
+                fn_wrappers.insert(r, fid);
+                wrapper_worklist.push(r);
             }
         }
     }

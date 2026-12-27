@@ -235,15 +235,128 @@ pub fn write_stdout_fmt(args: std::fmt::Arguments<'_>) -> Result<(), CliError> {
     write_stdout_fmt_to(std::io::stdout().lock(), args)
 }
 
-/// Write `text` followed by `'\n'` to locked `stdout`, treating `BrokenPipe`
-/// as `Ok(())`.
-pub(crate) fn write_stdout_line(text: &str) -> Result<(), CliError> {
-    let mut out = std::io::stdout().lock();
-    map_stdout_io(
-        std::io::Write::write_all(&mut out, text.as_bytes())
-            .and_then(|()| std::io::Write::write_all(&mut out, b"\n"))
-            .and_then(|()| std::io::Write::flush(&mut out)),
-    )
+/// Default `stdout` buffer capacity (`64 KiB`) used when streaming text and
+/// `--json` reports so large single- and multi-module payloads never
+/// materialize an intermediate full-report `String`.
+const STDOUT_STREAM_BUF_CAPACITY: usize = 64 * 1024;
+
+/// Streaming JSON sequence wrapper converting at most one report element at a
+/// time into a [`serde_json::Value`] (`BTreeMap`-backed alphabetical object
+/// keys) while emitting a pretty-printed JSON array.
+struct SortedReportSeq<'a, T>(&'a [T]);
+
+impl<T: serde::Serialize> serde::Serialize for SortedReportSeq<'_, T> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeSeq as _;
+
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for report in self.0 {
+            let val = serde_json::to_value(report).map_err(serde::ser::Error::custom)?;
+            seq.serialize_element(&val)?;
+        }
+        seq.end()
+    }
+}
+
+/// Map a [`serde_json::Error`] from [`serde_json::to_writer_pretty`] onto
+/// [`CliError`]: `BrokenPipe` returns `Ok(false)` (clean early pipe closure),
+/// any other I/O error becomes `CliError::Tool("failed writing to stdout: ...")`,
+/// and non-I/O failures become `CliError::Tool("failed to serialize report: ...")`.
+fn map_json_writer_result(res: Result<(), serde_json::Error>) -> Result<bool, CliError> {
+    match res {
+        Ok(()) => Ok(true),
+        Err(err) if err.io_error_kind() == Some(std::io::ErrorKind::BrokenPipe) => Ok(false),
+        Err(err) if err.is_io() => Err(CliError::Tool(format!("failed writing to stdout: {err}"))),
+        Err(err) => Err(CliError::Tool(format!("failed to serialize report: {err}"))),
+    }
+}
+
+/// Stream `reports` as pretty-printed JSON (one object when `reports.len() == 1`,
+/// or a JSON array otherwise) with alphabetical object keys followed by `'\n'`
+/// to `writer` and flush, treating `BrokenPipe` as `Ok(())`.
+pub(crate) fn write_json_reports_line_to<W: std::io::Write, T: serde::Serialize>(
+    mut writer: W,
+    reports: &[T],
+) -> Result<(), CliError> {
+    let wrote_body = if reports.len() == 1 {
+        let value = serde_json::to_value(&reports[0])
+            .map_err(|e| CliError::Tool(format!("failed to serialize report: {e}")))?;
+        map_json_writer_result(serde_json::to_writer_pretty(&mut writer, &value))?
+    } else {
+        map_json_writer_result(serde_json::to_writer_pretty(
+            &mut writer,
+            &SortedReportSeq(reports),
+        ))?
+    };
+    if !wrote_body {
+        return Ok(());
+    }
+    map_stdout_io(writer.write_all(b"\n").and_then(|()| writer.flush()))
+}
+
+/// Stream `reports` in human-readable text form (`render_one` per report joined
+/// by `'\n'`, followed by a trailing `'\n'`) to `writer` and flush, treating
+/// `BrokenPipe` as `Ok(())`.
+pub(crate) fn write_text_reports_line_to<W, T, F>(
+    mut writer: W,
+    reports: &[T],
+    mut render_one: F,
+) -> Result<(), CliError>
+where
+    W: std::io::Write,
+    F: FnMut(&T) -> String,
+{
+    for (idx, report) in reports.iter().enumerate() {
+        if idx > 0
+            && let Err(e) = writer.write_all(b"\n")
+        {
+            return map_stdout_io(Err(e));
+        }
+        let text = render_one(report);
+        if let Err(e) = writer.write_all(text.as_bytes()) {
+            return map_stdout_io(Err(e));
+        }
+    }
+    map_stdout_io(writer.write_all(b"\n").and_then(|()| writer.flush()))
+}
+
+/// Stream `reports` in either `--json` or human-readable text form (with
+/// trailing `'\n'`) to `writer` and flush, treating `BrokenPipe` as `Ok(())`.
+pub(crate) fn write_reports_line_to<W, T, F>(
+    writer: W,
+    reports: &[T],
+    json: bool,
+    render_one: F,
+) -> Result<(), CliError>
+where
+    W: std::io::Write,
+    T: serde::Serialize,
+    F: FnMut(&T) -> String,
+{
+    if json {
+        write_json_reports_line_to(writer, reports)
+    } else {
+        write_text_reports_line_to(writer, reports, render_one)
+    }
+}
+
+/// Stream `reports` in `--json` or human-readable text form through a `64 KiB`
+/// [`std::io::BufWriter`] over locked `stdout`, treating `BrokenPipe` as `Ok(())`.
+pub(crate) fn write_reports_stdout<T, F>(
+    reports: &[T],
+    json: bool,
+    render_one: F,
+) -> Result<(), CliError>
+where
+    T: serde::Serialize,
+    F: FnMut(&T) -> String,
+{
+    let stdout = std::io::stdout();
+    let out = std::io::BufWriter::with_capacity(STDOUT_STREAM_BUF_CAPACITY, stdout.lock());
+    write_reports_line_to(out, reports, json, render_one)
 }
 
 /// Write formatted text followed by `'\n'` to locked `stdout`, treating
@@ -482,7 +595,7 @@ fn run_analyze(args: &AnalyzeArgs, ctx: ExecContext) -> Result<(), CliError> {
             analyze::report_owned(m, m_opts, ctx)
         })
         .collect::<Result<_, _>>()?;
-    write_stdout_line(&analyze::render(&reports, args.json)?)
+    write_reports_stdout(&reports, args.json, analyze::render_text)
 }
 
 fn run_taint(args: &TaintArgs, ctx: ExecContext) -> Result<(), CliError> {
@@ -533,7 +646,7 @@ fn run_taint(args: &TaintArgs, ctx: ExecContext) -> Result<(), CliError> {
             })
             .collect::<Result<_, _>>()?
     };
-    write_stdout_line(&taint::render(&reports, args.json)?)
+    write_reports_stdout(&reports, args.json, taint::render_text)
 }
 
 fn run_dis(args: &DisArgs, ctx: ExecContext) -> Result<(), CliError> {
@@ -659,7 +772,7 @@ fn run_info(args: &InfoArgs, ctx: ExecContext) -> Result<(), CliError> {
             })
             .collect::<Result<_, CliError>>()?
     };
-    write_stdout_line(&info::render(&reports, args.json)?)
+    write_reports_stdout(&reports, args.json, info::render_text)
 }
 
 fn run_decompile(args: &DecompileArgs, ctx: ExecContext) -> Result<(), CliError> {
@@ -845,5 +958,671 @@ mod tests {
             "raw .abc Arc<[u8]> must reach strong_count == 0 immediately upon lift_abc_arc return"
         );
         assert_eq!(ir.functions.len(), 1);
+    }
+
+    fn sample_info_reports() -> [info::InfoReport; 2] {
+        [
+            info::InfoReport {
+                module: "entry".to_string(),
+                provenance: "entry.hap::ets/modules.abc".to_string(),
+                input_bytes: 4096,
+                format_version: "12.0.6.0".to_string(),
+                file_type: "dynamic".to_string(),
+                checksum: 0xdead_beef,
+                header_size: 4096,
+                counts: info::Counts {
+                    strings: 42,
+                    classes: 5,
+                    external_classes: 1,
+                    methods: 17,
+                    methods_with_body: 16,
+                    fields: 3,
+                    literal_arrays: 4,
+                    entity_index_entries: 9,
+                    debug_infos: 12,
+                    lossy_strings: 1,
+                    hbc: None,
+                },
+                verify: Some(info::VerifyReport {
+                    methods_checked: 16,
+                    instructions_decoded: 409,
+                    verdict: "ok",
+                }),
+            },
+            info::InfoReport {
+                module: "bundle".to_string(),
+                provenance: "app.apk::assets/index.android.bundle".to_string(),
+                input_bytes: 8192,
+                format_version: "hbc-v98".to_string(),
+                file_type: "hermes".to_string(),
+                checksum: 0,
+                header_size: 128,
+                counts: info::Counts {
+                    strings: 100,
+                    classes: 0,
+                    external_classes: 0,
+                    methods: 28,
+                    methods_with_body: 28,
+                    fields: 0,
+                    literal_arrays: 0,
+                    entity_index_entries: 0,
+                    debug_infos: 1,
+                    lossy_strings: 2,
+                    hbc: Some(info::HbcCounts {
+                        reg_exps: 3,
+                        bigints: 9,
+                        cjs_modules: 2,
+                        function_sources: 4,
+                        v98_variant: Some("release"),
+                        obj_shape_tables: 5,
+                        string_switch_imms: 1,
+                        footer_sha1: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                    }),
+                },
+                verify: None,
+            },
+        ]
+    }
+
+    fn sample_analyze_reports() -> [analyze::AnalyzeReport; 2] {
+        [
+            analyze::AnalyzeReport {
+                module: "alpha".to_string(),
+                provenance: "alpha.abc".to_string(),
+                input_bytes: 2048,
+                summary: analyze::SummaryReport {
+                    functions: 3,
+                    external_functions: 1,
+                    blocks: 6,
+                    instructions: 29,
+                    call_sites: 2,
+                    resolution: analyze::ResolutionReport {
+                        resolved_internal: 1,
+                        resolved_external: 1,
+                        resolved_mixed: 0,
+                        unknown: 0,
+                    },
+                    entry: Some("func_main_0".to_string()),
+                },
+                pta: Some(analyze::PtaReport {
+                    alias_rung_used: 2,
+                    activations: 14,
+                    facts: 9,
+                    flow_edges: 11,
+                    call_edges_resolved: 2,
+                    call_sites_partial: 0,
+                    env_rounds: 2,
+                    collapsed_0cfa_funcs: 0,
+                    capped: false,
+                    root_sliced: true,
+                }),
+                callgraph: Some(analyze::CallgraphReport {
+                    functions: vec![analyze::FunctionCallgraph {
+                        function_index: 0,
+                        function: "func_main_0".to_string(),
+                        sites: vec![analyze::CallSiteReport {
+                            inst: 7,
+                            kind: "dynamic".to_string(),
+                            edge_kind: "resolved_value_flow".to_string(),
+                            resolution_complete: true,
+                            targets: vec![analyze::CallTarget {
+                                index: 1,
+                                name: "helper".to_string(),
+                                external: false,
+                            }],
+                        }],
+                    }],
+                }),
+                dominators: Some(vec![analyze::DominatorTree {
+                    function_index: 0,
+                    function: "func_main_0".to_string(),
+                    blocks: 2,
+                    reachable: 2,
+                    nodes: vec![
+                        analyze::DomNode {
+                            block: 0,
+                            idom: None,
+                            depth: 0,
+                        },
+                        analyze::DomNode {
+                            block: 1,
+                            idom: Some(0),
+                            depth: 1,
+                        },
+                    ],
+                }]),
+            },
+            analyze::AnalyzeReport {
+                module: "beta".to_string(),
+                provenance: "beta.abc".to_string(),
+                input_bytes: 512,
+                summary: analyze::SummaryReport {
+                    functions: 1,
+                    external_functions: 0,
+                    blocks: 1,
+                    instructions: 2,
+                    call_sites: 0,
+                    resolution: analyze::ResolutionReport {
+                        resolved_internal: 0,
+                        resolved_external: 0,
+                        resolved_mixed: 0,
+                        unknown: 0,
+                    },
+                    entry: None,
+                },
+                pta: None,
+                callgraph: None,
+                dominators: None,
+            },
+        ]
+    }
+
+    fn sample_taint_reports() -> [taint::TaintCliReport; 2] {
+        use std::collections::BTreeMap;
+
+        let mut summary_hits = BTreeMap::new();
+        summary_hits.insert("id".to_string(), 2);
+        let mut summary_misses = BTreeMap::new();
+        summary_misses.insert("unknown_api".to_string(), 1);
+
+        [
+            taint::TaintCliReport {
+                module: "entry".to_string(),
+                provenance: "entry.hap::ets/modules.abc".to_string(),
+                config: taint::ConfigReport {
+                    sources: vec!["GlobalLoad { name: \"TAINT\" }".to_string()],
+                    sinks: vec!["Call { name: \"print\" }".to_string()],
+                    builtin_summaries: true,
+                    extra_summaries: 1,
+                    seed_all_functions: true,
+                    follow_returns_past_seeds: true,
+                    native_identity: true,
+                    ohos_lifecycle: true,
+                    max_field_chain: 5,
+                    alias_rung: 2,
+                    pta_step_budget: Some(25_000),
+                    ifds_step_budget: Some(50_000),
+                },
+                hits: vec![taint::HitReport {
+                    sink: "print".to_string(),
+                    call: 12,
+                    location: Some(taint::LocReport {
+                        line: 42,
+                        column: Some(7),
+                    }),
+                    position: "arg 0".to_string(),
+                    fact: "local v3.token".to_string(),
+                    seed: taint::SeedReport {
+                        function: 0,
+                        function_name: "func_main_0".to_string(),
+                        fact: "zero".to_string(),
+                    },
+                    path: vec![
+                        taint::PathStepReport {
+                            inst: 3,
+                            location: Some(taint::LocReport {
+                                line: 40,
+                                column: None,
+                            }),
+                            op: "GetGlobal".to_string(),
+                        },
+                        taint::PathStepReport {
+                            inst: 12,
+                            location: Some(taint::LocReport {
+                                line: 42,
+                                column: Some(7),
+                            }),
+                            op: "Call".to_string(),
+                        },
+                    ],
+                }],
+                stats: taint::StatsReport {
+                    lookups: 8,
+                    negative_cache_hits: 3,
+                    sites_body_step: 1,
+                    sites_native_keep: 1,
+                    sites_unknown: 0,
+                },
+                summary_hits,
+                summary_misses,
+                summaries_applied: vec![taint::SummaryApplication {
+                    inst: 6,
+                    summary: "id".to_string(),
+                }],
+                path_edges: 19,
+                gap_sites_resolved: 1,
+                gap_sites_unresolved: 0,
+                alias_rung_used: 2,
+                pta_root_sliced: true,
+                ifds_steps: 44,
+                ifds_capped: true,
+            },
+            taint::TaintCliReport {
+                module: "feature".to_string(),
+                provenance: "feature.hsp::ets/modules.abc".to_string(),
+                config: taint::ConfigReport {
+                    sources: Vec::new(),
+                    sinks: Vec::new(),
+                    builtin_summaries: false,
+                    extra_summaries: 0,
+                    seed_all_functions: false,
+                    follow_returns_past_seeds: false,
+                    native_identity: false,
+                    ohos_lifecycle: false,
+                    max_field_chain: 3,
+                    alias_rung: 1,
+                    pta_step_budget: None,
+                    ifds_step_budget: None,
+                },
+                hits: Vec::new(),
+                stats: taint::StatsReport {
+                    lookups: 0,
+                    negative_cache_hits: 0,
+                    sites_body_step: 0,
+                    sites_native_keep: 0,
+                    sites_unknown: 0,
+                },
+                summary_hits: BTreeMap::new(),
+                summary_misses: BTreeMap::new(),
+                summaries_applied: Vec::new(),
+                path_edges: 0,
+                gap_sites_resolved: 0,
+                gap_sites_unresolved: 0,
+                alias_rung_used: 1,
+                pta_root_sliced: false,
+                ifds_steps: 0,
+                ifds_capped: false,
+            },
+        ]
+    }
+
+    fn assert_ordered_keys_in_json(haystack: &str, ordered_keys: &[&str]) {
+        let mut cursor = 0usize;
+        for &key in ordered_keys {
+            let needle = format!("\"{key}\":");
+            let rel = haystack[cursor..].find(&needle).unwrap_or_else(|| {
+                panic!("expected key {needle} after byte {cursor} in:\n{haystack}")
+            });
+            cursor += rel + needle.len();
+        }
+    }
+
+    fn assert_streaming_parity<T>(
+        all_two: &[T; 2],
+        render_all: fn(&[T], bool) -> Result<String, CliError>,
+        render_one: fn(&T) -> String,
+    ) where
+        T: serde::Serialize,
+    {
+        for len in [0usize, 1, 2] {
+            let slice = &all_two[..len];
+            for json in [false, true] {
+                let expected = format!("{}\n", render_all(slice, json).unwrap()).into_bytes();
+
+                // Direct Vec<u8> sink.
+                let mut direct = Vec::new();
+                write_reports_line_to(&mut direct, slice, json, render_one).unwrap();
+                assert_eq!(
+                    direct, expected,
+                    "direct streaming mismatch for len={len}, json={json}"
+                );
+
+                // Small-capacity BufWriter sink (32 bytes) to exercise multi-chunk flushes.
+                let mut chunked = Vec::new();
+                {
+                    let buf = std::io::BufWriter::with_capacity(32, &mut chunked);
+                    write_reports_line_to(buf, slice, json, render_one).unwrap();
+                }
+                assert_eq!(
+                    chunked, expected,
+                    "BufWriter streaming mismatch for len={len}, json={json}"
+                );
+
+                if len == 0 && json {
+                    assert_eq!(direct, b"[]\n");
+                }
+                if len == 0 && !json {
+                    assert_eq!(direct, b"\n");
+                }
+            }
+        }
+
+        // Confirm direct struct-order `to_vec_pretty(&report)` would NOT match
+        // alphabetical `Value` serialization on nested report structs.
+        let mut raw_struct_order = serde_json::to_vec_pretty(&all_two[0]).unwrap();
+        raw_struct_order.push(b'\n');
+        let mut streamed_single = Vec::new();
+        write_json_reports_line_to(&mut streamed_single, &all_two[..1]).unwrap();
+        assert_ne!(
+            streamed_single, raw_struct_order,
+            "alphabetical JSON key order must differ from raw struct declaration order"
+        );
+    }
+
+    #[test]
+    fn stream_info_reports_matches_render_byte_for_byte_and_sorts_nested_keys() {
+        let reports = sample_info_reports();
+        assert_streaming_parity(&reports, info::render, info::render_text);
+
+        let mut single = Vec::new();
+        write_json_reports_line_to(&mut single, &reports[..1]).unwrap();
+        let s1 = String::from_utf8(single).unwrap();
+        assert_ordered_keys_in_json(
+            &s1,
+            &[
+                "checksum",
+                "counts",
+                "classes",
+                "debug_infos",
+                "entity_index_entries",
+                "external_classes",
+                "fields",
+                "literal_arrays",
+                "lossy_strings",
+                "methods",
+                "methods_with_body",
+                "strings",
+                "file_type",
+                "format_version",
+                "header_size",
+                "input_bytes",
+                "module",
+                "provenance",
+                "verify",
+                "instructions_decoded",
+                "methods_checked",
+                "verdict",
+            ],
+        );
+
+        let mut both = Vec::new();
+        write_json_reports_line_to(&mut both, &reports).unwrap();
+        let s2 = String::from_utf8(both).unwrap();
+        assert_ordered_keys_in_json(
+            &s2,
+            &[
+                "hbc",
+                "bigints",
+                "cjs_modules",
+                "footer_sha1",
+                "function_sources",
+                "obj_shape_tables",
+                "reg_exps",
+                "string_switch_imms",
+                "v98_variant",
+            ],
+        );
+    }
+
+    #[test]
+    fn stream_analyze_reports_matches_render_byte_for_byte_and_sorts_nested_keys() {
+        let reports = sample_analyze_reports();
+        assert_streaming_parity(&reports, analyze::render, analyze::render_text);
+
+        let mut single = Vec::new();
+        write_json_reports_line_to(&mut single, &reports[..1]).unwrap();
+        let s1 = String::from_utf8(single).unwrap();
+        assert_ordered_keys_in_json(
+            &s1,
+            &[
+                "callgraph",
+                "functions",
+                "function",
+                "function_index",
+                "sites",
+                "edge_kind",
+                "inst",
+                "kind",
+                "resolution_complete",
+                "targets",
+                "external",
+                "index",
+                "name",
+                "dominators",
+                "blocks",
+                "nodes",
+                "block",
+                "depth",
+                "idom",
+                "reachable",
+                "input_bytes",
+                "module",
+                "provenance",
+                "pta",
+                "activations",
+                "alias_rung_used",
+                "call_edges_resolved",
+                "call_sites_partial",
+                "capped",
+                "collapsed_0cfa_funcs",
+                "env_rounds",
+                "facts",
+                "flow_edges",
+                "root_sliced",
+                "summary",
+                "resolved_external",
+                "resolved_internal",
+                "resolved_mixed",
+                "unknown",
+            ],
+        );
+    }
+
+    #[test]
+    fn stream_taint_reports_matches_render_byte_for_byte_and_sorts_nested_keys() {
+        let reports = sample_taint_reports();
+        assert_streaming_parity(&reports, taint::render, taint::render_text);
+
+        let mut single = Vec::new();
+        write_json_reports_line_to(&mut single, &reports[..1]).unwrap();
+        let s1 = String::from_utf8(single).unwrap();
+        assert_ordered_keys_in_json(
+            &s1,
+            &[
+                "alias_rung_used",
+                "config",
+                "alias_rung",
+                "builtin_summaries",
+                "extra_summaries",
+                "follow_returns_past_seeds",
+                "ifds_step_budget",
+                "max_field_chain",
+                "native_identity",
+                "ohos_lifecycle",
+                "pta_step_budget",
+                "seed_all_functions",
+                "sinks",
+                "sources",
+                "gap_sites_resolved",
+                "gap_sites_unresolved",
+                "hits",
+                "call",
+                "fact",
+                "location",
+                "column",
+                "line",
+                "path",
+                "inst",
+                "op",
+                "position",
+                "seed",
+                "function",
+                "function_name",
+                "sink",
+                "ifds_capped",
+                "ifds_steps",
+                "module",
+                "path_edges",
+                "provenance",
+                "pta_root_sliced",
+                "stats",
+                "lookups",
+                "negative_cache_hits",
+                "sites_body_step",
+                "sites_native_keep",
+                "sites_unknown",
+                "summaries_applied",
+                "summary_hits",
+                "summary_misses",
+            ],
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockFailAt {
+        AfterBytes(usize),
+        OnFlush,
+    }
+
+    struct QuotaFailWriter {
+        fail_at: MockFailAt,
+        written: usize,
+        kind: std::io::ErrorKind,
+    }
+
+    impl QuotaFailWriter {
+        fn new(fail_at: MockFailAt, kind: std::io::ErrorKind) -> Self {
+            Self {
+                fail_at,
+                written: 0,
+                kind,
+            }
+        }
+    }
+
+    impl std::io::Write for QuotaFailWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match self.fail_at {
+                MockFailAt::AfterBytes(limit) => {
+                    if self.written >= limit {
+                        return Err(std::io::Error::new(self.kind, "simulated pipe error"));
+                    }
+                    let remaining = limit - self.written;
+                    let n = buf.len().min(remaining);
+                    self.written += n;
+                    Ok(n)
+                }
+                MockFailAt::OnFlush => {
+                    self.written += buf.len();
+                    Ok(buf.len())
+                }
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            match self.fail_at {
+                MockFailAt::OnFlush => Err(std::io::Error::new(self.kind, "simulated flush error")),
+                MockFailAt::AfterBytes(limit) if self.written >= limit => {
+                    Err(std::io::Error::new(self.kind, "simulated pipe error"))
+                }
+                MockFailAt::AfterBytes(_) => Ok(()),
+            }
+        }
+    }
+
+    struct FailingReport;
+
+    impl serde::Serialize for FailingReport {
+        fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            Err(serde::ser::Error::custom("synthetic serialize failure"))
+        }
+    }
+
+    #[test]
+    fn stream_reports_broken_pipe_returns_ok_and_other_io_errors_return_tool_exit_two() {
+        let reports = sample_analyze_reports();
+
+        for len in [0usize, 1, 2] {
+            let slice = &reports[..len];
+            for json in [false, true] {
+                let mut full = Vec::new();
+                write_reports_line_to(&mut full, slice, json, analyze::render_text).unwrap();
+                let full_len = full.len();
+
+                let mut fail_points = vec![MockFailAt::AfterBytes(0), MockFailAt::OnFlush];
+                if full_len > 1 {
+                    fail_points.push(MockFailAt::AfterBytes(1));
+                    fail_points.push(MockFailAt::AfterBytes(full_len / 2));
+                    // Fail specifically on the trailing `b"\n"` write after body serialization.
+                    fail_points.push(MockFailAt::AfterBytes(full_len - 1));
+                }
+
+                for fail_at in fail_points {
+                    // 1. Direct writer: BrokenPipe -> Ok(()).
+                    let ok_direct = write_reports_line_to(
+                        QuotaFailWriter::new(fail_at, std::io::ErrorKind::BrokenPipe),
+                        slice,
+                        json,
+                        analyze::render_text,
+                    );
+                    assert_eq!(ok_direct, Ok(()), "direct BrokenPipe len={len} json={json}");
+
+                    // 2. Buffered writer (`BufWriter`): BrokenPipe -> Ok(()).
+                    let ok_buffered = write_reports_line_to(
+                        std::io::BufWriter::with_capacity(
+                            16,
+                            QuotaFailWriter::new(fail_at, std::io::ErrorKind::BrokenPipe),
+                        ),
+                        slice,
+                        json,
+                        analyze::render_text,
+                    );
+                    assert_eq!(
+                        ok_buffered,
+                        Ok(()),
+                        "BufWriter BrokenPipe len={len} json={json}"
+                    );
+
+                    // 3. Direct writer: ErrorKind::Other -> Err(CliError::Tool(_)) (exit 2).
+                    let err_direct = write_reports_line_to(
+                        QuotaFailWriter::new(fail_at, std::io::ErrorKind::Other),
+                        slice,
+                        json,
+                        analyze::render_text,
+                    )
+                    .expect_err("ErrorKind::Other must fail as CliError::Tool");
+                    assert_eq!(err_direct.exit_code(), 2);
+                    assert!(
+                        err_direct.to_string().contains("failed writing to stdout:"),
+                        "unexpected error message: {err_direct}"
+                    );
+
+                    // 4. Buffered writer (`BufWriter`): ErrorKind::Other -> Err(CliError::Tool(_)) (exit 2).
+                    let err_buffered = write_reports_line_to(
+                        std::io::BufWriter::with_capacity(
+                            16,
+                            QuotaFailWriter::new(fail_at, std::io::ErrorKind::Other),
+                        ),
+                        slice,
+                        json,
+                        analyze::render_text,
+                    )
+                    .expect_err("BufWriter ErrorKind::Other must fail as CliError::Tool");
+                    assert_eq!(err_buffered.exit_code(), 2);
+                    assert!(
+                        err_buffered
+                            .to_string()
+                            .contains("failed writing to stdout:"),
+                        "unexpected buffered error message: {err_buffered}"
+                    );
+                }
+            }
+        }
+
+        // Non-I/O serde error on both 1-report and 2-report paths maps to
+        // `CliError::Tool("failed to serialize report: ...")` (exit 2).
+        for count in [1usize, 2] {
+            let bad: Vec<FailingReport> = (0..count).map(|_| FailingReport).collect();
+            let err = write_json_reports_line_to(Vec::new(), &bad)
+                .expect_err("failing Serialize must return CliError::Tool");
+            assert_eq!(err.exit_code(), 2);
+            assert!(
+                err.to_string().contains("failed to serialize report:"),
+                "{err}"
+            );
+        }
     }
 }

@@ -40,6 +40,7 @@ mod path_replay;
 use std::borrow::Cow;
 use std::sync::Arc;
 
+pub use erek_analysis::callgraph::ClosedDispatchStatus;
 use erek_analysis::callgraph::{CallGraph, ChannelCanaryPolicy, ReactiveModelIndex};
 use erek_analysis::dataflow::heap::{DEFAULT_MAX_FIELD_CHAIN, Rung0AliasOracle};
 use erek_analysis::dataflow::ifds::{CallGraphOracle, IfdsConfig, IfdsResult, IfdsSolver};
@@ -409,6 +410,15 @@ pub struct TaintReport {
     pub alias_rung_used: u8,
     /// Execution and fallback telemetry of the Rung-2 pointer-analysis stage.
     pub pta_status: PtaExecutionStatus,
+    /// Convergence vs. step-budget fallback telemetry of the
+    /// [`erek_analysis::callgraph::ClosedDispatchIndex`] sub-solver (`#166`).
+    ///
+    /// Like [`Self::pta_status`], a budget-capped fallback here
+    /// ([`ClosedDispatchStatus::BudgetFallback`]) degrades closed-call sealing and
+    /// parameter-flow summaries conservatively to their sound fallback floors without
+    /// setting [`Self::ifds_capped`] or changing [`Outcome::completion`] (which measure
+    /// IFDS tabulation budget truncation exclusively).
+    pub closed_dispatch_status: ClosedDispatchStatus,
     /// Whether the rung-2 PTA ran in demand-driven root-sliced mode (`false`
     /// under adaptive whole-module PTA; `#98`).
     pub pta_root_sliced: bool,
@@ -437,8 +447,10 @@ fn build_default_reactive_model(
 /// appends the synthesized [`LifecycleHarness`] in-place when `config.lifecycle_harness`
 /// discovers components or multi-record initializers (extending `links` incrementally
 /// via [`ModuleLinkTable::extend_appended`]), caches the whole-module
-/// [`ReactiveModelIndex`], and drops symbol/constant deduplication hash tables on
-/// owned modules before points-to and IFDS tabulation run.
+/// [`StaticLexEnvIndex`] and [`ReactiveModelIndex`], and drops the [`erek_ir::ConstPool`]
+/// deduplication hash table on owned modules while retaining the [`erek_ir::SymbolTable`]
+/// reverse index so downstream solver and platform reactive/view scans preserve `O(1)`
+/// `module.sym.get(...)` symbol lookups before and during points-to and IFDS tabulation.
 ///
 /// Rendering [`SinkHit::fact`] against [`Self::module`] preserves every symbol
 /// interned during harness synthesis, preventing `<sym N>` fallback strings (`#74`).
@@ -517,11 +529,12 @@ impl PreparedModule<'static> {
         let static_lex_env = Arc::new(StaticLexEnvIndex::build(&module, &links));
         check_cancel(cancel)?;
         let reactive_model = Arc::new(match platform_model.as_deref() {
-            Some(model) => model.build_reactive_model(&module, &links),
+            Some(model) => {
+                model.build_reactive_model_with_lex_env(&module, &links, &static_lex_env)
+            }
             None => build_default_reactive_model(&module, &links, &static_lex_env),
         });
         check_cancel(cancel)?;
-        module.sym.drop_index();
         module.consts.drop_index();
         Ok(Self {
             module: Cow::Owned(module),
@@ -606,11 +619,12 @@ impl<'m> PreparedModule<'m> {
                 let static_lex_env = Arc::new(StaticLexEnvIndex::build(&owned, &links));
                 check_cancel(cancel)?;
                 let reactive_model = Arc::new(match platform_model.as_deref() {
-                    Some(model) => model.build_reactive_model(&owned, &links),
+                    Some(model) => {
+                        model.build_reactive_model_with_lex_env(&owned, &links, &static_lex_env)
+                    }
                     None => build_default_reactive_model(&owned, &links, &static_lex_env),
                 });
                 check_cancel(cancel)?;
-                owned.sym.drop_index();
                 owned.consts.drop_index();
                 Ok(Self {
                     module: Cow::Owned(owned),
@@ -625,7 +639,9 @@ impl<'m> PreparedModule<'m> {
                 let static_lex_env = Arc::new(StaticLexEnvIndex::build(module, &links));
                 check_cancel(cancel)?;
                 let reactive_model = Arc::new(match platform_model.as_deref() {
-                    Some(model) => model.build_reactive_model(module, &links),
+                    Some(model) => {
+                        model.build_reactive_model_with_lex_env(module, &links, &static_lex_env)
+                    }
                     None => build_default_reactive_model(module, &links, &static_lex_env),
                 });
                 check_cancel(cancel)?;
@@ -642,7 +658,9 @@ impl<'m> PreparedModule<'m> {
             let static_lex_env = Arc::new(StaticLexEnvIndex::build(module, &links));
             check_cancel(cancel)?;
             let reactive_model = Arc::new(match platform_model.as_deref() {
-                Some(model) => model.build_reactive_model(module, &links),
+                Some(model) => {
+                    model.build_reactive_model_with_lex_env(module, &links, &static_lex_env)
+                }
                 None => build_default_reactive_model(module, &links, &static_lex_env),
             });
             check_cancel(cancel)?;
@@ -809,7 +827,9 @@ pub fn run_taint_prepared_full(
 /// [`Outcome::completion`] reflects **IFDS tabulation budget exhaustion only**
 /// ([`Completion::BudgetExceeded`] iff [`TaintReport::ifds_capped`] is `true`,
 /// [`Completion::Complete`] otherwise — including when Rung-2 PTA fell back to
-/// Rung 1, which is recorded in [`TaintReport::pta_status`]). When
+/// Rung 1, which is recorded in [`TaintReport::pta_status`], or when
+/// closed-dispatch indexing degraded at its step budget, which is recorded in
+/// [`TaintReport::closed_dispatch_status`]). When
 /// [`Outcome::completion`] is [`Completion::BudgetExceeded`], [`TaintReport::hits`]
 /// holds deterministic partial findings discovered within budget, so an empty
 /// `hits` vector is an inconclusive negative result rather than proof of absence
@@ -1213,6 +1233,7 @@ fn assemble_taint_report(
         |(lhs, _), (rhs, _)| lhs.cmp(rhs),
     )?;
     let (gap_sites_resolved, gap_sites_unresolved) = problem.gap_counts();
+    let closed_dispatch_status = problem.closed_dispatch_status();
     let stats = registry.stats();
     let resolve_map = |m: &std::collections::BTreeMap<erek_ir::Sym, usize>| -> Result<
         std::collections::BTreeMap<String, usize>,
@@ -1240,6 +1261,7 @@ fn assemble_taint_report(
         gap_sites_unresolved,
         alias_rung_used: rung_used,
         pta_status,
+        closed_dispatch_status,
         pta_root_sliced,
         ifds_steps: result.steps_taken(),
         ifds_capped: result.is_capped(),

@@ -10,7 +10,7 @@ use hashbrown::HashTable;
 use crate::dataflow::pta::{DeltaScratch, HybridBitSet};
 use crate::execution::ExecutionError;
 
-use super::factored::{CompactU32Set, FactoredGraph, VId};
+use super::factored::{CompactAnchors, CompactU32Set, FactoredGraph, VId};
 use super::solver::DetHashMap;
 use super::{FactId, IfdsProblem, ZERO_ANCHOR_ID};
 
@@ -382,7 +382,7 @@ impl SummaryTable {
             return false;
         }
         fg.lookup_vid(call_site, self.zero_fact_id)
-            .is_some_and(|cv| fg.anchors_of(cv).contains(ZERO_ANCHOR_ID))
+            .is_some_and(|cv| fg.anchors_of(cv).contains(fg.anchor_slab(), ZERO_ANCHOR_ID))
     }
 
     fn try_alloc_exit_vid(
@@ -536,6 +536,28 @@ impl SummaryTable {
             && !self.e_delta[idx].contains(ZERO_ANCHOR_ID);
         let added =
             HybridBitSet::union_diff_into(src, &self.e_settled[idx], &mut self.e_delta[idx]);
+        if added > 0 {
+            self.enqueue_exit(ev);
+        }
+        added > 0 && zero_new
+    }
+
+    /// Bulk-insert `src \ (e_settled ∪ e_delta)` from [`CompactAnchors`] into
+    /// `e_delta[ev]`, returning `true` iff `ZERO_ANCHOR_ID` was newly added.
+    pub(super) fn propagate_exit_compact_anchors(
+        &mut self,
+        ev: ExitVId,
+        src: CompactAnchors,
+        slab: &[HybridBitSet],
+    ) -> bool {
+        if src.is_empty(slab) {
+            return false;
+        }
+        let idx = ev.index();
+        let zero_new = src.contains(slab, ZERO_ANCHOR_ID)
+            && !self.e_settled[idx].contains(ZERO_ANCHOR_ID)
+            && !self.e_delta[idx].contains(ZERO_ANCHOR_ID);
+        let added = src.union_diff_into_hybrid(slab, &self.e_settled[idx], &mut self.e_delta[idx]);
         if added > 0 {
             self.enqueue_exit(ev);
         }

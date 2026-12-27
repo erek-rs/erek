@@ -343,6 +343,82 @@ fn modules_abc_ohos_prepared_and_pta_smoke() {
     );
 }
 
+/// Whole-module Rung-2 PTA + sparse `ClosedDispatchIndex` convergence +
+/// bounded `10M`-step Two-Phase IFDS scale gate on `modules.abc` (`58,699`
+/// functions, `< 8 GiB` RSS under `28 GiB` `erek.slice`, `#166`).
+#[test]
+#[ignore = "requires private modules.abc fixture"]
+fn modules_abc_ohos_taint_closed_dispatch_and_bounded_ifds_gate() {
+    let path = private_modules_abc_path();
+    if !path.is_file() {
+        assert!(
+            !require_private_fixtures(),
+            "EREK_REQUIRE_PRIVATE_FIXTURES=1 but modules.abc is absent at {}",
+            path.display()
+        );
+        eprintln!(
+            "skipping modules.abc bounded IFDS taint gate: {} absent",
+            path.display()
+        );
+        return;
+    }
+    let start = std::time::Instant::now();
+    let raw: std::sync::Arc<[u8]> =
+        std::sync::Arc::from(std::fs::read(&path).expect("read modules.abc"));
+    let file = erek_abc::decode_lazy(raw).expect("pure-Rust decode_lazy modules.abc");
+    let mut config = erek_model_ohos::ohos_preset();
+    config.ifds_step_budget = Some(10_000_000);
+    let ir = erek_abc_ir::lift::lift_file_with_options(
+        &file,
+        &erek_abc_ir::lift::LiftOptions {
+            retain_tail_capacity: config.lifecycle_harness,
+            parallel: true,
+            ..erek_abc_ir::lift::LiftOptions::default()
+        },
+    )
+    .expect("parallel lift modules.abc");
+    drop(file);
+
+    let prepared = erek_taint::PreparedModule::owned(ir, &config);
+    let report = erek_taint::run_taint_prepared(&prepared, &config);
+    let elapsed = start.elapsed();
+
+    assert_eq!(
+        report.alias_rung_used, 2,
+        "whole-module adaptive Rung-2 PTA must converge uncapped on modules.abc (#98)"
+    );
+    assert!(
+        !report.pta_root_sliced,
+        "modules.abc Rung-2 PTA must run whole-module rather than 2-hop root-sliced (#98)"
+    );
+    assert_eq!(
+        report.closed_dispatch_status,
+        erek_taint::driver::ClosedDispatchStatus::Converged,
+        "modules.abc sparse ClosedDispatchIndex must converge without budget fallback (#166)"
+    );
+    assert!(
+        report.hits.len() >= 150,
+        "modules.abc 10M-step OHOS preset taint gate must retain true sink hits, got {}",
+        report.hits.len()
+    );
+    for hit in &report.hits {
+        if let erek_taint::TaintBase::Global(sym) = hit.fact.base {
+            assert!(
+                prepared.module().sym.resolve(sym).is_some(),
+                "every Global(sym) in SinkHit must resolve in PreparedModule::module() (#74)"
+            );
+        }
+    }
+    eprintln!(
+        "MODULES-ABC-OHOS-TAINT-10M funcs={} hits={} path_edges={} ifds_steps={} alias_rung={} elapsed={elapsed:?}",
+        prepared.module().functions.len(),
+        report.hits.len(),
+        report.path_edges,
+        report.ifds_steps,
+        report.alias_rung_used,
+    );
+}
+
 /// Full unbounded IFDS taint gate on `modules.abc` (`58,699` functions);
 /// validates `#97` (ArkUI `@State`/`ObservedProperty*PU` + `ClosedDispatchIndex`),
 /// `#98` (whole-module adaptive Rung-2 PTA), `#99` (Root-SCC `Zero` seeding +
@@ -391,6 +467,11 @@ fn modules_abc_ohos_taint_full_ifds_gate() {
     assert!(
         !report.pta_root_sliced,
         "modules.abc Rung-2 PTA must run whole-module rather than 2-hop root-sliced (#98)"
+    );
+    assert_eq!(
+        report.closed_dispatch_status,
+        erek_taint::driver::ClosedDispatchStatus::Converged,
+        "modules.abc sparse ClosedDispatchIndex must converge without budget fallback (#166)"
     );
     assert!(
         !report.ifds_capped,
@@ -487,6 +568,20 @@ fn wild_haps_public_ohos_taint_scale_gate() {
                 "public scale gate IFDS must finish uncapped on {rel}#{}",
                 m.entry_name
             );
+            assert!(
+                !report.closed_dispatch_status.is_fallback(),
+                "public scale gate ClosedDispatchIndex must not hit budget or round-limit fallback on {rel}#{}: {:?}",
+                m.entry_name,
+                report.closed_dispatch_status,
+            );
+            if report.alias_rung_used == 2 && !report.pta_root_sliced {
+                assert_eq!(
+                    report.closed_dispatch_status,
+                    erek_taint::driver::ClosedDispatchStatus::Converged,
+                    "whole-module Rung-2 ClosedDispatchIndex must report Converged on {rel}#{}",
+                    m.entry_name,
+                );
+            }
             total_funcs += prepared.module().functions.len();
             total_steps += report.ifds_steps;
         }

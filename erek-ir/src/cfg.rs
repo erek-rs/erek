@@ -333,7 +333,7 @@ pub fn compute_rpo(module: &Module, func_id: FuncId) -> Vec<BlockId> {
 /// `O(1)` stamp table).
 #[derive(Clone, Debug)]
 pub struct ExceptionHandlerMap {
-    block_to_idx: HashMap<BlockId, usize>,
+    block_to_idx: crate::collections::DetHashMap<BlockId, usize>,
     offsets: Vec<u32>,
     targets: Vec<BlockId>,
     may_throw: Vec<bool>,
@@ -346,7 +346,7 @@ impl ExceptionHandlerMap {
     pub fn build(module: &Module, func_id: FuncId) -> Option<Self> {
         let func = module.func(func_id)?;
         let n = func.blocks.len();
-        let mut block_to_idx = HashMap::with_capacity(n);
+        let mut block_to_idx = crate::collections::det_hash_map_with_capacity(n);
         let mut may_throw = Vec::with_capacity(n);
         for (idx, &bb) in func.blocks.iter().enumerate() {
             block_to_idx.entry(bb).or_insert(idx);
@@ -1158,11 +1158,61 @@ impl SplitValueDom {
         block_to_idx: &HashMap<BlockId, usize>,
         exc_map: &ExceptionHandlerMap,
     ) -> Self {
+        Self::compute_with_index(
+            module,
+            func_blocks,
+            |bb| block_to_idx.get(&bb).copied(),
+            Some(exc_map),
+        )
+    }
+
+    pub(crate) fn compute_with_index<F>(
+        module: &Module,
+        func_blocks: &[BlockId],
+        block_idx_of: F,
+        exc_map: Option<&ExceptionHandlerMap>,
+    ) -> Self
+    where
+        F: Fn(BlockId) -> Option<usize>,
+    {
         let n = func_blocks.len();
+        let push_normal_succs = |bb: BlockId, out: &mut Vec<u32>| {
+            if let Some(block) = module.block(bb)
+                && let Some(&last_id) = block.insts.last()
+                && let Some(inst) = module.inst(last_id)
+            {
+                for &t in &normal_succs(&inst.op) {
+                    if let Some(ti) = block_idx_of(t) {
+                        out.push(ti as u32);
+                    }
+                }
+            }
+        };
+
+        let Some(exc_map) = exc_map else {
+            let norm_pt: Vec<usize> = (0..n).collect();
+            let first_throw_pos = vec![usize::MAX; n];
+            let mut offsets = Vec::with_capacity(n + 1);
+            let mut targets = Vec::with_capacity(n * 2);
+            offsets.push(0);
+            for &bb in func_blocks {
+                push_normal_succs(bb, &mut targets);
+                offsets.push(targets.len() as u32);
+            }
+            let dom = IndexedDom::compute_csr(n, &offsets, &targets);
+            return Self {
+                norm_pt,
+                split_blocks: Vec::new(),
+                first_throw_pos,
+                dom,
+            };
+        };
+
         // Pre-index actual `EdgeKind::Exceptional` edges in `O(B + ∑|preds|)` so
         // pruned non-throwing protected blocks do not wire phantom `entry_pt -> h`
         // edges while preserving `O(1)` lookup per covering handler (`#100`).
-        let mut exc_edges: HashSet<(BlockId, BlockId)> = HashSet::new();
+        let mut exc_edges: crate::collections::DetHashSet<(BlockId, BlockId)> =
+            crate::collections::DetHashSet::default();
         for &h_bb in func_blocks {
             if let Some(hb) = module.block(h_bb) {
                 for edge in &hb.preds {
@@ -1183,7 +1233,7 @@ impl SplitValueDom {
             let start = exc_targets.len();
             for &h in exc_map.handlers_of_index(i) {
                 if exc_edges.contains(&(bb, h))
-                    && let Some(&hi) = block_to_idx.get(&h)
+                    && let Some(hi) = block_idx_of(h)
                 {
                     exc_targets.push(hi as u32);
                 }
@@ -1203,22 +1253,12 @@ impl SplitValueDom {
         let mut targets = Vec::with_capacity(total_nodes * 2);
         offsets.push(0);
 
-        let push_normal_succs = |bb: BlockId, out: &mut Vec<u32>| {
-            if let Some(block) = module.block(bb)
-                && let Some(&last_id) = block.insts.last()
-                && let Some(inst) = module.inst(last_id)
-            {
-                for &t in &normal_succs(&inst.op) {
-                    if let Some(&ti) = block_to_idx.get(&t) {
-                        out.push(ti as u32);
-                    }
-                }
-            }
-        };
-
         // Nodes `0..n`: `entry_pt(i)`.
         for (i, &bb) in func_blocks.iter().enumerate() {
-            if let Some(block) = module.block(bb) {
+            let npt = norm_pt[i];
+            if npt != i
+                && let Some(block) = module.block(bb)
+            {
                 for (pos, &inst_id) in block.insts.iter().enumerate() {
                     if let Some(inst) = module.inst(inst_id)
                         && !inst.op.is_phi()
@@ -1229,7 +1269,6 @@ impl SplitValueDom {
                     }
                 }
             }
-            let npt = norm_pt[i];
             if npt != i {
                 targets.push(npt as u32);
                 let es = exc_offsets[i] as usize;

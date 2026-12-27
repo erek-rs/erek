@@ -6,8 +6,10 @@ use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 use erek_ir::cfg::ExceptionHandlerMap;
+use erek_ir::collections::det_hash;
 pub(super) use erek_ir::collections::{DetHashMap, DetHashSet};
 use erek_ir::{BlockId, FuncId, InstId, Module, Op};
+use hashbrown::HashTable;
 
 use crate::dataflow::pta::{DeltaScratch, HybridBitSet, WordAcc};
 use crate::execution::{CancelToken, ExecutionError, check_cancel};
@@ -459,7 +461,7 @@ pub(super) struct TabulationState<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle
     config: IfdsConfig,
     graph: Supergraph<'m, 'b>,
     facts: Vec<P::Fact>,
-    fact_ids: DetHashMap<P::Fact, u32>,
+    fact_table: HashTable<u32>,
     zero_id: u32,
     /// Per-function local `AnchorId` bijection (`AnchorId(0)` is always `zero_id`; `#99`).
     anchors: FuncAnchorTable,
@@ -546,7 +548,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         config: IfdsConfig,
         graph: Supergraph<'m, 'b>,
         facts: Vec<P::Fact>,
-        fact_ids: DetHashMap<P::Fact, u32>,
+        fact_table: HashTable<u32>,
         zero_id: u32,
     ) -> Self {
         let num_funcs = module.functions.len();
@@ -559,7 +561,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             config,
             graph,
             facts,
-            fact_ids,
+            fact_table,
             zero_id,
             anchors: FuncAnchorTable::new(num_funcs, zero_id),
             fg: FactoredGraph::new(),
@@ -688,7 +690,12 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
     }
 
     fn try_intern_fact(&mut self, fact: P::Fact) -> Result<u32, ExecutionError> {
-        if let Some(&id) = self.fact_ids.get(&fact) {
+        let hash = det_hash(&fact);
+        let facts_ref = &self.facts;
+        if let Some(&id) = self
+            .fact_table
+            .find(hash, |&idx| facts_ref[idx as usize] == fact)
+        {
             return Ok(id);
         }
         let id = u32::try_from(self.facts.len())
@@ -701,8 +708,10 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                     self.facts.len()
                 ),
             })?;
-        self.fact_ids.insert(fact.clone(), id);
         self.facts.push(fact);
+        let facts_ref = &self.facts;
+        self.fact_table
+            .insert_unique(hash, id, |&idx| det_hash(&facts_ref[idx as usize]));
         if self.global_lane.is_enabled() && id != self.zero_id {
             let is_glob = self
                 .problem
@@ -1152,6 +1161,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         let SettledFactoredGraph {
             node_facts,
             node_anchors,
+            anchor_slab,
             mut total_path_edges,
         } = self.fg.try_into_settled(cancel)?;
         let mut node_funcs = Vec::with_capacity(node_facts.len());
@@ -1173,11 +1183,12 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         check_cancel(cancel)?;
         Ok(IfdsResult {
             facts: self.facts,
-            fact_ids: self.fact_ids,
+            fact_table: self.fact_table,
             anchors: self.anchors,
             node_funcs,
             node_facts,
             node_anchors,
+            anchor_slab,
             total_path_edges,
             sparse_bypassed_calls,
             global_origins: settled_global.origins,
@@ -1598,12 +1609,15 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         d_exit: u32,
     ) {
         let id_anchors = self.fg.anchors_of(id_cv);
-        if id_anchors.is_empty()
-            || id_anchors.is_subset_of(self.summaries.exit_settled_anchors(caller_ev))
+        let slab = self.fg.anchor_slab();
+        if id_anchors.is_empty(slab)
+            || id_anchors.is_subset_of_hybrid(slab, self.summaries.exit_settled_anchors(caller_ev))
         {
             return;
         }
-        let newly_added_zero = self.summaries.propagate_exit_anchors(caller_ev, id_anchors);
+        let newly_added_zero = self
+            .summaries
+            .propagate_exit_compact_anchors(caller_ev, id_anchors, slab);
         if newly_added_zero
             && self.config.follow_returns_past_seeds
             && let Some(cf) = caller_func
@@ -1691,9 +1705,11 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             true,
             d_unc,
         )? {
-            let newly_added_zero = self
-                .summaries
-                .propagate_exit_anchors(caller_ev, self.fg.anchors_of(src_vid));
+            let newly_added_zero = self.summaries.propagate_exit_compact_anchors(
+                caller_ev,
+                self.fg.anchors_of(src_vid),
+                self.fg.anchor_slab(),
+            );
             if newly_added_zero
                 && self.config.follow_returns_past_seeds
                 && self
@@ -2105,7 +2121,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                             d_exit,
                         );
                     }
-                    if !self.fg.anchors_of(id_cv).is_empty() {
+                    if !self.fg.anchors_of(id_cv).is_empty(self.fg.anchor_slab()) {
                         let end = start as usize + usize::from(len);
                         for idx in (start as usize)..end {
                             let raw_uv = self.uncaught_only_arena[idx];
@@ -2150,15 +2166,17 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         // `site.all_caller_anchors`, skip in `O(words)` without iterating `d3`!
         let saturated = {
             let all_ca = &self.summaries.site(sid).all_caller_anchors;
+            let slab = self.fg.anchor_slab();
             let entry = &self.return_arena[r_idx as usize];
             entry
                 .ret_vids
                 .iter()
-                .all(|&rv| all_ca.is_subset_of(self.fg.anchors_of(VId(rv))))
-                && entry
-                    .unc_vids
-                    .iter()
-                    .all(|&uv| all_ca.is_subset_of(self.fg.unc_anchors_of(UncVId(uv))))
+                .all(|&rv| self.fg.anchors_of(VId(rv)).superset_of_hybrid(slab, all_ca))
+                && entry.unc_vids.iter().all(|&uv| {
+                    self.fg
+                        .unc_anchors_of(UncVId(uv))
+                        .superset_of_hybrid(slab, all_ca)
+                })
         };
         if saturated {
             return Ok(true);
@@ -2201,13 +2219,14 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                 self.summaries.exit_settled_anchors(ev)
             };
             let fg_ref = &self.fg;
+            let slab = fg_ref.anchor_slab();
             let acc = &mut self.scratch_ca_acc;
             let mut add_cv = |cv: VId| -> bool {
                 let cv_anchors = fg_ref.anchors_of(cv);
-                if cv_anchors.is_empty() {
+                if cv_anchors.is_empty(slab) {
                     return false;
                 }
-                if all_ca_ref.is_subset_of(cv_anchors) {
+                if cv_anchors.superset_of_hybrid(slab, all_ca_ref) {
                     reached_all_ca = true;
                     return true;
                 }
@@ -2218,12 +2237,12 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
                         Some(prev) => {
                             multi_used = true;
                             acc.clear();
-                            acc.or_bitset(fg_ref.anchors_of(prev));
-                            acc.or_bitset(cv_anchors);
+                            fg_ref.anchors_of(prev).or_into_word_acc(slab, acc);
+                            cv_anchors.or_into_word_acc(slab, acc);
                         }
                     }
                 } else {
-                    acc.or_bitset(cv_anchors);
+                    cv_anchors.or_into_word_acc(slab, acc);
                 }
                 false
             };

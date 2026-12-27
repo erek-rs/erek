@@ -279,9 +279,10 @@ fn hits_sort_strictly_by_fact_and_sink_at_same_call_and_position() {
     }
 }
 
-/// `#71` & `#74`: HostAbility module WITHOUT `"context"` pre-interned in `module.sym`:
-/// `PreparedModule::owned` synthesizes the harness in-place, drops hash indexes,
-/// resolves `"context"` without `<sym N>`, and matches `run_taint(&orig, &cfg)`.
+/// `#71`, `#74` & `#166`: HostAbility module WITHOUT `"context"` pre-interned in `module.sym`:
+/// `PreparedModule::owned` synthesizes the harness in-place, retains the `module.sym`
+/// reverse index while dropping `module.consts`'s deduplication index, resolves
+/// `"context"` without `<sym N>`, and matches `run_taint(&orig, &cfg)`.
 #[test]
 fn prepared_module_owned_and_borrowed_preserve_harness_context_sym_and_parity() {
     let mut m = Module::new();
@@ -367,7 +368,7 @@ fn prepared_module_owned_and_borrowed_preserve_harness_context_sym_and_parity() 
 
     let owned_prep = PreparedModule::owned(m.clone(), &cfg);
     assert!(owned_prep.harness().and_then(|h| h.func).is_some());
-    assert!(!owned_prep.module().sym.has_index());
+    assert!(owned_prep.module().sym.has_index());
     assert!(!owned_prep.module().consts.has_index());
     let owned_rep = run_taint_prepared(&owned_prep, &cfg);
 
@@ -4423,5 +4424,546 @@ fn path_replay_anchor_and_fact_enumerators_short_circuit_underlying_csr_on_cance
             Some(&pre_cancelled)
         ),
         Err(ExecutionError::Cancelled)
+    );
+}
+
+#[derive(Debug)]
+struct CountingReactivePlatformModel {
+    needs_prepare: bool,
+    prepare_calls: std::sync::atomic::AtomicUsize,
+    build_reactive_calls: std::sync::atomic::AtomicUsize,
+    build_reactive_with_lex_env_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingReactivePlatformModel {
+    fn new(needs_prepare: bool) -> Arc<Self> {
+        Arc::new(Self {
+            needs_prepare,
+            prepare_calls: std::sync::atomic::AtomicUsize::new(0),
+            build_reactive_calls: std::sync::atomic::AtomicUsize::new(0),
+            build_reactive_with_lex_env_calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn prepare_count(&self) -> usize {
+        self.prepare_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn build_reactive_count(&self) -> usize {
+        self.build_reactive_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn build_reactive_with_lex_env_count(&self) -> usize {
+        self.build_reactive_with_lex_env_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl AnalysisPlatform for CountingReactivePlatformModel {
+    fn needs_prepare_module(&self, _module: &Module) -> bool {
+        self.needs_prepare
+    }
+
+    fn prepare_module(&self, _module: &mut Module) {
+        self.prepare_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn build_reactive_model(&self, module: &Module, links: &ModuleLinkTable) -> ReactiveModelIndex {
+        self.build_reactive_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let lex_env = StaticLexEnvIndex::build(module, links);
+        ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(module, links, &lex_env)
+    }
+}
+
+impl TaintPlatformModel for CountingReactivePlatformModel {
+    fn build_reactive_model_with_lex_env(
+        &self,
+        module: &Module,
+        links: &ModuleLinkTable,
+        lex_env: &StaticLexEnvIndex,
+    ) -> ReactiveModelIndex {
+        self.build_reactive_with_lex_env_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(module, links, lex_env)
+    }
+}
+
+/// `#166`: Every `PreparedModule::owned` and `PreparedModule::borrowed` preparation path
+/// (`needs_prepare_module` `true`/`false`, `lifecycle_harness` `true`/`false`, and
+/// `plan.needs_harness()` `true`/`false`) reuses the prebuilt `StaticLexEnvIndex` via
+/// `TaintPlatformModel::build_reactive_model_with_lex_env` (`1` call, `0` calls to
+/// `build_reactive_model`) and retains `module.sym`'s reverse index on owned modules
+/// while dropping `module.consts`'s deduplication index.
+#[test]
+fn prepared_module_reuses_lex_env_for_reactive_model_and_retains_sym_index() {
+    let build_test_module = |record_count: usize| -> Module {
+        let mut m = Module::new();
+        for i in 0..record_count {
+            let desc = m.sym.intern(&format!("Lrec_{i};"));
+            let name = m.sym.intern(&format!("rec_{i}"));
+            let cid = ClassId::new(m.classes.len() as u32);
+            m.classes.push(ClassData::new(desc, name));
+            let (_fid, bid, _) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+            let c_num = m.consts.push(Const::Int32(i as u32));
+            let _ = emit_val(&mut m, bid, Op::LoadConst(c_num));
+            emit_void(&mut m, bid, Op::Return { value: None });
+        }
+        assert!(m.sym.has_index());
+        assert!(m.consts.has_index());
+        m
+    };
+
+    let single_mod = build_test_module(1);
+    let multi_mod = build_test_module(2);
+
+    // 1. `PreparedModule::owned` (both with `lifecycle_harness = true` and `false`).
+    for (base_mod, lifecycle_harness, expect_synth_harness) in
+        [(&multi_mod, true, true), (&single_mod, false, false)]
+    {
+        let model = CountingReactivePlatformModel::new(false);
+        let cfg = TaintConfig {
+            lifecycle_harness,
+            platform_model: Some(Arc::clone(&model) as Arc<dyn TaintPlatformModel>),
+            ..TaintConfig::default()
+        };
+        let prep = PreparedModule::owned(base_mod.clone(), &cfg);
+        assert_eq!(model.prepare_count(), 1);
+        assert_eq!(model.build_reactive_with_lex_env_count(), 1);
+        assert_eq!(model.build_reactive_count(), 0);
+        assert_eq!(
+            prep.harness().and_then(|h| h.func).is_some(),
+            expect_synth_harness
+        );
+        assert!(prep.module().sym.has_index());
+        assert_eq!(
+            prep.module().sym.get("func_main_0"),
+            base_mod.sym.get("func_main_0")
+        );
+        assert!(!prep.module().consts.has_index());
+
+        let _ = run_taint_prepared(&prep, &cfg);
+        assert_eq!(model.build_reactive_with_lex_env_count(), 1);
+        assert_eq!(model.build_reactive_count(), 0);
+    }
+
+    // 2. `PreparedModule::borrowed` with `needs_prepare_module == true`
+    //    (delegates to owned preparation path).
+    for lifecycle_harness in [false, true] {
+        let model = CountingReactivePlatformModel::new(true);
+        let cfg = TaintConfig {
+            lifecycle_harness,
+            platform_model: Some(Arc::clone(&model) as Arc<dyn TaintPlatformModel>),
+            ..TaintConfig::default()
+        };
+        let prep = PreparedModule::borrowed(&single_mod, &cfg);
+        assert!(!prep.is_borrowed());
+        assert_eq!(model.prepare_count(), 1);
+        assert_eq!(model.build_reactive_with_lex_env_count(), 1);
+        assert_eq!(model.build_reactive_count(), 0);
+        assert!(prep.module().sym.has_index());
+        assert!(!prep.module().consts.has_index());
+    }
+
+    // 3. `PreparedModule::borrowed` with `needs_prepare_module == false`,
+    //    `lifecycle_harness == true`, and `plan.needs_harness() == true` (multi-record clone branch).
+    {
+        let model = CountingReactivePlatformModel::new(false);
+        let cfg = TaintConfig {
+            lifecycle_harness: true,
+            platform_model: Some(Arc::clone(&model) as Arc<dyn TaintPlatformModel>),
+            ..TaintConfig::default()
+        };
+        let prep = PreparedModule::borrowed(&multi_mod, &cfg);
+        assert!(!prep.is_borrowed());
+        assert!(prep.harness().and_then(|h| h.func).is_some());
+        assert_eq!(model.prepare_count(), 0);
+        assert_eq!(model.build_reactive_with_lex_env_count(), 1);
+        assert_eq!(model.build_reactive_count(), 0);
+        assert!(prep.module().sym.has_index());
+        assert!(
+            prep.module()
+                .sym
+                .get(DEFAULT_LIFECYCLE_HARNESS_FUNC)
+                .is_some()
+        );
+        assert!(!prep.module().consts.has_index());
+
+        let _ = run_taint_prepared(&prep, &cfg);
+        assert_eq!(model.build_reactive_with_lex_env_count(), 1);
+        assert_eq!(model.build_reactive_count(), 0);
+    }
+
+    // 4. `PreparedModule::borrowed` with `needs_prepare_module == false`,
+    //    `lifecycle_harness == true`, and `!plan.needs_harness()` (zero-clone noop-harness branch).
+    {
+        let model = CountingReactivePlatformModel::new(false);
+        let cfg = TaintConfig {
+            lifecycle_harness: true,
+            platform_model: Some(Arc::clone(&model) as Arc<dyn TaintPlatformModel>),
+            ..TaintConfig::default()
+        };
+        let prep = PreparedModule::borrowed(&single_mod, &cfg);
+        assert!(prep.is_borrowed());
+        assert!(prep.harness().is_some_and(|h| h.func.is_none()));
+        assert_eq!(model.prepare_count(), 0);
+        assert_eq!(model.build_reactive_with_lex_env_count(), 1);
+        assert_eq!(model.build_reactive_count(), 0);
+    }
+
+    // 5. `PreparedModule::borrowed` with `needs_prepare_module == false`
+    //    and `lifecycle_harness == false` (zero-clone unaugmented branch).
+    for base_mod in [&single_mod, &multi_mod] {
+        let model = CountingReactivePlatformModel::new(false);
+        let cfg = TaintConfig {
+            lifecycle_harness: false,
+            platform_model: Some(Arc::clone(&model) as Arc<dyn TaintPlatformModel>),
+            ..TaintConfig::default()
+        };
+        let prep = PreparedModule::borrowed(base_mod, &cfg);
+        assert!(prep.is_borrowed());
+        assert!(prep.harness().is_none());
+        assert_eq!(model.prepare_count(), 0);
+        assert_eq!(model.build_reactive_with_lex_env_count(), 1);
+        assert_eq!(model.build_reactive_count(), 0);
+    }
+}
+
+/// `#166`: Verify `TaintReport::closed_dispatch_status` across Rungs `0`, `1`, and `2`,
+/// skipping `ClosedDispatchIndex` construction at Rungs `0`/`1` when no incomplete
+/// internal call exists (`ClosedDispatchStatus::NotBuilt`), building it cancellably
+/// (`ClosedDispatchStatus::Converged`) when an incomplete internal dynamic call exists,
+/// and propagating `Err(ExecutionError::Cancelled)` from `try_run_taint` when cancelled
+/// at the closed-dispatch construction stage.
+#[test]
+fn closed_dispatch_status_and_cancellable_eager_build_on_rung0_rung1_and_rung2() {
+    use crate::platform::ReactiveTaintViewCtx;
+    use crate::reactive::ReactiveTaintIndex;
+
+    let build_module = |with_incomplete_internal_call: bool| -> Module {
+        let mut m = Module::new();
+        let desc = m.sym.intern("L_GLOBAL;");
+        let name = m.sym.intern("_GLOBAL");
+        let cid = ClassId::new(0);
+        m.classes.push(ClassData::new(desc, name));
+        let s_src = m.sym.intern("HOST_SRC");
+        let s_sink = m.sym.intern("sink");
+        let s_cond = m.sym.intern("HOST_COND");
+        let s_ext = m.sym.intern("HOST_MAYBE_CALLEE");
+
+        // Internal helper `forward(func, new_target, this, x) -> x`.
+        let (helper_fn, b_helper, p_helper) =
+            add_fn(&mut m, cid, "forward", FunctionKind::Function, 4);
+        emit_void(
+            &mut m,
+            b_helper,
+            Op::Return {
+                value: Some(p_helper[3]),
+            },
+        );
+
+        let (main_fn, b_entry, _) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+        let taint_v = emit_val(
+            &mut m,
+            b_entry,
+            Op::TryGetGlobal {
+                name: s_src,
+                default: None,
+            },
+        );
+
+        if with_incomplete_internal_call {
+            let alloc_block = |m: &mut Module, fid: FuncId| -> BlockId {
+                let bid = BlockId::new(m.blocks.len() as u32);
+                m.blocks.push(Block::default());
+                m.functions[fid.index()].blocks.push(bid);
+                bid
+            };
+            let link_norm = |m: &mut Module, from: BlockId, to: BlockId| {
+                m.blocks[to.index()].preds.push(erek_ir::Edge {
+                    from,
+                    kind: erek_ir::EdgeKind::Normal,
+                });
+            };
+
+            let b_left = alloc_block(&mut m, main_fn);
+            let b_right = alloc_block(&mut m, main_fn);
+            let b_join = alloc_block(&mut m, main_fn);
+
+            let cond_v = emit_val(
+                &mut m,
+                b_entry,
+                Op::TryGetGlobal {
+                    name: s_cond,
+                    default: None,
+                },
+            );
+            emit_void(
+                &mut m,
+                b_entry,
+                Op::CondBranch {
+                    cond: cond_v,
+                    true_dest: b_left,
+                    false_dest: b_right,
+                },
+            );
+            link_norm(&mut m, b_entry, b_left);
+            link_norm(&mut m, b_entry, b_right);
+
+            let v_known = emit_val(
+                &mut m,
+                b_left,
+                Op::DefineFunc {
+                    body: helper_fn,
+                    env: erek_ir::EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 1,
+                },
+            );
+            emit_void(&mut m, b_left, Op::Branch { dest: b_join });
+            link_norm(&mut m, b_left, b_join);
+
+            let v_unknown = emit_val(
+                &mut m,
+                b_right,
+                Op::TryGetGlobal {
+                    name: s_ext,
+                    default: None,
+                },
+            );
+            emit_void(&mut m, b_right, Op::Branch { dest: b_join });
+            link_norm(&mut m, b_right, b_join);
+
+            // `Phi(DefineFunc(helper_fn), TryGetGlobal("HOST_MAYBE_CALLEE"))` produces
+            // `CallTargets::Resolved([helper_fn])` with `resolution_complete == false`
+            // at both Rung 0 and Rung 1.
+            let v_callee = emit_val(
+                &mut m,
+                b_join,
+                Op::Phi {
+                    entries: vec![
+                        erek_ir::PhiInput::normal(b_left, v_known),
+                        erek_ir::PhiInput::normal(b_right, v_unknown),
+                    ],
+                },
+            );
+            let forwarded = emit_val(
+                &mut m,
+                b_join,
+                Op::Call {
+                    callee: v_callee,
+                    this: None,
+                    args: vec![taint_v],
+                    kind: CallKind::Dynamic,
+                },
+            );
+            let sink_fn = emit_val(
+                &mut m,
+                b_join,
+                Op::TryGetGlobal {
+                    name: s_sink,
+                    default: None,
+                },
+            );
+            let _ = emit_val(
+                &mut m,
+                b_join,
+                Op::Call {
+                    callee: sink_fn,
+                    this: None,
+                    args: vec![forwarded],
+                    kind: CallKind::Direct,
+                },
+            );
+            emit_void(&mut m, b_join, Op::Return { value: None });
+        } else {
+            let v_known = emit_val(
+                &mut m,
+                b_entry,
+                Op::DefineFunc {
+                    body: helper_fn,
+                    env: erek_ir::EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 1,
+                },
+            );
+            let forwarded = emit_val(
+                &mut m,
+                b_entry,
+                Op::Call {
+                    callee: v_known,
+                    this: None,
+                    args: vec![taint_v],
+                    kind: CallKind::Direct,
+                },
+            );
+            let sink_fn = emit_val(
+                &mut m,
+                b_entry,
+                Op::TryGetGlobal {
+                    name: s_sink,
+                    default: None,
+                },
+            );
+            let _ = emit_val(
+                &mut m,
+                b_entry,
+                Op::Call {
+                    callee: sink_fn,
+                    this: None,
+                    args: vec![forwarded],
+                    kind: CallKind::Direct,
+                },
+            );
+            emit_void(&mut m, b_entry, Op::Return { value: None });
+        }
+        m
+    };
+
+    let m_complete = build_module(false);
+    let m_incomplete = build_module(true);
+
+    let mk_cfg = |alias_rung: u8| TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "HOST_SRC".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "sink".to_owned(),
+        }],
+        alias_rung,
+        lifecycle_harness: false,
+        ..TaintConfig::default()
+    };
+
+    // 1. Rung 2 always exposes `ClosedDispatchStatus::Converged` from whole-module PTA.
+    for m in [&m_complete, &m_incomplete] {
+        let out = try_run_taint(m, &mk_cfg(2)).expect("uncancelled Rung-2 run");
+        assert_eq!(out.completion, Completion::Complete);
+        assert_eq!(out.value.alias_rung_used, 2);
+        assert_eq!(
+            out.value.closed_dispatch_status,
+            ClosedDispatchStatus::Converged
+        );
+        assert_eq!(out.value.hits.len(), 1);
+    }
+
+    // 2. Without incomplete internal dynamic calls, Rung 0 and Rung 1 skip building
+    //    `ClosedDispatchIndex` (`ClosedDispatchStatus::NotBuilt`).
+    for rung in [0u8, 1] {
+        let out = try_run_taint(&m_complete, &mk_cfg(rung)).expect("uncancelled complete-call run");
+        assert_eq!(out.completion, Completion::Complete);
+        assert_eq!(out.value.alias_rung_used, rung);
+        assert_eq!(
+            out.value.closed_dispatch_status,
+            ClosedDispatchStatus::NotBuilt
+        );
+        assert_eq!(out.value.hits.len(), 1);
+    }
+
+    // 3. With an incomplete internal dynamic call, Rung 0 and Rung 1 eagerly build
+    //    `ClosedDispatchIndex` (`ClosedDispatchStatus::Converged`), and cancelling at
+    //    the closed-dispatch construction stage aborts `try_run_taint` with `Cancelled`.
+    #[derive(Debug)]
+    struct ClosedDispatchPhaseCancelModel {
+        token: CancelToken,
+    }
+    impl AnalysisPlatform for ClosedDispatchPhaseCancelModel {}
+    impl TaintPlatformModel for ClosedDispatchPhaseCancelModel {
+        fn populate_reactive_view_edges(
+            &self,
+            _ctx: &ReactiveTaintViewCtx<'_, '_>,
+            _index: &mut ReactiveTaintIndex,
+            _gap_edges: &mut std::collections::BTreeMap<InstId, Vec<FuncId>>,
+        ) {
+            // Fires immediately prior to `TaintProblem::try_ensure_closed_dispatch(cancel)`
+            // so `ClosedDispatchIndex::try_build_with_reactive` aborts on `self.token`.
+            self.token.cancel();
+        }
+    }
+
+    for rung in [0u8, 1] {
+        let out =
+            try_run_taint(&m_incomplete, &mk_cfg(rung)).expect("uncancelled incomplete-call run");
+        assert_eq!(out.completion, Completion::Complete);
+        assert_eq!(out.value.alias_rung_used, rung);
+        assert_eq!(
+            out.value.closed_dispatch_status,
+            ClosedDispatchStatus::Converged
+        );
+        assert_eq!(out.value.hits.len(), 1);
+
+        let token = CancelToken::new();
+        let mut cancel_cfg = mk_cfg(rung);
+        cancel_cfg.platform_model = Some(Arc::new(ClosedDispatchPhaseCancelModel {
+            token: token.clone(),
+        }));
+        cancel_cfg.cancel = Some(token);
+        assert_eq!(
+            try_run_taint(&m_incomplete, &cancel_cfg).unwrap_err(),
+            ExecutionError::Cancelled
+        );
+    }
+
+    // 4. Direct `TaintProblem::try_ensure_closed_dispatch` cancellation check on Rung 0 / Rung 1.
+    let prepared = PreparedModule::borrowed(&m_incomplete, &mk_cfg(0));
+    let prop_stores = build_driver_prop_stores(
+        prepared.module(),
+        prepared.links(),
+        prepared.static_lex_env(),
+    );
+    let base_cg = CallGraph::build_with_reactive(
+        prepared.module(),
+        prepared.links(),
+        prepared.reactive_model(),
+    );
+    let cfg_r0 = mk_cfg(0);
+    let registry = build_driver_registry(&cfg_r0);
+    let oracle = Box::new(Oracle::Rung0(Rung0AliasOracle::with_links_and_graph(
+        prepared.module(),
+        prepared.links(),
+        &base_cg,
+        None,
+    )));
+    let problem = TaintProblem::try_new_boxed_with_indexed_reactive_and_lex_env(
+        prepared.module(),
+        Cow::Borrowed(prepared.links()),
+        prop_stores,
+        &base_cg,
+        oracle,
+        &registry,
+        &cfg_r0,
+        None,
+        Some(Arc::clone(prepared.reactive_model())),
+        Some(Arc::clone(prepared.static_lex_env())),
+        None,
+    )
+    .expect("uncancelled problem");
+    assert_eq!(
+        problem.closed_dispatch_status(),
+        ClosedDispatchStatus::Converged
+    );
+    problem.clear_closed_dispatch_for_test();
+    assert_eq!(
+        problem.closed_dispatch_status(),
+        ClosedDispatchStatus::NotBuilt
+    );
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    assert_eq!(
+        problem.try_ensure_closed_dispatch(Some(&cancelled)),
+        Err(ExecutionError::Cancelled)
+    );
+    assert_eq!(
+        problem.closed_dispatch_status(),
+        ClosedDispatchStatus::NotBuilt
+    );
+    problem
+        .try_ensure_closed_dispatch(None)
+        .expect("uncancelled rebuild");
+    assert_eq!(
+        problem.closed_dispatch_status(),
+        ClosedDispatchStatus::Converged
     );
 }

@@ -364,10 +364,41 @@ fn check_clean_dynamic_import(
 }
 
 impl NsImportIndex {
-    pub(super) fn build(module: &Module, links: &ModuleLinkTable) -> Self {
+    pub(super) fn build(
+        module: &Module,
+        uses: &erek_ir::usedef::ModuleUses,
+        links: &ModuleLinkTable,
+    ) -> Self {
         let mut ns_val_to_cids: HashMap<ValueId, Vec<ClassId>> = HashMap::new();
         let mut poisoned_mod_classes: HashSet<ClassId> = HashSet::new();
         let mut untracked_dyn_import_slots: HashSet<ModuleSlotRef> = HashSet::new();
+        let mut tracked_ns_vals: Vec<ValueId> = Vec::new();
+        let mut tracked_seen = erek_ir::collections::BitSet::new(module.values.len());
+        let mut worklist: erek_ir::collections::Worklist<InstId> =
+            erek_ir::collections::Worklist::with_domain(module.insts.len());
+
+        fn record_ns_cids(
+            v: ValueId,
+            cids: &[ClassId],
+            ns_map: &mut HashMap<ValueId, Vec<ClassId>>,
+            tracked_ns_vals: &mut Vec<ValueId>,
+            tracked_seen: &mut erek_ir::collections::BitSet,
+            worklist: &mut erek_ir::collections::Worklist<InstId>,
+            uses: &erek_ir::usedef::ModuleUses,
+        ) {
+            if cids.is_empty() {
+                return;
+            }
+            let added = push_unique_cids(ns_map.entry(v).or_default(), cids);
+            if tracked_seen.set(v.index()) {
+                tracked_ns_vals.push(v);
+            }
+            if added {
+                for &ui in uses.all_user_insts(v) {
+                    worklist.push(ui);
+                }
+            }
+        }
 
         if !links.has_unknown_dynamic_import() {
             for (fi, fd) in module.functions.iter().enumerate() {
@@ -418,7 +449,15 @@ impl NsImportIndex {
                     ) {
                         Some(seeds) => {
                             for (v, cids) in seeds {
-                                push_unique_cids(ns_val_to_cids.entry(v).or_default(), &cids);
+                                record_ns_cids(
+                                    v,
+                                    &cids,
+                                    &mut ns_val_to_cids,
+                                    &mut tracked_ns_vals,
+                                    &mut tracked_seen,
+                                    &mut worklist,
+                                    uses,
+                                );
                             }
                         }
                         None => {
@@ -432,9 +471,9 @@ impl NsImportIndex {
             }
         }
 
-        // Seed static `GetModuleNamespace` and `export * as ns` `LoadModuleVar` values
-        // and collect namespace-forwarding candidate instructions.
-        let mut ns_flow_insts: Vec<InstId> = Vec::new();
+        // Seed static `GetModuleNamespace` and `export * as ns` `LoadModuleVar` values,
+        // then propagate to exact fixed point across arbitrarily deep `Mov` / `Phi` /
+        // sub-namespace `LoadProp` chains via `ModuleUses` (`#166`).
         for fd in &module.functions {
             if fd.is_external || fd.blocks.is_empty() {
                 continue;
@@ -452,25 +491,31 @@ impl NsImportIndex {
                     match &inst.op {
                         Op::GetModuleNamespace { index } => {
                             if let Some(tcid) = links.namespace_target(f_cid, *index) {
-                                push_unique_cids(ns_val_to_cids.entry(r).or_default(), &[tcid]);
+                                record_ns_cids(
+                                    r,
+                                    &[tcid],
+                                    &mut ns_val_to_cids,
+                                    &mut tracked_ns_vals,
+                                    &mut tracked_seen,
+                                    &mut worklist,
+                                    uses,
+                                );
                             }
                         }
                         Op::LoadModuleVar { index, kind } if !kind.is_local() => {
                             if let Some(t) = links.external_load(f_cid, *index)
                                 && !t.namespace_classes.is_empty()
                             {
-                                push_unique_cids(
-                                    ns_val_to_cids.entry(r).or_default(),
+                                record_ns_cids(
+                                    r,
                                     &t.namespace_classes,
+                                    &mut ns_val_to_cids,
+                                    &mut tracked_ns_vals,
+                                    &mut tracked_seen,
+                                    &mut worklist,
+                                    uses,
                                 );
                             }
-                        }
-                        Op::Mov { .. }
-                        | Op::ThrowUndefinedIfHole { .. }
-                        | Op::ThrowUndefinedIfHoleWithName { .. }
-                        | Op::Phi { .. }
-                        | Op::LoadProp { .. } => {
-                            ns_flow_insts.push(iid);
                         }
                         _ => {}
                     }
@@ -479,88 +524,108 @@ impl NsImportIndex {
         }
 
         if !ns_val_to_cids.is_empty() {
-            for _ in 0..8 {
-                let mut changed = false;
-                for &iid in &ns_flow_insts {
-                    let Some(inst) = module.inst(iid) else {
-                        continue;
-                    };
-                    let Some(r) = inst.result else {
-                        continue;
-                    };
-                    match &inst.op {
-                        Op::Mov { src }
-                        | Op::ThrowUndefinedIfHole { value: src, .. }
-                        | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
-                            if let Some(cids) = ns_val_to_cids.get(src).cloned() {
-                                changed |=
-                                    push_unique_cids(ns_val_to_cids.entry(r).or_default(), &cids);
-                            }
-                        }
-                        Op::Phi { entries } if !entries.is_empty() => {
-                            let mut merged = Vec::new();
-                            let mut all_valid = true;
-                            for entry in entries {
-                                if is_nullish_val(module, entry.value) {
-                                    continue;
-                                }
-                                if let Some(cids) = ns_val_to_cids.get(&entry.value) {
-                                    push_unique_cids(&mut merged, cids);
-                                } else {
-                                    all_valid = false;
-                                    break;
-                                }
-                            }
-                            if all_valid && !merged.is_empty() {
-                                changed |=
-                                    push_unique_cids(ns_val_to_cids.entry(r).or_default(), &merged);
-                            }
-                        }
-                        Op::LoadProp { object, name }
-                            if module.sym.resolve(*name) != Some("__proto__") =>
-                        {
-                            if let Some(cids) = ns_val_to_cids.get(object)
-                                && let Some(sub_cids) =
-                                    pure_subnamespace_targets(links, cids, *name)
-                            {
-                                changed |= push_unique_cids(
-                                    ns_val_to_cids.entry(r).or_default(),
-                                    &sub_cids,
-                                );
-                            }
-                        }
-                        _ => {}
-                    }
+            while let Some(iid) = worklist.pop() {
+                let Some(fid) = uses.inst_owner(iid) else {
+                    continue;
+                };
+                if module
+                    .func(fid)
+                    .is_none_or(|fd| fd.is_external || fd.blocks.is_empty())
+                {
+                    continue;
                 }
-                if !changed {
-                    break;
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                let Some(r) = inst.result else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::Mov { src }
+                    | Op::ThrowUndefinedIfHole { value: src, .. }
+                    | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                        if let Some(cids) = ns_val_to_cids.get(src).cloned() {
+                            record_ns_cids(
+                                r,
+                                &cids,
+                                &mut ns_val_to_cids,
+                                &mut tracked_ns_vals,
+                                &mut tracked_seen,
+                                &mut worklist,
+                                uses,
+                            );
+                        }
+                    }
+                    Op::Phi { entries } if !entries.is_empty() => {
+                        let mut merged = Vec::new();
+                        let mut all_valid = true;
+                        for entry in entries {
+                            if is_nullish_val(module, entry.value) {
+                                continue;
+                            }
+                            if let Some(cids) = ns_val_to_cids.get(&entry.value) {
+                                push_unique_cids(&mut merged, cids);
+                            } else {
+                                all_valid = false;
+                                break;
+                            }
+                        }
+                        if all_valid && !merged.is_empty() {
+                            record_ns_cids(
+                                r,
+                                &merged,
+                                &mut ns_val_to_cids,
+                                &mut tracked_ns_vals,
+                                &mut tracked_seen,
+                                &mut worklist,
+                                uses,
+                            );
+                        }
+                    }
+                    Op::LoadProp { object, name }
+                        if module.sym.resolve(*name) != Some("__proto__") =>
+                    {
+                        if let Some(cids) = ns_val_to_cids.get(object)
+                            && let Some(sub_cids) = pure_subnamespace_targets(links, cids, *name)
+                        {
+                            record_ns_cids(
+                                r,
+                                &sub_cids,
+                                &mut ns_val_to_cids,
+                                &mut tracked_ns_vals,
+                                &mut tracked_seen,
+                                &mut worklist,
+                                uses,
+                            );
+                        }
+                    }
+                    _ => {}
                 }
             }
 
             // Detect direct property mutations on any namespace value (`import * as ns; ns.X = ...`).
-            for fd in &module.functions {
-                for &b in &fd.blocks {
-                    let Some(bb) = module.block(b) else { continue };
-                    for &iid in &bb.insts {
-                        let Some(inst) = module.inst(iid) else {
-                            continue;
-                        };
-                        match &inst.op {
-                            Op::StoreProp { object: obj, .. }
-                            | Op::StoreOwnPropName { object: obj, .. }
-                            | Op::StorePropDyn { object: obj, .. }
-                            | Op::StoreOwnPropDyn { object: obj, .. }
-                            | Op::DeleteProp { object: obj, .. }
-                            | Op::CopyDataProps { dst: obj, .. }
-                            | Op::DefineGetterSetterByValue { obj, .. } => {
-                                if let Some(cids) = ns_val_to_cids.get(obj) {
-                                    for &c in cids {
-                                        poisoned_mod_classes.insert(c);
-                                    }
+            for &v in &tracked_ns_vals {
+                for &iid in uses.all_user_insts(v) {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::StoreProp { object: obj, .. }
+                        | Op::StoreOwnPropName { object: obj, .. }
+                        | Op::StorePropDyn { object: obj, .. }
+                        | Op::StoreOwnPropDyn { object: obj, .. }
+                        | Op::DeleteProp { object: obj, .. }
+                        | Op::CopyDataProps { dst: obj, .. }
+                        | Op::DefineGetterSetterByValue { obj, .. }
+                            if *obj == v =>
+                        {
+                            if let Some(cids) = ns_val_to_cids.get(obj) {
+                                for &c in cids {
+                                    poisoned_mod_classes.insert(c);
                                 }
                             }
-                            _ => {}
                         }
+                        _ => {}
                     }
                 }
             }

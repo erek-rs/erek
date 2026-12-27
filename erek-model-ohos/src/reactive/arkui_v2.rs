@@ -144,6 +144,9 @@ pub(crate) enum RepeatChainStep {
 pub(crate) struct ArkUiV2Scan {
     pub(crate) val_cls: HashMap<ValueId, Vec<InstId>>,
     pub(crate) proto_to_cls: HashMap<ValueId, InstId>,
+    /// Pre-indexed non-accessor prototype method attachments (`DefineMethod` /
+    /// `StoreProp` / `StoreOwnPropName` on `Cls.prototype`) grouped by `cls_site`.
+    pub(crate) proto_method_stores: HashMap<InstId, BTreeMap<Sym, Vec<FuncId>>>,
     /// 1-arg class decorator calls (`Cls2 = ObservedV2(Cls)`, `Entry(...)(Cls)`, etc.).
     pub(crate) class_decorator_1arg_calls: HashSet<InstId>,
     /// 2-arg `tslib` `__decorate([...], Cls)` calls -> `args[1]` (`Cls`).
@@ -196,7 +199,8 @@ impl ArkUiV2Scan {
         if specs.is_empty() {
             return Vec::new();
         }
-        let method_map = collect_class_instance_methods(module, cls_site, &self.proto_to_cls);
+        let method_map =
+            collect_class_instance_methods(module, cls_site, &self.proto_method_stores);
         let mut out: Vec<(Sym, FuncId)> = Vec::new();
         for spec in specs {
             if let Some(fids) = method_map.get(&spec.method_sym) {
@@ -1114,6 +1118,67 @@ pub(crate) fn scan_arkui_v2(
         }
     }
 
+    // Pre-index prototype method attachments once in deterministic instruction order
+    // so `resolved_monitor_funcs` merges literal + prototype methods in `O(|methods|)`
+    // without rescanning all module functions per monitored class (`#166`).
+    let mut proto_method_stores: HashMap<InstId, BTreeMap<Sym, Vec<FuncId>>> = HashMap::new();
+    if !proto_to_cls.is_empty() {
+        for fd in &module.functions {
+            for &b in &fd.blocks {
+                let Some(bb) = module.block(b) else { continue };
+                for &iid in &bb.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::DefineMethod {
+                            object, name, func, ..
+                        }
+                        | Op::StoreProp {
+                            object,
+                            name,
+                            value: func,
+                        }
+                        | Op::StoreOwnPropName {
+                            object,
+                            name,
+                            value: func,
+                            ..
+                        } => {
+                            let pobj = peel_movs(module, *object);
+                            if let Some(&cls_site) =
+                                proto_to_cls.get(object).or_else(|| proto_to_cls.get(&pobj))
+                                && !module
+                                    .sym
+                                    .resolve(*name)
+                                    .is_some_and(|s| s.starts_with(OHOS_V2_SYNTH_MON_PREFIX))
+                                && let Some(mfid) = peel_closure_func_with_policy(
+                                    module,
+                                    *func,
+                                    CarrierPolicy::METHOD_OR_CLOSURE,
+                                )
+                                && !matches!(
+                                    module.func(mfid).map(|f| f.kind),
+                                    Some(FunctionKind::Getter | FunctionKind::Setter)
+                                )
+                            {
+                                let list = proto_method_stores
+                                    .entry(cls_site)
+                                    .or_default()
+                                    .entry(*name)
+                                    .or_default();
+                                if !list.contains(&mfid) {
+                                    list.push(mfid);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     let const_strings: std::cell::OnceCell<ConstStringAnalysis> = std::cell::OnceCell::new();
     let resolve_str_sym = |v: ValueId| -> Option<Sym> {
         if let Some(s) = const_string_sym(module, v) {
@@ -1858,6 +1923,7 @@ pub(crate) fn scan_arkui_v2(
     ArkUiV2Scan {
         val_cls,
         proto_to_cls,
+        proto_method_stores,
         class_decorator_1arg_calls,
         tslib_class_decorate_2arg_calls,
         observed_model_classes,
@@ -2041,7 +2107,7 @@ fn extract_object_prop_class_const(
 fn collect_class_instance_methods(
     module: &Module,
     cls_site: InstId,
-    proto_to_cls: &HashMap<ValueId, InstId>,
+    proto_method_stores: &HashMap<InstId, BTreeMap<Sym, Vec<FuncId>>>,
 ) -> BTreeMap<Sym, Vec<FuncId>> {
     let mut out: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
     let Some(cls_inst) = module.inst(cls_site) else {
@@ -2061,52 +2127,12 @@ fn collect_class_instance_methods(
             }
         }
     });
-    for fd in &module.functions {
-        for &b in &fd.blocks {
-            let Some(bb) = module.block(b) else { continue };
-            for &iid in &bb.insts {
-                let Some(inst) = module.inst(iid) else {
-                    continue;
-                };
-                match &inst.op {
-                    Op::DefineMethod {
-                        object, name, func, ..
-                    }
-                    | Op::StoreProp {
-                        object,
-                        name,
-                        value: func,
-                    }
-                    | Op::StoreOwnPropName {
-                        object,
-                        name,
-                        value: func,
-                        ..
-                    } => {
-                        let pobj = peel_movs(module, *object);
-                        if proto_to_cls.get(object).or_else(|| proto_to_cls.get(&pobj))
-                            == Some(&cls_site)
-                            && !module
-                                .sym
-                                .resolve(*name)
-                                .is_some_and(|s| s.starts_with(OHOS_V2_SYNTH_MON_PREFIX))
-                            && let Some(mfid) = peel_closure_func_with_policy(
-                                module,
-                                *func,
-                                CarrierPolicy::METHOD_OR_CLOSURE,
-                            )
-                            && !matches!(
-                                module.func(mfid).map(|f| f.kind),
-                                Some(FunctionKind::Getter | FunctionKind::Setter)
-                            )
-                        {
-                            let list = out.entry(*name).or_default();
-                            if !list.contains(&mfid) {
-                                list.push(mfid);
-                            }
-                        }
-                    }
-                    _ => {}
+    if let Some(proto_methods) = proto_method_stores.get(&cls_site) {
+        for (&name, fids) in proto_methods {
+            let list = out.entry(name).or_default();
+            for &mfid in fids {
+                if !list.contains(&mfid) {
+                    list.push(mfid);
                 }
             }
         }
@@ -2114,23 +2140,21 @@ fn collect_class_instance_methods(
     out
 }
 
-/// Fast idempotent check returning `true` iff `module` contains unlowered ArkUI V2
-/// `AppStorageV2.connect` / `PersistenceV2.{connect, globalConnect}` store singletons
-/// or `@ObservedV2` / `@ComponentV2` `@Monitor` / `@SyncMonitor` methods requiring
-/// pre-analysis lowering.
-pub(crate) fn needs_prepare_ohos_module(module: &Module) -> bool {
+fn try_plan_prepare_ohos_v2(
+    module: &Module,
+) -> Option<(ModuleLinkTable, StaticLexEnvIndex, ArkUiV2Scan)> {
     if module.sym.get(OHOS_V2_STORE_SEED_GLOBAL).is_some()
         || module.sym.get(OHOS_V2_MONITOR_ARG_GLOBAL).is_some()
         || module.sym.get(OHOS_V2_IMONITOR_VALUE_FUNC).is_some()
     {
-        return false;
+        return None;
     }
     let has_v2_sym = module.sym.get("AppStorageV2").is_some()
         || module.sym.get("PersistenceV2").is_some()
         || module.sym.get("Monitor").is_some()
         || module.sym.get("SyncMonitor").is_some();
     if !has_v2_sym {
-        return false;
+        return None;
     }
     if (0..module.sym.len()).any(|si| {
         module
@@ -2138,7 +2162,7 @@ pub(crate) fn needs_prepare_ohos_module(module: &Module) -> bool {
             .resolve(Sym::new(si as u32))
             .is_some_and(|s| s.starts_with(OHOS_V2_SYNTH_MON_PREFIX))
     }) {
-        return false;
+        return None;
     }
     let links = ModuleLinkTable::build_with_policy(module, None, crate::OHOS_SPECIFIER_POLICY);
     let lex_env = StaticLexEnvIndex::build(module, &links);
@@ -2147,28 +2171,32 @@ pub(crate) fn needs_prepare_ohos_module(module: &Module) -> bool {
         .v2_store_connects
         .values()
         .any(|c| store_connect_needs_seed(module, c));
-    if needs_store_seed {
-        return true;
-    }
-    scan.monitor_methods_by_class.iter().any(|(&cs, specs)| {
-        let resolved = scan.resolved_monitor_funcs(module, cs);
-        !resolved.is_empty()
-            && specs.iter().any(|s| {
-                (s.has_dynamic_path || !s.watched_paths.is_empty())
-                    && resolved.iter().any(|&(msym, _)| msym == s.method_sym)
-            })
-    })
+    let needs_monitor_lowering = !needs_store_seed
+        && scan.monitor_methods_by_class.iter().any(|(&cs, specs)| {
+            let resolved = scan.resolved_monitor_funcs(module, cs);
+            !resolved.is_empty()
+                && specs.iter().any(|s| {
+                    (s.has_dynamic_path || !s.watched_paths.is_empty())
+                        && resolved.iter().any(|&(msym, _)| msym == s.method_sym)
+                })
+        });
+    (needs_store_seed || needs_monitor_lowering).then_some((links, lex_env, scan))
+}
+
+/// Fast idempotent check returning `true` iff `module` contains unlowered ArkUI V2
+/// `AppStorageV2.connect` / `PersistenceV2.{connect, globalConnect}` store singletons
+/// or `@ObservedV2` / `@ComponentV2` `@Monitor` / `@SyncMonitor` methods requiring
+/// pre-analysis lowering.
+pub(crate) fn needs_prepare_ohos_module(module: &Module) -> bool {
+    try_plan_prepare_ohos_v2(module).is_some()
 }
 
 /// Idempotently lower ArkUI V2 `AppStorageV2` / `PersistenceV2` store seeding and
 /// `@ObservedV2` `@Monitor` / `@SyncMonitor` reactive mutation dispatch in-place on `module`.
 pub(crate) fn prepare_ohos_module(module: &mut Module) {
-    if !needs_prepare_ohos_module(module) {
+    let Some((links, _lex_env, mut scan)) = try_plan_prepare_ohos_v2(module) else {
         return;
-    }
-    let links = ModuleLinkTable::build_with_policy(module, None, crate::OHOS_SPECIFIER_POLICY);
-    let lex_env = StaticLexEnvIndex::build(module, &links);
-    let mut scan = scan_arkui_v2(module, &links, &lex_env);
+    };
 
     // Pre-intern clean `Type.name` symbols for any connected `DefineClass` so default
     // class-name keys and explicit string keys share identical `Sym` IDs.
@@ -4737,5 +4765,470 @@ mod tests {
         assert_eq!(comps.len(), 2);
         assert!(comps[0].methods.contains_key("aboutToAppear"));
         assert!(comps[1].methods.contains_key("aboutToDisappear"));
+    }
+
+    #[test]
+    fn proto_method_stores_and_prepare_ohos_module_preserve_dedup_order_and_exclusions() {
+        use erek_ir::consts::LitMethodKind;
+
+        let mut m = Module::new();
+        let g = m.sym.intern("_GLOBAL");
+        m.classes.push(ClassData::new(g, g));
+        let cid = ClassId::new(0);
+
+        let (ctor_a, b_ca) = add_fn(&mut m, cid, "StoreA", FunctionKind::Constructor, 3);
+        emit_void(&mut m, b_ca, Op::Return { value: None });
+        let (ctor_b, b_cb) = add_fn(&mut m, cid, "StoreB", FunctionKind::Constructor, 3);
+        emit_void(&mut m, b_cb, Op::Return { value: None });
+
+        let (f_lit_on_val, b_f1) = add_fn(&mut m, cid, "onValLit", FunctionKind::Function, 4);
+        emit_void(&mut m, b_f1, Op::Return { value: None });
+        let (f_proto_on_val_2, b_f2) =
+            add_fn(&mut m, cid, "onValProto2", FunctionKind::Function, 4);
+        emit_void(&mut m, b_f2, Op::Return { value: None });
+        let (f_def_prop_on_val, b_f3) =
+            add_fn(&mut m, cid, "onValDefProp", FunctionKind::Function, 4);
+        emit_void(&mut m, b_f3, Op::Return { value: None });
+        let (f_proto_extra, b_f4) = add_fn(&mut m, cid, "onExtraProto", FunctionKind::Function, 4);
+        emit_void(&mut m, b_f4, Op::Return { value: None });
+        let (f_proto_getter, b_fg) = add_fn(&mut m, cid, "onGetMon", FunctionKind::Getter, 3);
+        emit_void(&mut m, b_fg, Op::Return { value: None });
+        let (f_proto_setter, b_fs) = add_fn(&mut m, cid, "onSetMon", FunctionKind::Setter, 4);
+        emit_void(&mut m, b_fs, Op::Return { value: None });
+        let (f_on_token, b_ft) = add_fn(&mut m, cid, "onTokenProto", FunctionKind::Function, 4);
+        emit_void(&mut m, b_ft, Op::Return { value: None });
+
+        let s_val = m.sym.intern("val");
+        let s_extra = m.sym.intern("extra");
+        let s_token = m.sym.intern("token");
+        let s_on_val = m.sym.intern("onVal");
+        let s_on_extra = m.sym.intern("onExtra");
+        let s_on_get = m.sym.intern("onGetterOnly");
+        let s_on_set = m.sym.intern("onSetterOnly");
+        let s_on_token = m.sym.intern("onToken");
+
+        let c_k_on_val = m.consts.push(Const::String(s_on_val));
+        let c_m_on_val = m.consts.push(Const::MethodRef {
+            func: f_lit_on_val,
+            kind: LitMethodKind::Method,
+        });
+        let c_aff1 = m.consts.push(Const::MethodAffiliate(1));
+        let c_ns1 = m.consts.push(Const::Int32(1));
+        let members_a = m
+            .consts
+            .push_array(vec![c_k_on_val, c_m_on_val, c_aff1, c_ns1]);
+
+        let c_ns0 = m.consts.push(Const::Int32(0));
+        let members_b = m.consts.push_array(vec![c_ns0]);
+
+        let (_, b_main) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+        let (cls_a_site, cls_a_val) = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: ctor_a,
+                heritage: None,
+                members: members_a,
+                member_attrs: Vec::new(),
+                count: 1,
+            })),
+        );
+        let (cls_b_site, cls_b_val) = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: ctor_b,
+                heritage: None,
+                members: members_b,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+
+        let s_obs_v2 = m.sym.intern("ObservedV2");
+        let obs_v2_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_obs_v2,
+                default: None,
+            },
+        )
+        .1;
+        let dec_cls_a = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: obs_v2_fn,
+                this: None,
+                args: vec![cls_a_val],
+                kind: CallKind::Direct,
+            },
+        )
+        .1;
+        let dec_cls_b = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: obs_v2_fn,
+                this: None,
+                args: vec![cls_b_val],
+                kind: CallKind::Direct,
+            },
+        )
+        .1;
+
+        let s_proto = m.sym.intern("prototype");
+        let proto_a_raw = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: dec_cls_a,
+                name: s_proto,
+            },
+        )
+        .1;
+        let proto_a_mov = emit_val(&mut m, b_main, Op::Mov { src: proto_a_raw }).1;
+        let proto_b = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: dec_cls_b,
+                name: s_proto,
+            },
+        )
+        .1;
+
+        // Prototype method mounts on StoreA: duplicate literal `f_lit_on_val`, second `f_proto_on_val_2`
+        // via `Mov` carrier, `DefineMethod` + duplicate `StoreOwnPropName` for `f_proto_extra`,
+        // plus Getter and Setter functions that must be excluded.
+        let cl_lit_dup = alloc_closure(&mut m, b_main, f_lit_on_val);
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: proto_a_raw,
+                name: s_on_val,
+                value: cl_lit_dup,
+            },
+        );
+        let cl_proto_2 = alloc_closure(&mut m, b_main, f_proto_on_val_2);
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: proto_a_mov,
+                name: s_on_val,
+                value: cl_proto_2,
+            },
+        );
+        let df_extra = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: f_proto_extra,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+        )
+        .1;
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineMethod {
+                object: proto_a_raw,
+                name: s_on_extra,
+                func: df_extra,
+                length: 1,
+            },
+        );
+        let cl_extra_dup = alloc_closure(&mut m, b_main, f_proto_extra);
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreOwnPropName {
+                object: proto_a_mov,
+                name: s_on_extra,
+                value: cl_extra_dup,
+                kind: erek_ir::op::OwnStoreKind::OwnProp,
+            },
+        );
+        let cl_getter = alloc_closure(&mut m, b_main, f_proto_getter);
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: proto_a_raw,
+                name: s_on_get,
+                value: cl_getter,
+            },
+        );
+        let cl_setter = alloc_closure(&mut m, b_main, f_proto_setter);
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: proto_a_raw,
+                name: s_on_set,
+                value: cl_setter,
+            },
+        );
+
+        // `Object.defineProperty(StoreA.prototype, "onVal", { value: f_def_prop_on_val })`
+        let s_obj = m.sym.intern("Object");
+        let obj_glob = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_obj,
+                default: None,
+            },
+        )
+        .1;
+        let s_def_prop = m.sym.intern("defineProperty");
+        let def_prop_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: obj_glob,
+                name: s_def_prop,
+            },
+        )
+        .1;
+        let c_empty_obj = m.consts.push_object([]);
+        let desc_on_val = emit_val(&mut m, b_main, Op::AllocObject { shape: c_empty_obj }).1;
+        let s_value_key = m.sym.intern("value");
+        let cl_def_prop = alloc_closure(&mut m, b_main, f_def_prop_on_val);
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: desc_on_val,
+                name: s_value_key,
+                value: cl_def_prop,
+            },
+        );
+        let k_on_val = load_str(&mut m, b_main, "onVal");
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: def_prop_fn,
+                this: Some(obj_glob),
+                args: vec![proto_a_raw, k_on_val, desc_on_val],
+                kind: CallKind::Direct,
+            },
+        );
+
+        // Prototype method mount on StoreB via `StoreOwnPropName`.
+        let cl_on_token = alloc_closure(&mut m, b_main, f_on_token);
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreOwnPropName {
+                object: proto_b,
+                name: s_on_token,
+                value: cl_on_token,
+                kind: erek_ir::op::OwnStoreKind::OwnProp,
+            },
+        );
+
+        // `@Monitor` registrations on StoreA (`onVal`, `onExtra`, `onGetterOnly`, `onSetterOnly`) and StoreB (`onToken`).
+        let s_mon = m.sym.intern("Monitor");
+        let mon_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_mon,
+                default: None,
+            },
+        )
+        .1;
+        for (target_proto, watched_prop, method_name) in [
+            (proto_a_raw, "val", "onVal"),
+            (proto_a_mov, "extra", "onExtra"),
+            (proto_a_raw, "val", "onGetterOnly"),
+            (proto_a_raw, "val", "onSetterOnly"),
+            (proto_b, "token", "onToken"),
+        ] {
+            let p_str = load_str(&mut m, b_main, watched_prop);
+            let fac = emit_val(
+                &mut m,
+                b_main,
+                Op::Call {
+                    callee: mon_fn,
+                    this: None,
+                    args: vec![p_str],
+                    kind: CallKind::Direct,
+                },
+            )
+            .1;
+            let m_str = load_str(&mut m, b_main, method_name);
+            let _ = emit_val(
+                &mut m,
+                b_main,
+                Op::Call {
+                    callee: fac,
+                    this: None,
+                    args: vec![target_proto, m_str],
+                    kind: CallKind::Direct,
+                },
+            );
+        }
+
+        // `AppStorageV2.connect(StoreA, "store_a_key")` and `AppStorageV2.connect(StoreB)`.
+        let s_asv2 = m.sym.intern("AppStorageV2");
+        let asv2 = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_asv2,
+                default: None,
+            },
+        )
+        .1;
+        let s_connect = m.sym.intern("connect");
+        let connect_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: asv2,
+                name: s_connect,
+            },
+        )
+        .1;
+        let k_store_a = load_str(&mut m, b_main, "store_a_key");
+        let inst_a = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: connect_fn,
+                this: Some(asv2),
+                args: vec![dec_cls_a, k_store_a],
+                kind: CallKind::Direct,
+            },
+        )
+        .1;
+        let inst_b = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: connect_fn,
+                this: Some(asv2),
+                args: vec![dec_cls_b],
+                kind: CallKind::Direct,
+            },
+        )
+        .1;
+
+        let new_val = load_str(&mut m, b_main, "updated");
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: inst_a,
+                name: s_val,
+                value: new_val,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: inst_a,
+                name: s_extra,
+                value: new_val,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: inst_b,
+                name: s_token,
+                value: new_val,
+            },
+        );
+        emit_void(&mut m, b_main, Op::Return { value: None });
+
+        assert!(verify_module(&m).is_ok());
+
+        // Verify synthetic `__erek_v2_mon$...` prototype stores are excluded from `proto_method_stores`.
+        {
+            let mut m_synth = m.clone();
+            let (f_synth, b_syn) =
+                add_fn(&mut m_synth, cid, "synthMonFn", FunctionKind::Function, 4);
+            emit_void(&mut m_synth, b_syn, Op::Return { value: None });
+            let s_synth = m_synth.sym.intern("__erek_v2_mon$99$99");
+            let term = m_synth.blocks[b_main.index()].insts.pop().unwrap();
+            let cl_synth = alloc_closure(&mut m_synth, b_main, f_synth);
+            emit_void(
+                &mut m_synth,
+                b_main,
+                Op::StoreProp {
+                    object: proto_a_raw,
+                    name: s_synth,
+                    value: cl_synth,
+                },
+            );
+            m_synth.blocks[b_main.index()].insts.push(term);
+            assert!(verify_module(&m_synth).is_ok());
+
+            let links_s = ModuleLinkTable::build_with_policy(&m_synth, None, OHOS_SPECIFIER_POLICY);
+            let lex_s = StaticLexEnvIndex::build(&m_synth, &links_s);
+            let scan_s = scan_arkui_v2(&m_synth, &links_s, &lex_s);
+            assert!(
+                !scan_s.proto_method_stores[&cls_a_site].contains_key(&s_synth),
+                "synthetic monitor prefix must be excluded from proto_method_stores"
+            );
+        }
+
+        let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+        let lex = StaticLexEnvIndex::build(&m, &links);
+        let scan = scan_arkui_v2(&m, &links, &lex);
+
+        // Literal `f_lit_on_val` comes first, followed by deduplicated prototype `f_proto_on_val_2`,
+        // followed by `Object.defineProperty` `f_def_prop_on_val`; Getter/Setter are excluded.
+        assert_eq!(
+            scan.resolved_monitor_funcs(&m, cls_a_site),
+            vec![
+                (s_on_val, f_lit_on_val),
+                (s_on_val, f_proto_on_val_2),
+                (s_on_val, f_def_prop_on_val),
+                (s_on_extra, f_proto_extra),
+            ]
+        );
+        assert_eq!(
+            scan.resolved_monitor_funcs(&m, cls_b_site),
+            vec![(s_on_token, f_on_token)]
+        );
+
+        assert!(needs_prepare_ohos_module(&m));
+        prepare_ohos_module(&mut m);
+        assert!(!needs_prepare_ohos_module(&m));
+
+        let inst_count_after_first = m.insts.len();
+        let val_count_after_first = m.values.len();
+        prepare_ohos_module(&mut m);
+        assert_eq!(
+            (m.insts.len(), m.values.len()),
+            (inst_count_after_first, val_count_after_first),
+            "prepare_ohos_module must be strictly idempotent"
+        );
+
+        let links_post = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+        let lex_post = StaticLexEnvIndex::build(&m, &links_post);
+        let scan_post = scan_arkui_v2(&m, &links_post, &lex_post);
+        assert_eq!(
+            scan_post.v2_synthetic_store_seeds.len(),
+            2,
+            "both AppStorageV2.connect classes must emit synthetic store seeds"
+        );
+        assert_eq!(
+            scan_post.v2_synthetic_monitor_calls.len(),
+            5,
+            "3 onVal + 1 onExtra + 1 onToken synthetic monitor dispatch calls must be emitted"
+        );
     }
 }

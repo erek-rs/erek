@@ -48,10 +48,11 @@
 //! errors in [`VerifyError`], warnings in [`VerifyWarning`], both bundled in
 //! [`VerifyReport`].
 
-use std::collections::{HashMap, HashSet};
+use core::hash::Hash;
 use std::fmt;
 
 use crate::cfg::{ExceptionHandlerMap, NormalSuccs, SplitValueDom, normal_succs};
+use crate::collections::{BitSet, DenseId, DetHashMap, DetHashSet};
 use crate::consts::ConstView;
 use crate::frame::FrameAbi;
 use crate::function::{Edge, EdgeKind, ValueDef};
@@ -588,10 +589,327 @@ const fn is_literal_shape_const(c: ConstView<'_>) -> bool {
     c.is_composite()
 }
 
+/// Threshold below which predecessor and `Op::Phi` edge lists are scanned
+/// linearly in L1 cache rather than populating a sparse [`DetHashSet<Edge>`].
+const SMALL_EDGE_SCAN_LIMIT: usize = 8;
+
+/// Maximum hash-table bucket capacity retained across per-block and
+/// per-function [`VerifyScratch`] resets; tables grown beyond this watermark
+/// by an outlier high-fan-in block or function are dropped back to empty
+/// default tables so subsequent `.clear()` calls never degrade to
+/// `O(max_ever_capacity)`.
+const SCRATCH_HASH_CAP_WATERMARK: usize = 1024;
+
+/// Arena-size threshold below which standalone [`verify_func`] allocates
+/// module-sized dense stamp arrays directly instead of sparse single-function
+/// hash fallbacks.
+const SINGLE_FUNC_DENSE_THRESHOLD: usize = 4096;
+
+#[inline]
+fn reset_det_hash_set<T>(set: &mut DetHashSet<T>) {
+    if set.capacity() > SCRATCH_HASH_CAP_WATERMARK {
+        *set = DetHashSet::default();
+    } else if !set.is_empty() {
+        set.clear();
+    }
+}
+
+#[inline]
+fn clear_det_hash_set_for_len<T>(set: &mut DetHashSet<T>, incoming_len: usize) {
+    if set.capacity() > SCRATCH_HASH_CAP_WATERMARK && incoming_len <= SCRATCH_HASH_CAP_WATERMARK {
+        *set = DetHashSet::default();
+    } else if !set.is_empty() {
+        set.clear();
+    }
+}
+
+#[inline]
+fn reset_det_hash_map<K, V>(map: &mut DetHashMap<K, V>) {
+    if map.capacity() > SCRATCH_HASH_CAP_WATERMARK {
+        *map = DetHashMap::default();
+    } else if !map.is_empty() {
+        map.clear();
+    }
+}
+
+/// Module-wide bounded deduplication set: indices `< limit` use a fixed-size
+/// [`BitSet`] (never auto-grown on adversarial `u32::MAX` IDs), while
+/// out-of-bounds indices `>= limit` fall back to a lazy [`DetHashSet`].
+struct BoundedGlobalSet<K: DenseId + Hash> {
+    limit: usize,
+    in_bounds: BitSet,
+    out_of_bounds: DetHashSet<K>,
+}
+
+impl<K: DenseId + Hash> BoundedGlobalSet<K> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            in_bounds: BitSet::new(limit),
+            out_of_bounds: DetHashSet::default(),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, item: K) -> bool {
+        let idx = DenseId::index(item);
+        if idx < self.limit {
+            self.in_bounds.set(idx)
+        } else {
+            self.out_of_bounds.insert(item)
+        }
+    }
+}
+
+/// Reusable generation-stamped bounded set (`O(1)` cross-function [`Self::reset`]
+/// via `cur_gen += 1`, zeroing `stamps` only on `u32::MAX` wrap-around) paired
+/// with a lazy [`DetHashSet`] fallback for out-of-arena IDs (`>= limit`).
+struct StampedSet<K: DenseId + Hash> {
+    limit: usize,
+    cur_gen: u32,
+    stamps: Vec<u32>,
+    out_of_bounds: DetHashSet<K>,
+}
+
+impl<K: DenseId + Hash> StampedSet<K> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            cur_gen: 1,
+            stamps: vec![0u32; limit],
+            out_of_bounds: DetHashSet::default(),
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        if self.cur_gen == u32::MAX {
+            self.stamps.fill(0);
+            self.cur_gen = 1;
+        } else {
+            self.cur_gen += 1;
+        }
+        reset_det_hash_set(&mut self.out_of_bounds);
+    }
+
+    #[inline]
+    fn insert(&mut self, item: K) -> bool {
+        let idx = DenseId::index(item);
+        if idx < self.limit {
+            let slot = &mut self.stamps[idx];
+            if *slot == self.cur_gen {
+                false
+            } else {
+                *slot = self.cur_gen;
+                true
+            }
+        } else {
+            self.out_of_bounds.insert(item)
+        }
+    }
+
+    #[inline]
+    fn contains(&self, item: K) -> bool {
+        let idx = DenseId::index(item);
+        if idx < self.limit {
+            self.stamps[idx] == self.cur_gen
+        } else {
+            self.out_of_bounds.contains(&item)
+        }
+    }
+}
+
+/// Reusable generation-stamped bounded `K -> usize` map (`O(1)` cross-function
+/// [`Self::reset`]) paired with a lazy [`DetHashMap`] fallback for out-of-arena
+/// keys (`>= limit`).
+struct StampedUsizeMap<K: DenseId + Hash> {
+    limit: usize,
+    cur_gen: u32,
+    stamps: Vec<u32>,
+    values: Vec<usize>,
+    out_of_bounds: DetHashMap<K, usize>,
+}
+
+impl<K: DenseId + Hash> StampedUsizeMap<K> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            cur_gen: 1,
+            stamps: vec![0u32; limit],
+            values: vec![0usize; limit],
+            out_of_bounds: DetHashMap::default(),
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        if self.cur_gen == u32::MAX {
+            self.stamps.fill(0);
+            self.cur_gen = 1;
+        } else {
+            self.cur_gen += 1;
+        }
+        reset_det_hash_map(&mut self.out_of_bounds);
+    }
+
+    #[inline]
+    fn insert(&mut self, item: K, val: usize) {
+        let idx = DenseId::index(item);
+        if idx < self.limit {
+            self.stamps[idx] = self.cur_gen;
+            self.values[idx] = val;
+        } else {
+            self.out_of_bounds.insert(item, val);
+        }
+    }
+
+    #[inline]
+    fn insert_if_absent(&mut self, item: K, val: usize) {
+        let idx = DenseId::index(item);
+        if idx < self.limit {
+            if self.stamps[idx] != self.cur_gen {
+                self.stamps[idx] = self.cur_gen;
+                self.values[idx] = val;
+            }
+        } else {
+            self.out_of_bounds.entry(item).or_insert(val);
+        }
+    }
+
+    #[inline]
+    fn get(&self, item: K) -> Option<usize> {
+        let idx = DenseId::index(item);
+        if idx < self.limit {
+            (self.stamps[idx] == self.cur_gen).then_some(self.values[idx])
+        } else {
+            self.out_of_bounds.get(&item).copied()
+        }
+    }
+}
+
+/// Reusable bounded dense/sparse scratch buffers amortized across all functions
+/// in [`verify_module`] (and bounded to `O(|func|)` on standalone [`verify_func`]
+/// calls inside large modules).
+struct VerifyScratch {
+    defined: StampedSet<ValueId>,
+    temp_values: StampedSet<ValueId>,
+    func_blocks: StampedSet<BlockId>,
+    region_seen_blocks: StampedSet<BlockId>,
+    block_to_idx: StampedUsizeMap<BlockId>,
+    seen_insts: StampedSet<InstId>,
+    inst_pos: StampedUsizeMap<InstId>,
+    block_succ_table: Vec<BlockNormalTargets>,
+    requires_exc_edge: Vec<bool>,
+    large_pred_sets: DetHashMap<BlockId, DetHashSet<Edge>>,
+    seen_edges: DetHashSet<Edge>,
+    seen_phi_edges: DetHashSet<Edge>,
+    catch_pairs: DetHashSet<(BlockId, ValueId)>,
+}
+
+impl VerifyScratch {
+    fn with_limits(block_limit: usize, inst_limit: usize, value_limit: usize) -> Self {
+        Self {
+            defined: StampedSet::new(value_limit),
+            temp_values: StampedSet::new(value_limit),
+            func_blocks: StampedSet::new(block_limit),
+            region_seen_blocks: StampedSet::new(block_limit),
+            block_to_idx: StampedUsizeMap::new(block_limit),
+            seen_insts: StampedSet::new(inst_limit),
+            inst_pos: StampedUsizeMap::new(inst_limit),
+            block_succ_table: Vec::new(),
+            requires_exc_edge: Vec::new(),
+            large_pred_sets: DetHashMap::default(),
+            seen_edges: DetHashSet::default(),
+            seen_phi_edges: DetHashSet::default(),
+            catch_pairs: DetHashSet::default(),
+        }
+    }
+
+    fn for_module(module: &Module) -> Self {
+        Self::with_limits(module.blocks.len(), module.insts.len(), module.values.len())
+    }
+
+    fn for_single_func(module: &Module, func_id: FuncId) -> Self {
+        let func_blocks = module.func(func_id).map_or(0, |f| f.blocks.len());
+        let use_dense = module.blocks.len()
+            <= SINGLE_FUNC_DENSE_THRESHOLD.max(func_blocks.saturating_mul(8))
+            && module.insts.len()
+                <= SINGLE_FUNC_DENSE_THRESHOLD.max(func_blocks.saturating_mul(64))
+            && module.values.len()
+                <= SINGLE_FUNC_DENSE_THRESHOLD.max(func_blocks.saturating_mul(64));
+        if use_dense {
+            Self::for_module(module)
+        } else {
+            Self::with_limits(0, 0, 0)
+        }
+    }
+
+    #[inline]
+    fn reset_for_func(&mut self) {
+        self.defined.reset();
+        self.temp_values.reset();
+        self.func_blocks.reset();
+        self.region_seen_blocks.reset();
+        self.block_to_idx.reset();
+        self.seen_insts.reset();
+        self.inst_pos.reset();
+        self.block_succ_table.clear();
+        self.requires_exc_edge.clear();
+        reset_det_hash_map(&mut self.large_pred_sets);
+        reset_det_hash_set(&mut self.seen_edges);
+        reset_det_hash_set(&mut self.seen_phi_edges);
+        reset_det_hash_set(&mut self.catch_pairs);
+    }
+
+    #[cfg(test)]
+    fn max_retained_hash_capacity(&self) -> usize {
+        let max_inner_pred_cap = self
+            .large_pred_sets
+            .values()
+            .map(DetHashSet::capacity)
+            .max()
+            .unwrap_or(0);
+        [
+            self.defined.out_of_bounds.capacity(),
+            self.temp_values.out_of_bounds.capacity(),
+            self.func_blocks.out_of_bounds.capacity(),
+            self.region_seen_blocks.out_of_bounds.capacity(),
+            self.block_to_idx.out_of_bounds.capacity(),
+            self.seen_insts.out_of_bounds.capacity(),
+            self.inst_pos.out_of_bounds.capacity(),
+            self.large_pred_sets.capacity(),
+            max_inner_pred_cap,
+            self.seen_edges.capacity(),
+            self.seen_phi_edges.capacity(),
+            self.catch_pairs.capacity(),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0)
+    }
+}
+
+#[inline]
+fn block_has_pred_edge(
+    large_pred_sets: &mut DetHashMap<BlockId, DetHashSet<Edge>>,
+    bb: BlockId,
+    preds: &[Edge],
+    edge: Edge,
+) -> bool {
+    if preds.len() <= SMALL_EDGE_SCAN_LIMIT {
+        preds.contains(&edge)
+    } else {
+        large_pred_sets
+            .entry(bb)
+            .or_insert_with(|| preds.iter().copied().collect())
+            .contains(&edge)
+    }
+}
+
 fn check_debug_insts(
     module: &Module,
     func_id: FuncId,
-    seen_insts: &HashSet<InstId>,
+    seen_insts: &StampedSet<InstId>,
     report: &mut VerifyReport,
 ) {
     let Some(dbg) = module.func(func_id).and_then(|f| f.debug.as_ref()) else {
@@ -600,7 +918,7 @@ fn check_debug_insts(
     let mut check_iid = |iid: InstId| {
         let kind = if module.inst(iid).is_none() {
             Some(VerifyErrorKind::InstOutOfArena(iid))
-        } else if !seen_insts.contains(&iid) {
+        } else if !seen_insts.contains(iid) {
             Some(VerifyErrorKind::DebugInstNotInFunc(iid))
         } else {
             None
@@ -632,6 +950,17 @@ fn check_debug_insts(
 #[must_use = "verification findings must be checked via VerifyReport::is_ok()"]
 pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
     let mut report = VerifyReport::default();
+    let mut scratch = VerifyScratch::for_single_func(module, func_id);
+    verify_func_with_scratch(module, func_id, &mut scratch, &mut report);
+    report
+}
+
+fn verify_func_with_scratch(
+    module: &Module,
+    func_id: FuncId,
+    scratch: &mut VerifyScratch,
+    report: &mut VerifyReport,
+) {
     let Some(func) = module.func(func_id) else {
         report.errors.push(VerifyError {
             func: None,
@@ -639,8 +968,10 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
             inst: None,
             kind: VerifyErrorKind::FuncOutOfRange(func_id),
         });
-        return report;
+        return;
     };
+    scratch.reset_for_func();
+
     let err = |block: Option<BlockId>, inst: Option<InstId>, kind: VerifyErrorKind| VerifyError {
         func: Some(func_id),
         block,
@@ -677,7 +1008,6 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
         ));
     }
 
-    let mut defined: HashSet<ValueId> = HashSet::new();
     for (i, &val) in func.params.iter().enumerate() {
         let expected_idx = u16::try_from(i).ok();
         match module.value(val).map(|v| v.def) {
@@ -695,7 +1025,7 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
                 ));
             }
             _ => {
-                if !defined.insert(val) {
+                if !scratch.defined.insert(val) {
                     report
                         .errors
                         .push(err(None, None, VerifyErrorKind::DuplicateValueDef(val)));
@@ -710,7 +1040,7 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
                 .push(err(None, None, VerifyErrorKind::ValueOutOfArena(val))),
             Some(ValueDef::Const(c)) => {
                 if module.consts.get(c).is_some() {
-                    defined.insert(val);
+                    scratch.defined.insert(val);
                 } else {
                     report
                         .errors
@@ -747,88 +1077,80 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
                 ));
             }
         }
-        check_debug_insts(module, func_id, &HashSet::new(), &mut report);
-        return report;
+        check_debug_insts(module, func_id, &scratch.seen_insts, report);
+        return;
     }
 
-    let func_blocks: HashSet<BlockId> = func.blocks.iter().copied().collect();
-    if func_blocks.len() != func.blocks.len() {
-        let mut seen = HashSet::new();
-        for &bb in &func.blocks {
-            if !seen.insert(bb) {
-                report
-                    .errors
-                    .push(err(None, None, VerifyErrorKind::DuplicateBlock(bb)));
-            }
+    for &bb in &func.blocks {
+        if !scratch.func_blocks.insert(bb) {
+            report
+                .errors
+                .push(err(None, None, VerifyErrorKind::DuplicateBlock(bb)));
         }
     }
-    let mut block_to_idx: HashMap<BlockId, usize> = HashMap::with_capacity(func.blocks.len());
-    let mut block_succ_table: Vec<BlockNormalTargets> = Vec::with_capacity(func.blocks.len());
-    let mut block_pred_sets: HashMap<BlockId, HashSet<Edge>> =
-        HashMap::with_capacity(func.blocks.len());
+    scratch.block_succ_table.reserve(func.blocks.len());
     for (idx, &bb) in func.blocks.iter().enumerate() {
-        block_to_idx.entry(bb).or_insert(idx);
-        block_succ_table.push(BlockNormalTargets::from_block(module, bb));
-        match module.block(bb) {
-            Some(b) => {
-                block_pred_sets
-                    .entry(bb)
-                    .or_insert_with(|| b.preds.iter().copied().collect());
-            }
-            None => {
-                report
-                    .errors
-                    .push(err(None, None, VerifyErrorKind::BlockOutOfArena(bb)));
-            }
+        scratch.block_to_idx.insert_if_absent(bb, idx);
+        scratch
+            .block_succ_table
+            .push(BlockNormalTargets::from_block(module, bb));
+        if module.block(bb).is_none() {
+            report
+                .errors
+                .push(err(None, None, VerifyErrorKind::BlockOutOfArena(bb)));
         }
     }
     let entry = func.blocks[0];
 
-    let Some(exc_map) = ExceptionHandlerMap::build(module, func_id) else {
-        return report;
+    let exc_map = if func.try_regions.is_empty() {
+        None
+    } else {
+        let Some(map) = ExceptionHandlerMap::build(module, func_id) else {
+            return;
+        };
+        // Precompute per-block exceptional-edge requirement (`#100` `X2` + `X3`):
+        // a protected block `p` must wire `EdgeKind::Exceptional` to every covering
+        // handler iff `p` may throw OR `p` retains an `Exceptional` edge to at least
+        // one in-function covering handler (`X3` all-or-none consistency).
+        scratch.requires_exc_edge.resize(func.blocks.len(), false);
+        for (bi, &p) in func.blocks.iter().enumerate() {
+            if map.block_index(p) != Some(bi) {
+                continue;
+            }
+            if map.block_index_may_throw(bi) {
+                scratch.requires_exc_edge[bi] = true;
+            } else {
+                let edge = Edge {
+                    from: p,
+                    kind: EdgeKind::Exceptional,
+                };
+                scratch.requires_exc_edge[bi] = map.handlers_of_index(bi).iter().any(|&h2| {
+                    module.block(h2).is_some_and(|hb| {
+                        block_has_pred_edge(&mut scratch.large_pred_sets, h2, &hb.preds, edge)
+                    })
+                });
+            }
+        }
+        Some(map)
     };
-
-    // Precompute per-block exceptional-edge requirement (`#100` `X2` + `X3`):
-    // a protected block `p` must wire `EdgeKind::Exceptional` to every covering
-    // handler iff `p` may throw OR `p` retains an `Exceptional` edge to at least
-    // one in-function covering handler (`X3` all-or-none consistency).
-    let mut requires_exc_edge = vec![false; func.blocks.len()];
-    for (bi, &p) in func.blocks.iter().enumerate() {
-        if exc_map.block_index(p) != Some(bi) {
-            continue;
-        }
-        if exc_map.block_index_may_throw(bi) {
-            requires_exc_edge[bi] = true;
-        } else {
-            let edge = Edge {
-                from: p,
-                kind: EdgeKind::Exceptional,
-            };
-            requires_exc_edge[bi] = exc_map.handlers_of_index(bi).iter().any(|h2| {
-                block_pred_sets
-                    .get(h2)
-                    .is_some_and(|pset| pset.contains(&edge))
-            });
-        }
-    }
 
     // ── Try-region structure (checked first; edge checks rely on it) ──
     for region in &func.try_regions {
-        let mut seen = HashSet::new();
+        scratch.region_seen_blocks.reset();
         for &p in &region.protected {
-            if !func_blocks.contains(&p) {
+            if !scratch.func_blocks.contains(p) {
                 report
                     .errors
                     .push(err(None, None, VerifyErrorKind::ForeignTryBlock(p)));
             }
-            if !seen.insert(p) {
+            if !scratch.region_seen_blocks.insert(p) {
                 report
                     .errors
                     .push(err(Some(p), None, VerifyErrorKind::DuplicateTryBlock(p)));
             }
         }
         for catch in &region.catches {
-            if !func_blocks.contains(&catch.handler) {
+            if !scratch.func_blocks.contains(catch.handler) {
                 report.errors.push(err(
                     None,
                     None,
@@ -859,25 +1181,29 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
                         handler: catch.handler,
                     },
                 ));
-            } else if func_blocks.contains(&catch.handler) {
-                defined.insert(catch.exception);
+            } else if scratch.func_blocks.contains(catch.handler) {
+                scratch.defined.insert(catch.exception);
             }
             // Exceptional edges are first-class (`T5`, `#100` `X2` + `X3`):
             // every throwing protected block (and any non-throwing protected
             // block retaining an `Exceptional` edge to another covering handler)
             // must be listed as an `Exceptional` predecessor.
-            if let Some(handler) = module.block(catch.handler) {
-                let h_preds = block_pred_sets
-                    .entry(catch.handler)
-                    .or_insert_with(|| handler.preds.iter().copied().collect());
+            if let Some(handler) = module.block(catch.handler)
+                && let Some(map) = &exc_map
+            {
                 for &p in &region.protected {
                     let edge = Edge {
                         from: p,
                         kind: EdgeKind::Exceptional,
                     };
-                    if let Some(pi) = exc_map.block_index(p)
-                        && requires_exc_edge[pi]
-                        && !h_preds.contains(&edge)
+                    if let Some(pi) = map.block_index(p)
+                        && scratch.requires_exc_edge[pi]
+                        && !block_has_pred_edge(
+                            &mut scratch.large_pred_sets,
+                            catch.handler,
+                            &handler.preds,
+                            edge,
+                        )
                     {
                         report.errors.push(err(
                             Some(catch.handler),
@@ -894,21 +1220,19 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
     }
 
     // ── Instruction ownership scan ───────────────────────────────────
-    let mut seen_insts: HashSet<InstId> = HashSet::new();
-    let mut inst_pos: HashMap<InstId, usize> = HashMap::new();
     for &bb in &func.blocks {
         let Some(block) = module.block(bb) else {
             continue;
         };
         for (pos, &inst_id) in block.insts.iter().enumerate() {
-            if !seen_insts.insert(inst_id) {
+            if !scratch.seen_insts.insert(inst_id) {
                 report.errors.push(err(
                     Some(bb),
                     Some(inst_id),
                     VerifyErrorKind::DuplicateInst(inst_id),
                 ));
             } else {
-                inst_pos.insert(inst_id, pos);
+                scratch.inst_pos.insert(inst_id, pos);
             }
             let Some(inst) = module.inst(inst_id) else {
                 report.errors.push(err(
@@ -948,7 +1272,7 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
                         VerifyErrorKind::ValueOutOfArena(val),
                     )),
                     Some(ValueDef::Inst(def)) if def == inst_id => {
-                        if !defined.insert(val) {
+                        if !scratch.defined.insert(val) {
                             report.errors.push(err(
                                 Some(bb),
                                 Some(inst_id),
@@ -966,7 +1290,7 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
         }
     }
 
-    check_debug_insts(module, func_id, &seen_insts, &mut report);
+    check_debug_insts(module, func_id, &scratch.seen_insts, report);
 
     // Entry predecessors: only a Normal self-loop back-edge is legal.
     if let Some(entry_block) = module.block(entry)
@@ -987,15 +1311,23 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
         };
 
         // Predecessor edge consistency.
-        let mut seen_edges = HashSet::with_capacity(block.preds.len());
-        for edge in &block.preds {
-            if !seen_edges.insert(*edge) {
+        let use_large_edge_set = block.preds.len() > SMALL_EDGE_SCAN_LIMIT;
+        if use_large_edge_set {
+            clear_det_hash_set_for_len(&mut scratch.seen_edges, block.preds.len());
+        }
+        for (edge_idx, edge) in block.preds.iter().enumerate() {
+            let is_dup = if use_large_edge_set {
+                !scratch.seen_edges.insert(*edge)
+            } else {
+                block.preds[..edge_idx].contains(edge)
+            };
+            if is_dup {
                 report
                     .errors
                     .push(err(Some(bb), None, VerifyErrorKind::DuplicatePred(*edge)));
                 continue;
             }
-            if !func_blocks.contains(&edge.from) {
+            if !scratch.func_blocks.contains(edge.from) {
                 report
                     .errors
                     .push(err(Some(bb), None, VerifyErrorKind::ForeignPred(edge.from)));
@@ -1003,9 +1335,10 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
             }
             match edge.kind {
                 EdgeKind::Normal => {
-                    let has_succ = block_to_idx
-                        .get(&edge.from)
-                        .is_some_and(|&pi| block_succ_table[pi].has_target(bb));
+                    let has_succ = scratch
+                        .block_to_idx
+                        .get(edge.from)
+                        .is_some_and(|pi| scratch.block_succ_table[pi].has_target(bb));
                     if !has_succ {
                         report.errors.push(err(
                             Some(bb),
@@ -1015,7 +1348,10 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
                     }
                 }
                 EdgeKind::Exceptional => {
-                    if !exc_map.dispatches_to(edge.from, bb) {
+                    let dispatches = exc_map
+                        .as_ref()
+                        .is_some_and(|map| map.dispatches_to(edge.from, bb));
+                    if !dispatches {
                         report.errors.push(err(
                             Some(bb),
                             None,
@@ -1027,6 +1363,9 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
         }
 
         if block.insts.is_empty() {
+            if scratch.seen_edges.capacity() > SCRATCH_HASH_CAP_WATERMARK {
+                scratch.seen_edges = DetHashSet::default();
+            }
             report
                 .errors
                 .push(err(Some(bb), None, VerifyErrorKind::EmptyBlock));
@@ -1308,22 +1647,28 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
                     VerifyErrorKind::MissingTerminator,
                 ));
             }
-            let succs = block_to_idx
-                .get(&bb)
-                .map_or(&[][..], |&bi| block_succ_table[bi].ordered.as_slice());
+            let succs: &[BlockId] = match scratch.block_to_idx.get(bb) {
+                Some(bi) => scratch.block_succ_table[bi].ordered.as_slice(),
+                None => &[],
+            };
             for &succ in succs {
-                if !func_blocks.contains(&succ) {
+                if !scratch.func_blocks.contains(succ) {
                     report.errors.push(err(
                         Some(bb),
                         Some(last_id),
                         VerifyErrorKind::ForeignSuccessor(succ),
                     ));
-                } else if block_pred_sets.get(&succ).is_some_and(|pset| {
-                    !pset.contains(&Edge {
-                        from: bb,
-                        kind: EdgeKind::Normal,
-                    })
-                }) {
+                } else if let Some(succ_block) = module.block(succ)
+                    && !block_has_pred_edge(
+                        &mut scratch.large_pred_sets,
+                        succ,
+                        &succ_block.preds,
+                        Edge {
+                            from: bb,
+                            kind: EdgeKind::Normal,
+                        },
+                    )
+                {
                     report.errors.push(err(
                         Some(bb),
                         Some(last_id),
@@ -1333,7 +1678,7 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
             }
         }
 
-        // Phi arity and edge keys (`O(1)` edge lookup via `seen_edges`).
+        // Phi arity and edge keys (`O(1)` edge lookup via inline slice or `seen_edges`).
         for &inst_id in &block.insts {
             let Some(inst) = module.inst(inst_id) else {
                 continue;
@@ -1351,17 +1696,30 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
                     },
                 ));
             }
-            let mut seen = HashSet::with_capacity(entries.len());
-            for entry in entries {
+            let use_large_phi_set = entries.len() > SMALL_EDGE_SCAN_LIMIT;
+            if use_large_phi_set {
+                clear_det_hash_set_for_len(&mut scratch.seen_phi_edges, entries.len());
+            }
+            for (entry_idx, entry) in entries.iter().enumerate() {
                 let edge = entry.edge;
-                if !seen_edges.contains(&edge) {
+                let in_preds = if use_large_edge_set {
+                    scratch.seen_edges.contains(&edge)
+                } else {
+                    block.preds.contains(&edge)
+                };
+                if !in_preds {
                     report.errors.push(err(
                         Some(bb),
                         Some(inst_id),
                         VerifyErrorKind::PhiForeignEdge { edge },
                     ));
                 }
-                if !seen.insert(edge) {
+                let is_dup_phi_edge = if use_large_phi_set {
+                    !scratch.seen_phi_edges.insert(edge)
+                } else {
+                    entries[..entry_idx].iter().any(|prev| prev.edge == edge)
+                };
+                if is_dup_phi_edge {
                     report.errors.push(err(
                         Some(bb),
                         Some(inst_id),
@@ -1370,31 +1728,36 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
                 }
             }
         }
+        if scratch.seen_edges.capacity() > SCRATCH_HASH_CAP_WATERMARK {
+            scratch.seen_edges = DetHashSet::default();
+        }
+        if scratch.seen_phi_edges.capacity() > SCRATCH_HASH_CAP_WATERMARK {
+            scratch.seen_phi_edges = DetHashSet::default();
+        }
     }
 
     // ── Pre-indexed catch exception ownership & split dominance ──────
-    let mut catch_pairs: HashSet<(BlockId, ValueId)> = HashSet::new();
     for region in &func.try_regions {
         for catch in &region.catches {
-            catch_pairs.insert((catch.handler, catch.exception));
+            scratch.catch_pairs.insert((catch.handler, catch.exception));
         }
     }
-    let ownership = |val: ValueId| -> Option<VerifyErrorKind> {
+    let ownership = |val: ValueId, scratch: &VerifyScratch| -> Option<VerifyErrorKind> {
         let v = module.value(val)?;
         let owned = match v.def {
             ValueDef::Const(c) => module.consts.get(c).is_some(),
             ValueDef::Param(i) => {
-                defined.contains(&val) && func.params.get(i as usize) == Some(&val)
+                scratch.defined.contains(val) && func.params.get(i as usize) == Some(&val)
             }
             ValueDef::Inst(def) => {
-                defined.contains(&val)
-                    && seen_insts.contains(&def)
+                scratch.defined.contains(val)
+                    && scratch.seen_insts.contains(def)
                     && module.inst(def).is_some_and(|inst| {
-                        inst.result == Some(val) && func_blocks.contains(&inst.block)
+                        inst.result == Some(val) && scratch.func_blocks.contains(inst.block)
                     })
             }
             ValueDef::ExceptionParam(h) => {
-                defined.contains(&val) && catch_pairs.contains(&(h, val))
+                scratch.defined.contains(val) && scratch.catch_pairs.contains(&(h, val))
             }
         };
         if owned {
@@ -1429,7 +1792,7 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
                             VerifyErrorKind::ConstOutOfRange(c),
                         ));
                     }
-                    if let Some(kind) = ownership(val) {
+                    if let Some(kind) = ownership(val, scratch) {
                         report.errors.push(err(Some(bb), Some(inst_id), kind));
                     }
                 }
@@ -1437,14 +1800,19 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
         }
     }
 
-    let vdom = SplitValueDom::compute(module, &func.blocks, &block_to_idx, &exc_map);
+    let vdom = SplitValueDom::compute_with_index(
+        module,
+        &func.blocks,
+        |bb| scratch.block_to_idx.get(bb),
+        exc_map.as_ref(),
+    );
 
     // ── N27: reachable zero-pred phi ─────────────────────────────────
     for &bb in &func.blocks {
         let Some(block) = module.block(bb) else {
             continue;
         };
-        let Some(&bi) = block_to_idx.get(&bb) else {
+        let Some(bi) = scratch.block_to_idx.get(bb) else {
             continue;
         };
         if !vdom.is_pt_reachable(vdom.entry_pt(bi)) || !block.preds.is_empty() {
@@ -1463,51 +1831,55 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
     verify_dominance(
         module,
         func_id,
-        &defined,
-        &block_to_idx,
-        &inst_pos,
+        &scratch.defined,
+        &scratch.block_to_idx,
+        &scratch.inst_pos,
         &vdom,
-        &mut report,
+        report,
     );
 
     // ── N38: handler-phi imprecise-join warnings (deduped per handler)
-    let mut warned_handlers: HashSet<BlockId> = HashSet::new();
-    for region in &func.try_regions {
-        for catch in &region.catches {
-            if !warned_handlers.insert(catch.handler) {
-                continue;
-            }
-            let Some(handler) = module.block(catch.handler) else {
-                continue;
-            };
-            for &inst_id in &handler.insts {
-                let Some(inst) = module.inst(inst_id) else {
+    if !func.try_regions.is_empty() {
+        scratch.region_seen_blocks.reset();
+        for region in &func.try_regions {
+            for catch in &region.catches {
+                if !scratch.region_seen_blocks.insert(catch.handler) {
+                    continue;
+                }
+                let Some(handler) = module.block(catch.handler) else {
                     continue;
                 };
-                let Op::Phi { entries } = &inst.op else {
-                    continue;
-                };
-                let distinct: HashSet<ValueId> = entries
-                    .iter()
-                    .filter(|entry| entry.edge.kind == EdgeKind::Exceptional)
-                    .map(|entry| entry.value)
-                    .collect();
-                if distinct.len() > 1 {
-                    report.warnings.push(VerifyWarning {
-                        func: Some(func_id),
-                        block: Some(catch.handler),
-                        inst: Some(inst_id),
-                        kind: VerifyWarningKind::HandlerPhiImpreciseJoin {
-                            handler: catch.handler,
-                            count: distinct.len(),
-                        },
-                    });
+                for &inst_id in &handler.insts {
+                    let Some(inst) = module.inst(inst_id) else {
+                        continue;
+                    };
+                    let Op::Phi { entries } = &inst.op else {
+                        continue;
+                    };
+                    scratch.temp_values.reset();
+                    let mut distinct_count = 0usize;
+                    for entry in entries {
+                        if entry.edge.kind == EdgeKind::Exceptional
+                            && scratch.temp_values.insert(entry.value)
+                        {
+                            distinct_count += 1;
+                        }
+                    }
+                    if distinct_count > 1 {
+                        report.warnings.push(VerifyWarning {
+                            func: Some(func_id),
+                            block: Some(catch.handler),
+                            inst: Some(inst_id),
+                            kind: VerifyWarningKind::HandlerPhiImpreciseJoin {
+                                handler: catch.handler,
+                                count: distinct_count,
+                            },
+                        });
+                    }
                 }
             }
         }
     }
-
-    report
 }
 
 /// `N45` / `R2-D1` SSA use-def dominance over the pre-throw (`entry_pt`) and
@@ -1515,9 +1887,9 @@ pub fn verify_func(module: &Module, func_id: FuncId) -> VerifyReport {
 fn verify_dominance(
     module: &Module,
     func_id: FuncId,
-    defined: &HashSet<ValueId>,
-    index: &HashMap<BlockId, usize>,
-    inst_pos: &HashMap<InstId, usize>,
+    defined: &StampedSet<ValueId>,
+    index: &StampedUsizeMap<BlockId>,
+    inst_pos: &StampedUsizeMap<InstId>,
     vdom: &SplitValueDom,
     report: &mut VerifyReport,
 ) {
@@ -1535,7 +1907,7 @@ fn verify_dominance(
         let Some(block) = module.block(bb) else {
             continue;
         };
-        let Some(&bi) = index.get(&bb) else { continue };
+        let Some(bi) = index.get(bb) else { continue };
         let bb_entry_pt = vdom.entry_pt(bi);
         let bb_reachable = vdom.is_pt_reachable(bb_entry_pt);
 
@@ -1547,11 +1919,11 @@ fn verify_dominance(
             if let Op::Phi { entries } = &inst.op {
                 for entry in entries {
                     let edge = &entry.edge;
-                    let val = &entry.value;
-                    let Some(v) = module.value(*val) else {
+                    let val = entry.value;
+                    let Some(v) = module.value(val) else {
                         continue;
                     };
-                    let Some(&pi) = index.get(&edge.from) else {
+                    let Some(pi) = index.get(edge.from) else {
                         continue;
                     };
                     let use_pt = vdom.edge_use_pt(pi, edge.kind);
@@ -1566,7 +1938,7 @@ fn verify_dominance(
                             if h == bb && edge.kind == EdgeKind::Exceptional {
                                 continue;
                             }
-                            let Some(&hi) = index.get(&h) else {
+                            let Some(hi) = index.get(h) else {
                                 continue;
                             };
                             let h_pt = vdom.entry_pt(hi);
@@ -1576,7 +1948,7 @@ fn verify_dominance(
                                     Some(inst_id),
                                     VerifyErrorKind::ExceptionParamPhiOutOfScope {
                                         pred: edge.from,
-                                        value: *val,
+                                        value: val,
                                         handler: h,
                                     },
                                 ));
@@ -1589,13 +1961,13 @@ fn verify_dominance(
                             let Some(def) = module.inst(def_inst) else {
                                 continue;
                             };
-                            let Some(&di) = index.get(&def.block) else {
+                            let Some(di) = index.get(def.block) else {
                                 continue;
                             };
                             if !vdom.is_pt_reachable(use_pt) {
                                 continue;
                             }
-                            let def_p = inst_pos.get(&def_inst).copied().unwrap_or(usize::MAX);
+                            let def_p = inst_pos.get(def_inst).unwrap_or(usize::MAX);
                             let def_pt = vdom.def_pt(di, def_p);
                             if !vdom.dominates_pt(def_pt, use_pt) {
                                 report.errors.push(err(
@@ -1603,7 +1975,7 @@ fn verify_dominance(
                                     Some(inst_id),
                                     VerifyErrorKind::PhiUseNotDominated {
                                         pred: edge.from,
-                                        value: *val,
+                                        value: val,
                                         def_block: def.block,
                                     },
                                 ));
@@ -1619,10 +1991,10 @@ fn verify_dominance(
                 match v.def {
                     ValueDef::Param(_) | ValueDef::Const(_) => {}
                     ValueDef::ExceptionParam(h) => {
-                        if !defined.contains(&val) {
+                        if !defined.contains(val) {
                             return;
                         }
-                        let Some(&hi) = index.get(&h) else { return };
+                        let Some(hi) = index.get(h) else { return };
                         let h_pt = vdom.entry_pt(hi);
                         if bb_reachable && !vdom.dominates_pt(h_pt, bb_entry_pt) {
                             report.errors.push(err(
@@ -1636,14 +2008,14 @@ fn verify_dominance(
                         }
                     }
                     ValueDef::Inst(def_inst) => {
-                        if !defined.contains(&val) {
+                        if !defined.contains(val) {
                             return;
                         }
                         let Some(def) = module.inst(def_inst) else {
                             return;
                         };
                         if def.block == bb {
-                            let def_p = inst_pos.get(&def_inst).copied().unwrap_or(usize::MAX);
+                            let def_p = inst_pos.get(def_inst).unwrap_or(usize::MAX);
                             if def_p >= pos {
                                 report.errors.push(err(
                                     Some(bb),
@@ -1653,13 +2025,13 @@ fn verify_dominance(
                             }
                             return;
                         }
-                        let Some(&di) = index.get(&def.block) else {
+                        let Some(di) = index.get(def.block) else {
                             return;
                         };
                         if !bb_reachable {
                             return;
                         }
-                        let def_p = inst_pos.get(&def_inst).copied().unwrap_or(usize::MAX);
+                        let def_p = inst_pos.get(def_inst).unwrap_or(usize::MAX);
                         let def_pt = vdom.def_pt(di, def_p);
                         if !vdom.dominates_pt(def_pt, bb_entry_pt) {
                             report.errors.push(err(
@@ -1881,7 +2253,7 @@ pub fn verify_module(module: &Module) -> VerifyReport {
 
     let mut method_claimed_by: Vec<Option<ClassId>> = vec![None; module.functions.len()];
     let effective_static = classify_module_effective_static_types(module);
-    let mut explicit_shape_by_rep: HashMap<ClassId, StaticClassType> = HashMap::new();
+    let mut explicit_shape_by_rep: DetHashMap<ClassId, StaticClassType> = DetHashMap::default();
     for (ci, cls) in module.classes.iter().enumerate() {
         let rep = effective_static.desc_canon[ci];
         if rep.index() == ci && !cls.static_type.is_default_regular() {
@@ -2303,9 +2675,10 @@ pub fn verify_module(module: &Module) -> VerifyReport {
         &mut report.errors,
     );
 
-    let mut global_blocks: HashSet<BlockId> = HashSet::with_capacity(module.blocks.len());
-    let mut global_insts: HashSet<InstId> = HashSet::with_capacity(module.insts.len());
-    let mut global_values: HashSet<ValueId> = HashSet::with_capacity(module.values.len());
+    let mut global_blocks: BoundedGlobalSet<BlockId> = BoundedGlobalSet::new(module.blocks.len());
+    let mut global_insts: BoundedGlobalSet<InstId> = BoundedGlobalSet::new(module.insts.len());
+    let mut global_values: BoundedGlobalSet<ValueId> = BoundedGlobalSet::new(module.values.len());
+    let mut scratch = VerifyScratch::for_module(module);
 
     for (fi, func) in module.functions.iter().enumerate() {
         let fid = FuncId::new(fi as u32);
@@ -2368,9 +2741,9 @@ pub fn verify_module(module: &Module) -> VerifyReport {
             }
         }
 
-        let mut func_unique_blocks: HashSet<BlockId> = HashSet::with_capacity(func.blocks.len());
+        scratch.func_blocks.reset();
         for &bb in &func.blocks {
-            if func_unique_blocks.insert(bb) && !global_blocks.insert(bb) {
+            if scratch.func_blocks.insert(bb) && !global_blocks.insert(bb) {
                 report.errors.push(VerifyError {
                     func: Some(fid),
                     block: Some(bb),
@@ -2379,9 +2752,9 @@ pub fn verify_module(module: &Module) -> VerifyReport {
                 });
             }
         }
-        let mut func_unique_vals: HashSet<ValueId> = HashSet::new();
+        scratch.defined.reset();
         for &v in func.params.iter().chain(func.frame_init_consts.iter()) {
-            if func_unique_vals.insert(v) && !global_values.insert(v) {
+            if scratch.defined.insert(v) && !global_values.insert(v) {
                 report.errors.push(VerifyError {
                     func: Some(fid),
                     block: None,
@@ -2392,8 +2765,7 @@ pub fn verify_module(module: &Module) -> VerifyReport {
         }
         for region in &func.try_regions {
             for catch in &region.catches {
-                if func_unique_vals.insert(catch.exception)
-                    && !global_values.insert(catch.exception)
+                if scratch.defined.insert(catch.exception) && !global_values.insert(catch.exception)
                 {
                     report.errors.push(VerifyError {
                         func: Some(fid),
@@ -2404,15 +2776,15 @@ pub fn verify_module(module: &Module) -> VerifyReport {
                 }
             }
         }
-        let mut func_unique_insts: HashSet<InstId> = HashSet::new();
-        let mut seen_func_blocks: HashSet<BlockId> = HashSet::with_capacity(func.blocks.len());
+        scratch.seen_insts.reset();
+        scratch.func_blocks.reset();
         for &bb in &func.blocks {
-            if !seen_func_blocks.insert(bb) {
+            if !scratch.func_blocks.insert(bb) {
                 continue;
             }
             if let Some(block) = module.block(bb) {
                 for &iid in &block.insts {
-                    if func_unique_insts.insert(iid) && !global_insts.insert(iid) {
+                    if scratch.seen_insts.insert(iid) && !global_insts.insert(iid) {
                         report.errors.push(VerifyError {
                             func: Some(fid),
                             block: Some(bb),
@@ -2422,7 +2794,7 @@ pub fn verify_module(module: &Module) -> VerifyReport {
                     }
                     if let Some(inst) = module.inst(iid)
                         && let Some(res) = inst.result
-                        && func_unique_vals.insert(res)
+                        && scratch.defined.insert(res)
                         && !global_values.insert(res)
                     {
                         report.errors.push(VerifyError {
@@ -2436,9 +2808,7 @@ pub fn verify_module(module: &Module) -> VerifyReport {
             }
         }
 
-        let fr = verify_func(module, fid);
-        report.errors.extend(fr.errors);
-        report.warnings.extend(fr.warnings);
+        verify_func_with_scratch(module, fid, &mut scratch, &mut report);
     }
 
     for val in &module.values {

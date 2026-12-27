@@ -654,6 +654,40 @@ impl<'m> TaintProblem<'m> {
             .map(|(k, v)| (k, v.into_boxed_slice()))
             .collect();
 
+        let mut all_enter_vec: Vec<(u32, u32)> = Vec::with_capacity(harness_roots.len());
+        let mut harness_callee_set = FuncBitSet::new(n_funcs);
+        let mut raw_roots_by_h_call: DetHashMap<InstId, Vec<(u32, u32)>> = DetHashMap::default();
+        let mut raw_roots_by_callee: DetHashMap<FuncId, Vec<(u32, u32)>> = DetHashMap::default();
+        let mut raw_roots_by_callee_class: DetHashMap<ClassId, Vec<(u32, u32)>> =
+            DetHashMap::default();
+        let mut raw_roots_no_callee_class: Vec<(u32, u32)> = Vec::new();
+        for &(ri, h_call, h_idx, callee) in &harness_roots {
+            let pair = (ri, h_idx);
+            all_enter_vec.push(pair);
+            let _ = harness_callee_set.set(callee.index());
+            raw_roots_by_h_call.entry(h_call).or_default().push(pair);
+            raw_roots_by_callee.entry(callee).or_default().push(pair);
+            match self.links.func_class(callee) {
+                Some(cid) => raw_roots_by_callee_class.entry(cid).or_default().push(pair),
+                None => raw_roots_no_callee_class.push(pair),
+            }
+        }
+        let all_enter_roots: EnterRootsSlice = std::rc::Rc::from(all_enter_vec);
+        let roots_by_h_call: DetHashMap<InstId, Box<[(u32, u32)]>> = raw_roots_by_h_call
+            .into_iter()
+            .map(|(k, v)| (k, v.into_boxed_slice()))
+            .collect();
+        let roots_by_callee: DetHashMap<FuncId, Box<[(u32, u32)]>> = raw_roots_by_callee
+            .into_iter()
+            .map(|(k, v)| (k, v.into_boxed_slice()))
+            .collect();
+        let roots_by_callee_class: DetHashMap<ClassId, Box<[(u32, u32)]>> =
+            raw_roots_by_callee_class
+                .into_iter()
+                .map(|(k, v)| (k, v.into_boxed_slice()))
+                .collect();
+        let roots_no_callee_class = raw_roots_no_callee_class.into_boxed_slice();
+
         let is_r2 = matches!(*self.oracle.borrow(), Oracle::Rung2(..));
         if is_r2 {
             self.ensure_heap_site_index();
@@ -1714,6 +1748,12 @@ impl<'m> TaintProblem<'m> {
             profile_roots: profile_roots.into_boxed_slice(),
             pids_of_root_bits,
             harness_roots: harness_roots.into_boxed_slice(),
+            all_enter_roots,
+            harness_callee_set,
+            roots_by_h_call,
+            roots_by_callee,
+            roots_by_callee_class,
+            roots_no_callee_class,
             pid_harness_h_indices,
             user_call_roots_of_func,
             pid_user_call_roots,

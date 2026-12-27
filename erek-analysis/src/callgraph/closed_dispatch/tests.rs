@@ -3321,24 +3321,22 @@ fn lazy_caller_escape_cache_and_cyclic_backedge_phi_soundness() {
         func_has_pta_unmodeled_mut: &empty_unmod,
         param_flow: &empty_param_flow,
     };
-    let mut cache_slot: Option<super::reactive_sealing::CallerUsesMap> = None;
+    let mod_uses = erek_ir::usedef::ModuleUses::build(&m);
     assert!(
         !super::reactive_sealing::caller_escapes_call_result(
             &esc_env,
             driver_fn,
             ms_call_iid,
-            &mut cache_slot,
+            &mod_uses,
         )
         .escapes
     );
-    let cached_entries = cache_slot.as_ref().expect("lazy cache populated").len();
-    assert!(cached_entries > 64);
     assert!(
         super::reactive_sealing::caller_escapes_call_result(
             &esc_env,
             driver_fn,
             me_call_iid,
-            &mut cache_slot,
+            &mod_uses,
         )
         .escapes
     );
@@ -3347,11 +3345,10 @@ fn lazy_caller_escape_cache_and_cyclic_backedge_phi_soundness() {
             &esc_env,
             driver_fn,
             ml_call_iid,
-            &mut cache_slot,
+            &mod_uses,
         )
         .escapes
     );
-    assert_eq!(cache_slot.as_ref().unwrap().len(), cached_entries);
 
     let closed = ClosedDispatchIndex::build_default(&m, &links, &base_cg, &NoAliasOracle, None);
 
@@ -3462,8 +3459,7 @@ fn singleton_owner_sticky_conflict_and_unique_home_owner_combinatorics() {
 #[test]
 fn may_reach_unclean_fresh_alloc_val_and_must_be_user_cls_walk_nested_mov_and_phi() {
     use super::reactive_sealing::{
-        build_func_uses_map, may_reach_unclean_fresh_alloc_val, must_be_obj_lit_val,
-        must_be_user_cls_val,
+        FuncUsesView, may_reach_unclean_fresh_alloc_val, must_be_obj_lit_val, must_be_user_cls_val,
     };
 
     let mut m = Module::new();
@@ -3673,8 +3669,8 @@ fn may_reach_unclean_fresh_alloc_val_and_must_be_user_cls_walk_nested_mov_and_ph
     let rep = erek_ir::verify::verify_module(&m);
     assert!(rep.is_ok(), "unit test IR must pass verifier: {rep:?}");
 
-    let fd = m.func(drv_fn).unwrap();
-    let uses_of = build_func_uses_map(&m, fd);
+    let mod_uses = erek_ir::usedef::ModuleUses::build(&m);
+    let uses_of = FuncUsesView::new(&mod_uses, drv_fn);
 
     assert!(
         may_reach_unclean_fresh_alloc_val(&m, &uses_of, outer_phi_unclean, store_iid),
@@ -3705,4 +3701,241 @@ fn may_reach_unclean_fresh_alloc_val_and_must_be_user_cls_walk_nested_mov_and_ph
     );
     assert!(must_be_obj_lit_val(&m, phi_loop_lit));
     assert!(!must_be_obj_lit_val(&m, self_phi));
+}
+
+#[test]
+fn multi_hundred_class_reactive_named_store_cascade_and_all_props_buckets_converge() {
+    const N_CLASSES: usize = 256;
+    const CASCADE_END: usize = 128;
+    const ALL_PROPS_END: usize = 160;
+
+    for with_unsealed_mutator in [false, true] {
+        let mut m = mk_module();
+        let base_view_sym = m.sym.intern("BaseView");
+        let obs_sym = m.sym.intern("CellBox");
+        let escaped_root_sym = m.sym.intern("__escaped_root__");
+        let escaped_spread_sym = m.sym.intern("__escaped_spread__");
+        let escaped_prop_sym = m.sym.intern("__escaped_prop__");
+
+        let mut target_fns = Vec::with_capacity(N_CLASSES);
+        let mut ctors = Vec::with_capacity(N_CLASSES);
+        let mut getters = Vec::with_capacity(N_CLASSES);
+        let mut renders = Vec::with_capacity(N_CLASSES);
+        let mut wrapper_meta = Vec::with_capacity(N_CLASSES);
+        let mut render_calls = Vec::with_capacity(N_CLASSES);
+
+        for i in 0..N_CLASSES {
+            let (tfn, t_bb, _) =
+                add_fn(&mut m, &format!("fnTarget_{i}"), FunctionKind::Function, 0);
+            emit_void(&mut m, t_bb, Op::Return { value: None });
+            target_fns.push(tfn);
+
+            let (ctor, c_bb, c_p) = add_fn(
+                &mut m,
+                &format!("CascadeView_{i}"),
+                FunctionKind::Constructor,
+                2,
+            );
+            let c_self = emit(&mut m, c_bb, Op::LoadFunction);
+            let (_, this_v) = emit_call(
+                &mut m,
+                c_bb,
+                c_self,
+                None,
+                vec![c_p[3], c_p[4]],
+                CallKind::Super,
+            );
+            let obs_ctor = emit(
+                &mut m,
+                c_bb,
+                Op::TryGetGlobal {
+                    name: obs_sym,
+                    default: None,
+                },
+            );
+            let fn_ref = load_method_ref(&mut m, c_bb, tfn);
+            let prop_str = load_string(&mut m, c_bb, "val");
+            let (w_iid, w_val) = emit_call(
+                &mut m,
+                c_bb,
+                obs_ctor,
+                None,
+                vec![fn_ref, this_v, prop_str],
+                CallKind::New,
+            );
+            store_prop(&mut m, c_bb, this_v, "__val", w_val);
+            emit_void(
+                &mut m,
+                c_bb,
+                Op::Return {
+                    value: Some(this_v),
+                },
+            );
+            ctors.push(ctor);
+            wrapper_meta.push((w_iid, ctor, fn_ref));
+
+            let (g_fn, g_bb, g_p) =
+                add_fn(&mut m, &format!("get_val_{i}"), FunctionKind::Getter, 0);
+            let b_w = load_prop(&mut m, g_bb, g_p[2], "__val");
+            let b_get = load_prop(&mut m, g_bb, b_w, "get");
+            let (_, b_res) = emit_call(&mut m, g_bb, b_get, Some(b_w), vec![], CallKind::Dynamic);
+            emit_void(&mut m, g_bb, Op::Return { value: Some(b_res) });
+            getters.push(g_fn);
+
+            let (r_fn, r_bb, r_p) = add_fn(
+                &mut m,
+                &format!("initialRender_{i}"),
+                FunctionKind::Function,
+                0,
+            );
+            let fn_val = load_prop(&mut m, r_bb, r_p[2], "val");
+            let (rcall, _) = emit_call(&mut m, r_bb, fn_val, None, vec![], CallKind::Dynamic);
+            emit_void(&mut m, r_bb, Op::Return { value: None });
+            renders.push(r_fn);
+            render_calls.push(rcall);
+        }
+
+        if with_unsealed_mutator {
+            let (_, mut_bb, mut_p) = add_fn(&mut m, "protoMutator", FunctionKind::Function, 2);
+            store_prop(&mut m, mut_bb, mut_p[3], "__proto__", mut_p[4]);
+            emit_void(&mut m, mut_bb, Op::Return { value: None });
+        }
+
+        let (_, main_bb, _) = add_fn(&mut m, "func_main_0", FunctionKind::Function, 0);
+        let vp_global = emit(
+            &mut m,
+            main_bb,
+            Op::TryGetGlobal {
+                name: base_view_sym,
+                default: None,
+            },
+        );
+        let undef_v = load_undef(&mut m, main_bb);
+        let mut cls_sites = Vec::with_capacity(N_CLASSES);
+        let mut insts = Vec::with_capacity(N_CLASSES);
+
+        for i in 0..N_CLASSES {
+            let cls_v = define_class(
+                &mut m,
+                main_bb,
+                ctors[i],
+                Some(vp_global),
+                &[
+                    ("val", getters[i], FunctionKind::Getter, false),
+                    ("initialRender", renders[i], FunctionKind::Function, false),
+                ],
+            );
+            cls_sites.push(def_inst(&m, cls_v));
+            let empty_o = alloc_object(&mut m, main_bb);
+            let (_, inst_v) = emit_call(
+                &mut m,
+                main_bb,
+                cls_v,
+                None,
+                vec![undef_v, empty_o],
+                CallKind::New,
+            );
+            let ir_cal = load_prop(&mut m, main_bb, inst_v, "initialRender");
+            let _ = emit_call(
+                &mut m,
+                main_bb,
+                ir_cal,
+                Some(inst_v),
+                vec![],
+                CallKind::Dynamic,
+            );
+            insts.push(inst_v);
+        }
+
+        for i in 0..(CASCADE_END - 1) {
+            store_prop(&mut m, main_bb, insts[i], "peer", insts[i + 1]);
+        }
+        for i in ALL_PROPS_END..(N_CLASSES - 1) {
+            store_prop(&mut m, main_bb, insts[i], "peer", insts[i + 1]);
+        }
+        emit_void(
+            &mut m,
+            main_bb,
+            Op::StoreGlobal {
+                name: escaped_root_sym,
+                value: insts[0],
+            },
+        );
+        for &inst_v in &insts[CASCADE_END..ALL_PROPS_END] {
+            let spread_dst = alloc_object(&mut m, main_bb);
+            emit_void(
+                &mut m,
+                main_bb,
+                Op::CopyDataProps {
+                    dst: spread_dst,
+                    src: inst_v,
+                },
+            );
+            emit_void(
+                &mut m,
+                main_bb,
+                Op::StoreGlobal {
+                    name: escaped_spread_sym,
+                    value: spread_dst,
+                },
+            );
+            let leaked_p = load_prop(&mut m, main_bb, inst_v, "__val");
+            emit_void(
+                &mut m,
+                main_bb,
+                Op::StoreGlobal {
+                    name: escaped_prop_sym,
+                    value: leaked_p,
+                },
+            );
+        }
+        emit_void(&mut m, main_bb, Op::Return { value: None });
+
+        let links = ModuleLinkTable::build(&m);
+        let mut reactive = new_reactive_for(&m, &links, &BTreeMap::new());
+        reactive.reactive_view_classes.extend(cls_sites);
+        for (w_iid, ctor, fn_ref) in wrapper_meta {
+            reactive.wrapper_calls.insert(
+                w_iid,
+                WrapperCallSite {
+                    func: ctor,
+                    kind: ReactiveWrapperKind::ObservedLocal,
+                    init_arg: Some(fn_ref),
+                    channel_domain: None,
+                    channel_key_val: None,
+                    channel_key: None,
+                    channel_two_way: false,
+                },
+            );
+        }
+        let base_cg = CallGraph::build_with_reactive(&m, &links, &reactive);
+        let closed = ClosedDispatchIndex::build_default_with_reactive(
+            &m,
+            &links,
+            &reactive,
+            &base_cg,
+            &NoAliasOracle,
+            None,
+        );
+        assert!(closed.status().is_converged());
+
+        for (i, &rcall) in render_calls.iter().enumerate().take(ALL_PROPS_END) {
+            assert!(
+                !closed.is_call_closed(rcall),
+                "escaped cascade/AllProps class {i} (unsealed_mut={with_unsealed_mutator}) must unseal wrapper"
+            );
+        }
+        if !with_unsealed_mutator {
+            for i in ALL_PROPS_END..N_CLASSES {
+                assert!(
+                    closed.is_call_closed(render_calls[i]),
+                    "isolated sealed island class {i} must stay closed"
+                );
+                assert_eq!(
+                    closed.resolved_callees(render_calls[i]),
+                    Some(&[target_fns[i]][..]),
+                );
+            }
+        }
+    }
 }

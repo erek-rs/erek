@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use erek_ir::{FuncId, InstId};
 use hashbrown::HashTable;
 
-use crate::dataflow::pta::{DeltaScratch, HybridBitSet};
+use crate::dataflow::pta::{DeltaScratch, HybridBitSet, WordAcc};
 use crate::execution::{CancelToken, ExecutionError, check_cancel};
 
 use super::solver::{DetHashMap, DetHashSet};
@@ -15,6 +15,506 @@ use super::{RawPathEdge, ZERO_ANCHOR_ID};
 
 const NO_DELTA_SLOT: u32 = u32::MAX;
 const REACHED_UNC_BIT: u32 = 0x8000_0000;
+const COMPACT_SPILLED_BIT: u64 = 1u64 << 63;
+const COMPACT_SLAB_IDX_MASK: u64 = 0x7fff_ffff_ffff_ffff;
+
+/// Compact 8-byte procedure-entry local `AnchorId` set (`#99`, `N20`):
+/// - Inline (`(self.0 & (1 << 63)) == 0`): 63-bit mask for local `AnchorId`s `0..63`
+///   (`0` = empty, bit `a` = `1u64 << a` for `a < 63`).
+/// - Spilled (`(self.0 & (1 << 63)) != 0`): `(self.0 & 0x7fff_ffff_ffff_ffff) as usize`
+///   indexes a guaranteed non-empty [`HybridBitSet`] in `anchor_slab`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct CompactAnchors(u64);
+
+const _: () = assert!(core::mem::size_of::<CompactAnchors>() == 8);
+
+impl CompactAnchors {
+    #[inline(always)]
+    pub(super) const fn new() -> Self {
+        Self(0)
+    }
+
+    #[inline(always)]
+    pub(super) const fn is_spilled(self) -> bool {
+        (self.0 & COMPACT_SPILLED_BIT) != 0
+    }
+
+    #[inline(always)]
+    pub(super) const fn from_slab_index(idx: usize) -> Self {
+        assert!(
+            (idx as u64) < COMPACT_SPILLED_BIT,
+            "CompactAnchors anchor_slab overflow"
+        );
+        Self(COMPACT_SPILLED_BIT | (idx as u64))
+    }
+
+    #[inline(always)]
+    fn slab_index(self) -> usize {
+        (self.0 & COMPACT_SLAB_IDX_MASK) as usize
+    }
+
+    #[inline]
+    fn alloc_spilled(slab: &mut Vec<HybridBitSet>, set: HybridBitSet) -> Self {
+        debug_assert!(!set.is_empty());
+        let idx = slab.len();
+        slab.push(set);
+        Self::from_slab_index(idx)
+    }
+
+    #[inline]
+    fn inline_mask_to_hybrid(mut mask: u64) -> HybridBitSet {
+        let mut set = HybridBitSet::new();
+        while mask != 0 {
+            let tz = mask.trailing_zeros();
+            mask &= mask - 1;
+            set.insert(tz);
+        }
+        set
+    }
+
+    #[inline(always)]
+    pub(super) fn is_empty(&self, slab: &[HybridBitSet]) -> bool {
+        debug_assert!(!self.is_spilled() || !slab[self.slab_index()].is_empty());
+        let _ = slab;
+        self.0 == 0
+    }
+
+    #[inline]
+    pub(super) fn len(&self, slab: &[HybridBitSet]) -> usize {
+        if !self.is_spilled() {
+            self.0.count_ones() as usize
+        } else {
+            slab[self.slab_index()].len()
+        }
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, slab: &[HybridBitSet], aid: u32) -> bool {
+        if !self.is_spilled() {
+            aid < 63 && ((self.0 >> aid) & 1) != 0
+        } else {
+            slab[self.slab_index()].contains(aid)
+        }
+    }
+
+    #[inline]
+    pub(super) fn for_each(&self, slab: &[HybridBitSet], mut f: impl FnMut(u32)) {
+        if !self.is_spilled() {
+            let mut m = self.0;
+            while m != 0 {
+                let tz = m.trailing_zeros();
+                m &= m - 1;
+                f(tz);
+            }
+        } else {
+            for aid in slab[self.slab_index()].iter() {
+                f(aid);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn try_for_each<E>(
+        &self,
+        slab: &[HybridBitSet],
+        mut f: impl FnMut(u32) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if !self.is_spilled() {
+            let mut m = self.0;
+            while m != 0 {
+                let tz = m.trailing_zeros();
+                m &= m - 1;
+                f(tz)?;
+            }
+        } else {
+            for aid in slab[self.slab_index()].iter() {
+                f(aid)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn is_subset_of_hybrid(&self, slab: &[HybridBitSet], sup: &HybridBitSet) -> bool {
+        if self.0 == 0 {
+            return true;
+        }
+        if !self.is_spilled() {
+            if (self.0.count_ones() as usize) > sup.len() {
+                return false;
+            }
+            let mut m = self.0;
+            while m != 0 {
+                let tz = m.trailing_zeros();
+                m &= m - 1;
+                if !sup.contains(tz) {
+                    return false;
+                }
+            }
+            true
+        } else {
+            slab[self.slab_index()].is_subset_of(sup)
+        }
+    }
+
+    #[inline]
+    pub(super) fn union_diff_into_hybrid(
+        &self,
+        slab: &[HybridBitSet],
+        settled: &HybridBitSet,
+        delta: &mut HybridBitSet,
+    ) -> usize {
+        if self.0 == 0 {
+            return 0;
+        }
+        if !self.is_spilled() {
+            let mut m = self.0;
+            let mut added = 0usize;
+            while m != 0 {
+                let tz = m.trailing_zeros();
+                m &= m - 1;
+                if !settled.contains(tz) && delta.insert(tz) {
+                    added += 1;
+                }
+            }
+            added
+        } else {
+            HybridBitSet::union_diff_into(&slab[self.slab_index()], settled, delta)
+        }
+    }
+
+    #[inline]
+    pub(super) fn superset_of_hybrid(&self, slab: &[HybridBitSet], subset: &HybridBitSet) -> bool {
+        if subset.is_empty() {
+            return true;
+        }
+        if !self.is_spilled() {
+            if subset.len() > (self.0.count_ones() as usize) {
+                return false;
+            }
+            for id in subset.iter() {
+                if id >= 63 || ((self.0 >> id) & 1) == 0 {
+                    return false;
+                }
+            }
+            true
+        } else {
+            subset.is_subset_of(&slab[self.slab_index()])
+        }
+    }
+
+    #[inline]
+    pub(super) fn or_into_word_acc(&self, slab: &[HybridBitSet], acc: &mut WordAcc) {
+        if self.0 == 0 {
+            return;
+        }
+        if self.is_spilled() {
+            acc.or_bitset(&slab[self.slab_index()]);
+            return;
+        }
+        let mut m = self.0;
+        while m != 0 {
+            let mut chunk = HybridBitSet::new();
+            for _ in 0..4 {
+                if m == 0 {
+                    break;
+                }
+                let tz = m.trailing_zeros();
+                m &= m - 1;
+                chunk.insert(tz);
+            }
+            acc.or_bitset(&chunk);
+        }
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, slab: &mut Vec<HybridBitSet>, aid: u32) -> bool {
+        if !self.is_spilled() {
+            if aid < 63 {
+                let bit = 1u64 << aid;
+                if (self.0 & bit) != 0 {
+                    return false;
+                }
+                self.0 |= bit;
+                true
+            } else {
+                let mut set = Self::inline_mask_to_hybrid(self.0);
+                set.insert(aid);
+                *self = Self::alloc_spilled(slab, set);
+                true
+            }
+        } else {
+            slab[self.slab_index()].insert(aid)
+        }
+    }
+
+    pub(super) fn propagate_from_hybrid(
+        &mut self,
+        slab: &mut Vec<HybridBitSet>,
+        src: &HybridBitSet,
+        delta: &mut HybridBitSet,
+    ) -> usize {
+        if src.is_empty() {
+            return 0;
+        }
+        if self.is_spilled() {
+            return HybridBitSet::propagate_into(src, &mut slab[self.slab_index()], delta);
+        }
+        if src.len() <= 63 {
+            let mut src_mask = 0u64;
+            let mut has_hi = false;
+            for id in src.iter() {
+                if id >= 63 {
+                    has_hi = true;
+                    break;
+                }
+                src_mask |= 1u64 << id;
+            }
+            if !has_hi {
+                let diff = src_mask & !self.0;
+                if diff == 0 {
+                    return 0;
+                }
+                self.0 |= diff;
+                let mut m = diff;
+                while m != 0 {
+                    let tz = m.trailing_zeros();
+                    delta.insert(tz);
+                    m &= m - 1;
+                }
+                return diff.count_ones() as usize;
+            }
+        }
+        if self.0 == 0 {
+            let added = src.len();
+            delta.union_with(src);
+            *self = Self::alloc_spilled(slab, src.clone());
+            added
+        } else {
+            let mut set = Self::inline_mask_to_hybrid(self.0);
+            let added = HybridBitSet::propagate_into(src, &mut set, delta);
+            *self = Self::alloc_spilled(slab, set);
+            added
+        }
+    }
+
+    pub(super) fn propagate_from_compact(
+        src: Self,
+        dst: &mut Self,
+        slab: &mut Vec<HybridBitSet>,
+        delta: &mut HybridBitSet,
+    ) -> usize {
+        if src.0 == 0 {
+            return 0;
+        }
+        if !src.is_spilled() && !dst.is_spilled() {
+            let diff = src.0 & !dst.0;
+            if diff == 0 {
+                return 0;
+            }
+            dst.0 |= diff;
+            let mut m = diff;
+            while m != 0 {
+                let tz = m.trailing_zeros();
+                delta.insert(tz);
+                m &= m - 1;
+            }
+            return diff.count_ones() as usize;
+        }
+        if !src.is_spilled() {
+            let dst_set = &mut slab[dst.slab_index()];
+            let mut m = src.0;
+            let mut added = 0usize;
+            while m != 0 {
+                let tz = m.trailing_zeros();
+                m &= m - 1;
+                if dst_set.insert(tz) {
+                    delta.insert(tz);
+                    added += 1;
+                }
+            }
+            return added;
+        }
+        let src_idx = src.slab_index();
+        if !dst.is_spilled() {
+            if dst.0 == 0 {
+                let cloned = slab[src_idx].clone();
+                let added = cloned.len();
+                delta.union_with(&cloned);
+                *dst = Self::alloc_spilled(slab, cloned);
+                added
+            } else {
+                let mut set = Self::inline_mask_to_hybrid(dst.0);
+                let added = HybridBitSet::propagate_into(&slab[src_idx], &mut set, delta);
+                *dst = Self::alloc_spilled(slab, set);
+                added
+            }
+        } else {
+            let dst_idx = dst.slab_index();
+            if src_idx == dst_idx {
+                return 0;
+            }
+            if dst_idx < src_idx {
+                let (left, right) = slab.split_at_mut(src_idx);
+                HybridBitSet::propagate_into(&right[0], &mut left[dst_idx], delta)
+            } else {
+                let (left, right) = slab.split_at_mut(dst_idx);
+                HybridBitSet::propagate_into(&left[src_idx], &mut right[0], delta)
+            }
+        }
+    }
+
+    pub(super) fn union_from_hybrid(
+        &mut self,
+        slab: &mut Vec<HybridBitSet>,
+        src: &HybridBitSet,
+    ) -> usize {
+        if src.is_empty() {
+            return 0;
+        }
+        if self.is_spilled() {
+            return slab[self.slab_index()].union_with(src);
+        }
+        if src.len() <= 63 {
+            let mut src_mask = 0u64;
+            let mut has_hi = false;
+            for id in src.iter() {
+                if id >= 63 {
+                    has_hi = true;
+                    break;
+                }
+                src_mask |= 1u64 << id;
+            }
+            if !has_hi {
+                let diff = src_mask & !self.0;
+                self.0 |= diff;
+                return diff.count_ones() as usize;
+            }
+        }
+        if self.0 == 0 {
+            let added = src.len();
+            *self = Self::alloc_spilled(slab, src.clone());
+            added
+        } else {
+            let mut set = Self::inline_mask_to_hybrid(self.0);
+            let added = set.union_with(src);
+            *self = Self::alloc_spilled(slab, set);
+            added
+        }
+    }
+
+    pub(super) fn union_from_compact(
+        src: Self,
+        dst: &mut Self,
+        slab: &mut Vec<HybridBitSet>,
+    ) -> usize {
+        if src.0 == 0 {
+            return 0;
+        }
+        if !src.is_spilled() && !dst.is_spilled() {
+            let diff = src.0 & !dst.0;
+            dst.0 |= diff;
+            return diff.count_ones() as usize;
+        }
+        if !src.is_spilled() {
+            let dst_set = &mut slab[dst.slab_index()];
+            let mut m = src.0;
+            let mut added = 0usize;
+            while m != 0 {
+                let tz = m.trailing_zeros();
+                m &= m - 1;
+                if dst_set.insert(tz) {
+                    added += 1;
+                }
+            }
+            return added;
+        }
+        let src_idx = src.slab_index();
+        if !dst.is_spilled() {
+            if dst.0 == 0 {
+                let cloned = slab[src_idx].clone();
+                let added = cloned.len();
+                *dst = Self::alloc_spilled(slab, cloned);
+                added
+            } else {
+                let mut set = Self::inline_mask_to_hybrid(dst.0);
+                let added = set.union_with(&slab[src_idx]);
+                *dst = Self::alloc_spilled(slab, set);
+                added
+            }
+        } else {
+            let dst_idx = dst.slab_index();
+            if src_idx == dst_idx {
+                return 0;
+            }
+            if dst_idx < src_idx {
+                let (left, right) = slab.split_at_mut(src_idx);
+                left[dst_idx].union_with(&right[0])
+            } else {
+                let (left, right) = slab.split_at_mut(dst_idx);
+                right[0].union_with(&left[src_idx])
+            }
+        }
+    }
+
+    /// Merge uniquely-owned `src` (already detached via `std::mem::take`) into
+    /// `dst`, transferring ownership in `O(1)` when `dst` is empty and
+    /// immediately freeing `src`'s spilled [`HybridBitSet`] buffer when merged.
+    pub(super) fn union_consuming_compact(
+        src: Self,
+        dst: &mut Self,
+        slab: &mut [HybridBitSet],
+    ) -> usize {
+        if src.0 == 0 {
+            return 0;
+        }
+        if dst.is_empty(slab) {
+            let added = src.len(slab);
+            *dst = src;
+            return added;
+        }
+        if !src.is_spilled() && !dst.is_spilled() {
+            let diff = src.0 & !dst.0;
+            dst.0 |= diff;
+            return diff.count_ones() as usize;
+        }
+        if !src.is_spilled() {
+            let dst_set = &mut slab[dst.slab_index()];
+            let mut m = src.0;
+            let mut added = 0usize;
+            while m != 0 {
+                let tz = m.trailing_zeros();
+                m &= m - 1;
+                if dst_set.insert(tz) {
+                    added += 1;
+                }
+            }
+            return added;
+        }
+        let src_idx = src.slab_index();
+        if !dst.is_spilled() {
+            let old_dst_len = dst.0.count_ones() as usize;
+            let mut set = std::mem::take(&mut slab[src_idx]);
+            let mut m = dst.0;
+            while m != 0 {
+                let tz = m.trailing_zeros();
+                m &= m - 1;
+                set.insert(tz);
+            }
+            let added = set.len() - old_dst_len;
+            slab[src_idx] = set;
+            *dst = Self::from_slab_index(src_idx);
+            added
+        } else {
+            let dst_idx = dst.slab_index();
+            if src_idx == dst_idx {
+                return 0;
+            }
+            let src_set = std::mem::take(&mut slab[src_idx]);
+            slab[dst_idx].union_with(&src_set)
+        }
+    }
+}
 
 /// Insertion-ordered compact set of interned IDs (`u32`), avoiding heap
 /// `HashSet` allocation or `HashSet::clear()` overhead on `<= 8`-item sets.
@@ -242,16 +742,18 @@ impl FuncAnchorTable {
 
 pub(super) struct SettledFactoredGraph {
     pub(super) node_facts: Vec<(InstId, u32)>,
-    pub(super) node_anchors: Vec<HybridBitSet>,
+    pub(super) node_anchors: Vec<CompactAnchors>,
+    pub(super) anchor_slab: Vec<HybridBitSet>,
     pub(super) total_path_edges: usize,
 }
 
-/// Factored intraprocedural `(InstId, u32)` graph with `64`-bit word `HybridBitSet`
-/// anchor propagation (`#99`).
+/// Factored intraprocedural `(InstId, u32)` graph with `8`-byte [`CompactAnchors`]
+/// inline `63`-bit masks + spilled `anchor_slab` (`#99`).
 pub(super) struct FactoredGraph {
     v_nodes: Vec<(InstId, u32)>,
     v_table: HashTable<u32>,
-    v_anchors: Vec<HybridBitSet>,
+    v_anchors: Vec<CompactAnchors>,
+    anchor_slab: Vec<HybridBitSet>,
     v_delta_slot: Vec<u32>,
     delta_slab: Vec<HybridBitSet>,
     free_delta_slots: Vec<u32>,
@@ -264,7 +766,7 @@ pub(super) struct FactoredGraph {
 
     unc_nodes: Vec<(InstId, u32)>,
     unc_table: HashTable<u32>,
-    unc_anchors: Vec<HybridBitSet>,
+    unc_anchors: Vec<CompactAnchors>,
 
     /// Deduplicated reached vertex tags (`vid.0` or `uv.0 | REACHED_UNC_BIT`) in
     /// exact first-arrival order (`N20`).
@@ -277,6 +779,7 @@ impl FactoredGraph {
             v_nodes: Vec::new(),
             v_table: HashTable::new(),
             v_anchors: Vec::new(),
+            anchor_slab: Vec::new(),
             v_delta_slot: Vec::new(),
             delta_slab: Vec::new(),
             free_delta_slots: Vec::new(),
@@ -299,8 +802,8 @@ impl FactoredGraph {
     }
 
     #[inline]
-    pub(super) fn anchors_of(&self, vid: VId) -> &HybridBitSet {
-        &self.v_anchors[vid.index()]
+    pub(super) fn anchors_of(&self, vid: VId) -> CompactAnchors {
+        self.v_anchors[vid.index()]
     }
 
     #[inline]
@@ -309,8 +812,13 @@ impl FactoredGraph {
     }
 
     #[inline]
-    pub(super) fn unc_anchors_of(&self, uv: UncVId) -> &HybridBitSet {
-        &self.unc_anchors[uv.index()]
+    pub(super) fn unc_anchors_of(&self, uv: UncVId) -> CompactAnchors {
+        self.unc_anchors[uv.index()]
+    }
+
+    #[inline]
+    pub(super) fn anchor_slab(&self) -> &[HybridBitSet] {
+        &self.anchor_slab
     }
 
     #[inline]
@@ -376,7 +884,7 @@ impl FactoredGraph {
             detail: format!("FactoredGraph VId arena overflow ({})", self.v_nodes.len()),
         })?;
         self.v_nodes.push((inst, fact));
-        self.v_anchors.push(HybridBitSet::new());
+        self.v_anchors.push(CompactAnchors::new());
         self.v_delta_slot.push(NO_DELTA_SLOT);
         self.v_out_spans.push((0, 0));
         let nodes = &self.v_nodes;
@@ -436,7 +944,7 @@ impl FactoredGraph {
                 ),
             })?;
         self.unc_nodes.push((call_site, unc_fact));
-        self.unc_anchors.push(HybridBitSet::new());
+        self.unc_anchors.push(CompactAnchors::new());
         let nodes = &self.unc_nodes;
         self.unc_table.insert_unique(hash, id, |&existing| {
             let (ei, ef) = nodes[existing as usize];
@@ -513,7 +1021,7 @@ impl FactoredGraph {
     fn note_normal_first_reach(&mut self, vid: VId, inst: InstId, fact: u32) {
         let already_in_unc = self
             .lookup_unc_vid(inst, fact)
-            .is_some_and(|uv| !self.unc_anchors[uv.index()].is_empty());
+            .is_some_and(|uv| !self.unc_anchors[uv.index()].is_empty(&self.anchor_slab));
         if !already_in_unc {
             debug_assert_eq!(vid.0 & REACHED_UNC_BIT, 0);
             self.reached_order.push(vid.0);
@@ -524,7 +1032,7 @@ impl FactoredGraph {
     fn note_unc_first_reach(&mut self, uv: UncVId, call_site: InstId, unc_fact: u32) {
         let already_in_norm = self
             .lookup_vid(call_site, unc_fact)
-            .is_some_and(|v| !self.v_anchors[v.index()].is_empty());
+            .is_some_and(|v| !self.v_anchors[v.index()].is_empty(&self.anchor_slab));
         if !already_in_norm {
             debug_assert_eq!(uv.0 & REACHED_UNC_BIT, 0);
             self.reached_order.push(uv.0 | REACHED_UNC_BIT);
@@ -549,8 +1057,8 @@ impl FactoredGraph {
         anchor: u32,
     ) -> Result<bool, ExecutionError> {
         let idx = vid.index();
-        let was_empty = self.v_anchors[idx].is_empty();
-        if !self.v_anchors[idx].insert(anchor) {
+        let was_empty = self.v_anchors[idx].is_empty(&self.anchor_slab);
+        if !self.v_anchors[idx].insert(&mut self.anchor_slab, anchor) {
             return Ok(false);
         }
         if was_empty {
@@ -632,18 +1140,21 @@ impl FactoredGraph {
             return Ok(());
         }
         let dst_idx = dst_vid.index();
-        let was_empty = self.v_anchors[dst_idx].is_empty();
+        let was_empty = self.v_anchors[dst_idx].is_empty(&self.anchor_slab);
         let slot = self.v_delta_slot[dst_idx];
         let added = if slot != NO_DELTA_SLOT {
-            HybridBitSet::propagate_into(
+            self.v_anchors[dst_idx].propagate_from_hybrid(
+                &mut self.anchor_slab,
                 src,
-                &mut self.v_anchors[dst_idx],
                 &mut self.delta_slab[slot as usize],
             )
         } else {
             let mut tmp_delta = HybridBitSet::new();
-            let added =
-                HybridBitSet::propagate_into(src, &mut self.v_anchors[dst_idx], &mut tmp_delta);
+            let added = self.v_anchors[dst_idx].propagate_from_hybrid(
+                &mut self.anchor_slab,
+                src,
+                &mut tmp_delta,
+            );
             if added > 0 {
                 self.try_store_new_delta(dst_idx, tmp_delta)?;
             }
@@ -667,29 +1178,27 @@ impl FactoredGraph {
     ) -> Result<(), ExecutionError> {
         let dst_idx = dst_vid.index();
         let src_idx = src_vid.index();
-        if dst_idx == src_idx || self.v_anchors[src_idx].is_empty() {
+        let src = self.v_anchors[src_idx];
+        if dst_idx == src_idx || src.is_empty(&self.anchor_slab) {
             return Ok(());
         }
-        let was_empty = self.v_anchors[dst_idx].is_empty();
+        let was_empty = self.v_anchors[dst_idx].is_empty(&self.anchor_slab);
         let slot = self.v_delta_slot[dst_idx];
         let added = if slot != NO_DELTA_SLOT {
-            let delta = &mut self.delta_slab[slot as usize];
-            if dst_idx < src_idx {
-                let (left, right) = self.v_anchors.split_at_mut(src_idx);
-                HybridBitSet::propagate_into(&right[0], &mut left[dst_idx], delta)
-            } else {
-                let (left, right) = self.v_anchors.split_at_mut(dst_idx);
-                HybridBitSet::propagate_into(&left[src_idx], &mut right[0], delta)
-            }
+            CompactAnchors::propagate_from_compact(
+                src,
+                &mut self.v_anchors[dst_idx],
+                &mut self.anchor_slab,
+                &mut self.delta_slab[slot as usize],
+            )
         } else {
             let mut tmp_delta = HybridBitSet::new();
-            let added = if dst_idx < src_idx {
-                let (left, right) = self.v_anchors.split_at_mut(src_idx);
-                HybridBitSet::propagate_into(&right[0], &mut left[dst_idx], &mut tmp_delta)
-            } else {
-                let (left, right) = self.v_anchors.split_at_mut(dst_idx);
-                HybridBitSet::propagate_into(&left[src_idx], &mut right[0], &mut tmp_delta)
-            };
+            let added = CompactAnchors::propagate_from_compact(
+                src,
+                &mut self.v_anchors[dst_idx],
+                &mut self.anchor_slab,
+                &mut tmp_delta,
+            );
             if added > 0 {
                 self.try_store_new_delta(dst_idx, tmp_delta)?;
             }
@@ -710,10 +1219,11 @@ impl FactoredGraph {
         if src.is_empty() {
             return 0;
         }
-        let was_empty = self.unc_anchors[unc_vid.index()].is_empty();
-        let added = self.unc_anchors[unc_vid.index()].union_with(src);
+        let idx = unc_vid.index();
+        let was_empty = self.unc_anchors[idx].is_empty(&self.anchor_slab);
+        let added = self.unc_anchors[idx].union_from_hybrid(&mut self.anchor_slab, src);
         if added > 0 && was_empty {
-            let (call_site, d_unc) = self.unc_nodes[unc_vid.index()];
+            let (call_site, d_unc) = self.unc_nodes[idx];
             self.note_unc_first_reach(unc_vid, call_site, d_unc);
         }
         added
@@ -721,15 +1231,19 @@ impl FactoredGraph {
 
     /// Zero-copy union of `v_anchors[src_vid]` directly into `unc_anchors[unc_vid]` (`#99`).
     pub(super) fn union_unc_from_vid(&mut self, unc_vid: UncVId, src_vid: VId) -> usize {
-        let src = &self.v_anchors[src_vid.index()];
-        if src.is_empty() {
+        let src = self.v_anchors[src_vid.index()];
+        if src.is_empty(&self.anchor_slab) {
             return 0;
         }
-        let dst = &mut self.unc_anchors[unc_vid.index()];
-        let was_empty = dst.is_empty();
-        let added = dst.union_with(src);
+        let idx = unc_vid.index();
+        let was_empty = self.unc_anchors[idx].is_empty(&self.anchor_slab);
+        let added = CompactAnchors::union_from_compact(
+            src,
+            &mut self.unc_anchors[idx],
+            &mut self.anchor_slab,
+        );
         if added > 0 && was_empty {
-            let (call_site, d_unc) = self.unc_nodes[unc_vid.index()];
+            let (call_site, d_unc) = self.unc_nodes[idx];
             self.note_unc_first_reach(unc_vid, call_site, d_unc);
         }
         added
@@ -737,19 +1251,20 @@ impl FactoredGraph {
 
     /// Insert a single `anchor` into `unc_anchors[unc_vid]` (Phase-2 unbalanced returns).
     pub(super) fn insert_unc_anchor(&mut self, unc_vid: UncVId, anchor: u32) -> bool {
-        let was_empty = self.unc_anchors[unc_vid.index()].is_empty();
-        if !self.unc_anchors[unc_vid.index()].insert(anchor) {
+        let idx = unc_vid.index();
+        let was_empty = self.unc_anchors[idx].is_empty(&self.anchor_slab);
+        if !self.unc_anchors[idx].insert(&mut self.anchor_slab, anchor) {
             return false;
         }
         if was_empty {
-            let (call_site, d_unc) = self.unc_nodes[unc_vid.index()];
+            let (call_site, d_unc) = self.unc_nodes[idx];
             self.note_unc_first_reach(unc_vid, call_site, d_unc);
         }
         true
     }
 
     /// Drain `v_delta[vid]` into `out_delta` and propagate it across `v_out_spans[vid]`
-    /// using representation-preserving `DeltaScratch` and single-pass `propagate_into` (`#99`).
+    /// using representation-preserving `DeltaScratch` and single-pass `propagate_from_hybrid` (`#99`).
     pub(super) fn try_drain_vertex_delta(
         &mut self,
         vid: VId,
@@ -771,19 +1286,19 @@ impl FactoredGraph {
         for oi in 0..(out_len as usize) {
             let succ_vid = VId(self.out_edge_arena[start as usize + oi]);
             let s_idx = succ_vid.index();
-            let was_empty = self.v_anchors[s_idx].is_empty();
+            let was_empty = self.v_anchors[s_idx].is_empty(&self.anchor_slab);
             let s_slot = self.v_delta_slot[s_idx];
             let added = if s_slot != NO_DELTA_SLOT {
-                HybridBitSet::propagate_into(
+                self.v_anchors[s_idx].propagate_from_hybrid(
+                    &mut self.anchor_slab,
                     &out_delta.set,
-                    &mut self.v_anchors[s_idx],
                     &mut self.delta_slab[s_slot as usize],
                 )
             } else {
                 let mut tmp_delta = HybridBitSet::new();
-                let added = HybridBitSet::propagate_into(
+                let added = self.v_anchors[s_idx].propagate_from_hybrid(
+                    &mut self.anchor_slab,
                     &out_delta.set,
-                    &mut self.v_anchors[s_idx],
                     &mut tmp_delta,
                 );
                 if added > 0 {
@@ -808,7 +1323,9 @@ impl FactoredGraph {
     }
 
     /// Consume transient solver structures and build merged [`SettledFactoredGraph`]
-    /// in exact first-arrival `(InstId, u32)` order (`N20`).
+    /// in exact first-arrival `(InstId, u32)` order (`N20`), staggering `node_facts`
+    /// and `node_anchors` allocations so `v_nodes` / `unc_nodes` are freed before
+    /// `node_anchors` is allocated.
     pub(super) fn try_into_settled(
         self,
         cancel: Option<&CancelToken>,
@@ -818,6 +1335,7 @@ impl FactoredGraph {
             v_nodes,
             v_table,
             mut v_anchors,
+            mut anchor_slab,
             v_delta_slot,
             delta_slab,
             free_delta_slots,
@@ -859,39 +1377,34 @@ impl FactoredGraph {
             if (uv_idx & 1023) == 0 {
                 check_cancel(cancel)?;
             }
-            if unc_anchors[uv_idx].is_empty() {
+            if unc_anchors[uv_idx].is_empty(&anchor_slab) {
                 continue;
             }
             let hash = hash_inst_fact(call_site, unc_fact);
             if let Some(&vid_raw) =
                 v_table.find(hash, |&idx| v_nodes[idx as usize] == (call_site, unc_fact))
-                && !v_anchors[vid_raw as usize].is_empty()
+                && !v_anchors[vid_raw as usize].is_empty(&anchor_slab)
             {
                 let unc_set = std::mem::take(&mut unc_anchors[uv_idx]);
-                v_anchors[vid_raw as usize].union_with(&unc_set);
+                CompactAnchors::union_consuming_compact(
+                    unc_set,
+                    &mut v_anchors[vid_raw as usize],
+                    &mut anchor_slab,
+                );
                 dual_uv_to_vid.insert(uv_idx as u32, vid_raw);
             }
         }
         drop(v_table);
 
         let mut node_facts = Vec::with_capacity(reached_order.len());
-        let mut node_anchors = Vec::with_capacity(reached_order.len());
-        let mut total_path_edges = 0usize;
         for (ri, &raw) in reached_order.iter().enumerate() {
             if (ri & 1023) == 0 {
                 check_cancel(cancel)?;
             }
-            let (nf, merged) = if (raw & REACHED_UNC_BIT) == 0 {
-                let idx = raw as usize;
-                (v_nodes[idx], std::mem::take(&mut v_anchors[idx]))
+            let nf = if (raw & REACHED_UNC_BIT) == 0 {
+                v_nodes[raw as usize]
             } else {
-                let uv_id = raw & !REACHED_UNC_BIT;
-                let idx = uv_id as usize;
-                let anchors = match dual_uv_to_vid.get(&uv_id) {
-                    Some(&vid_raw) => std::mem::take(&mut v_anchors[vid_raw as usize]),
-                    None => std::mem::take(&mut unc_anchors[idx]),
-                };
-                (unc_nodes[idx], anchors)
+                unc_nodes[(raw & !REACHED_UNC_BIT) as usize]
             };
             if nf.0.raw().checked_add(2).is_none() || nf.0.index().checked_add(2).is_none() {
                 return Err(ExecutionError::ResourceLimit {
@@ -899,27 +1412,72 @@ impl FactoredGraph {
                     detail: format!("target InstId CSR offset overflow ({})", nf.0.raw()),
                 });
             }
-            total_path_edges = total_path_edges.checked_add(merged.len()).ok_or_else(|| {
-                ExecutionError::ResourceLimit {
+            node_facts.push(nf);
+        }
+        drop(v_nodes);
+        drop(unc_nodes);
+
+        let mut node_anchors = Vec::with_capacity(reached_order.len());
+        let mut total_path_edges = 0usize;
+        for (ri, &raw) in reached_order.iter().enumerate() {
+            if (ri & 1023) == 0 {
+                check_cancel(cancel)?;
+            }
+            let merged = if (raw & REACHED_UNC_BIT) == 0 {
+                std::mem::take(&mut v_anchors[raw as usize])
+            } else {
+                let uv_id = raw & !REACHED_UNC_BIT;
+                match dual_uv_to_vid.get(&uv_id) {
+                    Some(&vid_raw) => std::mem::take(&mut v_anchors[vid_raw as usize]),
+                    None => std::mem::take(&mut unc_anchors[uv_id as usize]),
+                }
+            };
+            total_path_edges = total_path_edges
+                .checked_add(merged.len(&anchor_slab))
+                .ok_or_else(|| ExecutionError::ResourceLimit {
                     stage: "ifds",
                     detail: "IFDS total path edge count overflowed usize".to_owned(),
-                }
-            })?;
-            node_facts.push(nf);
+                })?;
             node_anchors.push(merged);
         }
+        drop(dual_uv_to_vid);
+        drop(v_anchors);
+        drop(unc_anchors);
+        drop(reached_order);
+
+        let spilled_count = node_anchors.iter().filter(|ca| ca.is_spilled()).count();
+        if spilled_count == 0 {
+            anchor_slab = Vec::new();
+        } else if spilled_count < anchor_slab.len() {
+            let mut compacted_slab = Vec::with_capacity(spilled_count);
+            for (ri, ca) in node_anchors.iter_mut().enumerate() {
+                if (ri & 1023) == 0 {
+                    check_cancel(cancel)?;
+                }
+                if ca.is_spilled() {
+                    let old_idx = ca.slab_index();
+                    let set = std::mem::take(&mut anchor_slab[old_idx]);
+                    debug_assert!(!set.is_empty());
+                    let new_idx = compacted_slab.len();
+                    compacted_slab.push(set);
+                    *ca = CompactAnchors::from_slab_index(new_idx);
+                }
+            }
+            anchor_slab = compacted_slab;
+        }
+
         check_cancel(cancel)?;
         Ok(SettledFactoredGraph {
             node_facts,
             node_anchors,
+            anchor_slab,
             total_path_edges,
         })
     }
 
     #[cfg(test)]
-    pub(super) fn into_settled(self) -> (Vec<(InstId, u32)>, Vec<HybridBitSet>, usize) {
-        let s = self.try_into_settled(None).unwrap();
-        (s.node_facts, s.node_anchors, s.total_path_edges)
+    pub(super) fn into_settled(self) -> SettledFactoredGraph {
+        self.try_into_settled(None).unwrap()
     }
 }
 
@@ -1228,11 +1786,16 @@ mod tests {
         while let Some(v) = fg.pop_work() {
             fg.drain_vertex_delta(v, &mut scratch);
         }
-        assert!(fg.anchors_of(v_join).contains(1));
-        assert!(fg.anchors_of(v_join).contains(5));
-        assert!(fg.anchors_of(v_join).contains(70));
+        assert!(fg.anchors_of(v_join).contains(fg.anchor_slab(), 1));
+        assert!(fg.anchors_of(v_join).contains(fg.anchor_slab(), 5));
+        assert!(fg.anchors_of(v_join).contains(fg.anchor_slab(), 70));
 
-        let (settled_nodes, settled_anchors, total_edges) = fg.into_settled();
+        let SettledFactoredGraph {
+            node_facts: settled_nodes,
+            node_anchors: settled_anchors,
+            anchor_slab: settled_slab,
+            total_path_edges: total_edges,
+        } = fg.into_settled();
         assert_eq!(settled_nodes.len(), 13);
         assert_eq!(settled_nodes[0], (InstId::new(50), 1));
         for (i, &inst) in raw_insts.iter().enumerate() {
@@ -1240,7 +1803,7 @@ mod tests {
         }
         assert_eq!(settled_nodes[11], (InstId::new(5), 99));
         assert_eq!(settled_nodes[12], (InstId::new(99), 0));
-        assert!(settled_anchors.iter().all(|a| a.len() == 3));
+        assert!(settled_anchors.iter().all(|a| a.len(&settled_slab) == 3));
         assert_eq!(total_edges, 13 * 3);
     }
 }

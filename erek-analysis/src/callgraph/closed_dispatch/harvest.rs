@@ -6,8 +6,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use erek_ir::collections::BitSet;
 use erek_ir::op::{ClassMemberValue, SuperKey};
 use erek_ir::query::{ConstPropKey, resolve_const_prop_key};
+use erek_ir::usedef::ModuleUses;
 use erek_ir::{
     BlockId, CallKind, ClassId, ConstView, EdgeKind, FuncId, FunctionData, FunctionKind, Inst,
     InstId, LexEnvKind, LitMethodKind, Module, Op, Sym, ValueDef, ValueId,
@@ -26,6 +28,7 @@ use crate::control::{CoroutineIndex, block_succs};
 use crate::dataflow::callable::{FuncBitSet, ParamBinding, classify_dyn_prop_key, param_binding};
 use crate::dataflow::heap::{FieldKey, peel_movs};
 use crate::dataflow::lex_env::StaticLexEnvIndex;
+use crate::execution::{ExecutionError, SolverBudget};
 use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 
 pub(super) type MemberAttachCand = (InstId, FuncId, ValueId, Sym, ValueId, bool);
@@ -730,6 +733,7 @@ pub(super) struct ClosedHarvest {
     pub(super) class_by_inst: Vec<Option<u32>>,
     pub(super) method_owner: Vec<SingletonOwner<(u32, bool)>>,
     pub(super) method_syms_of: Vec<Vec<Sym>>,
+    pub(super) methods_by_sym: HashMap<Sym, Vec<FuncId>>,
     pub(super) ctor_owner: Vec<SingletonOwner<u32>>,
     pub(super) all_owner_classes_of: Vec<Vec<u32>>,
     pub(super) obj_lit_method_funcs: FuncBitSet,
@@ -743,10 +747,12 @@ pub(super) struct ClosedHarvest {
     pub(super) mod_slot_keys: BTreeSet<ModuleSlotRef>,
     pub(super) has_dyn_global_store: bool,
     pub(super) pta_unmodeled_unsealed_ctors: FuncBitSet,
-    pub(super) pta_unmodeled_reopened_calls: HashSet<InstId>,
+    pub(super) pta_unmodeled_reopened_calls: BitSet,
     pub(super) global_written_syms: HashSet<Sym>,
     pub(super) open_callable_written_base: HashSet<Sym>,
     pub(super) all_named_stores: Vec<(FuncId, ValueId, Sym, ValueId)>,
+    pub(super) named_stores_by_prop: HashMap<Sym, Vec<(FuncId, ValueId, ValueId)>>,
+    pub(super) func_own_prop_names: HashSet<(FuncId, Sym)>,
     pub(super) func_sync_returns: Vec<Vec<ValueId>>,
     pub(super) sync_return_funcs: Vec<FuncId>,
     pub(super) func_ret_nullish_only: Vec<bool>,
@@ -772,6 +778,7 @@ impl ClosedHarvest {
     )]
     pub(super) fn build(
         module: &Module,
+        uses: &ModuleUses,
         links: &ModuleLinkTable,
         static_lex_env: &StaticLexEnvIndex,
         coroutines: &CoroutineIndex,
@@ -780,7 +787,8 @@ impl ClosedHarvest {
         oracle: &dyn ClosedDispatchOracle,
         harness_fid: Option<FuncId>,
         mut has_dyn_global_store: bool,
-    ) -> Self {
+        solver_budget: &mut SolverBudget<'_>,
+    ) -> Result<Self, ExecutionError> {
         let n_funcs = module.functions.len();
         let n_insts = module.insts.len();
 
@@ -837,6 +845,7 @@ impl ClosedHarvest {
         }
         let open_callable_written_base: HashSet<Sym> = HashSet::new();
         let mut all_named_stores: Vec<(FuncId, ValueId, Sym, ValueId)> = Vec::new();
+        let mut func_own_prop_names: HashSet<(FuncId, Sym)> = HashSet::new();
         let mut proto_loads_cand: Vec<(FuncId, InstId, ValueId, ValueId)> = Vec::new();
         let mut member_attach_cands: Vec<MemberAttachCand> = Vec::new();
         let mut accessor_attach_cands: Vec<AccessorAttachCand> = Vec::new();
@@ -863,6 +872,9 @@ impl ClosedHarvest {
                     let Some(inst) = module.inst(iid) else {
                         continue;
                     };
+                    if let Op::StoreOwnPropName { name, .. } = &inst.op {
+                        func_own_prop_names.insert((hfid, *name));
+                    }
                     if let Op::AllocObject { shape } = &inst.op
                         && let Some(res) = inst.result
                         && matches!(
@@ -1160,6 +1172,7 @@ impl ClosedHarvest {
                                     ClosedSuperRef::Unresolved
                                 },
                                 sub_classes: Vec::new(),
+                                heritage_carrier_classes: Vec::new(),
                                 class_obj_sealed: true,
                                 all_subclasses_sealed: false,
                                 class_inst_sealed: true,
@@ -1219,6 +1232,9 @@ impl ClosedHarvest {
                             value,
                             ..
                         } => {
+                            if matches!(inst.op, Op::StoreOwnPropName { .. }) {
+                                func_own_prop_names.insert((fid, *name));
+                            }
                             member_attach_cands.push((iid, fid, *object, *name, *value, false));
                             let po = peel_movs(module, *object);
                             if let Some(ValueDef::Inst(oiid)) = module.value(po).map(|v| v.def) {
@@ -1577,6 +1593,7 @@ impl ClosedHarvest {
 
         seal_carriers_and_instances(
             module,
+            uses,
             links,
             static_lex_env,
             coroutines,
@@ -1585,6 +1602,7 @@ impl ClosedHarvest {
             oracle,
             harness_fid,
             has_dyn_global_store,
+            solver_budget,
             func_entry_inst,
             this_param_of,
             classes,
@@ -1604,6 +1622,7 @@ impl ClosedHarvest {
             global_written_syms,
             open_callable_written_base,
             all_named_stores,
+            func_own_prop_names,
             proto_loads_cand,
             member_attach_cands,
             accessor_attach_cands,
