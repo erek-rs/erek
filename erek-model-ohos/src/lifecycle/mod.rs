@@ -5,6 +5,7 @@
 mod harness;
 mod manifest;
 
+pub(crate) use self::harness::plan_ohos_entry_model_with_ctx;
 pub use self::harness::{plan_ohos_entry_model, synthesize_ohos_harness};
 pub use self::manifest::parse_manifest_src_entries;
 
@@ -107,6 +108,94 @@ fn decorated_ctors_from_sites(module: &Module, sites: &BTreeSet<InstId>) -> BTre
     set
 }
 
+pub(super) enum LifecycleScanProvider<'a> {
+    PrecomputedViews {
+        links: &'a ModuleLinkTable,
+        view_sites: &'a BTreeSet<InstId>,
+    },
+    Links {
+        links: &'a ModuleLinkTable,
+        cached_scan: Option<Box<crate::reactive::arkui_v2::ArkUiV2Scan>>,
+    },
+    Ctx(&'a mut erek_analysis::bridge::PrepareCtx),
+}
+
+impl LifecycleScanProvider<'_> {
+    pub(super) fn link_table(&mut self, module: &Module) -> &ModuleLinkTable {
+        match self {
+            Self::PrecomputedViews { links, .. } | Self::Links { links, .. } => links,
+            Self::Ctx(ctx) => ctx.ensure_links(module),
+        }
+    }
+
+    pub(super) fn cached_link_table(&mut self, module: &Module) -> &ModuleLinkTable {
+        match self {
+            Self::PrecomputedViews { links, .. } | Self::Links { links, .. } => links,
+            Self::Ctx(ctx) => {
+                if ctx.cached_links().is_none() {
+                    return ctx.ensure_links(module);
+                }
+                ctx.cached_links()
+                    .expect("cached_links checked non-empty above")
+            }
+        }
+    }
+
+    pub(super) fn decorated_view_ctors(&mut self, module: &Module) -> BTreeSet<FuncId> {
+        match self {
+            Self::PrecomputedViews { view_sites, .. } => {
+                decorated_ctors_from_sites(module, view_sites)
+            }
+            Self::Links { links, cached_scan } => {
+                if !module_may_have_decorated_view_classes(module) {
+                    return BTreeSet::new();
+                }
+                let scan = cached_scan.get_or_insert_with(|| {
+                    let lex_env = erek_analysis::dataflow::StaticLexEnvIndex::build(module, links);
+                    Box::new(crate::reactive::arkui_v2::scan_arkui_v2(
+                        module, links, &lex_env,
+                    ))
+                });
+                decorated_ctors_from_sites(module, &scan.view_decorated_classes)
+            }
+            Self::Ctx(ctx) => {
+                if !module_may_have_decorated_view_classes(module) {
+                    return BTreeSet::new();
+                }
+                let scan = crate::reactive::arkui_v2::ensure_arkui_v2_scan(module, ctx);
+                decorated_ctors_from_sites(module, &scan.view_decorated_classes)
+            }
+        }
+    }
+
+    pub(super) fn with_scan<R>(
+        &mut self,
+        module: &Module,
+        f: impl FnOnce(&crate::reactive::arkui_v2::ArkUiV2Scan) -> R,
+    ) -> R {
+        match self {
+            Self::PrecomputedViews { links, .. } => {
+                let lex_env = erek_analysis::dataflow::StaticLexEnvIndex::build(module, links);
+                let scan = crate::reactive::arkui_v2::scan_arkui_v2(module, links, &lex_env);
+                f(&scan)
+            }
+            Self::Links { links, cached_scan } => {
+                let scan = cached_scan.get_or_insert_with(|| {
+                    let lex_env = erek_analysis::dataflow::StaticLexEnvIndex::build(module, links);
+                    Box::new(crate::reactive::arkui_v2::scan_arkui_v2(
+                        module, links, &lex_env,
+                    ))
+                });
+                f(scan)
+            }
+            Self::Ctx(ctx) => {
+                let scan = crate::reactive::arkui_v2::ensure_arkui_v2_scan(module, ctx);
+                f(&scan)
+            }
+        }
+    }
+}
+
 /// Discover all OpenHarmony Ability, ExtensionAbility, and ArkUI `ViewPU`/`View`
 /// component classes inside `module`.
 #[must_use]
@@ -115,7 +204,11 @@ pub fn discover_components(
     links: &ModuleLinkTable,
     manifest_json: Option<&str>,
 ) -> Vec<DiscoveredComponent> {
-    discover_components_with_v2_views(module, links, manifest_json, None)
+    let mut provider = LifecycleScanProvider::Links {
+        links,
+        cached_scan: None,
+    };
+    discover_components_with_provider(module, &mut provider, manifest_json)
 }
 
 #[must_use]
@@ -125,12 +218,33 @@ pub(crate) fn discover_components_with_v2_views(
     manifest_json: Option<&str>,
     precomputed_view_sites: Option<&BTreeSet<InstId>>,
 ) -> Vec<DiscoveredComponent> {
+    let mut provider = match precomputed_view_sites {
+        Some(view_sites) => LifecycleScanProvider::PrecomputedViews { links, view_sites },
+        None => LifecycleScanProvider::Links {
+            links,
+            cached_scan: None,
+        },
+    };
+    discover_components_with_provider(module, &mut provider, manifest_json)
+}
+
+#[must_use]
+pub(super) fn discover_components_with_provider(
+    module: &Module,
+    provider: &mut LifecycleScanProvider<'_>,
+    manifest_json: Option<&str>,
+) -> Vec<DiscoveredComponent> {
+    let _ = provider.link_table(module);
     let manifest_entries = manifest_json
         .map(parse_manifest_src_entries)
         .unwrap_or_default();
 
-    let mut decorated_view_ctors: Option<BTreeSet<FuncId>> =
-        precomputed_view_sites.map(|sites| decorated_ctors_from_sites(module, sites));
+    let mut decorated_view_ctors: Option<BTreeSet<FuncId>> = match provider {
+        LifecycleScanProvider::PrecomputedViews { view_sites, .. } => {
+            Some(decorated_ctors_from_sites(module, view_sites))
+        }
+        LifecycleScanProvider::Links { .. } | LifecycleScanProvider::Ctx(_) => None,
+    };
 
     let mut out = Vec::new();
     let mut seen_ctors = BTreeSet::new();
@@ -303,19 +417,13 @@ pub(crate) fn discover_components_with_v2_views(
 
             let is_route_target =
                 has_register_named_route || route_registered_classes.contains(&cls_val);
-            let heritage_kind = heritage.and_then(|h| classify_heritage(module, links, fid, h));
+            let heritage_kind = heritage.and_then(|h| {
+                classify_heritage(module, provider.cached_link_table(module), fid, h)
+            });
             let inferred_kind = heritage_kind
                 .or_else(|| {
-                    let ctors = decorated_view_ctors.get_or_insert_with(|| {
-                        if !module_may_have_decorated_view_classes(module) {
-                            return BTreeSet::new();
-                        }
-                        let lex_env =
-                            erek_analysis::dataflow::StaticLexEnvIndex::build(module, links);
-                        let scan =
-                            crate::reactive::arkui_v2::scan_arkui_v2(module, links, &lex_env);
-                        decorated_ctors_from_sites(module, &scan.view_decorated_classes)
-                    });
+                    let ctors = decorated_view_ctors
+                        .get_or_insert_with(|| provider.decorated_view_ctors(module));
                     ctors
                         .contains(&ctor)
                         .then_some(OhosComponentKind::ArkUiView)
@@ -334,7 +442,13 @@ pub(crate) fn discover_components_with_v2_views(
         }
     }
 
-    discover_static_components(module, links, &manifest_entries, &mut seen_ctors, &mut out);
+    discover_static_components(
+        module,
+        provider.cached_link_table(module),
+        &manifest_entries,
+        &mut seen_ctors,
+        &mut out,
+    );
 
     out
 }

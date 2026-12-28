@@ -19,10 +19,8 @@ use erek_taint::reactive::{
     channel_sym_or_any,
 };
 
-use crate::lifecycle::resolve_rn_callee_name;
-use crate::metro::{
-    classify_interop_callee_in_class, const_string_from_val, peel_closure_func, sym_str,
-};
+use crate::lifecycle::resolve_rn_callee_name_indexed;
+use crate::metro::{InteropCalleeIndex, const_string_from_val, peel_closure_func, sym_str};
 use crate::reactive::RnChannelDomains;
 
 /// Phase 1: construct the initial React Native [`ReactiveTaintIndex`] covering
@@ -167,12 +165,20 @@ pub(super) fn populate_rn_view_edges(
     index: &mut ReactiveTaintIndex,
     gap_edges: &mut BTreeMap<InstId, Vec<FuncId>>,
 ) {
-    wire_device_event_emitter_edges(ctx, channels.device_event, index, gap_edges);
-    wire_cjs_require_callable_edges(ctx, gap_edges);
+    let mut interop_idx = InteropCalleeIndex::new(ctx.module());
+    wire_device_event_emitter_edges(
+        ctx,
+        &mut interop_idx,
+        channels.device_event,
+        index,
+        gap_edges,
+    );
+    wire_cjs_require_callable_edges(ctx, &mut interop_idx, gap_edges);
 }
 
 fn wire_device_event_emitter_edges(
     ctx: &ReactiveTaintViewCtx<'_, '_>,
+    interop_idx: &mut InteropCalleeIndex<'_>,
     event_domain: ChannelDomain,
     index: &mut ReactiveTaintIndex,
     gap_edges: &mut BTreeMap<InstId, Vec<FuncId>>,
@@ -211,7 +217,9 @@ fn wire_device_event_emitter_edges(
                 else {
                     continue;
                 };
-                let Some(cname) = resolve_rn_callee_name(module, links, fid, *callee) else {
+                let Some(cname) =
+                    resolve_rn_callee_name_indexed(module, links, interop_idx, fid, *callee)
+                else {
                     continue;
                 };
                 match cname.as_str() {
@@ -282,6 +290,7 @@ struct CjsCallableExports {
 
 fn wire_cjs_require_callable_edges(
     ctx: &ReactiveTaintViewCtx<'_, '_>,
+    interop_idx: &mut InteropCalleeIndex<'_>,
     gap_edges: &mut BTreeMap<InstId, Vec<FuncId>>,
 ) {
     let module = ctx.module();
@@ -479,12 +488,9 @@ fn wire_cjs_require_callable_edges(
                             kind: CallKind::Direct | CallKind::Dynamic,
                             ..
                         } if args.len() == 1
-                            && classify_interop_callee_in_class(
-                                module,
-                                Some(fd.class_id),
-                                *callee,
-                            )
-                            .is_some() =>
+                            && interop_idx
+                                .classify_callee(Some(fd.class_id), *callee)
+                                .is_some() =>
                         {
                             if let Some(res) = inst.result {
                                 let arg0 = args[0];

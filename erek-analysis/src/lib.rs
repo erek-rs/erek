@@ -70,8 +70,9 @@
 //!   [`module_link::ModuleLinkTable`] resolution, checked multi-module IR
 //!   combining with compact `O(M)` [`module_link::ModuleOriginMap`] provenance
 //!   ([`module_link::try_merge_ir_modules_with_origins`]), steady-state
-//!   `while (*)` [`lifecycle::EntryPlan`] harness synthesis, and cross-VM
-//!   [`bridge::BridgeSurface`] trampoline/event wiring.
+//!   `while (*)` [`lifecycle::EntryPlan`] harness synthesis, incremental
+//!   [`bridge::PrepareCtx`] / frozen [`bridge::ModuleFacts`] whole-module fact
+//!   caching, and cross-VM [`bridge::BridgeSurface`] trampoline/event wiring.
 //!
 //! ## 3. The Four-Rung Alias & Pointer-Analysis Ladder
 //!
@@ -110,6 +111,7 @@ pub mod callgraph;
 pub mod control;
 pub mod dataflow;
 pub mod execution;
+mod facts;
 pub mod frame;
 pub mod lifecycle;
 pub mod module_link;

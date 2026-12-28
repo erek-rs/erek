@@ -246,10 +246,56 @@ pub fn build_ohos_reactive_index_with_lex_env_and_channels(
 }
 
 #[must_use]
+pub(crate) fn build_ohos_reactive_index_with_ctx(
+    module: &Module,
+    ctx: &mut erek_analysis::bridge::PrepareCtx,
+    channels: OhosChannelDomains,
+    v2_storage: ChannelDomain,
+    bridge_host: bool,
+) -> ReactiveModelIndex {
+    let v2_scan = arkui_v2::ensure_arkui_v2_scan(module, ctx);
+    let (links, lex_env) = match ctx.cached_links_and_lex_env() {
+        Some(pair) => pair,
+        None => ctx.ensure_links_and_lex_env(module),
+    };
+    build_ohos_reactive_index_inner(
+        module,
+        links,
+        lex_env,
+        &v2_scan,
+        channels,
+        v2_storage,
+        bridge_host,
+    )
+}
+
+#[must_use]
 pub(crate) fn build_ohos_reactive_index_with_lex_env_and_all_channels(
     module: &Module,
     links: &ModuleLinkTable,
     lex_env: &StaticLexEnvIndex,
+    channels: OhosChannelDomains,
+    v2_dom: ChannelDomain,
+    bridge_host: bool,
+) -> ReactiveModelIndex {
+    let v2_scan = arkui_v2::scan_arkui_v2(module, links, lex_env);
+    build_ohos_reactive_index_inner(
+        module,
+        links,
+        lex_env,
+        &v2_scan,
+        channels,
+        v2_dom,
+        bridge_host,
+    )
+}
+
+#[must_use]
+fn build_ohos_reactive_index_inner(
+    module: &Module,
+    links: &ModuleLinkTable,
+    lex_env: &StaticLexEnvIndex,
+    v2_scan: &arkui_v2::ArkUiV2Scan,
     channels: OhosChannelDomains,
     v2_dom: ChannelDomain,
     bridge_host: bool,
@@ -543,7 +589,6 @@ pub(crate) fn build_ohos_reactive_index_with_lex_env_and_all_channels(
         }
     }
 
-    let v2_scan = arkui_v2::scan_arkui_v2(module, links, lex_env);
     for &iid in &v2_scan.class_decorator_1arg_calls {
         observed_decorator_calls.insert(iid);
     }

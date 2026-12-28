@@ -34,8 +34,8 @@ use erek_ir::id::{ClassId, FuncId, InstId, Sym, ValueId};
 use erek_ir::module::Module;
 use erek_ir::op::{CallKind, LexEnvKind, Op};
 
-use crate::lifecycle::{discover_rn_entries, resolve_rn_callee_name};
-use crate::metro::sym_str;
+use crate::lifecycle::{discover_rn_entries, resolve_rn_callee_name_indexed};
+use crate::metro::{InteropCalleeIndex, sym_str};
 
 /// Logical [`ChannelRegistry`] identifiers and Rung-2 pointer-analysis canary
 /// thresholds for React Native event and synchronous storage channels.
@@ -161,10 +161,12 @@ pub fn build_rn_reactive_index_with_lex_env_and_channels(
 
     // 2. Discover MMKV handle allocations (`new MMKV(...)` / `createMMKV(...)`)
     //    and propagate handle values across `Mov` / `Phi` / `LexVar` / `ModuleVar`.
+    let mut interop_idx = InteropCalleeIndex::new(module);
     let mmkv_vals = collect_mmkv_handle_values(
         module,
         links,
         lex_env,
+        &mut interop_idx,
         channels.async_storage,
         &mut model.channel_api_calls,
     );
@@ -212,7 +214,9 @@ pub fn build_rn_reactive_index_with_lex_env_and_channels(
                 };
 
                 // Direct or imported `DeviceEventEmitter` / `NativeEventEmitter` / static `MMKV` calls.
-                if let Some(cname) = resolve_rn_callee_name(module, links, fid, *callee) {
+                if let Some(cname) =
+                    resolve_rn_callee_name_indexed(module, links, &mut interop_idx, fid, *callee)
+                {
                     match cname.as_str() {
                         "DeviceEventEmitter.emit"
                         | "RCTDeviceEventEmitter.emit"
@@ -460,6 +464,7 @@ pub(crate) fn collect_mmkv_handle_values(
     module: &Module,
     links: &ModuleLinkTable,
     lex_env: &StaticLexEnvIndex,
+    interop_idx: &mut InteropCalleeIndex<'_>,
     storage_domain: ChannelDomain,
     channel_api_calls: &mut BTreeMap<InstId, ChannelApiCall>,
 ) -> HashSet<ValueId> {
@@ -482,7 +487,13 @@ pub(crate) fn collect_mmkv_handle_values(
                 };
                 match &inst.op {
                     Op::Call { callee, kind, .. } => {
-                        let cname = resolve_rn_callee_name(module, links, fid, *callee);
+                        let cname = resolve_rn_callee_name_indexed(
+                            module,
+                            links,
+                            interop_idx,
+                            fid,
+                            *callee,
+                        );
                         let is_mmkv_alloc = match kind {
                             CallKind::New | CallKind::NewSpread => matches!(
                                 cname.as_deref(),

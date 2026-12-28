@@ -75,7 +75,10 @@ pub use query::{
 };
 
 use handles::{HandleSeq, allocate_session_nonce};
-use jobs::{JobEntry, JobTerminalState, ScanRecord, WorkerFinishGuard, execute_taint_scan};
+use jobs::{
+    ExecutedTaintScan, JobEntry, JobTerminalState, PreparedTaintArtifact, PreparedTaintKey,
+    ScanRecord, WorkerFinishGuard, execute_taint_scan, resolve_prepared_taint_key,
+};
 use query::{
     build_function_ir_view, build_function_xrefs, build_module_tree, build_snapshot_summary,
     execute_search, render_document, render_function,
@@ -187,6 +190,7 @@ impl OpenOptions {
 }
 
 const MAX_RENDER_CACHE_ENTRIES_PER_SNAPSHOT: usize = 4;
+const MAX_PREPARED_TAINT_CACHE_ENTRIES_PER_SNAPSHOT: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RenderCacheTarget {
@@ -209,11 +213,18 @@ struct CachedRender {
 }
 
 #[derive(Debug)]
+struct CachedPreparedTaint {
+    key: PreparedTaintKey,
+    artifact: Arc<PreparedTaintArtifact>,
+}
+
+#[derive(Debug)]
 struct SnapshotSlot {
     snapshot: Arc<Snapshot>,
     overlay: Arc<DisplayOverlaySet>,
     next_overlay_epoch: u64,
     render_cache: VecDeque<CachedRender>,
+    prepared_taint_cache: VecDeque<CachedPreparedTaint>,
 }
 
 #[derive(Debug)]
@@ -251,6 +262,28 @@ impl SessionRegistry {
             }
         }
         evicted
+    }
+
+    fn snapshot_has_active_taint_context(&self, snapshot: SnapshotId) -> bool {
+        self.scans
+            .values()
+            .any(|rec| rec.summary.snapshot == snapshot)
+            || self.jobs.values().any(|job| {
+                job.snapshot == snapshot && matches!(job.status(), JobStatus::Running { .. })
+            })
+    }
+
+    fn take_idle_prepared_taint_cache_locked(
+        &mut self,
+        snapshot: SnapshotId,
+    ) -> Vec<CachedPreparedTaint> {
+        if self.snapshot_has_active_taint_context(snapshot) {
+            return Vec::new();
+        }
+        let Some(slot) = self.snapshots.get_mut(&snapshot) else {
+            return Vec::new();
+        };
+        slot.prepared_taint_cache.drain(..).collect()
     }
 }
 
@@ -300,14 +333,16 @@ impl SessionInner {
     fn complete_and_prune_job(&self, entry: &Arc<JobEntry>, next: JobTerminalState) {
         let prepared = entry.prepare_terminal_reservation(next);
         let cap = self.config.max_retained_terminal_jobs;
-        let evicted = {
+        let (evicted, idle_prepared) = {
             let mut reg = lock_registry(&self.registry);
             reg.job_completed_seq = reg.job_completed_seq.saturating_add(1).max(1);
             let seq = reg.job_completed_seq;
             entry.set_terminal_with_seq(prepared, seq);
-            reg.prune_terminal_jobs_locked(cap)
+            let evicted = reg.prune_terminal_jobs_locked(cap);
+            let idle_prepared = reg.take_idle_prepared_taint_cache_locked(entry.snapshot);
+            (evicted, idle_prepared)
         };
-        drop(evicted);
+        drop((evicted, idle_prepared));
         entry.notify_waiters();
     }
 
@@ -363,6 +398,110 @@ impl SessionInner {
             out
         };
         drop(evicted);
+    }
+
+    fn reclaim_all_prepared_taint_caches(&self) {
+        if self.admission.snapshot().reserved_bytes == 0 {
+            return;
+        }
+        let evicted = {
+            let mut reg = lock_registry(&self.registry);
+            let mut out = Vec::new();
+            for slot in reg.snapshots.values_mut() {
+                out.extend(slot.prepared_taint_cache.drain(..));
+            }
+            out
+        };
+        drop(evicted);
+    }
+
+    fn reclaim_all_ephemeral_caches(&self) {
+        if self.admission.snapshot().reserved_bytes == 0 {
+            return;
+        }
+        let (renders, preps) = {
+            let mut reg = lock_registry(&self.registry);
+            let mut renders = Vec::new();
+            let mut preps = Vec::new();
+            for slot in reg.snapshots.values_mut() {
+                renders.extend(slot.render_cache.drain(..));
+                preps.extend(slot.prepared_taint_cache.drain(..));
+            }
+            (renders, preps)
+        };
+        drop((renders, preps));
+    }
+
+    fn lookup_cached_prepared_taint(
+        &self,
+        snapshot: SnapshotId,
+        key: &PreparedTaintKey,
+    ) -> Option<Arc<PreparedTaintArtifact>> {
+        if !key.is_cacheable() {
+            return None;
+        }
+        let mut reg = lock_registry(&self.registry);
+        let slot = reg.snapshots.get_mut(&snapshot)?;
+        let pos = slot
+            .prepared_taint_cache
+            .iter()
+            .position(|e| e.key == *key)?;
+        let hit = slot.prepared_taint_cache.remove(pos)?;
+        let artifact = Arc::clone(&hit.artifact);
+        slot.prepared_taint_cache.push_back(hit);
+        Some(artifact)
+    }
+
+    fn store_scan_and_cache_prepared_taint(
+        &self,
+        snapshot: SnapshotId,
+        key: PreparedTaintKey,
+        executed: ExecutedTaintScan,
+        origin_job: Option<JobId>,
+    ) -> Result<Arc<ScanRecord>> {
+        let ExecutedTaintScan {
+            pending,
+            cacheable_artifact,
+        } = executed;
+        // Evaluate `is_cacheable()` strictly outside `lock_registry` so custom
+        // `TaintPlatformModel` implementations can never deadlock by re-entering
+        // `Session` methods (`status()`, etc.) inside their trait callback.
+        let can_cache = cacheable_artifact.is_some() && key.is_cacheable();
+        let mut evicted_entry: Option<CachedPreparedTaint> = None;
+        let mut unused_artifact: Option<Arc<PreparedTaintArtifact>> = None;
+        let record_res = {
+            let mut reg = lock_registry(&self.registry);
+            match reg.scan_seq.mint("scan") {
+                Ok(raw_id) => {
+                    let scan_id = ScanId(raw_id);
+                    let rec = pending.into_scan_record(scan_id, origin_job);
+                    reg.scans.insert(scan_id, Arc::clone(&rec));
+                    if let Some(artifact) = cacheable_artifact {
+                        if can_cache
+                            && let Some(slot) = reg.snapshots.get_mut(&snapshot)
+                            && !slot.prepared_taint_cache.iter().any(|e| e.key == key)
+                        {
+                            if slot.prepared_taint_cache.len()
+                                >= MAX_PREPARED_TAINT_CACHE_ENTRIES_PER_SNAPSHOT
+                            {
+                                evicted_entry = slot.prepared_taint_cache.pop_front();
+                            }
+                            slot.prepared_taint_cache
+                                .push_back(CachedPreparedTaint { key, artifact });
+                        } else {
+                            unused_artifact = Some(artifact);
+                        }
+                    }
+                    Ok(rec)
+                }
+                Err(err) => {
+                    unused_artifact = cacheable_artifact;
+                    Err(err)
+                }
+            }
+        };
+        drop((evicted_entry, unused_artifact));
+        record_res
     }
 
     fn lookup_cached_render(
@@ -453,17 +592,18 @@ impl SessionInner {
             }
         };
 
-        let mut drop_guard = None;
+        let mut evicted_render: Option<CachedRender> = None;
+        let mut unused_res: Option<MemoryReservation> = None;
         {
             let mut reg = lock_registry(&self.registry);
             if let Some(slot) = reg.snapshots.get_mut(&snapshot) {
                 let stale_epoch = key.opts.use_display_overlay
                     && slot.overlay.epoch != key.effective_overlay_epoch;
                 if stale_epoch || slot.render_cache.iter().any(|e| e.key == key) {
-                    drop_guard = Some(reservation);
+                    unused_res = Some(reservation);
                 } else {
                     if slot.render_cache.len() >= MAX_RENDER_CACHE_ENTRIES_PER_SNAPSHOT {
-                        drop_guard = slot.render_cache.pop_front().map(|e| e._reservation);
+                        evicted_render = slot.render_cache.pop_front();
                     }
                     slot.render_cache.push_back(CachedRender {
                         key,
@@ -472,10 +612,10 @@ impl SessionInner {
                     });
                 }
             } else {
-                drop_guard = Some(reservation);
+                unused_res = Some(reservation);
             }
         }
-        drop(drop_guard);
+        drop((evicted_render, unused_res));
     }
 }
 
@@ -590,7 +730,7 @@ impl Session {
                 "jobs must be at least 1",
             ));
         }
-        self.inner.reclaim_all_render_caches();
+        self.inner.reclaim_all_ephemeral_caches();
         let source_name = path.display().to_string();
         let (raw_bytes, mut raw_guard) = input::read_file_bounded_by_admission(
             path,
@@ -657,7 +797,7 @@ impl Session {
                 "jobs must be at least 1",
             ));
         }
-        self.inner.reclaim_all_render_caches();
+        self.inner.reclaim_all_ephemeral_caches();
         let caller_guard = self.inner.admission.try_reserve(
             (bytes.len() as u64).max(1),
             ErrorStage::Session,
@@ -720,59 +860,71 @@ impl Session {
     /// footprint inside [`Self::admission`].
     pub fn load_name_cache(&self, path: &Path) -> Result<Arc<erek_model_ohos::NameCache>> {
         self.inner.reclaim_all_render_caches();
-        let (bytes, raw_guard) = input::read_file_bounded_by_admission(
-            path,
-            &self.inner.admission,
-            ErrorStage::Session,
-            &format!("read_name_cache:{}", path.display()),
-        )?;
-        let parse_label = format!("parse_name_cache:{}", path.display());
-        let struct_bytes = (std::mem::size_of::<erek_model_ohos::NameCache>() as u64).max(1);
-        let min_parse_bytes = (bytes.len() as u64).max(256).saturating_add(struct_bytes);
-        let preferred_parse_bytes = (bytes.len() as u64)
-            .saturating_mul(4)
-            .max(256)
-            .saturating_add(struct_bytes);
-        let mut parsed_guard = match self.inner.admission.try_reserve(
-            preferred_parse_bytes,
-            ErrorStage::Session,
-            &parse_label,
-        ) {
-            Ok(g) => g,
-            Err(_) => self.inner.admission.try_reserve(
-                min_parse_bytes,
+        let try_load = || -> Result<Arc<erek_model_ohos::NameCache>> {
+            let (bytes, raw_guard) = input::read_file_bounded_by_admission(
+                path,
+                &self.inner.admission,
+                ErrorStage::Session,
+                &format!("read_name_cache:{}", path.display()),
+            )?;
+            let parse_label = format!("parse_name_cache:{}", path.display());
+            let struct_bytes = (std::mem::size_of::<erek_model_ohos::NameCache>() as u64).max(1);
+            let min_parse_bytes = (bytes.len() as u64).max(256).saturating_add(struct_bytes);
+            let preferred_parse_bytes = (bytes.len() as u64)
+                .saturating_mul(4)
+                .max(256)
+                .saturating_add(struct_bytes);
+            let mut parsed_guard = match self.inner.admission.try_reserve(
+                preferred_parse_bytes,
                 ErrorStage::Session,
                 &parse_label,
-            )?,
+            ) {
+                Ok(g) => g,
+                Err(_) => self.inner.admission.try_reserve(
+                    min_parse_bytes,
+                    ErrorStage::Session,
+                    &parse_label,
+                )?,
+            };
+
+            let nc = loop {
+                let max_heap = parsed_guard.bytes().saturating_sub(struct_bytes);
+                match erek_model_ohos::NameCache::from_json_slice_with_max_heap_bytes(
+                    &bytes, max_heap,
+                ) {
+                    Ok(nc) => break nc,
+                    Err(e) if e.is_memory_limit() => {
+                        let next_bytes = parsed_guard
+                            .bytes()
+                            .saturating_mul(2)
+                            .max(parsed_guard.bytes().saturating_add(4096));
+                        parsed_guard.try_resize(next_bytes, ErrorStage::Session, &parse_label)?;
+                    }
+                    Err(e) => {
+                        return Err(ErekError::new(
+                            ErrorStage::Config,
+                            ErrorCode::InvalidConfig,
+                            format!("{}: {e}", path.display()),
+                        )
+                        .with_source(e));
+                    }
+                }
+            };
+
+            drop(bytes);
+            drop(raw_guard);
+            drop(parsed_guard);
+            Ok(Arc::new(nc))
         };
 
-        let nc = loop {
-            let max_heap = parsed_guard.bytes().saturating_sub(struct_bytes);
-            match erek_model_ohos::NameCache::from_json_slice_with_max_heap_bytes(&bytes, max_heap)
-            {
-                Ok(nc) => break nc,
-                Err(e) if e.is_memory_limit() => {
-                    let next_bytes = parsed_guard
-                        .bytes()
-                        .saturating_mul(2)
-                        .max(parsed_guard.bytes().saturating_add(4096));
-                    parsed_guard.try_resize(next_bytes, ErrorStage::Session, &parse_label)?;
-                }
-                Err(e) => {
-                    return Err(ErekError::new(
-                        ErrorStage::Config,
-                        ErrorCode::InvalidConfig,
-                        format!("{}: {e}", path.display()),
-                    )
-                    .with_source(e));
-                }
+        match try_load() {
+            Ok(nc) => Ok(nc),
+            Err(err) if err.is_admission_rejected() => {
+                self.inner.reclaim_all_prepared_taint_caches();
+                try_load()
             }
-        };
-
-        drop(bytes);
-        drop(raw_guard);
-        drop(parsed_guard);
-        Ok(Arc::new(nc))
+            Err(err) => Err(err),
+        }
     }
 
     /// Read and resolve an optional `taint.toml` configuration file and/or named
@@ -786,12 +938,25 @@ impl Session {
         let mut cfg = match config_path {
             Some(path) => {
                 self.inner.reclaim_all_render_caches();
-                let (bytes, raw_guard) = input::read_file_bounded_by_admission(
+                let label = format!("read_taint_toml:{}", path.display());
+                let (bytes, raw_guard) = match input::read_file_bounded_by_admission(
                     path,
                     &self.inner.admission,
                     ErrorStage::Session,
-                    &format!("read_taint_toml:{}", path.display()),
-                )?;
+                    &label,
+                ) {
+                    Ok(res) => res,
+                    Err(err) if err.is_admission_rejected() => {
+                        self.inner.reclaim_all_prepared_taint_caches();
+                        input::read_file_bounded_by_admission(
+                            path,
+                            &self.inner.admission,
+                            ErrorStage::Session,
+                            &label,
+                        )?
+                    }
+                    Err(err) => return Err(err),
+                };
                 let text = std::str::from_utf8(&bytes).map_err(|e| {
                     let io_err = std::io::Error::new(std::io::ErrorKind::InvalidData, e);
                     ErekError::new(
@@ -933,6 +1098,7 @@ impl Session {
                     overlay: Arc::clone(&overlay),
                     next_overlay_epoch: next_epoch,
                     render_cache: VecDeque::new(),
+                    prepared_taint_cache: VecDeque::new(),
                 },
             );
             snap
@@ -990,18 +1156,28 @@ impl Session {
         };
 
         self.inner.reclaim_all_render_caches();
-        let admission = self.inner.admission.clone();
-        let snap_for_build = Arc::clone(&snap);
-        let inner_ref = &self.inner;
-        let new_overlay = self.inner.install_in_pool(move || {
-            DisplayOverlaySet::build(
-                epoch,
-                &snap_for_build.modules,
-                name_cache,
-                &inner_ref.retained_ncs,
-                &admission,
-            )
-        })?;
+        let build_overlay = |nc: Option<Arc<erek_model_ohos::NameCache>>| {
+            let admission = self.inner.admission.clone();
+            let snap_for_build = Arc::clone(&snap);
+            let inner_ref = &self.inner;
+            self.inner.install_in_pool(move || {
+                DisplayOverlaySet::build(
+                    epoch,
+                    &snap_for_build.modules,
+                    nc,
+                    &inner_ref.retained_ncs,
+                    &admission,
+                )
+            })
+        };
+        let new_overlay = match build_overlay(name_cache.clone()) {
+            Ok(ov) => ov,
+            Err(err) if err.is_admission_rejected() => {
+                self.inner.reclaim_all_prepared_taint_caches();
+                build_overlay(name_cache)?
+            }
+            Err(err) => return Err(err),
+        };
 
         let (old_overlay, stale_renders) = {
             let mut reg = lock_registry(&self.inner.registry);
@@ -1063,7 +1239,7 @@ impl Session {
                 "--name-cache semantic restoration requires at least one OpenHarmony .abc module",
             ));
         }
-        self.inner.reclaim_all_render_caches();
+        self.inner.reclaim_all_ephemeral_caches();
         let admission = self.inner.admission.clone();
         let base_clone = Arc::clone(&base);
         let (derived_modules, base_overlay) = self.inner.install_in_pool(|| {
@@ -1099,6 +1275,7 @@ impl Session {
                     overlay: Arc::clone(&base_overlay),
                     next_overlay_epoch: 1,
                     render_cache: VecDeque::new(),
+                    prepared_taint_cache: VecDeque::new(),
                 },
             );
             snap
@@ -1237,20 +1414,35 @@ impl Session {
     /// Run a synchronous IFDS taint scan over `req.snapshot`, storing the
     /// resulting [`ScanId`] record in the session (`erek_taint_scan`).
     pub fn run_taint_scan(&self, req: TaintScanRequest) -> Result<TaintScanSummary> {
-        let (snap, overlay) = self.inner.lookup_snapshot(req.snapshot)?;
+        let target_snapshot = req.snapshot;
+        let (snap, overlay) = self.inner.lookup_snapshot(target_snapshot)?;
         let cancel = req.config.cancel.clone().unwrap_or_default();
         self.inner.reclaim_all_render_caches();
+        let prep_key = resolve_prepared_taint_key(&snap, &req)?;
+        let cached_prep = self
+            .inner
+            .lookup_cached_prepared_taint(target_snapshot, &prep_key);
         let admission = self.inner.admission.clone();
-        let pending = self.inner.install_in_pool(move || {
-            execute_taint_scan(&snap, &overlay, &req, cancel, &admission)
+        let inner_ref = &self.inner;
+        let key_for_run = prep_key.clone();
+        let executed = self.inner.install_in_pool(move || {
+            execute_taint_scan(
+                &snap,
+                &overlay,
+                &req,
+                &key_for_run,
+                cached_prep,
+                cancel,
+                &admission,
+                || inner_ref.reclaim_all_prepared_taint_caches(),
+            )
         })?;
-        let record = {
-            let mut reg = lock_registry(&self.inner.registry);
-            let scan_id = ScanId(reg.scan_seq.mint("scan")?);
-            let rec = pending.into_scan_record(scan_id, None);
-            reg.scans.insert(scan_id, Arc::clone(&rec));
-            rec
-        };
+        let record = self.inner.store_scan_and_cache_prepared_taint(
+            target_snapshot,
+            prep_key,
+            executed,
+            None,
+        )?;
         Ok(record.summary.clone())
     }
 
@@ -1268,7 +1460,16 @@ impl Session {
         let (snap, overlay) = self.inner.lookup_snapshot(req.snapshot)?;
         let job_cancel = req.config.cancel.clone().unwrap_or_default();
         self.inner.prune_terminal_jobs();
-        let (job_id, entry) = {
+        let job_res = match JobEntry::reserve_entry(&self.inner.admission) {
+            Ok(res) => res,
+            Err(err) if err.is_admission_rejected() => {
+                self.inner.reclaim_all_ephemeral_caches();
+                JobEntry::reserve_entry(&self.inner.admission)?
+            }
+            Err(err) => return Err(err),
+        };
+        let mut unused_job_res: Option<MemoryReservation> = None;
+        let reg_res = {
             let mut reg = lock_registry(&self.inner.registry);
             let running = reg
                 .jobs
@@ -1276,19 +1477,36 @@ impl Session {
                 .filter(|j| matches!(j.status(), JobStatus::Running { .. }))
                 .count();
             if running >= max_jobs {
-                return Err(ErekError::new(
+                unused_job_res = Some(job_res);
+                Err(ErekError::new(
                     ErrorStage::Session,
                     ErrorCode::AdmissionRejected,
                     format!(
                         "background taint job limit reached ({running}/{max_jobs} concurrent jobs running)"
                     ),
-                ));
+                ))
+            } else {
+                match reg.job_seq.mint("job") {
+                    Ok(raw_id) => {
+                        let job_id = JobId(raw_id);
+                        let entry = JobEntry::new_with_reservation(
+                            job_id,
+                            req.snapshot,
+                            job_cancel,
+                            job_res,
+                        );
+                        reg.jobs.insert(job_id, Arc::clone(&entry));
+                        Ok((job_id, entry))
+                    }
+                    Err(err) => {
+                        unused_job_res = Some(job_res);
+                        Err(err)
+                    }
+                }
             }
-            let job_id = JobId(reg.job_seq.mint("job")?);
-            let entry = JobEntry::try_new(job_id, req.snapshot, job_cancel, &self.inner.admission)?;
-            reg.jobs.insert(job_id, Arc::clone(&entry));
-            (job_id, entry)
         };
+        drop(unused_job_res);
+        let (job_id, entry) = reg_res?;
 
         let worker_cancel = entry.cancel.clone();
         let inner = Arc::clone(&self.inner);
@@ -1299,32 +1517,52 @@ impl Session {
         let stack_bytes = self.inner.config.pool.stack_size_bytes;
         let origin_job_id = job_id;
 
+        struct AsyncTaintWorkerOutput {
+            prep_key: PreparedTaintKey,
+            executed: ExecutedTaintScan,
+        }
+
         let spawn_res = std::thread::Builder::new()
             .name(format!("erek-taint-{}", job_id.0.get() as u32))
             .stack_size(stack_bytes)
             .spawn(move || {
-                let res = {
+                let target_snapshot = req.snapshot;
+                let res = (|| -> Result<AsyncTaintWorkerOutput> {
                     let snap = snap;
                     let overlay = overlay;
                     let req = req;
                     let admission = inner.admission.clone();
                     inner.reclaim_all_render_caches();
-                    inner.install_in_pool(|| {
-                        execute_taint_scan(&snap, &overlay, &req, worker_cancel, &admission)
-                    })
-                };
+                    let prep_key = resolve_prepared_taint_key(&snap, &req)?;
+                    let cached_prep =
+                        inner.lookup_cached_prepared_taint(target_snapshot, &prep_key);
+                    let key_for_run = prep_key.clone();
+                    let inner_for_reclaim = &inner;
+                    let executed = inner.install_in_pool(|| {
+                        execute_taint_scan(
+                            &snap,
+                            &overlay,
+                            &req,
+                            &key_for_run,
+                            cached_prep,
+                            worker_cancel,
+                            &admission,
+                            || inner_for_reclaim.reclaim_all_prepared_taint_caches(),
+                        )
+                    })?;
+                    Ok(AsyncTaintWorkerOutput { prep_key, executed })
+                })();
                 match res {
-                    Ok(pending) => {
-                        let finish_res = (|| -> Result<TaintScanSummary> {
-                            let mut reg = lock_registry(&inner.registry);
-                            let scan_id = ScanId(reg.scan_seq.mint("scan")?);
-                            let record = pending.into_scan_record(scan_id, Some(origin_job_id));
-                            let summary = record.summary.clone();
-                            reg.scans.insert(scan_id, record);
-                            Ok(summary)
-                        })();
-                        match finish_res {
-                            Ok(summary) => guard.complete(JobTerminalState::Completed(summary)),
+                    Ok(out) => {
+                        match inner.store_scan_and_cache_prepared_taint(
+                            target_snapshot,
+                            out.prep_key,
+                            out.executed,
+                            Some(origin_job_id),
+                        ) {
+                            Ok(record) => {
+                                guard.complete(JobTerminalState::Completed(record.summary.clone()));
+                            }
                             Err(err) => {
                                 guard.complete(JobTerminalState::Failed(err.into_diagnostic()));
                             }
@@ -1340,15 +1578,16 @@ impl Session {
             });
 
         if let Err(io_err) = spawn_res {
-            let removed = {
+            let (removed, idle_prepared) = {
                 let mut reg = lock_registry(&self.inner.registry);
                 let rj = reg.jobs.remove(&job_id);
                 if let Some(ref e) = rj {
                     drop(e.take_reservation());
                 }
-                rj
+                let idle_prepared = reg.take_idle_prepared_taint_cache_locked(entry.snapshot);
+                (rj, idle_prepared)
             };
-            drop(removed);
+            drop((removed, idle_prepared));
             return Err(ErekError::new(
                 ErrorStage::Session,
                 ErrorCode::Internal,
@@ -1408,7 +1647,7 @@ impl Session {
     /// Remove a finished (`Completed`, `Cancelled`, or `Failed`) job entry from
     /// the job registry (`Running` jobs must be cancelled and awaited first).
     pub fn evict_job(&self, job: JobId) -> Result<()> {
-        let removed = {
+        let (removed, idle_prepared) = {
             let mut reg = lock_registry(&self.inner.registry);
             let Some(entry) = reg.jobs.get(&job) else {
                 let code = reg.job_seq.classify_absent(job.raw());
@@ -1425,13 +1664,15 @@ impl Session {
                     format!("cannot evict running job {job}; cancel and wait first"),
                 ));
             }
+            let target_snapshot = entry.snapshot;
             let rj = reg.jobs.remove(&job);
             if let Some(ref entry) = rj {
                 drop(entry.take_reservation());
             }
-            rj
+            let idle_prepared = reg.take_idle_prepared_taint_cache_locked(target_snapshot);
+            (rj, idle_prepared)
         };
-        drop(removed);
+        drop((removed, idle_prepared));
         Ok(())
     }
 
@@ -1451,13 +1692,20 @@ impl Session {
             entry.cancel.cancel();
             let _ = entry.wait();
         }
-        let (removed_job, removed_scans) = {
+        let (removed_job, removed_scans, idle_prepared) = {
             let mut reg = lock_registry(&self.inner.registry);
+            let mut affected_snapshots = Vec::new();
+            if let Some(ref entry) = entry_opt {
+                affected_snapshots.push(entry.snapshot);
+            }
             let rj = reg.jobs.remove(&job);
             if let Some(ref entry) = entry_opt {
                 drop(entry.take_reservation());
             }
             if let Some(ref entry) = rj {
+                if !affected_snapshots.contains(&entry.snapshot) {
+                    affected_snapshots.push(entry.snapshot);
+                }
                 drop(entry.take_reservation());
             }
             let matching_scan_ids: Vec<ScanId> = reg
@@ -1468,12 +1716,19 @@ impl Session {
             let mut rs = Vec::with_capacity(matching_scan_ids.len());
             for sid in matching_scan_ids {
                 if let Some(rec) = reg.scans.remove(&sid) {
+                    if !affected_snapshots.contains(&rec.summary.snapshot) {
+                        affected_snapshots.push(rec.summary.snapshot);
+                    }
                     rs.push(rec);
                 }
             }
-            (rj, rs)
+            let mut idle_prepared = Vec::new();
+            for snap_id in affected_snapshots {
+                idle_prepared.extend(reg.take_idle_prepared_taint_cache_locked(snap_id));
+            }
+            (rj, rs, idle_prepared)
         };
-        drop((entry_opt, removed_job, removed_scans));
+        drop((entry_opt, removed_job, removed_scans, idle_prepared));
     }
 
     /// Return the [`TaintScanSummary`] of a retained [`ScanId`].
@@ -1531,10 +1786,12 @@ impl Session {
 
     /// Evict a retained [`ScanId`] record and release its [`MemoryReservation`].
     pub fn evict_scan(&self, scan: ScanId) -> Result<()> {
-        let removed = {
+        let (removed, idle_prepared) = {
             let mut reg = lock_registry(&self.inner.registry);
             if let Some(rec) = reg.scans.remove(&scan) {
-                rec
+                let target_snapshot = rec.summary.snapshot;
+                let idle_prepared = reg.take_idle_prepared_taint_cache_locked(target_snapshot);
+                (rec, idle_prepared)
             } else {
                 let code = reg.scan_seq.classify_absent(scan.raw());
                 return Err(ErekError::new(
@@ -1544,7 +1801,7 @@ impl Session {
                 ));
             }
         };
-        drop(removed);
+        drop((removed, idle_prepared));
         Ok(())
     }
 }

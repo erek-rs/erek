@@ -449,6 +449,21 @@ impl<'m> TaintProblem<'m> {
             max_steps: Some(DEFAULT_CLOSED_DISPATCH_STEP_BUDGET),
         };
         let oracle_ref = self.oracle.borrow();
+        if let Some(facts) = self.facts() {
+            let res = ClosedDispatchIndex::try_build_with_facts(
+                self.module,
+                facts,
+                self.reactive_model.as_deref(),
+                self.callgraph,
+                &*oracle_ref,
+                self.harness.fid,
+                self.has_dyn_global_store,
+                budget,
+                cancel,
+            );
+            facts.evict_uses();
+            return res;
+        }
         if let Some(reactive_idx) = self.reactive_model.as_deref() {
             ClosedDispatchIndex::try_build_with_reactive(
                 self.module,
@@ -484,11 +499,17 @@ impl<'m> TaintProblem<'m> {
         cancel: Option<&CancelToken>,
     ) -> Result<(), ExecutionError> {
         if self.closed_dispatch.borrow().is_some() {
+            if let Some(f) = self.facts() {
+                f.evict_uses();
+            }
             return crate::driver::check_cancel(cancel);
         }
         if let Some(cd) = self.oracle.borrow().closed_dispatch() {
             crate::driver::check_cancel(cancel)?;
             *self.closed_dispatch.borrow_mut() = Some(cd);
+            if let Some(f) = self.facts() {
+                f.evict_uses();
+            }
             return Ok(());
         }
         let mut needs_closed_dispatch = false;
@@ -512,10 +533,16 @@ impl<'m> TaintProblem<'m> {
             }
         }
         if !needs_closed_dispatch {
+            if let Some(f) = self.facts() {
+                f.evict_uses();
+            }
             return crate::driver::check_cancel(cancel);
         }
         let built = self.try_build_closed_dispatch_inner(cancel)?;
         *self.closed_dispatch.borrow_mut() = Some(Arc::new(built));
+        if let Some(f) = self.facts() {
+            f.evict_uses();
+        }
         Ok(())
     }
 

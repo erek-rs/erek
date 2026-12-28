@@ -13,7 +13,10 @@ use erek_ir::{FuncId, Module};
 
 use crate::ohmurl::OhmUrl;
 
-use super::{OhosComponentKind, OhosSymbols, discover_components, func_calls_observe};
+use super::{
+    LifecycleScanProvider, OhosComponentKind, OhosSymbols, discover_components_with_provider,
+    func_calls_observe,
+};
 
 /// Creation-phase callbacks on `UIAbility` / `Ability` / `AbilityStage`
 /// instances, paired with `(first_is_want, arity)`.
@@ -221,6 +224,53 @@ fn build_ctor_args_for_component(
     dynamic_default
 }
 
+fn collect_monitor_names_by_ctor(
+    module: &Module,
+    scan: &crate::reactive::arkui_v2::ArkUiV2Scan,
+) -> std::collections::BTreeMap<FuncId, std::collections::BTreeSet<String>> {
+    let mut by_ctor: std::collections::BTreeMap<FuncId, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for (&cls_site, specs) in &scan.monitor_methods_by_class {
+        let Some(erek_ir::Op::DefineClass(cls) | erek_ir::Op::DefineSendableClass(cls)) =
+            module.inst(cls_site).map(|i| &i.op)
+        else {
+            continue;
+        };
+        let resolved = scan.resolved_monitor_funcs(module, cls_site);
+        let dst = by_ctor.entry(cls.ctor).or_default();
+        for spec in specs {
+            let Some(mname) = module.sym.resolve(spec.method_sym) else {
+                continue;
+            };
+            let watches_context_prop = spec.watched_paths.iter().any(|path| {
+                path.first().is_some_and(|&seg0| {
+                    scan.v2_context_props.iter().any(|cp| {
+                        cp.cls_site == cls_site
+                            && crate::reactive::arkui_v2::monitor_seg_matches(
+                                module,
+                                cp.prop_sym,
+                                seg0,
+                            )
+                    })
+                })
+            });
+            let all_lowered = !resolved.is_empty()
+                && resolved
+                    .iter()
+                    .filter(|&&(msym, _)| msym == spec.method_sym)
+                    .all(|&(_, mfid)| {
+                        let synth_name =
+                            format!("__erek_v2_mon${}${}", cls_site.index(), mfid.index());
+                        module.sym.get(&synth_name).is_some()
+                    });
+            if !all_lowered || watches_context_prop {
+                dst.insert(mname.to_owned());
+            }
+        }
+    }
+    by_ctor
+}
+
 fn has_static_monitor_annotation(module: &Module, mfid: FuncId) -> bool {
     let Some(mfd) = module.func(mfid) else {
         return false;
@@ -252,8 +302,34 @@ pub fn plan_ohos_entry_model(
     links: &ModuleLinkTable,
     module_json: Option<&str>,
 ) -> EntryPlan {
-    let discovered = discover_components(module, links, module_json);
-    let init_funcs = links.init_order().to_vec();
+    let mut provider = LifecycleScanProvider::Links {
+        links,
+        cached_scan: None,
+    };
+    plan_ohos_entry_model_with_provider(module, &mut provider, module_json)
+}
+
+/// Plan OpenHarmony component discovery and module-initializer ordering over
+/// `module`, reusing or populating cached structural indexes (`ModuleLinkTable`,
+/// `StaticLexEnvIndex`, and `Arc<ArkUiV2Scan>`) inside `ctx`.
+#[must_use]
+pub(crate) fn plan_ohos_entry_model_with_ctx(
+    module: &Module,
+    ctx: &mut erek_analysis::bridge::PrepareCtx,
+    module_json: Option<&str>,
+) -> EntryPlan {
+    let mut provider = LifecycleScanProvider::Ctx(ctx);
+    plan_ohos_entry_model_with_provider(module, &mut provider, module_json)
+}
+
+#[must_use]
+fn plan_ohos_entry_model_with_provider(
+    module: &Module,
+    provider: &mut LifecycleScanProvider<'_>,
+    module_json: Option<&str>,
+) -> EntryPlan {
+    let discovered = discover_components_with_provider(module, provider, module_json);
+    let init_funcs = provider.cached_link_table(module).init_order().to_vec();
 
     let has_ability = discovered.iter().any(|c| {
         matches!(
@@ -278,51 +354,7 @@ pub fn plan_ohos_entry_model(
 
     let monitor_names_by_ctor =
         if module.sym.get("Monitor").is_some() || module.sym.get("SyncMonitor").is_some() {
-            let lex_env = erek_analysis::dataflow::StaticLexEnvIndex::build(module, links);
-            let scan = crate::reactive::arkui_v2::scan_arkui_v2(module, links, &lex_env);
-            let mut by_ctor: std::collections::BTreeMap<
-                erek_ir::FuncId,
-                std::collections::BTreeSet<String>,
-            > = std::collections::BTreeMap::new();
-            for (&cls_site, specs) in &scan.monitor_methods_by_class {
-                let Some(erek_ir::Op::DefineClass(cls) | erek_ir::Op::DefineSendableClass(cls)) =
-                    module.inst(cls_site).map(|i| &i.op)
-                else {
-                    continue;
-                };
-                let resolved = scan.resolved_monitor_funcs(module, cls_site);
-                let dst = by_ctor.entry(cls.ctor).or_default();
-                for spec in specs {
-                    let Some(mname) = module.sym.resolve(spec.method_sym) else {
-                        continue;
-                    };
-                    let watches_context_prop = spec.watched_paths.iter().any(|path| {
-                        path.first().is_some_and(|&seg0| {
-                            scan.v2_context_props.iter().any(|cp| {
-                                cp.cls_site == cls_site
-                                    && crate::reactive::arkui_v2::monitor_seg_matches(
-                                        module,
-                                        cp.prop_sym,
-                                        seg0,
-                                    )
-                            })
-                        })
-                    });
-                    let all_lowered = !resolved.is_empty()
-                        && resolved
-                            .iter()
-                            .filter(|&&(msym, _)| msym == spec.method_sym)
-                            .all(|&(_, mfid)| {
-                                let synth_name =
-                                    format!("__erek_v2_mon${}${}", cls_site.index(), mfid.index());
-                                module.sym.get(&synth_name).is_some()
-                            });
-                    if !all_lowered || watches_context_prop {
-                        dst.insert(mname.to_owned());
-                    }
-                }
-            }
-            by_ctor
+            provider.with_scan(module, |scan| collect_monitor_names_by_ctor(module, scan))
         } else {
             std::collections::BTreeMap::new()
         };

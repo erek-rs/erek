@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use erek_analysis::bridge::{
     AnalysisPlatform, BRIDGE_INIT_FUNC, BridgeEventPayload, BridgeLinkReport, BridgeSurface,
-    find_synthesized_array_elem_load,
+    PrepareCtx, PrepareStatus, find_synthesized_array_elem_load,
 };
 use erek_analysis::callgraph::{ChannelCanaryPolicy, ChannelRegistry, ReactiveModelIndex};
 use erek_analysis::dataflow::StaticLexEnvIndex;
@@ -247,7 +247,15 @@ impl PlatformNameRules for CompositeNameRules {
 #[derive(Debug)]
 struct NoopAnalysisPlatform;
 
-impl AnalysisPlatform for NoopAnalysisPlatform {}
+impl AnalysisPlatform for NoopAnalysisPlatform {
+    fn prepare_module_cow(
+        &self,
+        _module: &mut Cow<'_, Module>,
+        _ctx: &mut PrepareCtx,
+    ) -> PrepareStatus {
+        PrepareStatus::Unchanged
+    }
+}
 
 /// Framework-neutral [`TaintPlatformModel`] dynamically composing an ordered
 /// sequence of child [`TaintPlatformModel`]s with disjoint [`ChannelRegistry`]
@@ -414,6 +422,21 @@ impl AnalysisPlatform for CompositePlatform {
         }
     }
 
+    fn prepare_module_cow(
+        &self,
+        module: &mut Cow<'_, Module>,
+        ctx: &mut PrepareCtx,
+    ) -> PrepareStatus {
+        let mut status = PrepareStatus::Unchanged;
+        for m in &self.models {
+            if m.prepare_module_cow(module, ctx) == PrepareStatus::Mutated {
+                ctx.invalidate_after_in_place_mutation();
+                status = PrepareStatus::Mutated;
+            }
+        }
+        status
+    }
+
     fn extract_bridge_surface_in_range(
         &self,
         module: &Module,
@@ -443,164 +466,81 @@ impl AnalysisPlatform for CompositePlatform {
             .map(|m| m.plan_entry(module, links, manifest_json))
             .collect();
         let surface = self.extract_bridge_surface(module, links);
-
-        let mut host_emitted_events: BTreeSet<&str> = BTreeSet::new();
-        for em in &surface.event_emits {
-            if em.from_host
-                && let Some(ev) = em.event_name.as_deref().filter(|s| !s.is_empty())
-            {
-                host_emitted_events.insert(ev);
-            }
-        }
+        let host_emitted_events = collect_host_emitted_events(&surface);
 
         if !host_emitted_events.is_empty() && !surface.event_listeners.is_empty() {
             let lex_env = StaticLexEnvIndex::build(module, links);
-            let mut wired_fids: BTreeSet<(FuncId, &'static str)> = BTreeSet::new();
-            let mut preserve_fids: BTreeSet<(FuncId, &'static str)> = BTreeSet::new();
-            let mut preserve_any_fids: BTreeSet<FuncId> = BTreeSet::new();
-
-            for l in &surface.event_listeners {
-                let cbs = resolve_listener_callback_fids(module, &lex_env, l.callback);
-                match l.unwired_payload_global {
-                    Some(pg) => {
-                        let is_wired = l
-                            .event_name
-                            .as_deref()
-                            .is_some_and(|ev| host_emitted_events.contains(ev));
-                        for fid in cbs {
-                            if is_wired {
-                                wired_fids.insert((fid, pg));
-                            } else {
-                                preserve_fids.insert((fid, pg));
-                            }
-                        }
-                    }
-                    None => {
-                        preserve_any_fids.extend(cbs);
-                    }
-                }
-            }
-
-            if !wired_fids.is_empty() {
-                for plan in &mut plans {
-                    for comp in &mut plan.components {
-                        for hook in &mut comp.steady_calls {
-                            if preserve_any_fids.contains(&hook.func) {
-                                continue;
-                            }
-                            for arg in &mut hook.args {
-                                if let LifecycleArgSpec::GlobalLoad(pg) = *arg
-                                    && wired_fids.contains(&(hook.func, pg))
-                                    && !preserve_fids.contains(&(hook.func, pg))
-                                {
-                                    *arg = LifecycleArgSpec::Undefined;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            scrub_wired_event_listener_fallbacks(
+                module,
+                &lex_env,
+                &surface,
+                &host_emitted_events,
+                &mut plans,
+            );
         }
 
-        let bridge_init_fid = module.functions.iter().enumerate().find_map(|(fi, fd)| {
-            (!fd.is_external
-                && !fd.blocks.is_empty()
-                && module.sym.resolve(fd.name) == Some(BRIDGE_INIT_FUNC))
-            .then_some(FuncId::new(fi as u32))
-        });
+        assemble_composite_entry_plan(module, plans, &surface)
+    }
 
-        let mut init_funcs = Vec::new();
-        let mut seen_inits = BTreeSet::new();
-        if let Some(bfid) = bridge_init_fid
-            && seen_inits.insert(bfid)
-        {
-            init_funcs.push(bfid);
+    fn plan_entry_with_ctx(
+        &self,
+        module: &Module,
+        ctx: &mut PrepareCtx,
+        manifest_json: Option<&str>,
+    ) -> EntryPlan {
+        if self.models.is_empty() {
+            let links = ctx.ensure_links(module);
+            return plan_module_init_entries(module, links);
         }
 
-        let harness_cfg = if plans.len() == 1 {
-            plans[0].config.clone()
-        } else {
-            LifecycleHarnessConfig::default()
+        let mut plans: Vec<EntryPlan> = self
+            .models
+            .iter()
+            .map(|m| m.plan_entry_with_ctx(module, ctx, manifest_json))
+            .collect();
+        let surface = {
+            let links = ctx.ensure_links(module);
+            self.extract_bridge_surface(module, links)
         };
+        let host_emitted_events = collect_host_emitted_events(&surface);
 
-        let mut shared_preamble = Vec::new();
-        let mut pre_intern_syms = Vec::new();
-        let mut components = Vec::new();
-
-        for plan in plans {
-            for fid in plan.init_funcs {
-                if seen_inits.insert(fid) {
-                    init_funcs.push(fid);
-                }
-            }
-            let preamble_offset = shared_preamble.len();
-            shared_preamble.extend(plan.shared_preamble);
-            for sym_name in plan.pre_intern_syms {
-                if !pre_intern_syms.contains(&sym_name) {
-                    pre_intern_syms.push(sym_name);
-                }
-            }
-            for mut comp in plan.components {
-                if preamble_offset > 0 {
-                    offset_preamble_args(&mut comp.ctor_args, preamble_offset);
-                    for hook in &mut comp.creation_calls {
-                        offset_preamble_args(&mut hook.args, preamble_offset);
-                    }
-                    for hook in &mut comp.steady_calls {
-                        offset_preamble_args(&mut hook.args, preamble_offset);
-                    }
-                    for hook in &mut comp.teardown_calls {
-                        offset_preamble_args(&mut hook.args, preamble_offset);
-                    }
-                }
-                components.push(comp);
-            }
+        if !host_emitted_events.is_empty() && !surface.event_listeners.is_empty() {
+            let (_, lex_env) = ctx.ensure_links_and_lex_env(module);
+            scrub_wired_event_listener_fallbacks(
+                module,
+                lex_env,
+                &surface,
+                &host_emitted_events,
+                &mut plans,
+            );
         }
 
-        let mut scheduled_export_methods = BTreeSet::new();
-        let mut export_steady_calls = Vec::new();
-        for exp in &surface.module_exports {
-            for fids in exp.methods.values() {
-                for &mfid in fids {
-                    if scheduled_export_methods.insert(mfid)
-                        && let Some(fd) = module.func(mfid)
-                        && !fd.is_external
-                        && !fd.blocks.is_empty()
-                        && fd.kind != FunctionKind::Constructor
-                    {
-                        export_steady_calls.push(LifecycleHookCall {
-                            func: mfid,
-                            args: Vec::new(),
-                        });
-                    }
-                }
-            }
-        }
-        if !export_steady_calls.is_empty() {
-            components.push(LifecycleComponentSpec {
-                class_id: ClassId::new(0),
-                ctor: FuncId::new(u32::MAX),
-                ctor_args: Vec::new(),
-                context_prop: None,
-                creation_calls: Vec::new(),
-                steady_calls: export_steady_calls,
-                teardown_calls: Vec::new(),
-            });
-        }
-
-        EntryPlan {
-            config: harness_cfg,
-            init_funcs,
-            shared_preamble,
-            pre_intern_syms,
-            components,
-            has_classes: !module.classes.is_empty(),
-        }
+        assemble_composite_entry_plan(module, plans, &surface)
     }
 
     fn build_reactive_model(&self, module: &Module, links: &ModuleLinkTable) -> ReactiveModelIndex {
         let lex_env = StaticLexEnvIndex::build(module, links);
         self.build_reactive_model_with_lex_env(module, links, &lex_env)
+    }
+
+    fn build_reactive_model_with_ctx(
+        &self,
+        module: &Module,
+        ctx: &mut PrepareCtx,
+    ) -> ReactiveModelIndex {
+        let mut iter = self.models.iter();
+        let Some(first) = iter.next() else {
+            let (links, lex_env) = ctx.ensure_links_and_lex_env(module);
+            return ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(
+                module, links, lex_env,
+            );
+        };
+        let mut acc = first.build_reactive_model_with_ctx(module, ctx);
+        self.seed_channel_registry(&mut acc);
+        for m in iter {
+            acc.merge(m.build_reactive_model_with_ctx(module, ctx));
+        }
+        acc
     }
 
     fn canary_policy(&self) -> ChannelCanaryPolicy {
@@ -631,6 +571,12 @@ impl TaintPlatformModel for CompositePlatform {
         Some(&self.models)
     }
 
+    fn is_stateless_for_session_cache(&self) -> bool {
+        self.models
+            .iter()
+            .all(|m| m.is_stateless_for_session_cache())
+    }
+
     fn build_reactive_model_with_lex_env(
         &self,
         module: &Module,
@@ -644,13 +590,29 @@ impl TaintPlatformModel for CompositePlatform {
                 ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(module, links, lex_env)
             }
         };
-        let mut reg = self.channel_registry.clone();
-        for (name, _) in acc.channel_registry.iter() {
-            let _ = reg.register(name);
-        }
-        acc.channel_registry = reg;
+        self.seed_channel_registry(&mut acc);
         for m in iter {
             acc.merge(m.build_reactive_model_with_lex_env(module, links, lex_env));
+        }
+        acc
+    }
+
+    fn build_reactive_model_for_taint(
+        &self,
+        module: &Module,
+        ctx: &mut PrepareCtx,
+    ) -> ReactiveModelIndex {
+        let mut iter = self.models.iter();
+        let Some(first) = iter.next() else {
+            let (links, lex_env) = ctx.ensure_links_and_lex_env(module);
+            return ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(
+                module, links, lex_env,
+            );
+        };
+        let mut acc = first.build_reactive_model_for_taint(module, ctx);
+        self.seed_channel_registry(&mut acc);
+        for m in iter {
+            acc.merge(m.build_reactive_model_for_taint(module, ctx));
         }
         acc
     }
@@ -818,6 +780,183 @@ impl TaintPlatformModel for CompositePlatform {
             index.channel_global_readers.sort_unstable();
             index.channel_global_readers.dedup();
         }
+    }
+}
+
+impl CompositePlatform {
+    fn seed_channel_registry(&self, acc: &mut ReactiveModelIndex) {
+        let mut reg = self.channel_registry.clone();
+        for (name, _) in acc.channel_registry.iter() {
+            let _ = reg.register(name);
+        }
+        acc.channel_registry = reg;
+    }
+}
+
+fn collect_host_emitted_events(surface: &BridgeSurface) -> BTreeSet<&str> {
+    let mut host_emitted_events: BTreeSet<&str> = BTreeSet::new();
+    for em in &surface.event_emits {
+        if em.from_host
+            && let Some(ev) = em.event_name.as_deref().filter(|s| !s.is_empty())
+        {
+            host_emitted_events.insert(ev);
+        }
+    }
+    host_emitted_events
+}
+
+fn scrub_wired_event_listener_fallbacks(
+    module: &Module,
+    lex_env: &StaticLexEnvIndex,
+    surface: &BridgeSurface,
+    host_emitted_events: &BTreeSet<&str>,
+    plans: &mut [EntryPlan],
+) {
+    let mut wired_fids: BTreeSet<(FuncId, &'static str)> = BTreeSet::new();
+    let mut preserve_fids: BTreeSet<(FuncId, &'static str)> = BTreeSet::new();
+    let mut preserve_any_fids: BTreeSet<FuncId> = BTreeSet::new();
+
+    for l in &surface.event_listeners {
+        let cbs = resolve_listener_callback_fids(module, lex_env, l.callback);
+        match l.unwired_payload_global {
+            Some(pg) => {
+                let is_wired = l
+                    .event_name
+                    .as_deref()
+                    .is_some_and(|ev| host_emitted_events.contains(ev));
+                for fid in cbs {
+                    if is_wired {
+                        wired_fids.insert((fid, pg));
+                    } else {
+                        preserve_fids.insert((fid, pg));
+                    }
+                }
+            }
+            None => {
+                preserve_any_fids.extend(cbs);
+            }
+        }
+    }
+
+    if !wired_fids.is_empty() {
+        for plan in plans {
+            for comp in &mut plan.components {
+                for hook in &mut comp.steady_calls {
+                    if preserve_any_fids.contains(&hook.func) {
+                        continue;
+                    }
+                    for arg in &mut hook.args {
+                        if let LifecycleArgSpec::GlobalLoad(pg) = *arg
+                            && wired_fids.contains(&(hook.func, pg))
+                            && !preserve_fids.contains(&(hook.func, pg))
+                        {
+                            *arg = LifecycleArgSpec::Undefined;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn assemble_composite_entry_plan(
+    module: &Module,
+    plans: Vec<EntryPlan>,
+    surface: &BridgeSurface,
+) -> EntryPlan {
+    let bridge_init_fid = module.functions.iter().enumerate().find_map(|(fi, fd)| {
+        (!fd.is_external
+            && !fd.blocks.is_empty()
+            && module.sym.resolve(fd.name) == Some(BRIDGE_INIT_FUNC))
+        .then_some(FuncId::new(fi as u32))
+    });
+
+    let mut init_funcs = Vec::new();
+    let mut seen_inits = BTreeSet::new();
+    if let Some(bfid) = bridge_init_fid
+        && seen_inits.insert(bfid)
+    {
+        init_funcs.push(bfid);
+    }
+
+    let harness_cfg = if plans.len() == 1 {
+        plans[0].config.clone()
+    } else {
+        LifecycleHarnessConfig::default()
+    };
+
+    let mut shared_preamble = Vec::new();
+    let mut pre_intern_syms = Vec::new();
+    let mut components = Vec::new();
+
+    for plan in plans {
+        for fid in plan.init_funcs {
+            if seen_inits.insert(fid) {
+                init_funcs.push(fid);
+            }
+        }
+        let preamble_offset = shared_preamble.len();
+        shared_preamble.extend(plan.shared_preamble);
+        for sym_name in plan.pre_intern_syms {
+            if !pre_intern_syms.contains(&sym_name) {
+                pre_intern_syms.push(sym_name);
+            }
+        }
+        for mut comp in plan.components {
+            if preamble_offset > 0 {
+                offset_preamble_args(&mut comp.ctor_args, preamble_offset);
+                for hook in &mut comp.creation_calls {
+                    offset_preamble_args(&mut hook.args, preamble_offset);
+                }
+                for hook in &mut comp.steady_calls {
+                    offset_preamble_args(&mut hook.args, preamble_offset);
+                }
+                for hook in &mut comp.teardown_calls {
+                    offset_preamble_args(&mut hook.args, preamble_offset);
+                }
+            }
+            components.push(comp);
+        }
+    }
+
+    let mut scheduled_export_methods = BTreeSet::new();
+    let mut export_steady_calls = Vec::new();
+    for exp in &surface.module_exports {
+        for fids in exp.methods.values() {
+            for &mfid in fids {
+                if scheduled_export_methods.insert(mfid)
+                    && let Some(fd) = module.func(mfid)
+                    && !fd.is_external
+                    && !fd.blocks.is_empty()
+                    && fd.kind != FunctionKind::Constructor
+                {
+                    export_steady_calls.push(LifecycleHookCall {
+                        func: mfid,
+                        args: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+    if !export_steady_calls.is_empty() {
+        components.push(LifecycleComponentSpec {
+            class_id: ClassId::new(0),
+            ctor: FuncId::new(u32::MAX),
+            ctor_args: Vec::new(),
+            context_prop: None,
+            creation_calls: Vec::new(),
+            steady_calls: export_steady_calls,
+            teardown_calls: Vec::new(),
+        });
+    }
+
+    EntryPlan {
+        config: harness_cfg,
+        init_funcs,
+        shared_preamble,
+        pre_intern_syms,
+        components,
+        has_classes: !module.classes.is_empty(),
     }
 }
 

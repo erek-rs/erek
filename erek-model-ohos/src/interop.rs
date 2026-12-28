@@ -258,11 +258,32 @@ pub(crate) fn prepare_interop_module(module: &mut Module) {
     if !needs_prepare_interop_module(module) {
         return;
     }
-    let plan = plan_interop_rewrites(module);
+    let links = ModuleLinkTable::build_with_policy(module, None, OHOS_SPECIFIER_POLICY);
+    let plan = plan_interop_rewrites_with_links(module, &links);
     if plan.is_empty() {
         return;
     }
     apply_interop_plan(module, plan);
+}
+
+/// Copy-on-first-write counterpart to [`prepare_interop_module`] reusing
+/// `ctx.ensure_links(...)` when planning cross-dialect rewrites and cloning
+/// `module` via `module.to_mut()` only when `!plan.is_empty()`.
+pub(crate) fn prepare_interop_module_cow(
+    module: &mut std::borrow::Cow<'_, Module>,
+    ctx: &mut erek_analysis::bridge::PrepareCtx,
+) -> erek_analysis::bridge::PrepareStatus {
+    if !needs_prepare_interop_module(module) {
+        return erek_analysis::bridge::PrepareStatus::Unchanged;
+    }
+    let links = ctx.ensure_links(module);
+    let plan = plan_interop_rewrites_with_links(module, links);
+    if plan.is_empty() {
+        return erek_analysis::bridge::PrepareStatus::Unchanged;
+    }
+    apply_interop_plan(module.to_mut(), plan);
+    ctx.invalidate_after_in_place_mutation();
+    erek_analysis::bridge::PrepareStatus::Mutated
 }
 
 // ── Planning ──────────────────────────────────────────────────────────────────
@@ -281,8 +302,7 @@ enum InteropClassKind {
     DynamicFunction,
 }
 
-fn plan_interop_rewrites(module: &Module) -> InteropPlan {
-    let links = ModuleLinkTable::build_with_policy(module, None, OHOS_SPECIFIER_POLICY);
+fn plan_interop_rewrites_with_links(module: &Module, links: &ModuleLinkTable) -> InteropPlan {
     let dyn_records = collect_dynamic_record_classes(module);
     let global_dyn_funcs = collect_global_dynamic_funcs(module);
     let mut plan = InteropPlan::default();
@@ -296,7 +316,7 @@ fn plan_interop_rewrites(module: &Module) -> InteropPlan {
             Dialect::StaticArkTS => {
                 plan_static_func_rewrites(
                     module,
-                    &links,
+                    links,
                     &dyn_records,
                     &global_dyn_funcs,
                     fid,
@@ -306,7 +326,7 @@ fn plan_interop_rewrites(module: &Module) -> InteropPlan {
             }
             Dialect::DynamicEcma => {
                 if !is_synthesized_bridge_name(sym_str(module, fd.name)) {
-                    plan_dynamic_func_rewrites(module, &links, fid, fd, &mut plan.dyn_sites);
+                    plan_dynamic_func_rewrites(module, links, fid, fd, &mut plan.dyn_sites);
                 }
             }
         }

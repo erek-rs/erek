@@ -1658,3 +1658,720 @@ fn session_zero_terminal_job_cap_bounded_failed_diag_and_container_pre_reservati
     );
     assert_eq!(fit_enc_sess.status().memory.reserved_bytes, 0);
 }
+
+#[test]
+fn session_prepared_taint_cache_reuses_across_rule_variants_and_isolates_keys_and_snapshots() {
+    use std::borrow::Cow;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use erek::analysis::bridge::{AnalysisPlatform, PrepareCtx, PrepareStatus};
+    use erek::analysis::callgraph::ReactiveModelIndex;
+    use erek::analysis::lifecycle::{EntryPlan, plan_module_init_entries};
+    use erek::ir::Module;
+    use erek::taint::platform::TaintPlatformModel;
+    use erek::taint::{SinkSpec, SourceSpec, TaintConfig};
+
+    #[derive(Debug)]
+    struct CountingPlatformModel {
+        prepare_calls: AtomicUsize,
+        plan_calls: AtomicUsize,
+        reactive_calls: AtomicUsize,
+    }
+
+    impl CountingPlatformModel {
+        fn create() -> Arc<Self> {
+            Arc::new(Self {
+                prepare_calls: AtomicUsize::new(0),
+                plan_calls: AtomicUsize::new(0),
+                reactive_calls: AtomicUsize::new(0),
+            })
+        }
+
+        fn counts(&self) -> (usize, usize, usize) {
+            (
+                self.prepare_calls.load(Ordering::SeqCst),
+                self.plan_calls.load(Ordering::SeqCst),
+                self.reactive_calls.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    impl AnalysisPlatform for CountingPlatformModel {
+        fn prepare_module_cow(
+            &self,
+            _module: &mut Cow<'_, Module>,
+            _ctx: &mut PrepareCtx,
+        ) -> PrepareStatus {
+            self.prepare_calls.fetch_add(1, Ordering::SeqCst);
+            PrepareStatus::Unchanged
+        }
+
+        fn plan_entry_with_ctx(
+            &self,
+            module: &Module,
+            ctx: &mut PrepareCtx,
+            _manifest_json: Option<&str>,
+        ) -> EntryPlan {
+            self.plan_calls.fetch_add(1, Ordering::SeqCst);
+            let links = ctx.ensure_links(module);
+            plan_module_init_entries(module, links)
+        }
+
+        fn build_reactive_model_with_ctx(
+            &self,
+            module: &Module,
+            ctx: &mut PrepareCtx,
+        ) -> ReactiveModelIndex {
+            self.reactive_calls.fetch_add(1, Ordering::SeqCst);
+            let (links, lex_env) = ctx.ensure_links_and_lex_env(module);
+            ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(module, links, lex_env)
+        }
+    }
+
+    impl TaintPlatformModel for CountingPlatformModel {
+        fn is_stateless_for_session_cache(&self) -> bool {
+            true
+        }
+
+        fn build_reactive_model_for_taint(
+            &self,
+            module: &Module,
+            ctx: &mut PrepareCtx,
+        ) -> ReactiveModelIndex {
+            self.build_reactive_model_with_ctx(module, ctx)
+        }
+    }
+
+    let abc = build_abc_two_sink_prop_a("L&com.example.app/entry/ets/a/b&;");
+    let session =
+        Session::with_config(SessionConfig::new().with_pool(PoolConfig::new().with_jobs(Some(2))));
+    let opened = session
+        .open_bytes(&abc, "cache_test.abc", OpenOptions::new())
+        .expect("open cache_test.abc");
+    let baseline_bytes = session.status().memory.reserved_bytes;
+
+    let model = CountingPlatformModel::create();
+    let model_dyn: Arc<dyn TaintPlatformModel> = Arc::clone(&model) as Arc<dyn TaintPlatformModel>;
+
+    // 1. First scan builds and caches `PreparedTaintArtifact` (`1` prepare, `1` plan, `1` reactive).
+    let cfg_hit = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "SRC".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "SINK_ABC".to_owned(),
+        }],
+        platform_model: Some(Arc::clone(&model_dyn)),
+        lifecycle_harness: true,
+        ..TaintConfig::default()
+    };
+    let scan1 = session
+        .run_taint_scan(TaintScanRequest::new(opened.snapshot, cfg_hit.clone()))
+        .expect("scan1");
+    assert_eq!(scan1.finding_count, 2);
+    assert_eq!(model.counts(), (1, 1, 1));
+
+    // 2. Second scan (and async job) with different rules (`SINK_OTHER`), different `alias_rung`,
+    //    and a newly attached display overlay hits `PreparedTaintKey` in `O(1)` (`0` re-preparation!).
+    let nc = Arc::new(
+        NameCache::from_json_str(
+            r#"{"entryPackageInfo":"entry|1.0.0","PropertyCache":{"secretToken":"a"}}"#,
+        )
+        .expect("parse NameCache"),
+    );
+    let _ = session
+        .set_display_name_cache(opened.snapshot, Some(Arc::clone(&nc)))
+        .expect("attach display NameCache");
+
+    let cfg_miss_sink = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "SRC".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "UNMATCHED_SINK".to_owned(),
+        }],
+        alias_rung: 1,
+        platform_model: Some(Arc::clone(&model_dyn)),
+        lifecycle_harness: true,
+        ..TaintConfig::default()
+    };
+    let scan2 = session
+        .run_taint_scan(TaintScanRequest::new(opened.snapshot, cfg_miss_sink))
+        .expect("scan2");
+    assert_eq!(scan2.finding_count, 0);
+    assert_eq!(
+        model.counts(),
+        (1, 1, 1),
+        "rule/rung/overlay-only variation must reuse cached PreparedModule without re-preparation"
+    );
+
+    let job3 = session
+        .start_taint_job(TaintScanRequest::new(opened.snapshot, cfg_hit.clone()))
+        .expect("start_taint_job");
+    let scan3 = session.wait_job(job3).expect("wait_job");
+    assert_eq!(scan3.finding_count, 2);
+    assert_eq!(scan3.overlay_epoch, 1);
+    let findings3 = session
+        .scan_findings(scan3.scan, 0, 10)
+        .expect("scan3 findings");
+    assert!(findings3[0].fact.ends_with(".secretToken"));
+    assert_eq!(
+        model.counts(),
+        (1, 1, 1),
+        "async background taint job must also hit PreparedTaintKey cache"
+    );
+
+    // 3. Changing `lifecycle_harness: false` produces a distinct `PreparedTaintKey` (`prepare_calls == 2`,
+    //    `plan_calls == 1` skipped when `lifecycle_harness == false`, `reactive_calls == 2`).
+    let cfg_no_harness = TaintConfig {
+        lifecycle_harness: false,
+        ..cfg_hit.clone()
+    };
+    let scan4 = session
+        .run_taint_scan(TaintScanRequest::new(opened.snapshot, cfg_no_harness))
+        .expect("scan4 without harness");
+    assert_eq!(model.counts(), (2, 1, 2));
+
+    // 4. `derive_restored_snapshot` isolates its own snapshot cache and never reuses pre-restoration IR.
+    let derived = session
+        .derive_restored_snapshot(opened.snapshot, &nc)
+        .expect("derive_restored_snapshot");
+    let scan_derived = session
+        .run_taint_scan(TaintScanRequest::new(derived.snapshot, cfg_hit))
+        .expect("scan on derived restored snapshot");
+    assert_eq!(scan_derived.finding_count, 2);
+    assert_eq!(model.counts(), (3, 2, 3));
+    session
+        .evict_scan(scan_derived.scan)
+        .expect("evict derived scan");
+    session
+        .close_snapshot(derived.snapshot)
+        .expect("close derived snapshot");
+
+    // 5. Clearing overlay and evicting all jobs/scans on `opened.snapshot` releases the cached
+    //    `PreparedTaintArtifact` reservation back to `baseline_bytes`.
+    let _ = session
+        .set_display_name_cache(opened.snapshot, None)
+        .expect("clear display NameCache");
+    session.evict_job(job3).expect("evict job3");
+    session.evict_scan(scan1.scan).expect("evict scan1");
+    session.evict_scan(scan2.scan).expect("evict scan2");
+    session.evict_scan(scan3.scan).expect("evict scan3");
+    session.evict_scan(scan4.scan).expect("evict scan4");
+    assert_eq!(session.status().memory.reserved_bytes, baseline_bytes);
+
+    session
+        .close_snapshot(opened.snapshot)
+        .expect("close opened snapshot");
+    assert_eq!(session.status().memory.reserved_bytes, 0);
+}
+
+#[test]
+fn session_stateful_custom_model_bypasses_cache_and_tight_overlay_reclaims_cached_prepared_taint() {
+    use std::borrow::Cow;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use erek::analysis::bridge::{AnalysisPlatform, PrepareCtx, PrepareStatus};
+    use erek::ir::{Module, Op};
+    use erek::taint::platform::TaintPlatformModel;
+    use erek::taint::{SinkSpec, SourceSpec, TaintConfig};
+
+    #[derive(Debug)]
+    struct StatefulTogglePlatformModel {
+        rewrite_sink: AtomicBool,
+        prepare_calls: AtomicUsize,
+    }
+
+    impl AnalysisPlatform for StatefulTogglePlatformModel {
+        fn prepare_module_cow(
+            &self,
+            module: &mut Cow<'_, Module>,
+            _ctx: &mut PrepareCtx,
+        ) -> PrepareStatus {
+            self.prepare_calls.fetch_add(1, Ordering::SeqCst);
+            if !self.rewrite_sink.load(Ordering::SeqCst) {
+                return PrepareStatus::Unchanged;
+            }
+            let m = module.to_mut();
+            let Some(old_sym) = m.sym.get("SINK_ABC") else {
+                return PrepareStatus::Unchanged;
+            };
+            let new_sym = m.sym.intern("SINK_REWRITTEN");
+            let mut mutated = false;
+            for inst in &mut m.insts {
+                if let Op::TryGetGlobal { name, .. } = &mut inst.op
+                    && *name == old_sym
+                {
+                    *name = new_sym;
+                    mutated = true;
+                }
+            }
+            if mutated {
+                PrepareStatus::Mutated
+            } else {
+                PrepareStatus::Unchanged
+            }
+        }
+    }
+
+    // Default `is_stateless_for_session_cache() == false`: session must never serve
+    // a stale cached `PreparedTaintArtifact` across interior-mutable toggles.
+    impl TaintPlatformModel for StatefulTogglePlatformModel {}
+
+    let abc = build_abc_two_sink_prop_a("L&com.example.app/entry/ets/a/b&;");
+    let session =
+        Session::with_config(SessionConfig::new().with_pool(PoolConfig::new().with_jobs(Some(1))));
+    let opened = session
+        .open_bytes(&abc, "stateful.abc", OpenOptions::new())
+        .expect("open stateful.abc");
+
+    let toggle_model = Arc::new(StatefulTogglePlatformModel {
+        rewrite_sink: AtomicBool::new(false),
+        prepare_calls: AtomicUsize::new(0),
+    });
+    let toggle_dyn: Arc<dyn TaintPlatformModel> =
+        Arc::clone(&toggle_model) as Arc<dyn TaintPlatformModel>;
+
+    let cfg = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "SRC".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "SINK_REWRITTEN".to_owned(),
+        }],
+        platform_model: Some(toggle_dyn),
+        lifecycle_harness: false,
+        ..TaintConfig::default()
+    };
+
+    let s1 = session
+        .run_taint_scan(TaintScanRequest::new(opened.snapshot, cfg.clone()))
+        .expect("scan before toggle");
+    assert_eq!(s1.finding_count, 0);
+    assert_eq!(toggle_model.prepare_calls.load(Ordering::SeqCst), 1);
+
+    toggle_model.rewrite_sink.store(true, Ordering::SeqCst);
+    let s2 = session
+        .run_taint_scan(TaintScanRequest::new(opened.snapshot, cfg))
+        .expect("scan after toggle");
+    assert_eq!(toggle_model.prepare_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        s2.finding_count, 2,
+        "stateful custom model (default is_stateless_for_session_cache == false) must re-prepare and observe toggled mutation"
+    );
+    session.evict_scan(s1.scan).expect("evict s1");
+    session.evict_scan(s2.scan).expect("evict s2");
+    session
+        .close_snapshot(opened.snapshot)
+        .expect("close stateful.abc");
+    assert_eq!(session.status().memory.reserved_bytes, 0);
+
+    // Tight-budget reclamation test: when a built-in stateless OHOS taint scan caches a
+    // `PreparedTaintArtifact` that leaves insufficient headroom for attaching a display
+    // `NameCache` (or running a second scan), `set_display_name_cache` lazily reclaims
+    // `prepared_taint_cache` on `AdmissionRejected` and succeeds without exceeding budget.
+    let probe_sess =
+        Session::with_config(SessionConfig::new().with_pool(PoolConfig::new().with_jobs(Some(1))));
+    let probe_snap = probe_sess
+        .open_bytes(&abc, "probe.abc", OpenOptions::new())
+        .expect("open probe.abc");
+    let ohos_cfg = preset::parse_taint_toml(
+        "[[sources]]\nkind = \"global_load\"\nname = \"SRC\"\n\
+         [[sinks]]\nkind = \"call\"\nname = \"SINK_ABC\"\n",
+    )
+    .expect("parse taint toml");
+    let probe_scan = probe_sess
+        .run_taint_scan(TaintScanRequest::new(probe_snap.snapshot, ohos_cfg.clone()))
+        .expect("probe scan");
+    let with_cached_artifact_bytes = probe_sess.status().memory.reserved_bytes;
+    let peak_scan_bytes = probe_sess.status().memory.peak_reserved_bytes;
+    let mut large_props = String::new();
+    for idx in 0..512usize {
+        if idx > 0 {
+            large_props.push(',');
+        }
+        large_props.push_str(&format!(r#""restoredPropertyName_{idx:04}":"p{idx}""#));
+    }
+    let nc = Arc::new(
+        NameCache::from_json_str(&format!(
+            r#"{{"entryPackageInfo":"entry|1.0.0","PropertyCache":{{{large_props}}}}}"#
+        ))
+        .expect("parse large NameCache"),
+    );
+    let artifact_delta = with_cached_artifact_bytes
+        .saturating_sub(probe_snap.approx_heap_bytes + probe_scan.approx_heap_bytes);
+    assert!(
+        artifact_delta > 0,
+        "stateless OHOS scan must cache PreparedTaintArtifact with positive reservation"
+    );
+    probe_sess
+        .evict_scan(probe_scan.scan)
+        .expect("evict probe_scan");
+    let after_overlay_reserved = {
+        let _ = probe_sess
+            .set_display_name_cache(probe_snap.snapshot, Some(Arc::clone(&nc)))
+            .expect("probe overlay");
+        probe_sess.status().memory.reserved_bytes
+    };
+    probe_sess
+        .close_snapshot(probe_snap.snapshot)
+        .expect("close probe_snap");
+
+    // Pick a soft budget >= `peak_scan_bytes` that fits `(snapshot + scan_record + overlay)`
+    // (`needed_without_cache`), yet is strictly smaller than `(with_cached_artifact_bytes + overlay_delta)`
+    // so `set_display_name_cache` MUST evict the cached `PreparedTaintArtifact` on `AdmissionRejected`!
+    let overlay_delta = after_overlay_reserved.saturating_sub(probe_snap.approx_heap_bytes);
+    let needed_without_cache = after_overlay_reserved + probe_scan.approx_heap_bytes;
+    let needed_if_cache_not_evicted = with_cached_artifact_bytes + overlay_delta;
+    assert!(
+        needed_without_cache > peak_scan_bytes
+            && needed_without_cache < needed_if_cache_not_evicted,
+        "expected overlay budget window between {needed_without_cache} and {needed_if_cache_not_evicted} (peak_scan={peak_scan_bytes})"
+    );
+    let tight_budget = needed_without_cache + (artifact_delta / 2).max(1);
+    assert!(tight_budget < needed_if_cache_not_evicted);
+
+    let tight_sess = Session::with_config(
+        SessionConfig::new()
+            .with_soft_memory_budget_bytes(tight_budget)
+            .with_pool(PoolConfig::new().with_jobs(Some(1))),
+    );
+    let tight_snap = tight_sess
+        .open_bytes(&abc, "tight_reclaim.abc", OpenOptions::new())
+        .expect("open tight_reclaim.abc");
+    let ts = tight_sess
+        .run_taint_scan(TaintScanRequest::new(tight_snap.snapshot, ohos_cfg))
+        .expect("tight scan");
+    let ov_summary = tight_sess
+        .set_display_name_cache(tight_snap.snapshot, Some(nc))
+        .expect("set_display_name_cache must lazily reclaim cached PreparedTaintArtifact");
+    assert!(ov_summary.has_display_overlay);
+    assert!(tight_sess.status().memory.reserved_bytes <= tight_budget);
+    assert!(tight_sess.status().memory.peak_reserved_bytes <= tight_budget);
+    tight_sess.evict_scan(ts.scan).expect("evict ts");
+    tight_sess
+        .close_snapshot(tight_snap.snapshot)
+        .expect("close tight_snap");
+    assert_eq!(tight_sess.status().memory.reserved_bytes, 0);
+}
+
+#[test]
+fn session_legacy_prepare_only_model_reentrant_cacheability_and_warm_to_cold_fallback() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use erek::analysis::bridge::AnalysisPlatform;
+    use erek::ir::{Module, Op};
+    use erek::taint::platform::TaintPlatformModel;
+    use erek::taint::{SinkSpec, SourceSpec, TaintConfig};
+
+    // 1. Legacy custom model overriding ONLY `AnalysisPlatform::prepare_module` (leaving
+    //    `needs_prepare_module`, `prepare_module_cow`, and `is_stateless_for_session_cache`
+    //    at their defaults) must execute across BOTH synchronous `run_taint_scan` and
+    //    asynchronous `start_taint_job` on a single-module snapshot.
+    #[derive(Debug, Default)]
+    struct LegacyPrepareOnlyModel {
+        prepare_calls: AtomicUsize,
+    }
+
+    impl AnalysisPlatform for LegacyPrepareOnlyModel {
+        fn prepare_module(&self, module: &mut Module) {
+            self.prepare_calls.fetch_add(1, Ordering::SeqCst);
+            let Some(old_sym) = module.sym.get("SINK_ABC") else {
+                return;
+            };
+            let new_sym = module.sym.intern("SINK_LEGACY_PREP");
+            for inst in &mut module.insts {
+                if let Op::TryGetGlobal { name, .. } = &mut inst.op
+                    && *name == old_sym
+                {
+                    *name = new_sym;
+                }
+            }
+        }
+    }
+
+    impl TaintPlatformModel for LegacyPrepareOnlyModel {}
+
+    let abc = build_abc_two_sink_prop_a("L&com.example.app/entry/ets/a/b&;");
+    let session =
+        Session::with_config(SessionConfig::new().with_pool(PoolConfig::new().with_jobs(Some(2))));
+    let opened = session
+        .open_bytes(&abc, "legacy_prep.abc", OpenOptions::new())
+        .expect("open legacy_prep.abc");
+
+    let legacy_model = Arc::new(LegacyPrepareOnlyModel::default());
+    let legacy_cfg = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "SRC".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "SINK_LEGACY_PREP".to_owned(),
+        }],
+        platform_model: Some(Arc::clone(&legacy_model) as Arc<dyn TaintPlatformModel>),
+        lifecycle_harness: false,
+        ..TaintConfig::default()
+    };
+
+    let sync_legacy = session
+        .run_taint_scan(TaintScanRequest::new(opened.snapshot, legacy_cfg.clone()))
+        .expect("sync scan with legacy prepare_module-only model");
+    assert_eq!(sync_legacy.finding_count, 2);
+    assert_eq!(legacy_model.prepare_calls.load(Ordering::SeqCst), 1);
+
+    let async_job = session
+        .start_taint_job(TaintScanRequest::new(opened.snapshot, legacy_cfg))
+        .expect("async job with legacy prepare_module-only model");
+    let async_legacy = session.wait_job(async_job).expect("wait async legacy job");
+    assert_eq!(async_legacy.finding_count, 2);
+    assert_eq!(legacy_model.prepare_calls.load(Ordering::SeqCst), 2);
+    session.evict_job(async_job).expect("evict async_job");
+    session
+        .evict_scan(sync_legacy.scan)
+        .expect("evict sync_legacy");
+    session
+        .evict_scan(async_legacy.scan)
+        .expect("evict async_legacy");
+
+    // 2. Re-entrant `is_stateless_for_session_cache` callback calling `session.status()`
+    //    must never deadlock on `Session`'s internal registry mutex.
+    struct ReentrantStatelessModel {
+        session: Mutex<Option<Session>>,
+        status_observations: AtomicUsize,
+    }
+
+    impl std::fmt::Debug for ReentrantStatelessModel {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ReentrantStatelessModel").finish()
+        }
+    }
+
+    impl AnalysisPlatform for ReentrantStatelessModel {}
+
+    impl TaintPlatformModel for ReentrantStatelessModel {
+        fn is_stateless_for_session_cache(&self) -> bool {
+            if let Some(sess) = self
+                .session
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+            {
+                let st = sess.status();
+                assert!(st.live_snapshots >= 1);
+                self.status_observations.fetch_add(1, Ordering::SeqCst);
+            }
+            true
+        }
+    }
+
+    let reentrant = Arc::new(ReentrantStatelessModel {
+        session: Mutex::new(Some(session.clone())),
+        status_observations: AtomicUsize::new(0),
+    });
+    let reentrant_cfg = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "SRC".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "SINK_ABC".to_owned(),
+        }],
+        platform_model: Some(Arc::clone(&reentrant) as Arc<dyn TaintPlatformModel>),
+        lifecycle_harness: false,
+        ..TaintConfig::default()
+    };
+    let r1 = session
+        .run_taint_scan(TaintScanRequest::new(
+            opened.snapshot,
+            reentrant_cfg.clone(),
+        ))
+        .expect("reentrant sync scan 1");
+    let r2 = session
+        .run_taint_scan(TaintScanRequest::new(opened.snapshot, reentrant_cfg))
+        .expect("reentrant sync scan 2");
+    assert_eq!(r1.finding_count, 2);
+    assert_eq!(r2.finding_count, 2);
+    assert!(reentrant.status_observations.load(Ordering::SeqCst) >= 2);
+    *reentrant.session.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    session.evict_scan(r1.scan).expect("evict r1");
+    session.evict_scan(r2.scan).expect("evict r2");
+    session
+        .close_snapshot(opened.snapshot)
+        .expect("close legacy_prep.abc");
+    assert_eq!(session.status().memory.reserved_bytes, 0);
+
+    // 3. Warm-cache hit under tight budget falls back cleanly to 3x cold preparation:
+    //    Open a 2-module `.hap` so `AllLinked` builds an owned merged `PreparedModule`
+    //    whose cached `PreparedTaintArtifact` footprint `A` exceeds `B` (making warm
+    //    `A + 2B > 3B` cold peak!). Under a budget equal to `cold_peak + scan1_record`,
+    //    the second scan hits the warm cache, observes `2B` scratch rejected even after
+    //    reclaiming slot caches, drops its local `Arc<PreparedTaintArtifact>` handle,
+    //    and succeeds via the `3B` cold-miss fallback!
+    let mut two_mod_zip = erek::pkg::StoredZipBuilder::new();
+    two_mod_zip
+        .add_file(
+            "module.json",
+            br#"{"module":{"name":"entry","type":"entry"}}"#,
+        )
+        .unwrap();
+    two_mod_zip.add_file("ets/a/modules.abc", &abc).unwrap();
+    two_mod_zip.add_file("ets/b/modules.abc", &abc).unwrap();
+    let two_mod_hap = two_mod_zip.finish().unwrap();
+
+    let probe_sess =
+        Session::with_config(SessionConfig::new().with_pool(PoolConfig::new().with_jobs(Some(1))));
+    let probe_hap = probe_sess
+        .open_bytes(&two_mod_hap, "two_mod.hap", OpenOptions::new())
+        .expect("open two_mod.hap");
+    let hap_base_reserved = probe_sess.status().memory.reserved_bytes;
+    let ohos_cfg = preset::parse_taint_toml(
+        "[[sources]]\nkind = \"global_load\"\nname = \"SRC\"\n\
+         [[sinks]]\nkind = \"call\"\nname = \"SINK_ABC\"\n",
+    )
+    .expect("parse taint toml");
+    let probe_s1 = probe_sess
+        .run_taint_scan(TaintScanRequest::new(probe_hap.snapshot, ohos_cfg.clone()))
+        .expect("probe s1");
+    let cold_peak = probe_sess.status().memory.peak_reserved_bytes;
+    let warm_resident = probe_sess.status().memory.reserved_bytes;
+    let cached_artifact_bytes =
+        warm_resident.saturating_sub(hap_base_reserved + probe_s1.approx_heap_bytes);
+    let two_b_scratch = cold_peak
+        .saturating_sub(hap_base_reserved)
+        .saturating_mul(2)
+        / 3;
+    probe_sess
+        .evict_scan(probe_s1.scan)
+        .expect("evict probe_s1");
+    probe_sess
+        .close_snapshot(probe_hap.snapshot)
+        .expect("close probe_hap");
+
+    // `warm_resident + two_b_scratch` would be required if the warm cache hit clung to its
+    // local `Arc<PreparedTaintArtifact>`, whereas dropping that local `Arc` only requires
+    // `cold_peak + probe_s1.approx_heap_bytes`!
+    let cold_second_scan_budget = cold_peak + probe_s1.approx_heap_bytes + 64;
+    assert!(
+        cached_artifact_bytes > 0 && cold_second_scan_budget < warm_resident + two_b_scratch,
+        "expected warm_resident ({warm_resident}) + 2B ({two_b_scratch}) > cold_second_scan_budget ({cold_second_scan_budget})"
+    );
+
+    let fallback_sess = Session::with_config(
+        SessionConfig::new()
+            .with_soft_memory_budget_bytes(cold_second_scan_budget)
+            .with_pool(PoolConfig::new().with_jobs(Some(1))),
+    );
+    let fb_hap = fallback_sess
+        .open_bytes(&two_mod_hap, "fb_two_mod.hap", OpenOptions::new())
+        .expect("open fb_two_mod.hap");
+    let fb_s1 = fallback_sess
+        .run_taint_scan(TaintScanRequest::new(fb_hap.snapshot, ohos_cfg.clone()))
+        .expect("first scan caches merged artifact");
+    assert_eq!(fb_s1.finding_count, 4);
+    let fb_s2 = fallback_sess
+        .run_taint_scan(TaintScanRequest::new(fb_hap.snapshot, ohos_cfg.clone()))
+        .expect("second scan must release warm cache hit and succeed via 3B cold fallback");
+    assert_eq!(fb_s2.finding_count, 4);
+    fallback_sess.evict_scan(fb_s1.scan).expect("evict fb_s1");
+    fallback_sess.evict_scan(fb_s2.scan).expect("evict fb_s2");
+    fallback_sess
+        .close_snapshot(fb_hap.snapshot)
+        .expect("close fb_hap");
+    assert_eq!(fallback_sess.status().memory.reserved_bytes, 0);
+
+    // 4. Warm-cache hit whose post-IFDS retained findings (`retained_bytes > 2B` scratch)
+    //    exceed remaining headroom while holding `Arc<PreparedTaintArtifact>` releases the
+    //    cached artifact before retrying `reservation.try_resize(retained_bytes)`.
+    let long_prop = format!("restoredLongSecret_{}", "x".repeat(64 * 1024));
+    let big_trace_nc = Arc::new(
+        NameCache::from_json_str(&format!(
+            r#"{{"entryPackageInfo":"entry|1.0.0","PropertyCache":{{"{long_prop}":"a"}}}}"#
+        ))
+        .expect("parse big_trace_nc"),
+    );
+
+    let measure_sess =
+        Session::with_config(SessionConfig::new().with_pool(PoolConfig::new().with_jobs(Some(1))));
+    let m_hap = measure_sess
+        .open_bytes(
+            &two_mod_hap,
+            "measure_two_mod.hap",
+            OpenOptions {
+                display_name_cache: Some(Arc::clone(&big_trace_nc)),
+                ..OpenOptions::new()
+            },
+        )
+        .expect("open measure_two_mod.hap");
+    let m_base_with_ov = measure_sess.status().memory.reserved_bytes;
+    let mut no_ov_req = TaintScanRequest::new(m_hap.snapshot, ohos_cfg.clone());
+    no_ov_req.use_display_overlay = false;
+    let m_s1 = measure_sess
+        .run_taint_scan(no_ov_req)
+        .expect("measure warm-seed scan");
+    let m_cold_peak = measure_sess.status().memory.peak_reserved_bytes;
+    let m_warm_after_s1 = measure_sess.status().memory.reserved_bytes;
+    let m_artifact_bytes = m_warm_after_s1.saturating_sub(m_base_with_ov + m_s1.approx_heap_bytes);
+    let m_s2 = measure_sess
+        .run_taint_scan(TaintScanRequest::new(m_hap.snapshot, ohos_cfg.clone()))
+        .expect("measure large-findings warm scan");
+    assert_eq!(m_s2.finding_count, 4);
+    assert!(
+        m_s2.approx_heap_bytes > two_b_scratch,
+        "expected large symbolicated findings ({}) > 2B scratch ({two_b_scratch})",
+        m_s2.approx_heap_bytes
+    );
+    measure_sess.evict_scan(m_s1.scan).expect("evict m_s1");
+    measure_sess.evict_scan(m_s2.scan).expect("evict m_s2");
+    measure_sess
+        .close_snapshot(m_hap.snapshot)
+        .expect("close m_hap");
+
+    // Budget fits:
+    // - `m_cold_peak` (scan 1 cold 3B peak),
+    // - `m_warm_after_s1 + two_b_scratch` (scan 2 enters as a warm cache hit!),
+    // - `m_base_with_ov + m_s1.approx_heap_bytes + m_s2.approx_heap_bytes` (retaining both
+    //   scan records once the cached artifact is dropped),
+    // while strictly LESS than `m_warm_after_s1 + m_s2.approx_heap_bytes` (so `try_resize`
+    // MUST release `Arc<PreparedTaintArtifact>` + reclaim the slot cache to fit `m_s2`!).
+    let min_needed_for_warm_hit_entry = m_cold_peak
+        .max(m_warm_after_s1 + two_b_scratch)
+        .max(m_base_with_ov + m_s1.approx_heap_bytes + m_s2.approx_heap_bytes)
+        + 256;
+    let would_need_if_artifact_kept = m_warm_after_s1 + m_s2.approx_heap_bytes;
+    assert!(
+        m_artifact_bytes > 512
+            && m_s2.approx_heap_bytes > two_b_scratch + 1024
+            && min_needed_for_warm_hit_entry < would_need_if_artifact_kept,
+        "expected resize window: entry={min_needed_for_warm_hit_entry} < kept={would_need_if_artifact_kept} (artifact={m_artifact_bytes}, 2B={two_b_scratch})"
+    );
+
+    let resize_sess = Session::with_config(
+        SessionConfig::new()
+            .with_soft_memory_budget_bytes(min_needed_for_warm_hit_entry)
+            .with_pool(PoolConfig::new().with_jobs(Some(1))),
+    );
+    let r_hap = resize_sess
+        .open_bytes(
+            &two_mod_hap,
+            "resize_two_mod.hap",
+            OpenOptions {
+                display_name_cache: Some(big_trace_nc),
+                ..OpenOptions::new()
+            },
+        )
+        .expect("open resize_two_mod.hap");
+    let mut seed_req = TaintScanRequest::new(r_hap.snapshot, ohos_cfg.clone());
+    seed_req.use_display_overlay = false;
+    let rs1 = resize_sess
+        .run_taint_scan(seed_req)
+        .expect("seed warm artifact");
+    let rs2 = resize_sess
+        .run_taint_scan(TaintScanRequest::new(r_hap.snapshot, ohos_cfg))
+        .expect("post-IFDS findings resize must release cached artifact and succeed");
+    assert_eq!(rs2.finding_count, 4);
+    resize_sess.evict_scan(rs1.scan).expect("evict rs1");
+    resize_sess.evict_scan(rs2.scan).expect("evict rs2");
+    resize_sess
+        .close_snapshot(r_hap.snapshot)
+        .expect("close r_hap");
+    assert_eq!(resize_sess.status().memory.reserved_bytes, 0);
+}

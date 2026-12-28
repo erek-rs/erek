@@ -76,8 +76,8 @@ pub(super) struct Pta<'m> {
     pub(super) base: &'m CallGraph,
     pub(super) config: PtaConfig,
     pub(super) env_stack_at: Vec<Arc<EnvState>>,
-    pub(super) coroutines: CoroutineIndex,
-    pub(super) static_lex_env: StaticLexEnvIndex,
+    pub(super) coroutines: Arc<CoroutineIndex>,
+    pub(super) static_lex_env: Arc<StaticLexEnvIndex>,
     pub(super) reactive: Arc<ReactiveModelIndex>,
     pub(super) global_dyn_written: bool,
     /// Demand-driven `(func, PackedCtx::NONE)` activation mode in whole-app `LifecycleHarness` runs.
@@ -315,6 +315,10 @@ pub(super) struct Pta<'m> {
 #[cfg(test)]
 thread_local! {
     static TEST_PTA_TRY_NEW_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_PTA_CANCEL_AFTER_CLOSED_DISPATCH: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static TEST_PTA_CANCEL_BEFORE_TRY_FINISH_RETURN: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -325,6 +329,26 @@ pub(super) fn reset_test_pta_try_new_count() {
 #[cfg(test)]
 pub(super) fn test_pta_try_new_count() -> usize {
     TEST_PTA_TRY_NEW_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn arm_test_pta_cancel_after_closed_dispatch() {
+    TEST_PTA_CANCEL_AFTER_CLOSED_DISPATCH.with(|c| c.set(true));
+}
+
+#[cfg(test)]
+pub(super) fn take_test_pta_cancel_after_closed_dispatch() -> bool {
+    TEST_PTA_CANCEL_AFTER_CLOSED_DISPATCH.with(|c| c.replace(false))
+}
+
+#[cfg(test)]
+pub(crate) fn arm_test_pta_cancel_before_try_finish_return() {
+    TEST_PTA_CANCEL_BEFORE_TRY_FINISH_RETURN.with(|c| c.set(true));
+}
+
+#[cfg(test)]
+pub(super) fn take_test_pta_cancel_before_try_finish_return() -> bool {
+    TEST_PTA_CANCEL_BEFORE_TRY_FINISH_RETURN.with(|c| c.replace(false))
 }
 
 impl<'m> Pta<'m> {
@@ -436,11 +460,26 @@ impl<'m> Pta<'m> {
                 MAX_SLICED_DYN_HOP,
             ),
         };
-        let coroutines = CoroutineIndex::build(module);
-        let static_lex_env = StaticLexEnvIndex::build(module, links);
+        let valid_facts = config.facts.as_deref().filter(|f| f.matches_module(module));
+        let links_compatible_facts = valid_facts.filter(|f| {
+            f.policy_chain() == *links.policy_chain()
+                && f.links()
+                    .matches_requested_harness(module, links.explicit_harness())
+                && f.links()
+                    .matches_requested_harness(module, config.harness_func)
+        });
+        let coroutines = valid_facts.map_or_else(
+            || Arc::new(CoroutineIndex::build(module)),
+            |f| Arc::clone(f.coroutines()),
+        );
+        let static_lex_env = valid_facts.map_or_else(
+            || Arc::new(StaticLexEnvIndex::build(module, links)),
+            |f| Arc::clone(f.static_lex_env()),
+        );
         let reactive = config
             .reactive_model
             .clone()
+            .or_else(|| links_compatible_facts.and_then(|f| f.reactive_model().cloned()))
             .unwrap_or_else(|| default_reactive_model(module, links, &static_lex_env));
         let static_tables = base.shared_static_tables(module);
         let n_funcs = module.functions.len();

@@ -21,11 +21,12 @@ pub mod names;
 pub mod preset;
 mod reactive_index;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use erek_analysis::bridge::{AnalysisPlatform, BridgeSurface};
+use erek_analysis::bridge::{AnalysisPlatform, BridgeSurface, PrepareCtx, PrepareStatus};
 use erek_analysis::callgraph::{ChannelCanaryPolicy, ChannelRegistry, ReactiveModelIndex};
 use erek_analysis::dataflow::StaticLexEnvIndex;
 use erek_analysis::lifecycle::EntryPlan;
@@ -97,6 +98,14 @@ impl AnalysisPlatform for RnPlatformModel {
         self.analysis.prepare_module(module);
     }
 
+    fn prepare_module_cow(
+        &self,
+        module: &mut Cow<'_, Module>,
+        ctx: &mut PrepareCtx,
+    ) -> PrepareStatus {
+        self.analysis.prepare_module_cow(module, ctx)
+    }
+
     fn plan_entry(
         &self,
         module: &Module,
@@ -106,8 +115,26 @@ impl AnalysisPlatform for RnPlatformModel {
         self.analysis.plan_entry(module, links, manifest_json)
     }
 
+    fn plan_entry_with_ctx(
+        &self,
+        module: &Module,
+        ctx: &mut PrepareCtx,
+        manifest_json: Option<&str>,
+    ) -> EntryPlan {
+        self.analysis
+            .plan_entry_with_ctx(module, ctx, manifest_json)
+    }
+
     fn build_reactive_model(&self, module: &Module, links: &ModuleLinkTable) -> ReactiveModelIndex {
         self.analysis.build_reactive_model(module, links)
+    }
+
+    fn build_reactive_model_with_ctx(
+        &self,
+        module: &Module,
+        ctx: &mut PrepareCtx,
+    ) -> ReactiveModelIndex {
+        self.analysis.build_reactive_model_with_ctx(module, ctx)
     }
 
     fn canary_policy(&self) -> ChannelCanaryPolicy {
@@ -139,6 +166,10 @@ impl TaintPlatformModel for RnPlatformModel {
             .map(|ch| Arc::new(Self::with_channels(ch)) as Arc<dyn TaintPlatformModel>)
     }
 
+    fn is_stateless_for_session_cache(&self) -> bool {
+        true
+    }
+
     fn build_reactive_model_with_lex_env(
         &self,
         module: &Module,
@@ -151,6 +182,14 @@ impl TaintPlatformModel for RnPlatformModel {
             lex_env,
             self.analysis.channels(),
         )
+    }
+
+    fn build_reactive_model_for_taint(
+        &self,
+        module: &Module,
+        ctx: &mut PrepareCtx,
+    ) -> ReactiveModelIndex {
+        self.build_reactive_model_with_ctx(module, ctx)
     }
 
     fn framework_summaries(&self) -> Vec<SummaryRule> {

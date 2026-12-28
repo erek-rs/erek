@@ -488,6 +488,140 @@ impl ClosedDispatchIndex {
             harness_fid,
             has_dyn_global_store,
             None,
+            None,
+            budget,
+            cancel,
+        )
+    }
+
+    /// Uncancelled convenience wrapper around [`Self::try_build_with_facts`]
+    /// using [`ClosedDispatchBudget::default`].
+    #[must_use]
+    pub fn build_with_facts(
+        module: &Module,
+        facts: &crate::facts::ModuleFacts,
+        reactive_override: Option<&ReactiveModelIndex>,
+        callgraph: &CallGraph,
+        oracle: &dyn ClosedDispatchOracle,
+        harness_fid: Option<FuncId>,
+        has_dyn_global_store: bool,
+    ) -> Self {
+        Self::try_build_with_facts(
+            module,
+            facts,
+            reactive_override,
+            callgraph,
+            oracle,
+            harness_fid,
+            has_dyn_global_store,
+            ClosedDispatchBudget::default(),
+            None,
+        )
+        .unwrap_or_else(|e| unreachable!("uncancelled ClosedDispatchIndex build returned {e}"))
+    }
+
+    /// Fallible, cancellable constructor building [`ClosedDispatchIndex`] from
+    /// pre-indexed [`crate::bridge::ModuleFacts`].
+    ///
+    /// When `facts.matches_module(module)` holds, reuses `facts.links()`,
+    /// `facts.uses()`, `facts.static_lex_env()`, `facts.coroutines()`, and
+    /// `reactive_override.or_else(|| facts.reactive_model().map(Arc::as_ref))`
+    /// directly without rebuilding whole-module tables; when `facts` was built
+    /// for a different [`crate::bridge::ModuleShape`], falls back cleanly to
+    /// constructing fresh tables for `module`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::Cancelled`] immediately if `cancel` triggers.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "canonical pre-indexed analysis tables shared with erek-taint and PTA"
+    )]
+    pub fn try_build_with_facts(
+        module: &Module,
+        facts: &crate::facts::ModuleFacts,
+        reactive_override: Option<&ReactiveModelIndex>,
+        callgraph: &CallGraph,
+        oracle: &dyn ClosedDispatchOracle,
+        harness_fid: Option<FuncId>,
+        has_dyn_global_store: bool,
+        budget: ClosedDispatchBudget,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Self, ExecutionError> {
+        check_cancel(cancel)?;
+        if facts.matches_module(module)
+            && facts.links().matches_requested_harness(module, harness_fid)
+        {
+            let links = facts.links();
+            let static_lex_env = facts.static_lex_env().as_ref();
+            let coroutine_idx = facts.coroutines().as_ref();
+            let scoped_uses = facts.scoped_uses_for_validated_module(module);
+            let owned_reactive;
+            let reactive: &ReactiveModelIndex = match reactive_override
+                .or_else(|| facts.reactive_model().map(std::sync::Arc::as_ref))
+            {
+                Some(r) => r,
+                None => {
+                    owned_reactive = ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(
+                        module,
+                        links,
+                        static_lex_env,
+                    );
+                    check_cancel(cancel)?;
+                    &owned_reactive
+                }
+            };
+            let built = Self::try_build_with_reactive_and_static_tables(
+                module,
+                links,
+                static_lex_env,
+                coroutine_idx,
+                reactive,
+                callgraph,
+                oracle,
+                harness_fid,
+                has_dyn_global_store,
+                None,
+                scoped_uses.as_uses(),
+                budget,
+                cancel,
+            )?;
+            scoped_uses.commit();
+            return Ok(built);
+        }
+
+        let links =
+            ModuleLinkTable::build_with_policy_chain(module, harness_fid, facts.policy_chain());
+        check_cancel(cancel)?;
+        let static_lex_env = StaticLexEnvIndex::build(module, &links);
+        check_cancel(cancel)?;
+        let coroutine_idx = CoroutineIndex::build(module);
+        check_cancel(cancel)?;
+        let owned_reactive;
+        let reactive: &ReactiveModelIndex = match reactive_override {
+            Some(r) => r,
+            None => {
+                owned_reactive = ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(
+                    module,
+                    &links,
+                    &static_lex_env,
+                );
+                check_cancel(cancel)?;
+                &owned_reactive
+            }
+        };
+        Self::try_build_with_reactive_and_static_tables(
+            module,
+            &links,
+            &static_lex_env,
+            &coroutine_idx,
+            reactive,
+            callgraph,
+            oracle,
+            harness_fid,
+            has_dyn_global_store,
+            None,
+            None,
             budget,
             cancel,
         )
@@ -523,6 +657,7 @@ impl ClosedDispatchIndex {
             harness_fid,
             has_dyn_global_store,
             prevalidated_static_tables,
+            None,
             ClosedDispatchBudget::default(),
             None,
         )
@@ -546,13 +681,21 @@ impl ClosedDispatchIndex {
         prevalidated_static_tables: Option<
             std::sync::Arc<crate::callgraph::SharedStaticTypeTables>,
         >,
+        prebuilt_uses: Option<&ModuleUses>,
         budget: ClosedDispatchBudget,
         cancel: Option<&CancelToken>,
     ) -> Result<Self, ExecutionError> {
         check_cancel(cancel)?;
         let mut solver_budget = SolverBudget::new(budget.max_steps, cancel);
         let _ = solver_budget.tick()?;
-        let uses = ModuleUses::build(module);
+        let owned_uses;
+        let uses: &ModuleUses = match prebuilt_uses {
+            Some(u) => u,
+            None => {
+                owned_uses = ModuleUses::build(module);
+                &owned_uses
+            }
+        };
         check_cancel(cancel)?;
 
         let n_insts = module.insts.len();
@@ -563,7 +706,7 @@ impl ClosedDispatchIndex {
         });
         let mut harvest = ClosedHarvest::build(
             module,
-            &uses,
+            uses,
             links,
             static_lex_env,
             coroutine_idx,
@@ -578,7 +721,7 @@ impl ClosedDispatchIndex {
         let has_pta_unmodeled_hazard = !harvest.pta_unmodeled_unsealed_ctors.is_empty();
         harvest.pta_unmodeled_reopened_calls = param_flow::compute_pta_unmodeled_reopened_calls(
             module,
-            &uses,
+            uses,
             links,
             static_lex_env,
             callgraph,
@@ -591,7 +734,7 @@ impl ClosedDispatchIndex {
         let static_tables =
             prevalidated_static_tables.unwrap_or_else(|| callgraph.shared_static_tables(module));
         let mut round_state =
-            RoundState::new(module, &uses, harvest_ref(&harvest), classes, static_tables);
+            RoundState::new(module, uses, harvest_ref(&harvest), classes, static_tables);
 
         let mut base_closed_callees: BTreeMap<InstId, Vec<FuncId>> = BTreeMap::new();
         let mut base_closed_bits = BitSet::new(n_insts);
@@ -637,7 +780,7 @@ impl ClosedDispatchIndex {
                 } else {
                     round_state.stabilize_provenance(
                         module,
-                        &uses,
+                        uses,
                         links,
                         static_lex_env,
                         coroutine_idx,
@@ -657,7 +800,7 @@ impl ClosedDispatchIndex {
                 }
                 let (next_calls, next_bits) = round_state.certify_all_calls(
                     module,
-                    &uses,
+                    uses,
                     links,
                     static_lex_env,
                     coroutine_idx,
@@ -699,7 +842,7 @@ impl ClosedDispatchIndex {
                 }
                 let prov_converged = round_state.stabilize_provenance(
                     module,
-                    &uses,
+                    uses,
                     links,
                     static_lex_env,
                     coroutine_idx,
@@ -718,7 +861,7 @@ impl ClosedDispatchIndex {
                 }
                 let eval_ctx = round_state.eval_ctx(
                     module,
-                    &uses,
+                    uses,
                     links,
                     static_lex_env,
                     coroutine_idx,
@@ -802,6 +945,7 @@ impl ClosedDispatchIndex {
 
         let bound_static_tables =
             crate::callgraph::BoundStaticTypeTables::new(module, round_state.static_tables);
+        check_cancel(cancel)?;
 
         Ok(Self {
             closed_calls,

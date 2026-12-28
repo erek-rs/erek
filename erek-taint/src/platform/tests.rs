@@ -3025,10 +3025,34 @@ fn prepared_module_owned_and_borrowed_auto_invoke_prepare_module_without_unneces
     let _ = push_op(&mut m, Op::Return { value: None }, false);
     let _ = f_entry;
 
-    // 1. When `needs_prepare_module` is `false` (and no harness is needed),
-    //    `PreparedModule::borrowed` skips both cloning and `prepare_module`.
-    let prep_calls_skip = Arc::new(AtomicUsize::new(0));
-    let cfg_skip = TaintConfig {
+    // 1a. When `needs_prepare_module` is `false` and `prepare_module` does not mutate
+    //     the module, `PreparedModule::borrowed` retains the borrowed reference.
+    let mut m_clean = Module::new();
+    let d_clean = m_clean.sym.intern("Lclean;");
+    let mut cls_clean = ClassData::new(d_clean, d_clean);
+    cls_clean.role = ClassRole::Global;
+    m_clean.classes.push(cls_clean);
+    let prep_calls_clean = Arc::new(AtomicUsize::new(0));
+    let cfg_clean = TaintConfig {
+        lifecycle_harness: false,
+        platform_model: Some(Arc::new(NormalizingModel {
+            needs_prep: false,
+            prep_calls: Arc::clone(&prep_calls_clean),
+        })),
+        ..TaintConfig::default()
+    };
+    let borrowed_clean = PreparedModule::borrowed(&m_clean, &cfg_clean);
+    assert!(
+        borrowed_clean.is_borrowed(),
+        "PreparedModule::borrowed must stay borrowed when prepare_module makes no mutation"
+    );
+    assert_eq!(prep_calls_clean.load(Ordering::SeqCst), 1);
+
+    // 1b. Even when `needs_prepare_module` returns `false`, default `prepare_module_cow`
+    //     probes `prepare_module` on `Cow::Borrowed`, promoting to `Owned` when mutated
+    //     without touching caller `&m`.
+    let prep_calls_legacy = Arc::new(AtomicUsize::new(0));
+    let cfg_legacy = TaintConfig {
         sources: vec![SourceSpec::GlobalLoad {
             name: "NORMALIZED_SECRET".to_owned(),
         }],
@@ -3038,16 +3062,19 @@ fn prepared_module_owned_and_borrowed_auto_invoke_prepare_module_without_unneces
         lifecycle_harness: false,
         platform_model: Some(Arc::new(NormalizingModel {
             needs_prep: false,
-            prep_calls: Arc::clone(&prep_calls_skip),
+            prep_calls: Arc::clone(&prep_calls_legacy),
         })),
         ..TaintConfig::default()
     };
-    let borrowed_skip = PreparedModule::borrowed(&m, &cfg_skip);
+    let borrowed_legacy = PreparedModule::borrowed(&m, &cfg_legacy);
     assert!(
-        borrowed_skip.is_borrowed(),
-        "PreparedModule::borrowed must stay zero-clone when needs_prepare_module is false"
+        !borrowed_legacy.is_borrowed(),
+        "PreparedModule::borrowed must promote to owned when legacy prepare_module mutates"
     );
-    assert_eq!(prep_calls_skip.load(Ordering::SeqCst), 0);
+    assert_eq!(prep_calls_legacy.load(Ordering::SeqCst), 1);
+    assert!(m.sym.get("NORMALIZED_SECRET").is_none());
+    let rep_legacy = crate::driver::run_taint_prepared(&borrowed_legacy, &cfg_legacy);
+    assert!(rep_legacy.hits.iter().any(|h| h.call == sink_iid));
 
     // 2. When `needs_prepare_module` is `true`, both `PreparedModule::borrowed` (`run_taint`)
     //    and `PreparedModule::owned` invoke `prepare_module` automatically.

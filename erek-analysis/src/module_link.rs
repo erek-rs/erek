@@ -151,6 +151,36 @@ impl Default for SpecifierPolicy {
     }
 }
 
+impl PartialEq for SpecifierPolicy {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(
+            self.strip_descriptor as *const (),
+            other.strip_descriptor as *const (),
+        ) && std::ptr::eq(
+            self.is_external_sdk as *const (),
+            other.is_external_sdk as *const (),
+        ) && std::ptr::eq(
+            self.peel_logical_path as *const (),
+            other.peel_logical_path as *const (),
+        ) && std::ptr::eq(
+            self.normalized_bundle_parts as *const (),
+            other.normalized_bundle_parts as *const (),
+        ) && std::ptr::eq(
+            self.is_package_path as *const (),
+            other.is_package_path as *const (),
+        ) && std::ptr::eq(
+            self.extract_package_subpath as *const (),
+            other.extract_package_subpath as *const (),
+        ) && std::ptr::eq(
+            self.collapse_package_subpath as *const (),
+            other.collapse_package_subpath as *const (),
+        )
+    }
+}
+
+impl Eq for SpecifierPolicy {}
+
 #[derive(Clone, Debug)]
 enum SpecifierPolicyChainRepr {
     Empty,
@@ -324,6 +354,15 @@ impl Default for SpecifierPolicyChain {
         Self::STANDARD
     }
 }
+
+impl PartialEq for SpecifierPolicyChain {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.effective_slice() == other.effective_slice()
+    }
+}
+
+impl Eq for SpecifierPolicyChain {}
 
 impl From<SpecifierPolicy> for SpecifierPolicyChain {
     #[inline]
@@ -669,6 +708,8 @@ pub struct ExternalSlotTarget {
 pub struct ModuleLinkTable {
     /// Active specifier normalization policy chain.
     policy_chain: SpecifierPolicyChain,
+    /// Explicit lifecycle harness `FuncId` passed at construction (`None` by default).
+    explicit_harness: Option<FuncId>,
     /// Function → owning `ClassId`.
     func_class: Vec<ClassId>,
     /// Block → owning `FuncId`.
@@ -742,6 +783,243 @@ impl ModuleLinkTable {
     #[inline]
     pub const fn policy_chain(&self) -> &SpecifierPolicyChain {
         &self.policy_chain
+    }
+
+    /// Return the explicit `harness_func` supplied when this linkage table was
+    /// constructed (`None` when built via [`Self::build`]).
+    #[must_use]
+    #[inline]
+    pub const fn explicit_harness(&self) -> Option<FuncId> {
+        self.explicit_harness
+    }
+
+    /// Return `true` when this linkage table's [`Self::explicit_harness`] is
+    /// semantically equivalent on `module` to `requested`.
+    ///
+    /// Any `Some(fid)` whose [`FunctionData::role`] is
+    /// [`FuncRole::SyntheticHarness`] normalizes to `None` because
+    /// `is_synthetic_harness_func` already treats [`FuncRole::SyntheticHarness`]
+    /// functions as synthetic even when `explicit_harness == None`.
+    #[must_use]
+    pub(crate) fn matches_requested_harness(
+        &self,
+        module: &Module,
+        requested: Option<FuncId>,
+    ) -> bool {
+        if self.explicit_harness == requested {
+            return true;
+        }
+        let normalize = |h: Option<FuncId>| -> Option<FuncId> {
+            h.filter(|&fid| {
+                !module
+                    .func(fid)
+                    .is_some_and(|fd| fd.role == FuncRole::SyntheticHarness)
+            })
+        };
+        requested.is_none_or(|fid| module.func(fid).is_some())
+            && self
+                .explicit_harness
+                .is_none_or(|fid| module.func(fid).is_some())
+            && normalize(self.explicit_harness) == normalize(requested)
+    }
+
+    /// Approximate heap memory retained by this linkage table in bytes
+    /// (32/64-bit safe order-independent saturating estimate; `0` when empty).
+    #[must_use]
+    pub fn approx_heap_bytes(&self) -> u64 {
+        let node_ovh = (2 * std::mem::size_of::<usize>()) as u128;
+        let btree_bytes = |len: usize, kv_size: usize| -> u128 {
+            (len as u128).saturating_mul((kv_size as u128).saturating_add(node_ovh))
+        };
+        let hash_bytes = |cap: usize, kv_size: usize| -> u128 {
+            (cap as u128).saturating_mul((kv_size + 1) as u128)
+        };
+        let vec_bytes = |cap: usize, elem_size: usize| -> u128 {
+            (cap as u128).saturating_mul(elem_size as u128)
+        };
+
+        let mut total = match &self.policy_chain.repr {
+            SpecifierPolicyChainRepr::Empty | SpecifierPolicyChainRepr::Single(_) => 0u128,
+            SpecifierPolicyChainRepr::Shared(arc) => {
+                vec_bytes(arc.len(), std::mem::size_of::<SpecifierPolicy>())
+            }
+        };
+
+        total = total
+            .saturating_add(vec_bytes(
+                self.func_class.capacity(),
+                std::mem::size_of::<ClassId>(),
+            ))
+            .saturating_add(vec_bytes(
+                self.block_func.capacity(),
+                std::mem::size_of::<Option<FuncId>>(),
+            ))
+            .saturating_add(btree_bytes(
+                self.external_loads.len(),
+                std::mem::size_of::<((ClassId, u32), ExternalSlotTarget)>(),
+            ))
+            .saturating_add(btree_bytes(
+                self.namespace_targets.len(),
+                std::mem::size_of::<((ClassId, u32), ClassId)>(),
+            ))
+            .saturating_add(btree_bytes(
+                self.namespace_external.len(),
+                std::mem::size_of::<((ClassId, u32), Sym)>(),
+            ))
+            .saturating_add(btree_bytes(
+                self.namespace_exports.len(),
+                std::mem::size_of::<(ClassId, BTreeMap<Sym, Vec<ModuleSlotRef>>)>(),
+            ))
+            .saturating_add(btree_bytes(
+                self.namespace_submodules.len(),
+                std::mem::size_of::<(ClassId, BTreeMap<Sym, Vec<ClassId>>)>(),
+            ))
+            .saturating_add(btree_bytes(
+                self.slot_stores.len(),
+                std::mem::size_of::<(ModuleSlotRef, Vec<(FuncId, ValueId)>)>(),
+            ))
+            .saturating_add(vec_bytes(
+                self.init_order.capacity(),
+                std::mem::size_of::<FuncId>(),
+            ))
+            .saturating_add(btree_bytes(
+                self.unresolved_star_classes.len(),
+                std::mem::size_of::<ClassId>(),
+            ))
+            .saturating_add(btree_bytes(
+                self.class_rel_path.len(),
+                std::mem::size_of::<(ClassId, String)>(),
+            ))
+            .saturating_add(hash_bytes(
+                self.key_to_class.capacity(),
+                std::mem::size_of::<(String, ClassId)>(),
+            ))
+            .saturating_add(btree_bytes(
+                self.pkg_subpath_classes.len(),
+                std::mem::size_of::<(String, Vec<ClassId>)>(),
+            ))
+            .saturating_add(btree_bytes(
+                self.dynamic_import_targets.len(),
+                std::mem::size_of::<(InstId, Box<[ClassId]>)>(),
+            ))
+            .saturating_add(btree_bytes(
+                self.dynamic_import_slots.len(),
+                std::mem::size_of::<ModuleSlotRef>(),
+            ))
+            .saturating_add(btree_bytes(
+                self.require_by_id.len(),
+                std::mem::size_of::<(u32, Vec<FuncId>)>(),
+            ))
+            .saturating_add(btree_bytes(
+                self.require_by_sym.len(),
+                std::mem::size_of::<(Sym, Vec<FuncId>)>(),
+            ))
+            .saturating_add(hash_bytes(
+                self.require_by_key.capacity(),
+                std::mem::size_of::<(String, Vec<FuncId>)>(),
+            ))
+            .saturating_add(btree_bytes(
+                self.require_by_class.len(),
+                std::mem::size_of::<(ClassId, FuncId)>(),
+            ))
+            .saturating_add(btree_bytes(
+                self.func_rel_path.len(),
+                std::mem::size_of::<(FuncId, String)>(),
+            ))
+            .saturating_add(hash_bytes(
+                self.static_by_descriptor.capacity(),
+                std::mem::size_of::<(String, ClassId)>(),
+            ))
+            .saturating_add(hash_bytes(
+                self.static_globals_by_key.capacity(),
+                std::mem::size_of::<(String, Vec<ClassId>)>(),
+            ));
+
+        for ext in self.external_loads.values() {
+            total = total
+                .saturating_add(vec_bytes(
+                    ext.slots.capacity(),
+                    std::mem::size_of::<ModuleSlotRef>(),
+                ))
+                .saturating_add(vec_bytes(
+                    ext.namespace_classes.capacity(),
+                    std::mem::size_of::<ClassId>(),
+                ))
+                .saturating_add(vec_bytes(
+                    ext.json_consts.capacity(),
+                    std::mem::size_of::<ConstId>(),
+                ))
+                .saturating_add(vec_bytes(
+                    ext.external_imports.capacity(),
+                    std::mem::size_of::<(Sym, Sym)>(),
+                ));
+        }
+        for map in self.namespace_exports.values() {
+            total = total.saturating_add(btree_bytes(
+                map.len(),
+                std::mem::size_of::<(Sym, Vec<ModuleSlotRef>)>(),
+            ));
+            for slots in map.values() {
+                total = total.saturating_add(vec_bytes(
+                    slots.capacity(),
+                    std::mem::size_of::<ModuleSlotRef>(),
+                ));
+            }
+        }
+        for map in self.namespace_submodules.values() {
+            total = total.saturating_add(btree_bytes(
+                map.len(),
+                std::mem::size_of::<(Sym, Vec<ClassId>)>(),
+            ));
+            for cids in map.values() {
+                total = total
+                    .saturating_add(vec_bytes(cids.capacity(), std::mem::size_of::<ClassId>()));
+            }
+        }
+        for stores in self.slot_stores.values() {
+            total = total.saturating_add(vec_bytes(
+                stores.capacity(),
+                std::mem::size_of::<(FuncId, ValueId)>(),
+            ));
+        }
+        for path in self.class_rel_path.values() {
+            total = total.saturating_add(path.capacity() as u128);
+        }
+        for key in self.key_to_class.keys() {
+            total = total.saturating_add(key.capacity() as u128);
+        }
+        for (key, cids) in &self.pkg_subpath_classes {
+            total = total
+                .saturating_add(key.capacity() as u128)
+                .saturating_add(vec_bytes(cids.capacity(), std::mem::size_of::<ClassId>()));
+        }
+        for cids in self.dynamic_import_targets.values() {
+            total = total.saturating_add(vec_bytes(cids.len(), std::mem::size_of::<ClassId>()));
+        }
+        for fids in self.require_by_id.values() {
+            total = total.saturating_add(vec_bytes(fids.capacity(), std::mem::size_of::<FuncId>()));
+        }
+        for fids in self.require_by_sym.values() {
+            total = total.saturating_add(vec_bytes(fids.capacity(), std::mem::size_of::<FuncId>()));
+        }
+        for (key, fids) in &self.require_by_key {
+            total = total
+                .saturating_add(key.capacity() as u128)
+                .saturating_add(vec_bytes(fids.capacity(), std::mem::size_of::<FuncId>()));
+        }
+        for path in self.func_rel_path.values() {
+            total = total.saturating_add(path.capacity() as u128);
+        }
+        for key in self.static_by_descriptor.keys() {
+            total = total.saturating_add(key.capacity() as u128);
+        }
+        for (key, cids) in &self.static_globals_by_key {
+            total = total
+                .saturating_add(key.capacity() as u128)
+                .saturating_add(vec_bytes(cids.capacity(), std::mem::size_of::<ClassId>()));
+        }
+
+        u64::try_from(total).unwrap_or(u64::MAX)
     }
 
     /// Construct the cross-module resolution index for `module` using [`SpecifierPolicy::STANDARD`].
@@ -1456,6 +1734,7 @@ impl ModuleLinkTable {
 
         let mut table = ModuleLinkTable {
             policy_chain: chain,
+            explicit_harness: harness_func,
             func_class,
             block_func,
             external_loads,
@@ -1487,6 +1766,146 @@ impl ModuleLinkTable {
         table
     }
 
+    /// Attempt [`Self::extend_appended`] when the appended tail functions and
+    /// values in `module` cannot introduce any newly eligible static class into
+    /// [`Self::static_class_by_descriptor`] or `static_global_classes_for_path`.
+    ///
+    /// Returns `false` without mutating `self` if any appended SSA value in
+    /// `module.values[prev_values..]`, function signature, or static class
+    /// instruction references a [`ClassId`] not already mapped to itself by
+    /// [`Self::static_class_by_descriptor`], or if any class gains a
+    /// [`Dialect::StaticArkTS`] method without already owning a pre-existing
+    /// static method and descriptor entry.
+    pub(crate) fn try_extend_appended<'m>(
+        &mut self,
+        module: &'m Module,
+        prev_values: usize,
+        touched_classes: &[ClassId],
+    ) -> bool {
+        let old_funcs = self.func_class.len();
+        let is_already_indexed = |cid: ClassId| -> bool {
+            module
+                .class(cid)
+                .and_then(|cls| {
+                    let desc = sym_str(module, cls.descriptor);
+                    (!desc.is_empty()).then(|| self.static_class_by_descriptor(desc))
+                })
+                .flatten()
+                == Some(cid)
+        };
+        let has_preexisting_static_method_and_index = |cid: ClassId| -> bool {
+            let Some(cls) = module.class(cid) else {
+                return false;
+            };
+            let desc = sym_str(module, cls.descriptor);
+            (desc == "L_GLOBAL;" || is_already_indexed(cid))
+                && cls.methods.iter().any(|&fid| {
+                    fid.index() < old_funcs
+                        && module
+                            .func(fid)
+                            .is_some_and(|fd| fd.dialect == Dialect::StaticArkTS)
+                })
+        };
+        let mut ty_stack: Vec<&'m Ty> = Vec::new();
+        let mut check_ty = |root: &'m Ty| -> bool {
+            ty_stack.clear();
+            ty_stack.push(root);
+            while let Some(cur) = ty_stack.pop() {
+                match cur {
+                    Ty::Static(erek_ir::ty::StaticTy::Reference(rcid)) => {
+                        if !is_already_indexed(*rcid) {
+                            return false;
+                        }
+                    }
+                    Ty::Union(items) => {
+                        for item in items.iter() {
+                            ty_stack.push(item);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            true
+        };
+
+        for v in module.values.get(prev_values..).unwrap_or(&[]) {
+            if !check_ty(&v.ty) {
+                return false;
+            }
+        }
+
+        let mut verified_static_owners: HashSet<ClassId> = HashSet::new();
+        for &cid in touched_classes {
+            if let Some(cls) = module.class(cid)
+                && cls
+                    .methods
+                    .iter()
+                    .rev()
+                    .take_while(|fid| fid.index() >= old_funcs)
+                    .any(|&fid| {
+                        module
+                            .func(fid)
+                            .is_some_and(|fd| fd.dialect == Dialect::StaticArkTS)
+                    })
+                && verified_static_owners.insert(cid)
+                && !has_preexisting_static_method_and_index(cid)
+            {
+                return false;
+            }
+        }
+
+        if let Some(appended_funcs) = module.functions.get(old_funcs..) {
+            for f in appended_funcs {
+                if f.dialect == Dialect::StaticArkTS
+                    && verified_static_owners.insert(f.class_id)
+                    && !has_preexisting_static_method_and_index(f.class_id)
+                {
+                    return false;
+                }
+                if let Some(ref sig) = f.sig {
+                    for pty in &sig.param_tys {
+                        if !check_ty(pty) {
+                            return false;
+                        }
+                    }
+                    if let Some(ref rty) = sig.return_ty
+                        && !check_ty(rty)
+                    {
+                        return false;
+                    }
+                }
+                for &b in &f.blocks {
+                    let Some(bb) = module.block(b) else { continue };
+                    for &iid in &bb.insts {
+                        let Some(inst) = module.inst(iid) else {
+                            continue;
+                        };
+                        match &inst.op {
+                            Op::NewObject { class }
+                            | Op::NewArray {
+                                array_class: class, ..
+                            }
+                            | Op::LoadField { class, .. }
+                            | Op::StoreField { class, .. }
+                            | Op::LoadStaticField { class, .. }
+                            | Op::StoreStaticField { class, .. }
+                            | Op::LoadType { class }
+                            | Op::CheckCast { target: class, .. }
+                            | Op::StaticInstanceOf { target: class, .. }
+                                if !is_already_indexed(*class) =>
+                            {
+                                return false;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        self.extend_appended(module);
+        true
+    }
+
     /// Extend `func_class`, `block_func`, `slot_stores`, and `Op::DynamicImport`
     /// tracking in `O(Δ)` for functions and basic blocks appended to `module`
     /// after this table was built (for example, via
@@ -1494,11 +1913,59 @@ impl ModuleLinkTable {
     pub fn extend_appended(&mut self, module: &Module) {
         let old_funcs = self.func_class.len();
         let old_blocks = self.block_func.len();
-        if module.blocks.len() > old_blocks {
+        let delta_blocks = module.blocks.len().saturating_sub(old_blocks);
+        if delta_blocks > 0 {
             self.block_func.resize(module.blocks.len(), None);
         }
+        let mut newly_assigned_blocks = 0usize;
+        let mut appended_slot_stores: Vec<(ModuleSlotRef, FuncId, ValueId)> = Vec::new();
+        let mut appended_dyn_imports: Vec<(InstId, ClassId, ValueId)> = Vec::new();
+
+        if module.functions.len() > old_funcs {
+            self.func_class.reserve(module.functions.len() - old_funcs);
+            for (offset, f) in module.functions[old_funcs..].iter().enumerate() {
+                let fid = FuncId::new((old_funcs + offset) as u32);
+                self.func_class.push(f.class_id);
+                for &b in &f.blocks {
+                    let bi = b.index();
+                    if let Some(slot) = self.block_func.get_mut(bi) {
+                        if bi >= old_blocks {
+                            if slot.is_none() {
+                                newly_assigned_blocks += 1;
+                            }
+                            *slot = Some(fid);
+                        } else if slot.is_none() {
+                            *slot = Some(fid);
+                        }
+                    }
+                    if let Some(bb) = module.block(b) {
+                        for &iid in &bb.insts {
+                            if let Some(inst) = module.inst(iid) {
+                                match &inst.op {
+                                    Op::StoreModuleVar { index, value } => {
+                                        appended_slot_stores.push((
+                                            ModuleSlotRef {
+                                                class_id: f.class_id,
+                                                slot: *index,
+                                            },
+                                            fid,
+                                            *value,
+                                        ));
+                                    }
+                                    Op::DynamicImport { specifier } => {
+                                        appended_dyn_imports.push((iid, f.class_id, *specifier));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut new_dyn_imports: Vec<(InstId, ClassId, ValueId)> = Vec::new();
-        if module.blocks.len() > old_blocks {
+        if newly_assigned_blocks < delta_blocks {
             let existing_limit = old_funcs.min(module.functions.len());
             for (fi, f) in module.functions[..existing_limit].iter().enumerate() {
                 let fid = FuncId::new(fi as u32);
@@ -1533,39 +2000,11 @@ impl ModuleLinkTable {
                 }
             }
         }
-        if module.functions.len() > old_funcs {
-            self.func_class.reserve(module.functions.len() - old_funcs);
-            for (offset, f) in module.functions[old_funcs..].iter().enumerate() {
-                let fid = FuncId::new((old_funcs + offset) as u32);
-                self.func_class.push(f.class_id);
-                for &b in &f.blocks {
-                    if let Some(slot) = self.block_func.get_mut(b.index()) {
-                        *slot = Some(fid);
-                    }
-                    if let Some(bb) = module.block(b) {
-                        for &iid in &bb.insts {
-                            if let Some(inst) = module.inst(iid) {
-                                match &inst.op {
-                                    Op::StoreModuleVar { index, value } => {
-                                        self.slot_stores
-                                            .entry(ModuleSlotRef {
-                                                class_id: f.class_id,
-                                                slot: *index,
-                                            })
-                                            .or_default()
-                                            .push((fid, *value));
-                                    }
-                                    Op::DynamicImport { specifier } => {
-                                        new_dyn_imports.push((iid, f.class_id, *specifier));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+
+        for (sr, fid, val) in appended_slot_stores {
+            self.slot_stores.entry(sr).or_default().push((fid, val));
         }
+        new_dyn_imports.extend(appended_dyn_imports);
         for (inst_id, from_cid, spec_val) in new_dyn_imports {
             self.record_dynamic_import(module, inst_id, from_cid, spec_val);
         }
@@ -3072,6 +3511,14 @@ impl ModuleOriginMap {
     #[inline]
     pub fn module_count(&self) -> usize {
         self.spans.len()
+    }
+
+    /// Approximate heap memory retained by this origin map in bytes
+    /// (32/64-bit safe saturating arithmetic).
+    #[must_use]
+    #[inline]
+    pub fn approx_heap_bytes(&self) -> u64 {
+        (self.spans.len() as u64).saturating_mul(std::mem::size_of::<ModuleOriginSpan>() as u64)
     }
 
     /// Map a merged [`ClassId`] back to its originating `(module_index, class_id)`.

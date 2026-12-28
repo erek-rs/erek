@@ -147,6 +147,20 @@ pub struct LifecycleHarness {
     pub entry_funcs: Vec<FuncId>,
 }
 
+impl LifecycleHarness {
+    /// Approximate heap memory retained by this harness descriptor in bytes
+    /// (32/64-bit safe saturating arithmetic).
+    #[must_use]
+    #[inline]
+    pub fn approx_heap_bytes(&self) -> u64 {
+        ((self
+            .init_funcs
+            .capacity()
+            .saturating_add(self.entry_funcs.capacity())) as u64)
+            .saturating_mul(std::mem::size_of::<FuncId>() as u64)
+    }
+}
+
 impl EntryPlan {
     /// Topological module initializer sequence.
     #[must_use]

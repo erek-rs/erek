@@ -379,6 +379,7 @@ impl<'m> PtaSession<'m> {
             closed_dispatch,
             canonical_ets_null_site,
             stats,
+            scoped_uses,
         ) = engine.try_into_solved(
             self.env_rounds,
             self.steps,
@@ -386,7 +387,17 @@ impl<'m> PtaSession<'m> {
             roots_vec.as_deref(),
             cancel,
         )?;
+        #[cfg(test)]
+        if super::solver::take_test_pta_cancel_before_try_finish_return()
+            && let Some(tok) = cancel
+        {
+            debug_assert!(scoped_uses.is_some());
+            tok.cancel();
+        }
         check_cancel(cancel)?;
+        if let Some(s) = scoped_uses {
+            s.commit();
+        }
         Ok(PtaOutcome {
             graph,
             tables: Rung2Tables {

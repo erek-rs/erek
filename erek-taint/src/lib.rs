@@ -156,12 +156,15 @@
 //!
 //! ## 6. Two-Phase IFDS Scalability & Bounded Execution
 //!
-//! - **Zero-Clone `PreparedModule`**: [`PreparedModule::owned`] and
-//!   [`PreparedModule::borrowed`] synthesize the steady-state `EntryPlan` lifecycle
-//!   harness (`__erek_lifecycle_harness__`) in place without cloning [`erek_ir::Module`]
-//!   when no platform mutation is required, drop cold `SymbolTable`/`ConstPool`
-//!   hash lookup indexes before tabulation, and cache `Arc<ReactiveModelIndex>`
-//!   across call-graph, PTA, closed-dispatch, and [`TaintProblem`].
+//! - **Zero-Clone `PreparedModule` & Shared `ModuleFacts`**: [`PreparedModule::owned`],
+//!   [`PreparedModule::shared`], and [`PreparedModule::borrowed`] run
+//!   copy-on-first-write platform preparation via [`platform::PrepareCtx`],
+//!   synthesize the steady-state `EntryPlan` lifecycle harness
+//!   (`__erek_lifecycle_harness__`) on first write without cloning
+//!   [`erek_ir::Module`] when no mutation is required, drop cold `ConstPool` hash
+//!   lookup indexes on owned copies before tabulation, and freeze an immutable
+//!   `Arc<`[`platform::ModuleFacts`]`>` shared zero-copy across call-graph,
+//!   Rung-2 PTA, closed-dispatch, and [`TaintProblem`].
 //! - **Adaptive Whole-Module PTA & Demand-Driven Tabulation**: Whole-module Rung-2
 //!   PTA delegates to [`erek_analysis::dataflow::pta::try_analyze_adaptive_with_links`]
 //!   (`1-CFA` / initial whole-module `0-CFA` → `0-CFA` retry → Rung-1 fallback,

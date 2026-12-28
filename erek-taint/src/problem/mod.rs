@@ -87,7 +87,7 @@ use crate::names::{
 };
 use crate::oracle::Oracle;
 use crate::platform::{
-    AnalysisPlatform, PlatformNameRules, ReactiveTaintBuildCtx, ReactiveTaintViewCtx,
+    AnalysisPlatform, ModuleFacts, PlatformNameRules, ReactiveTaintBuildCtx, ReactiveTaintViewCtx,
 };
 use crate::prototype::FamilyAnswer;
 use crate::reactive::ReactiveTaintIndex;
@@ -177,6 +177,9 @@ pub struct TaintProblem<'m> {
     /// Retained whole-module [`ReactiveModelIndex`] reused by [`Self::ensure_closed_dispatch`]
     /// and released by [`Self::shrink_for_path_replay`].
     reactive_model: Option<Arc<ReactiveModelIndex>>,
+    /// Retained whole-module [`ModuleFacts`] bundle reused by [`Self::ensure_closed_dispatch`]
+    /// and platform reactive/view hooks, released by [`Self::shrink_for_path_replay`].
+    facts: Option<Arc<ModuleFacts>>,
     /// Pre-indexed monomorphic reactive property bridges, wrappers, and channel taint tables.
     reactive: Box<ReactiveTaintIndex>,
     /// Packed `FuncId::index() -> bool` bitset of functions containing at least one `Op::Return`.
@@ -227,7 +230,7 @@ pub struct TaintProblem<'m> {
     /// Resolved non-empty target module entry functions per `Op::RequireModule` instruction (`#107`).
     require_module_edges: BTreeMap<InstId, Vec<FuncId>>,
     /// Pre-indexed coroutine `ResumeGenerator` await pairings and synthetic rethrow sites (`#100`).
-    coroutine_idx: CoroutineIndex,
+    coroutine_idx: Arc<CoroutineIndex>,
     /// Per-site fallback-ladder classification (memo).
     site_class: RefCell<DetHashMap<InstId, SiteClass>>,
     /// Counter-free peek fallback-ladder classification memo (`#99`).
@@ -386,12 +389,13 @@ struct ProblemCoreTables {
     explicit_lex_env: Box<ExplicitLexEnvIndex>,
     private_fields: PrivateFieldIndex,
     reactive_model: Arc<ReactiveModelIndex>,
+    facts: Option<Arc<ModuleFacts>>,
     reactive: Box<ReactiveTaintIndex>,
     func_has_return: FuncBitSet,
     func_is_main_0: FuncBitSet,
     func_has_super_forward_args: FuncBitSet,
     variadic_ops: VariadicOpsMap,
-    coroutine_idx: CoroutineIndex,
+    coroutine_idx: Arc<CoroutineIndex>,
     harness: Box<HarnessGuard>,
 }
 
@@ -463,6 +467,7 @@ fn build_boxed_reactive_taint(
     prop_stores: &ClassPropStores,
     static_lex_env: &Arc<StaticLexEnvIndex>,
     reactive_model: &Arc<ReactiveModelIndex>,
+    facts: Option<&ModuleFacts>,
     callgraph: &CallGraph,
     oracle: &Oracle<'_>,
     registry: &SummaryRegistry,
@@ -478,6 +483,7 @@ fn build_boxed_reactive_taint(
             prop_stores,
             static_lex_env,
             reactive_model,
+            facts,
             callgraph,
             oracle,
             registry,
@@ -505,7 +511,9 @@ fn build_problem_core_tables(
     harness_func: Option<FuncId>,
     reactive_model: Option<Arc<ReactiveModelIndex>>,
     static_lex_env: Option<Arc<StaticLexEnvIndex>>,
+    facts: Option<Arc<ModuleFacts>>,
 ) -> Box<ProblemCoreTables> {
+    let valid_facts = facts.filter(|f| f.matches_module(module));
     let (global_stores, has_dyn_global_store) = build_global_stores_map(module);
     let exc = build_exception_indexes(module);
     let singletons =
@@ -515,27 +523,37 @@ fn build_problem_core_tables(
                 SingletonSiteClassifier::build_with_links(module, links, callgraph, harness_func),
             ),
         };
-    let static_lex_env =
-        static_lex_env.unwrap_or_else(|| Arc::new(StaticLexEnvIndex::build(module, links)));
+    let static_lex_env = static_lex_env
+        .or_else(|| valid_facts.as_ref().map(|f| Arc::clone(f.static_lex_env())))
+        .unwrap_or_else(|| Arc::new(StaticLexEnvIndex::build(module, links)));
     let explicit_lex_env = Box::new(ExplicitLexEnvIndex::build(module, links));
     let private_fields =
         PrivateFieldIndex::build(module, links, &static_lex_env, &explicit_lex_env);
-    let reactive_model = reactive_model.unwrap_or_else(|| {
-        Arc::new(match config.platform_model.as_deref() {
-            Some(model) => model.build_reactive_model_with_lex_env(module, links, &static_lex_env),
-            None => ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(
-                module,
-                links,
-                &static_lex_env,
-            ),
+    let reactive_model = reactive_model
+        .or_else(|| {
+            valid_facts
+                .as_ref()
+                .and_then(|f| f.reactive_model().cloned())
         })
-    });
+        .unwrap_or_else(|| {
+            Arc::new(match config.platform_model.as_deref() {
+                Some(model) => {
+                    model.build_reactive_model_with_lex_env(module, links, &static_lex_env)
+                }
+                None => ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(
+                    module,
+                    links,
+                    &static_lex_env,
+                ),
+            })
+        });
     let reactive = build_boxed_reactive_taint(
         module,
         links,
         prop_stores,
         &static_lex_env,
         &reactive_model,
+        valid_facts.as_deref(),
         callgraph,
         oracle,
         registry,
@@ -544,6 +562,10 @@ fn build_problem_core_tables(
         harness_func,
         config,
     );
+    let coroutine_idx = match valid_facts.as_ref() {
+        Some(f) => Arc::clone(f.coroutines()),
+        None => Arc::new(CoroutineIndex::build(module)),
+    };
     Box::new(ProblemCoreTables {
         global_stores,
         has_dyn_global_store,
@@ -553,12 +575,13 @@ fn build_problem_core_tables(
         explicit_lex_env,
         private_fields,
         reactive_model,
+        facts: valid_facts,
         reactive,
         func_has_return: build_func_has_return(module),
         func_is_main_0: build_func_is_main_0(module),
         func_has_super_forward_args: build_func_has_super_forward_args(module),
         variadic_ops: build_variadic_ops_index(module),
-        coroutine_idx: CoroutineIndex::build(module),
+        coroutine_idx,
         harness: Box::new(build_harness_guard(module, harness_func)),
     })
 }
@@ -944,6 +967,7 @@ fn alloc_raw_boxed_problem<'m>(
         explicit_lex_env: core.explicit_lex_env,
         private_fields: core.private_fields,
         reactive_model: Some(core.reactive_model),
+        facts: core.facts,
         reactive: core.reactive,
         func_has_return: core.func_has_return,
         func_is_main_0: core.func_is_main_0,
@@ -1249,6 +1273,44 @@ impl<'m> TaintProblem<'m> {
         static_lex_env: Option<Arc<StaticLexEnvIndex>>,
         cancel: Option<&erek_analysis::CancelToken>,
     ) -> Result<Box<Self>, erek_analysis::ExecutionError> {
+        Self::try_new_boxed_with_facts(
+            module,
+            links,
+            prop_stores,
+            callgraph,
+            oracle,
+            registry,
+            config,
+            harness_func,
+            reactive_model,
+            static_lex_env,
+            None,
+            cancel,
+        )
+    }
+
+    /// Fallible, cancellable boxed constructor reusing a frozen [`ModuleFacts`]
+    /// bundle across coroutine, lexical-environment, reactive, and closed-dispatch
+    /// indexing.
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal boxed constructor accepting prebuilt module indexes, harness handle, reactive model, static lex env, module facts, and cancel token"
+    )]
+    pub(crate) fn try_new_boxed_with_facts(
+        module: &'m Module,
+        links: Cow<'m, ModuleLinkTable>,
+        prop_stores: Box<ClassPropStores>,
+        callgraph: &'m CallGraph,
+        oracle: Box<Oracle<'m>>,
+        registry: &'m SummaryRegistry,
+        config: &'m TaintConfig,
+        harness_func: Option<FuncId>,
+        reactive_model: Option<Arc<ReactiveModelIndex>>,
+        static_lex_env: Option<Arc<StaticLexEnvIndex>>,
+        facts: Option<Arc<ModuleFacts>>,
+        cancel: Option<&erek_analysis::CancelToken>,
+    ) -> Result<Box<Self>, erek_analysis::ExecutionError> {
         crate::driver::check_cancel(cancel)?;
         let harness_func = harness_func.or_else(|| {
             module
@@ -1268,6 +1330,7 @@ impl<'m> TaintProblem<'m> {
             harness_func,
             reactive_model,
             static_lex_env,
+            facts,
         );
         crate::driver::check_cancel(cancel)?;
         let static_dispatch = callgraph.static_dispatch_for(module);
@@ -1402,6 +1465,11 @@ impl<'m> TaintProblem<'m> {
     #[inline]
     pub(crate) fn reactive_model(&self) -> Option<&ReactiveModelIndex> {
         self.reactive_model.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn facts(&self) -> Option<&ModuleFacts> {
+        self.facts.as_deref()
     }
 
     #[inline]
@@ -1574,8 +1642,9 @@ impl<'m> TaintProblem<'m> {
         self.static_lex_env = Arc::new(StaticLexEnvIndex::empty());
         self.private_fields = PrivateFieldIndex::empty();
         self.reactive_model = None;
+        self.facts = None;
         self.reactive.shrink_for_path_replay();
-        self.coroutine_idx = CoroutineIndex::default();
+        self.coroutine_idx = Arc::new(CoroutineIndex::empty());
         self.variadic_ops = DetHashMap::default();
         self.func_has_super_forward_args = FuncBitSet::default();
         self.liveness.clear();
