@@ -6,11 +6,11 @@
 //! (`GetLexVar { level: 1, slot }`) resolve to a shared canonical scope key
 //! across Rung 0, Rung 1, `ClosedDispatchIndex`, and `erek-taint`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use erek_ir::cfg::{ExceptionHandlerMap, augmented_succs_throwing, block_succs, compute_rpo_with};
 use erek_ir::{
-    BlockId, ConstView, EnvBase, FuncId, InstId, LexEnvKind, Module, Op, ValueDef, ValueId,
+    BlockId, ConstId, ConstView, EnvBase, FuncId, InstId, LexEnvKind, Module, Op, ValueDef, ValueId,
 };
 
 use crate::module_link::ModuleLinkTable;
@@ -211,7 +211,7 @@ impl StaticEnvState {
 /// `u32` scope IDs (covering both explicit `NewLexEnv` sites and implicit
 /// function-entry frames; `u32::MAX` is reserved as an unmapped wildcard) as
 /// well as explicit `NewLexEnv` / `NewLexEnvWithName` allocation [`InstId`]s.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StaticLexEnvIndex {
     inst_env_ids: HashMap<InstId, Vec<u32>>,
     inst_explicit_sites: HashMap<InstId, Vec<InstId>>,
@@ -867,6 +867,222 @@ impl StaticLexEnvIndex {
             .get(&inst)
             .map_or(&[], Vec::as_slice)
     }
+
+    /// Approximate heap memory retained by this index in bytes (`0` when empty;
+    /// 32/64-bit safe order-independent saturating estimate).
+    #[must_use]
+    pub fn approx_heap_bytes(&self) -> u64 {
+        let env_slot = (std::mem::size_of::<(InstId, Vec<u32>)>() + 1) as u128;
+        let site_slot = (std::mem::size_of::<(InstId, Vec<InstId>)>() + 1) as u128;
+        let u32_bytes = std::mem::size_of::<u32>() as u128;
+        let inst_bytes = std::mem::size_of::<InstId>() as u128;
+
+        let mut total = (self.inst_env_ids.capacity() as u128)
+            .saturating_mul(env_slot)
+            .saturating_add(
+                (self.inst_explicit_sites.capacity() as u128).saturating_mul(site_slot),
+            );
+        for ids in self.inst_env_ids.values() {
+            total = total.saturating_add((ids.capacity() as u128).saturating_mul(u32_bytes));
+        }
+        for sites in self.inst_explicit_sites.values() {
+            total = total.saturating_add((sites.capacity() as u128).saturating_mul(inst_bytes));
+        }
+        u64::try_from(total).unwrap_or(u64::MAX)
+    }
+
+    /// Check in `O(Δ)` whether a [`StaticLexEnvIndex`] built at watermarks
+    /// `(prev_funcs, prev_insts)` remains bit-for-bit valid after tail-appending
+    /// [`erek_ir::FuncRole::SyntheticHarness`] functions onto `module`.
+    #[must_use]
+    pub fn can_reuse_across_appended(
+        module: &Module,
+        prev_funcs: usize,
+        prev_insts: usize,
+    ) -> bool {
+        let n_funcs = module.functions.len();
+        let n_insts = module.insts.len();
+        if prev_funcs > n_funcs || prev_insts > n_insts {
+            return false;
+        }
+        if prev_funcs == n_funcs && prev_insts == n_insts {
+            return true;
+        }
+        let delta_insts = n_insts - prev_insts;
+        let mut seen_delta = vec![false; delta_insts];
+        let mut unique_appended = 0usize;
+        let mut visited_method_free_consts: HashSet<ConstId> = HashSet::new();
+        let mut const_stack: Vec<ConstId> = Vec::new();
+
+        for fd in &module.functions[prev_funcs..] {
+            if fd.role != erek_ir::FuncRole::SyntheticHarness {
+                return false;
+            }
+            for &b in &fd.blocks {
+                let Some(bb) = module.block(b) else {
+                    return false;
+                };
+                for &iid in &bb.insts {
+                    let idx = iid.index();
+                    if idx < prev_insts || idx >= n_insts {
+                        return false;
+                    }
+                    let rel = idx - prev_insts;
+                    if seen_delta[rel] {
+                        return false;
+                    }
+                    seen_delta[rel] = true;
+                    unique_appended = unique_appended.saturating_add(1);
+
+                    let Some(inst) = module.inst(iid) else {
+                        return false;
+                    };
+                    match &inst.op {
+                        Op::NewLexEnv { .. }
+                        | Op::NewLexEnvWithName { .. }
+                        | Op::PopLexEnv
+                        | Op::GetEnv { .. }
+                        | Op::GetLexVar { .. }
+                        | Op::PutLexVar { .. }
+                        | Op::LoadPrivate { .. }
+                        | Op::StorePrivate { .. }
+                        | Op::DefinePrivate { .. }
+                        | Op::TestPrivate { .. }
+                        | Op::DefineFunc { .. }
+                        | Op::AllocClosure { .. }
+                        | Op::CreateGenerator { .. }
+                        | Op::CreateAsyncGenerator { .. }
+                        | Op::DefineMethod { .. }
+                        | Op::DefineGetterSetterByValue { .. }
+                        | Op::DefineClass(_)
+                        | Op::DefineSendableClass(_) => return false,
+                        Op::AllocObject { shape } | Op::AllocArray { shape: Some(shape) } => {
+                            if shape_contains_method_ref_memo(
+                                &module.consts,
+                                *shape,
+                                &mut visited_method_free_consts,
+                                &mut const_stack,
+                            ) {
+                                return false;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        unique_appended == delta_insts
+    }
+}
+
+/// Iteratively test whether `root` is or transitively references a
+/// [`ConstView::MethodRef`], sharing `visited_method_free` across calls so
+/// repeated or overlapping method-free composite DAGs are traversed at most
+/// once (`O(Δ_insts + M)` total work, zero recursion).
+fn shape_contains_method_ref_memo(
+    consts: &erek_ir::ConstPool,
+    root: ConstId,
+    visited_method_free: &mut HashSet<ConstId>,
+    workstack: &mut Vec<ConstId>,
+) -> bool {
+    if visited_method_free.contains(&root) {
+        return false;
+    }
+    let Some(root_const) = consts.get(root) else {
+        return false;
+    };
+    match root_const {
+        ConstView::MethodRef { .. } => return true,
+        ConstView::ArrayLiteral(_)
+        | ConstView::TypedArrayLiteral { .. }
+        | ConstView::ObjectLiteral(_) => {}
+        ConstView::Undefined
+        | ConstView::Hole
+        | ConstView::Null
+        | ConstView::Bool(_)
+        | ConstView::Int32(_)
+        | ConstView::Float32(_)
+        | ConstView::Number(_)
+        | ConstView::Int64(_)
+        | ConstView::UInt64(_)
+        | ConstView::AccessorPlaceholder
+        | ConstView::MethodAffiliate(_)
+        | ConstView::String(_)
+        | ConstView::BigInt(_) => return false,
+    }
+
+    visited_method_free.insert(root);
+    workstack.clear();
+    workstack.push(root);
+
+    while let Some(cid) = workstack.pop() {
+        let Some(c) = consts.get(cid) else {
+            continue;
+        };
+        let mut inspect_child = |child: ConstId| -> bool {
+            if visited_method_free.contains(&child) {
+                return false;
+            }
+            let Some(child_const) = consts.get(child) else {
+                return false;
+            };
+            match child_const {
+                ConstView::MethodRef { .. } => true,
+                ConstView::ArrayLiteral(_)
+                | ConstView::TypedArrayLiteral { .. }
+                | ConstView::ObjectLiteral(_) => {
+                    visited_method_free.insert(child);
+                    workstack.push(child);
+                    false
+                }
+                ConstView::Undefined
+                | ConstView::Hole
+                | ConstView::Null
+                | ConstView::Bool(_)
+                | ConstView::Int32(_)
+                | ConstView::Float32(_)
+                | ConstView::Number(_)
+                | ConstView::Int64(_)
+                | ConstView::UInt64(_)
+                | ConstView::AccessorPlaceholder
+                | ConstView::MethodAffiliate(_)
+                | ConstView::String(_)
+                | ConstView::BigInt(_) => false,
+            }
+        };
+        match c {
+            ConstView::MethodRef { .. } => return true,
+            ConstView::ArrayLiteral(items) | ConstView::TypedArrayLiteral { items, .. } => {
+                for &item in items {
+                    if inspect_child(item) {
+                        return true;
+                    }
+                }
+            }
+            ConstView::ObjectLiteral(entries) => {
+                for entry in entries {
+                    if inspect_child(entry.key) || inspect_child(entry.value) {
+                        return true;
+                    }
+                }
+            }
+            ConstView::Undefined
+            | ConstView::Hole
+            | ConstView::Null
+            | ConstView::Bool(_)
+            | ConstView::Int32(_)
+            | ConstView::Float32(_)
+            | ConstView::Number(_)
+            | ConstView::Int64(_)
+            | ConstView::UInt64(_)
+            | ConstView::AccessorPlaceholder
+            | ConstView::MethodAffiliate(_)
+            | ConstView::String(_)
+            | ConstView::BigInt(_) => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]

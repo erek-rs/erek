@@ -199,6 +199,14 @@ impl ConstStringAnalysis {
             .or_else(|| const_string_sym(module, k))
             .or_else(|| const_string_sym(module, peeled))
     }
+
+    /// Approximate heap memory retained by this constant-string table in bytes
+    /// (`0` when empty; 32/64-bit safe saturating estimate).
+    #[must_use]
+    pub fn approx_heap_bytes(&self) -> u64 {
+        let slot = (std::mem::size_of::<(ValueId, Sym)>() + 1) as u64;
+        (self.const_str_vals.capacity() as u64).saturating_mul(slot)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

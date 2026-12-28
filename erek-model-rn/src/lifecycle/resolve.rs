@@ -13,8 +13,7 @@ use erek_ir::module::{Module, ModuleRecordKind};
 use erek_ir::op::{CallKind, LexEnvKind, Op};
 
 use crate::metro::{
-    classify_interop_callee_in_class, const_string_from_val, const_string_sym_str,
-    peel_closure_func, peel_interop_wrapper_val, sym_str,
+    InteropCalleeIndex, const_string_from_val, const_string_sym_str, peel_closure_func, sym_str,
 };
 use crate::specifier::{normalize_rn_specifier, rn_canonical_import_alias};
 
@@ -33,6 +32,7 @@ pub(super) enum ComponentTarget {
 pub(super) fn resolve_provider_targets(
     module: &Module,
     links: &ModuleLinkTable,
+    interop_idx: &mut InteropCalleeIndex<'_>,
     prov_fid: FuncId,
     class_defs: &BTreeMap<ValueId, ClassDefSummary>,
     cjs_exports: &BTreeMap<FuncId, Vec<ValueId>>,
@@ -53,12 +53,13 @@ pub(super) fn resolve_provider_targets(
             }
         }
     }
-    resolve_component_values(module, links, vals, class_defs, cjs_exports)
+    resolve_component_values(module, links, interop_idx, vals, class_defs, cjs_exports)
 }
 
 pub(super) fn resolve_component_values(
     module: &Module,
     links: &ModuleLinkTable,
+    interop_idx: &mut InteropCalleeIndex<'_>,
     seed_vals: Vec<(FuncId, ValueId)>,
     class_defs: &BTreeMap<ValueId, ClassDefSummary>,
     cjs_exports: &BTreeMap<FuncId, Vec<ValueId>>,
@@ -71,7 +72,7 @@ pub(super) fn resolve_component_values(
         let owner_cid = links
             .func_class(in_fid)
             .or_else(|| module.func(in_fid).map(|f| f.class_id));
-        let v = peel_interop_wrapper_val(module, owner_cid, raw_v);
+        let v = interop_idx.peel_interop_wrapper_val(owner_cid, raw_v);
         if !visited.insert((in_fid, v)) || visited.len() > 64 {
             continue;
         }
@@ -139,9 +140,7 @@ pub(super) fn resolve_component_values(
                 args,
                 kind: CallKind::Direct | CallKind::Dynamic,
                 ..
-            } if args.len() == 1
-                && classify_interop_callee_in_class(module, owner_cid, *callee).is_some() =>
-            {
+            } if args.len() == 1 && interop_idx.classify_callee(owner_cid, *callee).is_some() => {
                 stack.push((in_fid, args[0]));
             }
             Op::GetLexVar { slot, .. } => {
@@ -381,13 +380,14 @@ pub(super) fn index_cjs_default_exports(module: &Module) -> BTreeMap<FuncId, Vec
 
 pub(super) fn collect_object_callable_props(
     module: &Module,
+    interop_idx: &mut InteropCalleeIndex<'_>,
     caller_fid: FuncId,
     obj_val: ValueId,
     class_defs: &BTreeMap<ValueId, ClassDefSummary>,
 ) -> BTreeMap<String, Vec<FuncId>> {
     let mut out: BTreeMap<String, Vec<FuncId>> = BTreeMap::new();
     let owner_cid = module.func(caller_fid).map(|f| f.class_id);
-    let root = peel_interop_wrapper_val(module, owner_cid, obj_val);
+    let root = interop_idx.peel_interop_wrapper_val(owner_cid, obj_val);
     if let Some(ValueDef::Inst(iid)) = module.value(root).map(|v| v.def) {
         match module.inst(iid).map(|i| &i.op) {
             Some(Op::Call {
@@ -395,7 +395,7 @@ pub(super) fn collect_object_callable_props(
                 kind: CallKind::New | CallKind::NewSpread,
                 ..
             }) => {
-                let pc = peel_interop_wrapper_val(module, owner_cid, *callee);
+                let pc = interop_idx.peel_interop_wrapper_val(owner_cid, *callee);
                 if let Some(sum) = class_defs.get(&pc) {
                     return sum.methods.clone();
                 }
@@ -432,13 +432,14 @@ pub(super) fn collect_object_callable_props(
 
 pub(super) fn extract_named_object_props(
     module: &Module,
+    interop_idx: &mut InteropCalleeIndex<'_>,
     caller_fid: FuncId,
     obj_val: ValueId,
     want_prop: &str,
 ) -> Vec<(FuncId, ValueId)> {
     let mut out = Vec::new();
     let owner_cid = module.func(caller_fid).map(|f| f.class_id);
-    let root = peel_interop_wrapper_val(module, owner_cid, obj_val);
+    let root = interop_idx.peel_interop_wrapper_val(owner_cid, obj_val);
     if let Some(ValueDef::Inst(iid)) = module.value(root).map(|v| v.def)
         && let Some(Op::AllocObject { shape }) = module.inst(iid).map(|i| &i.op)
         && let Some(ConstView::ObjectLiteral(entries)) = module.consts.get(*shape)
@@ -521,10 +522,31 @@ pub(super) fn extract_all_object_prop_vals(
 
 /// Iteratively resolve a React Native SDK / bridge callee [`ValueId`] into its
 /// canonical dotted name.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "single-site convenience wrapper over resolve_rn_callee_name_indexed"
+    )
+)]
 #[must_use]
 pub(crate) fn resolve_rn_callee_name(
     module: &Module,
     links: &ModuleLinkTable,
+    in_func: FuncId,
+    val: ValueId,
+) -> Option<String> {
+    let mut interop_idx = InteropCalleeIndex::new(module);
+    resolve_rn_callee_name_indexed(module, links, &mut interop_idx, in_func, val)
+}
+
+/// Iteratively resolve a React Native SDK / bridge callee [`ValueId`] into its
+/// canonical dotted name, reusing `interop_idx` across whole-module scans.
+#[must_use]
+pub(crate) fn resolve_rn_callee_name_indexed(
+    module: &Module,
+    links: &ModuleLinkTable,
+    interop_idx: &mut InteropCalleeIndex<'_>,
     in_func: FuncId,
     val: ValueId,
 ) -> Option<String> {
@@ -537,7 +559,7 @@ pub(crate) fn resolve_rn_callee_name(
         let owner_cid = links
             .func_class(cur_func)
             .or_else(|| module.func(cur_func).map(|f| f.class_id));
-        let root = peel_interop_wrapper_val(module, owner_cid, cur);
+        let root = interop_idx.peel_interop_wrapper_val(owner_cid, cur);
         if !visited.insert(root) || visited.len() > 24 {
             return None;
         }
@@ -634,12 +656,12 @@ pub(crate) fn resolve_rn_callee_name(
                 ..
             } => {
                 if inner_args.len() == 1
-                    && classify_interop_callee_in_class(module, owner_cid, *inner_cal).is_some()
+                    && interop_idx.classify_callee(owner_cid, *inner_cal).is_some()
                 {
                     cur = inner_args[0];
                     continue;
                 }
-                let inner_root = peel_interop_wrapper_val(module, owner_cid, *inner_cal);
+                let inner_root = interop_idx.peel_interop_wrapper_val(owner_cid, *inner_cal);
                 if let Some(ValueDef::Inst(ciid)) = module.value(inner_root).map(|v| v.def)
                     && let Some(Op::TryGetGlobal { name, .. } | Op::LoadProp { name, .. }) =
                         module.inst(ciid).map(|i| &i.op)

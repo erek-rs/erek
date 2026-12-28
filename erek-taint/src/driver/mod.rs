@@ -61,7 +61,10 @@ use crate::names::{
     emit_static_class_method_candidates,
 };
 use crate::oracle::Oracle;
-use crate::platform::{AnalysisPlatform, PlatformNameRules, TaintPlatformModel};
+use crate::platform::{
+    AnalysisPlatform, ModuleFacts, ModuleShape, PlatformNameRules, PrepareCtx, PrepareStatus,
+    TaintPlatformModel,
+};
 use crate::problem::TaintProblem;
 use crate::summary::{RegistryStats, SummaryRegistry, SummaryRule};
 
@@ -288,8 +291,9 @@ pub struct TaintConfig {
     /// **inconclusive / partial negative result**, never proof of absence of flows.
     pub ifds_step_budget: Option<usize>,
     /// Optional cooperative [`CancelToken`] polled by [`PreparedModule::try_prepare_borrowed`],
-    /// [`PreparedModule::try_prepare_owned`], [`try_run_taint`], [`try_run_taint_full`],
-    /// [`try_run_taint_prepared`], and [`try_run_taint_prepared_full`].
+    /// [`PreparedModule::try_prepare_shared`], [`PreparedModule::try_prepare_owned`],
+    /// [`try_run_taint`], [`try_run_taint_full`], [`try_run_taint_prepared`], and
+    /// [`try_run_taint_prepared_full`].
     pub cancel: Option<CancelToken>,
 }
 
@@ -441,25 +445,177 @@ fn build_default_reactive_model(
     ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(module, links, lex_env)
 }
 
-/// Pre-linked, optionally lifecycle-augmented [`Module`] ready for taint analysis (`#71`, `#74`).
+#[derive(Clone, Debug)]
+enum PreparedIr<'m> {
+    Borrowed(&'m Module),
+    Shared(Arc<Module>),
+    Owned(Box<Module>),
+}
+
+impl PreparedIr<'_> {
+    #[inline]
+    fn as_ref(&self) -> &Module {
+        match self {
+            Self::Borrowed(m) => m,
+            Self::Shared(m) => m,
+            Self::Owned(m) => m,
+        }
+    }
+
+    fn into_module(self) -> Module {
+        match self {
+            Self::Borrowed(m) => m.clone(),
+            Self::Shared(m) => Arc::unwrap_or_clone(m),
+            Self::Owned(m) => *m,
+        }
+    }
+
+    fn into_owned_box(self) -> Box<Module> {
+        match self {
+            Self::Borrowed(m) => Box::new(m.clone()),
+            Self::Shared(m) => Box::new(Arc::unwrap_or_clone(m)),
+            Self::Owned(m) => m,
+        }
+    }
+}
+
+fn try_prepare_with_ctx<'m>(
+    backing: PreparedIr<'m>,
+    config: &TaintConfig,
+    cancel: Option<&CancelToken>,
+) -> Result<PreparedModule<'m>, ExecutionError> {
+    check_cancel(cancel)?;
+    let platform_model = config.platform_model.clone();
+    let policy_chain = platform_model.as_deref().map_or(
+        SpecifierPolicyChain::STANDARD,
+        AnalysisPlatform::specifier_policy_chain,
+    );
+    let mut ctx = PrepareCtx::new(policy_chain);
+    let mut backing = match (backing, platform_model.as_deref()) {
+        (ir, None) => ir,
+        (PreparedIr::Borrowed(m), Some(model)) => {
+            let mut cow = Cow::Borrowed(m);
+            let status = model.prepare_module_cow(&mut cow, &mut ctx);
+            if status == PrepareStatus::Mutated {
+                ctx.invalidate_after_in_place_mutation();
+            }
+            check_cancel(cancel)?;
+            match cow {
+                Cow::Owned(owned) => PreparedIr::Owned(Box::new(owned)),
+                Cow::Borrowed(b) => {
+                    if status == PrepareStatus::Mutated {
+                        PreparedIr::Owned(Box::new(b.clone()))
+                    } else {
+                        PreparedIr::Borrowed(b)
+                    }
+                }
+            }
+        }
+        (PreparedIr::Shared(arc_m), Some(model)) => {
+            let mut cow = Cow::Borrowed(&*arc_m);
+            let status = model.prepare_module_cow(&mut cow, &mut ctx);
+            if status == PrepareStatus::Mutated {
+                ctx.invalidate_after_in_place_mutation();
+            }
+            check_cancel(cancel)?;
+            match cow {
+                Cow::Owned(owned) => {
+                    drop(arc_m);
+                    PreparedIr::Owned(Box::new(owned))
+                }
+                Cow::Borrowed(_) => {
+                    if status == PrepareStatus::Mutated {
+                        PreparedIr::Owned(Box::new(Arc::unwrap_or_clone(arc_m)))
+                    } else {
+                        PreparedIr::Shared(arc_m)
+                    }
+                }
+            }
+        }
+        (PreparedIr::Owned(m), Some(model)) => {
+            let mut cow: Cow<'static, Module> = Cow::Owned(*m);
+            let status = model.prepare_module_cow(&mut cow, &mut ctx);
+            if status == PrepareStatus::Mutated {
+                ctx.invalidate_after_in_place_mutation();
+            }
+            check_cancel(cancel)?;
+            PreparedIr::Owned(Box::new(cow.into_owned()))
+        }
+    };
+    check_cancel(cancel)?;
+    let harness = if config.lifecycle_harness {
+        let plan = match platform_model.as_deref() {
+            Some(model) => model.plan_entry_with_ctx(
+                backing.as_ref(),
+                &mut ctx,
+                config.manifest_json.as_deref(),
+            ),
+            None => {
+                let links = ctx.ensure_links(backing.as_ref());
+                plan_module_init_entries(backing.as_ref(), links)
+            }
+        };
+        check_cancel(cancel)?;
+        if plan.needs_harness() {
+            let prev_shape = ctx
+                .shape()
+                .unwrap_or_else(|| ModuleShape::of(backing.as_ref()));
+            let mut owned = backing.into_owned_box();
+            let h = plan.append(&mut owned);
+            ctx.extend_tail_appended(&owned, prev_shape);
+            backing = PreparedIr::Owned(owned);
+            Some(h)
+        } else {
+            Some(plan.into_noop_harness(backing.as_ref()))
+        }
+    } else {
+        None
+    };
+    check_cancel(cancel)?;
+    let reactive_model = Arc::new(match platform_model.as_deref() {
+        Some(model) => model.build_reactive_model_for_taint(backing.as_ref(), &mut ctx),
+        None => {
+            let (links, lex_env) = ctx.ensure_links_and_lex_env(backing.as_ref());
+            build_default_reactive_model(backing.as_ref(), links, lex_env)
+        }
+    });
+    check_cancel(cancel)?;
+    let facts = ctx.try_freeze(backing.as_ref(), Some(Arc::clone(&reactive_model)), cancel)?;
+    if let PreparedIr::Owned(owned) = &mut backing {
+        owned.consts.drop_index();
+    }
+    Ok(PreparedModule {
+        module: backing,
+        facts,
+        harness,
+        reactive_model,
+        platform_model,
+    })
+}
+
+/// Pre-linked, optionally lifecycle-augmented [`Module`] and frozen
+/// [`ModuleFacts`] bundle ready for taint analysis (`#71`, `#74`).
 ///
-/// Builds [`ModuleLinkTable`] once using the configured [`SpecifierPolicyChain`],
-/// appends the synthesized [`LifecycleHarness`] in-place when `config.lifecycle_harness`
-/// discovers components or multi-record initializers (extending `links` incrementally
-/// via [`ModuleLinkTable::extend_appended`]), caches the whole-module
-/// [`StaticLexEnvIndex`] and [`ReactiveModelIndex`], and drops the [`erek_ir::ConstPool`]
-/// deduplication hash table on owned modules while retaining the [`erek_ir::SymbolTable`]
-/// reverse index so downstream solver and platform reactive/view scans preserve `O(1)`
+/// Runs copy-on-first-write platform preparation ([`AnalysisPlatform::prepare_module_cow`]),
+/// accumulates whole-module structural indexes and platform scan extensions inside
+/// [`PrepareCtx`], appends the synthesized [`LifecycleHarness`] on first write when
+/// `config.lifecycle_harness` discovers components or multi-record initializers
+/// (updating cached tables in `O(Δ)` via [`PrepareCtx::extend_tail_appended`]),
+/// freezes an immutable `Arc<ModuleFacts>` (containing [`ModuleLinkTable`],
+/// [`StaticLexEnvIndex`], [`erek_analysis::control::CoroutineIndex`],
+/// [`erek_ir::usedef::ModuleUses`], [`ReactiveModelIndex`], and platform scan
+/// extensions), and drops the [`erek_ir::ConstPool`] deduplication hash table on
+/// owned modules while retaining the [`erek_ir::SymbolTable`] reverse index so
+/// downstream solver and platform reactive/view scans preserve `O(1)`
 /// `module.sym.get(...)` symbol lookups before and during points-to and IFDS tabulation.
 ///
 /// Rendering [`SinkHit::fact`] against [`Self::module`] preserves every symbol
 /// interned during harness synthesis, preventing `<sym N>` fallback strings (`#74`).
 #[derive(Clone, Debug)]
 pub struct PreparedModule<'m> {
-    module: Cow<'m, Module>,
-    links: ModuleLinkTable,
+    module: PreparedIr<'m>,
+    facts: Arc<ModuleFacts>,
     harness: Option<LifecycleHarness>,
-    static_lex_env: Arc<StaticLexEnvIndex>,
     reactive_model: Arc<ReactiveModelIndex>,
     platform_model: Option<Arc<dyn TaintPlatformModel>>,
 }
@@ -472,7 +628,7 @@ impl PreparedModule<'static> {
     /// is needed.
     #[must_use]
     pub fn owned(module: Module, config: &TaintConfig) -> Self {
-        match Self::try_prepare_owned_inner(module, config, None) {
+        match try_prepare_with_ctx(PreparedIr::Owned(Box::new(module)), config, None) {
             Ok(prepared) => prepared,
             Err(_) => unreachable!("uncancelled PreparedModule::owned cannot fail"),
         }
@@ -480,7 +636,7 @@ impl PreparedModule<'static> {
 
     /// Fallible, cancellable counterpart to [`Self::owned`] polling `config.cancel`
     /// across module preparation, linkage, lifecycle harness synthesis, lexical
-    /// indexing, and reactive-model construction.
+    /// indexing, reactive-model construction, and [`ModuleFacts`] freezing.
     ///
     /// # Errors
     ///
@@ -489,82 +645,67 @@ impl PreparedModule<'static> {
         module: Module,
         config: &TaintConfig,
     ) -> Result<PreparedModule<'static>, ExecutionError> {
-        Self::try_prepare_owned_inner(module, config, config.cancel.as_ref())
+        try_prepare_with_ctx(
+            PreparedIr::Owned(Box::new(module)),
+            config,
+            config.cancel.as_ref(),
+        )
     }
 
-    fn try_prepare_owned_inner(
-        mut module: Module,
-        config: &TaintConfig,
-        cancel: Option<&CancelToken>,
-    ) -> Result<PreparedModule<'static>, ExecutionError> {
-        check_cancel(cancel)?;
-        let platform_model = config.platform_model.clone();
-        if let Some(model) = platform_model.as_deref() {
-            model.prepare_module(&mut module);
-            check_cancel(cancel)?;
+    /// Prepare a shared [`Arc<Module>`] snapshot with copy-on-first-write semantics
+    /// (retaining `Arc<Module>` with zero `Module::clone()` whenever platform
+    /// preparation returns [`PrepareStatus::Unchanged`] and no lifecycle harness is
+    /// appended), executing **uncancelled** (`config.cancel` is forced to `None`).
+    ///
+    /// Use [`Self::try_prepare_shared`] when cooperative [`CancelToken`] cancellation
+    /// is needed.
+    #[must_use]
+    pub fn shared(module: Arc<Module>, config: &TaintConfig) -> Self {
+        match try_prepare_with_ctx(PreparedIr::Shared(module), config, None) {
+            Ok(prepared) => prepared,
+            Err(_) => unreachable!("uncancelled PreparedModule::shared cannot fail"),
         }
-        let policy_chain = platform_model.as_deref().map_or(
-            SpecifierPolicyChain::STANDARD,
-            AnalysisPlatform::specifier_policy_chain,
-        );
-        let mut links = ModuleLinkTable::build_with_policy_chain(&module, None, policy_chain);
-        check_cancel(cancel)?;
-        let harness = if config.lifecycle_harness {
-            let plan = match platform_model.as_deref() {
-                Some(model) => model.plan_entry(&module, &links, config.manifest_json.as_deref()),
-                None => plan_module_init_entries(&module, &links),
-            };
-            check_cancel(cancel)?;
-            if plan.needs_harness() {
-                let h = plan.append(&mut module);
-                links.extend_appended(&module);
-                Some(h)
-            } else {
-                Some(plan.into_noop_harness(&module))
-            }
-        } else {
-            None
-        };
-        check_cancel(cancel)?;
-        let static_lex_env = Arc::new(StaticLexEnvIndex::build(&module, &links));
-        check_cancel(cancel)?;
-        let reactive_model = Arc::new(match platform_model.as_deref() {
-            Some(model) => {
-                model.build_reactive_model_with_lex_env(&module, &links, &static_lex_env)
-            }
-            None => build_default_reactive_model(&module, &links, &static_lex_env),
-        });
-        check_cancel(cancel)?;
-        module.consts.drop_index();
-        Ok(Self {
-            module: Cow::Owned(module),
-            links,
-            harness,
-            static_lex_env,
-            reactive_model,
-            platform_model,
-        })
+    }
+
+    /// Fallible, cancellable counterpart to [`Self::shared`] polling `config.cancel`
+    /// across copy-on-first-write module preparation, linkage, lifecycle harness
+    /// synthesis, reactive-model construction, and [`ModuleFacts`] freezing.
+    ///
+    /// Retains the shared `Arc<Module>` with zero `Module::clone()` when
+    /// [`AnalysisPlatform::prepare_module_cow`] returns [`PrepareStatus::Unchanged`]
+    /// and no lifecycle harness is appended, and clones on first write (via
+    /// [`Arc::unwrap_or_clone`]) only when mutated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::Cancelled`] immediately if `config.cancel` is triggered.
+    pub fn try_prepare_shared(
+        module: Arc<Module>,
+        config: &TaintConfig,
+    ) -> Result<PreparedModule<'static>, ExecutionError> {
+        try_prepare_with_ctx(PreparedIr::Shared(module), config, config.cancel.as_ref())
     }
 }
 
 impl<'m> PreparedModule<'m> {
-    /// Prepare a borrowed [`Module`], cloning ONLY when `needs_prepare_module`
-    /// returns `true` or `config.lifecycle_harness` requires synthesizing an entry
-    /// harness, executing **uncancelled** (`config.cancel` is forced to `None`).
+    /// Prepare a borrowed [`Module`], cloning ONLY when
+    /// [`AnalysisPlatform::prepare_module_cow`] mutates `module` or
+    /// `config.lifecycle_harness` requires synthesizing an entry harness, executing
+    /// **uncancelled** (`config.cancel` is forced to `None`).
     ///
     /// Use [`Self::try_prepare_borrowed`] when cooperative [`CancelToken`]
     /// cancellation is needed.
     #[must_use]
     pub fn borrowed(module: &'m Module, config: &TaintConfig) -> Self {
-        match Self::try_prepare_borrowed_inner(module, config, None) {
+        match try_prepare_with_ctx(PreparedIr::Borrowed(module), config, None) {
             Ok(prepared) => prepared,
             Err(_) => unreachable!("uncancelled PreparedModule::borrowed cannot fail"),
         }
     }
 
     /// Fallible, cancellable counterpart to [`Self::borrowed`] polling `config.cancel`
-    /// across module linkage, lifecycle harness synthesis, lexical indexing, and
-    /// reactive-model construction.
+    /// across module linkage, lifecycle harness synthesis, lexical indexing,
+    /// reactive-model construction, and [`ModuleFacts`] freezing.
     ///
     /// # Errors
     ///
@@ -573,119 +714,58 @@ impl<'m> PreparedModule<'m> {
         module: &'m Module,
         config: &TaintConfig,
     ) -> Result<PreparedModule<'m>, ExecutionError> {
-        Self::try_prepare_borrowed_inner(module, config, config.cancel.as_ref())
-    }
-
-    fn try_prepare_borrowed_inner(
-        module: &'m Module,
-        config: &TaintConfig,
-        cancel: Option<&CancelToken>,
-    ) -> Result<PreparedModule<'m>, ExecutionError> {
-        check_cancel(cancel)?;
-        if config
-            .platform_model
-            .as_deref()
-            .is_some_and(|m| m.needs_prepare_module(module))
-        {
-            let owned_prep =
-                PreparedModule::try_prepare_owned_inner(module.clone(), config, cancel)?;
-            return Ok(Self {
-                module: Cow::Owned(owned_prep.module.into_owned()),
-                links: owned_prep.links,
-                harness: owned_prep.harness,
-                static_lex_env: owned_prep.static_lex_env,
-                reactive_model: owned_prep.reactive_model,
-                platform_model: owned_prep.platform_model,
-            });
-        }
-        let platform_model = config.platform_model.clone();
-        let policy_chain = platform_model.as_deref().map_or(
-            SpecifierPolicyChain::STANDARD,
-            AnalysisPlatform::specifier_policy_chain,
-        );
-        let mut links = ModuleLinkTable::build_with_policy_chain(module, None, policy_chain);
-        check_cancel(cancel)?;
-        if config.lifecycle_harness {
-            let plan = match platform_model.as_deref() {
-                Some(model) => model.plan_entry(module, &links, config.manifest_json.as_deref()),
-                None => plan_module_init_entries(module, &links),
-            };
-            check_cancel(cancel)?;
-            if plan.needs_harness() {
-                let mut owned = module.clone();
-                let h = plan.append(&mut owned);
-                links.extend_appended(&owned);
-                check_cancel(cancel)?;
-                let static_lex_env = Arc::new(StaticLexEnvIndex::build(&owned, &links));
-                check_cancel(cancel)?;
-                let reactive_model = Arc::new(match platform_model.as_deref() {
-                    Some(model) => {
-                        model.build_reactive_model_with_lex_env(&owned, &links, &static_lex_env)
-                    }
-                    None => build_default_reactive_model(&owned, &links, &static_lex_env),
-                });
-                check_cancel(cancel)?;
-                owned.consts.drop_index();
-                Ok(Self {
-                    module: Cow::Owned(owned),
-                    links,
-                    harness: Some(h),
-                    static_lex_env,
-                    reactive_model,
-                    platform_model,
-                })
-            } else {
-                let h = plan.into_noop_harness(module);
-                let static_lex_env = Arc::new(StaticLexEnvIndex::build(module, &links));
-                check_cancel(cancel)?;
-                let reactive_model = Arc::new(match platform_model.as_deref() {
-                    Some(model) => {
-                        model.build_reactive_model_with_lex_env(module, &links, &static_lex_env)
-                    }
-                    None => build_default_reactive_model(module, &links, &static_lex_env),
-                });
-                check_cancel(cancel)?;
-                Ok(Self {
-                    module: Cow::Borrowed(module),
-                    links,
-                    harness: Some(h),
-                    static_lex_env,
-                    reactive_model,
-                    platform_model,
-                })
-            }
-        } else {
-            let static_lex_env = Arc::new(StaticLexEnvIndex::build(module, &links));
-            check_cancel(cancel)?;
-            let reactive_model = Arc::new(match platform_model.as_deref() {
-                Some(model) => {
-                    model.build_reactive_model_with_lex_env(module, &links, &static_lex_env)
-                }
-                None => build_default_reactive_model(module, &links, &static_lex_env),
-            });
-            check_cancel(cancel)?;
-            Ok(Self {
-                module: Cow::Borrowed(module),
-                links,
-                harness: None,
-                static_lex_env,
-                reactive_model,
-                platform_model,
-            })
-        }
+        try_prepare_with_ctx(PreparedIr::Borrowed(module), config, config.cancel.as_ref())
     }
 
     /// Borrow the active [`Module`] (including any harness-interned symbols).
     #[must_use]
     #[inline]
     pub fn module(&self) -> &Module {
-        &self.module
+        self.module.as_ref()
     }
 
     /// Consume the prepared wrapper and return the active [`Module`].
     #[must_use]
     pub fn into_module(self) -> Module {
-        self.module.into_owned()
+        self.module.into_module()
+    }
+
+    /// Borrow the frozen whole-module [`ModuleFacts`] bundle.
+    #[must_use]
+    #[inline]
+    pub fn facts(&self) -> &Arc<ModuleFacts> {
+        &self.facts
+    }
+
+    /// Return `true` when [`Self::module`] still borrows an unmutated caller
+    /// `&Module` or `Arc<Module>` without having cloned into an owned copy.
+    #[must_use]
+    #[inline]
+    pub fn is_shared_unmutated(&self) -> bool {
+        matches!(self.module, PreparedIr::Borrowed(_) | PreparedIr::Shared(_))
+    }
+
+    /// Estimate the heap bytes owned exclusively by this [`PreparedModule`].
+    ///
+    /// Includes [`Module::approx_heap_bytes`] **only** when this wrapper owns a
+    /// private [`Module`] copy (prepared via [`Self::owned`] or promoted on first
+    /// write during platform preparation or lifecycle harness synthesis), plus
+    /// [`ModuleFacts::approx_heap_bytes`] and optional
+    /// [`LifecycleHarness::approx_heap_bytes`], avoiding double-charging shared
+    /// session `Arc<Module>` snapshots.
+    #[must_use]
+    pub fn unshared_approx_heap_bytes(&self) -> u64 {
+        let ir_bytes = match &self.module {
+            PreparedIr::Owned(m) => m.approx_heap_bytes(),
+            PreparedIr::Borrowed(_) | PreparedIr::Shared(_) => 0,
+        };
+        let harness_bytes = self
+            .harness
+            .as_ref()
+            .map_or(0, LifecycleHarness::approx_heap_bytes);
+        ir_bytes
+            .saturating_add(self.facts.approx_heap_bytes())
+            .saturating_add(harness_bytes)
     }
 
     /// Borrow the synthesized [`LifecycleHarness`] metadata, when `lifecycle_harness` ran.
@@ -699,7 +779,7 @@ impl<'m> PreparedModule<'m> {
     #[must_use]
     #[inline]
     pub fn static_lex_env(&self) -> &Arc<StaticLexEnvIndex> {
-        &self.static_lex_env
+        self.facts.static_lex_env()
     }
 
     /// Borrow the prebuilt whole-module [`ReactiveModelIndex`].
@@ -719,14 +799,14 @@ impl<'m> PreparedModule<'m> {
     #[cfg(test)]
     #[inline]
     pub(crate) fn is_borrowed(&self) -> bool {
-        matches!(self.module, Cow::Borrowed(_))
+        matches!(self.module, PreparedIr::Borrowed(_))
     }
 
     /// Borrow the prebuilt cross-module ES linkage index.
     #[must_use]
     #[inline]
     pub fn links(&self) -> &ModuleLinkTable {
-        &self.links
+        self.facts.links()
     }
 }
 
@@ -1031,6 +1111,7 @@ fn build_graph_stage<'m: 'b, 'b>(
     links: &'m ModuleLinkTable,
     base_graph: &'b CallGraph,
     reactive_model: &Arc<ReactiveModelIndex>,
+    facts: &Arc<ModuleFacts>,
     config: &TaintConfig,
     harness_fid: Option<FuncId>,
 ) -> Result<ResolvedGraphStage<'b>, ExecutionError> {
@@ -1039,6 +1120,7 @@ fn build_graph_stage<'m: 'b, 'b>(
         links,
         base_graph,
         reactive_model,
+        facts,
         config,
         harness_fid,
         config.pta_step_budget.is_none(),
@@ -1046,11 +1128,16 @@ fn build_graph_stage<'m: 'b, 'b>(
 }
 
 #[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Rung-2 PTA stage builder forwarding pre-indexed module tables"
+)]
 fn build_graph_stage_with_retry<'m: 'b, 'b>(
     work_mod: &'m Module,
     links: &'m ModuleLinkTable,
     base_graph: &'b CallGraph,
     reactive_model: &Arc<ReactiveModelIndex>,
+    facts: &Arc<ModuleFacts>,
     config: &TaintConfig,
     harness_fid: Option<FuncId>,
     allow_0cfa_retry: bool,
@@ -1066,6 +1153,7 @@ fn build_graph_stage_with_retry<'m: 'b, 'b>(
                 .pta_step_budget
                 .unwrap_or(erek_analysis::dataflow::pta::DEFAULT_STEP_BUDGET),
             reactive_model: Some(Arc::clone(reactive_model)),
+            facts: Some(Arc::clone(facts)),
             canary_policy,
             harness_func: harness_fid,
             cancel: config.cancel.clone(),
@@ -1321,6 +1409,7 @@ struct DriverRunCtx<'a, 'm> {
     work_mod: &'m Module,
     links: &'m ModuleLinkTable,
     config: &'a TaintConfig,
+    facts: &'a Arc<ModuleFacts>,
     reactive_model: &'a Arc<ReactiveModelIndex>,
     static_lex_env: &'a Arc<StaticLexEnvIndex>,
     harness_fid: Option<FuncId>,
@@ -1342,7 +1431,7 @@ fn finish_taint_with_stage<'m>(
     let registry = build_driver_registry(ctx.config);
     check_cancel(cancel)?;
 
-    let problem = TaintProblem::try_new_boxed_with_indexed_reactive_and_lex_env(
+    let problem = TaintProblem::try_new_boxed_with_facts(
         ctx.work_mod,
         Cow::Borrowed(ctx.links),
         prop_stores,
@@ -1353,6 +1442,7 @@ fn finish_taint_with_stage<'m>(
         ctx.harness_fid,
         Some(Arc::clone(ctx.reactive_model)),
         Some(Arc::clone(ctx.static_lex_env)),
+        Some(Arc::clone(ctx.facts)),
         cancel,
     )?;
     check_cancel(cancel)?;
@@ -1393,17 +1483,27 @@ fn finish_taint_with_stage<'m>(
     ))
 }
 
+struct EvictFactsUsesGuard<'a>(&'a ModuleFacts);
+
+impl Drop for EvictFactsUsesGuard<'_> {
+    fn drop(&mut self) {
+        self.0.evict_uses();
+    }
+}
+
 fn try_run_taint_prepared_full_inner(
     prepared: &PreparedModule<'_>,
     config: &TaintConfig,
     disable_sparse_for_test: bool,
 ) -> Result<Outcome<(TaintReport, IfdsResult<Fact>)>, ExecutionError> {
+    let _evict_on_exit = EvictFactsUsesGuard(prepared.facts());
     check_cancel(config.cancel.as_ref())?;
     let mut effective_cfg_slot: Option<Box<TaintConfig>> = None;
     let config = resolve_effective_driver_config(prepared, config, &mut effective_cfg_slot);
     let cancel = config.cancel.as_ref();
     let work_mod = prepared.module();
     let links = prepared.links();
+    let facts = prepared.facts();
     let harness = prepared.harness();
     let static_lex_env = prepared.static_lex_env();
     let reactive_model = prepared.reactive_model();
@@ -1421,6 +1521,7 @@ fn try_run_taint_prepared_full_inner(
         work_mod,
         links,
         config,
+        facts,
         reactive_model,
         static_lex_env,
         harness_fid,
@@ -1439,11 +1540,13 @@ fn try_run_taint_prepared_full_inner(
     ));
     check_cancel(cancel)?;
     let converged = {
+        let _evict_uses = EvictFactsUsesGuard(facts);
         let stage = build_graph_stage(
             work_mod,
             links,
             &base_graph,
             reactive_model,
+            facts,
             config,
             harness_fid,
         )?;

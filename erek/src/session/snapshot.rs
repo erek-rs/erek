@@ -3,8 +3,9 @@
 
 use std::sync::Arc;
 
+use erek_analysis::bridge::{AnalysisPlatform, PrepareCtx};
 use erek_analysis::callgraph::CallGraph;
-use erek_analysis::module_link::ModuleLinkTable;
+use erek_analysis::module_link::SpecifierPolicyChain;
 use erek_decompile::{EmitOptions, PreparedDecompile};
 use erek_ir::consts::ConstMethodIndex;
 use erek_ir::{BytecodeProvenance, FuncId, InstId, Module, SymbolOverlay};
@@ -245,18 +246,21 @@ impl SnapshotModule {
         let base_prepared = Arc::new(PreparedDecompile::from_arc(Arc::clone(&ir), &emit_opts));
 
         let callgraph = if kind.is_hbc() {
-            let links =
-                ModuleLinkTable::build_with_policy(&ir, None, erek_model_rn::RN_SPECIFIER_POLICY);
-            let reactive = erek_model_rn::build_rn_reactive_index(&ir, &links);
-            CallGraph::build_with_reactive(&ir, &links, &reactive)
+            let model = erek_model_rn::RnAnalysisModel::new();
+            let mut ctx = PrepareCtx::new(SpecifierPolicyChain::single(
+                erek_model_rn::RN_SPECIFIER_POLICY,
+            ));
+            let reactive = model.build_reactive_model_with_ctx(&ir, &mut ctx);
+            let links = ctx.ensure_links(&ir);
+            CallGraph::build_with_reactive(&ir, links, &reactive)
         } else {
-            let links = ModuleLinkTable::build_with_policy(
-                &ir,
-                None,
+            let model = erek_model_ohos::OhosAnalysisModel::new();
+            let mut ctx = PrepareCtx::new(SpecifierPolicyChain::single(
                 erek_model_ohos::OHOS_SPECIFIER_POLICY,
-            );
-            let reactive = erek_model_ohos::build_ohos_reactive_index(&ir, &links);
-            CallGraph::build_with_reactive(&ir, &links, &reactive)
+            ));
+            let reactive = model.build_reactive_model_with_ctx(&ir, &mut ctx);
+            let links = ctx.ensure_links(&ir);
+            CallGraph::build_with_reactive(&ir, links, &reactive)
         };
 
         let const_methods = ConstMethodIndex::build(&ir.consts);

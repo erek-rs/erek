@@ -48,7 +48,7 @@ pub struct ResumeSiteInfo {
 
 /// Module- or function-scoped index of coroutine [`Op::ResumeGenerator`] sites
 /// and verified `ResumeMode::Throw` synthetic rethrow blocks (`#100`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CoroutineIndex {
     sites: Vec<ResumeSiteInfo>,
     resume_by_inst: HashMap<InstId, usize>,
@@ -59,6 +59,13 @@ pub struct CoroutineIndex {
 }
 
 impl CoroutineIndex {
+    /// Construct an empty zero-allocation [`CoroutineIndex`].
+    #[must_use]
+    #[inline]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
     /// Build a [`CoroutineIndex`] across all functions in `module`,
     /// fast-skipping functions with zero [`Op::ResumeGenerator`] instructions.
     #[must_use]
@@ -174,6 +181,98 @@ impl CoroutineIndex {
     #[inline]
     pub fn into_await_resume_map(self) -> HashMap<InstId, Vec<ValueId>> {
         self.await_resume
+    }
+
+    /// Approximate heap memory retained by this index in bytes (`0` when empty;
+    /// 32/64-bit safe order-independent saturating estimate).
+    #[must_use]
+    pub fn approx_heap_bytes(&self) -> u64 {
+        let site_bytes = std::mem::size_of::<ResumeSiteInfo>() as u128;
+        let inst_bytes = std::mem::size_of::<InstId>() as u128;
+        let val_bytes = std::mem::size_of::<ValueId>() as u128;
+        let resume_slot = (std::mem::size_of::<(InstId, usize)>() + 1) as u128;
+        let await_slot = (std::mem::size_of::<(InstId, Vec<ValueId>)>() + 1) as u128;
+        let inst_set_slot = (std::mem::size_of::<InstId>() + 1) as u128;
+        let block_set_slot = (std::mem::size_of::<BlockId>() + 1) as u128;
+
+        let mut total = (self.sites.capacity() as u128)
+            .saturating_mul(site_bytes)
+            .saturating_add((self.resume_by_inst.capacity() as u128).saturating_mul(resume_slot))
+            .saturating_add((self.await_resume.capacity() as u128).saturating_mul(await_slot))
+            .saturating_add(
+                (self.synth_rethrow_insts.capacity() as u128).saturating_mul(inst_set_slot),
+            )
+            .saturating_add(
+                (self.caught_synth_rethrow_insts.capacity() as u128).saturating_mul(inst_set_slot),
+            )
+            .saturating_add(
+                (self.rethrow_blocks.capacity() as u128).saturating_mul(block_set_slot),
+            );
+
+        for site in &self.sites {
+            total = total
+                .saturating_add((site.suspend_insts.capacity() as u128).saturating_mul(inst_bytes))
+                .saturating_add((site.awaited_values.capacity() as u128).saturating_mul(val_bytes))
+                .saturating_add(
+                    (site.synth_rethrow_insts.capacity() as u128).saturating_mul(inst_bytes),
+                );
+        }
+        for vals in self.await_resume.values() {
+            total = total.saturating_add((vals.capacity() as u128).saturating_mul(val_bytes));
+        }
+
+        u64::try_from(total).unwrap_or(u64::MAX)
+    }
+
+    /// Check in `O(Δ)` whether a [`CoroutineIndex`] built at watermarks
+    /// `(prev_funcs, prev_insts)` remains bit-for-bit valid after tail-appending
+    /// functions onto `module`.
+    #[must_use]
+    pub fn can_reuse_across_appended(
+        module: &Module,
+        prev_funcs: usize,
+        prev_insts: usize,
+    ) -> bool {
+        let n_funcs = module.functions.len();
+        let n_insts = module.insts.len();
+        if prev_funcs > n_funcs || prev_insts > n_insts {
+            return false;
+        }
+        if prev_funcs == n_funcs && prev_insts == n_insts {
+            return true;
+        }
+        let delta_insts = n_insts - prev_insts;
+        let mut seen_delta = vec![false; delta_insts];
+        let mut unique_appended = 0usize;
+
+        for fd in &module.functions[prev_funcs..] {
+            for &b in &fd.blocks {
+                let Some(bb) = module.block(b) else {
+                    return false;
+                };
+                for &iid in &bb.insts {
+                    let idx = iid.index();
+                    if idx < prev_insts || idx >= n_insts {
+                        return false;
+                    }
+                    let rel = idx - prev_insts;
+                    if seen_delta[rel] {
+                        return false;
+                    }
+                    seen_delta[rel] = true;
+                    unique_appended = unique_appended.saturating_add(1);
+
+                    let Some(inst) = module.inst(iid) else {
+                        return false;
+                    };
+                    if matches!(inst.op, Op::ResumeGenerator { .. }) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        unique_appended == delta_insts
     }
 
     fn index_function(&mut self, module: &Module, func: FuncId) {

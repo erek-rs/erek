@@ -20,6 +20,7 @@ use erek_ir::ty::Ty;
 use crate::callgraph::{ChannelCanaryPolicy, ChannelDomain, ReactiveModelIndex};
 use crate::dataflow::heap::peel_movs;
 use crate::execution::{CancelToken, ExecutionError, check_cancel};
+pub use crate::facts::{ModuleFacts, ModuleShape, PrepareCtx, PrepareStatus};
 use crate::lifecycle::EntryPlan;
 use crate::module_link::{
     ModuleLinkTable, ModuleOriginMap, SpecifierPolicy, SpecifierPolicyChain,
@@ -516,6 +517,62 @@ pub trait AnalysisPlatform: std::fmt::Debug + Send + Sync {
         let _ = module;
     }
 
+    /// Pre-process `module` with copy-on-first-write [`std::borrow::Cow`]
+    /// ownership and pass-through [`PrepareCtx`] index caching.
+    ///
+    /// - On [`std::borrow::Cow::Owned`]: runs [`Self::prepare_module`] in-place
+    ///   and compares the pre/post [`ModuleShape`], returning
+    ///   [`PrepareStatus::Unchanged`] (preserving `ctx`) when unmutated or
+    ///   invalidating `ctx` and returning [`PrepareStatus::Mutated`] otherwise.
+    /// - On [`std::borrow::Cow::Borrowed`]: when [`Self::needs_prepare_module`]
+    ///   returns `true`, clones via [`std::borrow::Cow::to_mut`] and runs
+    ///   [`Self::prepare_module`]; when `false`, probes [`Self::prepare_module`]
+    ///   on a scratch clone so custom models overriding only
+    ///   [`Self::prepare_module`] still promote `module` to
+    ///   [`std::borrow::Cow::Owned`] and invalidate `ctx` if mutated while
+    ///   leaving `module` borrowed and `ctx` valid when unchanged.
+    fn prepare_module_cow(
+        &self,
+        module: &mut std::borrow::Cow<'_, Module>,
+        ctx: &mut PrepareCtx,
+    ) -> PrepareStatus {
+        match module {
+            std::borrow::Cow::Owned(owned) => {
+                let before = crate::facts::ModuleShape::of(owned);
+                self.prepare_module(owned);
+                if before.matches(owned) {
+                    PrepareStatus::Unchanged
+                } else {
+                    ctx.invalidate_after_in_place_mutation();
+                    PrepareStatus::Mutated
+                }
+            }
+            std::borrow::Cow::Borrowed(borrowed) => {
+                let before = crate::facts::ModuleShape::of(borrowed);
+                if self.needs_prepare_module(borrowed) {
+                    let owned = module.to_mut();
+                    self.prepare_module(owned);
+                    if before.matches(owned) {
+                        PrepareStatus::Unchanged
+                    } else {
+                        ctx.invalidate_after_in_place_mutation();
+                        PrepareStatus::Mutated
+                    }
+                } else {
+                    let mut probe = (*borrowed).clone();
+                    self.prepare_module(&mut probe);
+                    if before.matches(&probe) {
+                        PrepareStatus::Unchanged
+                    } else {
+                        *module = std::borrow::Cow::Owned(probe);
+                        ctx.invalidate_after_in_place_mutation();
+                        PrepareStatus::Mutated
+                    }
+                }
+            }
+        }
+    }
+
     /// Build the component/module-initializer [`EntryPlan`] for `module`.
     fn plan_entry(
         &self,
@@ -527,10 +584,33 @@ pub trait AnalysisPlatform: std::fmt::Debug + Send + Sync {
         crate::lifecycle::plan_module_init_entries(module, links)
     }
 
+    /// Build the component/module-initializer [`EntryPlan`] for `module`,
+    /// reusing or populating cached structural indexes inside `ctx`.
+    fn plan_entry_with_ctx(
+        &self,
+        module: &Module,
+        ctx: &mut PrepareCtx,
+        manifest_json: Option<&str>,
+    ) -> EntryPlan {
+        let links = ctx.ensure_links(module);
+        self.plan_entry(module, links, manifest_json)
+    }
+
     /// Build the pre-indexed [`ReactiveModelIndex`] for `module`.
     fn build_reactive_model(&self, module: &Module, links: &ModuleLinkTable) -> ReactiveModelIndex {
         let lex_env = crate::dataflow::StaticLexEnvIndex::build(module, links);
         ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(module, links, &lex_env)
+    }
+
+    /// Build the pre-indexed [`ReactiveModelIndex`] for `module`, reusing or
+    /// populating cached structural indexes inside `ctx`.
+    fn build_reactive_model_with_ctx(
+        &self,
+        module: &Module,
+        ctx: &mut PrepareCtx,
+    ) -> ReactiveModelIndex {
+        let links = ctx.ensure_links(module);
+        self.build_reactive_model(module, links)
     }
 
     /// Return the Rung-2 PTA [`ChannelCanaryPolicy`] for this platform.

@@ -4,10 +4,12 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use erek_analysis::bridge::{AnalysisPlatform, PrepareCtx};
 use erek_analysis::callgraph::{CallEdgeKind, CallGraph, CallTargets};
 use erek_analysis::control::Dominators;
 use erek_analysis::dataflow::alias::Rung1AliasOracle;
 use erek_analysis::dataflow::pta::{self, DEFAULT_STEP_BUDGET, PtaConfig};
+use erek_analysis::module_link::SpecifierPolicyChain;
 use erek_ir::{CallKind, FuncId, Module};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -272,44 +274,49 @@ fn report_arc(
     let ir = lift_module_parts(kind, abc, &name, &provenance, false, true, exec, observer)?;
 
     let t_an = observer.wants_timings().then(Instant::now);
-    let (links, reactive, canary_policy) = if kind.is_hbc() {
-        let links = erek_analysis::module_link::ModuleLinkTable::build_with_policy(
-            &ir,
-            None,
+    let (mut ctx, reactive, canary_policy) = if kind.is_hbc() {
+        let model = erek_model_rn::RnAnalysisModel::new();
+        let mut ctx = PrepareCtx::new(SpecifierPolicyChain::single(
             erek_model_rn::RN_SPECIFIER_POLICY,
-        );
-        let reactive = Arc::new(erek_model_rn::build_rn_reactive_index(&ir, &links));
-        (links, reactive, erek_model_rn::RnChannels::CANARY_POLICY)
+        ));
+        let reactive = Arc::new(model.build_reactive_model_with_ctx(&ir, &mut ctx));
+        (ctx, reactive, erek_model_rn::RnChannels::CANARY_POLICY)
     } else {
-        let links = erek_analysis::module_link::ModuleLinkTable::build_with_policy(
-            &ir,
-            None,
+        let model = erek_model_ohos::OhosAnalysisModel::new();
+        let mut ctx = PrepareCtx::new(SpecifierPolicyChain::single(
             erek_model_ohos::OHOS_SPECIFIER_POLICY,
-        );
-        let reactive = Arc::new(erek_model_ohos::build_ohos_reactive_index(&ir, &links));
-        (
-            links,
-            reactive,
-            erek_model_ohos::OhosChannels::CANARY_POLICY,
-        )
+        ));
+        let reactive = Arc::new(model.build_reactive_model_with_ctx(&ir, &mut ctx));
+        (ctx, reactive, erek_model_ohos::OhosChannels::CANARY_POLICY)
     };
-    let base = CallGraph::build_with_reactive(&ir, &links, &reactive);
     let (graph, pta_report) = match opts.alias_rung {
-        0 => (base, None),
+        0 => {
+            let links = ctx.ensure_links(&ir);
+            let base = CallGraph::build_with_reactive(&ir, links, &reactive);
+            drop(ctx);
+            (base, None)
+        }
         1 => {
-            let oracle = Rung1AliasOracle::with_links(&ir, &base, &links, None);
-            (CallGraph::refine_with_points_to(&ir, &base, &oracle), None)
+            let links = ctx.ensure_links(&ir);
+            let base = CallGraph::build_with_reactive(&ir, links, &reactive);
+            let oracle = Rung1AliasOracle::with_links(&ir, &base, links, None);
+            let cg = CallGraph::refine_with_points_to(&ir, &base, &oracle);
+            drop(ctx);
+            (cg, None)
         }
         2 => {
+            let facts = ctx.freeze(&ir, Some(Arc::clone(&reactive)));
+            let base = CallGraph::build_with_reactive(&ir, facts.links(), &reactive);
             let cfg = PtaConfig {
                 step_budget: opts.pta_budget.unwrap_or(DEFAULT_STEP_BUDGET),
                 reactive_model: Some(Arc::clone(&reactive)),
+                facts: Some(Arc::clone(&facts)),
                 canary_policy,
                 ..PtaConfig::default()
             };
             let stage = pta::analyze_adaptive_with_links(
                 &ir,
-                &links,
+                facts.links(),
                 &base,
                 &cfg,
                 opts.pta_budget.is_none(),
@@ -321,6 +328,8 @@ fn report_arc(
                 pta::AdaptivePtaStage::Rung2 { outcome, .. } => outcome.into_parts().graph,
                 pta::AdaptivePtaStage::Rung1Fallback { graph, .. } => *graph,
             };
+            drop(cfg);
+            drop(facts);
             let rep = PtaReport {
                 alias_rung_used,
                 activations: stats.activations,

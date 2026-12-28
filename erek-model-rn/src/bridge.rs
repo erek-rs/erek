@@ -18,19 +18,21 @@
 //! - Guest-to-host [`BridgeEventEmitSite`]s from `DeviceEventEmitter` /
 //!   `RCTDeviceEventEmitter` / `NativeEventEmitter` `.emit(event, payload)` calls.
 //!
-//! [`RnAnalysisModel`] packages [`RN_SPECIFIER_POLICY`], automatic
-//! [`recover_metro_modules`] detection (`needs_prepare_module`),
-//! [`plan_rn_entry_model`], [`RnChannels::CANARY_POLICY`], and ranged
+//! [`RnAnalysisModel`] packages [`RN_SPECIFIER_POLICY`], copy-on-first-write
+//! [`recover_metro_modules`] detection (`needs_prepare_module`,
+//! `prepare_module_cow`), [`PrepareCtx`]-cached [`plan_rn_entry_model`] and
+//! [`ReactiveModelIndex`] construction, [`RnChannels::CANARY_POLICY`], and ranged
 //! [`BridgeSurface`] extraction into [`AnalysisPlatform`] so
 //! [`erek_analysis::bridge::link_bridge_modules`] links guest bundles against any
 //! host [`AnalysisPlatform`] without cross-model crate dependencies.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use erek_analysis::bridge::{
     AnalysisPlatform, BridgeEventEmitSite, BridgeEventListenerSite, BridgeEventPayload,
-    BridgeModuleImportSite, BridgeSurface,
+    BridgeModuleImportSite, BridgeSurface, PrepareCtx, PrepareStatus,
 };
 use erek_analysis::callgraph::{ChannelCanaryPolicy, ChannelDomain, ReactiveModelIndex};
 use erek_analysis::dataflow::{StaticLexEnvIndex, const_string_sym};
@@ -44,10 +46,10 @@ use erek_ir::module::{Module, ModuleRecordKind};
 use erek_ir::op::{CallKind, LexEnvKind, Op};
 use erek_ir::query::peel_movs;
 
-use crate::lifecycle::{RnSymbols, plan_rn_entry_model, resolve_rn_callee_name};
+use crate::lifecycle::{RnSymbols, plan_rn_entry_model, resolve_rn_callee_name_indexed};
 use crate::metro::{
-    classify_interop_callee_in_class, const_string_from_val, const_string_sym_str,
-    peel_closure_func, recover_metro_modules, sym_str,
+    InteropCalleeIndex, const_string_from_val, const_string_sym_str, has_unrecovered_metro_work,
+    peel_closure_func, recover_metro_modules, recover_metro_modules_cow, sym_str,
 };
 use crate::reactive::{
     RnChannelDomains, RnChannels, build_rn_reactive_index_with_lex_env_and_channels,
@@ -111,15 +113,26 @@ impl AnalysisPlatform for RnAnalysisModel {
     }
 
     fn needs_prepare_module(&self, module: &Module) -> bool {
-        !module
-            .module_records
-            .iter()
-            .any(|r| matches!(r.kind, ModuleRecordKind::Metro { .. }))
-            && (module.sym.get("__d").is_some() || module.sym.get("__r").is_some())
+        has_unrecovered_metro_work(module)
     }
 
     fn prepare_module(&self, module: &mut Module) {
-        let _ = recover_metro_modules(module);
+        if has_unrecovered_metro_work(module) {
+            let _ = recover_metro_modules(module);
+        }
+    }
+
+    fn prepare_module_cow(
+        &self,
+        module: &mut Cow<'_, Module>,
+        ctx: &mut PrepareCtx,
+    ) -> PrepareStatus {
+        if recover_metro_modules_cow(module) {
+            ctx.invalidate_after_in_place_mutation();
+            PrepareStatus::Mutated
+        } else {
+            PrepareStatus::Unchanged
+        }
     }
 
     fn plan_entry(
@@ -131,9 +144,28 @@ impl AnalysisPlatform for RnAnalysisModel {
         plan_rn_entry_model(module, links, manifest_json)
     }
 
+    fn plan_entry_with_ctx(
+        &self,
+        module: &Module,
+        ctx: &mut PrepareCtx,
+        manifest_json: Option<&str>,
+    ) -> EntryPlan {
+        let links = ctx.ensure_links(module);
+        plan_rn_entry_model(module, links, manifest_json)
+    }
+
     fn build_reactive_model(&self, module: &Module, links: &ModuleLinkTable) -> ReactiveModelIndex {
         let lex_env = StaticLexEnvIndex::build(module, links);
         build_rn_reactive_index_with_lex_env_and_channels(module, links, &lex_env, self.channels)
+    }
+
+    fn build_reactive_model_with_ctx(
+        &self,
+        module: &Module,
+        ctx: &mut PrepareCtx,
+    ) -> ReactiveModelIndex {
+        let (links, lex_env) = ctx.ensure_links_and_lex_env(module);
+        build_rn_reactive_index_with_lex_env_and_channels(module, links, lex_env, self.channels)
     }
 
     fn canary_policy(&self) -> ChannelCanaryPolicy {
@@ -195,12 +227,14 @@ pub fn extract_rn_bridge_surface_in_range_with_domain(
     }
 
     let lex_env = StaticLexEnvIndex::build(module, links);
+    let mut interop_idx = InteropCalleeIndex::new(module);
     let metro_entries = collect_metro_entry_funcs(module);
-    let cjs_exports = collect_cjs_carrier_exports(module, links, &metro_entries);
+    let cjs_exports = collect_cjs_carrier_exports(module, links, &mut interop_idx, &metro_entries);
     let carriers = propagate_rn_carriers(
         module,
         links,
         &lex_env,
+        &mut interop_idx,
         &metro_entries,
         &cjs_exports,
         range.clone(),
@@ -227,6 +261,7 @@ pub fn extract_rn_bridge_surface_in_range_with_domain(
                             && is_native_modules_object(
                                 module,
                                 links,
+                                &mut interop_idx,
                                 fid,
                                 *object,
                                 &carriers.val_tags,
@@ -241,8 +276,14 @@ pub fn extract_rn_bridge_surface_in_range_with_domain(
                         }
                     }
                     Op::LoadPropDyn { object, key } if inst.result.is_some() => {
-                        if is_native_modules_object(module, links, fid, *object, &carriers.val_tags)
-                        {
+                        if is_native_modules_object(
+                            module,
+                            links,
+                            &mut interop_idx,
+                            fid,
+                            *object,
+                            &carriers.val_tags,
+                        ) {
                             if let Some(prop) = const_string_from_val(module, *key) {
                                 if is_valid_native_module_prop(&prop) {
                                     surface.module_imports.push(BridgeModuleImportSite {
@@ -260,8 +301,14 @@ pub fn extract_rn_bridge_surface_in_range_with_domain(
                         }
                     }
                     Op::LoadPropIdx { object, .. } if inst.result.is_some() => {
-                        if is_native_modules_object(module, links, fid, *object, &carriers.val_tags)
-                        {
+                        if is_native_modules_object(
+                            module,
+                            links,
+                            &mut interop_idx,
+                            fid,
+                            *object,
+                            &carriers.val_tags,
+                        ) {
                             surface.dynamic_module_imports.push(iid);
                         }
                     }
@@ -271,7 +318,13 @@ pub fn extract_rn_bridge_surface_in_range_with_domain(
                         kind: CallKind::Direct | CallKind::Dynamic,
                         ..
                     } => {
-                        let cname = resolve_rn_callee_name(module, links, fid, *callee);
+                        let cname = resolve_rn_callee_name_indexed(
+                            module,
+                            links,
+                            &mut interop_idx,
+                            fid,
+                            *callee,
+                        );
                         if is_turbo_lookup_call(
                             module,
                             *callee,
@@ -365,6 +418,7 @@ fn collect_metro_entry_funcs(module: &Module) -> BTreeSet<FuncId> {
 fn collect_cjs_carrier_exports(
     module: &Module,
     links: &ModuleLinkTable,
+    interop_idx: &mut InteropCalleeIndex<'_>,
     metro_entries: &BTreeSet<FuncId>,
 ) -> BTreeMap<FuncId, CjsCarrierExports> {
     let mut out: BTreeMap<FuncId, CjsCarrierExports> = BTreeMap::new();
@@ -420,6 +474,7 @@ fn collect_cjs_carrier_exports(
                     seed_inst_carrier_tags(
                         module,
                         links,
+                        interop_idx,
                         efid,
                         f_cid,
                         fd,
@@ -503,7 +558,14 @@ fn collect_cjs_carrier_exports(
                     } => {
                         let po = peel_movs(module, *object);
                         let prop = sym_str(module, *name);
-                        let vtags = value_carrier_tags(module, links, efid, *value, &local_tags);
+                        let vtags = value_carrier_tags(
+                            module,
+                            links,
+                            interop_idx,
+                            efid,
+                            *value,
+                            &local_tags,
+                        );
                         if vtags.is_empty() {
                             continue;
                         }
@@ -530,7 +592,14 @@ fn collect_cjs_carrier_exports(
                             continue;
                         };
                         let po = peel_movs(module, *object);
-                        let vtags = value_carrier_tags(module, links, efid, *value, &local_tags);
+                        let vtags = value_carrier_tags(
+                            module,
+                            links,
+                            interop_idx,
+                            efid,
+                            *value,
+                            &local_tags,
+                        );
                         if vtags.is_empty() {
                             continue;
                         }
@@ -550,7 +619,8 @@ fn collect_cjs_carrier_exports(
                         }
                     }
                     Op::Return { value: Some(rv) } => {
-                        let vtags = value_carrier_tags(module, links, efid, *rv, &local_tags);
+                        let vtags =
+                            value_carrier_tags(module, links, interop_idx, efid, *rv, &local_tags);
                         insert_all(&mut exp.direct_tags, &vtags);
                     }
                     _ => {}
@@ -567,11 +637,12 @@ fn collect_cjs_carrier_exports(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "single-instruction carrier seeder inspects module, links, caller frame, and local tag map together"
+    reason = "single-instruction carrier seeder inspects module, links, interop index, caller frame, and local tag map together"
 )]
 fn seed_inst_carrier_tags(
     module: &Module,
     links: &ModuleLinkTable,
+    interop_idx: &mut InteropCalleeIndex<'_>,
     fid: FuncId,
     f_cid: ClassId,
     fd: &FunctionData,
@@ -601,7 +672,8 @@ fn seed_inst_carrier_tags(
         Op::LoadProp { object, name } => {
             let prop = sym_str(module, *name);
             seed_prop_load_tags(module, fd, is_metro_factory, *object, prop, res, tags);
-            if let Some(cname) = resolve_rn_callee_name(module, links, fid, res)
+            if let Some(cname) =
+                resolve_rn_callee_name_indexed(module, links, interop_idx, fid, res)
                 && let Some(tag) = tag_for_resolved_name(&cname)
             {
                 tags.entry(res).or_default().insert(tag);
@@ -611,14 +683,16 @@ fn seed_inst_carrier_tags(
             if let Some(prop) = const_string_sym_str(module, *key) {
                 seed_prop_load_tags(module, fd, is_metro_factory, *object, prop, res, tags);
             }
-            if let Some(cname) = resolve_rn_callee_name(module, links, fid, res)
+            if let Some(cname) =
+                resolve_rn_callee_name_indexed(module, links, interop_idx, fid, res)
                 && let Some(tag) = tag_for_resolved_name(&cname)
             {
                 tags.entry(res).or_default().insert(tag);
             }
         }
         Op::RequireModule { .. } | Op::LoadModuleVar { .. } | Op::GetModuleNamespace { .. } => {
-            if let Some(cname) = resolve_rn_callee_name(module, links, fid, res)
+            if let Some(cname) =
+                resolve_rn_callee_name_indexed(module, links, interop_idx, fid, res)
                 && let Some(tag) = tag_for_resolved_name(&cname)
             {
                 tags.entry(res).or_default().insert(tag);
@@ -640,12 +714,14 @@ fn seed_inst_carrier_tags(
             kind: CallKind::Direct | CallKind::Dynamic,
             ..
         } => {
-            if let Some(cname) = resolve_rn_callee_name(module, links, fid, res)
+            if let Some(cname) =
+                resolve_rn_callee_name_indexed(module, links, interop_idx, fid, res)
                 && let Some(tag) = tag_for_resolved_name(&cname)
             {
                 tags.entry(res).or_default().insert(tag);
             }
-            if args.len() == 1 && is_interop_callee(module, links, fid, f_cid, *callee) {
+            if args.len() == 1 && is_interop_callee(module, links, interop_idx, fid, f_cid, *callee)
+            {
                 let pa0 = peel_movs(module, args[0]);
                 if let Some(ts) = tags.get(&args[0]).or_else(|| tags.get(&pa0)).cloned() {
                     insert_all(tags.entry(res).or_default(), &ts);
@@ -662,9 +738,10 @@ fn seed_inst_carrier_tags(
                 .get(callee)
                 .or_else(|| tags.get(&pc))
                 .is_some_and(|s| s.contains(&RnCarrierTag::NativeEventEmitter))
-                || resolve_rn_callee_name(module, links, fid, *callee).is_some_and(|c| {
-                    c == "NativeEventEmitter" || c.ends_with(".NativeEventEmitter")
-                });
+                || resolve_rn_callee_name_indexed(module, links, interop_idx, fid, *callee)
+                    .is_some_and(|c| {
+                        c == "NativeEventEmitter" || c.ends_with(".NativeEventEmitter")
+                    });
             if is_nee {
                 tags.entry(res)
                     .or_default()
@@ -704,6 +781,7 @@ fn seed_prop_load_tags(
 fn value_carrier_tags(
     module: &Module,
     links: &ModuleLinkTable,
+    interop_idx: &mut InteropCalleeIndex<'_>,
     fid: FuncId,
     val: ValueId,
     local_tags: &BTreeMap<ValueId, BTreeSet<RnCarrierTag>>,
@@ -716,7 +794,7 @@ fn value_carrier_tags(
     if let Some(ts) = local_tags.get(&pv) {
         insert_all(&mut out, ts);
     }
-    if let Some(cname) = resolve_rn_callee_name(module, links, fid, val)
+    if let Some(cname) = resolve_rn_callee_name_indexed(module, links, interop_idx, fid, val)
         && let Some(tag) = tag_for_resolved_name(&cname)
     {
         out.insert(tag);
@@ -728,6 +806,7 @@ fn propagate_rn_carriers(
     module: &Module,
     links: &ModuleLinkTable,
     lex_env: &StaticLexEnvIndex,
+    interop_idx: &mut InteropCalleeIndex<'_>,
     metro_entries: &BTreeSet<FuncId>,
     cjs_exports: &BTreeMap<FuncId, CjsCarrierExports>,
     range: Range<usize>,
@@ -760,6 +839,7 @@ fn propagate_rn_carriers(
                     seed_inst_carrier_tags(
                         module,
                         links,
+                        interop_idx,
                         fid,
                         f_cid,
                         fd,
@@ -799,7 +879,10 @@ fn propagate_rn_carriers(
                         args,
                         kind: CallKind::Direct | CallKind::Dynamic,
                         ..
-                    } => args.len() == 1 && is_interop_callee(module, links, fid, f_cid, *callee),
+                    } => {
+                        args.len() == 1
+                            && is_interop_callee(module, links, interop_idx, fid, f_cid, *callee)
+                    }
                     Op::StoreProp { object, .. } | Op::StoreOwnPropName { object, .. } => {
                         is_this_param(module, fd, peel_movs(module, *object))
                     }
@@ -1107,6 +1190,7 @@ fn propagate_prop_load(
 fn is_native_modules_object(
     module: &Module,
     links: &ModuleLinkTable,
+    interop_idx: &mut InteropCalleeIndex<'_>,
     caller: FuncId,
     object: ValueId,
     val_tags: &BTreeMap<ValueId, BTreeSet<RnCarrierTag>>,
@@ -1119,7 +1203,7 @@ fn is_native_modules_object(
     {
         return true;
     }
-    resolve_rn_callee_name(module, links, caller, root).is_some_and(|c| {
+    resolve_rn_callee_name_indexed(module, links, interop_idx, caller, root).is_some_and(|c| {
         matches!(
             c.as_str(),
             "NativeModules"
@@ -1133,11 +1217,15 @@ fn is_native_modules_object(
 fn is_interop_callee(
     module: &Module,
     links: &ModuleLinkTable,
+    interop_idx: &mut InteropCalleeIndex<'_>,
     caller: FuncId,
     owner_cid: ClassId,
     callee: ValueId,
 ) -> bool {
-    if classify_interop_callee_in_class(module, Some(owner_cid), callee).is_some() {
+    if interop_idx
+        .classify_callee(Some(owner_cid), callee)
+        .is_some()
+    {
         return true;
     }
     if let Some(target_fid) = peel_closure_func(module, callee)
@@ -1146,7 +1234,7 @@ fn is_interop_callee(
     {
         return true;
     }
-    resolve_rn_callee_name(module, links, caller, callee)
+    resolve_rn_callee_name_indexed(module, links, interop_idx, caller, callee)
         .is_some_and(|c| is_interop_wrapper_name(&c))
 }
 
@@ -1421,4 +1509,610 @@ fn extend_funcs(dst: &mut Vec<FuncId>, src: &[FuncId]) -> bool {
         dst.sort_unstable();
     }
     added
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::sync::Arc;
+
+    use erek_analysis::bridge::{AnalysisPlatform, ModuleShape, PrepareCtx, PrepareStatus};
+    use erek_ir::consts::Const;
+    use erek_ir::frame::FrameAbi;
+    use erek_ir::function::{Block, FunctionData, Inst, Value, ValueDef};
+    use erek_ir::id::{BlockId, ClassId, FuncId, InstId, ValueId};
+    use erek_ir::module::{ClassData, ClassRole, FuncRole, FunctionKind, Module};
+    use erek_ir::op::{CallKind, EnvBase, Op};
+    use erek_ir::ty::Ty;
+    use erek_ir::verify_module;
+
+    use super::RnAnalysisModel;
+    use crate::metro::recover_metro_modules;
+
+    fn mk_global_module() -> Module {
+        let mut m = Module::new();
+        let desc = m.sym.intern("L_GLOBAL;");
+        let name = m.sym.intern("_GLOBAL");
+        let mut cls = ClassData::new(desc, name);
+        cls.role = ClassRole::Global;
+        m.classes.push(cls);
+        m
+    }
+
+    fn add_hermes_func(
+        m: &mut Module,
+        name: &str,
+        role: FuncRole,
+        formal_count: usize,
+    ) -> (FuncId, BlockId, Vec<ValueId>) {
+        let sym = m.sym.intern(name);
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::new(ClassId::new(0), sym, FunctionKind::Function);
+        fd.role = role;
+        fd.frame_abi = FrameAbi::HERMES_DEFAULT;
+        let total = 1 + formal_count;
+        let mut params = Vec::with_capacity(total);
+        for idx in 0..total {
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(idx as u16),
+                ty: Ty::Any,
+            });
+            params.push(vid);
+        }
+        fd.params.clone_from(&params);
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[0].methods.push(fid);
+        (fid, bid, params)
+    }
+
+    fn emit_res(m: &mut Module, block: BlockId, op: Op) -> ValueId {
+        let iid = InstId::new(m.insts.len() as u32);
+        let vid = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Inst(iid),
+            ty: Ty::Any,
+        });
+        m.insts.push(Inst {
+            op,
+            result: Some(vid),
+            block,
+            loc: None,
+        });
+        m.blocks[block.index()].insts.push(iid);
+        vid
+    }
+
+    fn emit_no_res(m: &mut Module, block: BlockId, op: Op) {
+        let iid = InstId::new(m.insts.len() as u32);
+        m.insts.push(Inst {
+            op,
+            result: None,
+            block,
+            loc: None,
+        });
+        m.blocks[block.index()].insts.push(iid);
+    }
+
+    fn build_plain_js_with_d_and_r_symbols() -> Module {
+        let mut m = mk_global_module();
+        let (_f_main, b_main, _) = add_hermes_func(&mut m, "global", FuncRole::ModuleInit, 0);
+        let (f_helper, b_helper, p_helper) = add_hermes_func(&mut m, "__d", FuncRole::Normal, 1);
+
+        // Helper named `__d` calling global `__r(non_const_param)` — neither a Metro
+        // `__d(factory, const_u32)` registration nor a rewritable `__r(const_u32)`.
+        let r_sym = m.sym.intern("__r");
+        let r_fn = emit_res(
+            &mut m,
+            b_helper,
+            Op::TryGetGlobal {
+                name: r_sym,
+                default: None,
+            },
+        );
+        let r_ret = emit_res(
+            &mut m,
+            b_helper,
+            Op::Call {
+                callee: r_fn,
+                this: None,
+                args: vec![p_helper[1]],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_no_res(&mut m, b_helper, Op::Return { value: Some(r_ret) });
+
+        let d_sym = m.sym.intern("__d");
+        let d_fn = emit_res(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: d_sym,
+                default: None,
+            },
+        );
+        let str_sym = m.sym.intern("not_a_factory");
+        let str_cid = m.consts.intern(Const::String(str_sym));
+        let str_val = emit_res(&mut m, b_main, Op::LoadConst(str_cid));
+        let zero_cid = m.consts.intern(Const::Int32(0));
+        let zero_val = emit_res(&mut m, b_main, Op::LoadConst(zero_cid));
+        let _ = emit_res(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: d_fn,
+                this: None,
+                args: vec![str_val, zero_val],
+                kind: CallKind::Direct,
+            },
+        );
+
+        let helper_cls = emit_res(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: f_helper,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+        );
+        let bad_id_sym = m.sym.intern("non_numeric_id");
+        let bad_id_cid = m.consts.intern(Const::String(bad_id_sym));
+        let bad_id_val = emit_res(&mut m, b_main, Op::LoadConst(bad_id_cid));
+        let _ = emit_res(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: d_fn,
+                this: None,
+                args: vec![helper_cls, bad_id_val],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_no_res(&mut m, b_main, Op::Return { value: None });
+
+        assert!(verify_module(&m).is_ok());
+        assert!(m.sym.get("__d").is_some());
+        assert!(m.sym.get("__r").is_some());
+        m
+    }
+
+    fn build_raw_two_module_metro() -> Module {
+        let mut m = mk_global_module();
+        let (_f_main, b_main, _) = add_hermes_func(&mut m, "global", FuncRole::ModuleInit, 0);
+        let (f_mod0, b_mod0, p_mod0) = add_hermes_func(&mut m, "m0", FuncRole::Normal, 7);
+        let (f_mod1, b_mod1, _) = add_hermes_func(&mut m, "m1", FuncRole::Normal, 7);
+
+        let idx0_cid = m.consts.intern(Const::Int32(0));
+        let idx0 = emit_res(&mut m, b_mod0, Op::LoadConst(idx0_cid));
+        let dep0 = emit_res(
+            &mut m,
+            b_mod0,
+            Op::LoadPropIdx {
+                object: p_mod0[7],
+                index: idx0,
+            },
+        );
+        let _ = emit_res(
+            &mut m,
+            b_mod0,
+            Op::Call {
+                callee: p_mod0[2],
+                this: None,
+                args: vec![dep0],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_no_res(&mut m, b_mod0, Op::Return { value: None });
+        emit_no_res(&mut m, b_mod1, Op::Return { value: None });
+
+        let d_sym = m.sym.intern("__d");
+        let d_fn = emit_res(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: d_sym,
+                default: None,
+            },
+        );
+        let c0 = emit_res(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: f_mod0,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 7,
+            },
+        );
+        let id0_cid = m.consts.intern(Const::Int32(0));
+        let id0 = emit_res(&mut m, b_main, Op::LoadConst(id0_cid));
+        let id1_cid = m.consts.intern(Const::Int32(1));
+        let dm0_shape = m.consts.push_array(vec![id1_cid]);
+        let dm0 = emit_res(
+            &mut m,
+            b_main,
+            Op::AllocArray {
+                shape: Some(dm0_shape),
+            },
+        );
+        let _ = emit_res(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: d_fn,
+                this: None,
+                args: vec![c0, id0, dm0],
+                kind: CallKind::Direct,
+            },
+        );
+
+        let c1 = emit_res(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: f_mod1,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 7,
+            },
+        );
+        let id1 = emit_res(&mut m, b_main, Op::LoadConst(id1_cid));
+        let dm1_shape = m.consts.push_array(Vec::new());
+        let dm1 = emit_res(
+            &mut m,
+            b_main,
+            Op::AllocArray {
+                shape: Some(dm1_shape),
+            },
+        );
+        let _ = emit_res(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: d_fn,
+                this: None,
+                args: vec![c1, id1, dm1],
+                kind: CallKind::Direct,
+            },
+        );
+
+        let r_sym = m.sym.intern("__r");
+        let r_fn = emit_res(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: r_sym,
+                default: None,
+            },
+        );
+        let entry0 = emit_res(&mut m, b_main, Op::LoadConst(id0_cid));
+        let _ = emit_res(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: r_fn,
+                this: None,
+                args: vec![entry0],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_no_res(&mut m, b_main, Op::Return { value: None });
+
+        assert!(verify_module(&m).is_ok());
+        m
+    }
+
+    #[test]
+    fn analysis_model_prepare_cow_preserves_borrowed_on_plain_and_recovered_modules() {
+        let model = RnAnalysisModel::new();
+        let plain = build_plain_js_with_d_and_r_symbols();
+        assert!(!model.needs_prepare_module(&plain));
+
+        let mut ctx = PrepareCtx::new(model.specifier_policy_chain());
+        let (_, lex_before) = ctx.ensure_links_and_lex_env(&plain);
+        let lex_before = Arc::clone(lex_before);
+
+        let mut cow = Cow::Borrowed(&plain);
+        assert_eq!(
+            model.prepare_module_cow(&mut cow, &mut ctx),
+            PrepareStatus::Unchanged
+        );
+        assert!(matches!(cow, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(&*cow, &plain));
+        assert_eq!(ctx.shape(), Some(ModuleShape::of(&plain)));
+
+        let plan_ctx = model.plan_entry_with_ctx(&cow, &mut ctx, None);
+        let reactive_ctx = model.build_reactive_model_with_ctx(&cow, &mut ctx);
+        let (_, lex_after) = ctx.ensure_links_and_lex_env(&cow);
+        assert!(Arc::ptr_eq(&lex_before, lex_after));
+
+        let links_direct = ctx.ensure_links(&cow).clone();
+        assert_eq!(
+            plan_ctx.init_funcs(),
+            model.plan_entry(&cow, &links_direct, None).init_funcs()
+        );
+        assert_eq!(
+            reactive_ctx.lifecycle_entry_funcs,
+            model
+                .build_reactive_model(&cow, &links_direct)
+                .lifecycle_entry_funcs
+        );
+
+        let mut recovered = build_raw_two_module_metro();
+        let stats = recover_metro_modules(&mut recovered);
+        assert_eq!(stats.modules_recovered, 2);
+        assert!(recovered.sym.get("__d").is_some());
+        assert!(recovered.sym.get("__r").is_some());
+        assert!(!model.needs_prepare_module(&recovered));
+
+        let mut rec_ctx = PrepareCtx::new(model.specifier_policy_chain());
+        let mut rec_cow = Cow::Borrowed(&recovered);
+        assert_eq!(
+            model.prepare_module_cow(&mut rec_cow, &mut rec_ctx),
+            PrepareStatus::Unchanged
+        );
+        assert!(matches!(rec_cow, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(&*rec_cow, &recovered));
+    }
+
+    #[test]
+    fn analysis_model_prepare_cow_promotes_and_invalidates_ctx_on_raw_metro() {
+        let model = RnAnalysisModel::new();
+        let raw = build_raw_two_module_metro();
+        assert!(model.needs_prepare_module(&raw));
+
+        let mut ctx = PrepareCtx::new(model.specifier_policy_chain());
+        let _ = ctx.ensure_links_and_lex_env(&raw);
+        assert_eq!(ctx.shape(), Some(ModuleShape::of(&raw)));
+
+        let mut cow = Cow::Borrowed(&raw);
+        assert_eq!(
+            model.prepare_module_cow(&mut cow, &mut ctx),
+            PrepareStatus::Mutated
+        );
+        assert!(matches!(cow, Cow::Owned(_)));
+        assert_eq!(ctx.shape(), None);
+        assert!(raw.module_records.is_empty());
+        assert_eq!(cow.module_records.len(), 2);
+        assert!(!model.needs_prepare_module(&cow));
+
+        let plan = model.plan_entry_with_ctx(&cow, &mut ctx, None);
+        let _reactive = model.build_reactive_model_with_ctx(&cow, &mut ctx);
+        assert_eq!(ctx.shape(), Some(ModuleShape::of(&cow)));
+        assert_eq!(plan.init_funcs(), &[FuncId::new(0)]);
+    }
+
+    #[test]
+    fn analysis_model_prepare_cow_folds_interop_require_without_d_or_r_symbols() {
+        let mut m = mk_global_module();
+        let (_f_main, b_main, _) = add_hermes_func(&mut m, "entry", FuncRole::ModuleInit, 0);
+
+        let spec_sym = m.sym.intern("./dep");
+        let spec_cid = m.consts.intern(Const::String(spec_sym));
+        let spec_val = emit_res(&mut m, b_main, Op::LoadConst(spec_cid));
+        let req_val = emit_res(
+            &mut m,
+            b_main,
+            Op::RequireModule {
+                specifier: spec_val,
+            },
+        );
+        let interop_sym = m.sym.intern("_interopRequireDefault");
+        let interop_fn = emit_res(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: interop_sym,
+                default: None,
+            },
+        );
+        let fold_iid = InstId::new(m.insts.len() as u32);
+        let wrapped = emit_res(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: interop_fn,
+                this: None,
+                args: vec![req_val],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_no_res(
+            &mut m,
+            b_main,
+            Op::Return {
+                value: Some(wrapped),
+            },
+        );
+
+        assert!(verify_module(&m).is_ok());
+        assert!(m.sym.get("__d").is_none());
+        assert!(m.sym.get("__r").is_none());
+
+        let model = RnAnalysisModel::new();
+        assert!(model.needs_prepare_module(&m));
+
+        let mut direct = m.clone();
+        let stats = recover_metro_modules(&mut direct);
+        assert_eq!(stats.interop_requires_folded, 1);
+
+        let mut ctx = PrepareCtx::new(model.specifier_policy_chain());
+        let _ = ctx.ensure_links(&m);
+        assert_eq!(ctx.shape(), Some(ModuleShape::of(&m)));
+
+        let mut cow = Cow::Borrowed(&m);
+        assert_eq!(
+            model.prepare_module_cow(&mut cow, &mut ctx),
+            PrepareStatus::Mutated
+        );
+        assert!(matches!(cow, Cow::Owned(_)));
+        assert_eq!(ctx.shape(), None);
+        assert_eq!(
+            cow.inst(fold_iid).map(|i| &i.op),
+            Some(&Op::Mov { src: req_val })
+        );
+        assert_eq!(cow.inst(fold_iid), direct.inst(fold_iid));
+        assert!(!model.needs_prepare_module(&cow));
+
+        let mut ctx2 = PrepareCtx::new(model.specifier_policy_chain());
+        let mut cow2 = Cow::Borrowed(&*cow);
+        assert_eq!(
+            model.prepare_module_cow(&mut cow2, &mut ctx2),
+            PrepareStatus::Unchanged
+        );
+        assert!(matches!(cow2, Cow::Borrowed(_)));
+        assert!(std::ptr::eq(&*cow2, &*cow));
+    }
+
+    #[test]
+    fn analysis_model_prepare_cow_matches_recover_metro_modules_across_64_chained_factories() {
+        const F: usize = 64;
+        let mut m = mk_global_module();
+        let (_f_main, b_main, _) = add_hermes_func(&mut m, "global", FuncRole::ModuleInit, 0);
+
+        let mut factories = Vec::with_capacity(F);
+        for k in 0..F {
+            factories.push(add_hermes_func(
+                &mut m,
+                &format!("f_{k}"),
+                FuncRole::Normal,
+                7,
+            ));
+        }
+
+        for (k, &(_, bid, ref params)) in factories.iter().enumerate() {
+            if matches!(k, 0 | 32) {
+                emit_no_res(&mut m, bid, Op::Return { value: None });
+                continue;
+            }
+            let helper_id = if k > 32 { 32u32 } else { 0u32 };
+            let hc = m.consts.intern(Const::Int32(helper_id));
+            let hv = emit_res(&mut m, bid, Op::LoadConst(hc));
+            let helper_req = emit_res(&mut m, bid, Op::RequireModule { specifier: hv });
+
+            let zc = m.consts.intern(Const::Int32(0));
+            let zv = emit_res(&mut m, bid, Op::LoadConst(zc));
+            let dep0 = emit_res(
+                &mut m,
+                bid,
+                Op::LoadPropIdx {
+                    object: params[7],
+                    index: zv,
+                },
+            );
+            let _ = emit_res(
+                &mut m,
+                bid,
+                Op::Call {
+                    callee: helper_req,
+                    this: None,
+                    args: vec![dep0],
+                    kind: CallKind::Direct,
+                },
+            );
+
+            let nc = m.consts.intern(Const::Int32(((k + 1) % F) as u32));
+            let nv = emit_res(&mut m, bid, Op::LoadConst(nc));
+            let req_next = emit_res(&mut m, bid, Op::RequireModule { specifier: nv });
+            let wrapped = emit_res(
+                &mut m,
+                bid,
+                Op::Call {
+                    callee: helper_req,
+                    this: None,
+                    args: vec![req_next],
+                    kind: CallKind::Direct,
+                },
+            );
+            emit_no_res(
+                &mut m,
+                bid,
+                Op::Return {
+                    value: Some(wrapped),
+                },
+            );
+        }
+
+        let d_sym = m.sym.intern("__d");
+        let d_fn = emit_res(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: d_sym,
+                default: None,
+            },
+        );
+        for (k, &(fid, _, _)) in factories.iter().enumerate() {
+            let clos = emit_res(
+                &mut m,
+                b_main,
+                Op::DefineFunc {
+                    body: fid,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 7,
+                },
+            );
+            let id_c = m.consts.intern(Const::Int32(k as u32));
+            let id_v = emit_res(&mut m, b_main, Op::LoadConst(id_c));
+            let next_c = m.consts.intern(Const::Int32(((k + 1) % F) as u32));
+            let dm_shape = m.consts.push_array(if matches!(k, 0 | 32) {
+                Vec::new()
+            } else {
+                vec![next_c]
+            });
+            let dm_v = emit_res(
+                &mut m,
+                b_main,
+                Op::AllocArray {
+                    shape: Some(dm_shape),
+                },
+            );
+            let vname = match k {
+                0 => "@babel/runtime/helpers/interopRequireDefault.js".to_owned(),
+                32 => "src/helpers/late_importAll.js".to_owned(),
+                _ => format!("src/mod_{k}.js"),
+            };
+            let vs = m.sym.intern(&vname);
+            let vc = m.consts.intern(Const::String(vs));
+            let vv = emit_res(&mut m, b_main, Op::LoadConst(vc));
+            let _ = emit_res(
+                &mut m,
+                b_main,
+                Op::Call {
+                    callee: d_fn,
+                    this: None,
+                    args: vec![clos, id_v, dm_v, vv],
+                    kind: CallKind::Direct,
+                },
+            );
+        }
+        emit_no_res(&mut m, b_main, Op::Return { value: None });
+        assert!(verify_module(&m).is_ok());
+
+        let mut direct = m.clone();
+        let stats = recover_metro_modules(&mut direct);
+        assert_eq!(stats.modules_recovered, F);
+        assert_eq!(stats.factory_requires_rewritten, F - 2);
+        assert_eq!(stats.interop_requires_folded, F - 2);
+
+        let model = RnAnalysisModel::new();
+        let mut ctx = PrepareCtx::new(model.specifier_policy_chain());
+        let _ = ctx.ensure_links(&m);
+        let mut cow = Cow::Borrowed(&m);
+        assert_eq!(
+            model.prepare_module_cow(&mut cow, &mut ctx),
+            PrepareStatus::Mutated
+        );
+        assert!(matches!(cow, Cow::Owned(_)));
+        assert_eq!(ctx.shape(), None);
+        assert_eq!(cow.module_records, direct.module_records);
+        assert_eq!(cow.insts, direct.insts);
+        assert!(!model.needs_prepare_module(&cow));
+    }
 }

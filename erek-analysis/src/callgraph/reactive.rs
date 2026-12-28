@@ -652,6 +652,306 @@ impl ReactiveModelIndex {
         Self::from_es_accessors_with_links_and_lex_env(module, &links, &lex_env)
     }
 
+    /// Approximate heap memory retained by this reactive model index in bytes
+    /// (`0` when empty; 32/64-bit safe order-independent saturating estimate).
+    #[must_use]
+    pub fn approx_heap_bytes(&self) -> u64 {
+        let node_ovh = (2 * std::mem::size_of::<usize>()) as u128;
+        let btree_bytes = |len: usize, kv_size: usize| -> u128 {
+            (len as u128).saturating_mul((kv_size as u128).saturating_add(node_ovh))
+        };
+        let hash_bytes = |cap: usize, kv_size: usize| -> u128 {
+            (cap as u128).saturating_mul((kv_size + 1) as u128)
+        };
+        let vec_bytes = |cap: usize, elem_size: usize| -> u128 {
+            (cap as u128).saturating_mul(elem_size as u128)
+        };
+
+        let mut total = hash_bytes(
+            self.reactive_view_classes.capacity(),
+            std::mem::size_of::<InstId>(),
+        )
+        .saturating_add(hash_bytes(
+            self.sdk_lifecycle_classes.capacity(),
+            std::mem::size_of::<InstId>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.observed_classes.capacity(),
+            std::mem::size_of::<InstId>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.view_related_funcs.capacity(),
+            std::mem::size_of::<FuncId>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.escaped_view_classes.capacity(),
+            std::mem::size_of::<InstId>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.ctor_to_class_site.capacity(),
+            std::mem::size_of::<(FuncId, InstId)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.class_super_site.capacity(),
+            std::mem::size_of::<(InstId, InstId)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.bridges_by_class_prop.capacity(),
+            std::mem::size_of::<((InstId, Sym), ReactiveAccessorBridge)>(),
+        ))
+        .saturating_add(btree_bytes(
+            self.bridges_by_class.len(),
+            std::mem::size_of::<(InstId, Vec<ReactiveAccessorBridge>)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.own_non_bridge_inst_members.capacity(),
+            std::mem::size_of::<(InstId, Sym)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.opaque_inst_member_classes.capacity(),
+            std::mem::size_of::<InstId>(),
+        ))
+        .saturating_add(vec_bytes(
+            self.class_accessors.capacity(),
+            std::mem::size_of::<AttachedClassAccessor>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.accessors_by_class.capacity(),
+            std::mem::size_of::<(InstId, Box<[AttachedClassAccessor]>)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.accessor_lookup.capacity(),
+            std::mem::size_of::<(AccessorKey, AccessorPair)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.sealed_accessor_attach_insts.capacity(),
+            std::mem::size_of::<InstId>(),
+        ))
+        .saturating_add(btree_bytes(
+            self.wrapper_calls.len(),
+            std::mem::size_of::<(InstId, WrapperCallSite)>(),
+        ))
+        .saturating_add(btree_bytes(
+            self.channel_api_calls.len(),
+            std::mem::size_of::<(InstId, ChannelApiCall)>(),
+        ))
+        .saturating_add(btree_bytes(
+            self.cand_channel_handle_calls.len(),
+            std::mem::size_of::<(InstId, CandChannelHandleCall)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.cand_channel_handle_loads.capacity(),
+            std::mem::size_of::<(InstId, ValueId)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.channel_handle_method_syms.capacity(),
+            std::mem::size_of::<Sym>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.view_channel_handle_loads.capacity(),
+            std::mem::size_of::<(InstId, ChannelDomain)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.sdk_super_method_loads.capacity(),
+            std::mem::size_of::<InstId>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.sdk_super_calls.capacity(),
+            std::mem::size_of::<(InstId, bool)>(),
+        ))
+        .saturating_add(btree_bytes(
+            self.provide_calls_by_inst.len(),
+            std::mem::size_of::<(InstId, ContextProvideSite)>(),
+        ))
+        .saturating_add(btree_bytes(
+            self.providers_by_alias.len(),
+            std::mem::size_of::<(Sym, Vec<ContextProvideSite>)>(),
+        ))
+        .saturating_add(btree_bytes(
+            self.wrapper_method_calls.len(),
+            std::mem::size_of::<(InstId, WrapperMethodSite)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.wrapper_method_loads.capacity(),
+            std::mem::size_of::<(InstId, ValueId)>(),
+        ))
+        .saturating_add(btree_bytes(
+            self.get_raw_object_calls.len(),
+            std::mem::size_of::<(InstId, ValueId)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.observed_decorator_calls.capacity(),
+            std::mem::size_of::<InstId>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.root_registration_calls.capacity(),
+            std::mem::size_of::<InstId>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.route_factory_funcs.capacity(),
+            std::mem::size_of::<FuncId>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.polyfill_reflect_set_calls.capacity(),
+            std::mem::size_of::<InstId>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.animate_to_calls.capacity(),
+            std::mem::size_of::<(InstId, (ValueId, ValueId))>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.data_source_calls.capacity(),
+            std::mem::size_of::<(InstId, DataSourceIterCall)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.declare_watch_calls.capacity(),
+            std::mem::size_of::<(InstId, DeclareWatchCall)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.view_render_calls.capacity(),
+            std::mem::size_of::<(InstId, ViewRenderCall)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.view_param_sync_calls.capacity(),
+            std::mem::size_of::<(InstId, ViewParamSyncCall)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.bookkeeping_calls.capacity(),
+            std::mem::size_of::<InstId>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.cand_bookkeeping_calls.capacity(),
+            std::mem::size_of::<InstId>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.view_method_loads.capacity(),
+            std::mem::size_of::<(InstId, ValueId)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.bookkeeping_syms.capacity(),
+            std::mem::size_of::<Sym>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.view_lifecycle_methods.capacity(),
+            std::mem::size_of::<(InstId, Vec<ViewLifecycleEntry>)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.subscriber_registry_get_calls.capacity(),
+            std::mem::size_of::<InstId>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.subscriber_registry_noop_syms.capacity(),
+            std::mem::size_of::<Sym>(),
+        ))
+        .saturating_add(vec_bytes(
+            self.on_finish_syms.len(),
+            std::mem::size_of::<Sym>(),
+        ))
+        .saturating_add(vec_bytes(
+            self.data_source_method_syms.len(),
+            std::mem::size_of::<(Sym, DataSourceMethodKind)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.listener_method_syms.capacity(),
+            std::mem::size_of::<Sym>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.host_injected_inst_props.capacity(),
+            std::mem::size_of::<Sym>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.host_lifecycle_base_props.capacity(),
+            std::mem::size_of::<Sym>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.reactive_view_setter_free_props.capacity(),
+            std::mem::size_of::<Sym>(),
+        ))
+        .saturating_add(vec_bytes(
+            self.lifecycle_entry_funcs.capacity(),
+            std::mem::size_of::<FuncId>(),
+        ))
+        .saturating_add(btree_bytes(
+            self.channel_registry.by_name.len(),
+            std::mem::size_of::<(String, ChannelDomain)>(),
+        ))
+        .saturating_add(vec_bytes(
+            self.channel_registry.names.capacity(),
+            std::mem::size_of::<String>(),
+        ))
+        .saturating_add(u128::from(self.const_strings.approx_heap_bytes()));
+
+        for bridges in self.bridges_by_class.values() {
+            total = total.saturating_add(vec_bytes(
+                bridges.capacity(),
+                std::mem::size_of::<ReactiveAccessorBridge>(),
+            ));
+        }
+        for accs in self.accessors_by_class.values() {
+            total = total.saturating_add(vec_bytes(
+                accs.len(),
+                std::mem::size_of::<AttachedClassAccessor>(),
+            ));
+        }
+        for writers in &self.all_channel_writer_funcs {
+            total = total.saturating_add(vec_bytes(writers.len(), std::mem::size_of::<FuncId>()));
+        }
+        for writers in &self.dyn_channel_writer_funcs {
+            total = total.saturating_add(vec_bytes(writers.len(), std::mem::size_of::<FuncId>()));
+        }
+        for by_key in &self.channel_writer_funcs_by_key {
+            total = total.saturating_add(hash_bytes(
+                by_key.capacity(),
+                std::mem::size_of::<(Sym, Box<[FuncId]>)>(),
+            ));
+            for fids in by_key.values() {
+                total = total.saturating_add(vec_bytes(fids.len(), std::mem::size_of::<FuncId>()));
+            }
+        }
+        for sites in self.providers_by_alias.values() {
+            total = total.saturating_add(vec_bytes(
+                sites.capacity(),
+                std::mem::size_of::<ContextProvideSite>(),
+            ));
+        }
+        for call in self.data_source_calls.values() {
+            total = total.saturating_add(vec_bytes(
+                call.generators.len(),
+                std::mem::size_of::<ValueId>(),
+            ));
+        }
+        for call in self.view_render_calls.values() {
+            match call {
+                ViewRenderCall::ObserveComponent { .. } | ViewRenderCall::IfElseBranch { .. } => {}
+                ViewRenderCall::Callbacks { cbs } => {
+                    total =
+                        total.saturating_add(vec_bytes(cbs.len(), std::mem::size_of::<ValueId>()));
+                }
+                ViewRenderCall::ForEachUpdate { generators, .. }
+                | ViewRenderCall::ForEachWrappedUpdate { generators, .. } => {
+                    total = total.saturating_add(vec_bytes(
+                        generators.len(),
+                        std::mem::size_of::<ValueId>(),
+                    ));
+                }
+            }
+        }
+        for entries in self.view_lifecycle_methods.values() {
+            total = total.saturating_add(vec_bytes(
+                entries.capacity(),
+                std::mem::size_of::<ViewLifecycleEntry>(),
+            ));
+        }
+        for key in self.channel_registry.by_name.keys() {
+            total = total.saturating_add(key.capacity() as u128);
+        }
+        for name in &self.channel_registry.names {
+            total = total.saturating_add(name.capacity() as u128);
+        }
+
+        u64::try_from(total).unwrap_or(u64::MAX)
+    }
+
     /// Harvest standard ECMAScript class inheritance, accessors, and
     /// [`ConstStringAnalysis`] reusing prebuilt `links` and `lex_env`.
     #[must_use]

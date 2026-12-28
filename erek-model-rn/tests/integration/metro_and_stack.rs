@@ -1568,3 +1568,515 @@ fn metro_switch_phi_env_and_named_captures_rewrite_cleanly() {
         post_vr.errors
     );
 }
+
+#[cfg(feature = "taint")]
+#[test]
+fn plain_js_and_pre_recovered_metro_preserve_shared_module_without_cloning() {
+    use std::borrow::Cow;
+    use std::sync::Arc;
+
+    use erek_analysis::bridge::{AnalysisPlatform, PrepareCtx, PrepareStatus};
+    use erek_model_rn::{RnAnalysisModel, RnPlatformModel};
+    use erek_taint::PreparedModule;
+
+    // 1. Plain JS bundle that interns BOTH `"__d"` and `"__r"` (e.g. minified
+    //    local/global identifiers and non-Metro calls) without valid Metro
+    //    `__d(factory_closure, const_u32)` or `__r(const_u32)` calls.
+    let mut b = IrTestBuilder::new();
+    let gcid = b.global_cid;
+    let abi = FrameAbi::HERMES_DEFAULT;
+
+    let (_f_global, b_global, _) = b.add_func(
+        gcid,
+        "global",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        abi,
+        0,
+    );
+    let (f_helper, b_helper, p_helper) = b.add_func(
+        gcid,
+        "__d",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        1,
+    );
+    let (f_inner, b_inner, _) = b.add_func(
+        gcid,
+        "__r",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        0,
+    );
+    b.ret(b_inner, None);
+
+    // Inside non-init `f_helper`: `__d(f_inner, 0)` (ignored because `f_helper` is not an init func)
+    // and `__r(dynamic_param)` (ignored because arg0 is not a constant u32).
+    {
+        let undef = b.const_undef(b_helper);
+        let d_fn = b.get_global(b_helper, "__d");
+        let inner_cls = b.define_func(b_helper, f_inner, 0);
+        let id0 = b.const_i32(b_helper, 0);
+        let _ = b.call(b_helper, d_fn, Some(undef), vec![inner_cls, id0]);
+
+        let r_fn = b.get_global(b_helper, "__r");
+        let res = b.call(b_helper, r_fn, Some(undef), vec![p_helper[1]]);
+        b.ret(b_helper, Some(res));
+    }
+
+    // Inside `global`: `__d("not_closure", 0)` and `__r("not_u32")`.
+    {
+        let undef = b.const_undef(b_global);
+        let d_fn = b.get_global(b_global, "__d");
+        let non_closure = b.const_str(b_global, "plain_value");
+        let id0 = b.const_i32(b_global, 0);
+        let _ = b.call(b_global, d_fn, Some(undef), vec![non_closure, id0]);
+
+        let r_fn = b.get_global(b_global, "__r");
+        let non_u32 = b.const_str(b_global, "not_a_module_id");
+        let _ = b.call(b_global, r_fn, Some(undef), vec![non_u32]);
+
+        let helper_cls = b.define_func(b_global, f_helper, 1);
+        let _ = b.call(b_global, helper_cls, Some(undef), vec![non_u32]);
+        b.ret(b_global, None);
+    }
+
+    assert!(verify_module(&b.module).is_ok());
+    assert!(b.module.sym.get("__d").is_some());
+    assert!(b.module.sym.get("__r").is_some());
+
+    let analysis_model = RnAnalysisModel::new();
+    let platform_model = RnPlatformModel::new();
+    assert!(!analysis_model.needs_prepare_module(&b.module));
+    assert!(!platform_model.needs_prepare_module(&b.module));
+
+    let mut ctx = PrepareCtx::new(platform_model.specifier_policy_chain());
+    let mut cow = Cow::Borrowed(&b.module);
+    assert_eq!(
+        platform_model.prepare_module_cow(&mut cow, &mut ctx),
+        PrepareStatus::Unchanged
+    );
+    assert!(matches!(cow, Cow::Borrowed(_)));
+
+    let plain_ir = Arc::new(b.module);
+    let mut cfg = rn_preset();
+    cfg.lifecycle_harness = false;
+    let prep_plain = PreparedModule::shared(Arc::clone(&plain_ir), &cfg);
+    assert!(
+        prep_plain.is_shared_unmutated(),
+        "plain JS bundle with __d/__r symbols must remain zero-clone shared"
+    );
+    assert!(std::ptr::eq(prep_plain.module(), plain_ir.as_ref()));
+
+    // 2. Pre-recovered Metro module (already has `ModuleRecordKind::Metro` and rewritten `__r(0)`,
+    //    while `"__d"` / `"__r"` symbols and `__d(...)` calls remain in `global`).
+    let mut recovered = build_three_metro_module_chain(true);
+    let stats = recover_metro_modules(&mut recovered);
+    assert_eq!(stats.modules_recovered, 3);
+    assert!(recovered.sym.get("__d").is_some());
+    assert!(recovered.sym.get("__r").is_some());
+    assert!(!analysis_model.needs_prepare_module(&recovered));
+    assert!(!platform_model.needs_prepare_module(&recovered));
+
+    let mut rec_ctx = PrepareCtx::new(platform_model.specifier_policy_chain());
+    let mut rec_cow = Cow::Borrowed(&recovered);
+    assert_eq!(
+        platform_model.prepare_module_cow(&mut rec_cow, &mut rec_ctx),
+        PrepareStatus::Unchanged
+    );
+    assert!(matches!(rec_cow, Cow::Borrowed(_)));
+
+    let recovered_ir = Arc::new(recovered);
+    let prep_recovered = PreparedModule::shared(Arc::clone(&recovered_ir), &cfg);
+    assert!(
+        prep_recovered.is_shared_unmutated(),
+        "pre-recovered Metro module must remain zero-clone shared"
+    );
+    assert!(std::ptr::eq(prep_recovered.module(), recovered_ir.as_ref()));
+}
+
+#[cfg(feature = "taint")]
+#[test]
+fn raw_unrecovered_metro_prepare_cow_promotes_invalidates_ctx_and_matches_owned_taint() {
+    use std::borrow::Cow;
+    use std::sync::Arc;
+
+    use erek_analysis::bridge::{AnalysisPlatform, ModuleShape, PrepareCtx, PrepareStatus};
+    use erek_model_rn::RnPlatformModel;
+    use erek_taint::{PreparedModule, run_taint_prepared};
+
+    // Raw unrecovered `__d(factory, 0, [1])` -> `__d(factory, 1, [2])` -> `__d(factory, 2, [])` Metro bundle.
+    let raw = build_three_metro_module_chain(true);
+    assert!(raw.module_records.is_empty());
+
+    let model = RnPlatformModel::new();
+    assert!(model.needs_prepare_module(&raw));
+
+    let mut ctx = PrepareCtx::new(model.specifier_policy_chain());
+    let _ = ctx.ensure_links_and_lex_env(&raw);
+    assert_eq!(ctx.shape(), Some(ModuleShape::of(&raw)));
+
+    let mut cow = Cow::Borrowed(&raw);
+    assert_eq!(
+        model.prepare_module_cow(&mut cow, &mut ctx),
+        PrepareStatus::Mutated
+    );
+    assert!(
+        matches!(cow, Cow::Owned(_)),
+        "Cow::Borrowed must promote on first write when unrecovered Metro defines exist"
+    );
+    assert_eq!(
+        ctx.shape(),
+        None,
+        "PrepareCtx must be invalidated after in-place Metro recovery mutation"
+    );
+    assert!(
+        raw.module_records.is_empty(),
+        "caller borrowed Module must remain untouched"
+    );
+    assert_eq!(cow.module_records.len(), 3);
+
+    let cfg = rn_preset();
+    let shared_ir = Arc::new(raw.clone());
+    let prep_shared = PreparedModule::shared(Arc::clone(&shared_ir), &cfg);
+    assert!(
+        !prep_shared.is_shared_unmutated(),
+        "raw unrecovered Metro bundle must promote to owned inside PreparedModule::shared"
+    );
+    assert!(
+        shared_ir.module_records.is_empty(),
+        "caller Arc<Module> must remain unmutated"
+    );
+
+    let prep_owned = PreparedModule::owned(raw, &cfg);
+    let report_shared = run_taint_prepared(&prep_shared, &cfg);
+    let report_owned = run_taint_prepared(&prep_owned, &cfg);
+
+    assert!(
+        report_shared.hits.iter().any(|h| h.sink == "fetch"),
+        "expected Clipboard.getString -> fetch hit, got: {:?}",
+        report_shared.hits
+    );
+    assert_eq!(report_shared.hits, report_owned.hits);
+    assert_eq!(
+        report_shared.summaries_applied,
+        report_owned.summaries_applied
+    );
+    assert_eq!(report_shared.summary_hits, report_owned.summary_hits);
+    assert_eq!(report_shared.alias_rung_used, report_owned.alias_rung_used);
+}
+
+#[cfg(feature = "taint")]
+#[test]
+fn interop_require_without_d_or_r_folds_in_cow_and_platform_model_is_stateless_for_session_cache() {
+    use std::borrow::Cow;
+    use std::sync::Arc;
+
+    use erek_analysis::bridge::{AnalysisPlatform, PrepareCtx, PrepareStatus};
+    use erek_model_rn::{RnAnalysisModel, RnPlatformModel};
+    use erek_taint::PreparedModule;
+    use erek_taint::platform::TaintPlatformModel;
+
+    let mut b = IrTestBuilder::new();
+    let gcid = b.global_cid;
+    let abi = FrameAbi::HERMES_DEFAULT;
+    let (_f_entry, b_entry, _) = b.add_func(
+        gcid,
+        "entry",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        abi,
+        0,
+    );
+
+    let spec_v = b.const_str(b_entry, "./target");
+    let (_, req_v) = b.emit_val(b_entry, Op::RequireModule { specifier: spec_v });
+    let interop_fn = b.get_global(b_entry, "_interopRequireDefault");
+    let undef = b.const_undef(b_entry);
+    let (fold_iid, wrapped_v) = b.emit_val(
+        b_entry,
+        Op::Call {
+            callee: interop_fn,
+            this: Some(undef),
+            args: vec![req_v],
+            kind: erek_ir::op::CallKind::Direct,
+        },
+    );
+    b.ret(b_entry, Some(wrapped_v));
+
+    assert!(verify_module(&b.module).is_ok());
+    assert!(b.module.sym.get("__d").is_none());
+    assert!(b.module.sym.get("__r").is_none());
+
+    let analysis_model = RnAnalysisModel::new();
+    let platform_model = RnPlatformModel::new();
+    assert!(platform_model.is_stateless_for_session_cache());
+    assert!(analysis_model.needs_prepare_module(&b.module));
+    assert!(platform_model.needs_prepare_module(&b.module));
+
+    let mut direct = b.module.clone();
+    let stats = recover_metro_modules(&mut direct);
+    assert_eq!(stats.interop_requires_folded, 1);
+    assert_eq!(
+        direct.inst(fold_iid).map(|i| &i.op),
+        Some(&Op::Mov { src: req_v })
+    );
+
+    let mut ctx = PrepareCtx::new(analysis_model.specifier_policy_chain());
+    let mut cow = Cow::Borrowed(&b.module);
+    assert_eq!(
+        analysis_model.prepare_module_cow(&mut cow, &mut ctx),
+        PrepareStatus::Mutated
+    );
+    assert!(matches!(cow, Cow::Owned(_)));
+    assert_eq!(
+        cow.inst(fold_iid).map(|i| &i.op),
+        Some(&Op::Mov { src: req_v })
+    );
+    assert!(verify_module(&cow).is_ok());
+
+    // Second `prepare_module_cow` on the folded module is `Unchanged` with zero cloning.
+    let mut ctx2 = PrepareCtx::new(analysis_model.specifier_policy_chain());
+    let mut cow2 = Cow::Borrowed(&*cow);
+    assert_eq!(
+        analysis_model.prepare_module_cow(&mut cow2, &mut ctx2),
+        PrepareStatus::Unchanged
+    );
+    assert!(matches!(cow2, Cow::Borrowed(_)));
+    assert!(std::ptr::eq(&*cow2, &*cow));
+
+    // `PreparedModule::try_prepare_shared` with `RnPlatformModel` exercises
+    // `build_reactive_model_for_taint` cleanly both when promoting and when unmutated.
+    let mut cfg = rn_preset();
+    cfg.lifecycle_harness = false;
+    let folded_arc = Arc::new(cow.into_owned());
+    let prep_shared = PreparedModule::try_prepare_shared(Arc::clone(&folded_arc), &cfg)
+        .expect("uncancelled try_prepare_shared on folded module must succeed");
+    assert!(prep_shared.is_shared_unmutated());
+    assert!(std::ptr::eq(prep_shared.module(), folded_arc.as_ref()));
+
+    let raw_arc = Arc::new(b.module);
+    let prep_promoted = PreparedModule::try_prepare_shared(Arc::clone(&raw_arc), &cfg)
+        .expect("uncancelled try_prepare_shared must succeed");
+    assert!(!prep_promoted.is_shared_unmutated());
+    assert_eq!(
+        prep_promoted.module().inst(fold_iid).map(|i| &i.op),
+        Some(&Op::Mov { src: req_v })
+    );
+}
+
+#[cfg(feature = "analysis")]
+#[test]
+fn numeric_metro_duplicate_ids_and_esm_import_slots_fold_linearly_in_prepare_cow() {
+    use std::borrow::Cow;
+
+    use erek_analysis::bridge::{AnalysisPlatform, PrepareCtx, PrepareStatus};
+    use erek_ir::module::{EsModule, ImportDecl, ModuleRecord, ModuleRequest};
+    use erek_ir::op::ModuleVarKind;
+    use erek_model_rn::{RnAnalysisModel, extract_rn_bridge_surface};
+
+    let mut b = IrTestBuilder::new();
+    let abi = FrameAbi::HERMES_DEFAULT;
+
+    let app_cid = b.add_esm_class("src/app.js");
+    let (f_app, b_app, _) = b.add_func(
+        app_cid,
+        "app_entry",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        abi,
+        0,
+    );
+
+    // Attach ESM record with regular slot 0 (`./utils`), a Namespace import,
+    // regular slot 1 (`@babel/runtime/helpers/interopRequireDefault`), and regular slot 2 (`./other`).
+    {
+        let mut esm = EsModule::default();
+        let r_utils = b.intern("./utils");
+        let r_ns = b.intern("./ns");
+        let r_interop = b.intern("@babel/runtime/helpers/interopRequireDefault");
+        let r_other = b.intern("./other");
+        for &req_sym in &[r_utils, r_ns, r_interop, r_other] {
+            esm.module_requests.push(ModuleRequest {
+                specifier: req_sym,
+                lazy: false,
+            });
+        }
+        let s_u = b.intern("u");
+        let s_ns = b.intern("ns");
+        let s_def = b.intern("default");
+        let s_id = b.intern("impDef");
+        let s_o = b.intern("o");
+        esm.imports.push(ImportDecl::Regular {
+            local_name: s_u,
+            import_name: s_u,
+            module_request: r_utils,
+        });
+        esm.imports.push(ImportDecl::Namespace {
+            local_name: s_ns,
+            module_request: r_ns,
+        });
+        esm.imports.push(ImportDecl::Regular {
+            local_name: s_id,
+            import_name: s_def,
+            module_request: r_interop,
+        });
+        esm.imports.push(ImportDecl::Regular {
+            local_name: s_o,
+            import_name: s_def,
+            module_request: r_other,
+        });
+        let app_sym = b.intern("src/app.js");
+        b.module.add_module_record(ModuleRecord {
+            name: app_sym,
+            owner_class: Some(app_cid),
+            entry_func: Some(f_app),
+            kind: ModuleRecordKind::Esm(esm),
+        });
+    }
+
+    // Multiple numeric Metro module records, including duplicate module_ids 50 and 60
+    // verifying exact first-record match precedence, plus `react-native` at 70.
+    for (idx, (mid, mpath)) in [
+        (50u32, "@babel/runtime/helpers/interopRequireWildcard.js"),
+        (50u32, "src/shadowed_50_regular.js"),
+        (60u32, "src/first_60_regular.js"),
+        (60u32, "@babel/runtime/helpers/interopRequireDefault.js"),
+        (70u32, "node_modules/react-native/index.js"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mcid = b.add_esm_class(&format!("metro_slot_{idx}_{mid}"));
+        let (mfid, mbid, _) = b.add_func(
+            mcid,
+            &format!("metro_fn_{idx}"),
+            FunctionKind::Function,
+            FuncRole::Normal,
+            abi,
+            7,
+        );
+        b.ret(mbid, None);
+        let name_sym = b.intern(mpath);
+        b.module.add_module_record(ModuleRecord {
+            name: name_sym,
+            owner_class: Some(mcid),
+            entry_func: Some(mfid),
+            kind: ModuleRecordKind::Metro { module_id: mid },
+        });
+    }
+
+    let id70 = b.const_i32(b_app, 70);
+    let (_, rn_req) = b.emit_val(b_app, Op::RequireModule { specifier: id70 });
+    let undef = b.const_undef(b_app);
+
+    // 1) ESM regular slot 1 interop wrapper -> folds to `Op::Mov { src: rn_req }`
+    let esm_interop = b.load_external_var(b_app, 1);
+    let (esm_fold_iid, rn_via_esm) = b.emit_val(
+        b_app,
+        Op::Call {
+            callee: esm_interop,
+            this: Some(undef),
+            args: vec![rn_req],
+            kind: erek_ir::op::CallKind::Direct,
+        },
+    );
+    let nm = b.load_prop(b_app, rn_via_esm, "NativeModules");
+    let _ = b.load_prop(b_app, nm, "AuthBridge");
+
+    // 2) Numeric Metro `RequireModule(50)` (first match = wildcard interop) -> folds
+    let id50 = b.const_i32(b_app, 50);
+    let (_, metro_50) = b.emit_val(b_app, Op::RequireModule { specifier: id50 });
+    let (metro_fold_iid, _) = b.emit_val(
+        b_app,
+        Op::Call {
+            callee: metro_50,
+            this: Some(undef),
+            args: vec![rn_req],
+            kind: erek_ir::op::CallKind::Direct,
+        },
+    );
+
+    // 3) Numeric Metro `RequireModule(60)` (first match = regular module, shadowing duplicate 60) -> NOT folded
+    let id60 = b.const_i32(b_app, 60);
+    let (_, metro_60) = b.emit_val(b_app, Op::RequireModule { specifier: id60 });
+    let (metro_keep_iid, _) = b.emit_val(
+        b_app,
+        Op::Call {
+            callee: metro_60,
+            this: Some(undef),
+            args: vec![rn_req],
+            kind: erek_ir::op::CallKind::Direct,
+        },
+    );
+
+    // 4) ESM regular slot 0 (`./utils`) -> NOT folded
+    let (_, esm_slot0) = b.emit_val(
+        b_app,
+        Op::LoadModuleVar {
+            index: 0,
+            kind: ModuleVarKind::External,
+        },
+    );
+    let (esm_keep_iid, _) = b.emit_val(
+        b_app,
+        Op::Call {
+            callee: esm_slot0,
+            this: Some(undef),
+            args: vec![rn_req],
+            kind: erek_ir::op::CallKind::Direct,
+        },
+    );
+    b.ret(b_app, None);
+
+    assert!(verify_module(&b.module).is_ok());
+
+    // Bridge surface extraction resolves `NativeModules.AuthBridge` through the ESM interop wrapper.
+    let pre_surface = extract_rn_bridge_surface(&b.module);
+    assert!(
+        pre_surface
+            .module_imports
+            .iter()
+            .any(|s| s.module_name == "AuthBridge"),
+        "expected AuthBridge import in bridge surface, got: {:?}",
+        pre_surface.module_imports
+    );
+
+    let model = RnAnalysisModel::new();
+    assert!(model.needs_prepare_module(&b.module));
+
+    let mut ctx = PrepareCtx::new(model.specifier_policy_chain());
+    let mut cow = Cow::Borrowed(&b.module);
+    assert_eq!(
+        model.prepare_module_cow(&mut cow, &mut ctx),
+        PrepareStatus::Mutated
+    );
+    assert!(matches!(cow, Cow::Owned(_)));
+    assert_eq!(
+        cow.inst(esm_fold_iid).map(|i| &i.op),
+        Some(&Op::Mov { src: rn_req })
+    );
+    assert_eq!(
+        cow.inst(metro_fold_iid).map(|i| &i.op),
+        Some(&Op::Mov { src: rn_req })
+    );
+    assert!(matches!(
+        cow.inst(metro_keep_iid).map(|i| &i.op),
+        Some(Op::Call { .. })
+    ));
+    assert!(matches!(
+        cow.inst(esm_keep_iid).map(|i| &i.op),
+        Some(Op::Call { .. })
+    ));
+    assert!(!model.needs_prepare_module(&cow));
+
+    let mut ctx2 = PrepareCtx::new(model.specifier_policy_chain());
+    let mut cow2 = Cow::Borrowed(&*cow);
+    assert_eq!(
+        model.prepare_module_cow(&mut cow2, &mut ctx2),
+        PrepareStatus::Unchanged
+    );
+    assert!(matches!(cow2, Cow::Borrowed(_)));
+}

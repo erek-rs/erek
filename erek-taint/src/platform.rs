@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
 use std::sync::Arc;
 
-pub use erek_analysis::bridge::{AnalysisPlatform, BridgeLinkReport};
+pub use erek_analysis::bridge::{
+    AnalysisPlatform, BridgeLinkReport, ModuleFacts, ModuleShape, PrepareCtx, PrepareStatus,
+};
 pub use erek_analysis::callgraph::ChannelRegistry;
 use erek_analysis::callgraph::{CallGraph, ReactiveModelIndex};
 use erek_analysis::dataflow::StaticLexEnvIndex;
@@ -248,6 +250,8 @@ pub struct ReactiveTaintBuildCtx<'a> {
     pub static_lex_env: &'a StaticLexEnvIndex,
     /// Prebuilt whole-module reactive model index.
     pub reactive_model: &'a ReactiveModelIndex,
+    /// Optional frozen whole-module structural fact bundle (`None` when unavailable).
+    pub facts: Option<&'a ModuleFacts>,
     /// Active call graph.
     pub callgraph: &'a CallGraph,
     /// Active alias oracle (rungs 0–2).
@@ -306,6 +310,14 @@ impl<'a, 'm> ReactiveTaintViewCtx<'a, 'm> {
     #[inline]
     pub fn reactive_model(&self) -> Option<&ReactiveModelIndex> {
         self.problem.reactive_model()
+    }
+
+    /// Borrow the frozen whole-module [`ModuleFacts`] bundle, if available and
+    /// matching [`Self::module`].
+    #[must_use]
+    #[inline]
+    pub fn facts(&self) -> Option<&ModuleFacts> {
+        self.problem.facts()
     }
 
     /// Borrow the active [`CallGraph`].
@@ -419,6 +431,18 @@ pub trait TaintPlatformModel: AnalysisPlatform + Debug + Send + Sync {
         None
     }
 
+    /// Return `true` only when [`AnalysisPlatform::prepare_module_cow`],
+    /// [`AnalysisPlatform::plan_entry_with_ctx`],
+    /// [`Self::build_reactive_model_for_taint`], and [`Self::leaf_models`] are
+    /// pure functions of `(self, module, manifest_json)` with zero
+    /// interior-mutable configuration state (such as `AtomicBool` toggles).
+    ///
+    /// Defaults conservatively to `false` so stateful or custom platform models
+    /// never share cached session artifacts unless they explicitly opt in.
+    fn is_stateless_for_session_cache(&self) -> bool {
+        false
+    }
+
     /// Build the whole-module [`ReactiveModelIndex`] reusing a precomputed
     /// [`StaticLexEnvIndex`] (defaults to [`AnalysisPlatform::build_reactive_model`]).
     fn build_reactive_model_with_lex_env(
@@ -428,6 +452,24 @@ pub trait TaintPlatformModel: AnalysisPlatform + Debug + Send + Sync {
         _lex_env: &StaticLexEnvIndex,
     ) -> ReactiveModelIndex {
         self.build_reactive_model(module, links)
+    }
+
+    /// Build the whole-module [`ReactiveModelIndex`] during taint module
+    /// preparation, reusing or populating cached structural indexes and
+    /// platform scan extensions inside `ctx`.
+    ///
+    /// Defaults to resolving `(links, lex_env)` via
+    /// [`PrepareCtx::ensure_links_and_lex_env`] and delegating to
+    /// [`Self::build_reactive_model_with_lex_env`], preserving backward
+    /// compatibility for custom [`TaintPlatformModel`] implementations that
+    /// override only [`Self::build_reactive_model_with_lex_env`].
+    fn build_reactive_model_for_taint(
+        &self,
+        module: &Module,
+        ctx: &mut PrepareCtx,
+    ) -> ReactiveModelIndex {
+        let (links, lex_env) = ctx.ensure_links_and_lex_env(module);
+        self.build_reactive_model_with_lex_env(module, links, lex_env)
     }
 
     /// Additional framework/SDK [`SummaryRule`] entries registered when this platform model

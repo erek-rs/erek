@@ -189,6 +189,7 @@ impl<'m> Pta<'m> {
             Option<Arc<ClosedDispatchIndex>>,
             CanonicalEtsNullSite,
             PtaStats,
+            Option<crate::facts::ScopedModuleUses<'static>>,
         ),
         ExecutionError,
     > {
@@ -939,7 +940,7 @@ impl<'m> Pta<'m> {
         // Whole-module closed-dispatch refinement (`#97`): upgrades sealed class
         // & reactive reactive reactive component method calls (including uncalled methods like
         // `onActive()`) before computing `singletons`.
-        let closed_dispatch = if !stats_engine.capped && !root_sliced {
+        let (closed_dispatch, scoped_uses) = if !stats_engine.capped && !root_sliced {
             let raw_oracle = RawAnswersOracle {
                 module,
                 answer_slot: &answer_slot,
@@ -947,6 +948,16 @@ impl<'m> Pta<'m> {
                 escaped_site_bits: &escaped_site_bits,
                 known_sites_valid_bits: &known_sites_valid_bits,
             };
+            let mut scoped_uses = config
+                .facts
+                .as_ref()
+                .filter(|f| {
+                    f.matches_module(module)
+                        && f.links()
+                            .matches_requested_harness(module, config.harness_func)
+                })
+                .map(|f| f.scoped_uses_for_validated_arc(module));
+            let prebuilt_uses = scoped_uses.as_ref().and_then(|s| s.as_uses());
             let closed = Arc::new(
                 ClosedDispatchIndex::try_build_with_reactive_and_static_tables(
                     module,
@@ -959,12 +970,23 @@ impl<'m> Pta<'m> {
                     config.harness_func,
                     global_dyn_written,
                     Some(Arc::clone(&static_tables)),
+                    prebuilt_uses,
                     crate::callgraph::ClosedDispatchBudget {
                         max_steps: Some(crate::callgraph::DEFAULT_CLOSED_DISPATCH_STEP_BUDGET),
                     },
                     cancel,
                 )?,
             );
+            if let Some(s) = scoped_uses.as_mut() {
+                s.release_local_handle();
+            }
+            #[cfg(test)]
+            if super::solver::take_test_pta_cancel_after_closed_dispatch()
+                && let Some(tok) = cancel
+            {
+                debug_assert!(config.facts.as_ref().is_some_and(|f| f.has_cached_uses()));
+                tok.cancel();
+            }
             graph = CallGraph::refine_with_closed_dispatch_with_static_tables(
                 module,
                 links,
@@ -977,9 +999,9 @@ impl<'m> Pta<'m> {
                     closed.should_reopen_pta_prop_call(iid)
                 });
             }
-            Some(closed)
+            (Some(closed), scoped_uses)
         } else {
-            None
+            (None, None)
         };
         drop((coroutines, static_lex_env, reactive));
 
@@ -1007,6 +1029,7 @@ impl<'m> Pta<'m> {
             closed_dispatch,
             canonical_ets_null_site,
             stats,
+            scoped_uses,
         ))
     }
 }

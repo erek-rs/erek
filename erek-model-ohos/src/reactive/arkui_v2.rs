@@ -61,6 +61,14 @@ pub(crate) fn resolve_class_default_key_sym(
     module: &Module,
     cls_site: InstId,
 ) -> Option<(Sym, String)> {
+    resolve_class_default_key_sym_tracking(module, cls_site, None)
+}
+
+fn resolve_class_default_key_sym_tracking(
+    module: &Module,
+    cls_site: InstId,
+    unresolved_syms: Option<&mut BTreeSet<String>>,
+) -> Option<(Sym, String)> {
     let (Op::DefineClass(cls) | Op::DefineSendableClass(cls)) = &module.inst(cls_site)?.op else {
         return None;
     };
@@ -70,7 +78,15 @@ pub(crate) fn resolve_class_default_key_sym(
     if clean.is_empty() {
         return None;
     }
-    let sym = module.sym.get(clean).unwrap_or(cfd.name);
+    let sym = match module.sym.get(clean) {
+        Some(s) => s,
+        None => {
+            if let Some(unres) = unresolved_syms {
+                unres.insert(clean.to_owned());
+            }
+            cfd.name
+        }
+    };
     Some((sym, clean.to_owned()))
 }
 
@@ -107,7 +123,7 @@ pub(crate) struct V2MonitorMethodSpec {
 }
 
 /// Discovered `AppStorageV2.connect` or `PersistenceV2.{connect, globalConnect}` site.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct V2StoreConnectSpec {
     pub(crate) func: FuncId,
     pub(crate) block: BlockId,
@@ -119,7 +135,7 @@ pub(crate) struct V2StoreConnectSpec {
 }
 
 /// Classification of a fluent method step on an ArkUI V2 `Repeat(arr, ...)` builder chain.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RepeatChainStep {
     /// `.each(cb)` or `.template(type, cb, opts?)`: formal `0` receives `{ item: arr[*] }`.
     WrappedItem {
@@ -140,7 +156,7 @@ pub(crate) enum RepeatChainStep {
 }
 
 /// Pre-indexed ArkUI V1/V2 decorator, store, accessor, and `Repeat` metadata.
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ArkUiV2Scan {
     pub(crate) val_cls: HashMap<ValueId, Vec<InstId>>,
     pub(crate) proto_to_cls: HashMap<ValueId, InstId>,
@@ -183,9 +199,209 @@ pub(crate) struct ArkUiV2Scan {
     pub(crate) v2_synthetic_monitor_calls: HashSet<InstId>,
     /// `Repeat(arr, ...)` fluent chain call steps in deterministic `InstId` order.
     pub(crate) repeat_steps: BTreeMap<InstId, RepeatChainStep>,
+    /// `module.functions.len()` watermark captured when this scan ran.
+    pub(crate) scanned_func_len: usize,
+    /// `module.sym.len()` watermark captured when this scan ran.
+    pub(crate) scanned_sym_len: usize,
+    /// Whether interprocedural [`ConstStringAnalysis`] was lazily initialized
+    /// during this scan to resolve at least one non-literal string operand.
+    pub(crate) used_const_string_analysis: bool,
+    /// Sorted, deduplicated symbol strings probed via `module.sym.get(...)` during
+    /// scanning that were uninterned (`None`) at `scanned_sym_len`.
+    pub(crate) unresolved_sym_lookups: Vec<String>,
 }
 
 impl ArkUiV2Scan {
+    /// Check whether this cached scan remains valid against `module`'s current
+    /// function and symbol tables after tail-only
+    /// [`erek_analysis::lifecycle::EntryPlan::append`] synthesis.
+    #[must_use]
+    pub(crate) fn is_valid_for_module(&self, module: &Module) -> bool {
+        let cur_func_len = module.functions.len();
+        let cur_sym_len = module.sym.len();
+        if cur_func_len < self.scanned_func_len || cur_sym_len < self.scanned_sym_len {
+            return false;
+        }
+        if self.used_const_string_analysis && cur_func_len != self.scanned_func_len {
+            return false;
+        }
+        if cur_sym_len == self.scanned_sym_len || self.unresolved_sym_lookups.is_empty() {
+            return true;
+        }
+        self.unresolved_sym_lookups
+            .iter()
+            .all(|s| module.sym.get(s).is_none())
+    }
+
+    /// Compare all semantic scan tables while ignoring function/symbol cache-validity
+    /// watermarks (`scanned_func_len`, `scanned_sym_len`, `used_const_string_analysis`,
+    /// and `unresolved_sym_lookups`).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn semantically_eq(&self, other: &Self) -> bool {
+        self.val_cls == other.val_cls
+            && self.proto_to_cls == other.proto_to_cls
+            && self.proto_method_stores == other.proto_method_stores
+            && self.class_decorator_1arg_calls == other.class_decorator_1arg_calls
+            && self.tslib_class_decorate_2arg_calls == other.tslib_class_decorate_2arg_calls
+            && self.observed_model_classes == other.observed_model_classes
+            && self.view_decorated_classes == other.view_decorated_classes
+            && self.decorator_bookkeeping_calls == other.decorator_bookkeeping_calls
+            && self.define_property_accessors == other.define_property_accessors
+            && self.define_property_methods == other.define_property_methods
+            && self.ui_utils_identity_calls == other.ui_utils_identity_calls
+            && self.v2_context_props == other.v2_context_props
+            && self.monitor_methods_by_class == other.monitor_methods_by_class
+            && self.v2_store_connects == other.v2_store_connects
+            && self.v2_store_aux_calls == other.v2_store_aux_calls
+            && self.v2_synthetic_store_seeds == other.v2_synthetic_store_seeds
+            && self.v2_synthetic_monitor_calls == other.v2_synthetic_monitor_calls
+            && self.repeat_steps == other.repeat_steps
+    }
+
+    /// Estimate the heap memory retained by all maps, sets, and vectors in `self`
+    /// (32/64-bit safe saturating sum).
+    #[must_use]
+    pub(crate) fn approx_heap_bytes(&self) -> u64 {
+        let node_ovh = (2 * std::mem::size_of::<usize>()) as u128;
+        let btree_bytes = |len: usize, kv_size: usize| -> u128 {
+            (len as u128).saturating_mul((kv_size as u128).saturating_add(node_ovh))
+        };
+        let hash_bytes = |cap: usize, kv_size: usize| -> u128 {
+            (cap as u128).saturating_mul((kv_size + 1) as u128)
+        };
+        let vec_bytes = |cap: usize, elem_size: usize| -> u128 {
+            (cap as u128).saturating_mul(elem_size as u128)
+        };
+
+        let mut total = hash_bytes(
+            self.val_cls.capacity(),
+            std::mem::size_of::<(ValueId, Vec<InstId>)>(),
+        )
+        .saturating_add(hash_bytes(
+            self.proto_to_cls.capacity(),
+            std::mem::size_of::<(ValueId, InstId)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.proto_method_stores.capacity(),
+            std::mem::size_of::<(InstId, BTreeMap<Sym, Vec<FuncId>>)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.class_decorator_1arg_calls.capacity(),
+            std::mem::size_of::<InstId>(),
+        ))
+        .saturating_add(btree_bytes(
+            self.tslib_class_decorate_2arg_calls.len(),
+            std::mem::size_of::<(InstId, ValueId)>(),
+        ))
+        .saturating_add(btree_bytes(
+            self.observed_model_classes.len(),
+            std::mem::size_of::<InstId>(),
+        ))
+        .saturating_add(btree_bytes(
+            self.view_decorated_classes.len(),
+            std::mem::size_of::<InstId>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.decorator_bookkeeping_calls.capacity(),
+            std::mem::size_of::<InstId>(),
+        ))
+        .saturating_add(vec_bytes(
+            self.define_property_accessors.capacity(),
+            std::mem::size_of::<AttachedClassAccessor>(),
+        ))
+        .saturating_add(btree_bytes(
+            self.define_property_methods.len(),
+            std::mem::size_of::<((InstId, Sym), Vec<FuncId>)>(),
+        ))
+        .saturating_add(btree_bytes(
+            self.ui_utils_identity_calls.len(),
+            std::mem::size_of::<(InstId, ValueId)>(),
+        ))
+        .saturating_add(vec_bytes(
+            self.v2_context_props.capacity(),
+            std::mem::size_of::<V2ContextPropSpec>(),
+        ))
+        .saturating_add(btree_bytes(
+            self.monitor_methods_by_class.len(),
+            std::mem::size_of::<(InstId, Vec<V2MonitorMethodSpec>)>(),
+        ))
+        .saturating_add(btree_bytes(
+            self.v2_store_connects.len(),
+            std::mem::size_of::<(InstId, V2StoreConnectSpec)>(),
+        ))
+        .saturating_add(btree_bytes(
+            self.v2_store_aux_calls.len(),
+            std::mem::size_of::<(InstId, bool)>(),
+        ))
+        .saturating_add(btree_bytes(
+            self.v2_synthetic_store_seeds.len(),
+            std::mem::size_of::<(InstId, (FuncId, Option<Sym>, ValueId))>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.v2_synthetic_monitor_calls.capacity(),
+            std::mem::size_of::<InstId>(),
+        ))
+        .saturating_add(btree_bytes(
+            self.repeat_steps.len(),
+            std::mem::size_of::<(InstId, RepeatChainStep)>(),
+        ))
+        .saturating_add(vec_bytes(
+            self.unresolved_sym_lookups.capacity(),
+            std::mem::size_of::<String>(),
+        ));
+
+        for sites in self.val_cls.values() {
+            total =
+                total.saturating_add(vec_bytes(sites.capacity(), std::mem::size_of::<InstId>()));
+        }
+        for method_map in self.proto_method_stores.values() {
+            total = total.saturating_add(btree_bytes(
+                method_map.len(),
+                std::mem::size_of::<(Sym, Vec<FuncId>)>(),
+            ));
+            for fids in method_map.values() {
+                total =
+                    total.saturating_add(vec_bytes(fids.capacity(), std::mem::size_of::<FuncId>()));
+            }
+        }
+        for fids in self.define_property_methods.values() {
+            total = total.saturating_add(vec_bytes(fids.capacity(), std::mem::size_of::<FuncId>()));
+        }
+        for specs in self.monitor_methods_by_class.values() {
+            total = total.saturating_add(vec_bytes(
+                specs.capacity(),
+                std::mem::size_of::<V2MonitorMethodSpec>(),
+            ));
+            for spec in specs {
+                total = total.saturating_add(vec_bytes(
+                    spec.watched_paths.capacity(),
+                    std::mem::size_of::<Vec<Sym>>(),
+                ));
+                for path in &spec.watched_paths {
+                    total = total
+                        .saturating_add(vec_bytes(path.capacity(), std::mem::size_of::<Sym>()));
+                }
+            }
+        }
+        for spec in self.v2_store_connects.values() {
+            if let Some(ref kname) = spec.key_name {
+                total = total.saturating_add(vec_bytes(kname.capacity(), 1));
+            }
+        }
+        for step in self.repeat_steps.values() {
+            if let RepeatChainStep::OnMove { cbs } = step {
+                total =
+                    total.saturating_add(vec_bytes(cbs.capacity(), std::mem::size_of::<ValueId>()));
+            }
+        }
+        for sym_name in &self.unresolved_sym_lookups {
+            total = total.saturating_add(vec_bytes(sym_name.capacity(), 1));
+        }
+
+        u64::try_from(total).unwrap_or(u64::MAX)
+    }
+
     /// Resolve `@Monitor` / `@SyncMonitor` method `FuncId`s for `cls_site` from inline
     /// `DefineClass` members and prototype stores/definitions.
     pub(crate) fn resolved_monitor_funcs(
@@ -423,17 +639,65 @@ fn resolve_sdk_or_helper_ident<'m>(
     None
 }
 
+#[cfg(test)]
+thread_local! {
+    static SCAN_ARKUI_V2_CALL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_scan_arkui_v2_count() {
+    SCAN_ARKUI_V2_CALL_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn scan_arkui_v2_count() -> usize {
+    SCAN_ARKUI_V2_CALL_COUNT.with(std::cell::Cell::get)
+}
+
+/// Return the cached [`ArkUiV2Scan`] stored in `ctx` for `module`, or build and
+/// cache it once (marked `reusable_across_tail_harness = true`, refreshing if
+/// tail-appended symbol interning resolved any previously absent symbol lookup).
+pub(crate) fn ensure_arkui_v2_scan(
+    module: &Module,
+    ctx: &mut erek_analysis::bridge::PrepareCtx,
+) -> std::sync::Arc<ArkUiV2Scan> {
+    let _ = ctx.ensure_links_and_lex_env(module);
+    if let Some(existing) = ctx
+        .platform_ext::<ArkUiV2Scan>()
+        .filter(|s| s.is_valid_for_module(module))
+    {
+        return std::sync::Arc::clone(existing);
+    }
+    let (links, lex_env) = match ctx.cached_links_and_lex_env() {
+        Some(pair) => pair,
+        None => ctx.ensure_links_and_lex_env(module),
+    };
+    let scan = std::sync::Arc::new(scan_arkui_v2(module, links, lex_env));
+    let bytes = scan.approx_heap_bytes();
+    ctx.set_platform_ext_sized(std::sync::Arc::clone(&scan), bytes, true);
+    scan
+}
+
 /// Build the whole-module [`ArkUiV2Scan`] deterministically (`N20`, zero recursion).
 pub(crate) fn scan_arkui_v2(
     module: &Module,
     links: &ModuleLinkTable,
     lex_env: &StaticLexEnvIndex,
 ) -> ArkUiV2Scan {
+    #[cfg(test)]
+    SCAN_ARKUI_V2_CALL_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+
+    let scanned_func_len = module.functions.len();
+    let scanned_sym_len = module.sym.len();
+    let mut unresolved_syms: BTreeSet<String> = BTreeSet::new();
     let mut explicit_global_written: HashSet<Sym> = HashSet::new();
     let mut global_func_defs: HashMap<Sym, FuncId> = HashMap::new();
     let mut lex_single_val: HashMap<(u32, u16), Option<ValueId>> = HashMap::new();
 
     for fd in &module.functions {
+        if fd.blocks.is_empty() || fd.role == erek_ir::FuncRole::SyntheticHarness {
+            continue;
+        }
         for &b in &fd.blocks {
             let Some(bb) = module.block(b) else { continue };
             for &iid in &bb.insts {
@@ -546,7 +810,7 @@ pub(crate) fn scan_arkui_v2(
     let mut decorator_bookkeeping_calls: HashSet<InstId> = HashSet::new();
 
     for (fi, fd) in module.functions.iter().enumerate() {
-        if fd.blocks.is_empty() {
+        if fd.blocks.is_empty() || fd.role == erek_ir::FuncRole::SyntheticHarness {
             continue;
         }
         let fid = FuncId::new(fi as u32);
@@ -1042,6 +1306,9 @@ pub(crate) fn scan_arkui_v2(
     let mut lex_proto: HashMap<(u32, u16), InstId> = HashMap::new();
     for _pass in 0..2 {
         for fd in &module.functions {
+            if fd.blocks.is_empty() || fd.role == erek_ir::FuncRole::SyntheticHarness {
+                continue;
+            }
             for &b in &fd.blocks {
                 let Some(bb) = module.block(b) else { continue };
                 for &iid in &bb.insts {
@@ -1124,6 +1391,9 @@ pub(crate) fn scan_arkui_v2(
     let mut proto_method_stores: HashMap<InstId, BTreeMap<Sym, Vec<FuncId>>> = HashMap::new();
     if !proto_to_cls.is_empty() {
         for fd in &module.functions {
+            if fd.blocks.is_empty() || fd.role == erek_ir::FuncRole::SyntheticHarness {
+                continue;
+            }
             for &b in &fd.blocks {
                 let Some(bb) = module.block(b) else { continue };
                 for &iid in &bb.insts {
@@ -1202,6 +1472,9 @@ pub(crate) fn scan_arkui_v2(
 
     let mut cls_owner_cid: HashMap<InstId, ClassId> = HashMap::new();
     for (fi, fd) in module.functions.iter().enumerate() {
+        if fd.blocks.is_empty() || fd.role == erek_ir::FuncRole::SyntheticHarness {
+            continue;
+        }
         let fid = FuncId::new(fi as u32);
         let f_cid = links.func_class(fid).unwrap_or(fd.class_id);
         for &b in &fd.blocks {
@@ -1261,6 +1534,9 @@ pub(crate) fn scan_arkui_v2(
         }
     }
     for (fi, fd) in module.functions.iter().enumerate() {
+        if fd.blocks.is_empty() || fd.role == erek_ir::FuncRole::SyntheticHarness {
+            continue;
+        }
         let fid = FuncId::new(fi as u32);
         for &b in &fd.blocks {
             let Some(bb) = module.block(b) else { continue };
@@ -1313,7 +1589,10 @@ pub(crate) fn scan_arkui_v2(
     let mut repeat_steps: BTreeMap<InstId, RepeatChainStep> = BTreeMap::new();
 
     let mut register_member_decorator =
-        |cls_site: InstId, prop_sym: Sym, dec: &AppliedDecorator| match dec.kind {
+        |cls_site: InstId,
+         prop_sym: Sym,
+         dec: &AppliedDecorator,
+         unresolved_syms: &mut BTreeSet<String>| match dec.kind {
             ArkUiDecoratorKind::Provider | ArkUiDecoratorKind::Consumer => {
                 let alias_sym = match dec.factory_args.as_deref() {
                     None | Some([]) => Some(prop_sym),
@@ -1407,6 +1686,7 @@ pub(crate) fn scan_arkui_v2(
                                                 psym,
                                                 &mut watched_paths,
                                                 &mut has_dynamic_path,
+                                                unresolved_syms,
                                             );
                                         } else {
                                             has_dynamic_path = true;
@@ -1419,6 +1699,7 @@ pub(crate) fn scan_arkui_v2(
                                             psym,
                                             &mut watched_paths,
                                             &mut has_dynamic_path,
+                                            unresolved_syms,
                                         );
                                     } else {
                                         has_dynamic_path = true;
@@ -1433,6 +1714,7 @@ pub(crate) fn scan_arkui_v2(
                                                     psym,
                                                     &mut watched_paths,
                                                     &mut has_dynamic_path,
+                                                    unresolved_syms,
                                                 );
                                             } else {
                                                 has_dynamic_path = true;
@@ -1448,6 +1730,7 @@ pub(crate) fn scan_arkui_v2(
                                             psym,
                                             &mut watched_paths,
                                             &mut has_dynamic_path,
+                                            unresolved_syms,
                                         );
                                     } else {
                                         has_dynamic_path = true;
@@ -1461,6 +1744,7 @@ pub(crate) fn scan_arkui_v2(
                                             psym,
                                             &mut watched_paths,
                                             &mut has_dynamic_path,
+                                            unresolved_syms,
                                         );
                                     } else {
                                         has_dynamic_path = true;
@@ -1475,6 +1759,7 @@ pub(crate) fn scan_arkui_v2(
                                         psym,
                                         &mut watched_paths,
                                         &mut has_dynamic_path,
+                                        unresolved_syms,
                                     );
                                 } else {
                                     has_dynamic_path = true;
@@ -1486,6 +1771,7 @@ pub(crate) fn scan_arkui_v2(
                                 psym,
                                 &mut watched_paths,
                                 &mut has_dynamic_path,
+                                unresolved_syms,
                             );
                         } else {
                             has_dynamic_path = true;
@@ -1520,7 +1806,7 @@ pub(crate) fn scan_arkui_v2(
     };
 
     for (fi, fd) in module.functions.iter().enumerate() {
-        if fd.blocks.is_empty() {
+        if fd.blocks.is_empty() || fd.role == erek_ir::FuncRole::SyntheticHarness {
             continue;
         }
         let fid = FuncId::new(fi as u32);
@@ -1604,7 +1890,12 @@ pub(crate) fn scan_arkui_v2(
                             if let Some(elems) = array_elems.get(&p_arr) {
                                 for &ev in elems {
                                     if let Some(dec) = resolve_decorator_elem(fid, ev) {
-                                        register_member_decorator(cls_site, prop_sym, &dec);
+                                        register_member_decorator(
+                                            cls_site,
+                                            prop_sym,
+                                            &dec,
+                                            &mut unresolved_syms,
+                                        );
                                     }
                                 }
                             }
@@ -1621,7 +1912,7 @@ pub(crate) fn scan_arkui_v2(
                             kind: dkind,
                             factory_args: None,
                         };
-                        register_member_decorator(cls_site, prop_sym, &dec);
+                        register_member_decorator(cls_site, prop_sym, &dec, &mut unresolved_syms);
                         continue;
                     }
                 }
@@ -1635,7 +1926,12 @@ pub(crate) fn scan_arkui_v2(
                     if let Some(cls_site) = resolve_proto_cls(args[0])
                         && let Some(prop_sym) = resolve_str_sym(args[1])
                     {
-                        register_member_decorator(cls_site, prop_sym, app_dec);
+                        register_member_decorator(
+                            cls_site,
+                            prop_sym,
+                            app_dec,
+                            &mut unresolved_syms,
+                        );
                     }
                     continue;
                 }
@@ -1826,8 +2122,12 @@ pub(crate) fn scan_arkui_v2(
                                 }
                             }
                         };
-                        let (key, key_name) =
-                            resolve_store_connect_key(module, explicit_key, type_cls_site);
+                        let (key, key_name) = resolve_store_connect_key(
+                            module,
+                            explicit_key,
+                            type_cls_site,
+                            &mut unresolved_syms,
+                        );
                         v2_store_connects.insert(
                             iid,
                             V2StoreConnectSpec {
@@ -1893,8 +2193,12 @@ pub(crate) fn scan_arkui_v2(
                                 "defaultCreator",
                             )
                             .is_some();
-                        let (key, key_name) =
-                            resolve_store_connect_key(module, explicit_key, type_cls_site);
+                        let (key, key_name) = resolve_store_connect_key(
+                            module,
+                            explicit_key,
+                            type_cls_site,
+                            &mut unresolved_syms,
+                        );
                         v2_store_connects.insert(
                             iid,
                             V2StoreConnectSpec {
@@ -1920,6 +2224,8 @@ pub(crate) fn scan_arkui_v2(
         }
     }
 
+    let used_const_string_analysis = const_strings.get().is_some();
+
     ArkUiV2Scan {
         val_cls,
         proto_to_cls,
@@ -1939,6 +2245,10 @@ pub(crate) fn scan_arkui_v2(
         v2_synthetic_store_seeds,
         v2_synthetic_monitor_calls,
         repeat_steps,
+        scanned_func_len,
+        scanned_sym_len,
+        used_const_string_analysis,
+        unresolved_sym_lookups: unresolved_syms.into_iter().collect(),
     }
 }
 
@@ -1946,16 +2256,17 @@ fn resolve_store_connect_key(
     module: &Module,
     explicit_key: ExplicitKey,
     type_cls_site: Option<InstId>,
+    unresolved_syms: &mut BTreeSet<String>,
 ) -> (Option<Sym>, Option<String>) {
     match explicit_key {
         ExplicitKey::Const(ksym, kname) => (Some(ksym), Some(kname)),
         ExplicitKey::Dynamic => (None, None),
-        ExplicitKey::Omitted => {
-            match type_cls_site.and_then(|cs| resolve_class_default_key_sym(module, cs)) {
-                Some((sym, clean_name)) => (Some(sym), Some(clean_name)),
-                None => (None, None),
-            }
-        }
+        ExplicitKey::Omitted => match type_cls_site.and_then(|cs| {
+            resolve_class_default_key_sym_tracking(module, cs, Some(unresolved_syms))
+        }) {
+            Some((sym, clean_name)) => (Some(sym), Some(clean_name)),
+            None => (None, None),
+        },
     }
 }
 
@@ -2140,33 +2451,29 @@ fn collect_class_instance_methods(
     out
 }
 
-fn try_plan_prepare_ohos_v2(
-    module: &Module,
-) -> Option<(ModuleLinkTable, StaticLexEnvIndex, ArkUiV2Scan)> {
+fn may_need_prepare_ohos_v2_fast(module: &Module) -> bool {
     if module.sym.get(OHOS_V2_STORE_SEED_GLOBAL).is_some()
         || module.sym.get(OHOS_V2_MONITOR_ARG_GLOBAL).is_some()
         || module.sym.get(OHOS_V2_IMONITOR_VALUE_FUNC).is_some()
     {
-        return None;
+        return false;
     }
     let has_v2_sym = module.sym.get("AppStorageV2").is_some()
         || module.sym.get("PersistenceV2").is_some()
         || module.sym.get("Monitor").is_some()
         || module.sym.get("SyncMonitor").is_some();
     if !has_v2_sym {
-        return None;
+        return false;
     }
-    if (0..module.sym.len()).any(|si| {
+    !(0..module.sym.len()).any(|si| {
         module
             .sym
             .resolve(Sym::new(si as u32))
             .is_some_and(|s| s.starts_with(OHOS_V2_SYNTH_MON_PREFIX))
-    }) {
-        return None;
-    }
-    let links = ModuleLinkTable::build_with_policy(module, None, crate::OHOS_SPECIFIER_POLICY);
-    let lex_env = StaticLexEnvIndex::build(module, &links);
-    let scan = scan_arkui_v2(module, &links, &lex_env);
+    })
+}
+
+fn scan_needs_prepare_ohos_v2(module: &Module, scan: &ArkUiV2Scan) -> bool {
     let needs_store_seed = scan
         .v2_store_connects
         .values()
@@ -2180,7 +2487,19 @@ fn try_plan_prepare_ohos_v2(
                         && resolved.iter().any(|&(msym, _)| msym == s.method_sym)
                 })
         });
-    (needs_store_seed || needs_monitor_lowering).then_some((links, lex_env, scan))
+    needs_store_seed || needs_monitor_lowering
+}
+
+fn try_plan_prepare_ohos_v2(
+    module: &Module,
+) -> Option<(ModuleLinkTable, StaticLexEnvIndex, ArkUiV2Scan)> {
+    if !may_need_prepare_ohos_v2_fast(module) {
+        return None;
+    }
+    let links = ModuleLinkTable::build_with_policy(module, None, crate::OHOS_SPECIFIER_POLICY);
+    let lex_env = StaticLexEnvIndex::build(module, &links);
+    let scan = scan_arkui_v2(module, &links, &lex_env);
+    scan_needs_prepare_ohos_v2(module, &scan).then_some((links, lex_env, scan))
 }
 
 /// Fast idempotent check returning `true` iff `module` contains unlowered ArkUI V2
@@ -2191,13 +2510,40 @@ pub(crate) fn needs_prepare_ohos_module(module: &Module) -> bool {
     try_plan_prepare_ohos_v2(module).is_some()
 }
 
+/// Copy-on-first-write counterpart to [`prepare_ohos_module`] that populates
+/// and preserves `links`, `lex_env`, and `Arc<ArkUiV2Scan>` inside `ctx` when
+/// no in-place ArkUI V2 lowering is needed (`0` `Module::clone()`), or mutates
+/// `module.to_mut()` and invalidates `ctx` on first write.
+pub(crate) fn prepare_ohos_module_cow(
+    module: &mut std::borrow::Cow<'_, Module>,
+    ctx: &mut erek_analysis::bridge::PrepareCtx,
+) -> erek_analysis::bridge::PrepareStatus {
+    if !may_need_prepare_ohos_v2_fast(module) {
+        return erek_analysis::bridge::PrepareStatus::Unchanged;
+    }
+    let scan = ensure_arkui_v2_scan(module, ctx);
+    if !scan_needs_prepare_ohos_v2(module, &scan) {
+        return erek_analysis::bridge::PrepareStatus::Unchanged;
+    }
+    let links = match ctx.cached_links() {
+        Some(links) => links,
+        None => ctx.ensure_links(module),
+    };
+    apply_prepare_ohos_v2(module.to_mut(), links, &scan);
+    ctx.invalidate_after_in_place_mutation();
+    erek_analysis::bridge::PrepareStatus::Mutated
+}
+
 /// Idempotently lower ArkUI V2 `AppStorageV2` / `PersistenceV2` store seeding and
 /// `@ObservedV2` `@Monitor` / `@SyncMonitor` reactive mutation dispatch in-place on `module`.
 pub(crate) fn prepare_ohos_module(module: &mut Module) {
-    let Some((links, _lex_env, mut scan)) = try_plan_prepare_ohos_v2(module) else {
+    let Some((links, _lex_env, scan)) = try_plan_prepare_ohos_v2(module) else {
         return;
     };
+    apply_prepare_ohos_v2(module, &links, &scan);
+}
 
+fn apply_prepare_ohos_v2(module: &mut Module, links: &ModuleLinkTable, scan: &ArkUiV2Scan) {
     // Pre-intern clean `Type.name` symbols for any connected `DefineClass` so default
     // class-name keys and explicit string keys share identical `Sym` IDs.
     let mut class_seed_keys: BTreeMap<InstId, Vec<Option<String>>> = BTreeMap::new();
@@ -2415,7 +2761,7 @@ pub(crate) fn prepare_ohos_module(module: &mut Module) {
     }
 
     // 3. Lower `@ObservedV2` and `@ComponentV2` `@Monitor` / `@SyncMonitor` reactive mutation dispatch.
-    scan.lower_v2_monitors(module, &links);
+    scan.lower_v2_monitors(module, links);
 }
 
 fn const_array_index(module: &Module, v: ValueId) -> Option<usize> {
@@ -2469,6 +2815,7 @@ fn record_monitor_path_sym(
     psym: Sym,
     watched_paths: &mut Vec<Vec<Sym>>,
     has_dynamic_path: &mut bool,
+    unresolved_syms: &mut BTreeSet<String>,
 ) {
     let Some(pstr) = module.sym.resolve(psym) else {
         *has_dynamic_path = true;
@@ -2487,15 +2834,21 @@ fn record_monitor_path_sym(
             malformed = true;
             break;
         }
-        if let Some(ssym) = module
-            .sym
-            .get(seg)
-            .or_else(|| module.sym.get(&format!("__ob_{seg}")))
-        {
-            segs.push(ssym);
-        } else {
-            all_present = false;
-            break;
+        match module.sym.get(seg) {
+            Some(ssym) => {
+                segs.push(ssym);
+            }
+            None => {
+                unresolved_syms.insert(seg.to_owned());
+                let ob_seg = format!("__ob_{seg}");
+                if let Some(ob_sym) = module.sym.get(&ob_seg) {
+                    segs.push(ob_sym);
+                } else {
+                    unresolved_syms.insert(ob_seg);
+                    all_present = false;
+                    break;
+                }
+            }
         }
     }
     if malformed {
@@ -2588,7 +2941,7 @@ impl ResolvedClassMonitor {
 }
 
 impl ArkUiV2Scan {
-    fn lower_v2_monitors(&mut self, module: &mut Module, links: &ModuleLinkTable) {
+    fn lower_v2_monitors(&self, module: &mut Module, links: &ModuleLinkTable) {
         let mut class_monitors: Vec<ResolvedClassMonitor> = Vec::new();
 
         for (&cls_site, specs) in &self.monitor_methods_by_class {
@@ -3191,7 +3544,6 @@ impl ArkUiV2Scan {
                             root_v,
                             cm.synth_sym,
                             mon_arg,
-                            &mut self.v2_synthetic_monitor_calls,
                             &mut new_insts,
                         );
                     }
@@ -3246,7 +3598,6 @@ impl ArkUiV2Scan {
                             this_v,
                             cm.synth_sym,
                             mon_arg,
-                            &mut self.v2_synthetic_monitor_calls,
                             &mut new_insts,
                         );
                     }
@@ -3785,7 +4136,6 @@ fn emit_synth_monitor_call(
     root_v: ValueId,
     synth_sym: Sym,
     mon_arg: ValueId,
-    synthetic_calls: &mut HashSet<InstId>,
     out: &mut Vec<InstId>,
 ) {
     let mfn_v = alloc_detached_inst_val(
@@ -3797,7 +4147,7 @@ fn emit_synth_monitor_call(
         },
         out,
     );
-    let (call_iid, _) = alloc_detached_inst_val_id(
+    let _ = alloc_detached_inst_val_id(
         module,
         b,
         Op::Call {
@@ -3808,7 +4158,6 @@ fn emit_synth_monitor_call(
         },
         out,
     );
-    synthetic_calls.insert(call_iid);
 }
 
 fn block_before_terminator_pos(module: &Module, b: BlockId) -> usize {
@@ -5230,5 +5579,983 @@ mod tests {
             5,
             "3 onVal + 1 onExtra + 1 onToken synthetic monitor dispatch calls must be emitted"
         );
+    }
+
+    #[test]
+    fn arkui_v2_scan_is_invariant_across_lifecycle_tail_harness_append() {
+        use erek_ir::consts::LitMethodKind;
+
+        let mut m = Module::new();
+        let g = m.sym.intern("_GLOBAL");
+        m.classes.push(ClassData::new(g, g));
+        let cid = ClassId::new(0);
+
+        let s_proto = m.sym.intern("prototype");
+        let s_token = m.sym.intern("token");
+        let s_on_token = m.sym.intern("onToken");
+        let s_build = m.sym.intern("build");
+        let s_init_render = m.sym.intern("initialRender");
+        let s_init_render_view = m.sym.intern("initialRenderView");
+        let s_each = m.sym.intern("each");
+        let s_make_observed = m.sym.intern("makeObserved");
+        let s_def_prop = m.sym.intern("defineProperty");
+        let s_get = m.sym.intern("get");
+
+        // 1. `@ObservedV2` model class `UserStore` with `@Monitor("token")`.
+        let (ctor_store, b_ctor_store) =
+            add_fn(&mut m, cid, "UserStore", FunctionKind::Constructor, 3);
+        let p_store_this = m.functions[ctor_store.index()].params[2];
+        let v_init_tok = load_str(&mut m, b_ctor_store, "seed");
+        emit_void(
+            &mut m,
+            b_ctor_store,
+            Op::StoreProp {
+                object: p_store_this,
+                name: s_token,
+                value: v_init_tok,
+            },
+        );
+        emit_void(&mut m, b_ctor_store, Op::Return { value: None });
+
+        let (f_on_token, b_on_tok) = add_fn(&mut m, cid, "onToken", FunctionKind::Function, 4);
+        emit_void(&mut m, b_on_tok, Op::Return { value: None });
+
+        // 2. `@Component` view class `HeaderCard` with `Repeat(...).each(...)` and `UIUtils.makeObserved(...)`.
+        let (ctor_header, b_ctor_hdr) =
+            add_fn(&mut m, cid, "HeaderCard", FunctionKind::Constructor, 3);
+        emit_void(&mut m, b_ctor_hdr, Op::Return { value: None });
+
+        let (f_hdr_render, b_hdr_render) =
+            add_fn(&mut m, cid, "initialRender", FunctionKind::Function, 3);
+        emit_void(&mut m, b_hdr_render, Op::Return { value: None });
+
+        let (f_each_cb, b_each_cb) = add_fn(&mut m, cid, "eachCb", FunctionKind::Function, 4);
+        emit_void(&mut m, b_each_cb, Op::Return { value: None });
+
+        let (f_hdr_build, b_hdr_build) = add_fn(&mut m, cid, "build", FunctionKind::Function, 3);
+        let empty_arr = emit_val(&mut m, b_hdr_build, Op::AllocArray { shape: None }).1;
+        let s_repeat = m.sym.intern("Repeat");
+        let repeat_fn = emit_val(
+            &mut m,
+            b_hdr_build,
+            Op::TryGetGlobal {
+                name: s_repeat,
+                default: None,
+            },
+        )
+        .1;
+        let rep_chain = emit_val(
+            &mut m,
+            b_hdr_build,
+            Op::Call {
+                callee: repeat_fn,
+                this: None,
+                args: vec![empty_arr],
+                kind: CallKind::Direct,
+            },
+        )
+        .1;
+        let each_fn = emit_val(
+            &mut m,
+            b_hdr_build,
+            Op::LoadProp {
+                object: rep_chain,
+                name: s_each,
+            },
+        )
+        .1;
+        let each_cl = alloc_closure(&mut m, b_hdr_build, f_each_cb);
+        let _ = emit_val(
+            &mut m,
+            b_hdr_build,
+            Op::Call {
+                callee: each_fn,
+                this: Some(rep_chain),
+                args: vec![each_cl],
+                kind: CallKind::Direct,
+            },
+        );
+        let empty_obj_shape = m.consts.push_object([]);
+        let raw_obj = emit_val(
+            &mut m,
+            b_hdr_build,
+            Op::AllocObject {
+                shape: empty_obj_shape,
+            },
+        )
+        .1;
+        let s_ui_utils = m.sym.intern("UIUtils");
+        let ui_utils = emit_val(
+            &mut m,
+            b_hdr_build,
+            Op::TryGetGlobal {
+                name: s_ui_utils,
+                default: None,
+            },
+        )
+        .1;
+        let make_obs_fn = emit_val(
+            &mut m,
+            b_hdr_build,
+            Op::LoadProp {
+                object: ui_utils,
+                name: s_make_observed,
+            },
+        )
+        .1;
+        let _ = emit_val(
+            &mut m,
+            b_hdr_build,
+            Op::Call {
+                callee: make_obs_fn,
+                this: Some(ui_utils),
+                args: vec![raw_obj],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_hdr_build, Op::Return { value: None });
+
+        // 3. `@Entry @ComponentV2` view class `MainPage` with `@Provider` and `@Computed` getter.
+        let (ctor_page, b_ctor_page) =
+            add_fn(&mut m, cid, "MainPage", FunctionKind::Constructor, 3);
+        emit_void(&mut m, b_ctor_page, Op::Return { value: None });
+
+        let (f_page_render, b_page_render) =
+            add_fn(&mut m, cid, "initialRenderView", FunctionKind::Function, 3);
+        emit_void(&mut m, b_page_render, Op::Return { value: None });
+
+        let (f_computed_get, b_comp_get) =
+            add_fn(&mut m, cid, "computedVal", FunctionKind::Getter, 3);
+        emit_void(&mut m, b_comp_get, Op::Return { value: None });
+
+        // `func_main_0` wiring all classes and decorators.
+        let (_, b_main) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+        let c_ns0 = m.consts.push(Const::Int32(0));
+        let empty_members = m.consts.push_array(vec![c_ns0]);
+
+        let cls_store = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: ctor_store,
+                heritage: None,
+                members: empty_members,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        )
+        .1;
+        let s_obs_v2 = m.sym.intern("ObservedV2");
+        let obs_v2_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_obs_v2,
+                default: None,
+            },
+        )
+        .1;
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: obs_v2_fn,
+                this: None,
+                args: vec![cls_store],
+                kind: CallKind::Direct,
+            },
+        );
+        let proto_store = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: cls_store,
+                name: s_proto,
+            },
+        )
+        .1;
+        let cl_on_token = alloc_closure(&mut m, b_main, f_on_token);
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: proto_store,
+                name: s_on_token,
+                value: cl_on_token,
+            },
+        );
+        let s_monitor = m.sym.intern("Monitor");
+        let mon_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_monitor,
+                default: None,
+            },
+        )
+        .1;
+        let k_tok = load_str(&mut m, b_main, "token");
+        let mon_dec = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: mon_fn,
+                this: None,
+                args: vec![k_tok],
+                kind: CallKind::Direct,
+            },
+        )
+        .1;
+        let k_on_tok = load_str(&mut m, b_main, "onToken");
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: mon_dec,
+                this: None,
+                args: vec![proto_store, k_on_tok],
+                kind: CallKind::Direct,
+            },
+        );
+
+        let c_k_ir = m.consts.push(Const::String(s_init_render));
+        let c_m_ir = m.consts.push(Const::MethodRef {
+            func: f_hdr_render,
+            kind: LitMethodKind::Method,
+        });
+        let c_aff0 = m.consts.push(Const::MethodAffiliate(0));
+        let c_k_build = m.consts.push(Const::String(s_build));
+        let c_m_build = m.consts.push(Const::MethodRef {
+            func: f_hdr_build,
+            kind: LitMethodKind::Method,
+        });
+        let c_ns2 = m.consts.push(Const::Int32(2));
+        let hdr_members = m.consts.push_array(vec![
+            c_k_ir, c_m_ir, c_aff0, c_k_build, c_m_build, c_aff0, c_ns2,
+        ]);
+        let cls_header = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: ctor_header,
+                heritage: None,
+                members: hdr_members,
+                member_attrs: Vec::new(),
+                count: 2,
+            })),
+        )
+        .1;
+        let s_comp = m.sym.intern("Component");
+        let comp_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_comp,
+                default: None,
+            },
+        )
+        .1;
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: comp_fn,
+                this: None,
+                args: vec![cls_header],
+                kind: CallKind::Direct,
+            },
+        );
+
+        let cls_page = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: ctor_page,
+                heritage: None,
+                members: empty_members,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        )
+        .1;
+        let proto_page = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: cls_page,
+                name: s_proto,
+            },
+        )
+        .1;
+        let cl_page_render = alloc_closure(&mut m, b_main, f_page_render);
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: proto_page,
+                name: s_init_render_view,
+                value: cl_page_render,
+            },
+        );
+        let s_provider = m.sym.intern("Provider");
+        let prov_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_provider,
+                default: None,
+            },
+        )
+        .1;
+        let k_shared = load_str(&mut m, b_main, "sharedToken");
+        let prov_dec = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: prov_fn,
+                this: None,
+                args: vec![k_shared],
+                kind: CallKind::Direct,
+            },
+        )
+        .1;
+        let k_prop = load_str(&mut m, b_main, "tokenProp");
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: prov_dec,
+                this: None,
+                args: vec![proto_page, k_prop],
+                kind: CallKind::Direct,
+            },
+        );
+
+        let s_object = m.sym.intern("Object");
+        let obj_global = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_object,
+                default: None,
+            },
+        )
+        .1;
+        let def_prop_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: obj_global,
+                name: s_def_prop,
+            },
+        )
+        .1;
+        let desc_obj = emit_val(
+            &mut m,
+            b_main,
+            Op::AllocObject {
+                shape: empty_obj_shape,
+            },
+        )
+        .1;
+        let cl_get = alloc_closure(&mut m, b_main, f_computed_get);
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: desc_obj,
+                name: s_get,
+                value: cl_get,
+            },
+        );
+        let k_comp_val = load_str(&mut m, b_main, "computedVal");
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: def_prop_fn,
+                this: Some(obj_global),
+                args: vec![proto_page, k_comp_val, desc_obj],
+                kind: CallKind::Direct,
+            },
+        );
+
+        let dec_arr = emit_val(&mut m, b_main, Op::AllocArray { shape: None }).1;
+        let s_entry = m.sym.intern("Entry");
+        let entry_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_entry,
+                default: None,
+            },
+        )
+        .1;
+        let s_comp_v2 = m.sym.intern("ComponentV2");
+        let comp_v2_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_comp_v2,
+                default: None,
+            },
+        )
+        .1;
+        let c_i0 = m.consts.push(Const::Int32(0));
+        let v_i0 = emit_val(&mut m, b_main, Op::LoadConst(c_i0)).1;
+        let c_i1 = m.consts.push(Const::Int32(1));
+        let v_i1 = emit_val(&mut m, b_main, Op::LoadConst(c_i1)).1;
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StorePropIdx {
+                object: dec_arr,
+                index: v_i0,
+                value: entry_fn,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StorePropIdx {
+                object: dec_arr,
+                index: v_i1,
+                value: comp_v2_fn,
+            },
+        );
+        let s_ts_dec = m.sym.intern("__decorate");
+        let ts_dec_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_ts_dec,
+                default: None,
+            },
+        )
+        .1;
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: ts_dec_fn,
+                this: None,
+                args: vec![dec_arr, cls_page],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_main, Op::Return { value: None });
+
+        assert!(verify_module(&m).is_ok());
+
+        let links_before = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+        let lex_before = StaticLexEnvIndex::build(&m, &links_before);
+        reset_scan_arkui_v2_count();
+        let scan_before = scan_arkui_v2(&m, &links_before, &lex_before);
+        assert_eq!(scan_arkui_v2_count(), 1);
+        assert_eq!(scan_before.view_decorated_classes.len(), 2);
+        assert_eq!(scan_before.observed_model_classes.len(), 1);
+        assert_eq!(scan_before.v2_context_props.len(), 1);
+        assert_eq!(scan_before.define_property_accessors.len(), 1);
+        assert_eq!(scan_before.ui_utils_identity_calls.len(), 1);
+        assert_eq!(scan_before.repeat_steps.len(), 2);
+        assert_eq!(scan_before.monitor_methods_by_class.len(), 1);
+        assert!(scan_before.approx_heap_bytes() > 0);
+
+        let plan = crate::lifecycle::plan_ohos_entry_model(&m, &links_before, None);
+        assert!(plan.needs_harness());
+        let mut m_aug = m.clone();
+        let harness = plan.append(&mut m_aug);
+        let harness_fid = harness
+            .func
+            .expect("multi-component ArkUI module must append lifecycle harness");
+        assert_eq!(
+            m_aug.func(harness_fid).map(|f| f.role),
+            Some(FuncRole::SyntheticHarness)
+        );
+        assert!(verify_module(&m_aug).is_ok());
+
+        let links_after =
+            ModuleLinkTable::build_with_policy(&m_aug, harness.func, OHOS_SPECIFIER_POLICY);
+        let lex_after = StaticLexEnvIndex::build(&m_aug, &links_after);
+        let scan_after = scan_arkui_v2(&m_aug, &links_after, &lex_after);
+        assert!(scan_before.unresolved_sym_lookups.is_empty());
+        assert!(scan_before.is_valid_for_module(&m_aug));
+        assert!(
+            scan_before.semantically_eq(&scan_after),
+            "scan_arkui_v2 must produce semantically identical ArkUiV2Scan before and after EntryPlan::append"
+        );
+    }
+
+    #[test]
+    fn arkui_v2_scan_refreshes_when_tail_harness_interns_previously_absent_monitor_or_class_symbols()
+     {
+        use std::sync::Arc;
+
+        use erek_analysis::bridge::{AnalysisPlatform, ModuleShape, PrepareCtx};
+        use erek_ir::consts::LitMethodKind;
+
+        use crate::bridge::OhosAnalysisModel;
+
+        let mut m = Module::new();
+        let g = m.sym.intern("_GLOBAL");
+        m.classes.push(ClassData::new(g, g));
+        let cid = ClassId::new(0);
+
+        let s_proto = m.sym.intern("prototype");
+        let s_name = m.sym.intern("name");
+        let s_on_item_name = m.sym.intern("onItemName");
+        let s_build = m.sym.intern("build");
+        let s_each = m.sym.intern("each");
+
+        // Constructor named `#=#PrefixedModel` where clean name `PrefixedModel` is NOT yet interned.
+        let (ctor_prefixed, b_cp) = add_fn(
+            &mut m,
+            cid,
+            "#=#PrefixedModel",
+            FunctionKind::Constructor,
+            3,
+        );
+        let p_cp_this = m.functions[ctor_prefixed.index()].params[2];
+        let v_seed_name = load_str(&mut m, b_cp, "init");
+        emit_void(
+            &mut m,
+            b_cp,
+            Op::StoreProp {
+                object: p_cp_this,
+                name: s_name,
+                value: v_seed_name,
+            },
+        );
+        emit_void(&mut m, b_cp, Op::Return { value: None });
+
+        // `@ComponentV2` view with `@Monitor("item.name")` and `Repeat(arr).each(cb)`, where
+        // `"item.name"` and `"name"` are interned prior to `EntryPlan::append`, while `"item"`
+        // is NOT interned until `EntryPlan::append` pre-interns `"item"` for `Repeat`.
+        let (ctor_view, b_cv) = add_fn(
+            &mut m,
+            cid,
+            "RepeatMonitorView",
+            FunctionKind::Constructor,
+            3,
+        );
+        emit_void(&mut m, b_cv, Op::Return { value: None });
+
+        let (f_on_item_name, b_mon) = add_fn(&mut m, cid, "onItemName", FunctionKind::Function, 4);
+        emit_void(&mut m, b_mon, Op::Return { value: None });
+
+        let (f_each_cb, b_ecb) = add_fn(&mut m, cid, "eachCb", FunctionKind::Function, 4);
+        emit_void(&mut m, b_ecb, Op::Return { value: None });
+
+        let (f_build, b_build) = add_fn(&mut m, cid, "build", FunctionKind::Function, 3);
+        let arr_v = emit_val(&mut m, b_build, Op::AllocArray { shape: None }).1;
+        let s_repeat = m.sym.intern("Repeat");
+        let repeat_fn = emit_val(
+            &mut m,
+            b_build,
+            Op::TryGetGlobal {
+                name: s_repeat,
+                default: None,
+            },
+        )
+        .1;
+        let rep_v = emit_val(
+            &mut m,
+            b_build,
+            Op::Call {
+                callee: repeat_fn,
+                this: None,
+                args: vec![arr_v],
+                kind: CallKind::Direct,
+            },
+        )
+        .1;
+        let each_fn = emit_val(
+            &mut m,
+            b_build,
+            Op::LoadProp {
+                object: rep_v,
+                name: s_each,
+            },
+        )
+        .1;
+        let each_cl = alloc_closure(&mut m, b_build, f_each_cb);
+        let _ = emit_val(
+            &mut m,
+            b_build,
+            Op::Call {
+                callee: each_fn,
+                this: Some(rep_v),
+                args: vec![each_cl],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_build, Op::Return { value: None });
+
+        let (_, b_main) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+        let c_ns0 = m.consts.push(Const::Int32(0));
+        let empty_members = m.consts.push_array(vec![c_ns0]);
+        let cls_prefixed = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: ctor_prefixed,
+                heritage: None,
+                members: empty_members,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        )
+        .1;
+        let s_asv2 = m.sym.intern("AppStorageV2");
+        let asv2_g = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_asv2,
+                default: None,
+            },
+        )
+        .1;
+        let s_connect = m.sym.intern("connect");
+        let connect_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: asv2_g,
+                name: s_connect,
+            },
+        )
+        .1;
+        let (connect_iid, _) = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: connect_fn,
+                this: Some(asv2_g),
+                args: vec![cls_prefixed],
+                kind: CallKind::Direct,
+            },
+        );
+
+        let c_aff0 = m.consts.push(Const::MethodAffiliate(0));
+        let c_k_build = m.consts.push(Const::String(s_build));
+        let c_m_build = m.consts.push(Const::MethodRef {
+            func: f_build,
+            kind: LitMethodKind::Method,
+        });
+        let c_ns1 = m.consts.push(Const::Int32(1));
+        let view_members = m
+            .consts
+            .push_array(vec![c_k_build, c_m_build, c_aff0, c_ns1]);
+        let (view_cls_site, cls_view) = emit_val(
+            &mut m,
+            b_main,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: ctor_view,
+                heritage: None,
+                members: view_members,
+                member_attrs: Vec::new(),
+                count: 1,
+            })),
+        );
+        let s_comp_v2 = m.sym.intern("ComponentV2");
+        let comp_v2_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_comp_v2,
+                default: None,
+            },
+        )
+        .1;
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: comp_v2_fn,
+                this: None,
+                args: vec![cls_view],
+                kind: CallKind::Direct,
+            },
+        );
+        let proto_view = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: cls_view,
+                name: s_proto,
+            },
+        )
+        .1;
+        let cl_mon = alloc_closure(&mut m, b_main, f_on_item_name);
+        emit_void(
+            &mut m,
+            b_main,
+            Op::StoreProp {
+                object: proto_view,
+                name: s_on_item_name,
+                value: cl_mon,
+            },
+        );
+        let s_monitor = m.sym.intern("Monitor");
+        let mon_fn = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_monitor,
+                default: None,
+            },
+        )
+        .1;
+        let k_item_name = load_str(&mut m, b_main, "item.name");
+        let mon_dec = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: mon_fn,
+                this: None,
+                args: vec![k_item_name],
+                kind: CallKind::Direct,
+            },
+        )
+        .1;
+        let k_on_item_name = load_str(&mut m, b_main, "onItemName");
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: mon_dec,
+                this: None,
+                args: vec![proto_view, k_on_item_name],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_main, Op::Return { value: None });
+
+        assert!(verify_module(&m).is_ok());
+        assert!(m.sym.get("item").is_none());
+        assert!(m.sym.get("__ob_item").is_none());
+        assert!(m.sym.get("PrefixedModel").is_none());
+
+        let model = OhosAnalysisModel::new();
+        let mut ctx = PrepareCtx::new(model.specifier_policy_chain());
+        let pre_scan = ensure_arkui_v2_scan(&m, &mut ctx);
+        assert!(pre_scan.is_valid_for_module(&m));
+        assert!(
+            pre_scan.unresolved_sym_lookups.contains(&"item".to_owned())
+                && pre_scan
+                    .unresolved_sym_lookups
+                    .contains(&"__ob_item".to_owned())
+                && pre_scan
+                    .unresolved_sym_lookups
+                    .contains(&"PrefixedModel".to_owned()),
+            "pre-append scan must record uninterned monitor path segments and clean class default keys"
+        );
+        assert!(
+            pre_scan.monitor_methods_by_class[&view_cls_site][0]
+                .watched_paths
+                .is_empty(),
+            "before \"item\" is interned, watched_paths for \"item.name\" is empty"
+        );
+
+        let plan = model.plan_entry_with_ctx(&m, &mut ctx, None);
+        assert!(plan.needs_harness());
+        let prev_shape = ModuleShape::of(&m);
+        let mut m_post = m.clone();
+        let harness = plan.append(&mut m_post);
+        assert!(harness.func.is_some());
+        let s_item = m_post
+            .sym
+            .get("item")
+            .expect("EntryPlan::append must intern \"item\" when Repeat is present");
+        ctx.extend_tail_appended(&m_post, prev_shape);
+
+        assert!(
+            !pre_scan.is_valid_for_module(&m_post),
+            "interning \"item\" during EntryPlan::append must invalidate pre_scan"
+        );
+
+        let refreshed = ensure_arkui_v2_scan(&m_post, &mut ctx);
+        assert!(!Arc::ptr_eq(&pre_scan, &refreshed));
+        assert!(refreshed.is_valid_for_module(&m_post));
+        assert_eq!(
+            refreshed.monitor_methods_by_class[&view_cls_site][0].watched_paths,
+            vec![vec![s_item, s_name]]
+        );
+
+        let links_fresh =
+            ModuleLinkTable::build_with_policy(&m_post, harness.func, OHOS_SPECIFIER_POLICY);
+        let lex_fresh = StaticLexEnvIndex::build(&m_post, &links_fresh);
+        let fresh_post_harness_scan = scan_arkui_v2(&m_post, &links_fresh, &lex_fresh);
+        assert!(refreshed.semantically_eq(&fresh_post_harness_scan));
+
+        let reactive_ctx = model.build_reactive_model_with_ctx(&m_post, &mut ctx);
+        let reactive_fresh = model.build_reactive_model(&m_post, &links_fresh);
+        assert_eq!(
+            reactive_ctx.view_lifecycle_methods,
+            reactive_fresh.view_lifecycle_methods
+        );
+        assert_eq!(
+            reactive_ctx.view_render_calls,
+            reactive_fresh.view_render_calls
+        );
+
+        // Also verify clean class-name interning invalidates `resolve_class_default_key_sym` fallback.
+        let s_prefixed = m_post.sym.intern("PrefixedModel");
+        assert!(!refreshed.is_valid_for_module(&m_post));
+        let refreshed_cls = ensure_arkui_v2_scan(&m_post, &mut ctx);
+        assert_eq!(
+            refreshed_cls.v2_store_connects[&connect_iid].key,
+            Some(s_prefixed)
+        );
+        let fresh_after_cls = scan_arkui_v2(&m_post, &links_fresh, &lex_fresh);
+        assert!(refreshed_cls.semantically_eq(&fresh_after_cls));
+    }
+
+    #[test]
+    fn arkui_v2_scan_connect_helper_key_is_invariant_across_zero_arg_synthetic_harness_call() {
+        use std::sync::Arc;
+
+        use erek_analysis::bridge::{AnalysisPlatform, ModuleShape, PrepareCtx};
+
+        use crate::bridge::OhosAnalysisModel;
+
+        let mut m = Module::new();
+        let g = m.sym.intern("_GLOBAL");
+        m.classes.push(ClassData::new(g, g));
+        let cid = ClassId::new(0);
+
+        // `function connectHelper(k) { return AppStorageV2.connect(T, k); }`
+        let (f_helper, b_helper) = add_fn(&mut m, cid, "connectHelper", FunctionKind::Function, 4);
+        m.functions[f_helper.index()].modifiers =
+            erek_ir::Modifiers::PUBLIC.union(erek_ir::Modifiers::STATIC);
+        let p_k = m.functions[f_helper.index()].params[3];
+        let s_t = m.sym.intern("UnresolvedStoreType");
+        let t_val = emit_val(
+            &mut m,
+            b_helper,
+            Op::TryGetGlobal {
+                name: s_t,
+                default: None,
+            },
+        )
+        .1;
+        let s_asv2 = m.sym.intern("AppStorageV2");
+        let asv2_g = emit_val(
+            &mut m,
+            b_helper,
+            Op::TryGetGlobal {
+                name: s_asv2,
+                default: None,
+            },
+        )
+        .1;
+        let s_connect = m.sym.intern("connect");
+        let connect_fn = emit_val(
+            &mut m,
+            b_helper,
+            Op::LoadProp {
+                object: asv2_g,
+                name: s_connect,
+            },
+        )
+        .1;
+        let (connect_iid, connected) = emit_val(
+            &mut m,
+            b_helper,
+            Op::Call {
+                callee: connect_fn,
+                this: Some(asv2_g),
+                args: vec![t_val, p_k],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_helper,
+            Op::Return {
+                value: Some(connected),
+            },
+        );
+
+        // Normal caller `func_main_0` invoking `connectHelper("a")`.
+        let (f_main, b_main) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+        m.functions[f_main.index()].modifiers =
+            erek_ir::Modifiers::PUBLIC.union(erek_ir::Modifiers::STATIC);
+        let cl_helper = alloc_closure(&mut m, b_main, f_helper);
+        let v_a = load_str(&mut m, b_main, "a");
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: cl_helper,
+                this: None,
+                args: vec![v_a],
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_main, Op::Return { value: None });
+
+        assert!(verify_module(&m).is_ok());
+
+        let model = OhosAnalysisModel::new();
+        let mut ctx = PrepareCtx::new(model.specifier_policy_chain());
+        let cached = ensure_arkui_v2_scan(&m, &mut ctx);
+        assert!(cached.used_const_string_analysis);
+        assert!(cached.is_valid_for_module(&m));
+        assert_eq!(
+            cached.v2_store_connects[&connect_iid].key_name.as_deref(),
+            Some("a")
+        );
+
+        // Append a `FuncRole::SyntheticHarness` tail function calling `connectHelper()` with 0 args.
+        let prev_shape = ModuleShape::of(&m);
+        let (f_harness, b_harness) = add_fn(
+            &mut m,
+            cid,
+            "__erek_zero_arg_harness__",
+            FunctionKind::Function,
+            0,
+        );
+        m.functions[f_harness.index()].modifiers =
+            erek_ir::Modifiers::PUBLIC.union(erek_ir::Modifiers::STATIC);
+        m.functions[f_harness.index()].role = FuncRole::SyntheticHarness;
+        let cl_harness_target = alloc_closure(&mut m, b_harness, f_helper);
+        let _ = emit_val(
+            &mut m,
+            b_harness,
+            Op::Call {
+                callee: cl_harness_target,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        emit_void(&mut m, b_harness, Op::Return { value: None });
+        assert!(verify_module(&m).is_ok());
+
+        ctx.extend_tail_appended(&m, prev_shape);
+        assert!(
+            !cached.is_valid_for_module(&m),
+            "pre-harness scan that consulted ConstStringAnalysis must refresh after tail harness append"
+        );
+        let refreshed_after = ensure_arkui_v2_scan(&m, &mut ctx);
+        assert!(!Arc::ptr_eq(&cached, &refreshed_after));
+        assert!(refreshed_after.is_valid_for_module(&m));
+        assert_eq!(refreshed_after.v2_store_connects[&connect_iid].key, None);
+        assert_eq!(
+            refreshed_after.v2_store_connects[&connect_iid].key_name,
+            None
+        );
+
+        let links_post =
+            ModuleLinkTable::build_with_policy(&m, Some(f_harness), OHOS_SPECIFIER_POLICY);
+        let lex_post = StaticLexEnvIndex::build(&m, &links_post);
+        let fresh_post_harness_scan = scan_arkui_v2(&m, &links_post, &lex_post);
+        assert_eq!(
+            fresh_post_harness_scan.v2_store_connects[&connect_iid].key,
+            None
+        );
+        assert!(refreshed_after.semantically_eq(&fresh_post_harness_scan));
     }
 }

@@ -37,11 +37,12 @@ use erek_ir::module::{ClassRole, Dialect, FunctionKind, Modifiers, Module};
 use erek_ir::op::{CallKind, ClassMemberValue, CmpOp, Op};
 use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy};
 
-use crate::lifecycle::{OhosSymbols, plan_ohos_entry_model};
+use crate::lifecycle::{OhosSymbols, plan_ohos_entry_model, plan_ohos_entry_model_with_ctx};
 use crate::ohmurl::OHOS_SPECIFIER_POLICY;
 use crate::reactive::{
     DEFAULT_V2_STORAGE_DOMAIN, OhosChannelDomains, OhosChannels,
-    build_ohos_reactive_index_with_lex_env_and_all_channels, default_v2_storage_domain,
+    build_ohos_reactive_index_with_ctx, build_ohos_reactive_index_with_lex_env_and_all_channels,
+    default_v2_storage_domain,
 };
 
 const TURBO_BASES: &[&str] = &[
@@ -170,6 +171,22 @@ impl AnalysisPlatform for OhosAnalysisModel {
         crate::interop::prepare_interop_module(module);
     }
 
+    fn prepare_module_cow(
+        &self,
+        module: &mut std::borrow::Cow<'_, Module>,
+        ctx: &mut erek_analysis::bridge::PrepareCtx,
+    ) -> erek_analysis::bridge::PrepareStatus {
+        let v2_status = crate::reactive::arkui_v2::prepare_ohos_module_cow(module, ctx);
+        let interop_status = crate::interop::prepare_interop_module_cow(module, ctx);
+        if v2_status == erek_analysis::bridge::PrepareStatus::Mutated
+            || interop_status == erek_analysis::bridge::PrepareStatus::Mutated
+        {
+            erek_analysis::bridge::PrepareStatus::Mutated
+        } else {
+            erek_analysis::bridge::PrepareStatus::Unchanged
+        }
+    }
+
     fn plan_entry(
         &self,
         module: &Module,
@@ -179,9 +196,32 @@ impl AnalysisPlatform for OhosAnalysisModel {
         plan_ohos_entry_model(module, links, manifest_json)
     }
 
+    fn plan_entry_with_ctx(
+        &self,
+        module: &Module,
+        ctx: &mut erek_analysis::bridge::PrepareCtx,
+        manifest_json: Option<&str>,
+    ) -> EntryPlan {
+        plan_ohos_entry_model_with_ctx(module, ctx, manifest_json)
+    }
+
     fn build_reactive_model(&self, module: &Module, links: &ModuleLinkTable) -> ReactiveModelIndex {
         let lex_env = StaticLexEnvIndex::build(module, links);
         self.build_reactive_model_with_lex_env(module, links, &lex_env)
+    }
+
+    fn build_reactive_model_with_ctx(
+        &self,
+        module: &Module,
+        ctx: &mut erek_analysis::bridge::PrepareCtx,
+    ) -> ReactiveModelIndex {
+        build_ohos_reactive_index_with_ctx(
+            module,
+            ctx,
+            self.channels,
+            self.v2_storage,
+            self.bridge_host,
+        )
     }
 
     fn canary_policy(&self) -> ChannelCanaryPolicy {

@@ -40,7 +40,7 @@ mod harness;
 mod resolve;
 
 pub use self::harness::{plan_rn_entry_model, synthesize_rn_harness};
-pub(crate) use self::resolve::resolve_rn_callee_name;
+pub(crate) use self::resolve::resolve_rn_callee_name_indexed;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -56,7 +56,7 @@ use self::resolve::{
     extract_named_object_props, index_cjs_default_exports, index_module_class_defs,
     resolve_component_values, resolve_provider_targets,
 };
-use crate::metro::peel_closure_func;
+use crate::metro::{InteropCalleeIndex, peel_closure_func};
 
 /// Synthetic global and lifecycle-harness symbol names used by React Native
 /// entry planning, guest bridge wiring, and taint seeding.
@@ -133,6 +133,7 @@ pub struct DiscoveredRnEntry {
 struct DiscoveryState<'a> {
     module: &'a Module,
     links: &'a ModuleLinkTable,
+    interop_idx: InteropCalleeIndex<'a>,
     class_defs: BTreeMap<ValueId, ClassDefSummary>,
     cjs_exports: BTreeMap<FuncId, Vec<ValueId>>,
     seen_keys: BTreeSet<(RnEntryKind, FuncId)>,
@@ -150,6 +151,7 @@ pub fn discover_rn_entries(
     let mut st = DiscoveryState {
         module,
         links,
+        interop_idx: InteropCalleeIndex::new(module),
         class_defs: index_module_class_defs(module),
         cjs_exports: index_cjs_default_exports(module),
         seen_keys: BTreeSet::new(),
@@ -177,7 +179,13 @@ pub fn discover_rn_entries(
                     continue;
                 };
 
-                let callee_name = resolve_rn_callee_name(module, links, caller_fid, *callee);
+                let callee_name = resolve_rn_callee_name_indexed(
+                    module,
+                    links,
+                    &mut st.interop_idx,
+                    caller_fid,
+                    *callee,
+                );
 
                 if matches!(kind, CallKind::Direct | CallKind::Dynamic)
                     && let Some(cname) = callee_name.as_deref()
@@ -198,6 +206,7 @@ pub fn discover_rn_entries(
                             if let Some(&mod_arg) = args.get(1) {
                                 let methods = collect_object_callable_props(
                                     module,
+                                    &mut st.interop_idx,
                                     caller_fid,
                                     mod_arg,
                                     &st.class_defs,
@@ -290,6 +299,7 @@ pub fn discover_rn_entries(
 /// Whether `module` contains at least one JS-side `DeviceEventEmitter.emit(...)` call.
 #[must_use]
 pub(crate) fn module_has_device_emitter_emit(module: &Module, links: &ModuleLinkTable) -> bool {
+    let mut interop_idx = InteropCalleeIndex::new(module);
     for (fi, fd) in module.functions.iter().enumerate() {
         if fd.is_external || fd.blocks.is_empty() {
             continue;
@@ -308,7 +318,14 @@ pub(crate) fn module_has_device_emitter_emit(module: &Module, links: &ModuleLink
                     ..
                 }) = module.inst(iid)
                     && matches!(
-                        resolve_rn_callee_name(module, links, fid, *callee).as_deref(),
+                        resolve_rn_callee_name_indexed(
+                            module,
+                            links,
+                            &mut interop_idx,
+                            fid,
+                            *callee
+                        )
+                        .as_deref(),
                         Some("DeviceEventEmitter.emit" | "RCTDeviceEventEmitter.emit")
                     )
                 {
@@ -337,6 +354,7 @@ fn record_app_registry_entry(
     let returned = resolve_provider_targets(
         st.module,
         st.links,
+        &mut st.interop_idx,
         prov_fid,
         &st.class_defs,
         &st.cjs_exports,
@@ -401,9 +419,9 @@ fn inspect_jsx_or_component_call(
     });
 
     let (elem_name, props_opt) = if is_jsx_factory {
-        let ename = args
-            .first()
-            .and_then(|&t| resolve_rn_callee_name(st.module, st.links, caller_fid, t));
+        let ename = args.first().and_then(|&t| {
+            resolve_rn_callee_name_indexed(st.module, st.links, &mut st.interop_idx, caller_fid, t)
+        });
         (ename, args.get(1).copied())
     } else {
         (callee_name.map(str::to_owned), args.first().copied())
@@ -415,16 +433,29 @@ fn inspect_jsx_or_component_call(
     };
 
     if ename == "WebView" || ename.ends_with(".WebView") {
-        for (_, cbv) in extract_named_object_props(st.module, caller_fid, props_val, "onMessage") {
+        for (_, cbv) in extract_named_object_props(
+            st.module,
+            &mut st.interop_idx,
+            caller_fid,
+            props_val,
+            "onMessage",
+        ) {
             if let Some(cb_fid) = peel_closure_func(st.module, cbv) {
                 push_callback_entry(st, cb_fid, RnEntryKind::WebViewMessageHandler);
             }
         }
     } else if ename == "Screen" || ename.ends_with(".Screen") {
-        let comp_vals = extract_named_object_props(st.module, caller_fid, props_val, "component");
+        let comp_vals = extract_named_object_props(
+            st.module,
+            &mut st.interop_idx,
+            caller_fid,
+            props_val,
+            "component",
+        );
         for target in resolve_component_values(
             st.module,
             st.links,
+            &mut st.interop_idx,
             comp_vals,
             &st.class_defs,
             &st.cjs_exports,
@@ -485,7 +516,13 @@ fn push_callback_entry(st: &mut DiscoveryState<'_>, cb_fid: FuncId, kind: RnEntr
 }
 
 fn collect_static_nav_routes(st: &mut DiscoveryState<'_>, caller_fid: FuncId, routes_val: ValueId) {
-    let methods = collect_object_callable_props(st.module, caller_fid, routes_val, &st.class_defs);
+    let methods = collect_object_callable_props(
+        st.module,
+        &mut st.interop_idx,
+        caller_fid,
+        routes_val,
+        &st.class_defs,
+    );
     for fids in methods.values() {
         for &fid in fids {
             push_screen_target(st, ComponentTarget::Func(fid));
@@ -496,7 +533,9 @@ fn collect_static_nav_routes(st: &mut DiscoveryState<'_>, caller_fid: FuncId, ro
         if let Some(sum) = st.class_defs.get(&pv).cloned() {
             push_screen_target(st, ComponentTarget::Class(sum));
         } else {
-            for (_, screen_v) in extract_named_object_props(st.module, caller_fid, pv, "screen") {
+            for (_, screen_v) in
+                extract_named_object_props(st.module, &mut st.interop_idx, caller_fid, pv, "screen")
+            {
                 let psv = peel_movs(st.module, screen_v);
                 if let Some(sum) = st.class_defs.get(&psv).cloned() {
                     push_screen_target(st, ComponentTarget::Class(sum));

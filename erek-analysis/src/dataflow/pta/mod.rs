@@ -68,6 +68,10 @@ pub use session::PtaSession;
 
 #[cfg(test)]
 use env::{EnvChain, join_chains};
+#[cfg(test)]
+pub(crate) use solver::{
+    arm_test_pta_cancel_after_closed_dispatch, arm_test_pta_cancel_before_try_finish_return,
+};
 
 /// Default combined solver step budget charged across propagated delta
 /// `(pointer, object)` facts, lexical-environment capture-site joins, and
@@ -503,9 +507,15 @@ pub struct PtaConfig {
     /// recorded `1-CFA` activations collapse into `PackedCtx::COLLAPSED`
     /// (`None` disables collapsing; `Some(0)` collapses all callees; `#98`).
     pub context_collapse_threshold: Option<usize>,
-    /// Optional pre-indexed [`ReactiveModelIndex`] (`None` builds
+    /// Optional pre-indexed [`ReactiveModelIndex`] (`None` uses
+    /// [`ModuleFacts::reactive_model`](crate::bridge::ModuleFacts::reactive_model)
+    /// when [`Self::facts`] matches `module`, or builds
     /// [`ReactiveModelIndex::from_es_accessors`] automatically).
     pub reactive_model: Option<std::sync::Arc<ReactiveModelIndex>>,
+    /// Optional pre-indexed [`crate::bridge::ModuleFacts`] snapshot reused
+    /// across Rung-2 PTA (including adaptive `1-CFA` → `0-CFA` retries) when
+    /// [`crate::bridge::ModuleFacts::matches_module`] holds.
+    pub facts: Option<std::sync::Arc<crate::facts::ModuleFacts>>,
     /// Canary activation thresholds for high-fan-out [`ChannelDomain`] buckets.
     pub canary_policy: ChannelCanaryPolicy,
     /// Optional cooperative [`CancelToken`] polled by [`try_analyze`],
@@ -522,6 +532,7 @@ impl Default for PtaConfig {
             harness_func: None,
             context_collapse_threshold: Some(DEFAULT_CONTEXT_COLLAPSE_THRESHOLD),
             reactive_model: None,
+            facts: None,
             canary_policy: ChannelCanaryPolicy::default(),
             cancel: None,
         }
@@ -702,6 +713,14 @@ fn outcome_from_pta(out: PtaOutcome) -> Outcome<PtaOutcome> {
 /// [`analyze_with_links_and_roots`] or [`try_analyze_with_links_and_roots`].
 #[must_use]
 pub fn analyze(module: &Module, base: &CallGraph, config: &PtaConfig) -> PtaOutcome {
+    if let Some(facts) = config.facts.as_deref().filter(|f| {
+        f.matches_module(module)
+            && f.policy_chain() == crate::module_link::SpecifierPolicyChain::STANDARD
+            && f.links()
+                .matches_requested_harness(module, config.harness_func)
+    }) {
+        return analyze_with_links_and_roots(module, facts.links(), base, config, None);
+    }
     let links = ModuleLinkTable::build_with_harness(module, config.harness_func);
     analyze_with_links_and_roots(module, &links, base, config, None)
 }
@@ -720,6 +739,14 @@ pub fn try_analyze(
     config: &PtaConfig,
 ) -> Result<Outcome<PtaOutcome>, ExecutionError> {
     check_cancel(config.cancel.as_ref())?;
+    if let Some(facts) = config.facts.as_deref().filter(|f| {
+        f.matches_module(module)
+            && f.policy_chain() == crate::module_link::SpecifierPolicyChain::STANDARD
+            && f.links()
+                .matches_requested_harness(module, config.harness_func)
+    }) {
+        return try_analyze_with_links_and_roots(module, facts.links(), base, config, None);
+    }
     let links = ModuleLinkTable::build_with_harness(module, config.harness_func);
     try_analyze_with_links_and_roots(module, &links, base, config, None)
 }

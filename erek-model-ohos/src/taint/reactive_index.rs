@@ -17,7 +17,7 @@ use erek_taint::reactive::{
 };
 
 use crate::reactive::OhosChannelDomains;
-use crate::reactive::arkui_v2::{V2ContextPropSpec, scan_arkui_v2};
+use crate::reactive::arkui_v2::{ArkUiV2Scan, V2ContextPropSpec, scan_arkui_v2};
 
 use super::ohos_sdk::{
     is_nullish_val, is_observed_get_raw_object, is_plausible_view_this_recv, is_sdk_storage_ident,
@@ -87,7 +87,18 @@ fn harvest_pass1(
     let global_stores = ctx.global_stores;
 
     let mut idx = ReactiveTaintIndex::from_reactive_model_bridges(module, prop_idx);
-    let v2_scan = scan_arkui_v2(module, links, static_lex_env);
+    let owned_v2_scan;
+    let v2_scan: &ArkUiV2Scan = match ctx
+        .facts
+        .and_then(|f| f.platform_ext::<ArkUiV2Scan>())
+        .filter(|s| s.is_valid_for_module(module))
+    {
+        Some(cached) => cached.as_ref(),
+        None => {
+            owned_v2_scan = scan_arkui_v2(module, links, static_lex_env);
+            &owned_v2_scan
+        }
+    };
     {
         let mut closure_work: std::collections::VecDeque<FuncId> =
             std::collections::VecDeque::new();
@@ -305,7 +316,7 @@ fn harvest_pass1(
     let view_hier_opt =
         if module.sym.get("initParam").is_some() || module.sym.get("updateParam").is_some() {
             Some(super::hierarchy::LocalViewHierarchy::build_for_pass1(
-                ctx, &v2_scan,
+                ctx, v2_scan,
             ))
         } else {
             None
@@ -1077,7 +1088,7 @@ fn harvest_pass1(
         consume_provider_links,
         val_handles,
         handle_prop_stores,
-        v2_context_props: v2_scan.v2_context_props,
+        v2_context_props: v2_scan.v2_context_props.clone(),
         v2_param_props,
     })
 }

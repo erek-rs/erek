@@ -374,16 +374,18 @@ fn lock_job_state(mutex: &Mutex<JobState>) -> MutexGuard<'_, JobState> {
 }
 
 impl JobEntry {
-    pub(crate) fn try_new(
+    pub(crate) fn reserve_entry(admission: &AdmissionController) -> Result<MemoryReservation> {
+        let base_bytes = (std::mem::size_of::<Self>() as u64).max(JOB_ENTRY_BASE_BYTES);
+        admission.try_reserve(base_bytes, ErrorStage::Session, "taint_job_entry")
+    }
+
+    pub(crate) fn new_with_reservation(
         id: JobId,
         snapshot: SnapshotId,
         cancel: CancelToken,
-        admission: &AdmissionController,
-    ) -> Result<Arc<Self>> {
-        let base_bytes = (std::mem::size_of::<Self>() as u64).max(JOB_ENTRY_BASE_BYTES);
-        let reservation =
-            admission.try_reserve(base_bytes, ErrorStage::Session, "taint_job_entry")?;
-        Ok(Arc::new(Self {
+        reservation: MemoryReservation,
+    ) -> Arc<Self> {
+        Arc::new(Self {
             id,
             snapshot,
             cancel,
@@ -393,7 +395,7 @@ impl JobEntry {
             }),
             condvar: Condvar::new(),
             reservation: Mutex::new(Some(reservation)),
-        }))
+        })
     }
 
     pub(crate) fn take_reservation(&self) -> Option<MemoryReservation> {
@@ -611,6 +613,28 @@ enum OriginProjector {
         guest_slots: Box<[ModuleIndex]>,
         post_bridge_insts: u32,
     },
+}
+
+impl OriginProjector {
+    fn approx_heap_bytes(&self) -> u64 {
+        match self {
+            Self::Single { .. } => 0,
+            Self::Merged { origins, mod_slots } => origins
+                .approx_heap_bytes()
+                .saturating_add((mod_slots.len() * std::mem::size_of::<ModuleIndex>()) as u64),
+            Self::Hybrid {
+                linked,
+                host_slots,
+                guest_slots,
+                ..
+            } => linked.origins.approx_heap_bytes().saturating_add(
+                ((host_slots.len().saturating_add(guest_slots.len()))
+                    * std::mem::size_of::<ModuleIndex>()
+                    + linked.inputs.len() * std::mem::size_of::<BridgeInputBase>())
+                    as u64,
+            ),
+        }
+    }
 }
 
 struct BridgeOriginSnapshot {
@@ -1032,21 +1056,108 @@ impl PendingScanRecord {
     }
 }
 
-/// Execute a taint scan completely outside any `Session` registry lock, using
-/// transient `AdmissionController` reservation trued up to the compact
-/// [`ScanRecord`] footprint upon completion.
-pub(crate) fn execute_taint_scan(
-    snap: &Snapshot,
-    overlay: &DisplayOverlaySet,
-    req: &TaintScanRequest,
-    cancel: CancelToken,
-    admission: &AdmissionController,
-) -> Result<PendingScanRecord> {
-    validate_taint_config(&req.config)?;
-    cancel
-        .check()
-        .map_err(|e| ErekError::from_execution(ErrorStage::Taint, e))?;
+/// Cache key identifying a prepared IR + [`erek_taint::platform::ModuleFacts`]
+/// + [`OriginProjector`] bundle reusable across taint scans on the same [`Snapshot`].
+#[derive(Clone)]
+pub(crate) struct PreparedTaintKey {
+    pub(crate) selected_slots: Box<[ModuleIndex]>,
+    pub(crate) platform_model: Arc<dyn erek_taint::platform::TaintPlatformModel>,
+    pub(crate) lifecycle_harness: bool,
+    pub(crate) manifest_json: Option<Arc<str>>,
+}
 
+impl std::fmt::Debug for PreparedTaintKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedTaintKey")
+            .field("selected_slots", &self.selected_slots)
+            .field(
+                "platform_model_addr",
+                &(Arc::as_ptr(&self.platform_model) as *const () as usize),
+            )
+            .field("lifecycle_harness", &self.lifecycle_harness)
+            .field(
+                "manifest_len",
+                &self.manifest_json.as_ref().map(|s| s.len()),
+            )
+            .finish()
+    }
+}
+
+impl PartialEq for PreparedTaintKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.selected_slots == other.selected_slots
+            && self.lifecycle_harness == other.lifecycle_harness
+            && self.manifest_json == other.manifest_json
+            && std::ptr::addr_eq(
+                Arc::as_ptr(&self.platform_model),
+                Arc::as_ptr(&other.platform_model),
+            )
+    }
+}
+
+impl Eq for PreparedTaintKey {}
+
+impl PreparedTaintKey {
+    #[inline]
+    pub(crate) fn is_cacheable(&self) -> bool {
+        self.platform_model.is_stateless_for_session_cache()
+    }
+
+    #[inline]
+    pub(crate) fn manifest_bytes(&self) -> u64 {
+        self.manifest_json.as_ref().map_or(0, |s| s.len() as u64)
+    }
+}
+
+/// Immutable prepared IR + [`erek_taint::platform::ModuleFacts`] + [`OriginProjector`]
+/// artifact shared across taint scans matching a [`PreparedTaintKey`].
+///
+/// Embeds its own [`MemoryReservation`] directly inside the reference-counted
+/// artifact so its resident footprint remains continuously charged to
+/// [`AdmissionController`] for as long as any cache slot or in-flight taint
+/// worker holds an [`Arc<PreparedTaintArtifact>`].
+pub(crate) struct PreparedTaintArtifact {
+    pub(crate) prepared: Arc<erek_taint::PreparedModule<'static>>,
+    projector: OriginProjector,
+    _reservation: MemoryReservation,
+}
+
+impl std::fmt::Debug for PreparedTaintArtifact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedTaintArtifact")
+            .field("reserved_bytes", &self._reservation.bytes())
+            .finish()
+    }
+}
+
+impl PreparedTaintArtifact {
+    fn compute_approx_heap_bytes(
+        prepared: &erek_taint::PreparedModule<'static>,
+        projector: &OriginProjector,
+        key: &PreparedTaintKey,
+    ) -> u64 {
+        (std::mem::size_of::<Self>() as u64)
+            .saturating_add(key.manifest_bytes())
+            .saturating_add(prepared.unshared_approx_heap_bytes())
+            .saturating_add(projector.approx_heap_bytes())
+            .max(256)
+    }
+}
+
+/// Outcome of [`execute_taint_scan`] before registry scan-ID assignment and
+/// optional [`PreparedTaintArtifact`] LRU cache insertion.
+pub(crate) struct ExecutedTaintScan {
+    pub(crate) pending: PendingScanRecord,
+    pub(crate) cacheable_artifact: Option<Arc<PreparedTaintArtifact>>,
+}
+
+/// Validate `req.config` and compute the canonical [`PreparedTaintKey`] for `req`
+/// against `snap` outside any registry lock.
+pub(crate) fn resolve_prepared_taint_key(
+    snap: &Snapshot,
+    req: &TaintScanRequest,
+) -> Result<PreparedTaintKey> {
+    validate_taint_config(&req.config)?;
     let selected_slots: Vec<ModuleIndex> = match req.scope {
         TaintModuleScope::Single { module } => {
             let _ = snap.module(module)?;
@@ -1066,33 +1177,85 @@ pub(crate) fn execute_taint_scan(
         }
     };
 
-    let base_ir_bytes: u64 = selected_slots
-        .iter()
-        .filter_map(|s| snap.modules.get(s.index()))
-        .map(|m| m.ir.approx_heap_bytes())
-        .fold(0u64, u64::saturating_add);
-    let scratch_est = base_ir_bytes.saturating_mul(3).max(4096);
-    let mut reservation =
-        admission.try_reserve(scratch_est, ErrorStage::Taint, "taint_scan_scratch")?;
-
-    let mut run_cfg = req.config.clone();
-    run_cfg.cancel = Some(cancel.clone());
-
-    let (prepared, projector) = if let [only_slot] = selected_slots.as_slice() {
+    let (platform_model, manifest_json) = if let [only_slot] = selected_slots.as_slice() {
         let base_mod = snap.module(*only_slot)?;
-        if run_cfg.platform_model.is_none() {
+        let pm = req.config.platform_model.clone().unwrap_or_else(|| {
             if base_mod.kind.is_hbc() {
-                erek_model_rn::attach_rn_model(&mut run_cfg);
+                erek_model_rn::rn_platform_model()
             } else {
-                erek_model_ohos::attach_ohos_model(&mut run_cfg);
+                erek_model_ohos::ohos_platform_model()
+            }
+        });
+        let manifest_json = req
+            .config
+            .manifest_json
+            .as_deref()
+            .map(Arc::<str>::from)
+            .or_else(|| {
+                base_mod
+                    .module_json
+                    .as_deref()
+                    .and_then(|mj| std::str::from_utf8(mj).ok())
+                    .map(Arc::<str>::from)
+            });
+        (pm, manifest_json)
+    } else {
+        let mut manifests: Vec<&str> = Vec::new();
+        let mut has_abc = false;
+        let mut has_hbc = false;
+        for &slot in &selected_slots {
+            let m = snap.module(slot)?;
+            has_abc |= m.kind == erek_pkg::BytecodeKind::Abc;
+            has_hbc |= m.kind.is_hbc();
+            if let Some(mj) = m.module_json.as_deref()
+                && let Ok(txt) = std::str::from_utf8(mj)
+                && !manifests.contains(&txt)
+            {
+                manifests.push(txt);
             }
         }
-        if run_cfg.manifest_json.is_none()
-            && let Some(mj) = base_mod.module_json.as_deref()
-            && let Ok(txt) = std::str::from_utf8(mj)
-        {
-            run_cfg.manifest_json = Some(txt.to_owned());
-        }
+        let manifest_json = match req.config.manifest_json.as_deref() {
+            Some(s) => Some(Arc::<str>::from(s)),
+            None if !manifests.is_empty() => Some(Arc::<str>::from(manifests.join("\n"))),
+            None => None,
+        };
+        let uses_composite = req
+            .config
+            .platform_model
+            .as_ref()
+            .is_none_or(|pm| pm.leaf_models().is_some());
+        let is_hybrid = has_abc && has_hbc && uses_composite;
+        let pm = match &req.config.platform_model {
+            Some(pm) => Arc::clone(pm),
+            None if is_hybrid => rnoh_composite_model(),
+            None if !has_abc && has_hbc => erek_model_rn::rn_platform_model(),
+            None => erek_model_ohos::ohos_platform_model(),
+        };
+        (pm, manifest_json)
+    };
+
+    Ok(PreparedTaintKey {
+        selected_slots: selected_slots.into_boxed_slice(),
+        platform_model,
+        lifecycle_harness: req.config.lifecycle_harness,
+        manifest_json,
+    })
+}
+
+fn build_prepared_taint_parts(
+    snap: &Snapshot,
+    key: &PreparedTaintKey,
+    base_cfg: &TaintConfig,
+    cancel: &CancelToken,
+) -> Result<(erek_taint::PreparedModule<'static>, OriginProjector)> {
+    let mut prep_cfg = base_cfg.clone();
+    prep_cfg.platform_model = Some(Arc::clone(&key.platform_model));
+    prep_cfg.lifecycle_harness = key.lifecycle_harness;
+    prep_cfg.manifest_json = key.manifest_json.as_deref().map(str::to_owned);
+    prep_cfg.cancel = Some(cancel.clone());
+
+    let (prepared, projector) = if let [only_slot] = key.selected_slots.as_ref() {
+        let base_mod = snap.module(*only_slot)?;
         let base_classes = u32::try_from(base_mod.ir.classes.len()).map_err(|_| {
             ErekError::new(
                 ErrorStage::Taint,
@@ -1114,9 +1277,9 @@ pub(crate) fn execute_taint_scan(
                 "InstId arena exceeds u32::MAX",
             )
         })?;
-        let cloned_ir = (*base_mod.ir).clone();
-        let prep = erek_taint::PreparedModule::try_prepare_owned(cloned_ir, &run_cfg)
-            .map_err(|e| ErekError::from_execution(ErrorStage::Taint, e))?;
+        let prep =
+            erek_taint::PreparedModule::try_prepare_shared(Arc::clone(&base_mod.ir), &prep_cfg)
+                .map_err(|e| ErekError::from_execution(ErrorStage::Taint, e))?;
         (
             prep,
             OriginProjector::Single {
@@ -1127,25 +1290,14 @@ pub(crate) fn execute_taint_scan(
             },
         )
     } else {
-        let mut manifests = Vec::new();
         let mut has_abc = false;
         let mut has_hbc = false;
-        for &slot in &selected_slots {
+        for &slot in key.selected_slots.iter() {
             let m = snap.module(slot)?;
             has_abc |= m.kind == erek_pkg::BytecodeKind::Abc;
             has_hbc |= m.kind.is_hbc();
-            if let Some(mj) = m.module_json.as_deref()
-                && let Ok(txt) = std::str::from_utf8(mj)
-                && !manifests.iter().any(|existing| existing == txt)
-            {
-                manifests.push(txt.to_owned());
-            }
         }
-        if run_cfg.manifest_json.is_none() && !manifests.is_empty() {
-            run_cfg.manifest_json = Some(manifests.join("\n"));
-        }
-
-        let uses_composite = run_cfg
+        let uses_composite = base_cfg
             .platform_model
             .as_ref()
             .is_none_or(|pm| pm.leaf_models().is_some());
@@ -1154,7 +1306,7 @@ pub(crate) fn execute_taint_scan(
         if is_hybrid {
             let mut host_slots = Vec::new();
             let mut guest_slots = Vec::new();
-            for &slot in &selected_slots {
+            for &slot in key.selected_slots.iter() {
                 let m = snap.module(slot)?;
                 if m.kind == erek_pkg::BytecodeKind::Abc {
                     host_slots.push(slot);
@@ -1171,14 +1323,11 @@ pub(crate) fn execute_taint_scan(
                 Some((m.name.clone(), (*m.ir).clone()))
             });
             let linked = rnoh_composite_platform()
-                .try_link_bridge_modules(host_stream, guest_stream, Some(&cancel))
+                .try_link_bridge_modules(host_stream, guest_stream, Some(cancel))
                 .map_err(|e| ErekError::from_execution(ErrorStage::Taint, e))?;
             let post_bridge_insts = u32::try_from(linked.module.insts.len()).unwrap_or(u32::MAX);
             let origin_snap = BridgeOriginSnapshot::from_linked(&linked);
-            if run_cfg.platform_model.is_none() {
-                run_cfg.platform_model = Some(rnoh_composite_model());
-            }
-            let prep = erek_taint::PreparedModule::try_prepare_owned(linked.module, &run_cfg)
+            let prep = erek_taint::PreparedModule::try_prepare_owned(linked.module, &prep_cfg)
                 .map_err(|e| ErekError::from_execution(ErrorStage::Taint, e))?;
             (
                 prep,
@@ -1192,7 +1341,7 @@ pub(crate) fn execute_taint_scan(
         } else {
             let all_hbc = !has_abc && has_hbc;
             let mut cancel_err: Option<ErekError> = None;
-            let stream = selected_slots.iter().map_while(|&slot| {
+            let stream = key.selected_slots.iter().map_while(|&slot| {
                 if let Err(e) = cancel.check() {
                     cancel_err = Some(ErekError::from_execution(ErrorStage::Taint, e));
                     return None;
@@ -1201,10 +1350,10 @@ pub(crate) fn execute_taint_scan(
                 Some((m.name.clone(), (*m.ir).clone()))
             });
             let use_rn_policy = all_hbc
-                || run_cfg
-                    .platform_model
-                    .as_ref()
-                    .is_some_and(|pm| Arc::ptr_eq(pm, &erek_model_rn::rn_platform_model()));
+                || std::ptr::addr_eq(
+                    Arc::as_ptr(&key.platform_model),
+                    Arc::as_ptr(&erek_model_rn::rn_platform_model()),
+                );
             let spec_policy = if use_rn_policy {
                 erek_model_rn::RN_SPECIFIER_POLICY
             } else {
@@ -1218,26 +1367,130 @@ pub(crate) fn execute_taint_scan(
                 return Err(err);
             }
             let merged = merged_res.map_err(|e| ErekError::from_execution(ErrorStage::Taint, e))?;
-            if run_cfg.platform_model.is_none() {
-                if all_hbc {
-                    erek_model_rn::attach_rn_model(&mut run_cfg);
-                } else {
-                    erek_model_ohos::attach_ohos_model(&mut run_cfg);
-                }
-            }
-            let prep = erek_taint::PreparedModule::try_prepare_owned(merged.module, &run_cfg)
+            let prep = erek_taint::PreparedModule::try_prepare_owned(merged.module, &prep_cfg)
                 .map_err(|e| ErekError::from_execution(ErrorStage::Taint, e))?;
             (
                 prep,
                 OriginProjector::Merged {
                     origins: merged.origins,
-                    mod_slots: selected_slots.into_boxed_slice(),
+                    mod_slots: key.selected_slots.clone(),
                 },
             )
         }
     };
 
-    let outcome = erek_taint::try_run_taint_prepared(&prepared, &run_cfg)
+    Ok((prepared, projector))
+}
+
+/// Execute a taint scan completely outside any `Session` registry lock, reusing
+/// a cached [`PreparedTaintArtifact`] when `cached` is `Some` and shrinking the
+/// transient `AdmissionController` reservation down to the compact [`ScanRecord`]
+/// footprint upon completion.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal worker entrypoint receives pre-looked-up snapshot, overlay, key, cache hit, and reclaim callback"
+)]
+pub(crate) fn execute_taint_scan(
+    snap: &Snapshot,
+    overlay: &DisplayOverlaySet,
+    req: &TaintScanRequest,
+    key: &PreparedTaintKey,
+    cached: Option<Arc<PreparedTaintArtifact>>,
+    cancel: CancelToken,
+    admission: &AdmissionController,
+    reclaim_prepared_caches: impl FnOnce(),
+) -> Result<ExecutedTaintScan> {
+    cancel
+        .check()
+        .map_err(|e| ErekError::from_execution(ErrorStage::Taint, e))?;
+
+    let base_ir_bytes: u64 = key
+        .selected_slots
+        .iter()
+        .filter_map(|s| snap.modules.get(s.index()))
+        .map(|m| m.ir.approx_heap_bytes())
+        .fold(0u64, u64::saturating_add);
+    let mut reclaim_once = Some(reclaim_prepared_caches);
+    let mut reserve_with_reclaim = |bytes: u64, purpose: &str| -> Result<MemoryReservation> {
+        match admission.try_reserve(bytes, ErrorStage::Taint, purpose) {
+            Ok(res) => Ok(res),
+            Err(_) if reclaim_once.is_some() => {
+                if let Some(reclaim) = reclaim_once.take() {
+                    reclaim();
+                }
+                admission.try_reserve(bytes, ErrorStage::Taint, purpose)
+            }
+            Err(err) => Err(err),
+        }
+    };
+
+    let scratch_est = base_ir_bytes.saturating_mul(2).max(4096);
+
+    let mut run_cfg = req.config.clone();
+    run_cfg.platform_model = Some(Arc::clone(&key.platform_model));
+    run_cfg.lifecycle_harness = key.lifecycle_harness;
+    run_cfg.manifest_json = key.manifest_json.as_deref().map(str::to_owned);
+    run_cfg.cancel = Some(cancel.clone());
+
+    struct FreshPrepared {
+        prepared: Arc<erek_taint::PreparedModule<'static>>,
+        projector: OriginProjector,
+        artifact_res: MemoryReservation,
+    }
+
+    enum ActivePrepared {
+        Cached(Arc<PreparedTaintArtifact>),
+        Fresh(Box<FreshPrepared>),
+    }
+
+    let (active, mut reservation) = match cached {
+        Some(hit) => match reserve_with_reclaim(scratch_est, "taint_scan_scratch") {
+            Ok(scratch_res) => (ActivePrepared::Cached(hit), scratch_res),
+            Err(err) if err.is_admission_rejected() => {
+                // Release our local Arc<PreparedTaintArtifact> handle (freeing its
+                // embedded reservation when no other concurrent worker holds it) and
+                // retry via the 3x cold-miss budget so a warm cache entry never
+                // causes AdmissionRejected when a cold session would succeed.
+                drop(hit);
+                let artifact_res =
+                    reserve_with_reclaim(base_ir_bytes.max(256), "prepared_taint_artifact")?;
+                let scratch_res = reserve_with_reclaim(scratch_est, "taint_scan_scratch")?;
+                let (prepared, projector) =
+                    build_prepared_taint_parts(snap, key, &req.config, &cancel)?;
+                (
+                    ActivePrepared::Fresh(Box::new(FreshPrepared {
+                        prepared: Arc::new(prepared),
+                        projector,
+                        artifact_res,
+                    })),
+                    scratch_res,
+                )
+            }
+            Err(err) => return Err(err),
+        },
+        None => {
+            let artifact_res =
+                reserve_with_reclaim(base_ir_bytes.max(256), "prepared_taint_artifact")?;
+            let scratch_res = reserve_with_reclaim(scratch_est, "taint_scan_scratch")?;
+            let (prepared, projector) =
+                build_prepared_taint_parts(snap, key, &req.config, &cancel)?;
+            (
+                ActivePrepared::Fresh(Box::new(FreshPrepared {
+                    prepared: Arc::new(prepared),
+                    projector,
+                    artifact_res,
+                })),
+                scratch_res,
+            )
+        }
+    };
+    let (prepared, projector): (&erek_taint::PreparedModule<'static>, &OriginProjector) =
+        match &active {
+            ActivePrepared::Cached(hit) => (&hit.prepared, &hit.projector),
+            ActivePrepared::Fresh(fresh) => (&fresh.prepared, &fresh.projector),
+        };
+
+    let outcome = erek_taint::try_run_taint_prepared(prepared, &run_cfg)
         .map_err(|e| ErekError::from_execution(ErrorStage::Taint, e))?;
     let completion = CompletionReport::from(outcome.completion);
     let report = outcome.value;
@@ -1251,7 +1504,7 @@ pub(crate) fn execute_taint_scan(
     let mut findings = Vec::with_capacity(report.hits.len());
     if !report.hits.is_empty() {
         let prepared_ir = prepared.module();
-        let block_ctx = PreparedBlockContext::build(prepared_ir, snap, &projector);
+        let block_ctx = PreparedBlockContext::build(prepared_ir, snap, projector);
         let active_nc = if req.use_display_overlay {
             overlay.name_cache().filter(|nc| !nc.is_empty())
         } else {
@@ -1296,19 +1549,12 @@ pub(crate) fn execute_taint_scan(
             };
 
             let sink_site =
-                block_ctx.project_step(prepared_ir, snap, &projector, h.call, None, h.loc);
+                block_ctx.project_step(prepared_ir, snap, projector, h.call, None, h.loc);
             let path = h
                 .path
                 .iter()
                 .map(|s| {
-                    block_ctx.project_step(
-                        prepared_ir,
-                        snap,
-                        &projector,
-                        s.inst,
-                        Some(&s.op),
-                        s.loc,
-                    )
+                    block_ctx.project_step(prepared_ir, snap, projector, s.inst, Some(&s.op), s.loc)
                 })
                 .collect();
 
@@ -1336,13 +1582,78 @@ pub(crate) fn execute_taint_scan(
     let gap_sites_resolved = report.gap_sites_resolved;
     let gap_sites_unresolved = report.gap_sites_unresolved;
 
-    // Eagerly release the cloned/linked prepared IR and IFDS solver outputs
-    // before shrinking the reservation down to the retained finding records.
+    // Eagerly release the IFDS solver report before shrinking the transient
+    // scan reservation down to the retained finding records.
     drop(report);
-    drop(prepared);
 
+    let mut active_opt = Some(active);
     let retained_bytes = estimate_findings_bytes(&findings);
-    reservation.try_resize(retained_bytes, ErrorStage::Taint, "scan_record")?;
+    if let Err(err) = reservation.try_resize(retained_bytes, ErrorStage::Taint, "scan_record") {
+        if err.is_admission_rejected() {
+            // When retained finding traces exceed the 2x transient solver scratch
+            // reservation, release our local prepared artifact handle (and reclaim
+            // any remaining snapshot prepared-taint caches) before retrying resize
+            // so a warm cache hit never fails a completed scan that fits without
+            // retaining the prepared artifact.
+            drop(active_opt.take());
+            if let Some(reclaim) = reclaim_once.take() {
+                reclaim();
+            }
+            reservation.try_resize(retained_bytes, ErrorStage::Taint, "scan_record")?;
+        } else {
+            return Err(err);
+        }
+    }
+
+    let max_single_cache = (admission.soft_budget_bytes() / 2).max(1);
+    let cacheable_artifact = match active_opt {
+        None => None,
+        Some(ActivePrepared::Cached(hit)) => {
+            if reclaim_once.is_some() && key.is_cacheable() {
+                Some(hit)
+            } else {
+                drop(hit);
+                None
+            }
+        }
+        Some(ActivePrepared::Fresh(fresh)) => {
+            let FreshPrepared {
+                prepared,
+                projector,
+                mut artifact_res,
+            } = *fresh;
+            let artifact_bytes =
+                PreparedTaintArtifact::compute_approx_heap_bytes(&prepared, &projector, key);
+            if key.is_cacheable() && artifact_bytes <= max_single_cache {
+                let resized = if artifact_res
+                    .try_resize(artifact_bytes, ErrorStage::Taint, "prepared_taint_artifact")
+                    .is_ok()
+                {
+                    true
+                } else if let Some(reclaim) = reclaim_once.take() {
+                    reclaim();
+                    artifact_res
+                        .try_resize(artifact_bytes, ErrorStage::Taint, "prepared_taint_artifact")
+                        .is_ok()
+                } else {
+                    false
+                };
+                if resized {
+                    Some(Arc::new(PreparedTaintArtifact {
+                        prepared,
+                        projector,
+                        _reservation: artifact_res,
+                    }))
+                } else {
+                    drop((prepared, projector, artifact_res));
+                    None
+                }
+            } else {
+                drop((prepared, projector, artifact_res));
+                None
+            }
+        }
+    };
 
     let summary = TaintScanSummary {
         scan: placeholder_scan,
@@ -1361,10 +1672,13 @@ pub(crate) fn execute_taint_scan(
         approx_heap_bytes: retained_bytes,
     };
 
-    Ok(PendingScanRecord {
-        summary,
-        findings,
-        reservation,
+    Ok(ExecutedTaintScan {
+        pending: PendingScanRecord {
+            summary,
+            findings,
+            reservation,
+        },
+        cacheable_artifact,
     })
 }
 

@@ -35,9 +35,20 @@ pub(super) fn populate_ohos_view_edges(
     edges: &mut BTreeMap<InstId, Vec<FuncId>>,
 ) {
     let module = ctx.module();
-    let v2_scan =
-        crate::reactive::arkui_v2::scan_arkui_v2(module, ctx.links(), ctx.static_lex_env());
-    let view_hier = LocalViewHierarchy::build(ctx, &v2_scan);
+    let owned_v2_scan;
+    let v2_scan: &crate::reactive::arkui_v2::ArkUiV2Scan = match ctx
+        .facts()
+        .and_then(|f| f.platform_ext::<crate::reactive::arkui_v2::ArkUiV2Scan>())
+        .filter(|s| s.is_valid_for_module(module))
+    {
+        Some(cached) => cached.as_ref(),
+        None => {
+            owned_v2_scan =
+                crate::reactive::arkui_v2::scan_arkui_v2(module, ctx.links(), ctx.static_lex_env());
+            &owned_v2_scan
+        }
+    };
+    let view_hier = LocalViewHierarchy::build(ctx, v2_scan);
 
     let mut synthetic_idx = 0u32;
     let mut lazy_creates: HashMap<InstId, LazyIterCreateInfo> = HashMap::new();

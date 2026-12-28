@@ -3104,6 +3104,7 @@ fn try_run_taint_pta_execution_status_and_ifds_budget_completion() {
             prepared.links(),
             &boxed_base_graph,
             prepared.reactive_model(),
+            prepared.facts(),
             &mid_cfg,
             None,
             true,
@@ -3608,6 +3609,7 @@ fn pta_execution_status_distinguishes_initial_0cfa_from_1cfa_and_retry() {
         prep_small.links(),
         &cg_small,
         prep_small.reactive_model(),
+        prep_small.facts(),
         &mid_cfg,
         None,
         true,
@@ -4519,11 +4521,14 @@ fn prepared_module_reuses_lex_env_for_reactive_model_and_retains_sym_index() {
     let single_mod = build_test_module(1);
     let multi_mod = build_test_module(2);
 
-    // 1. `PreparedModule::owned` (both with `lifecycle_harness = true` and `false`).
-    for (base_mod, lifecycle_harness, expect_synth_harness) in
-        [(&multi_mod, true, true), (&single_mod, false, false)]
-    {
-        let model = CountingReactivePlatformModel::new(false);
+    // 1. `PreparedModule::owned` (with `needs_prepare_module` `false`/`true` and
+    //    `lifecycle_harness` `true`/`false`).
+    for (base_mod, needs_prepare, lifecycle_harness, expect_synth_harness) in [
+        (&multi_mod, false, true, true),
+        (&single_mod, false, false, false),
+        (&single_mod, true, false, false),
+    ] {
+        let model = CountingReactivePlatformModel::new(needs_prepare);
         let cfg = TaintConfig {
             lifecycle_harness,
             platform_model: Some(Arc::clone(&model) as Arc<dyn TaintPlatformModel>),
@@ -4569,6 +4574,7 @@ fn prepared_module_reuses_lex_env_for_reactive_model_and_retains_sym_index() {
 
     // 3. `PreparedModule::borrowed` with `needs_prepare_module == false`,
     //    `lifecycle_harness == true`, and `plan.needs_harness() == true` (multi-record clone branch).
+    //    Default `prepare_module_cow` probes `prepare_module` once on a scratch clone.
     {
         let model = CountingReactivePlatformModel::new(false);
         let cfg = TaintConfig {
@@ -4579,7 +4585,7 @@ fn prepared_module_reuses_lex_env_for_reactive_model_and_retains_sym_index() {
         let prep = PreparedModule::borrowed(&multi_mod, &cfg);
         assert!(!prep.is_borrowed());
         assert!(prep.harness().and_then(|h| h.func).is_some());
-        assert_eq!(model.prepare_count(), 0);
+        assert_eq!(model.prepare_count(), 1);
         assert_eq!(model.build_reactive_with_lex_env_count(), 1);
         assert_eq!(model.build_reactive_count(), 0);
         assert!(prep.module().sym.has_index());
@@ -4597,7 +4603,7 @@ fn prepared_module_reuses_lex_env_for_reactive_model_and_retains_sym_index() {
     }
 
     // 4. `PreparedModule::borrowed` with `needs_prepare_module == false`,
-    //    `lifecycle_harness == true`, and `!plan.needs_harness()` (zero-clone noop-harness branch).
+    //    `lifecycle_harness == true`, and `!plan.needs_harness()` (unmutated probe stays borrowed).
     {
         let model = CountingReactivePlatformModel::new(false);
         let cfg = TaintConfig {
@@ -4608,13 +4614,13 @@ fn prepared_module_reuses_lex_env_for_reactive_model_and_retains_sym_index() {
         let prep = PreparedModule::borrowed(&single_mod, &cfg);
         assert!(prep.is_borrowed());
         assert!(prep.harness().is_some_and(|h| h.func.is_none()));
-        assert_eq!(model.prepare_count(), 0);
+        assert_eq!(model.prepare_count(), 1);
         assert_eq!(model.build_reactive_with_lex_env_count(), 1);
         assert_eq!(model.build_reactive_count(), 0);
     }
 
     // 5. `PreparedModule::borrowed` with `needs_prepare_module == false`
-    //    and `lifecycle_harness == false` (zero-clone unaugmented branch).
+    //    and `lifecycle_harness == false` (unmutated probe stays borrowed).
     for base_mod in [&single_mod, &multi_mod] {
         let model = CountingReactivePlatformModel::new(false);
         let cfg = TaintConfig {
@@ -4625,7 +4631,7 @@ fn prepared_module_reuses_lex_env_for_reactive_model_and_retains_sym_index() {
         let prep = PreparedModule::borrowed(base_mod, &cfg);
         assert!(prep.is_borrowed());
         assert!(prep.harness().is_none());
-        assert_eq!(model.prepare_count(), 0);
+        assert_eq!(model.prepare_count(), 1);
         assert_eq!(model.build_reactive_with_lex_env_count(), 1);
         assert_eq!(model.build_reactive_count(), 0);
     }
@@ -4966,4 +4972,1600 @@ fn closed_dispatch_status_and_cancellable_eager_build_on_rung0_rung1_and_rung2()
         problem.closed_dispatch_status(),
         ClosedDispatchStatus::Converged
     );
+}
+
+#[test]
+fn prepared_module_shared_and_borrowed_cow_zero_clone_and_first_write() {
+    use crate::platform::{PrepareCtx, PrepareStatus};
+
+    #[derive(Debug)]
+    struct CowProbePlatformModel {
+        mutate: bool,
+    }
+
+    impl AnalysisPlatform for CowProbePlatformModel {
+        fn prepare_module_cow(
+            &self,
+            module: &mut Cow<'_, Module>,
+            ctx: &mut PrepareCtx,
+        ) -> PrepareStatus {
+            if self.mutate {
+                module.to_mut().sym.intern("__cow_first_write_marker__");
+                ctx.invalidate_after_in_place_mutation();
+                PrepareStatus::Mutated
+            } else {
+                PrepareStatus::Unchanged
+            }
+        }
+    }
+
+    impl TaintPlatformModel for CowProbePlatformModel {}
+
+    let build_sized_module = |record_count: usize, extra_funcs: usize| -> Module {
+        let mut m = Module::new();
+        for i in 0..record_count {
+            let desc = m.sym.intern(&format!("Lcow_rec_{i};"));
+            let name = m.sym.intern(&format!("cow_rec_{i}"));
+            let cid = ClassId::new(m.classes.len() as u32);
+            m.classes.push(ClassData::new(desc, name));
+            let (_fid, bid, _) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+            let c_num = m.consts.push(Const::Int32(i as u32));
+            let _ = emit_val(&mut m, bid, Op::LoadConst(c_num));
+            emit_void(&mut m, bid, Op::Return { value: None });
+        }
+        let cid0 = ClassId::new(0);
+        for f_idx in 0..extra_funcs {
+            let (_fid, bid, _) = add_fn(
+                &mut m,
+                cid0,
+                &format!("padding_worker_function_{f_idx:04}_payload"),
+                FunctionKind::Function,
+                3,
+            );
+            let sym_pad = m
+                .sym
+                .intern(&format!("const_string_payload_padding_entry_{f_idx:04}"));
+            let c_str = m.consts.push(Const::String(sym_pad));
+            let v = emit_val(&mut m, bid, Op::LoadConst(c_str));
+            emit_void(&mut m, bid, Op::Return { value: Some(v) });
+        }
+        m
+    };
+
+    let single_mod = build_sized_module(1, 256);
+    let multi_mod = build_sized_module(2, 256);
+    let arc_single = Arc::new(single_mod.clone());
+    let arc_multi = Arc::new(multi_mod.clone());
+
+    // 1. Unchanged + no harness appended: `borrowed` and `try_prepare_shared` perform ZERO clone.
+    let unchanged_cfg = TaintConfig {
+        lifecycle_harness: true,
+        platform_model: Some(Arc::new(CowProbePlatformModel { mutate: false })),
+        ..TaintConfig::default()
+    };
+
+    let prep_borrowed = PreparedModule::borrowed(&single_mod, &unchanged_cfg);
+    assert!(prep_borrowed.is_shared_unmutated());
+    assert!(std::ptr::eq(prep_borrowed.module(), &single_mod));
+    let expected_borrowed_unshared = prep_borrowed.facts().approx_heap_bytes().saturating_add(
+        prep_borrowed
+            .harness()
+            .map_or(0, LifecycleHarness::approx_heap_bytes),
+    );
+    assert!(
+        prep_borrowed
+            .harness()
+            .is_some_and(|h| h.approx_heap_bytes() > 0)
+    );
+    assert_eq!(
+        prep_borrowed.unshared_approx_heap_bytes(),
+        expected_borrowed_unshared
+    );
+    assert!(prep_borrowed.unshared_approx_heap_bytes() < single_mod.approx_heap_bytes());
+    assert!(prep_borrowed.facts().matches_module(prep_borrowed.module()));
+    assert!(Arc::ptr_eq(
+        prep_borrowed.static_lex_env(),
+        prep_borrowed.facts().static_lex_env()
+    ));
+    assert!(Arc::ptr_eq(
+        prep_borrowed.reactive_model(),
+        prep_borrowed
+            .facts()
+            .reactive_model()
+            .expect("frozen reactive_model")
+    ));
+
+    let prep_shared = PreparedModule::try_prepare_shared(Arc::clone(&arc_single), &unchanged_cfg)
+        .expect("uncancelled try_prepare_shared");
+    assert!(prep_shared.is_shared_unmutated());
+    assert!(std::ptr::eq(prep_shared.module(), Arc::as_ptr(&arc_single)));
+    let expected_shared_unshared = prep_shared.facts().approx_heap_bytes().saturating_add(
+        prep_shared
+            .harness()
+            .map_or(0, LifecycleHarness::approx_heap_bytes),
+    );
+    assert_eq!(
+        prep_shared.unshared_approx_heap_bytes(),
+        expected_shared_unshared
+    );
+    assert!(prep_shared.unshared_approx_heap_bytes() < arc_single.approx_heap_bytes());
+    assert!(prep_shared.facts().matches_module(prep_shared.module()));
+
+    // Also verify `PreparedModule::shared` convenience wrapper when `lifecycle_harness` is `false` on multi-record.
+    let no_harness_cfg = TaintConfig {
+        lifecycle_harness: false,
+        platform_model: Some(Arc::new(CowProbePlatformModel { mutate: false })),
+        ..TaintConfig::default()
+    };
+    let prep_shared_no_harness = PreparedModule::shared(Arc::clone(&arc_multi), &no_harness_cfg);
+    assert!(prep_shared_no_harness.is_shared_unmutated());
+    assert!(std::ptr::eq(
+        prep_shared_no_harness.module(),
+        Arc::as_ptr(&arc_multi)
+    ));
+    assert!(prep_shared_no_harness.harness().is_none());
+    assert_eq!(
+        prep_shared_no_harness.unshared_approx_heap_bytes(),
+        prep_shared_no_harness.facts().approx_heap_bytes()
+    );
+    assert!(prep_shared_no_harness.unshared_approx_heap_bytes() < arc_multi.approx_heap_bytes());
+
+    // 2. `prepare_module_cow` returns `Mutated`: clones on first write without touching input.
+    let mutated_cfg = TaintConfig {
+        lifecycle_harness: false,
+        platform_model: Some(Arc::new(CowProbePlatformModel { mutate: true })),
+        ..TaintConfig::default()
+    };
+    let prep_borrowed_mut = PreparedModule::borrowed(&single_mod, &mutated_cfg);
+    assert!(!prep_borrowed_mut.is_shared_unmutated());
+    assert!(!std::ptr::eq(prep_borrowed_mut.module(), &single_mod));
+    assert!(single_mod.sym.get("__cow_first_write_marker__").is_none());
+    assert!(
+        prep_borrowed_mut
+            .module()
+            .sym
+            .get("__cow_first_write_marker__")
+            .is_some()
+    );
+    assert!(
+        prep_borrowed_mut.unshared_approx_heap_bytes()
+            > prep_borrowed_mut.module().approx_heap_bytes()
+    );
+    assert!(!prep_borrowed_mut.module().consts.has_index());
+
+    let prep_shared_mut = PreparedModule::try_prepare_shared(Arc::clone(&arc_single), &mutated_cfg)
+        .expect("mutated try_prepare_shared");
+    assert!(!prep_shared_mut.is_shared_unmutated());
+    assert!(!std::ptr::eq(
+        prep_shared_mut.module(),
+        Arc::as_ptr(&arc_single)
+    ));
+    assert!(arc_single.sym.get("__cow_first_write_marker__").is_none());
+    assert!(
+        prep_shared_mut
+            .module()
+            .sym
+            .get("__cow_first_write_marker__")
+            .is_some()
+    );
+    assert!(
+        prep_shared_mut.unshared_approx_heap_bytes() > prep_shared_mut.module().approx_heap_bytes()
+    );
+    assert!(!prep_shared_mut.module().consts.has_index());
+
+    // 3. `prepare_module_cow` is `Unchanged`, but `plan.needs_harness()` is `true`:
+    //    clones on first write when appending `__erek_lifecycle_harness__`.
+    let prep_borrowed_h = PreparedModule::borrowed(&multi_mod, &unchanged_cfg);
+    assert!(!prep_borrowed_h.is_shared_unmutated());
+    assert!(!std::ptr::eq(prep_borrowed_h.module(), &multi_mod));
+    assert!(prep_borrowed_h.harness().and_then(|h| h.func).is_some());
+    assert!(multi_mod.sym.get(DEFAULT_LIFECYCLE_HARNESS_FUNC).is_none());
+    assert!(
+        prep_borrowed_h
+            .facts()
+            .matches_module(prep_borrowed_h.module())
+    );
+    assert!(!prep_borrowed_h.module().consts.has_index());
+
+    let prep_shared_h = PreparedModule::try_prepare_shared(Arc::clone(&arc_multi), &unchanged_cfg)
+        .expect("harness try_prepare_shared");
+    assert!(!prep_shared_h.is_shared_unmutated());
+    assert!(!std::ptr::eq(
+        prep_shared_h.module(),
+        Arc::as_ptr(&arc_multi)
+    ));
+    assert!(prep_shared_h.harness().and_then(|h| h.func).is_some());
+    assert!(arc_multi.sym.get(DEFAULT_LIFECYCLE_HARNESS_FUNC).is_none());
+    assert!(prep_shared_h.facts().matches_module(prep_shared_h.module()));
+    assert!(!prep_shared_h.module().consts.has_index());
+}
+
+#[test]
+fn platform_ext_survives_tail_harness_across_prepare_ctx_and_frozen_module_facts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::platform::{
+        CompositePlatform, PrepareCtx, PrepareStatus, ReactiveTaintBuildCtx, ReactiveTaintViewCtx,
+    };
+    use crate::reactive::ReactiveTaintIndex;
+    use erek_analysis::lifecycle::{EntryPlan, plan_module_init_entries};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct CustomScan {
+        fingerprint: u64,
+    }
+
+    #[derive(Debug)]
+    struct ExtTrackingModel {
+        scan: Arc<CustomScan>,
+        saw_plan: AtomicUsize,
+        saw_reactive_model: AtomicUsize,
+        saw_reactive_taint: AtomicUsize,
+        saw_view_edges: AtomicUsize,
+    }
+
+    impl ExtTrackingModel {
+        fn with_fingerprint(fingerprint: u64) -> Arc<Self> {
+            Arc::new(Self {
+                scan: Arc::new(CustomScan { fingerprint }),
+                saw_plan: AtomicUsize::new(0),
+                saw_reactive_model: AtomicUsize::new(0),
+                saw_reactive_taint: AtomicUsize::new(0),
+                saw_view_edges: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl AnalysisPlatform for ExtTrackingModel {
+        fn prepare_module_cow(
+            &self,
+            _module: &mut Cow<'_, Module>,
+            ctx: &mut PrepareCtx,
+        ) -> PrepareStatus {
+            ctx.set_platform_ext(Arc::clone(&self.scan), true);
+            PrepareStatus::Unchanged
+        }
+
+        fn plan_entry_with_ctx(
+            &self,
+            module: &Module,
+            ctx: &mut PrepareCtx,
+            _manifest_json: Option<&str>,
+        ) -> EntryPlan {
+            let ext = ctx
+                .platform_ext::<CustomScan>()
+                .expect("CustomScan present in plan_entry_with_ctx");
+            assert!(Arc::ptr_eq(ext, &self.scan));
+            self.saw_plan.fetch_add(1, Ordering::SeqCst);
+            let links = ctx.ensure_links(module);
+            plan_module_init_entries(module, links)
+        }
+
+        fn build_reactive_model_with_ctx(
+            &self,
+            module: &Module,
+            ctx: &mut PrepareCtx,
+        ) -> ReactiveModelIndex {
+            self.build_reactive_model_for_taint(module, ctx)
+        }
+    }
+
+    impl TaintPlatformModel for ExtTrackingModel {
+        fn build_reactive_model_for_taint(
+            &self,
+            module: &Module,
+            ctx: &mut PrepareCtx,
+        ) -> ReactiveModelIndex {
+            let ext = ctx.platform_ext::<CustomScan>().expect(
+                "CustomScan retained across tail harness in build_reactive_model_for_taint",
+            );
+            assert!(Arc::ptr_eq(ext, &self.scan));
+            self.saw_reactive_model.fetch_add(1, Ordering::SeqCst);
+            let (links, lex_env) = ctx.ensure_links_and_lex_env(module);
+            ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(module, links, lex_env)
+        }
+
+        fn build_reactive_taint(&self, ctx: &ReactiveTaintBuildCtx<'_>) -> ReactiveTaintIndex {
+            let facts = ctx
+                .facts
+                .expect("ModuleFacts threaded into ReactiveTaintBuildCtx");
+            let ext = facts
+                .platform_ext::<CustomScan>()
+                .expect("CustomScan preserved in frozen ModuleFacts for build_reactive_taint");
+            assert!(Arc::ptr_eq(ext, &self.scan));
+            self.saw_reactive_taint.fetch_add(1, Ordering::SeqCst);
+            ReactiveTaintIndex::from_reactive_model_bridges(ctx.module, ctx.reactive_model)
+        }
+
+        fn populate_reactive_view_edges(
+            &self,
+            ctx: &ReactiveTaintViewCtx<'_, '_>,
+            _index: &mut ReactiveTaintIndex,
+            _gap_edges: &mut std::collections::BTreeMap<InstId, Vec<FuncId>>,
+        ) {
+            let facts = ctx
+                .facts()
+                .expect("ModuleFacts threaded into ReactiveTaintViewCtx");
+            let ext = facts.platform_ext::<CustomScan>().expect(
+                "CustomScan preserved in frozen ModuleFacts for populate_reactive_view_edges",
+            );
+            assert!(Arc::ptr_eq(ext, &self.scan));
+            self.saw_view_edges.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // Build a 2-record module so `lifecycle_harness` appends `__erek_lifecycle_harness__`,
+    // with a cross-function source -> sink flow through a dynamic closure call so both
+    // Rung-2 PTA (`PtaConfig::facts`) and Rung-0 `ClosedDispatchIndex::try_build_with_facts`
+    // consume `Arc<ModuleFacts>`.
+    let mut m = Module::new();
+    let d0 = m.sym.intern("Lrec0;");
+    let n0 = m.sym.intern("rec0");
+    let cid0 = ClassId::new(0);
+    m.classes.push(ClassData::new(d0, n0));
+    let d1 = m.sym.intern("Lrec1;");
+    let n1 = m.sym.intern("rec1");
+    let cid1 = ClassId::new(1);
+    m.classes.push(ClassData::new(d1, n1));
+
+    let s_src = m.sym.intern("HOST_SECRET");
+    let s_sink = m.sym.intern("leakSink");
+
+    let (relay_fid, relay_bid, relay_params) =
+        add_fn(&mut m, cid0, "relay", FunctionKind::Function, 4);
+    let v_sink = emit_val(
+        &mut m,
+        relay_bid,
+        Op::TryGetGlobal {
+            name: s_sink,
+            default: None,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        relay_bid,
+        Op::Call {
+            callee: v_sink,
+            this: None,
+            args: vec![relay_params[3]],
+            kind: CallKind::Direct,
+        },
+    );
+    emit_void(&mut m, relay_bid, Op::Return { value: None });
+
+    let (_m0_fid, m0_bid, _) = add_fn(&mut m, cid0, "func_main_0", FunctionKind::Function, 3);
+    let v_secret = emit_val(
+        &mut m,
+        m0_bid,
+        Op::TryGetGlobal {
+            name: s_src,
+            default: None,
+        },
+    );
+    let v_def = emit_val(
+        &mut m,
+        m0_bid,
+        Op::DefineFunc {
+            body: relay_fid,
+            env: erek_ir::op::EnvBase::Current,
+            captures: Vec::new(),
+            length: 1,
+        },
+    );
+    let v_clos = emit_val(&mut m, m0_bid, Op::AllocClosure { func: v_def });
+    let empty_shape = m.consts.push_object([]);
+    let v_box = emit_val(&mut m, m0_bid, Op::AllocObject { shape: empty_shape });
+    let s_fn_prop = m.sym.intern("cb");
+    emit_void(
+        &mut m,
+        m0_bid,
+        Op::StoreProp {
+            object: v_box,
+            name: s_fn_prop,
+            value: v_clos,
+        },
+    );
+    let v_loaded_cb = emit_val(
+        &mut m,
+        m0_bid,
+        Op::LoadProp {
+            object: v_box,
+            name: s_fn_prop,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        m0_bid,
+        Op::Call {
+            callee: v_loaded_cb,
+            this: Some(v_box),
+            args: vec![v_secret],
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, m0_bid, Op::Return { value: None });
+
+    let (_m1_fid, m1_bid, _) = add_fn(&mut m, cid1, "func_main_0", FunctionKind::Function, 3);
+    emit_void(&mut m, m1_bid, Op::Return { value: None });
+
+    let shared_m = Arc::new(m);
+
+    // Check both direct leaf `TaintPlatformModel` and `CompositePlatform` wrapping it.
+    for wrap_in_composite in [false, true] {
+        let tracker = ExtTrackingModel::with_fingerprint(0xE4E7_2026);
+        let platform_model: Arc<dyn TaintPlatformModel> = if wrap_in_composite {
+            CompositePlatform::arc(vec![Arc::clone(&tracker) as Arc<dyn TaintPlatformModel>])
+        } else {
+            Arc::clone(&tracker) as Arc<dyn TaintPlatformModel>
+        };
+        let cfg = TaintConfig {
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "HOST_SECRET".to_owned(),
+            }],
+            sinks: vec![SinkSpec::Call {
+                name: "leakSink".to_owned(),
+            }],
+            lifecycle_harness: true,
+            platform_model: Some(platform_model),
+            ..TaintConfig::default()
+        };
+
+        let prep = PreparedModule::try_prepare_shared(Arc::clone(&shared_m), &cfg)
+            .expect("prepare with tail harness");
+        assert!(
+            prep.harness().and_then(|h| h.func).is_some(),
+            "__erek_lifecycle_harness__ must be synthesized for 2-record module"
+        );
+        let frozen_ext = prep
+            .facts()
+            .platform_ext::<CustomScan>()
+            .expect("CustomScan retained in PreparedModule::facts()");
+        assert!(Arc::ptr_eq(frozen_ext, &tracker.scan));
+        assert_eq!(tracker.saw_plan.load(Ordering::SeqCst), 1);
+        assert_eq!(tracker.saw_reactive_model.load(Ordering::SeqCst), 1);
+
+        // Execute at Rung 2 (PTA reuses `PtaConfig.facts`) and Rung 0 (`ClosedDispatchIndex::try_build_with_facts`).
+        for (idx, rung) in [2u8, 0].into_iter().enumerate() {
+            let mut run_cfg = cfg.clone();
+            run_cfg.alias_rung = rung;
+            let out = try_run_taint_prepared(&prep, &run_cfg).expect("taint run");
+            assert_eq!(out.completion, Completion::Complete);
+            assert_eq!(out.value.hits.len(), 1);
+            assert_eq!(out.value.hits[0].sink, "leakSink");
+            assert!(!out.value.hits[0].path.is_empty());
+            assert_eq!(tracker.saw_reactive_taint.load(Ordering::SeqCst), idx + 1);
+            assert_eq!(tracker.saw_view_edges.load(Ordering::SeqCst), idx + 1);
+        }
+    }
+}
+
+/// `#166`: Legacy custom `TaintPlatformModel` implementations that override ONLY
+/// `AnalysisPlatform::prepare_module` (leaving `needs_prepare_module` at default `false`)
+/// and ONLY `TaintPlatformModel::build_reactive_model_with_lex_env` (pushing a custom
+/// `lifecycle_entry_funcs` entry) execute BOTH hooks on `PreparedModule::owned` +
+/// `run_taint_prepared` (both standalone and wrapped in `CompositePlatform`).
+#[test]
+fn legacy_custom_taint_platform_model_prepare_and_lex_env_hooks_backward_compat() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::platform::CompositePlatform;
+
+    #[derive(Debug)]
+    struct LegacyCustomHooksModel {
+        custom_entry_fid: FuncId,
+        prepare_calls: AtomicUsize,
+        lex_env_calls: AtomicUsize,
+    }
+
+    impl AnalysisPlatform for LegacyCustomHooksModel {
+        // Deliberately leaves `needs_prepare_module` (`false`), `prepare_module_cow`,
+        // `build_reactive_model`, and `build_reactive_model_with_ctx` at supertrait defaults!
+        fn prepare_module(&self, module: &mut Module) {
+            self.prepare_calls.fetch_add(1, Ordering::SeqCst);
+            let placeholder_sym = module
+                .sym
+                .get("UNPREPARED_PLACEHOLDER")
+                .expect("placeholder global interned");
+            let prepared_sym = module.sym.intern("PREPARED_SOURCE");
+            for inst in &mut module.insts {
+                if let Op::TryGetGlobal { name, .. } = &mut inst.op
+                    && *name == placeholder_sym
+                {
+                    *name = prepared_sym;
+                }
+            }
+        }
+    }
+
+    impl TaintPlatformModel for LegacyCustomHooksModel {
+        // Deliberately leaves `build_reactive_model_for_taint` at its trait default!
+        fn build_reactive_model_with_lex_env(
+            &self,
+            module: &Module,
+            links: &ModuleLinkTable,
+            lex_env: &StaticLexEnvIndex,
+        ) -> ReactiveModelIndex {
+            self.lex_env_calls.fetch_add(1, Ordering::SeqCst);
+            let mut rm = ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(
+                module, links, lex_env,
+            );
+            rm.lifecycle_entry_funcs.push(self.custom_entry_fid);
+            rm
+        }
+    }
+
+    let mut m = Module::new();
+    let d0 = m.sym.intern("L_GLOBAL;");
+    let n0 = m.sym.intern("_GLOBAL");
+    let cid = ClassId::new(0);
+    m.classes.push(ClassData::new(d0, n0));
+
+    let s_placeholder = m.sym.intern("UNPREPARED_PLACEHOLDER");
+    let s_sink = m.sym.intern("leakSink");
+
+    // Empty `func_main_0` ensures Rung-2 PTA has `has_named_main == true` and therefore
+    // enters unreferenced `onCustomLifecycle` ONLY if `lifecycle_entry_funcs` contains it!
+    let (_main_fid, main_bid, _) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    emit_void(&mut m, main_bid, Op::Return { value: None });
+
+    let (relay_fid, relay_bid, relay_params) =
+        add_fn(&mut m, cid, "relayToSink", FunctionKind::Function, 4);
+    let v_sink = emit_val(
+        &mut m,
+        relay_bid,
+        Op::TryGetGlobal {
+            name: s_sink,
+            default: None,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        relay_bid,
+        Op::Call {
+            callee: v_sink,
+            this: None,
+            args: vec![relay_params[3]],
+            kind: CallKind::Direct,
+        },
+    );
+    emit_void(&mut m, relay_bid, Op::Return { value: None });
+
+    let (custom_entry_fid, entry_bid, _) =
+        add_fn(&mut m, cid, "onCustomLifecycle", FunctionKind::Function, 3);
+    let v_src = emit_val(
+        &mut m,
+        entry_bid,
+        Op::TryGetGlobal {
+            name: s_placeholder,
+            default: None,
+        },
+    );
+    let v_def = emit_val(
+        &mut m,
+        entry_bid,
+        Op::DefineFunc {
+            body: relay_fid,
+            env: erek_ir::op::EnvBase::Current,
+            captures: Vec::new(),
+            length: 1,
+        },
+    );
+    let v_clos = emit_val(&mut m, entry_bid, Op::AllocClosure { func: v_def });
+    let empty_shape = m.consts.push_object([]);
+    let v_box = emit_val(&mut m, entry_bid, Op::AllocObject { shape: empty_shape });
+    let s_cb = m.sym.intern("cb");
+    emit_void(
+        &mut m,
+        entry_bid,
+        Op::StoreProp {
+            object: v_box,
+            name: s_cb,
+            value: v_clos,
+        },
+    );
+    let v_loaded_cb = emit_val(
+        &mut m,
+        entry_bid,
+        Op::LoadProp {
+            object: v_box,
+            name: s_cb,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        entry_bid,
+        Op::Call {
+            callee: v_loaded_cb,
+            this: Some(v_box),
+            args: vec![v_src],
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, entry_bid, Op::Return { value: None });
+
+    for wrap_in_composite in [false, true] {
+        let legacy = Arc::new(LegacyCustomHooksModel {
+            custom_entry_fid,
+            prepare_calls: AtomicUsize::new(0),
+            lex_env_calls: AtomicUsize::new(0),
+        });
+        let platform_model: Arc<dyn TaintPlatformModel> = if wrap_in_composite {
+            CompositePlatform::arc(vec![Arc::clone(&legacy) as Arc<dyn TaintPlatformModel>])
+        } else {
+            Arc::clone(&legacy) as Arc<dyn TaintPlatformModel>
+        };
+        let cfg = TaintConfig {
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "PREPARED_SOURCE".to_owned(),
+            }],
+            sinks: vec![SinkSpec::Call {
+                name: "leakSink".to_owned(),
+            }],
+            alias_rung: 2,
+            lifecycle_harness: false,
+            platform_model: Some(platform_model),
+            ..TaintConfig::default()
+        };
+
+        let prep = PreparedModule::owned(m.clone(), &cfg);
+        assert_eq!(legacy.prepare_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(legacy.lex_env_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            prep.reactive_model().lifecycle_entry_funcs,
+            vec![custom_entry_fid]
+        );
+
+        let report = run_taint_prepared(&prep, &cfg);
+        assert_eq!(legacy.prepare_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(legacy.lex_env_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(report.alias_rung_used, 2);
+        assert_eq!(report.hits.len(), 1);
+        assert_eq!(report.hits[0].sink, "leakSink");
+    }
+}
+
+/// `#166`: Mechanical `PrepareCtx` invalidation across `CompositePlatform::prepare_module_cow`
+/// and `PreparedModule::{borrowed, shared, owned}` whenever a model returns
+/// `PrepareStatus::Mutated` without calling `ctx.invalidate_after_in_place_mutation()`.
+#[test]
+fn composite_and_driver_mechanically_invalidate_prepare_ctx_on_mutated_status() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::platform::{CompositePlatform, ModuleShape, PrepareCtx, PrepareStatus};
+    use erek_analysis::control::CoroutineIndex;
+    use erek_analysis::lifecycle::{EntryPlan, plan_module_init_entries};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Leaf0StaleExt {
+        tag: &'static str,
+    }
+
+    #[derive(Debug)]
+    struct Leaf0CachingModel {
+        resume_iid: InstId,
+        expected_pre_val: ValueId,
+        cached_coro: Mutex<Option<Arc<CoroutineIndex>>>,
+    }
+
+    impl AnalysisPlatform for Leaf0CachingModel {
+        fn prepare_module_cow(
+            &self,
+            module: &mut Cow<'_, Module>,
+            ctx: &mut PrepareCtx,
+        ) -> PrepareStatus {
+            let coro = Arc::clone(ctx.ensure_coroutines(module));
+            assert_eq!(
+                coro.awaited_values(self.resume_iid),
+                &[self.expected_pre_val]
+            );
+            *self.cached_coro.lock().expect("lock") = Some(coro);
+            ctx.set_platform_ext(
+                Arc::new(Leaf0StaleExt {
+                    tag: "stale_pre_mut",
+                }),
+                true,
+            );
+            PrepareStatus::Unchanged
+        }
+    }
+
+    impl TaintPlatformModel for Leaf0CachingModel {}
+
+    #[derive(Debug)]
+    struct Leaf1ForgettingInPlaceMutator {
+        suspend_iid: InstId,
+        new_awaited_val: ValueId,
+        also_seed_stale_before_mut: bool,
+        saw_evicted_in_plan: AtomicBool,
+        saw_evicted_in_reactive: AtomicBool,
+    }
+
+    impl AnalysisPlatform for Leaf1ForgettingInPlaceMutator {
+        fn prepare_module_cow(
+            &self,
+            module: &mut Cow<'_, Module>,
+            ctx: &mut PrepareCtx,
+        ) -> PrepareStatus {
+            if self.also_seed_stale_before_mut {
+                let _ = ctx.ensure_coroutines(module);
+                ctx.set_platform_ext(
+                    Arc::new(Leaf0StaleExt {
+                        tag: "direct_stale",
+                    }),
+                    true,
+                );
+            }
+            let pre_shape = ModuleShape::of(module);
+            let m = module.to_mut();
+            let inst = m.inst_mut(self.suspend_iid).expect("suspend inst");
+            match &mut inst.op {
+                Op::SuspendGenerator { value, .. } => {
+                    *value = self.new_awaited_val;
+                }
+                other => panic!("expected SuspendGenerator, got {other:?}"),
+            }
+            let post_shape = ModuleShape::of(m);
+            // Zero arena lengths changed — only an in-place operand `ValueId`!
+            assert_eq!(pre_shape.classes, post_shape.classes);
+            assert_eq!(pre_shape.funcs, post_shape.funcs);
+            assert_eq!(pre_shape.blocks, post_shape.blocks);
+            assert_eq!(pre_shape.insts, post_shape.insts);
+            assert_eq!(pre_shape.values, post_shape.values);
+            assert_eq!(pre_shape.consts, post_shape.consts);
+            assert_eq!(pre_shape.syms, post_shape.syms);
+            // Deliberately omit `ctx.invalidate_after_in_place_mutation()`!
+            PrepareStatus::Mutated
+        }
+
+        fn plan_entry_with_ctx(
+            &self,
+            module: &Module,
+            ctx: &mut PrepareCtx,
+            _manifest_json: Option<&str>,
+        ) -> EntryPlan {
+            // Check BEFORE any `ctx.ensure_*` call!
+            assert!(
+                ctx.platform_ext::<Leaf0StaleExt>().is_none(),
+                "stale extension must already be evicted before plan_entry_with_ctx"
+            );
+            self.saw_evicted_in_plan.store(true, Ordering::SeqCst);
+            let links = ctx.ensure_links(module);
+            plan_module_init_entries(module, links)
+        }
+    }
+
+    impl TaintPlatformModel for Leaf1ForgettingInPlaceMutator {
+        fn build_reactive_model_for_taint(
+            &self,
+            module: &Module,
+            ctx: &mut PrepareCtx,
+        ) -> ReactiveModelIndex {
+            assert!(
+                ctx.platform_ext::<Leaf0StaleExt>().is_none(),
+                "stale extension must already be evicted before build_reactive_model_for_taint"
+            );
+            self.saw_evicted_in_reactive.store(true, Ordering::SeqCst);
+            let (links, lex_env) = ctx.ensure_links_and_lex_env(module);
+            ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(module, links, lex_env)
+        }
+    }
+
+    #[derive(Debug)]
+    struct Leaf2ImmediateObserver {
+        observed_evicted: AtomicBool,
+    }
+
+    impl AnalysisPlatform for Leaf2ImmediateObserver {
+        fn prepare_module_cow(
+            &self,
+            _module: &mut Cow<'_, Module>,
+            ctx: &mut PrepareCtx,
+        ) -> PrepareStatus {
+            // Must already be evicted by `CompositePlatform::prepare_module_cow`
+            // immediately after Leaf 1 returned `PrepareStatus::Mutated`!
+            assert!(
+                ctx.platform_ext::<Leaf0StaleExt>().is_none(),
+                "Leaf 0 extension must be evicted immediately before Leaf 2 runs"
+            );
+            self.observed_evicted.store(true, Ordering::SeqCst);
+            PrepareStatus::Unchanged
+        }
+    }
+
+    impl TaintPlatformModel for Leaf2ImmediateObserver {}
+
+    let mut m = Module::new();
+    let d0 = m.sym.intern("L_GLOBAL;");
+    let n0 = m.sym.intern("_GLOBAL");
+    let cid = ClassId::new(0);
+    m.classes.push(ClassData::new(d0, n0));
+
+    let (_async_fid, b_async, _) = add_fn(&mut m, cid, "asyncWorker", FunctionKind::Async, 3);
+    let gen_h = emit_val(&mut m, b_async, Op::AsyncFunctionEnter);
+    let c_a = m.consts.push(Const::Int32(11));
+    let c_b = m.consts.push(Const::Int32(22));
+    let val_a = emit_val(&mut m, b_async, Op::LoadConst(c_a));
+    let val_b = emit_val(&mut m, b_async, Op::LoadConst(c_b));
+    let suspend_iid = InstId::new(m.insts.len() as u32);
+    let _ = emit_val(
+        &mut m,
+        b_async,
+        Op::SuspendGenerator {
+            genobj: gen_h,
+            value: val_a,
+        },
+    );
+    let resume_iid = InstId::new(m.insts.len() as u32);
+    let resumed = emit_val(&mut m, b_async, Op::ResumeGenerator { genobj: gen_h });
+    emit_void(
+        &mut m,
+        b_async,
+        Op::Return {
+            value: Some(resumed),
+        },
+    );
+
+    // 1. `CompositePlatform` pairing Leaf 0 (caches `CoroutineIndex` + `Leaf0StaleExt`, returns
+    //    `Unchanged`), Leaf 1 (mutates operand in-place, forgets invalidation, returns `Mutated`),
+    //    and Leaf 2 (verifies immediate eviction inside `CompositePlatform::prepare_module_cow`).
+    let leaf0 = Arc::new(Leaf0CachingModel {
+        resume_iid,
+        expected_pre_val: val_a,
+        cached_coro: Mutex::new(None),
+    });
+    let leaf1 = Arc::new(Leaf1ForgettingInPlaceMutator {
+        suspend_iid,
+        new_awaited_val: val_b,
+        also_seed_stale_before_mut: false,
+        saw_evicted_in_plan: AtomicBool::new(false),
+        saw_evicted_in_reactive: AtomicBool::new(false),
+    });
+    let leaf2 = Arc::new(Leaf2ImmediateObserver {
+        observed_evicted: AtomicBool::new(false),
+    });
+    let comp_cfg = TaintConfig {
+        lifecycle_harness: true,
+        platform_model: Some(CompositePlatform::arc(vec![
+            Arc::clone(&leaf0) as Arc<dyn TaintPlatformModel>,
+            Arc::clone(&leaf1) as Arc<dyn TaintPlatformModel>,
+            Arc::clone(&leaf2) as Arc<dyn TaintPlatformModel>,
+        ])),
+        ..TaintConfig::default()
+    };
+
+    let prep_comp = PreparedModule::borrowed(&m, &comp_cfg);
+    assert!(leaf2.observed_evicted.load(Ordering::SeqCst));
+    assert!(leaf1.saw_evicted_in_plan.load(Ordering::SeqCst));
+    assert!(leaf1.saw_evicted_in_reactive.load(Ordering::SeqCst));
+    assert!(prep_comp.facts().platform_ext::<Leaf0StaleExt>().is_none());
+    let stale_coro = leaf0
+        .cached_coro
+        .lock()
+        .expect("lock")
+        .take()
+        .expect("leaf0 cached coro");
+    assert!(!Arc::ptr_eq(prep_comp.facts().coroutines(), &stale_coro));
+    assert_eq!(
+        prep_comp.facts().coroutines().awaited_values(resume_iid),
+        &[val_b]
+    );
+
+    // 2. Direct single-leaf model across `Borrowed`, `Shared`, and `Owned` variants of `try_prepare_with_ctx`.
+    let arc_m = Arc::new(m.clone());
+    for mode in ["borrowed", "shared", "owned"] {
+        let direct_leaf = Arc::new(Leaf1ForgettingInPlaceMutator {
+            suspend_iid,
+            new_awaited_val: val_b,
+            also_seed_stale_before_mut: true,
+            saw_evicted_in_plan: AtomicBool::new(false),
+            saw_evicted_in_reactive: AtomicBool::new(false),
+        });
+        let cfg = TaintConfig {
+            lifecycle_harness: true,
+            platform_model: Some(Arc::clone(&direct_leaf) as Arc<dyn TaintPlatformModel>),
+            ..TaintConfig::default()
+        };
+        let check_prep = |prep: &PreparedModule<'_>| {
+            assert!(direct_leaf.saw_evicted_in_plan.load(Ordering::SeqCst));
+            assert!(direct_leaf.saw_evicted_in_reactive.load(Ordering::SeqCst));
+            assert!(prep.facts().platform_ext::<Leaf0StaleExt>().is_none());
+            assert_eq!(
+                prep.facts().coroutines().awaited_values(resume_iid),
+                &[val_b]
+            );
+        };
+        match mode {
+            "borrowed" => {
+                let prep = PreparedModule::borrowed(&m, &cfg);
+                check_prep(&prep);
+            }
+            "shared" => {
+                let prep = PreparedModule::shared(Arc::clone(&arc_m), &cfg);
+                check_prep(&prep);
+            }
+            "owned" => {
+                let prep = PreparedModule::owned(m.clone(), &cfg);
+                check_prep(&prep);
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// `#166`: Verify explicit `is_stateless_for_session_cache` opt-in across default
+/// `TaintPlatformModel` and `CompositePlatform`, transient `ModuleFacts::evict_uses()`
+/// release before IFDS tabulation at both Rung 2 and Rung 0, and `Arc<CoroutineIndex>`
+/// release in `TaintProblem::shrink_for_path_replay`.
+#[test]
+fn stateless_session_cache_opt_in_and_module_uses_eviction_and_replay_shrink() {
+    use crate::names::ClassPropStores;
+    use crate::oracle::Oracle;
+    use crate::platform::CompositePlatform;
+    use crate::problem::TaintProblem;
+    use crate::summary::SummaryRegistry;
+
+    #[derive(Debug)]
+    struct DefaultStatefulModel;
+    impl AnalysisPlatform for DefaultStatefulModel {}
+    impl TaintPlatformModel for DefaultStatefulModel {}
+
+    #[derive(Debug)]
+    struct ExplicitStatelessModel;
+    impl AnalysisPlatform for ExplicitStatelessModel {}
+    impl TaintPlatformModel for ExplicitStatelessModel {
+        fn is_stateless_for_session_cache(&self) -> bool {
+            true
+        }
+    }
+
+    let stateful: Arc<dyn TaintPlatformModel> = Arc::new(DefaultStatefulModel);
+    let stateless: Arc<dyn TaintPlatformModel> = Arc::new(ExplicitStatelessModel);
+    assert!(!stateful.is_stateless_for_session_cache());
+    assert!(stateless.is_stateless_for_session_cache());
+
+    let empty_comp = CompositePlatform::new(Vec::new());
+    assert!(empty_comp.is_stateless_for_session_cache());
+
+    let all_stateless = CompositePlatform::new(vec![
+        Arc::clone(&stateless),
+        CompositePlatform::arc(vec![Arc::clone(&stateless)]),
+    ]);
+    assert!(all_stateless.is_stateless_for_session_cache());
+
+    let mixed_comp = CompositePlatform::new(vec![
+        Arc::clone(&stateless),
+        CompositePlatform::arc(vec![Arc::clone(&stateful)]),
+    ]);
+    assert!(!mixed_comp.is_stateless_for_session_cache());
+
+    // Build a module with a coroutine site AND an incomplete internal dynamic call so
+    // `ClosedDispatchIndex` builds `ModuleUses` via `facts.uses(module)` at both Rung 2 and Rung 0.
+    let mut m = Module::new();
+    let d0 = m.sym.intern("L_GLOBAL;");
+    let n0 = m.sym.intern("_GLOBAL");
+    let cid = ClassId::new(0);
+    m.classes.push(ClassData::new(d0, n0));
+    let s_src = m.sym.intern("HOST_SRC");
+    let s_sink = m.sym.intern("leakSink");
+    let s_cond = m.sym.intern("HOST_COND");
+    let s_ext = m.sym.intern("HOST_EXT_CALLEE");
+
+    let (helper_fid, b_helper, p_helper) = add_fn(&mut m, cid, "relay", FunctionKind::Async, 4);
+    let gen_h = emit_val(&mut m, b_helper, Op::AsyncFunctionEnter);
+    let _ = emit_val(
+        &mut m,
+        b_helper,
+        Op::SuspendGenerator {
+            genobj: gen_h,
+            value: p_helper[3],
+        },
+    );
+    let resumed = emit_val(&mut m, b_helper, Op::ResumeGenerator { genobj: gen_h });
+    emit_void(
+        &mut m,
+        b_helper,
+        Op::Return {
+            value: Some(resumed),
+        },
+    );
+
+    let (main_fid, b_entry, _) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    let taint_v = emit_val(
+        &mut m,
+        b_entry,
+        Op::TryGetGlobal {
+            name: s_src,
+            default: None,
+        },
+    );
+    let alloc_block = |m: &mut Module, fid: FuncId| -> BlockId {
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        m.functions[fid.index()].blocks.push(bid);
+        bid
+    };
+    let link_norm = |m: &mut Module, from: BlockId, to: BlockId| {
+        m.blocks[to.index()].preds.push(erek_ir::Edge {
+            from,
+            kind: erek_ir::EdgeKind::Normal,
+        });
+    };
+    let b_left = alloc_block(&mut m, main_fid);
+    let b_right = alloc_block(&mut m, main_fid);
+    let b_join = alloc_block(&mut m, main_fid);
+    let cond_v = emit_val(
+        &mut m,
+        b_entry,
+        Op::TryGetGlobal {
+            name: s_cond,
+            default: None,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_entry,
+        Op::CondBranch {
+            cond: cond_v,
+            true_dest: b_left,
+            false_dest: b_right,
+        },
+    );
+    link_norm(&mut m, b_entry, b_left);
+    link_norm(&mut m, b_entry, b_right);
+
+    let v_known = emit_val(
+        &mut m,
+        b_left,
+        Op::DefineFunc {
+            body: helper_fid,
+            env: erek_ir::EnvBase::Current,
+            captures: Vec::new(),
+            length: 1,
+        },
+    );
+    emit_void(&mut m, b_left, Op::Branch { dest: b_join });
+    link_norm(&mut m, b_left, b_join);
+
+    let v_unknown = emit_val(
+        &mut m,
+        b_right,
+        Op::TryGetGlobal {
+            name: s_ext,
+            default: None,
+        },
+    );
+    emit_void(&mut m, b_right, Op::Branch { dest: b_join });
+    link_norm(&mut m, b_right, b_join);
+
+    let v_callee = emit_val(
+        &mut m,
+        b_join,
+        Op::Phi {
+            entries: vec![
+                erek_ir::PhiInput::normal(b_left, v_known),
+                erek_ir::PhiInput::normal(b_right, v_unknown),
+            ],
+        },
+    );
+    let forwarded = emit_val(
+        &mut m,
+        b_join,
+        Op::Call {
+            callee: v_callee,
+            this: None,
+            args: vec![taint_v],
+            kind: CallKind::Dynamic,
+        },
+    );
+    let sink_fn = emit_val(
+        &mut m,
+        b_join,
+        Op::TryGetGlobal {
+            name: s_sink,
+            default: None,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b_join,
+        Op::Call {
+            callee: sink_fn,
+            this: None,
+            args: vec![forwarded],
+            kind: CallKind::Direct,
+        },
+    );
+    emit_void(&mut m, b_join, Op::Return { value: None });
+
+    let base_cfg = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "HOST_SRC".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "leakSink".to_owned(),
+        }],
+        ..TaintConfig::default()
+    };
+    let prep = PreparedModule::borrowed(&m, &base_cfg);
+    let baseline_facts_bytes = prep.facts().approx_heap_bytes();
+
+    // 1. Pre-populate `ModuleUses` and verify both Rung-2 (`ConvergedRung2`) and Rung-0
+    //    (`try_build_closed_dispatch_inner`) taint runs evict `ModuleUses` before completion.
+    for rung in [2u8, 0] {
+        let uses_weak = {
+            let uses_arc = prep.facts().uses(prep.module());
+            Arc::downgrade(&uses_arc)
+        };
+        assert!(uses_weak.upgrade().is_some());
+        assert!(prep.facts().approx_heap_bytes() > baseline_facts_bytes);
+
+        let mut cfg = base_cfg.clone();
+        cfg.alias_rung = rung;
+        let report = run_taint_prepared(&prep, &cfg);
+        assert_eq!(
+            report.closed_dispatch_status,
+            ClosedDispatchStatus::Converged
+        );
+        assert!(
+            uses_weak.upgrade().is_none(),
+            "ModuleUses must be evicted at rung {rung}"
+        );
+        assert_eq!(prep.facts().approx_heap_bytes(), baseline_facts_bytes);
+    }
+
+    // 2. Verify directly on `TaintProblem` that `ModuleUses` is evicted BEFORE IFDS tabulation
+    //    begins, and `shrink_for_path_replay` releases `TaintProblem`'s `Arc<CoroutineIndex>` refcount!
+    let uses_weak_pre_ifds = {
+        let uses_arc = prep.facts().uses(prep.module());
+        Arc::downgrade(&uses_arc)
+    };
+    assert!(uses_weak_pre_ifds.upgrade().is_some());
+    assert_eq!(Arc::strong_count(prep.facts().coroutines()), 1);
+
+    let cg = CallGraph::build_with_reactive(prep.module(), prep.links(), prep.reactive_model());
+    let oracle = Box::new(Oracle::Rung0(Rung0AliasOracle::with_links_and_graph(
+        prep.module(),
+        prep.links(),
+        &cg,
+        None,
+    )));
+    let prop_stores = Box::new(ClassPropStores::build_with_links_and_lex_env(
+        prep.module(),
+        prep.links(),
+        Some(Arc::clone(prep.static_lex_env())),
+    ));
+    let registry = SummaryRegistry::with_builtins();
+    let mut problem = TaintProblem::try_new_boxed_with_facts(
+        prep.module(),
+        Cow::Borrowed(prep.links()),
+        prop_stores,
+        &cg,
+        oracle,
+        &registry,
+        &base_cfg,
+        None,
+        Some(Arc::clone(prep.reactive_model())),
+        Some(Arc::clone(prep.static_lex_env())),
+        Some(Arc::clone(prep.facts())),
+        None,
+    )
+    .expect("construct TaintProblem");
+
+    // Before IFDS solve even runs, `ModuleUses` has ALREADY been evicted by `try_ensure_closed_dispatch`!
+    assert!(uses_weak_pre_ifds.upgrade().is_none());
+    // While `problem` is active, it holds an `Arc` clone of `prep.facts().coroutines()`.
+    assert_eq!(Arc::strong_count(prep.facts().coroutines()), 2);
+
+    let (_, ifds_res) = solve_ifds_boxed(prep.module(), prep.links(), &cg, &problem, &base_cfg)
+        .expect("solve IFDS");
+    problem
+        .shrink_for_path_replay(&ifds_res, None)
+        .expect("shrink_for_path_replay");
+
+    // `shrink_for_path_replay` dropped `self.facts` and replaced `self.coroutine_idx`
+    // with `CoroutineIndex::empty()`, releasing the shared `Arc<CoroutineIndex>` refcount!
+    assert!(problem.facts().is_none());
+    assert_eq!(Arc::strong_count(prep.facts().coroutines()), 1);
+    assert!(!prep.facts().has_cached_uses());
+}
+
+/// `#166`: Custom `TaintPlatformModel` overriding ONLY `AnalysisPlatform::prepare_module`
+/// (leaving `needs_prepare_module` and `prepare_module_cow` at defaults) runs once on
+/// `PreparedModule::shared` / `try_prepare_shared`, promotes to owned IR without mutating
+/// the caller's `Arc<Module>`, discovers the normalized sink flow, and produces identical
+/// leaf-order-invariant results inside `CompositePlatform` whether placed first or second.
+#[test]
+fn legacy_prepare_only_model_on_shared_and_composite_order_invariance() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::platform::{CompositePlatform, PrepareCtx, PrepareStatus};
+
+    #[derive(Debug)]
+    struct LegacyPrepareOnlyModel {
+        prepare_calls: AtomicUsize,
+    }
+
+    impl AnalysisPlatform for LegacyPrepareOnlyModel {
+        fn prepare_module(&self, module: &mut Module) {
+            self.prepare_calls.fetch_add(1, Ordering::SeqCst);
+            let raw_sink = module
+                .sym
+                .get("raw_legacy_sink")
+                .expect("raw_legacy_sink interned");
+            let norm_sink = module.sym.intern("normalized_sink");
+            for inst in &mut module.insts {
+                if let Op::TryGetGlobal { name, .. } = &mut inst.op
+                    && *name == raw_sink
+                {
+                    *name = norm_sink;
+                }
+            }
+        }
+    }
+
+    impl TaintPlatformModel for LegacyPrepareOnlyModel {}
+
+    #[derive(Debug)]
+    struct NonMutatingPeerLeaf {
+        cow_calls: AtomicUsize,
+    }
+
+    impl AnalysisPlatform for NonMutatingPeerLeaf {
+        fn prepare_module_cow(
+            &self,
+            module: &mut Cow<'_, Module>,
+            ctx: &mut PrepareCtx,
+        ) -> PrepareStatus {
+            self.cow_calls.fetch_add(1, Ordering::SeqCst);
+            let _ = ctx.ensure_links(module);
+            PrepareStatus::Unchanged
+        }
+    }
+
+    impl TaintPlatformModel for NonMutatingPeerLeaf {}
+
+    let mut m = Module::new();
+    let d0 = m.sym.intern("L_GLOBAL;");
+    let n0 = m.sym.intern("_GLOBAL");
+    let cid = ClassId::new(0);
+    m.classes.push(ClassData::new(d0, n0));
+    let s_src = m.sym.intern("HOST_INPUT");
+    let s_raw_sink = m.sym.intern("raw_legacy_sink");
+
+    let (_main_fid, b_main, _) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    let v_src = emit_val(
+        &mut m,
+        b_main,
+        Op::TryGetGlobal {
+            name: s_src,
+            default: None,
+        },
+    );
+    let v_sink = emit_val(
+        &mut m,
+        b_main,
+        Op::TryGetGlobal {
+            name: s_raw_sink,
+            default: None,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_sink,
+            this: None,
+            args: vec![v_src],
+            kind: CallKind::Direct,
+        },
+    );
+    emit_void(&mut m, b_main, Op::Return { value: None });
+
+    let arc_m = Arc::new(m);
+
+    // 1. Standalone `PreparedModule::shared` and `PreparedModule::try_prepare_shared` -> `try_run_taint_prepared`.
+    for use_fallible in [false, true] {
+        let legacy = Arc::new(LegacyPrepareOnlyModel {
+            prepare_calls: AtomicUsize::new(0),
+        });
+        let cfg = TaintConfig {
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "HOST_INPUT".to_owned(),
+            }],
+            sinks: vec![SinkSpec::Call {
+                name: "normalized_sink".to_owned(),
+            }],
+            platform_model: Some(Arc::clone(&legacy) as Arc<dyn TaintPlatformModel>),
+            ..TaintConfig::default()
+        };
+
+        let prep = if use_fallible {
+            PreparedModule::try_prepare_shared(Arc::clone(&arc_m), &cfg)
+                .expect("try_prepare_shared")
+        } else {
+            PreparedModule::shared(Arc::clone(&arc_m), &cfg)
+        };
+        assert_eq!(legacy.prepare_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !prep.is_shared_unmutated(),
+            "mutating legacy prepare_module must promote PreparedModule to owned IR"
+        );
+        assert!(!std::ptr::eq(prep.module(), Arc::as_ptr(&arc_m)));
+        assert!(
+            arc_m.sym.get("normalized_sink").is_none(),
+            "caller Arc<Module> must never be mutated"
+        );
+        assert!(prep.module().sym.get("normalized_sink").is_some());
+        assert!(prep.facts().matches_module(prep.module()));
+
+        let out = try_run_taint_prepared(&prep, &cfg).expect("try_run_taint_prepared");
+        assert_eq!(out.completion, Completion::Complete);
+        assert_eq!(legacy.prepare_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(out.value.hits.len(), 1);
+        assert_eq!(out.value.hits[0].sink, "normalized_sink");
+    }
+
+    // 2. Inside `CompositePlatform` via `PreparedModule::shared` (`Cow::Borrowed`) both when
+    //    the legacy `prepare_module`-only leaf is placed FIRST and when placed SECOND.
+    let mut order_hits = Vec::new();
+    for legacy_first in [true, false] {
+        let legacy = Arc::new(LegacyPrepareOnlyModel {
+            prepare_calls: AtomicUsize::new(0),
+        });
+        let peer = Arc::new(NonMutatingPeerLeaf {
+            cow_calls: AtomicUsize::new(0),
+        });
+        let leaves: Vec<Arc<dyn TaintPlatformModel>> = if legacy_first {
+            vec![
+                Arc::clone(&legacy) as Arc<dyn TaintPlatformModel>,
+                Arc::clone(&peer) as Arc<dyn TaintPlatformModel>,
+            ]
+        } else {
+            vec![
+                Arc::clone(&peer) as Arc<dyn TaintPlatformModel>,
+                Arc::clone(&legacy) as Arc<dyn TaintPlatformModel>,
+            ]
+        };
+        let cfg = TaintConfig {
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "HOST_INPUT".to_owned(),
+            }],
+            sinks: vec![SinkSpec::Call {
+                name: "normalized_sink".to_owned(),
+            }],
+            platform_model: Some(CompositePlatform::arc(leaves)),
+            ..TaintConfig::default()
+        };
+
+        let prep = PreparedModule::shared(Arc::clone(&arc_m), &cfg);
+        assert_eq!(legacy.prepare_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(peer.cow_calls.load(Ordering::SeqCst), 1);
+        assert!(!prep.is_shared_unmutated());
+        assert!(arc_m.sym.get("normalized_sink").is_none());
+        assert!(prep.module().sym.get("normalized_sink").is_some());
+        assert!(prep.facts().matches_module(prep.module()));
+
+        let out = try_run_taint_prepared(&prep, &cfg).expect("composite try_run_taint_prepared");
+        assert_eq!(out.completion, Completion::Complete);
+        assert_eq!(out.value.hits.len(), 1);
+        assert_eq!(out.value.hits[0].sink, "normalized_sink");
+        order_hits.push(out.value.hits);
+    }
+    assert_eq!(order_hits[0], order_hits[1]);
+}
+
+/// `#166`: `EvictFactsUsesGuard` unconditionally evicts cached `ModuleUses` from a warm
+/// `PreparedModule::shared` across every exit path of `try_run_taint_prepared` (mid-PTA
+/// `build_graph_stage` cancellation, post-PTA `ConvergedRung2` cancellation, `BorrowedBase`
+/// cancellation, and pre-cancelled `CancelToken`).
+#[test]
+fn cancelled_taint_run_evicts_cached_module_uses_across_all_stage_exits() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::platform::ReactiveTaintBuildCtx;
+    use crate::reactive::ReactiveTaintIndex;
+    use erek_analysis::callgraph::ChannelCanaryPolicy;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CancelPhase {
+        InCanaryPolicyDuringGraphStage,
+        InBuildReactiveTaintAfterPta,
+    }
+
+    #[derive(Debug)]
+    struct UsesCancelProbeModel {
+        phase: CancelPhase,
+        token: CancelToken,
+        observed_evicted_after_pta: AtomicBool,
+        repopulated_before_cancel: AtomicBool,
+    }
+
+    impl AnalysisPlatform for UsesCancelProbeModel {
+        fn canary_policy(&self) -> ChannelCanaryPolicy {
+            if self.phase == CancelPhase::InCanaryPolicyDuringGraphStage {
+                self.token.cancel();
+            }
+            ChannelCanaryPolicy::default()
+        }
+    }
+
+    impl TaintPlatformModel for UsesCancelProbeModel {
+        fn build_reactive_taint(&self, ctx: &ReactiveTaintBuildCtx<'_>) -> ReactiveTaintIndex {
+            let facts = ctx.facts.expect("ModuleFacts attached");
+            if self.phase == CancelPhase::InBuildReactiveTaintAfterPta {
+                // `EvictFactsUsesGuard` inside `let converged = { ... }` must have already
+                // evicted `ModuleUses` populated by Rung-2 PTA's `ClosedDispatchIndex`!
+                self.observed_evicted_after_pta
+                    .store(!facts.has_cached_uses(), Ordering::SeqCst);
+                let _ = facts.uses(ctx.module);
+                assert!(facts.has_cached_uses());
+                self.repopulated_before_cancel.store(true, Ordering::SeqCst);
+                self.token.cancel();
+            }
+            ReactiveTaintIndex::from_reactive_model_bridges(ctx.module, ctx.reactive_model)
+        }
+    }
+
+    let mut m = Module::new();
+    let d0 = m.sym.intern("L_GLOBAL;");
+    let n0 = m.sym.intern("_GLOBAL");
+    let cid = ClassId::new(0);
+    m.classes.push(ClassData::new(d0, n0));
+    let s_src = m.sym.intern("HOST_SRC");
+    let s_sink = m.sym.intern("leakSink");
+
+    let (relay_fid, b_relay, p_relay) = add_fn(&mut m, cid, "relay", FunctionKind::Function, 4);
+    emit_void(
+        &mut m,
+        b_relay,
+        Op::Return {
+            value: Some(p_relay[3]),
+        },
+    );
+
+    let (_main_fid, b_main, _) = add_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    let v_src = emit_val(
+        &mut m,
+        b_main,
+        Op::TryGetGlobal {
+            name: s_src,
+            default: None,
+        },
+    );
+    let v_def = emit_val(
+        &mut m,
+        b_main,
+        Op::DefineFunc {
+            body: relay_fid,
+            env: erek_ir::EnvBase::Current,
+            captures: Vec::new(),
+            length: 1,
+        },
+    );
+    let v_clos = emit_val(&mut m, b_main, Op::AllocClosure { func: v_def });
+    let empty_shape = m.consts.push_object([]);
+    let v_box = emit_val(&mut m, b_main, Op::AllocObject { shape: empty_shape });
+    let s_cb = m.sym.intern("cb");
+    emit_void(
+        &mut m,
+        b_main,
+        Op::StoreProp {
+            object: v_box,
+            name: s_cb,
+            value: v_clos,
+        },
+    );
+    let v_loaded_cb = emit_val(
+        &mut m,
+        b_main,
+        Op::LoadProp {
+            object: v_box,
+            name: s_cb,
+        },
+    );
+    let v_res = emit_val(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_loaded_cb,
+            this: Some(v_box),
+            args: vec![v_src],
+            kind: CallKind::Dynamic,
+        },
+    );
+    let v_sink = emit_val(
+        &mut m,
+        b_main,
+        Op::TryGetGlobal {
+            name: s_sink,
+            default: None,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_sink,
+            this: None,
+            args: vec![v_res],
+            kind: CallKind::Direct,
+        },
+    );
+    emit_void(&mut m, b_main, Op::Return { value: None });
+
+    let base_cfg = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "HOST_SRC".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "leakSink".to_owned(),
+        }],
+        ..TaintConfig::default()
+    };
+    let prepared = PreparedModule::shared(Arc::new(m), &base_cfg);
+    assert!(!prepared.facts().has_cached_uses());
+
+    // 1. Mid-`build_graph_stage` cancellation (`canary_policy` triggers `token.cancel()`
+    //    while `prepared.facts()` holds cached `ModuleUses`).
+    {
+        let _ = prepared.facts().uses(prepared.module());
+        assert!(prepared.facts().has_cached_uses());
+
+        let token = CancelToken::new();
+        let probe = Arc::new(UsesCancelProbeModel {
+            phase: CancelPhase::InCanaryPolicyDuringGraphStage,
+            token: token.clone(),
+            observed_evicted_after_pta: AtomicBool::new(false),
+            repopulated_before_cancel: AtomicBool::new(false),
+        });
+        let cfg = TaintConfig {
+            alias_rung: 2,
+            cancel: Some(token),
+            platform_model: Some(probe),
+            ..base_cfg.clone()
+        };
+        let err = try_run_taint_prepared(&prepared, &cfg).unwrap_err();
+        assert_eq!(err, ExecutionError::Cancelled);
+        assert!(!prepared.facts().has_cached_uses());
+    }
+
+    // 2. Cancellation right after Rung-2 PTA (`ConvergedRung2`) and on `BorrowedBase` (`rung = 1`).
+    for rung in [2u8, 1] {
+        let token = CancelToken::new();
+        let probe = Arc::new(UsesCancelProbeModel {
+            phase: CancelPhase::InBuildReactiveTaintAfterPta,
+            token: token.clone(),
+            observed_evicted_after_pta: AtomicBool::new(false),
+            repopulated_before_cancel: AtomicBool::new(false),
+        });
+        let cfg = TaintConfig {
+            alias_rung: rung,
+            cancel: Some(token),
+            platform_model: Some(Arc::clone(&probe) as Arc<dyn TaintPlatformModel>),
+            ..base_cfg.clone()
+        };
+        let err = try_run_taint_prepared(&prepared, &cfg).unwrap_err();
+        assert_eq!(err, ExecutionError::Cancelled);
+        if rung == 2 {
+            assert!(probe.observed_evicted_after_pta.load(Ordering::SeqCst));
+        }
+        assert!(probe.repopulated_before_cancel.load(Ordering::SeqCst));
+        assert!(!prepared.facts().has_cached_uses());
+    }
+
+    // 3. Pre-cancelled `CancelToken` on a warm `PreparedModule` also evicts `ModuleUses`.
+    {
+        let _ = prepared.facts().uses(prepared.module());
+        assert!(prepared.facts().has_cached_uses());
+        let pre_cancelled = CancelToken::new();
+        pre_cancelled.cancel();
+        let cfg = TaintConfig {
+            cancel: Some(pre_cancelled),
+            ..base_cfg
+        };
+        let err = try_run_taint_prepared(&prepared, &cfg).unwrap_err();
+        assert_eq!(err, ExecutionError::Cancelled);
+        assert!(!prepared.facts().has_cached_uses());
+    }
 }
