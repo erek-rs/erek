@@ -264,12 +264,18 @@ impl SessionRegistry {
         evicted
     }
 
-    fn snapshot_has_active_taint_context(&self, snapshot: SnapshotId) -> bool {
+    fn snapshot_has_active_taint_context_excluding(
+        &self,
+        snapshot: SnapshotId,
+        exclude_job: Option<JobId>,
+    ) -> bool {
         self.scans
             .values()
             .any(|rec| rec.summary.snapshot == snapshot)
             || self.jobs.values().any(|job| {
-                job.snapshot == snapshot && matches!(job.status(), JobStatus::Running { .. })
+                Some(job.id) != exclude_job
+                    && job.snapshot == snapshot
+                    && matches!(job.status(), JobStatus::Running { .. })
             })
     }
 
@@ -277,7 +283,15 @@ impl SessionRegistry {
         &mut self,
         snapshot: SnapshotId,
     ) -> Vec<CachedPreparedTaint> {
-        if self.snapshot_has_active_taint_context(snapshot) {
+        self.take_idle_prepared_taint_cache_locked_excluding(snapshot, None)
+    }
+
+    fn take_idle_prepared_taint_cache_locked_excluding(
+        &mut self,
+        snapshot: SnapshotId,
+        exclude_job: Option<JobId>,
+    ) -> Vec<CachedPreparedTaint> {
+        if self.snapshot_has_active_taint_context_excluding(snapshot, exclude_job) {
             return Vec::new();
         }
         let Some(slot) = self.snapshots.get_mut(&snapshot) else {
@@ -331,18 +345,29 @@ impl SessionInner {
     }
 
     fn complete_and_prune_job(&self, entry: &Arc<JobEntry>, next: JobTerminalState) {
+        if !matches!(next, JobTerminalState::Completed(_)) {
+            // Drain and release any now-idle `PreparedTaintArtifact` reservation
+            // while `entry` is still `Running` so concurrent `wait_job` /
+            // `job_status` callers never observe a terminal job before the worker
+            // thread has finished returning idle cache reservations to admission.
+            let pre_idle_prepared = {
+                let mut reg = lock_registry(&self.registry);
+                reg.take_idle_prepared_taint_cache_locked_excluding(entry.snapshot, Some(entry.id))
+            };
+            drop(pre_idle_prepared);
+        }
         let prepared = entry.prepare_terminal_reservation(next);
         let cap = self.config.max_retained_terminal_jobs;
-        let (evicted, idle_prepared) = {
+        let (evicted, post_idle_prepared) = {
             let mut reg = lock_registry(&self.registry);
             reg.job_completed_seq = reg.job_completed_seq.saturating_add(1).max(1);
             let seq = reg.job_completed_seq;
             entry.set_terminal_with_seq(prepared, seq);
             let evicted = reg.prune_terminal_jobs_locked(cap);
-            let idle_prepared = reg.take_idle_prepared_taint_cache_locked(entry.snapshot);
-            (evicted, idle_prepared)
+            let post_idle_prepared = reg.take_idle_prepared_taint_cache_locked(entry.snapshot);
+            (evicted, post_idle_prepared)
         };
-        drop((evicted, idle_prepared));
+        drop((evicted, post_idle_prepared));
         entry.notify_waiters();
     }
 
@@ -458,7 +483,7 @@ impl SessionInner {
         key: PreparedTaintKey,
         executed: ExecutedTaintScan,
         origin_job: Option<JobId>,
-    ) -> Result<Arc<ScanRecord>> {
+    ) -> Result<TaintScanSummary> {
         let ExecutedTaintScan {
             pending,
             cacheable_artifact,
@@ -469,13 +494,17 @@ impl SessionInner {
         let can_cache = cacheable_artifact.is_some() && key.is_cacheable();
         let mut evicted_entry: Option<CachedPreparedTaint> = None;
         let mut unused_artifact: Option<Arc<PreparedTaintArtifact>> = None;
-        let record_res = {
+        let summary_res = {
             let mut reg = lock_registry(&self.registry);
             match reg.scan_seq.mint("scan") {
                 Ok(raw_id) => {
                     let scan_id = ScanId(raw_id);
                     let rec = pending.into_scan_record(scan_id, origin_job);
-                    reg.scans.insert(scan_id, Arc::clone(&rec));
+                    let summary = rec.summary.clone();
+                    // Move `rec` (`strong_count == 1`) directly into `reg.scans`
+                    // without retaining an extra `Arc<ScanRecord>` clone on the
+                    // caller/worker stack across `complete_and_prune_job`.
+                    reg.scans.insert(scan_id, rec);
                     if let Some(artifact) = cacheable_artifact {
                         if can_cache
                             && let Some(slot) = reg.snapshots.get_mut(&snapshot)
@@ -492,7 +521,7 @@ impl SessionInner {
                             unused_artifact = Some(artifact);
                         }
                     }
-                    Ok(rec)
+                    Ok(summary)
                 }
                 Err(err) => {
                     unused_artifact = cacheable_artifact;
@@ -501,7 +530,7 @@ impl SessionInner {
             }
         };
         drop((evicted_entry, unused_artifact));
-        record_res
+        summary_res
     }
 
     fn lookup_cached_render(
@@ -1437,13 +1466,8 @@ impl Session {
                 || inner_ref.reclaim_all_prepared_taint_caches(),
             )
         })?;
-        let record = self.inner.store_scan_and_cache_prepared_taint(
-            target_snapshot,
-            prep_key,
-            executed,
-            None,
-        )?;
-        Ok(record.summary.clone())
+        self.inner
+            .store_scan_and_cache_prepared_taint(target_snapshot, prep_key, executed, None)
     }
 
     /// Launch an asynchronous background IFDS taint job, returning its [`JobId`]
@@ -1526,55 +1550,49 @@ impl Session {
             .name(format!("erek-taint-{}", job_id.0.get() as u32))
             .stack_size(stack_bytes)
             .spawn(move || {
-                let target_snapshot = req.snapshot;
-                let res = (|| -> Result<AsyncTaintWorkerOutput> {
-                    let snap = snap;
-                    let overlay = overlay;
-                    let req = req;
-                    let admission = inner.admission.clone();
-                    inner.reclaim_all_render_caches();
-                    let prep_key = resolve_prepared_taint_key(&snap, &req)?;
-                    let cached_prep =
-                        inner.lookup_cached_prepared_taint(target_snapshot, &prep_key);
-                    let key_for_run = prep_key.clone();
-                    let inner_for_reclaim = &inner;
-                    let executed = inner.install_in_pool(|| {
-                        execute_taint_scan(
-                            &snap,
-                            &overlay,
-                            &req,
-                            &key_for_run,
-                            cached_prep,
-                            worker_cancel,
-                            &admission,
-                            || inner_for_reclaim.reclaim_all_prepared_taint_caches(),
-                        )
-                    })?;
-                    Ok(AsyncTaintWorkerOutput { prep_key, executed })
-                })();
-                match res {
-                    Ok(out) => {
-                        match inner.store_scan_and_cache_prepared_taint(
+                let terminal = {
+                    let target_snapshot = req.snapshot;
+                    let res = (|| -> Result<AsyncTaintWorkerOutput> {
+                        let snap = snap;
+                        let overlay = overlay;
+                        let req = req;
+                        let admission = inner.admission.clone();
+                        inner.reclaim_all_render_caches();
+                        let prep_key = resolve_prepared_taint_key(&snap, &req)?;
+                        let cached_prep =
+                            inner.lookup_cached_prepared_taint(target_snapshot, &prep_key);
+                        let key_for_run = prep_key.clone();
+                        let inner_for_reclaim = &inner;
+                        let executed = inner.install_in_pool(|| {
+                            execute_taint_scan(
+                                &snap,
+                                &overlay,
+                                &req,
+                                &key_for_run,
+                                cached_prep,
+                                worker_cancel,
+                                &admission,
+                                || inner_for_reclaim.reclaim_all_prepared_taint_caches(),
+                            )
+                        })?;
+                        Ok(AsyncTaintWorkerOutput { prep_key, executed })
+                    })();
+                    match res {
+                        Ok(out) => match inner.store_scan_and_cache_prepared_taint(
                             target_snapshot,
                             out.prep_key,
                             out.executed,
                             Some(origin_job_id),
                         ) {
-                            Ok(record) => {
-                                guard.complete(JobTerminalState::Completed(record.summary.clone()));
-                            }
-                            Err(err) => {
-                                guard.complete(JobTerminalState::Failed(err.into_diagnostic()));
-                            }
-                        }
+                            Ok(summary) => JobTerminalState::Completed(summary),
+                            Err(err) => JobTerminalState::Failed(err.into_diagnostic()),
+                        },
+                        Err(err) if err.is_cancelled() => JobTerminalState::Cancelled,
+                        Err(err) => JobTerminalState::Failed(err.into_diagnostic()),
                     }
-                    Err(err) if err.is_cancelled() => {
-                        guard.complete(JobTerminalState::Cancelled);
-                    }
-                    Err(err) => {
-                        guard.complete(JobTerminalState::Failed(err.into_diagnostic()));
-                    }
-                }
+                };
+                drop(inner);
+                guard.complete(terminal);
             });
 
         if let Err(io_err) = spawn_res {

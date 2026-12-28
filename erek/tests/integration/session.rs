@@ -2374,4 +2374,61 @@ fn session_legacy_prepare_only_model_reentrant_cacheability_and_warm_to_cold_fal
         .close_snapshot(r_hap.snapshot)
         .expect("close r_hap");
     assert_eq!(resize_sess.status().memory.reserved_bytes, 0);
+
+    // 5. Async worker completion must release all worker-side `Arc<ScanRecord>`,
+    //    `Arc<Snapshot>`, `Arc<DisplayOverlaySet>`, and idle `PreparedTaintArtifact`
+    //    reservations BEFORE waking `wait_job`, even under 1-vCPU preemption.
+    let race_sess =
+        Session::with_config(SessionConfig::new().with_pool(PoolConfig::new().with_jobs(Some(1))));
+    let race_snap = race_sess
+        .open_bytes(&two_mod_hap, "race_two_mod.hap", OpenOptions::new())
+        .expect("open race_two_mod.hap");
+    let race_base = race_sess.status().memory.reserved_bytes;
+    let mut race_cfg = preset::parse_taint_toml(
+        "[[sources]]\nkind = \"global_load\"\nname = \"SRC\"\n\
+         [[sinks]]\nkind = \"call\"\nname = \"SINK\"\n",
+    )
+    .expect("parse race_cfg");
+    preset::apply_preset(&mut race_cfg, preset::TaintPreset::Ohos);
+    for round in 0..24usize {
+        let j_ok = race_sess
+            .start_taint_job(TaintScanRequest::new(race_snap.snapshot, race_cfg.clone()))
+            .expect("start j_ok");
+        let s_ok = race_sess.wait_job(j_ok).expect("wait j_ok");
+        race_sess.evict_job(j_ok).expect("evict j_ok");
+        if round % 2 == 0 {
+            // Leave `s_ok` alive across a cancelled/failed job, then evict `s_ok` so
+            // both `Completed -> evict_scan` and `Cancelled/Failed -> pre_idle_prepared`
+            // drain paths exercise immediate post-wait `reserved_bytes == race_base`.
+            race_sess.evict_scan(s_ok.scan).expect("evict s_ok");
+            assert_eq!(
+                race_sess.status().memory.reserved_bytes,
+                race_base,
+                "round {round}: completed async scan retained worker-stack reservation after evict_scan"
+            );
+        } else {
+            // Seed the cache via `s_ok`, evict `s_ok` AFTER launching a pre-cancelled
+            // job? No — keep `s_ok`, run a pre-cancelled job, evict `s_ok`, then run
+            // a failing job while cache is empty/idle and verify immediate return to `race_base`.
+            let mut c_cfg = race_cfg.clone();
+            let tok = CancelToken::new();
+            tok.cancel();
+            c_cfg.cancel = Some(tok);
+            let j_cancel = race_sess
+                .start_taint_job(TaintScanRequest::new(race_snap.snapshot, c_cfg))
+                .expect("start j_cancel");
+            let _ = race_sess.wait_job(j_cancel).unwrap_err();
+            race_sess.evict_scan(s_ok.scan).expect("evict s_ok");
+            race_sess.evict_job(j_cancel).expect("evict j_cancel");
+            assert_eq!(
+                race_sess.status().memory.reserved_bytes,
+                race_base,
+                "round {round}: cancelled async job retained reservation after evict"
+            );
+        }
+    }
+    race_sess
+        .close_snapshot(race_snap.snapshot)
+        .expect("close race_snap");
+    assert_eq!(race_sess.status().memory.reserved_bytes, 0);
 }
