@@ -39,6 +39,8 @@ impl ExitVId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct CallSiteId(pub(super) u32);
 
+impl erek_ir::collections::DetKey for CallSiteId {}
+
 impl CallSiteId {
     #[inline(always)]
     pub(super) const fn index(self) -> usize {
@@ -60,6 +62,8 @@ struct ExitKey {
     canon: CanonExit,
     d_exit: u32,
 }
+
+impl erek_ir::collections::DetKey for ExitKey {}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ExitNode {

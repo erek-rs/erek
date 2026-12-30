@@ -1,6 +1,8 @@
 //! Intraprocedural sparse next-relevant propagation (`SparseDroid`, ASE'19
 //! Theorem 1) with `(FuncId, u32)` fact-class memoization (`#99`).
 
+use std::collections::HashMap;
+
 use erek_ir::{FuncId, InstId, Module};
 
 use crate::execution::ExecutionError;
@@ -31,10 +33,13 @@ impl JumpSpan {
 /// Memoized iterative intraprocedural next-relevant CFG resolver (`#99`).
 pub(super) struct SparseJumpCache {
     enabled: bool,
-    fact_class_memo: DetHashMap<(FuncId, u32), Option<u64>>,
-    at_by_class: DetHashMap<(InstId, u64), JumpSpan>,
+    /// Lookup-only randomized SipHash interner mapping client `u64` relevance-class
+    /// tokens from [`IfdsProblem::sparse_fact_class`] onto dense `u32` IDs (`N20`).
+    class_intern: HashMap<u64, u32>,
+    fact_class_memo: DetHashMap<(FuncId, u32), Option<u32>>,
+    at_by_class: DetHashMap<(InstId, u32), JumpSpan>,
     at_by_fact: DetHashMap<(InstId, u32), JumpSpan>,
-    after_by_class: DetHashMap<(InstId, u64), JumpSpan>,
+    after_by_class: DetHashMap<(InstId, u32), JumpSpan>,
     after_by_fact: DetHashMap<(InstId, u32), JumpSpan>,
     arena: Vec<InstId>,
     visited_gen: Vec<u32>,
@@ -48,6 +53,7 @@ impl SparseJumpCache {
     pub(super) fn new(enabled: bool) -> Self {
         Self {
             enabled,
+            class_intern: HashMap::new(),
             fact_class_memo: DetHashMap::default(),
             at_by_class: DetHashMap::default(),
             at_by_fact: DetHashMap::default(),
@@ -85,11 +91,20 @@ impl SparseJumpCache {
         func: FuncId,
         fact_id: FactId,
         fact: &P::Fact,
-    ) -> Option<u64> {
+    ) -> Option<u32> {
         if let Some(&cached) = self.fact_class_memo.get(&(func, fact_id.0)) {
             return cached;
         }
-        let computed = problem.sparse_fact_class(module, func, fact_id, fact);
+        let computed = problem
+            .sparse_fact_class(module, func, fact_id, fact)
+            .and_then(|raw_class| {
+                if let Some(&id) = self.class_intern.get(&raw_class) {
+                    return Some(id);
+                }
+                let next = u32::try_from(self.class_intern.len()).ok()?;
+                self.class_intern.insert(raw_class, next);
+                Some(next)
+            });
         self.fact_class_memo.insert((func, fact_id.0), computed);
         computed
     }

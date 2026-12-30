@@ -23,12 +23,13 @@
 //!      so `SymbolTable` and `ClassData` are frozen before method-body lifting.
 //!   4. Validates acyclic `super_class` + `interfaces` inheritance via an
 //!      iterative 3-color DFS workstack (`LiftError::CyclicClassHierarchy`).
-//! - **Pass 2b/2c (sequential or deterministic Rayon-parallel)**:
-//!   Lifts `StaticMethodCode` bodies through [`cfg::build_static_cfg`],
-//!   [`erek_ir::ssa_build::SsaBuilder`], and [`translate::translate_static_bytecode`],
-//!   replaying per-method `ConstPool` events and local arenas in declaration
+//! - **Pass 2b/2c (sequential or deterministic windowed Rayon-parallel, `#166`)**:
+//!   Lifts `StaticMethodCode` bodies in bounded contiguous windows through
+//!   [`cfg::build_static_cfg`], [`erek_ir::ssa_build::SsaBuilder`], and
+//!   [`translate::translate_static_bytecode`], replaying and dropping each
+//!   window's per-method `ConstPool` events and local arenas in declaration
 //!   order so `parallel: true` and `parallel: false` produce bit-for-bit
-//!   identical [`erek_ir::Module`]s.
+//!   identical [`erek_ir::Module`]s in bounded memory.
 
 pub(crate) mod cfg;
 pub(crate) mod translate;
@@ -79,7 +80,12 @@ pub fn lift_static_file_with_options(
     file: &File,
     options: &LiftOptions,
 ) -> Result<Module, LiftError> {
-    lift_static_report_impl(file, options, false).map(|o| o.module)
+    lift_static_report_impl(
+        file,
+        options,
+        crate::lift::parallel::ParallelSchedule::DEFAULT,
+    )
+    .map(|o| o.module)
 }
 
 /// Force-enable parallel static method-body lifting regardless of file size
@@ -96,7 +102,7 @@ pub(crate) fn lift_static_file_forced_parallel(
             parallel: true,
             ..LiftOptions::default()
         },
-        true,
+        crate::lift::parallel::ParallelSchedule::FORCED_DEFAULT,
     )
     .map(|o| o.module)
 }
@@ -1089,9 +1095,9 @@ fn compute_callable_carrier_classes(classes: &[ClassData]) -> Vec<bool> {
 pub(crate) fn lift_static_report_impl(
     file: &File,
     options: &LiftOptions,
-    force_parallel: bool,
+    schedule: crate::lift::parallel::ParallelSchedule,
 ) -> Result<LiftOutput, LiftError> {
-    let lf = lift_static_core(file, options, force_parallel, false)?;
+    let lf = lift_static_core(file, options, schedule, false)?;
     Ok(LiftOutput {
         module: lf.module,
         bytecode_spans: lf.bytecode_spans,
@@ -1102,9 +1108,9 @@ pub(crate) fn lift_static_report_impl(
 pub(crate) fn lift_static_lossless_impl(
     file: &File,
     options: &LiftOptions,
-    force_parallel: bool,
+    schedule: crate::lift::parallel::ParallelSchedule,
 ) -> Result<crate::fidelity::LiftedAbc, LiftError> {
-    let lf = lift_static_core(file, options, force_parallel, true)?;
+    let lf = lift_static_core(file, options, schedule, true)?;
     let fidelity = crate::fidelity::AbcFidelity::capture(
         file,
         &lf.module,
@@ -1124,7 +1130,7 @@ pub(crate) fn lift_static_lossless_impl(
 fn lift_static_core<'f>(
     file: &'f File,
     options: &LiftOptions,
-    force_parallel: bool,
+    schedule: crate::lift::parallel::ParallelSchedule,
     record_fidelity: bool,
 ) -> Result<Lifter<'f>, LiftError> {
     if file.dialect() != Some(erek_abc::Dialect::Static) {
@@ -1140,9 +1146,8 @@ fn lift_static_core<'f>(
     let total_bytecodes: usize = file
         .all_methods()
         .filter_map(|(_, m)| m.body.as_ref())
-        .map(|b| b.insn_count())
-        .sum();
-    let use_parallel = force_parallel
+        .fold(0usize, |acc, b| acc.saturating_add(b.insn_count()));
+    let use_parallel = schedule.force_parallel
         || (options.parallel
             && total_file_methods >= PARALLEL_MIN_METHODS
             && total_bytecodes >= PARALLEL_MIN_BYTECODES);
@@ -1824,36 +1829,80 @@ fn lift_static_core<'f>(
     // ── Pass 2b/2c: Lift method bodies sequentially or in parallel ──────────
     lf.check_const_overflow(Ok(()))?;
     if use_parallel {
-        let res = lift_static_methods_parallel(
-            &mut lf,
-            &table,
-            &class_schedule,
-            total_file_methods,
-            options,
-        );
+        let res = if schedule.max_window_methods
+            == crate::lift::parallel::PARALLEL_WINDOW_MAX_METHODS
+            && schedule.target_window_insns == crate::lift::parallel::PARALLEL_WINDOW_TARGET_INSNS
+        {
+            lift_static_methods_parallel(
+                &mut lf,
+                &table,
+                &class_schedule,
+                total_file_methods,
+                options,
+            )
+        } else {
+            lift_static_methods_parallel_windowed(
+                &mut lf,
+                &table,
+                &class_schedule,
+                total_file_methods,
+                options,
+                schedule.max_window_methods,
+                schedule.target_window_insns,
+            )
+        };
         lf.check_const_overflow(res)?;
     } else {
+        let cap_budget = crate::lift::parallel::PARALLEL_WINDOW_TARGET_INSNS;
         let est_blocks = total_file_methods.saturating_mul(5);
-        if options.retain_tail_capacity {
-            let bc_extra = (total_bytecodes >> 4).max(64);
-            let blk_extra = (est_blocks >> 4).max(64);
+        let arena_ovf = || LiftError::ConstPoolOverflow(erek_ir::consts::ConstPoolOverflow);
+        if total_bytecodes <= cap_budget && est_blocks <= cap_budget {
+            if options.retain_tail_capacity {
+                let bc_extra = (total_bytecodes >> 4).max(64);
+                let blk_extra = (est_blocks >> 4).max(64);
+                lf.module
+                    .insts
+                    .try_reserve(total_bytecodes.saturating_add(bc_extra))
+                    .map_err(|_| arena_ovf())?;
+                lf.module
+                    .values
+                    .try_reserve(total_bytecodes.saturating_add(bc_extra))
+                    .map_err(|_| arena_ovf())?;
+                lf.module
+                    .blocks
+                    .try_reserve(est_blocks.saturating_add(blk_extra))
+                    .map_err(|_| arena_ovf())?;
+            } else {
+                lf.module
+                    .insts
+                    .try_reserve_exact(total_bytecodes)
+                    .map_err(|_| arena_ovf())?;
+                lf.module
+                    .values
+                    .try_reserve_exact(total_bytecodes)
+                    .map_err(|_| arena_ovf())?;
+                lf.module
+                    .blocks
+                    .try_reserve_exact(est_blocks)
+                    .map_err(|_| arena_ovf())?;
+            }
+        } else {
             lf.module
                 .insts
-                .reserve(total_bytecodes.saturating_add(bc_extra));
+                .try_reserve(total_bytecodes.min(cap_budget))
+                .map_err(|_| arena_ovf())?;
             lf.module
                 .values
-                .reserve(total_bytecodes.saturating_add(bc_extra));
+                .try_reserve(total_bytecodes.min(cap_budget))
+                .map_err(|_| arena_ovf())?;
             lf.module
                 .blocks
-                .reserve(est_blocks.saturating_add(blk_extra));
-        } else {
-            lf.module.insts.reserve_exact(total_bytecodes);
-            lf.module.values.reserve_exact(total_bytecodes);
-            lf.module.blocks.reserve_exact(est_blocks);
+                .try_reserve(est_blocks.min(cap_budget))
+                .map_err(|_| arena_ovf())?;
         }
         let mut seq_spans: Vec<(InstId, erek_ir::BytecodeSpan)> = if options.capture_bytecode_spans
         {
-            Vec::with_capacity(total_bytecodes)
+            Vec::with_capacity(total_bytecodes.min(cap_budget))
         } else {
             Vec::new()
         };
@@ -1949,6 +1998,8 @@ fn lift_static_core<'f>(
         lf.module.blocks.shrink_to_fit();
         lf.module.insts.shrink_to_fit();
         lf.module.values.shrink_to_fit();
+    } else if !use_parallel {
+        crate::lift::parallel::finish_windowed_arena_capacity(&mut lf.module, true, true)?;
     }
 
     Ok(lf)
@@ -2134,6 +2185,26 @@ fn lift_static_methods_parallel<'f>(
     total_file_methods: usize,
     options: &LiftOptions,
 ) -> Result<(), LiftError> {
+    lift_static_methods_parallel_windowed(
+        lf,
+        table,
+        class_schedule,
+        total_file_methods,
+        options,
+        crate::lift::parallel::PARALLEL_WINDOW_MAX_METHODS,
+        crate::lift::parallel::PARALLEL_WINDOW_TARGET_INSNS,
+    )
+}
+
+fn lift_static_methods_parallel_windowed<'f>(
+    lf: &mut Lifter<'f>,
+    table: &StaticTable,
+    class_schedule: &[(ClassId, &'f Class, u32)],
+    total_file_methods: usize,
+    options: &LiftOptions,
+    max_window_methods: usize,
+    target_window_insns: usize,
+) -> Result<(), LiftError> {
     if total_file_methods == 0 {
         if options.capture_bytecode_spans {
             lf.bytecode_spans = Some(crate::lift::build_bytecode_provenance(
@@ -2146,11 +2217,32 @@ fn lift_static_methods_parallel<'f>(
         return Ok(());
     }
 
-    let mut jobs: Vec<(usize, ClassId, &'f Method, FunctionData)> =
-        Vec::with_capacity(total_file_methods);
+    let mut jobs: Vec<(usize, ClassId, &'f Method)> = Vec::with_capacity(total_file_methods);
     for &(class_id, class, base) in class_schedule {
         for (mi, method) in class.methods.iter().enumerate() {
             let func_idx = base as usize + mi;
+            jobs.push((func_idx, class_id, method));
+        }
+    }
+
+    let (windows, _total_insns) = crate::lift::parallel::partition_parallel_windows(
+        jobs.len(),
+        max_window_methods,
+        target_window_insns,
+        |idx| jobs[idx].2.body.as_ref().map_or(0, |b| b.insn_count()),
+    );
+    let multi_window = windows.len() > 1;
+    let mut par_spans: Vec<(InstId, erek_ir::BytecodeSpan)> = Vec::new();
+
+    let lit_valid_cache: Vec<AtomicU8> = (0..lf.file.literal_arrays.len())
+        .map(|_| AtomicU8::new(0))
+        .collect();
+    let mut const_map: Vec<ConstId> = Vec::new();
+
+    for &(win_start, win_end) in &windows {
+        let mut win_jobs: Vec<(usize, ClassId, &'f Method, FunctionData)> =
+            Vec::with_capacity(win_end - win_start);
+        for &(func_idx, class_id, method) in &jobs[win_start..win_end] {
             let fd = std::mem::replace(
                 &mut lf.module.functions[func_idx],
                 FunctionData::with_dialect(
@@ -2160,204 +2252,195 @@ fn lift_static_methods_parallel<'f>(
                     Dialect::StaticArkTS,
                 ),
             );
-            jobs.push((func_idx, class_id, method, fd));
+            win_jobs.push((func_idx, class_id, method, fd));
         }
-    }
 
-    let base_const_len = lf.module.consts.len();
-    let lit_valid_cache: Vec<AtomicU8> = (0..lf.file.literal_arrays.len())
-        .map(|_| AtomicU8::new(0))
-        .collect();
-    let min_err_idx = AtomicUsize::new(usize::MAX);
+        let base_const_len = lf.module.consts.len();
+        let min_err_idx = AtomicUsize::new(usize::MAX);
 
-    let results: Vec<Option<Result<StaticMethodFragment, LiftError>>> = {
-        let file = lf.file;
-        let base_consts = &lf.module.consts;
-        let base_sid_to_sym = &lf.sid_to_sym;
-        let base_lit_cache = &lf.lit_cache;
-        let total_method_count = lf.method_names.len();
-        let record_fidelity = lf.record_fidelity;
-        let forensic = options.forensic;
-        let capture_bytecode_spans = options.capture_bytecode_spans;
+        let mut results: Vec<Option<Result<StaticMethodFragment, LiftError>>> = {
+            let file = lf.file;
+            let base_consts = &lf.module.consts;
+            let base_sid_to_sym = &lf.sid_to_sym;
+            let base_lit_cache = &lf.lit_cache;
+            let total_method_count = lf.method_names.len();
+            let record_fidelity = lf.record_fidelity;
+            let forensic = options.forensic;
+            let capture_bytecode_spans = options.capture_bytecode_spans;
 
-        jobs.into_par_iter()
-            .map(|(job_idx, class_id, method, mut fd)| {
-                if job_idx > min_err_idx.load(Ordering::Relaxed) {
-                    return None;
-                }
-                let insn_hint = method.body.as_ref().map_or(0, |b| b.insn_count());
-                let mut backend = ParStaticBackend::new(
-                    file,
-                    table,
-                    base_consts,
-                    base_sid_to_sym,
-                    base_lit_cache,
-                    &lit_valid_cache,
-                    total_method_count,
-                    insn_hint,
-                    record_fidelity,
-                );
-                let res = if fd.is_bodyless() {
-                    populate_bodyless_params(&mut backend, class_id, method, &mut fd)
-                        .map(|()| LiftedStaticBody::default())
-                } else {
-                    match method.body.as_ref() {
-                        Some(body) => lift_static_method_body(
-                            &mut backend,
-                            class_id,
-                            FuncId::new(job_idx as u32),
-                            method,
-                            body,
-                            &mut fd,
-                            forensic,
-                            capture_bytecode_spans,
-                        ),
-                        None => Err(LiftError::NoBody),
+            win_jobs
+                .into_par_iter()
+                .map(|(job_idx, class_id, method, mut fd)| {
+                    if job_idx > min_err_idx.load(Ordering::Relaxed) {
+                        return None;
                     }
-                };
-                match finalize_static_worker_fragment(backend, fd, res) {
-                    Ok(frag) => Some(Ok(frag)),
-                    Err(err) => {
-                        min_err_idx.fetch_min(job_idx, Ordering::Relaxed);
-                        Some(Err(err))
+                    let insn_hint = method.body.as_ref().map_or(0, |b| b.insn_count());
+                    let mut backend = ParStaticBackend::new(
+                        file,
+                        table,
+                        base_consts,
+                        base_sid_to_sym,
+                        base_lit_cache,
+                        &lit_valid_cache,
+                        total_method_count,
+                        insn_hint,
+                        record_fidelity,
+                    );
+                    let res = if fd.is_bodyless() {
+                        populate_bodyless_params(&mut backend, class_id, method, &mut fd)
+                            .map(|()| LiftedStaticBody::default())
+                    } else {
+                        match method.body.as_ref() {
+                            Some(body) => lift_static_method_body(
+                                &mut backend,
+                                class_id,
+                                FuncId::new(job_idx as u32),
+                                method,
+                                body,
+                                &mut fd,
+                                forensic,
+                                capture_bytecode_spans,
+                            ),
+                            None => Err(LiftError::NoBody),
+                        }
+                    };
+                    match finalize_static_worker_fragment(backend, fd, res) {
+                        Ok(frag) => Some(Ok(frag)),
+                        Err(err) => {
+                            min_err_idx.fetch_min(job_idx, Ordering::Relaxed);
+                            Some(Err(err))
+                        }
                     }
-                }
-            })
-            .collect()
-    };
-
-    let mut sum_blocks = 0usize;
-    let mut sum_insts = 0usize;
-    let mut sum_values = 0usize;
-    let mut has_err = false;
-    for item in &results {
-        match item {
-            Some(Ok(frag)) => {
-                sum_blocks += frag.arenas.blocks.len();
-                sum_insts += frag.arenas.insts.len();
-                sum_values += frag.arenas.values.len();
-            }
-            Some(Err(_)) => {
-                has_err = true;
-                break;
-            }
-            None => break,
-        }
-    }
-    if has_err {
-        for item in results.into_iter().flatten() {
-            let _ = item?;
-        }
-        unreachable!("has_err implies at least one Err in results");
-    }
-
-    if options.retain_tail_capacity {
-        lf.module
-            .blocks
-            .reserve(sum_blocks.saturating_add((sum_blocks >> 4).max(64)));
-        lf.module
-            .insts
-            .reserve(sum_insts.saturating_add((sum_insts >> 4).max(64)));
-        lf.module
-            .values
-            .reserve(sum_values.saturating_add((sum_values >> 4).max(64)));
-    } else {
-        lf.module.blocks.reserve_exact(sum_blocks);
-        lf.module.insts.reserve_exact(sum_insts);
-        lf.module.values.reserve_exact(sum_values);
-    }
-
-    let mut par_spans: Vec<(InstId, erek_ir::BytecodeSpan)> = if options.capture_bytecode_spans {
-        Vec::with_capacity(sum_insts)
-    } else {
-        Vec::new()
-    };
-
-    let mut const_map: Vec<ConstId> = Vec::new();
-    for (func_idx, item) in results.into_iter().enumerate() {
-        let Some(res) = item else {
-            unreachable!("no job before min_err_idx can be skipped");
-        };
-        let mut frag = res?;
-        if frag.local_const_overflow {
-            return Err(LiftError::ConstPoolOverflow(
-                erek_ir::consts::ConstPoolOverflow,
-            ));
-        }
-        const_map.clear();
-
-        for ev in frag.const_events {
-            match ev {
-                StaticConstEvent::Intern(c) => {
-                    const_map.push(lf.module.consts.try_intern(c)?);
-                }
-                StaticConstEvent::LitArray(idx) => {
-                    let cid = resolve::const_for_literal_array(lf, idx)?;
-                    const_map.push(cid);
-                }
-            }
-        }
-
-        let block_offset = lf.module.blocks.len() as u32;
-        let inst_offset = lf.module.insts.len() as u32;
-        let value_offset = lf.module.values.len() as u32;
-        let mut remapper = StaticMergeRemapper {
-            base_const_len,
-            const_map: &const_map,
-            block_offset,
-            inst_offset,
-            value_offset,
+                })
+                .collect()
         };
 
-        frag.fd.remap_ids(&mut remapper);
-        for blk in &mut frag.arenas.blocks {
-            blk.remap_ids(&mut remapper);
+        let mut win_sum_blocks = 0usize;
+        let mut win_sum_insts = 0usize;
+        let mut win_sum_values = 0usize;
+        let mut has_err = false;
+        for item in &results {
+            match item {
+                Some(Ok(frag)) => {
+                    win_sum_blocks = win_sum_blocks.saturating_add(frag.arenas.blocks.len());
+                    win_sum_insts = win_sum_insts.saturating_add(frag.arenas.insts.len());
+                    win_sum_values = win_sum_values.saturating_add(frag.arenas.values.len());
+                }
+                Some(Err(_)) | None => {
+                    has_err = true;
+                    break;
+                }
+            }
         }
-        for inst in &mut frag.arenas.insts {
-            inst.remap_ids(&mut remapper);
-        }
-        for val in &mut frag.arenas.values {
-            val.remap_ids(&mut remapper);
-        }
-
-        if lf.record_fidelity && !frag.raw_occurrences.is_empty() {
-            lf.raw_occurrences.reserve(frag.raw_occurrences.len());
-            for occ in frag.raw_occurrences {
-                lf.raw_occurrences.push(crate::fidelity::RawLitOccurrence {
-                    func: occ.func,
-                    inst: remapper.remap_inst(occ.inst),
-                    op_kind: occ.op_kind,
-                    orig_idx: occ.orig_idx,
-                });
+        if has_err {
+            for res in std::mem::take(&mut results).into_iter().flatten() {
+                let _ = res?;
             }
         }
 
-        if let Some(diag) = frag.extra_diagnostic {
-            lf.diagnostics.push(diag);
-        }
+        crate::lift::parallel::reserve_window_arenas(
+            &mut lf.module,
+            &mut par_spans,
+            win_sum_blocks,
+            win_sum_insts,
+            win_sum_values,
+            multi_window,
+            options.retain_tail_capacity,
+            options.capture_bytecode_spans,
+        )?;
 
-        if options.capture_bytecode_spans {
-            for (local_iid, span) in frag.inst_spans {
-                let global_iid = remapper.remap_inst(local_iid);
-                par_spans.push((global_iid, span));
+        for (rel_idx, item) in results.into_iter().enumerate() {
+            let func_idx = win_start + rel_idx;
+            let Some(res) = item else {
+                continue;
+            };
+            let mut frag = res?;
+            if frag.local_const_overflow {
+                return Err(LiftError::ConstPoolOverflow(
+                    erek_ir::consts::ConstPoolOverflow,
+                ));
             }
-        }
+            const_map.clear();
 
-        if let Some(sid) = frag.debug_source_code_sid
-            && let Some(dbg) = &mut frag.fd.debug
-        {
-            dbg.source_code = lf.backend_resolve_source_code(sid);
-        }
+            for ev in frag.const_events {
+                match ev {
+                    StaticConstEvent::Intern(c) => {
+                        const_map.push(lf.module.consts.try_intern(c)?);
+                    }
+                    StaticConstEvent::LitArray(idx) => {
+                        let cid = resolve::const_for_literal_array(lf, idx)?;
+                        const_map.push(cid);
+                    }
+                }
+            }
 
-        lf.module.blocks.append(&mut frag.arenas.blocks);
-        lf.module.insts.append(&mut frag.arenas.insts);
-        lf.module.values.append(&mut frag.arenas.values);
-        lf.module.functions[func_idx] = frag.fd;
+            let block_offset = lf.module.blocks.len() as u32;
+            let inst_offset = lf.module.insts.len() as u32;
+            let value_offset = lf.module.values.len() as u32;
+            let mut remapper = StaticMergeRemapper {
+                base_const_len,
+                const_map: &const_map,
+                block_offset,
+                inst_offset,
+                value_offset,
+            };
+
+            frag.fd.remap_ids(&mut remapper);
+            for blk in &mut frag.arenas.blocks {
+                blk.remap_ids(&mut remapper);
+            }
+            for inst in &mut frag.arenas.insts {
+                inst.remap_ids(&mut remapper);
+            }
+            for val in &mut frag.arenas.values {
+                val.remap_ids(&mut remapper);
+            }
+
+            if lf.record_fidelity && !frag.raw_occurrences.is_empty() {
+                lf.raw_occurrences.reserve(frag.raw_occurrences.len());
+                for occ in frag.raw_occurrences {
+                    lf.raw_occurrences.push(crate::fidelity::RawLitOccurrence {
+                        func: occ.func,
+                        inst: remapper.remap_inst(occ.inst),
+                        op_kind: occ.op_kind,
+                        orig_idx: occ.orig_idx,
+                    });
+                }
+            }
+
+            if let Some(diag) = frag.extra_diagnostic {
+                lf.diagnostics.push(diag);
+            }
+
+            if options.capture_bytecode_spans {
+                for (local_iid, span) in frag.inst_spans {
+                    let global_iid = remapper.remap_inst(local_iid);
+                    par_spans.push((global_iid, span));
+                }
+            }
+
+            if let Some(sid) = frag.debug_source_code_sid
+                && let Some(dbg) = &mut frag.fd.debug
+            {
+                dbg.source_code = lf.backend_resolve_source_code(sid);
+            }
+
+            lf.module.blocks.append(&mut frag.arenas.blocks);
+            lf.module.insts.append(&mut frag.arenas.insts);
+            lf.module.values.append(&mut frag.arenas.values);
+            lf.module.functions[func_idx] = frag.fd;
+        }
     }
+
+    crate::lift::parallel::finish_windowed_arena_capacity(
+        &mut lf.module,
+        multi_window,
+        options.retain_tail_capacity,
+    )?;
 
     if options.capture_bytecode_spans {
         lf.bytecode_spans = Some(crate::lift::build_bytecode_provenance(
-            sum_insts,
+            lf.module.insts.len(),
             par_spans,
             &lf.module,
             options.retain_tail_capacity,

@@ -119,6 +119,8 @@ pub type Ctx = Option<InstId>;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct PackedCtx(u32);
 
+impl erek_ir::collections::DetKey for PackedCtx {}
+
 impl PackedCtx {
     const NONE: Self = Self(0);
     const COLLAPSED: Self = Self(u32::MAX);
@@ -211,6 +213,8 @@ enum ObjLoc {
     ModuleNs(ClassId),
 }
 
+impl erek_ir::collections::DetKey for ObjLoc {}
+
 /// An abstract heap object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Obj {
@@ -242,6 +246,8 @@ enum Obj {
     Proto(ObjLoc),
 }
 
+impl erek_ir::collections::DetKey for Obj {}
+
 impl Obj {
     #[inline]
     fn loc(self) -> Option<ObjLoc> {
@@ -261,6 +267,8 @@ enum LexKindKey {
     Sendable,
     Patch,
 }
+
+impl erek_ir::collections::DetKey for LexKindKey {}
 
 impl From<erek_ir::LexEnvKind> for LexKindKey {
     fn from(k: erek_ir::LexEnvKind) -> Self {
@@ -288,6 +296,8 @@ enum Slot {
     /// synced property wrapper, `initializeConsume`, or [`ObjLoc::ContextChannel`]).
     ReactiveCellVal,
 }
+
+impl erek_ir::collections::DetKey for Slot {}
 
 /// A pointer (a node of the pointer-flow graph).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -328,6 +338,8 @@ enum Ptr {
     /// shared across all contexts (`LoadStaticField` / `StoreStaticField`, `#67`).
     StaticField(Sym, Sym),
 }
+
+impl erek_ir::collections::DetKey for Ptr {}
 
 /// Which buckets a load reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

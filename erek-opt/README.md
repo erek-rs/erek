@@ -9,12 +9,14 @@ Format-independent SSA optimization passes (`IR → IR`) over [`erek_ir::Module`
 - **Strict format independence**: `[dependencies]` in [`Cargo.toml`](Cargo.toml) lists **only** `erek-ir` and pure-Rust zero-dep `libm` (for cross-platform deterministic IEEE-754 math) — never `erek-abc`, `erek-abc-ir`, `erek-hbc`, `erek-hbc-ir`, or any `*-sys` crate. Container and ISA crates appear exclusively in `[dev-dependencies]` for end-to-end `decode → lift → optimize → lower` regression tests.
 - **Total over arbitrary IR**: passes forbid `unsafe_code`, enforce `#![deny(missing_docs)]` and zero direct/mutual/derived recursion, never panic on malformed or partially pruned arena data, and skip any construct that cannot be rewritten soundly.
 
-## 2. Pass Pipeline
+## 2. Pass Pipeline & Reusable `OptScratch`
 
-[`optimize_module`](src/lib.rs) and [`optimize_func`](src/lib.rs) execute a fixed two-round pipeline with conditional trailing copy and dead-code cleanup on every function with a body:
+[`optimize_module`](src/lib.rs), [`optimize_func_with_scratch`](src/lib.rs), and [`optimize_func`](src/lib.rs) execute a fixed two-round pipeline with conditional trailing copy and dead-code cleanup on every function with a body:
 
 1. **Round 1**: `Peephole` → `Sccp` → `Adce` → `CfgSimplify` → `CopyProp`
 2. **Round 2 (cleanup)**: `Peephole` → `Adce` → `CfgSimplify` → `CopyProp` (+ trailing `Adce` → `CfgSimplify` whenever Round 2 `CopyProp` folds newly exposed trivial phis or copies)
+
+Single-ID pass lookup tables use deterministic fixed-seed [`erek_ir::collections::DetHashMap`](../erek-ir/src/collections/hash.rs) / [`DetHashSet`](../erek-ir/src/collections/hash.rs), while lookup-only multi-ID edge/pair tables use `RandomState` hash tables inside [`OptScratch`](src/lib.rs) to prevent adversarial branch-pair probe collisions (with zero hash-order iteration anywhere, `N20`). [`optimize_module`](src/lib.rs) allocates a single [`OptScratch`](src/lib.rs) and reuses its worklists, hash maps/sets, and block/instruction buffers across all functions—shrinking oversized inner-loop tables immediately and resetting any table that exceeded `4,096` entries on an outlier function so steady-state scratch memory stays under `1 MiB`; callers driving custom per-function loops can reuse an [`OptScratch::new()`](src/lib.rs) directly via [`optimize_func_with_scratch`](src/lib.rs).
 
 | Pass / Kernel | Module | Role |
 |---------------|--------|------|

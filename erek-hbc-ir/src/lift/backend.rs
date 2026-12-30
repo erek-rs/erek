@@ -3,8 +3,9 @@
 //! Pre-interns container strings (`ADR-09`), `BigInt` constants, well-known JS
 //! identifiers, and common scalar/literal shapes into [`SharedModuleBase`].
 //! During Pass 2, [`SeqBackend`] mutates [`Module`] directly while [`ParBackend`]
-//! records encounter-ordered [`FuncEvent`]s into isolated [`FuncFragment`]s
-//! that replay sequentially in `0..fn_count` order via [`IdRemapper`].
+//! records encounter-ordered [`FuncEvent`]s into bounded-window [`FuncFragment`]s
+//! that replay sequentially in `0..fn_count` order via [`IdRemapper`] and drop
+//! immediately after each window.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -780,13 +781,24 @@ impl IdRemapper for HbcFragmentRemapper<'_> {
     }
 }
 
-/// Replay `fragments` in `0..fn_count` order into `module`, remapping worker-local
-/// `Sym`, `ConstId`, `BlockId`, `InstId`, and `ValueId` handles deterministically (`N20`).
+/// Reusable worker-local ID remap buffers shared across windowed
+/// [`replay_and_merge_fragments`] passes.
+#[derive(Default)]
+pub(crate) struct ReplayScratch {
+    local_syms: Vec<Sym>,
+    local_consts: Vec<ConstId>,
+}
+
+/// Replay a contiguous window of `fragments` in ascending function order into
+/// `module`, remapping worker-local `Sym`, `ConstId`, `BlockId`, `InstId`, and
+/// `ValueId` handles deterministically (`N20`) and dropping each fragment as soon
+/// as its arenas are appended.
 pub(crate) fn replay_and_merge_fragments(
     module: &mut Module,
     base_sym_len: usize,
     base_const_len: usize,
     fragments: Vec<FuncFragment>,
+    scratch: &mut ReplayScratch,
     mut bytecode_spans: Option<&mut BytecodeProvenance>,
     diagnostics: &mut Vec<LiftDiagnostic>,
 ) -> Result<(), LiftError> {
@@ -796,26 +808,39 @@ pub(crate) fn replay_and_merge_fragments(
         });
     }
 
-    let total_blocks: usize = fragments.iter().map(|f| f.arenas.blocks.len()).sum();
-    let total_insts: usize = fragments.iter().map(|f| f.arenas.insts.len()).sum();
-    let total_values: usize = fragments.iter().map(|f| f.arenas.values.len()).sum();
+    let total_blocks = fragments
+        .iter()
+        .fold(0usize, |acc, f| acc.saturating_add(f.arenas.blocks.len()));
+    let total_insts = fragments
+        .iter()
+        .fold(0usize, |acc, f| acc.saturating_add(f.arenas.insts.len()));
+    let total_values = fragments
+        .iter()
+        .fold(0usize, |acc, f| acc.saturating_add(f.arenas.values.len()));
 
     if module.blocks.len().saturating_add(total_blocks) >= u32::MAX as usize
         || module.insts.len().saturating_add(total_insts) >= u32::MAX as usize
         || module.values.len().saturating_add(total_values) >= u32::MAX as usize
+        || module.functions.len().saturating_add(fragments.len()) >= u32::MAX as usize
     {
         return Err(LiftError::ArenaOverflow {
             context: "merged IR block/inst/value arena exceeds u32::MAX",
         });
     }
 
-    module.blocks.reserve(total_blocks);
-    module.insts.reserve(total_insts);
-    module.values.reserve(total_values);
-    module.functions.reserve(fragments.len());
+    let alloc_ovf = |_| LiftError::ArenaOverflow {
+        context: "merged IR arena allocation overflow",
+    };
+    module.blocks.try_reserve(total_blocks).map_err(alloc_ovf)?;
+    module.insts.try_reserve(total_insts).map_err(alloc_ovf)?;
+    module.values.try_reserve(total_values).map_err(alloc_ovf)?;
+    module
+        .functions
+        .try_reserve(fragments.len())
+        .map_err(alloc_ovf)?;
 
-    let mut local_syms = Vec::new();
-    let mut local_consts = Vec::new();
+    let local_syms = &mut scratch.local_syms;
+    let local_consts = &mut scratch.local_consts;
 
     for mut frag in fragments {
         local_syms.clear();
@@ -829,9 +854,9 @@ pub(crate) fn replay_and_merge_fragments(
                 FuncEvent::InternConst(mut c) => {
                     let mut pre_remap = HbcFragmentRemapper {
                         base_sym_len,
-                        local_syms: &local_syms,
+                        local_syms,
                         base_const_len,
-                        local_consts: &local_consts,
+                        local_consts,
                         block_offset: 0,
                         inst_offset: 0,
                         value_offset: 0,
@@ -855,9 +880,9 @@ pub(crate) fn replay_and_merge_fragments(
 
         let mut remapper = HbcFragmentRemapper {
             base_sym_len,
-            local_syms: &local_syms,
+            local_syms,
             base_const_len,
-            local_consts: &local_consts,
+            local_consts,
             block_offset,
             inst_offset,
             value_offset,
@@ -965,11 +990,13 @@ mod tests {
             const_overflow: par.const_overflow,
         };
         let mut diags = Vec::new();
+        let mut scratch = ReplayScratch::default();
         let err = replay_and_merge_fragments(
             &mut module,
             base_sym_len,
             near_max_base_len,
             vec![frag],
+            &mut scratch,
             None,
             &mut diags,
         )

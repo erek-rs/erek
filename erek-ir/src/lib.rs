@@ -203,7 +203,7 @@
 //!   [`cfg::NormalSuccs`] returned by [`normal_succs`] stores `<= 2` successor
 //!   targets inline without heap allocation (whereas convenience wrappers
 //!   [`block_succs`] and [`cfg::inst_succs`] materialize `Vec<BlockId>`).
-//! - **First-class [`verify_module`] & [`verify_func`]**: check arena/symbol/
+//! - **First-class [`verify_module`], [`verify_module_with_exec`] & [`verify_func`]**: check arena/symbol/
 //!   entity/`ModuleRecord` bounds and owner bijections, iterative acyclic
 //!   `super_class` chains, iterative 3-color [`ConstPool`] acyclicity
 //!   ([`VerifyErrorKind::ConstCycle`]), `Inst.result` ↔ `Op::has_result()`
@@ -303,6 +303,7 @@ pub mod collections;
 pub mod consts;
 pub mod dom;
 pub mod effects;
+pub mod exec;
 pub mod frame;
 pub mod function;
 pub mod graph;
@@ -350,4 +351,6 @@ pub use scc::tarjan_scc;
 pub use symbol::{SymbolOverlay, SymbolTable};
 pub use ty::{DynPrim, StaticTy, Ty};
 pub use usedef::UseDefChains;
-pub use verify::{VerifyErrorKind, VerifyReport, verify_func, verify_module};
+pub use verify::{
+    VerifyErrorKind, VerifyReport, verify_func, verify_module, verify_module_with_exec,
+};

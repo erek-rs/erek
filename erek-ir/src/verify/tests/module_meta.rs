@@ -1147,3 +1147,89 @@ fn stamped_set_and_map_wrap_u32_max_generation_and_large_edge_fanin_cleanly() {
         ok_report.errors
     );
 }
+
+#[test]
+fn compact_stamped_usize_map_and_bounded_scratch_pool_enforce_caps_and_spill_sentinels() {
+    assert_eq!(
+        std::mem::size_of::<u32>(),
+        4,
+        "StampedUsizeMap inline values store compact u32 entries"
+    );
+    let mut map: StampedUsizeMap<BlockId> = StampedUsizeMap::new(4);
+    map.insert(BlockId::new(0), 7);
+    map.insert_if_absent(BlockId::new(0), 99);
+    assert_eq!(map.get(BlockId::new(0)), Some(7));
+
+    // Sentinel `u32::MAX as usize` and `usize::MAX` spill losslessly without truncation.
+    map.insert(BlockId::new(1), u32::MAX as usize);
+    map.insert(BlockId::new(2), usize::MAX);
+    map.insert(BlockId::new(9), 42);
+    assert_eq!(map.get(BlockId::new(1)), Some(u32::MAX as usize));
+    assert_eq!(map.get(BlockId::new(2)), Some(usize::MAX));
+    assert_eq!(map.get(BlockId::new(9)), Some(42));
+
+    // Generation wrap-around reset clears both inline stamps and spilled entries.
+    map.cur_gen = u32::MAX;
+    map.reset();
+    assert_eq!(map.cur_gen, 1);
+    assert_eq!(map.get(BlockId::new(0)), None);
+    assert_eq!(map.get(BlockId::new(1)), None);
+    assert_eq!(map.get(BlockId::new(2)), None);
+    assert_eq!(map.get(BlockId::new(9)), None);
+
+    // Oversubscribed worker threads (`8` concurrent threads against `max_allocated = 2`)
+    // block on the pool Condvar rather than allocating more than `2` VerifyScratch buffers.
+    let (m, _) = minimal_func_module();
+    let pool = BoundedScratchPool::new(2);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                for _ in 0..4 {
+                    let mut lease = pool.acquire(&m);
+                    lease.get_mut().reset_for_func();
+                    std::thread::yield_now();
+                }
+            });
+        }
+    });
+    assert!(
+        pool.allocated_count() <= 2,
+        "BoundedScratchPool exceeded max_allocated=2: {}",
+        pool.allocated_count()
+    );
+
+    // Verify `MAX_VERIFY_PARALLELISM = 64` caps chunk count (`<= 256`) and active-worker
+    // `BoundedScratchPool` allocates at most `<= 2` `VerifyScratch` instances when only
+    // 2 worker threads run concurrently, even under `parallelism() == usize::MAX`.
+    assert!(
+        chunk_layout(
+            786_432,
+            MAX_VERIFY_PARALLELISM,
+            PARALLEL_VERIFY_MIN_CHUNK_FUNCS,
+        )
+        .num_chunks
+            <= 256
+    );
+    let pool_two = BoundedScratchPool::new(MAX_VERIFY_PARALLELISM);
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| {
+                for _ in 0..16 {
+                    let mut lease = pool_two.acquire(&m);
+                    lease
+                        .get_mut()
+                        .probe_cross_func_disjointness(&m, &m.functions[0]);
+                    lease.get_mut().reset_for_func();
+                }
+            });
+        }
+    });
+    assert!(
+        pool_two.allocated_count() <= 2,
+        "expected <= 2 pooled VerifyScratch allocations for 2 active workers, got {}",
+        pool_two.allocated_count()
+    );
+    let drained = pool_two.into_free_scratches();
+    assert!(drained.len() <= 2);
+    assert!(drained.iter().any(|s| s.needs_serial_dup_replay));
+}

@@ -8,7 +8,7 @@ mod ns_imports;
 
 use std::collections::{HashMap, HashSet};
 
-use erek_ir::collections::{DetHashMap, DetHashSet, Worklist};
+use erek_ir::collections::{DetHashMap, DetHashSet, DetKey, Worklist};
 use erek_ir::query::resolve_const_prop_key;
 use erek_ir::{
     BlockId, CallKind, ClassId, ConstId, ConstView, FuncId, InstId, LexEnvKind, Module, Op, Sym,
@@ -40,7 +40,7 @@ struct SlotReaders<K> {
     map: DetHashMap<K, Vec<u32>>,
 }
 
-impl<K> Default for SlotReaders<K> {
+impl<K: DetKey> Default for SlotReaders<K> {
     #[inline]
     fn default() -> Self {
         Self {
@@ -49,7 +49,7 @@ impl<K> Default for SlotReaders<K> {
     }
 }
 
-impl<K: Eq + std::hash::Hash> SlotReaders<K> {
+impl<K: DetKey + Eq + std::hash::Hash> SlotReaders<K> {
     #[inline]
     fn push(&mut self, key: K, reader: u32) {
         let list = self.map.entry(key).or_default();
@@ -112,6 +112,8 @@ pub struct AccessorKey {
     /// Property name symbol.
     pub prop: Sym,
 }
+
+impl DetKey for AccessorKey {}
 
 /// Static class accessor pair `(getter, setter)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

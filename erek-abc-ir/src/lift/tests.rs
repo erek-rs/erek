@@ -2401,7 +2401,7 @@ fn worker_local_const_id_boundary_and_deferred_overflow_precedence() {
         standalone_module_slots: &lf.standalone_module_slots,
         scope_name_fields: &lf.scope_name_fields,
         record_fidelity: false,
-        lit_valid_cache: Vec::new(),
+        lit_valid_cache: &[],
         min_err_idx: AtomicUsize::new(usize::MAX),
     };
     let mut dyn_ctx = MethodLiftCtx::new_with_base_const_len(&shared, 0, u32::MAX as usize - 1);
@@ -2971,6 +2971,1265 @@ fn build_bytecode_provenance_propagates_capacity_and_id_overflows_with_typed_sou
         assert!(matches!(
             err,
             LiftError::ProvenanceOverflow(erek_ir::provenance::ProvenanceOverflow)
+        ));
+    }
+}
+
+#[test]
+fn partition_parallel_windows_bounds_method_count_insn_volume_and_oversized_singletons() {
+    use super::parallel::{
+        PARALLEL_WINDOW_MAX_METHODS, PARALLEL_WINDOW_TARGET_INSNS, partition_parallel_windows,
+    };
+
+    assert_eq!(
+        partition_parallel_windows(
+            0,
+            PARALLEL_WINDOW_MAX_METHODS,
+            PARALLEL_WINDOW_TARGET_INSNS,
+            |_| 10
+        ),
+        (Vec::new(), 0)
+    );
+
+    // Single window when total methods and insns fit inside default bounds.
+    let (single, sum_single) = partition_parallel_windows(
+        40,
+        PARALLEL_WINDOW_MAX_METHODS,
+        PARALLEL_WINDOW_TARGET_INSNS,
+        |_| 30,
+    );
+    assert_eq!(single, vec![(0, 40)]);
+    assert_eq!(sum_single, 1_200);
+
+    // Cut strictly by `max_window_methods = 5` when per-method insns are tiny (`2` each).
+    let (by_count, sum_count) = partition_parallel_windows(12, 5, 16, |_| 2);
+    assert_eq!(by_count, vec![(0, 5), (5, 10), (10, 12)]);
+    assert_eq!(sum_count, 24);
+
+    // Cut strictly by `target_window_insns = 16` (`6 + 6 + 6 = 18 >= 16` -> 3 methods/window).
+    let (by_insns, sum_insns) = partition_parallel_windows(10, 5, 16, |_| 6);
+    assert_eq!(by_insns, vec![(0, 3), (3, 6), (6, 9), (9, 10)]);
+    assert_eq!(sum_insns, 60);
+
+    // Oversized single method (`300_000` insns) at window start forms a 1-method window.
+    let sizes = [8usize, 8, 300_000, 5, 5, 5, 5];
+    let (mixed, sum_mixed) = partition_parallel_windows(sizes.len(), 5, 16, |i| sizes[i]);
+    assert_eq!(mixed, vec![(0, 2), (2, 3), (3, 7)]);
+    assert_eq!(sum_mixed, 300_036);
+
+    // Degenerate zero thresholds still guarantee forward progress of 1 method per window.
+    let (degen, sum_degen) = partition_parallel_windows(4, 0, 0, |i| i + 1);
+    assert_eq!(degen, vec![(0, 1), (1, 2), (2, 3), (3, 4)]);
+    assert_eq!(sum_degen, 10);
+}
+
+/// Build a 40-method (`> 1,100` bytecodes) multi-class dynamic `.abc` container
+/// that exceeds production parallel thresholds (`>= 32` methods, `>= 1,024`
+/// bytecodes) AND partitions into `>= 25` windows under `(5, 16)` (mixing
+/// 3-insn count-capped batches with 36-insn volume-capped methods, shared &
+/// window-late literal arrays, foreign catch classes, cross-window `SymStr`
+/// `"[[HomeObject]]"` vs. file-string `StringId` memo updates, and debug info).
+fn build_windowed_dynamic_abc_bytes() -> Vec<u8> {
+    use erek_abc::builder::CodeEntity;
+
+    let placeholder = EntityId(u16::MAX as u32);
+    let mut b = Builder::new();
+    b.set_api(12, "");
+    let proto = b.create_proto(Type::Void, &[]);
+
+    let shared_lit_early = b.add_literal_array("shared_early");
+    let s_early_0 = b.add_string("win_shared_early_0");
+    let s_early_1 = b.add_string("win_shared_early_1");
+    b.literal_array_add_string(shared_lit_early, s_early_0);
+    b.literal_array_add_string(shared_lit_early, s_early_1);
+    b.literal_array_add_integer(shared_lit_early, 101);
+
+    let shared_lit_late = b.add_literal_array("shared_late");
+    let s_late_0 = b.add_string("win_shared_late_0");
+    b.literal_array_add_string(shared_lit_late, s_late_0);
+    b.literal_array_add_integer(shared_lit_late, 202);
+
+    let home_obj_str = b.add_string("[[HomeObject]]");
+    let shared_greeting = b.add_string("hello_across_windows");
+    let foreign_err_a = b.add_foreign_class("Lforeign/WinErrA;");
+    let foreign_err_b = b.add_foreign_class("Lforeign/WinErrB;");
+
+    // 4 classes × 10 methods = 40 methods.
+    // Methods 0..5 (cls 0 m 0..5) and 20..25 (cls 2 m 0..5) are 3-insn methods
+    // so `(max_window_methods = 5, target_window_insns = 16)` forms 5-method
+    // count-capped windows (`5 * 3 = 15 < 16`), while the remaining 30 methods
+    // carry 36 bytecodes each (`>= 16`, volume-capped windows).
+    for cls_idx in 0..4u32 {
+        let cls = b.add_class(&format!("Lpkg/WinMod{cls_idx};"));
+        for m_idx in 0..10u32 {
+            let global_idx = cls_idx * 10 + m_idx;
+            if (0..5).contains(&global_idx) || (20..25).contains(&global_idx) {
+                if global_idx == 0 {
+                    // Interns `"[[HomeObject]]"` via `SymStr` in window 0 before any
+                    // method references `home_obj_str` via `StringId` in later windows.
+                    let EncodedCode { code, .. } = encode_bytecodes(&[
+                        Bytecode::DeprecatedLdhomeobject,
+                        Bytecode::Sta(Reg(0)),
+                        Bytecode::Return,
+                    ])
+                    .unwrap();
+                    b.class_add_method(
+                        cls,
+                        &format!("m_{m_idx:02}"),
+                        proto,
+                        AccessFlags::PUBLIC | AccessFlags::STATIC,
+                        &code,
+                        2,
+                        4,
+                    );
+                } else {
+                    let EncodedCode {
+                        code,
+                        inst_offsets: offs,
+                    } = encode_bytecodes(&[
+                        Bytecode::LdaStr(placeholder),
+                        Bytecode::Add2(Imm(0), Reg(4)),
+                        Bytecode::Return,
+                    ])
+                    .unwrap();
+                    let mh = b.class_add_method(
+                        cls,
+                        &format!("m_{m_idx:02}"),
+                        proto,
+                        AccessFlags::PUBLIC | AccessFlags::STATIC,
+                        &code,
+                        2,
+                        4,
+                    );
+                    let str_target = if global_idx == 21 {
+                        home_obj_str
+                    } else {
+                        shared_greeting
+                    };
+                    b.relocate_code_id(mh, offs[0], 0, CodeEntity::String(str_target))
+                        .unwrap();
+                }
+            } else {
+                let ord = i64::from(global_idx);
+                let prop_str = b.add_string(&format!("win_prop_{global_idx}"));
+                let mut insns = Vec::with_capacity(36);
+                insns.push(Bytecode::Createarraywithbuffer(Imm(0), placeholder)); // 0
+                insns.push(Bytecode::Sta(Reg(0))); // 1
+                insns.push(Bytecode::Lda(Reg(4))); // 2 (arg0)
+                insns.push(Bytecode::Jeqz(Label(8))); // 3 -> else at 8
+                insns.push(Bytecode::Ldai(Imm(ord))); // 4
+                insns.push(Bytecode::Ldobjbyname(Imm(0), placeholder)); // 5
+                insns.push(Bytecode::Sta(Reg(1))); // 6
+                insns.push(Bytecode::Jmp(Label(11))); // 7 -> join at 11
+                insns.push(Bytecode::Ldai(Imm(ord + 100))); // 8
+                insns.push(Bytecode::Add2(Imm(1), Reg(0))); // 9
+                insns.push(Bytecode::Sta(Reg(1))); // 10
+                for step in 0..5i64 {
+                    insns.push(Bytecode::Lda(Reg(1)));
+                    insns.push(Bytecode::Ldai(Imm(step + 1)));
+                    insns.push(Bytecode::Add2(Imm(2), Reg(1)));
+                    insns.push(Bytecode::Sta(Reg(1)));
+                }
+                let catch_pc_idx = insns.len() + 2;
+                insns.push(Bytecode::Lda(Reg(1)));
+                insns.push(Bytecode::Return);
+                insns.push(Bytecode::Sta(Reg(2))); // catch handler
+                insns.push(Bytecode::Lda(Reg(2)));
+                insns.push(Bytecode::Return);
+
+                let EncodedCode {
+                    code,
+                    inst_offsets: offs,
+                } = encode_bytecodes(&insns).unwrap();
+                let code_h = b.create_code(&code, 4, 4);
+                let catch_ty = if global_idx % 2 == 0 {
+                    Some(foreign_err_a)
+                } else {
+                    Some(foreign_err_b)
+                };
+                let handler_off = offs[catch_pc_idx];
+                b.code_add_try_block(
+                    code_h,
+                    offs[0],
+                    offs[catch_pc_idx - 2] - offs[0],
+                    &[CatchBlockDef {
+                        type_class: catch_ty,
+                        handler_pc: handler_off,
+                        code_size: code.len() as u32 - handler_off,
+                    }],
+                );
+                let mh = b.class_add_method(
+                    cls,
+                    &format!("m_{m_idx:02}"),
+                    proto,
+                    AccessFlags::PUBLIC | AccessFlags::STATIC,
+                    &[],
+                    0,
+                    0,
+                );
+                b.method_set_code(mh, code_h);
+                let lit_target = if global_idx < 18 {
+                    shared_lit_early
+                } else {
+                    shared_lit_late
+                };
+                b.relocate_code_id(mh, offs[0], 0, CodeEntity::LiteralArray(lit_target))
+                    .unwrap();
+                b.relocate_code_id(mh, offs[5], 0, CodeEntity::String(prop_str))
+                    .unwrap();
+            }
+        }
+    }
+
+    b.finalize().unwrap()
+}
+
+/// Build a 40-method (`> 1,100` bytecodes) multi-class static ArkTS 1.2
+/// (`0.1.0.7`) `.abc` container exceeding production parallel thresholds and
+/// spanning `>= 25` windows under `(max_window_methods = 5, target_window_insns = 16)`.
+fn build_windowed_static_abc_bytes() -> Vec<u8> {
+    use erek_abc::isa::StaticBytecode as S;
+    use erek_abc::static_builder::{
+        StaticAbcBuilder, StaticMethodDebugDef, StaticType, StaticTypedArray,
+    };
+
+    let mut b = StaticAbcBuilder::with_version(Version::new(0, 1, 0, 7));
+    let str_cls = b.add_external_class("Lstd/core/String;");
+    let _i32_arr = b.add_region_only_external_class("[I");
+    let src_file = b.intern_string("windowed.ets");
+    let src_code = b.intern_string("export function compute(v: int): int { return v + 1; }\n");
+    let p_v = b.intern_string("v");
+    let shared_str = b.intern_string("static_shared_across_windows");
+
+    let lit_early = b.add_typed_literal_array(StaticTypedArray::I32(vec![11, 22, 33]));
+    let lit_late = b.add_typed_literal_array(StaticTypedArray::I32(vec![44, 55, 66, 77]));
+
+    let p_str = b.add_proto(StaticType::Reference(str_cls), &[]);
+    let p_i32 = b.add_proto(StaticType::I32, &[StaticType::I32]);
+
+    let classes = [
+        b.add_class("Lcom/example/ETSGLOBAL;", AccessFlags::PUBLIC),
+        b.add_class("Lcom/example/Svc0;", AccessFlags::PUBLIC),
+        b.add_class("Lcom/example/Svc1;", AccessFlags::PUBLIC),
+        b.add_class("Lcom/example/Svc2;", AccessFlags::PUBLIC),
+    ];
+
+    for (cls_idx, &cls) in classes.iter().enumerate() {
+        for m_idx in 0..10u32 {
+            let global_idx = (cls_idx as u32) * 10 + m_idx;
+            if (0..5).contains(&global_idx) || (20..25).contains(&global_idx) {
+                let m = b.add_method(
+                    cls,
+                    &format!("m_{m_idx:02}"),
+                    p_str,
+                    AccessFlags::PUBLIC | AccessFlags::STATIC,
+                );
+                b.method_set_body(
+                    m,
+                    1,
+                    0,
+                    &[
+                        S::LdaStr(shared_str.entity_id()),
+                        S::StaObj(Reg(0)),
+                        S::ReturnObj,
+                    ],
+                )
+                .unwrap();
+            } else {
+                let ord = i64::from(global_idx);
+                let lit = if global_idx < 18 { lit_early } else { lit_late };
+                let mut insns = Vec::with_capacity(37);
+                insns.push(S::LdaConst(Reg(0), lit.entity_id())); // 0
+                insns.push(S::Lda(Reg(3))); // 1 (`arg0` at `num_vregs = 3`)
+                insns.push(S::Jeqz(Label(6))); // 2 -> else at 6
+                insns.push(S::Addi(Imm(ord + 1))); // 3
+                insns.push(S::Sta(Reg(1))); // 4
+                insns.push(S::Jmp(Label(8))); // 5 -> join at 8
+                insns.push(S::Movi(Reg(1), Imm(ord + 50))); // 6
+                insns.push(S::Lda(Reg(1))); // 7
+                for step in 0..9i64 {
+                    insns.push(S::Lda(Reg(1)));
+                    insns.push(S::Addi(Imm(step + 1)));
+                    insns.push(S::Sta(Reg(1)));
+                }
+                insns.push(S::Lda(Reg(1)));
+                insns.push(S::Return);
+
+                let m = b.add_method(
+                    cls,
+                    &format!("m_{m_idx:02}"),
+                    p_i32,
+                    AccessFlags::PUBLIC | AccessFlags::STATIC,
+                );
+                b.method_set_body(m, 3, 1, &insns).unwrap();
+                b.method_set_debug_info(
+                    m,
+                    StaticMethodDebugDef {
+                        line_start: 10 + global_idx,
+                        source_file: Some(src_file),
+                        source_code: Some(src_code),
+                        param_names: vec![p_v],
+                        lines: vec![(0, 10 + global_idx), (3, 11 + global_idx)],
+                        columns: vec![(0, 4)],
+                        locals: Vec::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    b.finalize().unwrap()
+}
+
+#[test]
+fn dynamic_windowed_parallel_lifting_matches_sequential_module_fidelity_forensic_and_spans() {
+    use super::parallel::partition_parallel_windows;
+    use super::{
+        LiftDiagnosticKind, lift_file_report, lift_file_report_windowed_parallel, lift_lossless,
+        lift_lossless_windowed_parallel,
+    };
+
+    let raw_bytes: Arc<[u8]> = build_windowed_dynamic_abc_bytes().into();
+    let lazy_clean = decode_lazy(Arc::clone(&raw_bytes)).unwrap();
+    let mut forensic_file = decode(&raw_bytes).unwrap();
+
+    // Attach shared `source_code` debug info + forensic anomalies in distinct windows:
+    // - Class 0 method 2 (`func_idx = 2`, window 0): external method with body -> `DeclarationBodyStripped`
+    // - Class 1 method 3 (`func_idx = 13`, middle window): missing body -> `MissingBodyStubbed`
+    // - Class 2 method 7 (`func_idx = 27`, later window): empty body -> `EmptyBodyStubbed`
+    // - Class 3 method 4 (`func_idx = 34`, final windows): out-of-bounds CatchBlock -> `InvalidExceptionHandlersFiltered`
+    let shared_src_sid = forensic_file
+        .strings
+        .get_or_intern("export function win(x) { return x; }\n");
+    let sf_sid = forensic_file.strings.get_or_intern("win_mod.ts");
+    let cls_keys: Vec<_> = forensic_file
+        .classes
+        .iter()
+        .filter(|(_, c)| !c.methods.is_empty())
+        .map(|(&k, _)| k)
+        .collect();
+    assert_eq!(cls_keys.len(), 4);
+
+    for (ci, &ck) in cls_keys.iter().enumerate() {
+        let cls = forensic_file.classes.get_mut(&ck).unwrap();
+        for (mi, m) in cls.methods.iter_mut().enumerate() {
+            m.debug = Some(MethodDebugInfo {
+                source_file: Some(sf_sid),
+                source_code: Some(shared_src_sid),
+                line_table: vec![LineEntry {
+                    index: 0,
+                    line: (ci * 20 + mi + 1) as u32,
+                }],
+                column_table: vec![ColumnEntry {
+                    index: 0,
+                    column: 2,
+                }],
+                local_vars: Vec::new(),
+                params: Vec::new(),
+            });
+        }
+    }
+    forensic_file.classes.get_mut(&cls_keys[0]).unwrap().methods[2].is_external = true;
+    forensic_file.classes.get_mut(&cls_keys[1]).unwrap().methods[3].body = None;
+    forensic_file.classes.get_mut(&cls_keys[2]).unwrap().methods[7]
+        .body
+        .as_mut()
+        .unwrap()
+        .code = MethodCode::Decoded(Vec::new());
+    forensic_file.classes.get_mut(&cls_keys[3]).unwrap().methods[4]
+        .body
+        .as_mut()
+        .unwrap()
+        .try_blocks
+        .push(TryBlock {
+            start: 999,
+            len: 5,
+            catches: vec![CatchBlock {
+                type_class: None,
+                handler: 0,
+                len: 1,
+            }],
+        });
+
+    let methods_vec: Vec<_> = forensic_file.all_methods().map(|(_, m)| m).collect();
+    assert_eq!(methods_vec.len(), 40);
+    let (windows, total_insns) = partition_parallel_windows(methods_vec.len(), 5, 16, |idx| {
+        methods_vec[idx].body.as_ref().map_or(0, |b| b.insn_count())
+    });
+    assert!(
+        windows.len() >= 6,
+        "expected >= 6 windows under (5, 16), got {}",
+        windows.len()
+    );
+    assert!(total_insns >= 1_024);
+
+    for target_file in [&lazy_clean, &forensic_file] {
+        let seq_opts = LiftOptions {
+            retain_tail_capacity: false,
+            parallel: false,
+            forensic: true,
+            capture_bytecode_spans: true,
+        };
+        let default_par_opts = LiftOptions {
+            parallel: true,
+            ..seq_opts
+        };
+
+        let seq_rep = lift_file_report(target_file, &seq_opts).unwrap();
+        let def_rep = lift_file_report(target_file, &default_par_opts).unwrap();
+        assert!(erek_ir::verify_module(&seq_rep.module).is_ok());
+        assert_eq!(
+            modules_structurally_eq(&seq_rep.module, &def_rep.module),
+            Ok(())
+        );
+        assert_eq!(seq_rep.diagnostics, def_rep.diagnostics);
+        assert_eq!(seq_rep.bytecode_spans, def_rep.bytecode_spans);
+        assert!(seq_rep.bytecode_spans.is_some());
+
+        let seq_ll = lift_lossless(target_file, &seq_opts).unwrap();
+        let def_ll = lift_lossless(target_file, &default_par_opts).unwrap();
+        assert_eq!(
+            modules_structurally_eq(&seq_ll.module, &def_ll.module),
+            Ok(())
+        );
+        assert_eq!(seq_ll.fidelity, def_ll.fidelity);
+        assert_eq!(seq_ll.diagnostics, def_ll.diagnostics);
+        assert_eq!(seq_ll.bytecode_spans, def_ll.bytecode_spans);
+
+        for threads in [1usize, 2, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .stack_size(256 * 1024)
+                .build()
+                .unwrap();
+            for retain in [false, true] {
+                let win_opts = LiftOptions {
+                    retain_tail_capacity: retain,
+                    parallel: true,
+                    forensic: true,
+                    capture_bytecode_spans: true,
+                };
+                let (win_rep, win_ll) = pool.install(|| {
+                    (
+                        lift_file_report_windowed_parallel(target_file, &win_opts, 5, 16).unwrap(),
+                        lift_lossless_windowed_parallel(target_file, &win_opts, 5, 16).unwrap(),
+                    )
+                });
+                assert!(erek_ir::verify_module(&win_rep.module).is_ok());
+                assert_eq!(
+                    modules_structurally_eq(&seq_rep.module, &win_rep.module),
+                    Ok(()),
+                    "dynamic report diverged at threads={threads}, retain={retain}"
+                );
+                assert_eq!(seq_rep.module.sym.len(), win_rep.module.sym.len());
+                assert_eq!(seq_rep.module.consts.len(), win_rep.module.consts.len());
+                assert_eq!(
+                    seq_rep.module.consts.list_arena_len(),
+                    win_rep.module.consts.list_arena_len()
+                );
+                assert_eq!(
+                    seq_rep.module.consts.property_arena_len(),
+                    win_rep.module.consts.property_arena_len()
+                );
+                assert_eq!(seq_rep.diagnostics, win_rep.diagnostics);
+                assert_eq!(seq_rep.bytecode_spans, win_rep.bytecode_spans);
+
+                assert_eq!(
+                    modules_structurally_eq(&seq_ll.module, &win_ll.module),
+                    Ok(())
+                );
+                assert_eq!(seq_ll.fidelity, win_ll.fidelity);
+                assert_eq!(seq_ll.diagnostics, win_ll.diagnostics);
+                assert_eq!(seq_ll.bytecode_spans, win_ll.bytecode_spans);
+
+                if retain {
+                    assert!(win_rep.module.blocks.capacity() > win_rep.module.blocks.len());
+                    assert!(win_rep.module.insts.capacity() > win_rep.module.insts.len());
+                    assert!(win_rep.module.values.capacity() > win_rep.module.values.len());
+                } else {
+                    assert_eq!(
+                        win_rep.module.blocks.capacity(),
+                        win_rep.module.blocks.len()
+                    );
+                    assert_eq!(win_rep.module.insts.capacity(), win_rep.module.insts.len());
+                    assert_eq!(
+                        win_rep.module.values.capacity(),
+                        win_rep.module.values.len()
+                    );
+                }
+            }
+        }
+    }
+
+    // Confirm all 4 forensic diagnostics fired in ascending FuncId order on `forensic_file`.
+    let forensic_rep = lift_file_report(
+        &forensic_file,
+        &LiftOptions {
+            forensic: true,
+            parallel: false,
+            ..LiftOptions::default()
+        },
+    )
+    .unwrap();
+    let kinds: Vec<_> = forensic_rep.diagnostics.iter().map(|d| d.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            LiftDiagnosticKind::DeclarationBodyStripped,
+            LiftDiagnosticKind::MissingBodyStubbed,
+            LiftDiagnosticKind::EmptyBodyStubbed,
+            LiftDiagnosticKind::InvalidExceptionHandlersFiltered { dropped_count: 1 },
+        ]
+    );
+}
+
+#[test]
+fn static_windowed_parallel_lifting_matches_sequential_module_fidelity_forensic_and_spans() {
+    use super::parallel::partition_parallel_windows;
+    use super::{
+        LiftDiagnosticKind, lift_file_report, lift_file_report_windowed_parallel, lift_lossless,
+        lift_lossless_windowed_parallel,
+    };
+    use erek_abc::model::{StaticCodeStorage, StaticMethodCode, StaticMethodEntities};
+
+    let raw_bytes: Arc<[u8]> = build_windowed_static_abc_bytes().into();
+    let lazy_clean = decode_lazy(Arc::clone(&raw_bytes)).unwrap();
+    let mut forensic_file = decode(&raw_bytes).unwrap();
+
+    // Inject static forensic repairs across distinct windows:
+    // - Class 0 method 1: NATIVE declaration carrying a body -> `DeclarationBodyStripped`
+    // - Class 1 method 4: concrete method with `body: None` -> `MissingBodyStubbed`
+    // - Class 2 method 6: concrete method with empty `StaticCodeStorage::Decoded` -> `EmptyBodyStubbed`
+    // - Class 3 method 5: concrete method with out-of-bounds `TryBlock` -> `InvalidExceptionHandlersFiltered`
+    let cls_keys: Vec<_> = forensic_file
+        .classes
+        .iter()
+        .filter(|(_, c)| !c.methods.is_empty())
+        .map(|(&k, _)| k)
+        .collect();
+    assert_eq!(cls_keys.len(), 4);
+    forensic_file.classes.get_mut(&cls_keys[0]).unwrap().methods[1].access_flags |=
+        AccessFlags::NATIVE;
+    forensic_file.classes.get_mut(&cls_keys[1]).unwrap().methods[4].body = None;
+    forensic_file.classes.get_mut(&cls_keys[2]).unwrap().methods[6]
+        .body
+        .as_mut()
+        .unwrap()
+        .code = MethodCode::Static(StaticMethodCode {
+        storage: StaticCodeStorage::Decoded(Vec::new()),
+        entities: StaticMethodEntities::default(),
+    });
+    forensic_file.classes.get_mut(&cls_keys[3]).unwrap().methods[5]
+        .body
+        .as_mut()
+        .unwrap()
+        .try_blocks
+        .push(TryBlock {
+            start: 500,
+            len: 4,
+            catches: vec![CatchBlock {
+                type_class: None,
+                handler: 0,
+                len: 1,
+            }],
+        });
+
+    let methods_vec: Vec<_> = forensic_file.all_methods().map(|(_, m)| m).collect();
+    assert_eq!(methods_vec.len(), 40);
+    let (windows, total_insns) = partition_parallel_windows(methods_vec.len(), 5, 16, |idx| {
+        methods_vec[idx].body.as_ref().map_or(0, |b| b.insn_count())
+    });
+    assert!(
+        windows.len() >= 6,
+        "expected >= 6 static windows under (5, 16), got {}",
+        windows.len()
+    );
+    assert!(total_insns >= 1_024);
+
+    for target_file in [&lazy_clean, &forensic_file] {
+        let seq_opts = LiftOptions {
+            retain_tail_capacity: false,
+            parallel: false,
+            forensic: true,
+            capture_bytecode_spans: true,
+        };
+        let default_par_opts = LiftOptions {
+            parallel: true,
+            ..seq_opts
+        };
+
+        let seq_rep = lift_file_report(target_file, &seq_opts).unwrap();
+        let def_rep = lift_file_report(target_file, &default_par_opts).unwrap();
+        assert!(erek_ir::verify_module(&seq_rep.module).is_ok());
+        assert_eq!(
+            modules_structurally_eq(&seq_rep.module, &def_rep.module),
+            Ok(())
+        );
+        assert_eq!(seq_rep.diagnostics, def_rep.diagnostics);
+        assert_eq!(seq_rep.bytecode_spans, def_rep.bytecode_spans);
+        assert!(seq_rep.bytecode_spans.is_some());
+
+        let seq_ll = lift_lossless(target_file, &seq_opts).unwrap();
+        let def_ll = lift_lossless(target_file, &default_par_opts).unwrap();
+        assert_eq!(
+            modules_structurally_eq(&seq_ll.module, &def_ll.module),
+            Ok(())
+        );
+        assert_eq!(seq_ll.fidelity, def_ll.fidelity);
+        assert_eq!(seq_ll.diagnostics, def_ll.diagnostics);
+        assert_eq!(seq_ll.bytecode_spans, def_ll.bytecode_spans);
+
+        for threads in [1usize, 2, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .stack_size(256 * 1024)
+                .build()
+                .unwrap();
+            for retain in [false, true] {
+                let win_opts = LiftOptions {
+                    retain_tail_capacity: retain,
+                    parallel: true,
+                    forensic: true,
+                    capture_bytecode_spans: true,
+                };
+                let (win_rep, win_ll) = pool.install(|| {
+                    (
+                        lift_file_report_windowed_parallel(target_file, &win_opts, 5, 16).unwrap(),
+                        lift_lossless_windowed_parallel(target_file, &win_opts, 5, 16).unwrap(),
+                    )
+                });
+                assert!(erek_ir::verify_module(&win_rep.module).is_ok());
+                assert_eq!(
+                    modules_structurally_eq(&seq_rep.module, &win_rep.module),
+                    Ok(()),
+                    "static report diverged at threads={threads}, retain={retain}"
+                );
+                assert_eq!(seq_rep.module.sym.len(), win_rep.module.sym.len());
+                assert_eq!(seq_rep.module.consts.len(), win_rep.module.consts.len());
+                assert_eq!(
+                    seq_rep.module.consts.list_arena_len(),
+                    win_rep.module.consts.list_arena_len()
+                );
+                assert_eq!(
+                    seq_rep.module.consts.property_arena_len(),
+                    win_rep.module.consts.property_arena_len()
+                );
+                assert_eq!(seq_rep.diagnostics, win_rep.diagnostics);
+                assert_eq!(seq_rep.bytecode_spans, win_rep.bytecode_spans);
+
+                assert_eq!(
+                    modules_structurally_eq(&seq_ll.module, &win_ll.module),
+                    Ok(())
+                );
+                assert_eq!(seq_ll.fidelity, win_ll.fidelity);
+                assert_eq!(seq_ll.diagnostics, win_ll.diagnostics);
+                assert_eq!(seq_ll.bytecode_spans, win_ll.bytecode_spans);
+
+                if retain {
+                    assert!(win_rep.module.blocks.capacity() > win_rep.module.blocks.len());
+                    assert!(win_rep.module.insts.capacity() > win_rep.module.insts.len());
+                    assert!(win_rep.module.values.capacity() > win_rep.module.values.len());
+                } else {
+                    assert_eq!(
+                        win_rep.module.blocks.capacity(),
+                        win_rep.module.blocks.len()
+                    );
+                    assert_eq!(win_rep.module.insts.capacity(), win_rep.module.insts.len());
+                    assert_eq!(
+                        win_rep.module.values.capacity(),
+                        win_rep.module.values.len()
+                    );
+                }
+            }
+        }
+    }
+
+    let forensic_rep = lift_file_report(
+        &forensic_file,
+        &LiftOptions {
+            forensic: true,
+            parallel: false,
+            ..LiftOptions::default()
+        },
+    )
+    .unwrap();
+    let kinds: Vec<_> = forensic_rep.diagnostics.iter().map(|d| d.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            LiftDiagnosticKind::DeclarationBodyStripped,
+            LiftDiagnosticKind::MissingBodyStubbed,
+            LiftDiagnosticKind::EmptyBodyStubbed,
+            LiftDiagnosticKind::InvalidExceptionHandlersFiltered { dropped_count: 1 },
+        ]
+    );
+}
+
+#[test]
+fn windowed_parallel_lifting_returns_lowest_func_idx_error_across_and_within_windows() {
+    use super::{lift_file_report, lift_file_report_windowed_parallel};
+    use erek_abc::isa::StaticBytecode as S;
+    use erek_abc::model::{StaticCodeStorage, StaticMethodCode, StaticMethodEntities};
+
+    let seq_strict = LiftOptions {
+        retain_tail_capacity: false,
+        parallel: false,
+        forensic: false,
+        capture_bytecode_spans: false,
+    };
+    let par_strict = LiftOptions {
+        parallel: true,
+        ..seq_strict
+    };
+
+    // ── 1. Dynamic `.abc`: errors in DIFFERENT windows (`func_idx = 7` vs `func_idx = 33`) ──
+    {
+        let mut dyn_cross = decode(&build_windowed_dynamic_abc_bytes()).unwrap();
+        let keys: Vec<_> = dyn_cross
+            .classes
+            .iter()
+            .filter(|(_, c)| !c.methods.is_empty())
+            .map(|(&k, _)| k)
+            .collect();
+        dyn_cross.classes.get_mut(&keys[0]).unwrap().methods[7].body = Some(MethodBody {
+            num_vregs: 1,
+            num_args: 1,
+            code: MethodCode::Decoded(vec![Bytecode::Lda(Reg(17)), Bytecode::Return]),
+            entities: MethodEntities::new(),
+            try_blocks: Vec::new(),
+            ic_size: None,
+        });
+        dyn_cross.classes.get_mut(&keys[3]).unwrap().methods[3].body = Some(MethodBody {
+            num_vregs: 0,
+            num_args: 0,
+            code: MethodCode::Decoded(Vec::new()),
+            entities: MethodEntities::new(),
+            try_blocks: Vec::new(),
+            ic_size: None,
+        });
+
+        let seq_err = lift_file_report(&dyn_cross, &seq_strict).unwrap_err();
+        assert!(matches!(
+            seq_err,
+            LiftError::InvalidRegister {
+                reg: 17,
+                frame_limit: 2
+            }
+        ));
+        let def_err = lift_file_report(&dyn_cross, &par_strict).unwrap_err();
+        assert!(matches!(
+            def_err,
+            LiftError::InvalidRegister {
+                reg: 17,
+                frame_limit: 2
+            }
+        ));
+        for threads in [1usize, 2, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .stack_size(256 * 1024)
+                .build()
+                .unwrap();
+            let win_err = pool
+                .install(|| lift_file_report_windowed_parallel(&dyn_cross, &par_strict, 5, 16))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    win_err,
+                    LiftError::InvalidRegister {
+                        reg: 17,
+                        frame_limit: 2
+                    }
+                ),
+                "dynamic cross-window threads={threads}: got {win_err:?}"
+            );
+        }
+    }
+
+    // ── 2. Dynamic `.abc`: multiple errors WITHIN THE SAME later window `[20..25)` ──
+    {
+        let mut dyn_same = decode(&build_windowed_dynamic_abc_bytes()).unwrap();
+        let dyn_methods: Vec<_> = dyn_same.all_methods().map(|(_, m)| m).collect();
+        let (dyn_wins, _) =
+            super::parallel::partition_parallel_windows(dyn_methods.len(), 5, 16, |i| {
+                dyn_methods[i].body.as_ref().map_or(0, |b| b.insn_count())
+            });
+        assert!(dyn_wins.contains(&(20, 25)), "windows={dyn_wins:?}");
+        let keys: Vec<_> = dyn_same
+            .classes
+            .iter()
+            .filter(|(_, c)| !c.methods.is_empty())
+            .map(|(&k, _)| k)
+            .collect();
+        // Methods 20..25 (Class 2 methods 0..5) are 3-insn methods forming one 5-method window.
+        dyn_same.classes.get_mut(&keys[2]).unwrap().methods[1].body = Some(MethodBody {
+            num_vregs: 1,
+            num_args: 1,
+            code: MethodCode::Decoded(vec![Bytecode::Lda(Reg(21)), Bytecode::Return]),
+            entities: MethodEntities::new(),
+            try_blocks: Vec::new(),
+            ic_size: None,
+        });
+        dyn_same.classes.get_mut(&keys[2]).unwrap().methods[4].body = Some(MethodBody {
+            num_vregs: 1,
+            num_args: 1,
+            code: MethodCode::Decoded(vec![Bytecode::Lda(Reg(44)), Bytecode::Return]),
+            entities: MethodEntities::new(),
+            try_blocks: Vec::new(),
+            ic_size: None,
+        });
+
+        let seq_err = lift_file_report(&dyn_same, &seq_strict).unwrap_err();
+        assert!(matches!(
+            seq_err,
+            LiftError::InvalidRegister {
+                reg: 21,
+                frame_limit: 2
+            }
+        ));
+        for threads in [1usize, 2, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .stack_size(256 * 1024)
+                .build()
+                .unwrap();
+            let win_err = pool
+                .install(|| lift_file_report_windowed_parallel(&dyn_same, &par_strict, 5, 16))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    win_err,
+                    LiftError::InvalidRegister {
+                        reg: 21,
+                        frame_limit: 2
+                    }
+                ),
+                "dynamic same-window threads={threads}: got {win_err:?}"
+            );
+        }
+    }
+
+    // ── 3. Static `.abc`: errors in DIFFERENT windows AND within the SAME later window ──
+    {
+        let st_bytes = build_windowed_static_abc_bytes();
+
+        // 3a. Cross-window (`Svc0` method 6 vs `Svc2` method 8):
+        // Note: `BTreeMap` orders `Lcom/example/ETSGLOBAL;` (0..10),
+        // `Lcom/example/Svc0;` (10..20), `Lcom/example/Svc1;` (20..30),
+        // `Lcom/example/Svc2;` (30..40).
+        let mut st_cross = decode(&st_bytes).unwrap();
+        let keys: Vec<_> = st_cross
+            .classes
+            .iter()
+            .filter(|(_, c)| !c.methods.is_empty())
+            .map(|(&k, _)| k)
+            .collect();
+        st_cross.classes.get_mut(&keys[1]).unwrap().methods[6].body = Some(MethodBody {
+            num_vregs: 1,
+            num_args: 1,
+            code: MethodCode::Static(StaticMethodCode {
+                storage: StaticCodeStorage::Decoded(vec![S::Lda(Reg(19)), S::Return]),
+                entities: StaticMethodEntities::default(),
+            }),
+            entities: MethodEntities::new(),
+            try_blocks: Vec::new(),
+            ic_size: None,
+        });
+        st_cross.classes.get_mut(&keys[3]).unwrap().methods[8].body = Some(MethodBody {
+            num_vregs: 1,
+            num_args: 1,
+            code: MethodCode::Static(StaticMethodCode {
+                storage: StaticCodeStorage::Decoded(Vec::new()),
+                entities: StaticMethodEntities::default(),
+            }),
+            entities: MethodEntities::new(),
+            try_blocks: Vec::new(),
+            ic_size: None,
+        });
+
+        let seq_err = lift_file_report(&st_cross, &seq_strict).unwrap_err();
+        assert!(matches!(
+            seq_err,
+            LiftError::InvalidRegister {
+                reg: 19,
+                frame_limit: 2
+            }
+        ));
+        let def_err = lift_file_report(&st_cross, &par_strict).unwrap_err();
+        assert!(matches!(
+            def_err,
+            LiftError::InvalidRegister {
+                reg: 19,
+                frame_limit: 2
+            }
+        ));
+
+        // 3b. Same-window (`Svc1` methods 0..5 are 3-insn methods `[20..25)` in one 5-method window):
+        let mut st_same = decode(&st_bytes).unwrap();
+        let st_methods: Vec<_> = st_same.all_methods().map(|(_, m)| m).collect();
+        let (st_wins, _) =
+            super::parallel::partition_parallel_windows(st_methods.len(), 5, 16, |i| {
+                st_methods[i].body.as_ref().map_or(0, |b| b.insn_count())
+            });
+        assert!(st_wins.contains(&(20, 25)), "windows={st_wins:?}");
+        st_same.classes.get_mut(&keys[2]).unwrap().methods[1].body = Some(MethodBody {
+            num_vregs: 1,
+            num_args: 0,
+            code: MethodCode::Static(StaticMethodCode {
+                storage: StaticCodeStorage::Decoded(vec![S::LdaObj(Reg(15)), S::ReturnObj]),
+                entities: StaticMethodEntities::default(),
+            }),
+            entities: MethodEntities::new(),
+            try_blocks: Vec::new(),
+            ic_size: None,
+        });
+        st_same.classes.get_mut(&keys[2]).unwrap().methods[3].body = Some(MethodBody {
+            num_vregs: 1,
+            num_args: 0,
+            code: MethodCode::Static(StaticMethodCode {
+                storage: StaticCodeStorage::Decoded(vec![S::LdaObj(Reg(29)), S::ReturnObj]),
+                entities: StaticMethodEntities::default(),
+            }),
+            entities: MethodEntities::new(),
+            try_blocks: Vec::new(),
+            ic_size: None,
+        });
+
+        let seq_same_err = lift_file_report(&st_same, &seq_strict).unwrap_err();
+        assert!(matches!(
+            seq_same_err,
+            LiftError::InvalidRegister {
+                reg: 15,
+                frame_limit: 1
+            }
+        ));
+
+        for threads in [1usize, 2, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .stack_size(256 * 1024)
+                .build()
+                .unwrap();
+            let cross_err = pool
+                .install(|| lift_file_report_windowed_parallel(&st_cross, &par_strict, 5, 16))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    cross_err,
+                    LiftError::InvalidRegister {
+                        reg: 19,
+                        frame_limit: 2
+                    }
+                ),
+                "static cross-window threads={threads}: got {cross_err:?}"
+            );
+
+            let same_err = pool
+                .install(|| lift_file_report_windowed_parallel(&st_same, &par_strict, 5, 16))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    same_err,
+                    LiftError::InvalidRegister {
+                        reg: 15,
+                        frame_limit: 1
+                    }
+                ),
+                "static same-window threads={threads}: got {same_err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn first_method_error_before_8192_huge_shared_spans_returns_error_without_upfront_alloc_overflow() {
+    use super::parallel::reserve_window_arenas;
+    use super::{lift_file_report_windowed_parallel, lift_static_file};
+    use erek_abc::isa::{StaticBytecode as S, encode_static};
+    use erek_abc::model::{
+        MethodSpan, StaticCodeStorage, StaticMethodCode, StaticMethodEntities, StaticMethodSpan,
+    };
+
+    // 1. Direct `reserve_window_arenas` fallible guard checks (`u32::MAX` sentinel & `usize::MAX` OOM):
+    {
+        let mut m = erek_ir::Module::new();
+        let mut spans = Vec::new();
+        assert!(matches!(
+            reserve_window_arenas(
+                &mut m,
+                &mut spans,
+                u32::MAX as usize,
+                0,
+                0,
+                true,
+                false,
+                false
+            ),
+            Err(LiftError::ConstPoolOverflow(
+                erek_ir::consts::ConstPoolOverflow
+            ))
+        ));
+        assert!(matches!(
+            reserve_window_arenas(
+                &mut m,
+                &mut spans,
+                0,
+                u32::MAX as usize,
+                0,
+                false,
+                false,
+                false
+            ),
+            Err(LiftError::ConstPoolOverflow(
+                erek_ir::consts::ConstPoolOverflow
+            ))
+        ));
+        assert!(matches!(
+            reserve_window_arenas(&mut m, &mut spans, 0, 0, usize::MAX, true, true, false),
+            Err(LiftError::ConstPoolOverflow(
+                erek_ir::consts::ConstPoolOverflow
+            ))
+        ));
+    }
+
+    // 2. Dynamic `.abc` Astra P0-2 counterexample:
+    //    `func_idx = 0` has `body: None` (`LiftError::NoBody`), followed by `8,192`
+    //    concrete methods sharing one `262,144`-instruction lazy `MethodSpan`
+    //    (`8,192 * 262,144 = 2^31` instructions, exceeding 32-bit `i686` addressable
+    //    `Vec<Inst>` capacity). Both sequential and multi-window parallel lifting
+    //    must return `Err(LiftError::NoBody)` without upfront-reservation panic.
+    let dyn_encoded: Arc<[u8]> = encode_bytecodes(&[Bytecode::Returnundefined])
+        .unwrap()
+        .code
+        .into();
+    let shared_dyn_body = MethodBody {
+        num_vregs: 0,
+        num_args: 0,
+        code: MethodCode::Span(MethodSpan {
+            backing: Arc::clone(&dyn_encoded),
+            offset: 0,
+            len: dyn_encoded.len() as u32,
+            insn_count: 262_144,
+            legacy: false,
+        }),
+        entities: MethodEntities::new(),
+        try_blocks: Vec::new(),
+        ic_size: None,
+    };
+
+    let mut dyn_strings = StringPool::new();
+    let dyn_cls_sid = dyn_strings.get_or_intern("Lpkg/HugeSharedSpans;");
+    let dyn_m0_sid = dyn_strings.get_or_intern("m_0000_nobody");
+    let dyn_shared_sid = dyn_strings.get_or_intern("m_shared");
+    let mut dyn_methods = Vec::with_capacity(8_193);
+    dyn_methods.push(Method {
+        name: dyn_m0_sid,
+        offset: 0x100,
+        access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+        function_kind: FileFunctionKind::Function,
+        source_lang: FileSourceLang::EcmaScript,
+        is_external: false,
+        return_type: None,
+        arg_types: Vec::new(),
+        body: None,
+        annotations: Default::default(),
+        param_annotations: Default::default(),
+        debug: None,
+    });
+    for idx in 0..8_192u32 {
+        dyn_methods.push(Method {
+            name: dyn_shared_sid,
+            offset: 0x200 + idx * 4,
+            access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+            function_kind: FileFunctionKind::Function,
+            source_lang: FileSourceLang::EcmaScript,
+            is_external: false,
+            return_type: None,
+            arg_types: Vec::new(),
+            body: Some(shared_dyn_body.clone()),
+            annotations: Default::default(),
+            param_annotations: Default::default(),
+            debug: None,
+        });
+    }
+    let dyn_file = File {
+        version: Version::new(12, 0, 6, 0),
+        checksum: 0,
+        size: 0,
+        file_type: FileType::Dynamic,
+        strings: dyn_strings,
+        classes: [(
+            dyn_cls_sid,
+            erek_abc::Class {
+                descriptor: dyn_cls_sid,
+                name: dyn_cls_sid,
+                access_flags: AccessFlags::PUBLIC,
+                source_lang: FileSourceLang::EcmaScript,
+                source_file: None,
+                is_external: false,
+                super_class: None,
+                interfaces: Vec::new(),
+                methods: dyn_methods,
+                fields: Vec::new(),
+                annotations: Default::default(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        literal_arrays: Vec::new(),
+        literal_array_header_offsets: Vec::new(),
+    };
+
+    assert!(matches!(lift_file(&dyn_file), Err(LiftError::NoBody)));
+    for parallel in [false, true] {
+        let opts = LiftOptions {
+            retain_tail_capacity: false,
+            parallel,
+            forensic: false,
+            capture_bytecode_spans: true,
+        };
+        assert!(matches!(
+            lift_file_with_options(&dyn_file, &opts),
+            Err(LiftError::NoBody)
+        ));
+        assert!(matches!(
+            lift_lossless(&dyn_file, &opts),
+            Err(LiftError::NoBody)
+        ));
+    }
+    assert!(matches!(
+        lift_file_report_windowed_parallel(
+            &dyn_file,
+            &LiftOptions {
+                capture_bytecode_spans: true,
+                ..LiftOptions::default()
+            },
+            5,
+            16,
+        ),
+        Err(LiftError::NoBody)
+    ));
+
+    // 3. Static ArkTS 1.2 (`0.1.0.7`) `.abc` Astra P0-2 counterexample:
+    //    Test both `body: None` (`LiftError::NoBody`) and a Pass-2b body error
+    //    (`LiftError::InvalidRegister`) on `func_idx = 0` followed by `8,192`
+    //    methods sharing a `262,144`-instruction lazy `StaticMethodSpan`.
+    let st_encoded: Arc<[u8]> = encode_static(&[S::ReturnVoid]).unwrap().code.into();
+    let shared_st_body = MethodBody {
+        num_vregs: 0,
+        num_args: 0,
+        code: MethodCode::Static(StaticMethodCode {
+            storage: StaticCodeStorage::Span(StaticMethodSpan {
+                backing: Arc::clone(&st_encoded),
+                offset: 0,
+                len: st_encoded.len() as u32,
+                insn_count: 262_144,
+            }),
+            entities: StaticMethodEntities::default(),
+        }),
+        entities: MethodEntities::new(),
+        try_blocks: Vec::new(),
+        ic_size: None,
+    };
+
+    let mut st_strings = StringPool::new();
+    let st_cls_sid = st_strings.get_or_intern("Lcom/example/ETSGLOBAL;");
+    let st_m0_sid = st_strings.get_or_intern("m_0000_fail");
+    let st_shared_sid = st_strings.get_or_intern("m_shared");
+    let mut st_methods = Vec::with_capacity(8_193);
+    st_methods.push(Method {
+        name: st_m0_sid,
+        offset: 0x100,
+        access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+        function_kind: FileFunctionKind::None,
+        source_lang: FileSourceLang::ArkTs,
+        is_external: false,
+        return_type: Some(Type::Void),
+        arg_types: Vec::new(),
+        body: None,
+        annotations: Default::default(),
+        param_annotations: Default::default(),
+        debug: None,
+    });
+    for idx in 0..8_192u32 {
+        st_methods.push(Method {
+            name: st_shared_sid,
+            offset: 0x200 + idx * 4,
+            access_flags: AccessFlags::PUBLIC | AccessFlags::STATIC,
+            function_kind: FileFunctionKind::None,
+            source_lang: FileSourceLang::ArkTs,
+            is_external: false,
+            return_type: Some(Type::Void),
+            arg_types: Vec::new(),
+            body: Some(shared_st_body.clone()),
+            annotations: Default::default(),
+            param_annotations: Default::default(),
+            debug: None,
+        });
+    }
+    let mut st_file = File {
+        version: Version::new(0, 1, 0, 7),
+        checksum: 0,
+        size: 0,
+        file_type: FileType::Static,
+        strings: st_strings,
+        classes: [(
+            st_cls_sid,
+            erek_abc::Class {
+                descriptor: st_cls_sid,
+                name: st_cls_sid,
+                access_flags: AccessFlags::PUBLIC,
+                source_lang: FileSourceLang::ArkTs,
+                source_file: None,
+                is_external: false,
+                super_class: None,
+                interfaces: Vec::new(),
+                methods: st_methods,
+                fields: Vec::new(),
+                annotations: Default::default(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        literal_arrays: Vec::new(),
+        literal_array_header_offsets: Vec::new(),
+    };
+
+    assert!(matches!(lift_static_file(&st_file), Err(LiftError::NoBody)));
+
+    // Now give `func_idx = 0` an invalid-register static body so Pass 1 succeeds
+    // and Pass 2b (`lift_static_methods_parallel_windowed`) runs directly!
+    st_file.classes.get_mut(&st_cls_sid).unwrap().methods[0].body = Some(MethodBody {
+        num_vregs: 1,
+        num_args: 0,
+        code: MethodCode::Static(StaticMethodCode {
+            storage: StaticCodeStorage::Decoded(vec![S::Lda(Reg(99)), S::ReturnVoid]),
+            entities: StaticMethodEntities::default(),
+        }),
+        entities: MethodEntities::new(),
+        try_blocks: Vec::new(),
+        ic_size: None,
+    });
+    for parallel in [false, true] {
+        let opts = LiftOptions {
+            retain_tail_capacity: false,
+            parallel,
+            forensic: false,
+            capture_bytecode_spans: true,
+        };
+        assert!(matches!(
+            lift_file_with_options(&st_file, &opts),
+            Err(LiftError::InvalidRegister {
+                reg: 99,
+                frame_limit: 1
+            })
+        ));
+        assert!(matches!(
+            lift_lossless(&st_file, &opts),
+            Err(LiftError::InvalidRegister {
+                reg: 99,
+                frame_limit: 1
+            })
         ));
     }
 }

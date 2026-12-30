@@ -2,8 +2,8 @@
 //! and split SSA dominance verifier (`N27`, `N38`, `N45`, `N64`: the verifier
 //! is a first-class library contract, not a debug-build afterthought).
 //!
-//! Checks, across the whole [`Module`] ([`verify_module`]) and per function
-//! ([`verify_func`]):
+//! Checks, across the whole [`Module`] ([`verify_module`],
+//! [`verify_module_with_exec`]) and per function ([`verify_func`]):
 //!
 //! - **Arena, symbol, entity & `ModuleRecord` invariants**: arena index bounds,
 //!   disjoint cross-function block/instruction ownership, class↔method and
@@ -50,12 +50,14 @@
 
 use core::hash::Hash;
 use std::fmt;
+use std::sync::{Condvar, Mutex};
 
 use crate::cfg::{ExceptionHandlerMap, NormalSuccs, SplitValueDom, normal_succs};
-use crate::collections::{BitSet, DenseId, DetHashMap, DetHashSet};
+use crate::collections::{BitSet, DenseId, DetHashMap, DetHashSet, DetKey};
 use crate::consts::ConstView;
+use crate::exec::{Executor, SERIAL, chunk_layout, map_chunks_ordered};
 use crate::frame::FrameAbi;
-use crate::function::{Edge, EdgeKind, ValueDef};
+use crate::function::{Edge, EdgeKind, FunctionData, ValueDef};
 use crate::id::{BlockId, ClassId, ConstId, FieldId, FuncId, InstId, ModuleRecordId, Sym, ValueId};
 use crate::module::{
     AnnValue, Dialect, EsModule, ExportDecl, ImportDecl, Modifiers, Module, ModuleRecordKind,
@@ -514,7 +516,7 @@ impl std::error::Error for VerifyWarning {
 /// The outcome of verifying a module or function: errors (hard
 /// violations) and warnings (N38 channel).
 #[must_use]
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VerifyReport {
     /// Hard violations.
     pub errors: Vec<VerifyError>,
@@ -605,8 +607,19 @@ const SCRATCH_HASH_CAP_WATERMARK: usize = 1024;
 /// hash fallbacks.
 const SINGLE_FUNC_DENSE_THRESHOLD: usize = 4096;
 
+/// Minimum function count at which [`verify_module_with_exec`] activates
+/// parallel chunk verification when `exec.parallelism() > 1`.
+const PARALLEL_VERIFY_MIN_FUNCS: usize = 64;
+
+/// Minimum functions per chunk on the parallel [`verify_module_with_exec`] path.
+const PARALLEL_VERIFY_MIN_CHUNK_FUNCS: usize = 64;
+
+/// Upper bound on effective verifier concurrency (`<= 64` worker leases and
+/// `<= 256` chunks regardless of what `exec.parallelism()` reports).
+const MAX_VERIFY_PARALLELISM: usize = 64;
+
 #[inline]
-fn reset_det_hash_set<T>(set: &mut DetHashSet<T>) {
+fn reset_det_hash_set<T: DetKey>(set: &mut DetHashSet<T>) {
     if set.capacity() > SCRATCH_HASH_CAP_WATERMARK {
         *set = DetHashSet::default();
     } else if !set.is_empty() {
@@ -615,7 +628,7 @@ fn reset_det_hash_set<T>(set: &mut DetHashSet<T>) {
 }
 
 #[inline]
-fn clear_det_hash_set_for_len<T>(set: &mut DetHashSet<T>, incoming_len: usize) {
+fn clear_det_hash_set_for_len<T: DetKey>(set: &mut DetHashSet<T>, incoming_len: usize) {
     if set.capacity() > SCRATCH_HASH_CAP_WATERMARK && incoming_len <= SCRATCH_HASH_CAP_WATERMARK {
         *set = DetHashSet::default();
     } else if !set.is_empty() {
@@ -624,7 +637,7 @@ fn clear_det_hash_set_for_len<T>(set: &mut DetHashSet<T>, incoming_len: usize) {
 }
 
 #[inline]
-fn reset_det_hash_map<K, V>(map: &mut DetHashMap<K, V>) {
+fn reset_det_hash_map<K: DetKey, V>(map: &mut DetHashMap<K, V>) {
     if map.capacity() > SCRATCH_HASH_CAP_WATERMARK {
         *map = DetHashMap::default();
     } else if !map.is_empty() {
@@ -635,13 +648,13 @@ fn reset_det_hash_map<K, V>(map: &mut DetHashMap<K, V>) {
 /// Module-wide bounded deduplication set: indices `< limit` use a fixed-size
 /// [`BitSet`] (never auto-grown on adversarial `u32::MAX` IDs), while
 /// out-of-bounds indices `>= limit` fall back to a lazy [`DetHashSet`].
-struct BoundedGlobalSet<K: DenseId + Hash> {
+struct BoundedGlobalSet<K: DenseId + DetKey + Hash> {
     limit: usize,
     in_bounds: BitSet,
     out_of_bounds: DetHashSet<K>,
 }
 
-impl<K: DenseId + Hash> BoundedGlobalSet<K> {
+impl<K: DenseId + DetKey + Hash> BoundedGlobalSet<K> {
     fn new(limit: usize) -> Self {
         Self {
             limit,
@@ -664,14 +677,14 @@ impl<K: DenseId + Hash> BoundedGlobalSet<K> {
 /// Reusable generation-stamped bounded set (`O(1)` cross-function [`Self::reset`]
 /// via `cur_gen += 1`, zeroing `stamps` only on `u32::MAX` wrap-around) paired
 /// with a lazy [`DetHashSet`] fallback for out-of-arena IDs (`>= limit`).
-struct StampedSet<K: DenseId + Hash> {
+struct StampedSet<K: DenseId + DetKey + Hash> {
     limit: usize,
     cur_gen: u32,
     stamps: Vec<u32>,
     out_of_bounds: DetHashSet<K>,
 }
 
-impl<K: DenseId + Hash> StampedSet<K> {
+impl<K: DenseId + DetKey + Hash> StampedSet<K> {
     fn new(limit: usize) -> Self {
         Self {
             limit,
@@ -720,23 +733,23 @@ impl<K: DenseId + Hash> StampedSet<K> {
 }
 
 /// Reusable generation-stamped bounded `K -> usize` map (`O(1)` cross-function
-/// [`Self::reset`]) paired with a lazy [`DetHashMap`] fallback for out-of-arena
-/// keys (`>= limit`).
-struct StampedUsizeMap<K: DenseId + Hash> {
+/// [`Self::reset`]) storing compact `u32` positions inline (spilling `>= u32::MAX`
+/// or out-of-arena keys `>= limit` into a lazy [`DetHashMap`]).
+struct StampedUsizeMap<K: DenseId + DetKey + Hash> {
     limit: usize,
     cur_gen: u32,
     stamps: Vec<u32>,
-    values: Vec<usize>,
+    values: Vec<u32>,
     out_of_bounds: DetHashMap<K, usize>,
 }
 
-impl<K: DenseId + Hash> StampedUsizeMap<K> {
+impl<K: DenseId + DetKey + Hash> StampedUsizeMap<K> {
     fn new(limit: usize) -> Self {
         Self {
             limit,
             cur_gen: 1,
             stamps: vec![0u32; limit],
-            values: vec![0usize; limit],
+            values: vec![0u32; limit],
             out_of_bounds: DetHashMap::default(),
         }
     }
@@ -757,7 +770,15 @@ impl<K: DenseId + Hash> StampedUsizeMap<K> {
         let idx = DenseId::index(item);
         if idx < self.limit {
             self.stamps[idx] = self.cur_gen;
-            self.values[idx] = val;
+            match u32::try_from(val) {
+                Ok(v32) if v32 != u32::MAX => {
+                    self.values[idx] = v32;
+                }
+                _ => {
+                    self.values[idx] = u32::MAX;
+                    self.out_of_bounds.insert(item, val);
+                }
+            }
         } else {
             self.out_of_bounds.insert(item, val);
         }
@@ -768,8 +789,7 @@ impl<K: DenseId + Hash> StampedUsizeMap<K> {
         let idx = DenseId::index(item);
         if idx < self.limit {
             if self.stamps[idx] != self.cur_gen {
-                self.stamps[idx] = self.cur_gen;
-                self.values[idx] = val;
+                self.insert(item, val);
             }
         } else {
             self.out_of_bounds.entry(item).or_insert(val);
@@ -780,7 +800,16 @@ impl<K: DenseId + Hash> StampedUsizeMap<K> {
     fn get(&self, item: K) -> Option<usize> {
         let idx = DenseId::index(item);
         if idx < self.limit {
-            (self.stamps[idx] == self.cur_gen).then_some(self.values[idx])
+            if self.stamps[idx] != self.cur_gen {
+                None
+            } else {
+                let v32 = self.values[idx];
+                if v32 != u32::MAX {
+                    Some(v32 as usize)
+                } else {
+                    self.out_of_bounds.get(&item).copied()
+                }
+            }
         } else {
             self.out_of_bounds.get(&item).copied()
         }
@@ -804,6 +833,8 @@ struct VerifyScratch {
     seen_edges: DetHashSet<Edge>,
     seen_phi_edges: DetHashSet<Edge>,
     catch_pairs: DetHashSet<(BlockId, ValueId)>,
+    dup_tracker: Option<ChunkDupTracker>,
+    needs_serial_dup_replay: bool,
 }
 
 impl VerifyScratch {
@@ -822,6 +853,8 @@ impl VerifyScratch {
             seen_edges: DetHashSet::default(),
             seen_phi_edges: DetHashSet::default(),
             catch_pairs: DetHashSet::default(),
+            dup_tracker: None,
+            needs_serial_dup_replay: false,
         }
     }
 
@@ -859,6 +892,19 @@ impl VerifyScratch {
         reset_det_hash_set(&mut self.seen_edges);
         reset_det_hash_set(&mut self.seen_phi_edges);
         reset_det_hash_set(&mut self.catch_pairs);
+    }
+
+    /// Accumulate `func`'s first-occurrence block, instruction, and value IDs
+    /// into this pooled worker scratch's persistent `ChunkDupTracker` across all
+    /// chunks assigned to this lease.
+    fn probe_cross_func_disjointness(&mut self, module: &Module, func: &FunctionData) {
+        let mut tracker = self.dup_tracker.take().unwrap_or_else(|| {
+            ChunkDupTracker::new(module.blocks.len(), module.insts.len(), module.values.len())
+        });
+        if tracker.probe_func(module, func, self) {
+            self.needs_serial_dup_replay = true;
+        }
+        self.dup_tracker = Some(tracker);
     }
 
     #[cfg(test)]
@@ -2229,10 +2275,419 @@ fn verify_es_module(module: &Module, esm: &EsModule, out: &mut Vec<VerifyError>)
     );
 }
 
-/// Verify the whole module: every function, cross-function arena disjointness,
-/// and module-level reference & cycle integrity (`R2-H5`, `R2-D5`, `#107`).
+fn verify_func_module_header(
+    module: &Module,
+    fid: FuncId,
+    func: &FunctionData,
+    is_unclaimed_method: bool,
+    out: &mut Vec<VerifyError>,
+) {
+    let check_sym = |s: Sym, out: &mut Vec<VerifyError>| {
+        if module.sym.resolve(s).is_none() {
+            out.push(VerifyError {
+                func: Some(fid),
+                block: None,
+                inst: None,
+                kind: VerifyErrorKind::SymOutOfRange(s),
+            });
+        }
+    };
+
+    if module.class(func.class_id).is_none() {
+        out.push(VerifyError {
+            func: None,
+            block: None,
+            inst: None,
+            kind: VerifyErrorKind::ClassOutOfRange(func.class_id),
+        });
+    } else if is_unclaimed_method {
+        out.push(VerifyError {
+            func: None,
+            block: None,
+            inst: None,
+            kind: VerifyErrorKind::UnlistedClassMethod {
+                class: func.class_id,
+                func: fid,
+            },
+        });
+    }
+    check_sym(func.name, out);
+    if let Some(sig) = &func.sig {
+        if let Some(ret) = &sig.return_ty {
+            check_ty_classes(module, ret, out, Some(fid));
+        }
+        for pty in &sig.param_tys {
+            check_ty_classes(module, pty, out, Some(fid));
+        }
+    }
+    check_annotations(module, &func.annotations, Some(fid), out);
+    if let Some(dbg) = &func.debug {
+        if let Some(sf) = dbg.source_file {
+            check_sym(sf, out);
+        }
+        for &pn in &dbg.param_names {
+            check_sym(pn, out);
+        }
+        for ln in &dbg.local_names {
+            check_sym(ln.name, out);
+            if let Some(ty) = &ln.ty {
+                check_ty_classes(module, ty, out, Some(fid));
+            }
+        }
+        if let Some(sn) = dbg.scope_names {
+            match module.consts.get(sn) {
+                None => out.push(VerifyError {
+                    func: Some(fid),
+                    block: None,
+                    inst: None,
+                    kind: VerifyErrorKind::ConstOutOfRange(sn),
+                }),
+                Some(c) if !is_literal_shape_const(c) => {
+                    out.push(VerifyError {
+                        func: Some(fid),
+                        block: None,
+                        inst: None,
+                        kind: VerifyErrorKind::InvalidConstShape {
+                            const_id: sn,
+                            detail: "scope_names requires a literal-shape constant",
+                        },
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+    }
+}
+
+struct GlobalDupSets {
+    blocks: BoundedGlobalSet<BlockId>,
+    insts: BoundedGlobalSet<InstId>,
+    values: BoundedGlobalSet<ValueId>,
+}
+
+impl GlobalDupSets {
+    fn new(block_limit: usize, inst_limit: usize, value_limit: usize) -> Self {
+        Self {
+            blocks: BoundedGlobalSet::new(block_limit),
+            insts: BoundedGlobalSet::new(inst_limit),
+            values: BoundedGlobalSet::new(value_limit),
+        }
+    }
+}
+
+fn collect_func_cross_dup_errors(
+    module: &Module,
+    fid: FuncId,
+    func: &FunctionData,
+    scratch: &mut VerifyScratch,
+    globals: &mut GlobalDupSets,
+    out: &mut Vec<VerifyError>,
+) {
+    scratch.func_blocks.reset();
+    for &bb in &func.blocks {
+        if scratch.func_blocks.insert(bb) && !globals.blocks.insert(bb) {
+            out.push(VerifyError {
+                func: Some(fid),
+                block: Some(bb),
+                inst: None,
+                kind: VerifyErrorKind::DuplicateBlock(bb),
+            });
+        }
+    }
+    scratch.defined.reset();
+    for &v in func.params.iter().chain(func.frame_init_consts.iter()) {
+        if scratch.defined.insert(v) && !globals.values.insert(v) {
+            out.push(VerifyError {
+                func: Some(fid),
+                block: None,
+                inst: None,
+                kind: VerifyErrorKind::DuplicateValueDef(v),
+            });
+        }
+    }
+    for region in &func.try_regions {
+        for catch in &region.catches {
+            if scratch.defined.insert(catch.exception) && !globals.values.insert(catch.exception) {
+                out.push(VerifyError {
+                    func: Some(fid),
+                    block: Some(catch.handler),
+                    inst: None,
+                    kind: VerifyErrorKind::DuplicateValueDef(catch.exception),
+                });
+            }
+        }
+    }
+    scratch.seen_insts.reset();
+    scratch.func_blocks.reset();
+    for &bb in &func.blocks {
+        if !scratch.func_blocks.insert(bb) {
+            continue;
+        }
+        if let Some(block) = module.block(bb) {
+            for &iid in &block.insts {
+                if scratch.seen_insts.insert(iid) && !globals.insts.insert(iid) {
+                    out.push(VerifyError {
+                        func: Some(fid),
+                        block: Some(bb),
+                        inst: Some(iid),
+                        kind: VerifyErrorKind::DuplicateInst(iid),
+                    });
+                }
+                if let Some(inst) = module.inst(iid)
+                    && let Some(res) = inst.result
+                    && scratch.defined.insert(res)
+                    && !globals.values.insert(res)
+                {
+                    out.push(VerifyError {
+                        func: Some(fid),
+                        block: Some(bb),
+                        inst: Some(iid),
+                        kind: VerifyErrorKind::DuplicateValueDef(res),
+                    });
+                }
+            }
+        }
+    }
+}
+
+struct ChunkDupTracker {
+    blocks: BitSet,
+    insts: BitSet,
+    values: BitSet,
+    block_limit: usize,
+    inst_limit: usize,
+    value_limit: usize,
+}
+
+impl ChunkDupTracker {
+    fn new(block_limit: usize, inst_limit: usize, value_limit: usize) -> Self {
+        Self {
+            blocks: BitSet::new(block_limit),
+            insts: BitSet::new(inst_limit),
+            values: BitSet::new(value_limit),
+            block_limit,
+            inst_limit,
+            value_limit,
+        }
+    }
+
+    /// Probe intra-function first occurrences of blocks, instructions, and defined
+    /// values against chunk-local fixed-width bitsets. Returns `true` if any ID is
+    /// out-of-bounds (`>= *_limit`) or collides with an earlier function in the chunk.
+    fn probe_func(
+        &mut self,
+        module: &Module,
+        func: &FunctionData,
+        scratch: &mut VerifyScratch,
+    ) -> bool {
+        let mut collision = false;
+
+        scratch.func_blocks.reset();
+        for &bb in &func.blocks {
+            if scratch.func_blocks.insert(bb) {
+                let idx = bb.index();
+                if idx >= self.block_limit || !self.blocks.set(idx) {
+                    collision = true;
+                }
+            }
+        }
+
+        scratch.defined.reset();
+        for &v in func.params.iter().chain(func.frame_init_consts.iter()) {
+            if scratch.defined.insert(v) {
+                let idx = v.index();
+                if idx >= self.value_limit || !self.values.set(idx) {
+                    collision = true;
+                }
+            }
+        }
+        for region in &func.try_regions {
+            for catch in &region.catches {
+                if scratch.defined.insert(catch.exception) {
+                    let idx = catch.exception.index();
+                    if idx >= self.value_limit || !self.values.set(idx) {
+                        collision = true;
+                    }
+                }
+            }
+        }
+
+        scratch.seen_insts.reset();
+        scratch.func_blocks.reset();
+        for &bb in &func.blocks {
+            if !scratch.func_blocks.insert(bb) {
+                continue;
+            }
+            if let Some(block) = module.block(bb) {
+                for &iid in &block.insts {
+                    if scratch.seen_insts.insert(iid) {
+                        let idx = iid.index();
+                        if idx >= self.inst_limit || !self.insts.set(idx) {
+                            collision = true;
+                        }
+                    }
+                    if let Some(inst) = module.inst(iid)
+                        && let Some(res) = inst.result
+                        && scratch.defined.insert(res)
+                    {
+                        let v_idx = res.index();
+                        if v_idx >= self.value_limit || !self.values.set(v_idx) {
+                            collision = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        collision
+    }
+}
+
+/// Bitwise-OR `other` into `acc`, returning `true` immediately if any bit
+/// overlaps (`(dst & src) != 0`).
+#[inline]
+fn merge_bitset_disjoint(acc: &mut BitSet, other: &BitSet) -> bool {
+    for (dst, &src) in acc.words_mut().iter_mut().zip(other.words().iter()) {
+        if (*dst & src) != 0 {
+            return true;
+        }
+        *dst |= src;
+    }
+    false
+}
+
+struct ScratchPoolState {
+    free: Vec<VerifyScratch>,
+    allocated: usize,
+    max_allocated: usize,
+}
+
+struct BoundedScratchPool {
+    state: Mutex<ScratchPoolState>,
+    available: Condvar,
+}
+
+impl BoundedScratchPool {
+    fn new(max_allocated: usize) -> Self {
+        let cap = max_allocated.max(1);
+        Self {
+            state: Mutex::new(ScratchPoolState {
+                free: Vec::with_capacity(cap.min(64)),
+                allocated: 0,
+                max_allocated: cap,
+            }),
+            available: Condvar::new(),
+        }
+    }
+
+    fn acquire<'a>(&'a self, module: &Module) -> ScratchLease<'a> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(scratch) = guard.free.pop() {
+                return ScratchLease {
+                    pool: self,
+                    scratch,
+                };
+            }
+            if guard.allocated < guard.max_allocated {
+                guard.allocated += 1;
+                drop(guard);
+                return ScratchLease {
+                    pool: self,
+                    scratch: VerifyScratch::for_module(module),
+                };
+            }
+            guard = self
+                .available
+                .wait(guard)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn into_free_scratches(self) -> Vec<VerifyScratch> {
+        self.state
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .free
+    }
+
+    #[cfg(test)]
+    fn allocated_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allocated
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CappedExec<'a> {
+    inner: &'a dyn Executor,
+    par: usize,
+}
+
+impl fmt::Debug for CappedExec<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CappedExec")
+            .field("par", &self.par)
+            .finish()
+    }
+}
+
+impl Executor for CappedExec<'_> {
+    #[inline]
+    fn parallelism(&self) -> usize {
+        self.par
+    }
+
+    #[inline]
+    fn for_each_chunk(&self, num_chunks: usize, run_chunk: &(dyn Fn(usize) + Sync)) {
+        self.inner.for_each_chunk(num_chunks, run_chunk);
+    }
+}
+
+struct ScratchLease<'a> {
+    pool: &'a BoundedScratchPool,
+    scratch: VerifyScratch,
+}
+
+impl ScratchLease<'_> {
+    #[inline]
+    fn get_mut(&mut self) -> &mut VerifyScratch {
+        &mut self.scratch
+    }
+}
+
+impl Drop for ScratchLease<'_> {
+    fn drop(&mut self) {
+        let scratch = std::mem::replace(&mut self.scratch, VerifyScratch::with_limits(0, 0, 0));
+        let mut guard = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.free.push(scratch);
+        drop(guard);
+        self.pool.available.notify_one();
+    }
+}
+
+struct SparseFuncFindings {
+    func_idx: usize,
+    header_errors: Vec<VerifyError>,
+    body_errors: Vec<VerifyError>,
+    body_warnings: Vec<VerifyWarning>,
+}
+
+/// Verify the whole module serially: every function, cross-function arena
+/// disjointness, and module-level reference & cycle integrity (`R2-H5`,
+/// `R2-D5`, `#107`).
 #[must_use = "verification findings must be checked via VerifyReport::is_ok()"]
 pub fn verify_module(module: &Module) -> VerifyReport {
+    verify_module_with_exec(module, &SERIAL)
+}
+
+/// Verify the whole module using `exec` for bounded-memory parallel per-function
+/// verification, producing a [`VerifyReport`] bit-for-bit identical to
+/// [`verify_module`] regardless of thread count or chunk completion order (`N20`).
+#[must_use = "verification findings must be checked via VerifyReport::is_ok()"]
+pub fn verify_module_with_exec(module: &Module, exec: &dyn Executor) -> VerifyReport {
     let mut report = VerifyReport::default();
     let module_err = |kind: VerifyErrorKind| VerifyError {
         func: None,
@@ -2675,140 +3130,150 @@ pub fn verify_module(module: &Module) -> VerifyReport {
         &mut report.errors,
     );
 
-    let mut global_blocks: BoundedGlobalSet<BlockId> = BoundedGlobalSet::new(module.blocks.len());
-    let mut global_insts: BoundedGlobalSet<InstId> = BoundedGlobalSet::new(module.insts.len());
-    let mut global_values: BoundedGlobalSet<ValueId> = BoundedGlobalSet::new(module.values.len());
-    let mut scratch = VerifyScratch::for_module(module);
+    let num_funcs = module.functions.len();
+    let block_limit = module.blocks.len();
+    let inst_limit = module.insts.len();
+    let value_limit = module.values.len();
+    let effective_par = exec.parallelism().min(MAX_VERIFY_PARALLELISM);
+    let layout = chunk_layout(num_funcs, effective_par, PARALLEL_VERIFY_MIN_CHUNK_FUNCS);
 
-    for (fi, func) in module.functions.iter().enumerate() {
-        let fid = FuncId::new(fi as u32);
-        if module.class(func.class_id).is_none() {
-            report
-                .errors
-                .push(module_err(VerifyErrorKind::ClassOutOfRange(func.class_id)));
-        } else if method_claimed_by[fi].is_none() {
-            report
-                .errors
-                .push(module_err(VerifyErrorKind::UnlistedClassMethod {
-                    class: func.class_id,
-                    func: fid,
-                }));
-        }
-        check_sym(func.name, Some(fid), &mut report.errors);
-        if let Some(sig) = &func.sig {
-            if let Some(ret) = &sig.return_ty {
-                check_ty_classes(module, ret, &mut report.errors, Some(fid));
-            }
-            for pty in &sig.param_tys {
-                check_ty_classes(module, pty, &mut report.errors, Some(fid));
-            }
-        }
-        check_annotations(module, &func.annotations, Some(fid), &mut report.errors);
-        if let Some(dbg) = &func.debug {
-            if let Some(sf) = dbg.source_file {
-                check_sym(sf, Some(fid), &mut report.errors);
-            }
-            for &pn in &dbg.param_names {
-                check_sym(pn, Some(fid), &mut report.errors);
-            }
-            for ln in &dbg.local_names {
-                check_sym(ln.name, Some(fid), &mut report.errors);
-                if let Some(ty) = &ln.ty {
-                    check_ty_classes(module, ty, &mut report.errors, Some(fid));
-                }
-            }
-            if let Some(sn) = dbg.scope_names {
-                match module.consts.get(sn) {
-                    None => report.errors.push(VerifyError {
-                        func: Some(fid),
-                        block: None,
-                        inst: None,
-                        kind: VerifyErrorKind::ConstOutOfRange(sn),
-                    }),
-                    Some(c) if !is_literal_shape_const(c) => {
-                        report.errors.push(VerifyError {
-                            func: Some(fid),
-                            block: None,
-                            inst: None,
-                            kind: VerifyErrorKind::InvalidConstShape {
-                                const_id: sn,
-                                detail: "scope_names requires a literal-shape constant",
-                            },
-                        });
-                    }
-                    Some(_) => {}
-                }
-            }
-        }
+    if effective_par > 1 && num_funcs >= PARALLEL_VERIFY_MIN_FUNCS && layout.num_chunks > 1 {
+        let max_leases = effective_par.min(layout.num_chunks).max(1);
+        let capped_exec = CappedExec {
+            inner: exec,
+            par: effective_par,
+        };
+        let scratch_pool = BoundedScratchPool::new(max_leases);
+        let chunks: Vec<Vec<SparseFuncFindings>> = map_chunks_ordered(
+            &capped_exec,
+            num_funcs,
+            PARALLEL_VERIFY_MIN_CHUNK_FUNCS,
+            |range| {
+                let mut lease = scratch_pool.acquire(module);
+                let scratch = lease.get_mut();
+                let mut findings: Vec<SparseFuncFindings> = Vec::new();
+                let mut fn_header_errors: Vec<VerifyError> = Vec::new();
+                let mut fn_body_report = VerifyReport::default();
 
-        scratch.func_blocks.reset();
-        for &bb in &func.blocks {
-            if scratch.func_blocks.insert(bb) && !global_blocks.insert(bb) {
-                report.errors.push(VerifyError {
-                    func: Some(fid),
-                    block: Some(bb),
-                    inst: None,
-                    kind: VerifyErrorKind::DuplicateBlock(bb),
-                });
-            }
-        }
-        scratch.defined.reset();
-        for &v in func.params.iter().chain(func.frame_init_consts.iter()) {
-            if scratch.defined.insert(v) && !global_values.insert(v) {
-                report.errors.push(VerifyError {
-                    func: Some(fid),
-                    block: None,
-                    inst: None,
-                    kind: VerifyErrorKind::DuplicateValueDef(v),
-                });
-            }
-        }
-        for region in &func.try_regions {
-            for catch in &region.catches {
-                if scratch.defined.insert(catch.exception) && !global_values.insert(catch.exception)
-                {
-                    report.errors.push(VerifyError {
-                        func: Some(fid),
-                        block: Some(catch.handler),
-                        inst: None,
-                        kind: VerifyErrorKind::DuplicateValueDef(catch.exception),
-                    });
-                }
-            }
-        }
-        scratch.seen_insts.reset();
-        scratch.func_blocks.reset();
-        for &bb in &func.blocks {
-            if !scratch.func_blocks.insert(bb) {
-                continue;
-            }
-            if let Some(block) = module.block(bb) {
-                for &iid in &block.insts {
-                    if scratch.seen_insts.insert(iid) && !global_insts.insert(iid) {
-                        report.errors.push(VerifyError {
-                            func: Some(fid),
-                            block: Some(bb),
-                            inst: Some(iid),
-                            kind: VerifyErrorKind::DuplicateInst(iid),
-                        });
-                    }
-                    if let Some(inst) = module.inst(iid)
-                        && let Some(res) = inst.result
-                        && scratch.defined.insert(res)
-                        && !global_values.insert(res)
+                for fi in range {
+                    let fid = FuncId::new(fi as u32);
+                    let func = &module.functions[fi];
+                    verify_func_module_header(
+                        module,
+                        fid,
+                        func,
+                        method_claimed_by[fi].is_none(),
+                        &mut fn_header_errors,
+                    );
+                    scratch.probe_cross_func_disjointness(module, func);
+                    verify_func_with_scratch(module, fid, scratch, &mut fn_body_report);
+
+                    if !fn_header_errors.is_empty()
+                        || !fn_body_report.errors.is_empty()
+                        || !fn_body_report.warnings.is_empty()
                     {
-                        report.errors.push(VerifyError {
-                            func: Some(fid),
-                            block: Some(bb),
-                            inst: Some(iid),
-                            kind: VerifyErrorKind::DuplicateValueDef(res),
+                        findings.push(SparseFuncFindings {
+                            func_idx: fi,
+                            header_errors: std::mem::take(&mut fn_header_errors),
+                            body_errors: std::mem::take(&mut fn_body_report.errors),
+                            body_warnings: std::mem::take(&mut fn_body_report.warnings),
                         });
+                    }
+                }
+
+                findings
+            },
+        );
+
+        #[cfg(test)]
+        debug_assert!(scratch_pool.allocated_count() <= max_leases);
+
+        let mut pooled = scratch_pool.into_free_scratches();
+        let mut any_collision_or_oob = pooled.iter().any(|s| s.needs_serial_dup_replay);
+        if !any_collision_or_oob {
+            let mut acc: Option<ChunkDupTracker> = None;
+            for s in &mut pooled {
+                let Some(tracker) = s.dup_tracker.take() else {
+                    continue;
+                };
+                match &mut acc {
+                    None => acc = Some(tracker),
+                    Some(dst) => {
+                        if merge_bitset_disjoint(&mut dst.blocks, &tracker.blocks)
+                            || merge_bitset_disjoint(&mut dst.insts, &tracker.insts)
+                            || merge_bitset_disjoint(&mut dst.values, &tracker.values)
+                        {
+                            any_collision_or_oob = true;
+                            break;
+                        }
                     }
                 }
             }
         }
+        for s in &mut pooled {
+            s.dup_tracker = None;
+        }
 
-        verify_func_with_scratch(module, fid, &mut scratch, &mut report);
+        if !any_collision_or_oob {
+            drop(pooled);
+            for chunk_findings in chunks {
+                for item in chunk_findings {
+                    report.errors.extend(item.header_errors);
+                    report.errors.extend(item.body_errors);
+                    report.warnings.extend(item.body_warnings);
+                }
+            }
+        } else {
+            let mut scratch = pooled
+                .pop()
+                .unwrap_or_else(|| VerifyScratch::for_module(module));
+            drop(pooled);
+            let mut globals = GlobalDupSets::new(block_limit, inst_limit, value_limit);
+            let mut sparse_iter = chunks.into_iter().flatten().peekable();
+
+            for (fi, func) in module.functions.iter().enumerate() {
+                let fid = FuncId::new(fi as u32);
+                let matched = sparse_iter.next_if(|item| item.func_idx == fi);
+                if let Some(ref item) = matched {
+                    report.errors.extend(item.header_errors.iter().cloned());
+                }
+                collect_func_cross_dup_errors(
+                    module,
+                    fid,
+                    func,
+                    &mut scratch,
+                    &mut globals,
+                    &mut report.errors,
+                );
+                if let Some(item) = matched {
+                    report.errors.extend(item.body_errors);
+                    report.warnings.extend(item.body_warnings);
+                }
+            }
+        }
+    } else {
+        let mut globals = GlobalDupSets::new(block_limit, inst_limit, value_limit);
+        let mut scratch = VerifyScratch::for_module(module);
+
+        for (fi, func) in module.functions.iter().enumerate() {
+            let fid = FuncId::new(fi as u32);
+            verify_func_module_header(
+                module,
+                fid,
+                func,
+                method_claimed_by[fi].is_none(),
+                &mut report.errors,
+            );
+            collect_func_cross_dup_errors(
+                module,
+                fid,
+                func,
+                &mut scratch,
+                &mut globals,
+                &mut report.errors,
+            );
+            verify_func_with_scratch(module, fid, &mut scratch, &mut report);
+        }
     }
 
     for val in &module.values {

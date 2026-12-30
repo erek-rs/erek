@@ -19,10 +19,13 @@
 //!    an iterative 3-color workstack (`LiftError::CyclicClassHierarchy`), and
 //!    preserves `Op::CallStatic` / `Op::CallVirt` CHA metadata, `Modifiers::NATIVE`
 //!    ANI declarations, and `Lstd/interop/ESValue;` / `JSRuntime` interop carriers
-//!    (`#66`, `#67`). Pass 2b translates method bodies across Rayon workers
-//!    ([`LiftOptions::parallel`]), and Pass 2c replays per-method symbol, class,
-//!    constant, and literal-array events sequentially via [`erek_ir::IdRemapper`]
-//!    to produce a `100%` [`erek_ir::remap::modules_structurally_eq`] [`Module`].
+//!    (`#66`, `#67`). Pass 2b/2c partitions method bodies into bounded
+//!    contiguous windows (`4,096` methods / `262,144` bytecodes, `#166`),
+//!    translates each window across Rayon workers ([`LiftOptions::parallel`]),
+//!    replays per-method symbol, class, constant, and literal-array events
+//!    sequentially via [`erek_ir::IdRemapper`], and drops the window's
+//!    fragments immediately to produce a `100%`
+//!    [`erek_ir::remap::modules_structurally_eq`] [`Module`] in bounded RSS.
 //! 2. **CFG, Exact Try Boundaries & Handler-Liveness Pre-Write Splitting (`R2-C1`, `R2-D1`)** —
 //!    Splits decoded [`erek_abc::isa::Bytecode`] and
 //!    [`erek_abc::isa::StaticBytecode`] streams at jump/fallthrough leaders, exact
@@ -83,7 +86,7 @@ mod translate;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
-use erek_abc::{File, Method, MethodBody};
+use erek_abc::{File, Method};
 use erek_ir::ssa_build::{
     IrArenas, RegOrAcc, compute_lexical_augmented_idom, prune_non_throwing_exceptional_edges,
     shrink_function_data, sweep_dead_blocks,
@@ -827,7 +830,7 @@ pub fn lift_file_with_options(file: &File, options: &LiftOptions) -> Result<Modu
 /// into a [`LiftOutput`] carrying the lifted [`Module`], optional
 /// [`erek_ir::BytecodeProvenance`], and deterministic [`LiftDiagnostic`]s (`#148`).
 pub fn lift_file_report(file: &File, options: &LiftOptions) -> Result<LiftOutput, LiftError> {
-    lift_file_report_impl(file, options, false)
+    lift_file_report_impl(file, options, parallel::ParallelSchedule::DEFAULT)
 }
 
 /// Lift an entire ABC file (dynamic `FileType::Dynamic` or static
@@ -839,7 +842,7 @@ pub fn lift_file_report(file: &File, options: &LiftOptions) -> Result<LiftOutput
 /// [`lift_file_with_options`], and `options.parallel = true` vs `false` produces
 /// identical `module`, `bytecode_spans`, `diagnostics`, and fidelity provenance.
 pub fn lift_lossless(file: &File, options: &LiftOptions) -> Result<LiftedAbc, LiftError> {
-    lift_lossless_impl(file, options, false)
+    lift_lossless_impl(file, options, parallel::ParallelSchedule::DEFAULT)
 }
 
 /// Force-enable parallel lossless lifting regardless of file size (used by unit tests).
@@ -855,7 +858,7 @@ pub(crate) fn lift_lossless_forced_parallel(
             parallel: true,
             ..LiftOptions::default()
         },
-        true,
+        parallel::ParallelSchedule::FORCED_DEFAULT,
     )
 }
 
@@ -864,18 +867,32 @@ pub(crate) fn lift_lossless_with_options_forced_parallel(
     file: &File,
     options: &LiftOptions,
 ) -> Result<LiftedAbc, LiftError> {
-    lift_lossless_impl(file, options, true)
+    lift_lossless_impl(file, options, parallel::ParallelSchedule::FORCED_DEFAULT)
+}
+
+#[cfg(test)]
+pub(crate) fn lift_lossless_windowed_parallel(
+    file: &File,
+    options: &LiftOptions,
+    max_window_methods: usize,
+    target_window_insns: usize,
+) -> Result<LiftedAbc, LiftError> {
+    lift_lossless_impl(
+        file,
+        options,
+        parallel::ParallelSchedule::forced_windowed(max_window_methods, target_window_insns),
+    )
 }
 
 fn lift_lossless_impl(
     file: &File,
     options: &LiftOptions,
-    force_parallel: bool,
+    schedule: parallel::ParallelSchedule,
 ) -> Result<LiftedAbc, LiftError> {
     if file.dialect() == Some(erek_abc::Dialect::Static) {
-        return static_lift::lift_static_lossless_impl(file, options, force_parallel);
+        return static_lift::lift_static_lossless_impl(file, options, schedule);
     }
-    let lf = lift_dynamic_core(file, options, force_parallel, true)?;
+    let lf = lift_dynamic_core(file, options, schedule, true)?;
     let fidelity = crate::fidelity::AbcFidelity::capture(
         file,
         &lf.module,
@@ -905,7 +922,7 @@ pub(crate) fn lift_file_forced_parallel(
             parallel: true,
             ..LiftOptions::default()
         },
-        true,
+        parallel::ParallelSchedule::FORCED_DEFAULT,
     )
     .map(|o| o.module)
 }
@@ -915,18 +932,32 @@ pub(crate) fn lift_file_report_forced_parallel(
     file: &File,
     options: &LiftOptions,
 ) -> Result<LiftOutput, LiftError> {
-    lift_file_report_impl(file, options, true)
+    lift_file_report_impl(file, options, parallel::ParallelSchedule::FORCED_DEFAULT)
+}
+
+#[cfg(test)]
+pub(crate) fn lift_file_report_windowed_parallel(
+    file: &File,
+    options: &LiftOptions,
+    max_window_methods: usize,
+    target_window_insns: usize,
+) -> Result<LiftOutput, LiftError> {
+    lift_file_report_impl(
+        file,
+        options,
+        parallel::ParallelSchedule::forced_windowed(max_window_methods, target_window_insns),
+    )
 }
 
 fn lift_file_report_impl(
     file: &File,
     options: &LiftOptions,
-    force_parallel: bool,
+    schedule: parallel::ParallelSchedule,
 ) -> Result<LiftOutput, LiftError> {
     if file.dialect() == Some(erek_abc::Dialect::Static) {
-        return static_lift::lift_static_report_impl(file, options, force_parallel);
+        return static_lift::lift_static_report_impl(file, options, schedule);
     }
-    let lf = lift_dynamic_core(file, options, force_parallel, false)?;
+    let lf = lift_dynamic_core(file, options, schedule, false)?;
     Ok(LiftOutput {
         module: lf.module,
         bytecode_spans: lf.bytecode_spans,
@@ -937,7 +968,7 @@ fn lift_file_report_impl(
 fn lift_dynamic_core<'f>(
     file: &'f File,
     options: &LiftOptions,
-    force_parallel: bool,
+    schedule: parallel::ParallelSchedule,
     record_fidelity: bool,
 ) -> Result<Lifter<'f>, LiftError> {
     if file.all_methods().any(|(_, m)| {
@@ -958,9 +989,8 @@ fn lift_dynamic_core<'f>(
     let total_bytecodes: usize = file
         .all_methods()
         .filter_map(|(_, m)| m.body.as_ref())
-        .map(MethodBody::insn_count)
-        .sum();
-    let use_parallel = force_parallel
+        .fold(0usize, |acc, b| acc.saturating_add(b.insn_count()));
+    let use_parallel = schedule.force_parallel
         || (options.parallel
             && total_methods >= PARALLEL_MIN_METHODS
             && total_bytecodes >= PARALLEL_MIN_BYTECODES);
@@ -980,23 +1010,52 @@ fn lift_dynamic_core<'f>(
     lf.class_module_slots.reserve(total_classes);
     lf.field_ids.reserve_exact(total_fields);
     if !use_parallel {
+        let cap_budget = parallel::PARALLEL_WINDOW_TARGET_INSNS;
         let est_blocks = total_methods.saturating_mul(5);
-        if options.retain_tail_capacity {
-            let bc_extra = (total_bytecodes >> 4).max(64);
-            let blk_extra = (est_blocks >> 4).max(64);
+        let arena_ovf = || LiftError::ConstPoolOverflow(erek_ir::consts::ConstPoolOverflow);
+        if total_bytecodes <= cap_budget && est_blocks <= cap_budget {
+            if options.retain_tail_capacity {
+                let bc_extra = (total_bytecodes >> 4).max(64);
+                let blk_extra = (est_blocks >> 4).max(64);
+                lf.module
+                    .insts
+                    .try_reserve(total_bytecodes.saturating_add(bc_extra))
+                    .map_err(|_| arena_ovf())?;
+                lf.module
+                    .values
+                    .try_reserve(total_bytecodes.saturating_add(bc_extra))
+                    .map_err(|_| arena_ovf())?;
+                lf.module
+                    .blocks
+                    .try_reserve(est_blocks.saturating_add(blk_extra))
+                    .map_err(|_| arena_ovf())?;
+            } else {
+                lf.module
+                    .insts
+                    .try_reserve_exact(total_bytecodes)
+                    .map_err(|_| arena_ovf())?;
+                lf.module
+                    .values
+                    .try_reserve_exact(total_bytecodes)
+                    .map_err(|_| arena_ovf())?;
+                lf.module
+                    .blocks
+                    .try_reserve_exact(est_blocks)
+                    .map_err(|_| arena_ovf())?;
+            }
+        } else {
             lf.module
                 .insts
-                .reserve(total_bytecodes.saturating_add(bc_extra));
+                .try_reserve(total_bytecodes.min(cap_budget))
+                .map_err(|_| arena_ovf())?;
             lf.module
                 .values
-                .reserve(total_bytecodes.saturating_add(bc_extra));
+                .try_reserve(total_bytecodes.min(cap_budget))
+                .map_err(|_| arena_ovf())?;
             lf.module
                 .blocks
-                .reserve(est_blocks.saturating_add(blk_extra));
-        } else {
-            lf.module.insts.reserve_exact(total_bytecodes);
-            lf.module.values.reserve_exact(total_bytecodes);
-            lf.module.blocks.reserve_exact(est_blocks);
+                .try_reserve(est_blocks.min(cap_budget))
+                .map_err(|_| arena_ovf())?;
         }
     }
 
@@ -1055,12 +1114,25 @@ fn lift_dynamic_core<'f>(
     // Pass 2b — lift method bodies either in parallel (with deterministic
     // Pass-2c event-stream replay, `#84`) or sequentially.
     if use_parallel {
-        let res = parallel::lift_methods_parallel(&mut lf, &class_schedule, total_methods, options);
+        let res = if schedule.max_window_methods == parallel::PARALLEL_WINDOW_MAX_METHODS
+            && schedule.target_window_insns == parallel::PARALLEL_WINDOW_TARGET_INSNS
+        {
+            parallel::lift_methods_parallel(&mut lf, &class_schedule, total_methods, options)
+        } else {
+            parallel::lift_methods_parallel_windowed(
+                &mut lf,
+                &class_schedule,
+                total_methods,
+                options,
+                schedule.max_window_methods,
+                schedule.target_window_insns,
+            )
+        };
         lf.check_const_overflow(res)?;
     } else {
         let mut seq_spans: Vec<(InstId, erek_ir::BytecodeSpan)> = if options.capture_bytecode_spans
         {
-            Vec::with_capacity(total_bytecodes)
+            Vec::with_capacity(total_bytecodes.min(parallel::PARALLEL_WINDOW_TARGET_INSNS))
         } else {
             Vec::new()
         };
@@ -1120,6 +1192,8 @@ fn lift_dynamic_core<'f>(
         lf.module.imports.shrink_to_fit();
         lf.module.exports.shrink_to_fit();
         lf.module.module_requests.shrink_to_fit();
+    } else if !use_parallel {
+        parallel::finish_windowed_arena_capacity(&mut lf.module, true, true)?;
     }
 
     Ok(lf)

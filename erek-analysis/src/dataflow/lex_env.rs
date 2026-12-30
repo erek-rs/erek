@@ -6,10 +6,12 @@
 //! (`GetLexVar { level: 1, slot }`) resolve to a shared canonical scope key
 //! across Rung 0, Rung 1, `ClosedDispatchIndex`, and `erek-taint`.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::hash::BuildHasher;
 
 use erek_ir::cfg::{ExceptionHandlerMap, augmented_succs_throwing, block_succs, compute_rpo_with};
-use erek_ir::collections::{BitSet, DetHashMap, det_hash};
+use erek_ir::collections::{BitSet, DetHashMap, DetKey};
 use erek_ir::consts::ConstMethodIndex;
 use erek_ir::{
     BlockId, ConstId, ConstView, EnvBase, FuncId, InstId, LexEnvKind, Module, Op, ValueDef,
@@ -30,6 +32,8 @@ enum StaticEnvKey {
     Inst(InstId),
     ImplicitFunc(FuncId),
 }
+
+impl DetKey for StaticEnvKey {}
 
 /// Interned lexical-frame identifier inside [`EnvDag`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -146,6 +150,8 @@ enum TrieUnionFrame {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct ChainId(u32);
 
+impl DetKey for ChainId {}
+
 impl ChainId {
     /// Unreached bottom chain (`frames: [], tail_unknown: false`).
     const BOTTOM: Self = Self(0);
@@ -178,6 +184,7 @@ struct EnvDag {
     /// and `StaticEnvKey::ImplicitFunc(fid) -> n_insts_u32 + fid.raw()` in exact
     /// [`StaticEnvKey::Ord`] order.
     n_insts_u32: u32,
+    hasher: RandomState,
     trie_nodes: Vec<KeyTrieNode>,
     trie_table: HashTable<u32>,
     singleton_frames: DetHashMap<StaticEnvKey, FrameId>,
@@ -209,6 +216,7 @@ impl EnvDag {
         ];
         Self {
             n_insts_u32,
+            hasher: RandomState::new(),
             trie_nodes: Vec::new(),
             trie_table: HashTable::new(),
             singleton_frames: DetHashMap::default(),
@@ -259,7 +267,7 @@ impl EnvDag {
     }
 
     fn intern_trie_node(&mut self, node: KeyTrieNode) -> u32 {
-        let hash = det_hash(&node);
+        let hash = self.hasher.hash_one(node);
         let nodes = &self.trie_nodes;
         if let Some(&idx) = self
             .trie_table
@@ -270,8 +278,10 @@ impl EnvDag {
         let id = self.trie_nodes.len() as u32;
         self.trie_nodes.push(node);
         let nodes = &self.trie_nodes;
-        self.trie_table
-            .insert_unique(hash, id, |&existing| det_hash(&nodes[existing as usize]));
+        let hasher = &self.hasher;
+        self.trie_table.insert_unique(hash, id, |&existing| {
+            hasher.hash_one(nodes[existing as usize])
+        });
         id
     }
 
@@ -749,7 +759,7 @@ impl EnvDag {
             };
         }
         debug_assert!(frames.len() <= MAX_ENV_CHAIN_DEPTH);
-        let hash = det_hash(&(frames, tail_unknown));
+        let hash = self.hasher.hash_one((frames, tail_unknown));
         let chains = &self.chains;
         if let Some(&idx) = self.chain_table.find(hash, |&idx| {
             let c = &chains[idx as usize];
@@ -764,9 +774,10 @@ impl EnvDag {
         });
         self.pop_memo.push(u32::MAX);
         let chains = &self.chains;
+        let hasher = &self.hasher;
         self.chain_table.insert_unique(hash, id, |&existing| {
             let c = &chains[existing as usize];
-            det_hash(&(c.frames.as_ref(), c.tail_unknown))
+            hasher.hash_one((c.frames.as_ref(), c.tail_unknown))
         });
         ChainId(id)
     }
@@ -1166,13 +1177,15 @@ impl LexInstSlices {
 struct SliceInterner<T> {
     data: Vec<T>,
     table: HashTable<PoolSlice>,
+    hasher: RandomState,
 }
 
-impl<T: Copy + Eq + std::hash::Hash> SliceInterner<T> {
+impl<T: Copy + Eq + std::hash::Hash + DetKey> SliceInterner<T> {
     fn new() -> Self {
         Self {
             data: Vec::new(),
             table: HashTable::new(),
+            hasher: RandomState::new(),
         }
     }
 
@@ -1180,7 +1193,7 @@ impl<T: Copy + Eq + std::hash::Hash> SliceInterner<T> {
         if items.is_empty() {
             return PoolSlice::EMPTY;
         }
-        let hash = det_hash(&items);
+        let hash = self.hasher.hash_one(items);
         let data = &self.data;
         if let Some(&found) = self.table.find(hash, |&s| {
             let start = s.offset as usize;
@@ -1197,11 +1210,12 @@ impl<T: Copy + Eq + std::hash::Hash> SliceInterner<T> {
         self.data.extend_from_slice(items);
         let slice = PoolSlice { offset, len };
         let data = &self.data;
+        let hasher = &self.hasher;
         self.table.insert_unique(hash, slice, |&existing| {
             let start = existing.offset as usize;
             let end = start + existing.len as usize;
             let existing_slice = &data[start..end];
-            det_hash(&existing_slice)
+            hasher.hash_one(existing_slice)
         });
         slice
     }

@@ -1,9 +1,12 @@
 //! Exceptional SSA dominance, call/env/own-store modifier invariants, and module verifier checks.
 
+use erek_ir::exec::Executor;
+use erek_ir::verify::VerifyWarningKind;
 use erek_ir::{
-    CallKind, Catch, ClassId, Const, ConstId, DefineClassData, DynPrim, EdgeKind, EnvBase, FuncId,
-    LexEnvKind, LitMethodKind, Op, OwnStoreKind, Sym, TryRegion, Ty, TypedArrayTag, Value,
-    ValueDef, ValueId, VerifyErrorKind, verify_func, verify_module,
+    BlockId, CallKind, Catch, ClassId, Const, ConstId, DefineClassData, DynPrim, EdgeKind, EnvBase,
+    FuncId, InstId, LexEnvKind, LitMethodKind, Op, OwnStoreKind, PhiInput, Sym, TryRegion, Ty,
+    TypedArrayTag, Value, ValueDef, ValueId, VerifyErrorKind, verify_func, verify_module,
+    verify_module_with_exec,
 };
 
 use crate::common::{
@@ -482,4 +485,308 @@ fn r2_h5_structural_negative_checks() {
             .iter()
             .any(|e| matches!(e.kind, VerifyErrorKind::ConstCycle(_)))
     );
+}
+
+#[derive(Debug)]
+struct ReverseChunkScopedExec {
+    declared_parallelism: usize,
+    spawn_threads: usize,
+    last_num_chunks: std::sync::atomic::AtomicUsize,
+}
+
+impl ReverseChunkScopedExec {
+    const fn new(declared_parallelism: usize, spawn_threads: usize) -> Self {
+        Self {
+            declared_parallelism,
+            spawn_threads,
+            last_num_chunks: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn observed_chunks(&self) -> usize {
+        self.last_num_chunks
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Executor for ReverseChunkScopedExec {
+    fn parallelism(&self) -> usize {
+        self.declared_parallelism
+    }
+
+    fn for_each_chunk(&self, num_chunks: usize, run_chunk: &(dyn Fn(usize) + Sync)) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        self.last_num_chunks.store(num_chunks, Ordering::Relaxed);
+        if num_chunks == 0 {
+            return;
+        }
+        let cursor = AtomicUsize::new(0);
+        let workers = self.spawn_threads.max(1);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        let step = cursor.fetch_add(1, Ordering::Relaxed);
+                        if step >= num_chunks {
+                            break;
+                        }
+                        // Execute chunks in reverse order (`num_chunks - 1` down to `0`)
+                        // to exercise out-of-order completion against N20 report assembly.
+                        run_chunk(num_chunks - 1 - step);
+                    }
+                });
+            }
+        });
+    }
+}
+
+#[test]
+fn verify_module_with_exec_matches_serial_bit_for_bit_on_valid_and_cross_chunk_malformed_modules() {
+    let build_multi_func_module = || {
+        let mut m = mk_module();
+        let c1 = m.consts.push(Const::Int32(1));
+        let c2 = m.consts.push(Const::Int32(2));
+
+        // 260 functions -> spans multiple 64-function chunks under `parallelism = 2`.
+        for idx in 0..260u32 {
+            let f = add_func(&mut m);
+            let entry = m.func(f).unwrap().blocks[0];
+            let p0 = add_param(&mut m, f, 0, Ty::Any);
+            if idx % 37 == 0 {
+                // Include functions with two throwing protected blocks feeding an `N38`
+                // handler-phi imprecise join warning so `VerifyReport::warnings` is non-empty!
+                let p_b = add_block(&mut m, f);
+                let h = add_block(&mut m, f);
+                let v_a = emit(&mut m, entry, Op::LoadConst(c1), Ty::Any);
+                let _ = emit(
+                    &mut m,
+                    entry,
+                    Op::Call {
+                        callee: p0,
+                        this: None,
+                        args: vec![],
+                        kind: CallKind::Dynamic,
+                    },
+                    Ty::Any,
+                );
+                emit_void(&mut m, entry, Op::Branch { dest: p_b });
+                link(&mut m, entry, p_b, EdgeKind::Normal);
+
+                let v_b = emit(&mut m, p_b, Op::LoadConst(c2), Ty::Any);
+                let _ = emit(
+                    &mut m,
+                    p_b,
+                    Op::Call {
+                        callee: p0,
+                        this: None,
+                        args: vec![],
+                        kind: CallKind::Dynamic,
+                    },
+                    Ty::Any,
+                );
+                emit_void(&mut m, p_b, Op::Return { value: Some(v_b) });
+
+                let exc = add_exc_param(&mut m, h);
+                add_try(&mut m, f, vec![entry, p_b], h, exc);
+                let joined = emit(
+                    &mut m,
+                    h,
+                    Op::Phi {
+                        entries: vec![
+                            PhiInput::exceptional(entry, v_a),
+                            PhiInput::exceptional(p_b, v_b),
+                        ],
+                    },
+                    Ty::Any,
+                );
+                emit_void(
+                    &mut m,
+                    h,
+                    Op::Return {
+                        value: Some(joined),
+                    },
+                );
+            } else {
+                let v = emit(&mut m, entry, Op::LoadConst(c1), Ty::Any);
+                emit_void(&mut m, entry, Op::Return { value: Some(v) });
+            }
+        }
+        m
+    };
+
+    let rev_exec = ReverseChunkScopedExec::new(2, 4);
+
+    // 1. Fast path (`!any_collision_or_oob`): valid 260-function module with N38 warnings.
+    let valid_m = build_multi_func_module();
+    let serial_valid = verify_module(&valid_m);
+    let par_valid = verify_module_with_exec(&valid_m, &rev_exec);
+    assert!(
+        serial_valid.is_ok(),
+        "unexpected errors: {:?}",
+        serial_valid.errors
+    );
+    assert!(serial_valid.warnings.iter().any(|w| matches!(
+        w.kind,
+        VerifyWarningKind::HandlerPhiImpreciseJoin { count: 2, .. }
+    )));
+    assert_eq!(par_valid, serial_valid);
+
+    // 2. Fallback path (`any_collision_or_oob`): inject header errors, body errors,
+    //    cross-chunk `DuplicateBlock`, `DuplicateInst`, `DuplicateValueDef` (param + inst result
+    //    + catch exception), and cross-chunk out-of-arena ID collisions (`BlockId`/`InstId`/`ValueId`).
+    let mut bad_m = build_multi_func_module();
+
+    // Header errors in chunk 0 (`f3`: bad symbol) and chunk 3 (`f210`: unlisted method).
+    bad_m.func_mut(FuncId::new(3)).unwrap().name = Sym::new(900_001);
+    bad_m.classes[0]
+        .methods
+        .retain(|&fid| fid != FuncId::new(210));
+
+    // Body error in chunk 1 (`f75`: `InvalidOpModifier` on `NewLexEnv(Patch)`).
+    let b75 = bad_m.func(FuncId::new(75)).unwrap().blocks[0];
+    let saved_term = bad_m.block_mut(b75).unwrap().insts.pop().unwrap();
+    let _ = emit(
+        &mut bad_m,
+        b75,
+        Op::NewLexEnv {
+            parent: EnvBase::Current,
+            num_vars: 1,
+            kind: LexEnvKind::Patch,
+        },
+        Ty::Any,
+    );
+    bad_m.block_mut(b75).unwrap().insts.push(saved_term);
+
+    // Cross-chunk `DuplicateBlock`: `f10` (chunk 0) and `f150` (chunk 2) share `b10` (plus `b10`'s insts/results!).
+    let b10 = bad_m.func(FuncId::new(10)).unwrap().blocks[0];
+    bad_m.func_mut(FuncId::new(150)).unwrap().blocks.push(b10);
+
+    // Cross-chunk `DuplicateInst` & `DuplicateValueDef` (inst result) without sharing the block:
+    // `f160` (chunk 2) lists `f20`'s (chunk 0) LoadConst instruction inside `b160`.
+    let b20 = bad_m.func(FuncId::new(20)).unwrap().blocks[0];
+    let shared_iid = bad_m.block(b20).unwrap().insts[0];
+    let b160 = bad_m.func(FuncId::new(160)).unwrap().blocks[0];
+    bad_m.block_mut(b160).unwrap().insts.insert(0, shared_iid);
+
+    // Cross-chunk `DuplicateValueDef` on `params`: `f180` reuses `f12`'s param `ValueId`.
+    let shared_param = bad_m.func(FuncId::new(12)).unwrap().params[0];
+    bad_m.func_mut(FuncId::new(180)).unwrap().params[0] = shared_param;
+
+    // Cross-chunk `DuplicateValueDef` on `catch.exception`: `f222` (37 * 6) reuses `f0`'s catch `ExceptionParam`.
+    let shared_exc = bad_m.func(FuncId::new(0)).unwrap().try_regions[0].catches[0].exception;
+    bad_m.func_mut(FuncId::new(222)).unwrap().try_regions[0].catches[0].exception = shared_exc;
+
+    // Cross-chunk out-of-arena duplicates (`BlockId(999_999)` and `ValueId(888_888)` in `f5` and `f245`;
+    // `InstId(777_777)` in `f6` and `f246`).
+    for fid_raw in [5u32, 245u32] {
+        let fd = bad_m.func_mut(FuncId::new(fid_raw)).unwrap();
+        fd.blocks.push(BlockId::new(999_999));
+        fd.frame_init_consts.push(ValueId::new(888_888));
+    }
+    for fid_raw in [6u32, 246u32] {
+        let bb = bad_m.func(FuncId::new(fid_raw)).unwrap().blocks[0];
+        bad_m
+            .block_mut(bb)
+            .unwrap()
+            .insts
+            .insert(0, InstId::new(777_777));
+    }
+
+    let serial_bad = verify_module(&bad_m);
+    let par_bad = verify_module_with_exec(&bad_m, &rev_exec);
+    assert!(!serial_bad.is_ok());
+    assert!(
+        serial_bad
+            .errors
+            .iter()
+            .any(|e| matches!(e.kind, VerifyErrorKind::DuplicateBlock(b) if b == b10))
+    );
+    assert!(serial_bad.errors.iter().any(
+        |e| matches!(e.kind, VerifyErrorKind::DuplicateBlock(b) if b == BlockId::new(999_999))
+    ));
+    assert!(
+        serial_bad
+            .errors
+            .iter()
+            .any(|e| matches!(e.kind, VerifyErrorKind::DuplicateInst(i) if i == shared_iid))
+    );
+    assert!(
+        serial_bad.errors.iter().any(
+            |e| matches!(e.kind, VerifyErrorKind::DuplicateInst(i) if i == InstId::new(777_777))
+        )
+    );
+    assert!(
+        serial_bad
+            .errors
+            .iter()
+            .any(|e| matches!(e.kind, VerifyErrorKind::DuplicateValueDef(v) if v == shared_param))
+    );
+    assert!(
+        serial_bad
+            .errors
+            .iter()
+            .any(|e| matches!(e.kind, VerifyErrorKind::DuplicateValueDef(v) if v == shared_exc))
+    );
+    assert!(serial_bad.errors.iter().any(
+        |e| matches!(e.kind, VerifyErrorKind::DuplicateValueDef(v) if v == ValueId::new(888_888))
+    ));
+    assert_eq!(par_bad, serial_bad);
+
+    // 3. Adversarial `parallelism() == usize::MAX` executor (spawning 2 threads) over:
+    //    - `64` functions (`num_chunks == 1` -> single-scratch serial fast path),
+    //    - `260` functions, and
+    //    - `2,048` valid + cross-chunk duplicate-ID functions (`num_chunks <= 256`,
+    //      with <= 2 pooled worker `VerifyScratch` bitsets accumulating across chunks).
+    let build_n_funcs = |count: u32| {
+        let mut m = mk_module();
+        let c1 = m.consts.push(Const::Int32(1));
+        for _ in 0..count {
+            let f = add_func(&mut m);
+            let entry = m.func(f).unwrap().blocks[0];
+            let _ = add_param(&mut m, f, 0, Ty::Any);
+            let v = emit(&mut m, entry, Op::LoadConst(c1), Ty::Any);
+            emit_void(&mut m, entry, Op::Return { value: Some(v) });
+        }
+        m
+    };
+    let max_par_exec = ReverseChunkScopedExec::new(usize::MAX, 2);
+    let m64 = build_n_funcs(64);
+    let rep64_serial = verify_module(&m64);
+    let rep64_max_par = verify_module_with_exec(&m64, &max_par_exec);
+    assert!(rep64_serial.is_ok());
+    assert_eq!(rep64_max_par, rep64_serial);
+    assert_eq!(max_par_exec.observed_chunks(), 0);
+
+    let rep260_max_par = verify_module_with_exec(&valid_m, &max_par_exec);
+    assert_eq!(rep260_max_par, serial_valid);
+    assert!(max_par_exec.observed_chunks() <= 256);
+
+    let mut m2048 = build_n_funcs(2_048);
+    let rep2048_serial = verify_module(&m2048);
+    let rep2048_max_par = verify_module_with_exec(&m2048, &max_par_exec);
+    assert!(rep2048_serial.is_ok());
+    assert_eq!(rep2048_max_par, rep2048_serial);
+    assert!(
+        (2..=256).contains(&max_par_exec.observed_chunks()),
+        "expected 2..=256 chunks on 2,048 functions, got {}",
+        max_par_exec.observed_chunks()
+    );
+
+    // Inject cross-chunk duplicate BlockId, InstId, and ValueId across distant chunks
+    // of the 2,048-function module (`f7` vs `f1999`, `f19` vs `f1025`) to exercise both
+    // same-worker multi-chunk persistence and cross-worker bitset merge under `usize::MAX`.
+    let dup_b = m2048.func(FuncId::new(7)).unwrap().blocks[0];
+    m2048
+        .func_mut(FuncId::new(1999))
+        .unwrap()
+        .blocks
+        .push(dup_b);
+    let dup_param = m2048.func(FuncId::new(19)).unwrap().params[0];
+    m2048.func_mut(FuncId::new(1025)).unwrap().params[0] = dup_param;
+
+    let rep2048_bad_serial = verify_module(&m2048);
+    let rep2048_bad_max_par = verify_module_with_exec(&m2048, &max_par_exec);
+    assert!(!rep2048_bad_serial.is_ok());
+    assert_eq!(rep2048_bad_max_par, rep2048_bad_serial);
+    assert!(max_par_exec.observed_chunks() <= 256);
 }

@@ -41,6 +41,8 @@ pub(super) struct HeapConeKey {
     pub(super) subkey: u32,
 }
 
+impl erek_ir::collections::DetKey for HeapConeKey {}
+
 /// Compact 12-byte memo key collapsing `TaintBase::Heap` across arbitrary tail
 /// `FieldChain`s while keeping `FactId` keying for non-heap facts (`#99`, `N20`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -48,6 +50,8 @@ pub(super) enum StateMemoKey {
     Heap(HeapConeKey),
     OtherFact(u32),
 }
+
+impl erek_ir::collections::DetKey for StateMemoKey {}
 
 /// Bundled `#99` corridor, Root-SCC `Zero`-seed, and continuation-observer state.
 #[derive(Default)]

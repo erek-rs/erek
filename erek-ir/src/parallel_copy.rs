@@ -1,12 +1,8 @@
 //! Deterministic (`N20`) slot-level parallel-copy sequentialization (`O(N)` Kahn
 //! topological peel + reserved `copy_temp` cycle breaker).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
-
-use crate::collections::{
-    DetHashMap, DetHashSet, det_hash_map_with_capacity, det_hash_set_with_capacity,
-};
 
 /// Error returned when sequentializing a parallel copy set in slot space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -29,10 +25,12 @@ pub fn resolve_parallel_copies<S: Copy + Eq + Hash + Ord>(
     }
 
     // 1. Deduplicate non-identity `(src, dst)` pairs in deterministic input order (`N20`).
-    let mut seen: DetHashSet<(S, S)> = det_hash_set_with_capacity(copies.len());
+    // Both `seen` and `slot_to_id` are strictly lookup-only (never iterated), while
+    // `std::collections` randomized SipHash preserves Hash-DoS safety for arbitrary `S`.
+    let mut seen: HashSet<(S, S)> = HashSet::with_capacity(copies.len());
     let mut edges: Vec<(S, S)> = Vec::with_capacity(copies.len());
-    let mut slot_to_id: DetHashMap<S, usize> = det_hash_map_with_capacity(copies.len() * 2);
-    let intern_slot = |slot: S, map: &mut DetHashMap<S, usize>| -> usize {
+    let mut slot_to_id: HashMap<S, usize> = HashMap::with_capacity(copies.len().saturating_mul(2));
+    let intern_slot = |slot: S, map: &mut HashMap<S, usize>| -> usize {
         let next = map.len();
         *map.entry(slot).or_insert(next)
     };
@@ -218,6 +216,27 @@ mod tests {
         assert_eq!(
             resolve_parallel_copies(&[(0u16, 9u16), (1u16, 2u16), (2u16, 1u16)], Some(9)),
             Err(CopyResolveError::CycleNeedsTemp)
+        );
+    }
+
+    #[test]
+    fn parallel_copy_accepts_non_det_key_foreign_register_newtypes() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        struct ForeignReg(u16);
+
+        assert_eq!(
+            resolve_parallel_copies(
+                &[
+                    (ForeignReg(1), ForeignReg(2)),
+                    (ForeignReg(2), ForeignReg(1))
+                ],
+                Some(ForeignReg(9)),
+            ),
+            Ok(vec![
+                (ForeignReg(1), ForeignReg(9)),
+                (ForeignReg(2), ForeignReg(1)),
+                (ForeignReg(9), ForeignReg(2)),
+            ])
         );
     }
 }

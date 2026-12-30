@@ -1,20 +1,25 @@
-//! Class-event-stream parallel method-body lifting (`#84` Part 2b).
+//! Windowed class-event-stream parallel method-body lifting (`#84` Part 2b, `#166`).
 //!
 //! Pass 1 (dense `ClassId` / `FuncId` / `FieldId` reservation) and Pass 2a
 //! (`ClassData` headers + standalone ES module records) execute sequentially on
-//! [`Lifter`]. Pass 2b then decodes lazy [`erek_abc::model::MethodSpan`]s, builds
-//! CFGs, translates bytecodes, runs Braun SSA + dead-island sweeping + trivial
-//! phi cascade, and maps debug tables **in parallel** across Rayon workers into
-//! isolated [`MethodFragment`]s.
+//! [`Lifter`]. Pass 2b/2c then partitions all scheduled methods into bounded
+//! deterministic contiguous windows ([`PARALLEL_WINDOW_MAX_METHODS`] = `4,096`,
+//! [`PARALLEL_WINDOW_TARGET_INSNS`] = `262,144`) so peak heap memory stays
+//! bounded instead of materializing all live [`MethodFragment`]s at once.
 //!
-//! Every side effect a method performs on [`Lifter`]'s module-global tables
-//! (`sym_of_file_sid`, `sym`, foreign `class_of_descriptor`, `ConstPool::intern`,
-//! and `resolve_literal_array`) that cannot already be satisfied in `O(1)` from
-//! the immutable Pass-2a snapshot is recorded in exact encounter order in
-//! [`MethodFragment::events`]. Sequential Pass 2c replays each fragment's
-//! events against `&mut Lifter` in `(class_schedule, mi)` order and remaps
-//! local IDs in place via [`erek_ir::IdRemapper`], producing a [`erek_ir::Module`]
-//! that is 100% bit-for-bit structurally identical to sequential lifting.
+//! Within each window, Rayon workers decode lazy [`erek_abc::model::MethodSpan`]s,
+//! build CFGs, translate bytecodes, run Braun SSA + dead-island sweeping +
+//! trivial phi cascade, and map debug tables **in parallel** into isolated
+//! [`MethodFragment`]s against the refreshed module snapshot (`base_sym`,
+//! `base_consts`, `base_classes`, `base_class_to_id`, `base_sid_to_sym`, and
+//! `base_lit_cache`). Every global-table mutation that cannot already be
+//! satisfied in `O(1)` from the current window's base snapshot is recorded in
+//! exact encounter order in [`MethodFragment::events`]. Sequential Pass 2c
+//! immediately replays the window's events against `&mut Lifter` in ascending
+//! `func_idx` order, remaps local IDs in place via [`erek_ir::IdRemapper`],
+//! appends the window's arenas, and drops the window's fragments before
+//! starting the next window — producing a [`erek_ir::Module`] that is 100%
+//! bit-for-bit structurally identical to sequential lifting (`N20`).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -37,6 +42,85 @@ use crate::lift::{
     LiftBackend, LiftDiagnostic, LiftError, LiftOptions, LiftedDynamicMethod, Lifter,
     lift_method_with,
 };
+
+/// Maximum number of methods lifted simultaneously per parallel window (`#166`).
+pub(crate) const PARALLEL_WINDOW_MAX_METHODS: usize = 4_096;
+
+/// Target bytecode instruction budget per parallel window (`#166`).
+///
+/// A single method exceeding this threshold still forms its own 1-method window.
+pub(crate) const PARALLEL_WINDOW_TARGET_INSNS: usize = 262_144;
+
+/// Internal parallel scheduling configuration shared by dynamic and static lifters.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ParallelSchedule {
+    pub(crate) force_parallel: bool,
+    pub(crate) max_window_methods: usize,
+    pub(crate) target_window_insns: usize,
+}
+
+impl ParallelSchedule {
+    pub(crate) const DEFAULT: Self = Self {
+        force_parallel: false,
+        max_window_methods: PARALLEL_WINDOW_MAX_METHODS,
+        target_window_insns: PARALLEL_WINDOW_TARGET_INSNS,
+    };
+
+    #[cfg(test)]
+    pub(crate) const FORCED_DEFAULT: Self = Self {
+        force_parallel: true,
+        max_window_methods: PARALLEL_WINDOW_MAX_METHODS,
+        target_window_insns: PARALLEL_WINDOW_TARGET_INSNS,
+    };
+
+    #[cfg(test)]
+    pub(crate) const fn forced_windowed(
+        max_window_methods: usize,
+        target_window_insns: usize,
+    ) -> Self {
+        Self {
+            force_parallel: true,
+            max_window_methods,
+            target_window_insns,
+        }
+    }
+}
+
+/// Partition `total_jobs` scheduled methods into deterministic contiguous
+/// `[win_start..win_end]` windows bounded by both `max_window_methods` and
+/// `target_window_insns`, returning `(windows, total_insns)` (`#166`).
+pub(crate) fn partition_parallel_windows<F>(
+    total_jobs: usize,
+    max_window_methods: usize,
+    target_window_insns: usize,
+    mut insn_count_at: F,
+) -> (Vec<(usize, usize)>, usize)
+where
+    F: FnMut(usize) -> usize,
+{
+    let max_methods = max_window_methods.max(1);
+    let mut windows = Vec::new();
+    let mut total_insns = 0usize;
+    let mut win_start = 0usize;
+    while win_start < total_jobs {
+        let mut win_end = win_start;
+        let mut win_methods = 0usize;
+        let mut win_insns = 0usize;
+        while win_end < total_jobs
+            && win_methods < max_methods
+            && (win_methods == 0 || win_insns < target_window_insns)
+        {
+            let insns = insn_count_at(win_end);
+            win_insns = win_insns.saturating_add(insns);
+            total_insns = total_insns.saturating_add(insns);
+            win_end += 1;
+            win_methods += 1;
+        }
+        windows.push((win_start, win_end));
+        win_start = win_end;
+    }
+    (windows, total_insns)
+}
 
 /// Exact encounter-ordered table mutation recorded while lifting one method in parallel.
 pub(crate) enum MethodEvent {
@@ -61,6 +145,7 @@ pub(crate) struct MethodFragment {
     pub(crate) inst_spans: Vec<(InstId, erek_ir::BytecodeSpan)>,
     pub(crate) arenas: LocalArenas,
     pub(crate) events: Vec<MethodEvent>,
+    pub(crate) sid_memo_updates: Vec<(erek_abc::StringId, Sym)>,
     pub(crate) raw_occurrences: Vec<RawLitOccurrence>,
     pub(crate) legacy_modvar_patches: Vec<(InstId, Sym)>,
     pub(crate) debug_source_code_sid: Option<erek_abc::StringId>,
@@ -106,7 +191,7 @@ pub(crate) struct SharedLiftState<'a, 'f> {
     pub(crate) scope_name_fields: &'a HashMap<Sym, ConstId>,
     pub(crate) record_fidelity: bool,
     /// Lock-free `0 = unchecked`, `1 = validated acyclic` cache per `file.literal_arrays` slot.
-    pub(crate) lit_valid_cache: Vec<AtomicU8>,
+    pub(crate) lit_valid_cache: &'a [AtomicU8],
     /// Lowest method index that returned `Err(LiftError)` (`usize::MAX` while error-free).
     pub(crate) min_err_idx: AtomicUsize,
 }
@@ -119,6 +204,7 @@ pub(crate) struct MethodLiftCtx<'a, 'f> {
     events: Vec<MethodEvent>,
     local_sym_count: usize,
     local_sid_to_sym: HashMap<erek_abc::StringId, Sym>,
+    sid_memo_updates: Vec<(erek_abc::StringId, Sym)>,
     local_str_to_sym: HashMap<&'static str, Sym>,
     local_class_count: usize,
     local_class_to_id: HashMap<erek_abc::StringId, ClassId>,
@@ -148,17 +234,19 @@ impl<'a, 'f> MethodLiftCtx<'a, 'f> {
         insn_hint: usize,
         base_const_len: usize,
     ) -> Self {
+        let capped_hint = insn_hint.min(PARALLEL_WINDOW_TARGET_INSNS);
         Self {
             shared,
             base_const_len,
             arenas: LocalArenas::with_capacity(
-                if insn_hint > 0 { 4 } else { 0 },
-                insn_hint,
-                insn_hint,
+                if capped_hint > 0 { 4 } else { 0 },
+                capped_hint,
+                capped_hint,
             ),
             events: Vec::new(),
             local_sym_count: 0,
             local_sid_to_sym: HashMap::new(),
+            sid_memo_updates: Vec::new(),
             local_str_to_sym: HashMap::new(),
             local_class_count: 0,
             local_class_to_id: HashMap::new(),
@@ -424,11 +512,15 @@ impl<'f> LiftBackend<'f> for MethodLiftCtx<'_, 'f> {
         if let Some(raw) = self.shared.file.strings.raw_mutf8(sid) {
             self.shared.file.strings.resolve(sid)?;
             if let Some(existing) = self.shared.base_sym.get_raw_mutf8(raw) {
+                self.local_sid_to_sym.insert(sid, existing);
+                self.sid_memo_updates.push((sid, existing));
                 return Some(existing);
             }
         } else {
             let s = self.shared.file.strings.as_str(sid)?;
             if let Some(existing) = self.shared.base_sym.get(s) {
+                self.local_sid_to_sym.insert(sid, existing);
+                self.sid_memo_updates.push((sid, existing));
                 return Some(existing);
             }
         }
@@ -482,7 +574,7 @@ impl<'f> LiftBackend<'f> for MethodLiftCtx<'_, 'f> {
         validate_literal_array(
             self.shared.file,
             self.shared.method_names.len(),
-            &self.shared.lit_valid_cache,
+            self.shared.lit_valid_cache,
             table_idx,
         )?;
         let cid = self.alloc_local_const(MethodEvent::LitArray { idx: table_idx });
@@ -762,6 +854,7 @@ pub(crate) fn finalize_worker_fragment(
         inst_spans: lifted.inst_spans,
         arenas: ctx.arenas,
         events: ctx.events,
+        sid_memo_updates: ctx.sid_memo_updates,
         raw_occurrences: ctx.raw_occurrences,
         legacy_modvar_patches: ctx.legacy_modvar_patches,
         debug_source_code_sid: ctx.debug_source_code_sid,
@@ -769,14 +862,172 @@ pub(crate) fn finalize_worker_fragment(
     })
 }
 
-/// Lift all methods in `class_schedule` in parallel across Rayon workers and
-/// deterministically merge their fragments into `lf` in exact `(class, method)`
-/// declaration order (`#84` Part 2b).
+/// Fallibly reserve per-window [`erek_ir::Module`] arena capacity and optional
+/// bytecode-span storage strictly **after** all methods in the current window
+/// succeed (`#166` P0-2: zero speculative whole-file reservation before earlier
+/// windows validate method bodies).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrows module arenas, span scratch, and window sums directly across dynamic and static lifters"
+)]
+pub(crate) fn reserve_window_arenas(
+    module: &mut erek_ir::Module,
+    par_spans: &mut Vec<(InstId, erek_ir::BytecodeSpan)>,
+    win_sum_blocks: usize,
+    win_sum_insts: usize,
+    win_sum_values: usize,
+    multi_window: bool,
+    retain_tail_capacity: bool,
+    capture_bytecode_spans: bool,
+) -> Result<(), LiftError> {
+    let arena_ovf = || LiftError::ConstPoolOverflow(erek_ir::consts::ConstPoolOverflow);
+    let prov_ovf = || LiftError::ProvenanceOverflow(erek_ir::provenance::ProvenanceOverflow);
+
+    if module
+        .blocks
+        .len()
+        .checked_add(win_sum_blocks)
+        .is_none_or(|n| n >= u32::MAX as usize)
+        || module
+            .insts
+            .len()
+            .checked_add(win_sum_insts)
+            .is_none_or(|n| n >= u32::MAX as usize)
+        || module
+            .values
+            .len()
+            .checked_add(win_sum_values)
+            .is_none_or(|n| n >= u32::MAX as usize)
+    {
+        return Err(arena_ovf());
+    }
+
+    if multi_window {
+        module
+            .blocks
+            .try_reserve(win_sum_blocks)
+            .map_err(|_| arena_ovf())?;
+        module
+            .insts
+            .try_reserve(win_sum_insts)
+            .map_err(|_| arena_ovf())?;
+        module
+            .values
+            .try_reserve(win_sum_values)
+            .map_err(|_| arena_ovf())?;
+        if capture_bytecode_spans {
+            par_spans
+                .try_reserve(win_sum_insts)
+                .map_err(|_| prov_ovf())?;
+        }
+    } else if retain_tail_capacity {
+        module
+            .blocks
+            .try_reserve(win_sum_blocks.saturating_add((win_sum_blocks >> 4).max(64)))
+            .map_err(|_| arena_ovf())?;
+        module
+            .insts
+            .try_reserve(win_sum_insts.saturating_add((win_sum_insts >> 4).max(64)))
+            .map_err(|_| arena_ovf())?;
+        module
+            .values
+            .try_reserve(win_sum_values.saturating_add((win_sum_values >> 4).max(64)))
+            .map_err(|_| arena_ovf())?;
+        if capture_bytecode_spans {
+            par_spans
+                .try_reserve(win_sum_insts)
+                .map_err(|_| prov_ovf())?;
+        }
+    } else {
+        module
+            .blocks
+            .try_reserve_exact(win_sum_blocks)
+            .map_err(|_| arena_ovf())?;
+        module
+            .insts
+            .try_reserve_exact(win_sum_insts)
+            .map_err(|_| arena_ovf())?;
+        module
+            .values
+            .try_reserve_exact(win_sum_values)
+            .map_err(|_| arena_ovf())?;
+        if capture_bytecode_spans {
+            par_spans
+                .try_reserve_exact(win_sum_insts)
+                .map_err(|_| prov_ovf())?;
+        }
+    }
+    Ok(())
+}
+
+/// Finalize arena capacities after multi-window parallel replay (`#166`).
+pub(crate) fn finish_windowed_arena_capacity(
+    module: &mut erek_ir::Module,
+    multi_window: bool,
+    retain_tail_capacity: bool,
+) -> Result<(), LiftError> {
+    if !multi_window {
+        return Ok(());
+    }
+    if !retain_tail_capacity {
+        module.blocks.shrink_to_fit();
+        module.insts.shrink_to_fit();
+        module.values.shrink_to_fit();
+    } else {
+        let arena_ovf = || LiftError::ConstPoolOverflow(erek_ir::consts::ConstPoolOverflow);
+        if module.blocks.capacity() == module.blocks.len() {
+            module
+                .blocks
+                .try_reserve((module.blocks.len() >> 4).max(64))
+                .map_err(|_| arena_ovf())?;
+        }
+        if module.insts.capacity() == module.insts.len() {
+            module
+                .insts
+                .try_reserve((module.insts.len() >> 4).max(64))
+                .map_err(|_| arena_ovf())?;
+        }
+        if module.values.capacity() == module.values.len() {
+            module
+                .values
+                .try_reserve((module.values.len() >> 4).max(64))
+                .map_err(|_| arena_ovf())?;
+        }
+    }
+    Ok(())
+}
+
+/// Lift all methods in `class_schedule` in parallel across Rayon workers using
+/// the default window bounds ([`PARALLEL_WINDOW_MAX_METHODS`],
+/// [`PARALLEL_WINDOW_TARGET_INSNS`]) and deterministically merge their fragments
+/// into `lf` in exact `(class, method)` declaration order (`#84`, `#166`).
 pub(crate) fn lift_methods_parallel<'f>(
     lf: &mut Lifter<'f>,
     class_schedule: &[(ClassId, &'f Class, u32)],
     total_methods: usize,
     options: &LiftOptions,
+) -> Result<(), LiftError> {
+    lift_methods_parallel_windowed(
+        lf,
+        class_schedule,
+        total_methods,
+        options,
+        PARALLEL_WINDOW_MAX_METHODS,
+        PARALLEL_WINDOW_TARGET_INSNS,
+    )
+}
+
+/// Lift all methods in `class_schedule` across bounded contiguous parallel
+/// windows `(max_window_methods, target_window_insns)`, replaying and dropping
+/// each window's [`MethodFragment`]s sequentially before starting the next
+/// window (`N20` bit-exact parity, `#166`).
+pub(crate) fn lift_methods_parallel_windowed<'f>(
+    lf: &mut Lifter<'f>,
+    class_schedule: &[(ClassId, &'f Class, u32)],
+    total_methods: usize,
+    options: &LiftOptions,
+    max_window_methods: usize,
+    target_window_insns: usize,
 ) -> Result<(), LiftError> {
     if total_methods == 0 {
         if options.capture_bytecode_spans {
@@ -798,255 +1049,262 @@ pub(crate) fn lift_methods_parallel<'f>(
         }
     }
 
-    let base_sym_len = lf.module.sym.len();
-    let base_const_len = lf.module.consts.len();
-    let base_class_len = lf.module.classes.len();
+    let (windows, _total_insns) =
+        partition_parallel_windows(jobs.len(), max_window_methods, target_window_insns, |idx| {
+            jobs[idx].2.body.as_ref().map_or(0, |b| b.insn_count())
+        });
+    let multi_window = windows.len() > 1;
+    let mut par_spans: Vec<(InstId, erek_ir::BytecodeSpan)> = Vec::new();
 
-    let results: Vec<Option<Result<MethodFragment, LiftError>>> = {
-        let lit_valid_cache: Vec<AtomicU8> = (0..lf.file.literal_arrays.len())
-            .map(|_| AtomicU8::new(0))
-            .collect();
-        let shared = SharedLiftState {
-            file: lf.file,
-            dialect: lf.module.dialect,
-            base_sym: &lf.module.sym,
-            base_consts: &lf.module.consts,
-            base_classes: &lf.module.classes,
-            base_module_records: &lf.module.module_records,
-            base_class_to_id: &lf.class_to_id,
-            method_names: &lf.method_names,
-            field_ids: &lf.field_ids,
-            base_sid_to_sym: &lf.sid_to_sym,
-            base_lit_cache: &lf.lit_cache,
-            base_imports: &lf.module.imports,
-            base_exports: &lf.module.exports,
-            base_module_requests: &lf.module.module_requests,
-            class_module_slots: &lf.class_module_slots,
-            standalone_module_slots: &lf.standalone_module_slots,
-            scope_name_fields: &lf.scope_name_fields,
-            record_fidelity: lf.record_fidelity,
-            lit_valid_cache,
-            min_err_idx: AtomicUsize::new(usize::MAX),
-        };
-
-        jobs.into_par_iter()
-            .map(|(job_idx, class_id, method, func_id)| {
-                if job_idx > shared.min_err_idx.load(Ordering::Relaxed) {
-                    return None;
-                }
-                let insn_hint = method.body.as_ref().map_or(0, |b| b.insn_count());
-                let mut ctx = MethodLiftCtx::new(&shared, insn_hint);
-                let res = lift_method_with(
-                    &mut ctx,
-                    class_id,
-                    method,
-                    func_id,
-                    options.forensic,
-                    options.capture_bytecode_spans,
-                );
-                match finalize_worker_fragment(ctx, res) {
-                    Ok(frag) => Some(Ok(frag)),
-                    Err(err) => {
-                        shared.min_err_idx.fetch_min(job_idx, Ordering::Relaxed);
-                        Some(Err(err))
-                    }
-                }
-            })
-            .collect()
-    };
-
-    // Pass 2c — check for the lowest-index error first, reserve output arenas
-    // once (keeping peak RSS low during Pass 2b), then replay `events` in
-    // deterministic method order (`0..total_methods`) and remap each fragment.
-    let mut sum_blocks = 0usize;
-    let mut sum_insts = 0usize;
-    let mut sum_values = 0usize;
-    let mut has_err = false;
-    for item in &results {
-        match item {
-            Some(Ok(frag)) => {
-                sum_blocks += frag.arenas.blocks.len();
-                sum_insts += frag.arenas.insts.len();
-                sum_values += frag.arenas.values.len();
-            }
-            Some(Err(_)) => {
-                has_err = true;
-                break;
-            }
-            None => break,
-        }
-    }
-    if has_err {
-        for item in results.into_iter().flatten() {
-            let _ = item?;
-        }
-        unreachable!("has_err implies at least one Err in results");
-    }
-    if options.retain_tail_capacity {
-        lf.module
-            .blocks
-            .reserve(sum_blocks.saturating_add((sum_blocks >> 4).max(64)));
-        lf.module
-            .insts
-            .reserve(sum_insts.saturating_add((sum_insts >> 4).max(64)));
-        lf.module
-            .values
-            .reserve(sum_values.saturating_add((sum_values >> 4).max(64)));
-    } else {
-        lf.module.blocks.reserve_exact(sum_blocks);
-        lf.module.insts.reserve_exact(sum_insts);
-        lf.module.values.reserve_exact(sum_values);
-    }
-
-    let mut par_spans: Vec<(InstId, erek_ir::BytecodeSpan)> = if options.capture_bytecode_spans {
-        Vec::with_capacity(sum_insts)
-    } else {
-        Vec::new()
-    };
-
+    let lit_valid_cache: Vec<AtomicU8> = (0..lf.file.literal_arrays.len())
+        .map(|_| AtomicU8::new(0))
+        .collect();
     let mut sym_map: Vec<Sym> = Vec::new();
     let mut const_map: Vec<ConstId> = Vec::new();
     let mut class_map: Vec<ClassId> = Vec::new();
 
-    for (func_idx, item) in results.into_iter().enumerate() {
-        let Some(res) = item else {
-            unreachable!("no job before min_err_idx can be skipped");
-        };
-        let mut frag = res?;
-        if frag.local_const_overflow {
-            return Err(LiftError::ConstPoolOverflow(
-                erek_ir::consts::ConstPoolOverflow,
-            ));
-        }
+    for &(win_start, win_end) in &windows {
+        let base_sym_len = lf.module.sym.len();
+        let base_const_len = lf.module.consts.len();
+        let base_class_len = lf.module.classes.len();
 
-        sym_map.clear();
-        const_map.clear();
-        class_map.clear();
+        let mut results: Vec<Option<Result<MethodFragment, LiftError>>> = {
+            let shared = SharedLiftState {
+                file: lf.file,
+                dialect: lf.module.dialect,
+                base_sym: &lf.module.sym,
+                base_consts: &lf.module.consts,
+                base_classes: &lf.module.classes,
+                base_module_records: &lf.module.module_records,
+                base_class_to_id: &lf.class_to_id,
+                method_names: &lf.method_names,
+                field_ids: &lf.field_ids,
+                base_sid_to_sym: &lf.sid_to_sym,
+                base_lit_cache: &lf.lit_cache,
+                base_imports: &lf.module.imports,
+                base_exports: &lf.module.exports,
+                base_module_requests: &lf.module.module_requests,
+                class_module_slots: &lf.class_module_slots,
+                standalone_module_slots: &lf.standalone_module_slots,
+                scope_name_fields: &lf.scope_name_fields,
+                record_fidelity: lf.record_fidelity,
+                lit_valid_cache: &lit_valid_cache,
+                min_err_idx: AtomicUsize::new(usize::MAX),
+            };
 
-        for ev in frag.events {
-            match ev {
-                MethodEvent::SymFile(sid) => {
-                    let sym = lf
-                        .sym_of_file_sid(sid)
-                        .ok_or(LiftError::UnresolvedEntity(sid.index() as u32))?;
-                    sym_map.push(sym);
-                }
-                MethodEvent::SymStr(s) => {
-                    sym_map.push(lf.sym(s));
-                }
-                MethodEvent::ForeignClass(sid) => {
-                    let cid = lf
-                        .class_of_descriptor(sid)
-                        .ok_or(LiftError::UnresolvedEntity(sid.index() as u32))?;
-                    class_map.push(cid);
-                }
-                MethodEvent::ConstIntern(mut c) => {
-                    let mut const_remapper = MergeRemapper {
-                        base_sym_len,
-                        sym_map: &sym_map,
-                        base_const_len,
-                        const_map: &const_map,
-                        base_class_len,
-                        class_map: &class_map,
-                        block_offset: 0,
-                        inst_offset: 0,
-                        value_offset: 0,
-                    };
-                    c.remap_ids(&mut const_remapper);
-                    const_map.push(lf.module.consts.try_intern(c)?);
-                }
-                MethodEvent::LitArray { idx } => {
-                    let cid = resolve::const_for_literal_array(lf, idx)?;
-                    const_map.push(cid);
-                }
-                MethodEvent::TryLitArrayOrNull { idx } => {
-                    let cid = match resolve::const_for_literal_array(lf, idx) {
-                        Ok(cid) => cid,
-                        Err(e @ LiftError::ConstPoolOverflow(_)) => return Err(e),
-                        Err(_) => lf.module.consts.try_intern(Const::Null)?,
-                    };
-                    const_map.push(cid);
-                }
-            }
-        }
-
-        let block_offset = lf.module.blocks.len() as u32;
-        let inst_offset = lf.module.insts.len() as u32;
-        let value_offset = lf.module.values.len() as u32;
-
-        let mut remapper = MergeRemapper {
-            base_sym_len,
-            sym_map: &sym_map,
-            base_const_len,
-            const_map: &const_map,
-            base_class_len,
-            class_map: &class_map,
-            block_offset,
-            inst_offset,
-            value_offset,
+            jobs[win_start..win_end]
+                .par_iter()
+                .map(|&(job_idx, class_id, method, func_id)| {
+                    if job_idx > shared.min_err_idx.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let insn_hint = method.body.as_ref().map_or(0, |b| b.insn_count());
+                    let mut ctx = MethodLiftCtx::new(&shared, insn_hint);
+                    let res = lift_method_with(
+                        &mut ctx,
+                        class_id,
+                        method,
+                        func_id,
+                        options.forensic,
+                        options.capture_bytecode_spans,
+                    );
+                    match finalize_worker_fragment(ctx, res) {
+                        Ok(frag) => Some(Ok(frag)),
+                        Err(err) => {
+                            shared.min_err_idx.fetch_min(job_idx, Ordering::Relaxed);
+                            Some(Err(err))
+                        }
+                    }
+                })
+                .collect()
         };
 
-        for (local_iid, local_sym) in frag.legacy_modvar_patches {
-            let global_raw = remapper.remap_sym(local_sym).raw();
-            if let Some(inst) = frag.arenas.insts.get_mut(local_iid.index()) {
-                match &mut inst.op {
-                    erek_ir::Op::LoadModuleVar { index, .. }
-                    | erek_ir::Op::StoreModuleVar { index, .. }
-                    | erek_ir::Op::GetModuleNamespace { index } => *index = global_raw,
-                    _ => {}
+        // Pass 2c (per-window) — propagate the lowest-index error before touching
+        // later windows, reserve output capacity without disabling exponential
+        // Vec growth across windows, then replay events and drop `results`.
+        let mut win_sum_blocks = 0usize;
+        let mut win_sum_insts = 0usize;
+        let mut win_sum_values = 0usize;
+        let mut has_err = false;
+        for item in &results {
+            match item {
+                Some(Ok(frag)) => {
+                    win_sum_blocks = win_sum_blocks.saturating_add(frag.arenas.blocks.len());
+                    win_sum_insts = win_sum_insts.saturating_add(frag.arenas.insts.len());
+                    win_sum_values = win_sum_values.saturating_add(frag.arenas.values.len());
+                }
+                Some(Err(_)) | None => {
+                    has_err = true;
+                    break;
                 }
             }
         }
-
-        frag.fd.remap_ids(&mut remapper);
-        for blk in &mut frag.arenas.blocks {
-            blk.remap_ids(&mut remapper);
-        }
-        for inst in &mut frag.arenas.insts {
-            inst.remap_ids(&mut remapper);
-        }
-        for val in &mut frag.arenas.values {
-            val.remap_ids(&mut remapper);
-        }
-
-        if lf.record_fidelity && !frag.raw_occurrences.is_empty() {
-            lf.raw_occurrences.reserve(frag.raw_occurrences.len());
-            for occ in frag.raw_occurrences {
-                lf.raw_occurrences.push(RawLitOccurrence {
-                    func: occ.func,
-                    inst: remapper.remap_inst(occ.inst),
-                    op_kind: occ.op_kind,
-                    orig_idx: occ.orig_idx,
-                });
+        if has_err {
+            for res in std::mem::take(&mut results).into_iter().flatten() {
+                let _ = res?;
             }
         }
 
-        if let Some(diag) = frag.diagnostic {
-            lf.diagnostics.push(diag);
-        }
+        reserve_window_arenas(
+            &mut lf.module,
+            &mut par_spans,
+            win_sum_blocks,
+            win_sum_insts,
+            win_sum_values,
+            multi_window,
+            options.retain_tail_capacity,
+            options.capture_bytecode_spans,
+        )?;
 
-        if options.capture_bytecode_spans {
-            for (local_iid, span) in frag.inst_spans {
-                let global_iid = remapper.remap_inst(local_iid);
-                par_spans.push((global_iid, span));
+        for (rel_idx, item) in results.into_iter().enumerate() {
+            let func_idx = win_start + rel_idx;
+            let Some(res) = item else {
+                continue;
+            };
+            let mut frag = res?;
+            if frag.local_const_overflow {
+                return Err(LiftError::ConstPoolOverflow(
+                    erek_ir::consts::ConstPoolOverflow,
+                ));
             }
-        }
 
-        if let Some(sid) = frag.debug_source_code_sid
-            && let Some(dbg) = &mut frag.fd.debug
-        {
-            dbg.source_code = lf.backend_resolve_source_code(sid);
-        }
+            for (sid, sym) in frag.sid_memo_updates {
+                if let Some(slot) = lf.sid_to_sym.get_mut(sid.index()) {
+                    *slot = sym.raw();
+                }
+            }
 
-        lf.module.blocks.append(&mut frag.arenas.blocks);
-        lf.module.insts.append(&mut frag.arenas.insts);
-        lf.module.values.append(&mut frag.arenas.values);
-        lf.module.functions[func_idx] = frag.fd;
+            sym_map.clear();
+            const_map.clear();
+            class_map.clear();
+
+            for ev in frag.events {
+                match ev {
+                    MethodEvent::SymFile(sid) => {
+                        let sym = lf
+                            .sym_of_file_sid(sid)
+                            .ok_or(LiftError::UnresolvedEntity(sid.index() as u32))?;
+                        sym_map.push(sym);
+                    }
+                    MethodEvent::SymStr(s) => {
+                        sym_map.push(lf.sym(s));
+                    }
+                    MethodEvent::ForeignClass(sid) => {
+                        let cid = lf
+                            .class_of_descriptor(sid)
+                            .ok_or(LiftError::UnresolvedEntity(sid.index() as u32))?;
+                        class_map.push(cid);
+                    }
+                    MethodEvent::ConstIntern(mut c) => {
+                        let mut const_remapper = MergeRemapper {
+                            base_sym_len,
+                            sym_map: &sym_map,
+                            base_const_len,
+                            const_map: &const_map,
+                            base_class_len,
+                            class_map: &class_map,
+                            block_offset: 0,
+                            inst_offset: 0,
+                            value_offset: 0,
+                        };
+                        c.remap_ids(&mut const_remapper);
+                        const_map.push(lf.module.consts.try_intern(c)?);
+                    }
+                    MethodEvent::LitArray { idx } => {
+                        let cid = resolve::const_for_literal_array(lf, idx)?;
+                        const_map.push(cid);
+                    }
+                    MethodEvent::TryLitArrayOrNull { idx } => {
+                        let cid = match resolve::const_for_literal_array(lf, idx) {
+                            Ok(cid) => cid,
+                            Err(e @ LiftError::ConstPoolOverflow(_)) => return Err(e),
+                            Err(_) => lf.module.consts.try_intern(Const::Null)?,
+                        };
+                        const_map.push(cid);
+                    }
+                }
+            }
+
+            let block_offset = lf.module.blocks.len() as u32;
+            let inst_offset = lf.module.insts.len() as u32;
+            let value_offset = lf.module.values.len() as u32;
+
+            let mut remapper = MergeRemapper {
+                base_sym_len,
+                sym_map: &sym_map,
+                base_const_len,
+                const_map: &const_map,
+                base_class_len,
+                class_map: &class_map,
+                block_offset,
+                inst_offset,
+                value_offset,
+            };
+
+            for (local_iid, local_sym) in frag.legacy_modvar_patches {
+                let global_raw = remapper.remap_sym(local_sym).raw();
+                if let Some(inst) = frag.arenas.insts.get_mut(local_iid.index()) {
+                    match &mut inst.op {
+                        erek_ir::Op::LoadModuleVar { index, .. }
+                        | erek_ir::Op::StoreModuleVar { index, .. }
+                        | erek_ir::Op::GetModuleNamespace { index } => *index = global_raw,
+                        _ => {}
+                    }
+                }
+            }
+
+            frag.fd.remap_ids(&mut remapper);
+            for blk in &mut frag.arenas.blocks {
+                blk.remap_ids(&mut remapper);
+            }
+            for inst in &mut frag.arenas.insts {
+                inst.remap_ids(&mut remapper);
+            }
+            for val in &mut frag.arenas.values {
+                val.remap_ids(&mut remapper);
+            }
+
+            if lf.record_fidelity && !frag.raw_occurrences.is_empty() {
+                lf.raw_occurrences.reserve(frag.raw_occurrences.len());
+                for occ in frag.raw_occurrences {
+                    lf.raw_occurrences.push(RawLitOccurrence {
+                        func: occ.func,
+                        inst: remapper.remap_inst(occ.inst),
+                        op_kind: occ.op_kind,
+                        orig_idx: occ.orig_idx,
+                    });
+                }
+            }
+
+            if let Some(diag) = frag.diagnostic {
+                lf.diagnostics.push(diag);
+            }
+
+            if options.capture_bytecode_spans {
+                for (local_iid, span) in frag.inst_spans {
+                    let global_iid = remapper.remap_inst(local_iid);
+                    par_spans.push((global_iid, span));
+                }
+            }
+
+            if let Some(sid) = frag.debug_source_code_sid
+                && let Some(dbg) = &mut frag.fd.debug
+            {
+                dbg.source_code = lf.backend_resolve_source_code(sid);
+            }
+
+            lf.module.blocks.append(&mut frag.arenas.blocks);
+            lf.module.insts.append(&mut frag.arenas.insts);
+            lf.module.values.append(&mut frag.arenas.values);
+            lf.module.functions[func_idx] = frag.fd;
+        }
     }
+
+    finish_windowed_arena_capacity(&mut lf.module, multi_window, options.retain_tail_capacity)?;
 
     if options.capture_bytecode_spans {
         lf.bytecode_spans = Some(crate::lift::build_bytecode_provenance(
-            sum_insts,
+            lf.module.insts.len(),
             par_spans,
             &lf.module,
             options.retain_tail_capacity,

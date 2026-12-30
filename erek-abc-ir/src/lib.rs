@@ -17,9 +17,10 @@
 //!      slots and maps file-global [`erek_abc::FieldIdx`] handles to class-local
 //!      `(`[`erek_ir::ClassId`]`, `[`erek_ir::FieldId`]`)` pairs alongside
 //!      [`erek_ir::ClassData`] headers, ES module records, and `StringId → Sym`
-//!      memos before lifting method bodies across Rayon workers and replaying
-//!      encounter-ordered global table mutations sequentially via
-//!      [`erek_ir::IdRemapper`].
+//!      memos before lifting method bodies in bounded contiguous windows across
+//!      Rayon workers, replaying encounter-ordered global table mutations
+//!      sequentially via [`erek_ir::IdRemapper`], and dropping each window's
+//!      fragments immediately (`#84`, `#166`).
 //!   2. **CFG, exact try boundaries & Braun SSA ([`erek_ir::ssa_build`])**:
 //!      splits instruction streams at jump/fallthrough leaders, exact
 //!      `[try_start, try_end)` boundaries, catch-handler entries, and

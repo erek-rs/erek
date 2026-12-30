@@ -928,3 +928,89 @@ fn sparse_solver_runs_deep_5000_block_loop_chain_on_256_kib_stack() {
         .join()
         .expect("256 KiB sparse IFDS thread must not overflow stack");
 }
+
+#[test]
+fn sparse_fact_class_u64_interning_and_ifds_result_debug_are_deterministic() {
+    struct ArbitraryU64ClassProblem {
+        entry_fn: FuncId,
+        seed_iid: InstId,
+    }
+
+    impl IfdsProblem for ArbitraryU64ClassProblem {
+        type Fact = (String, u64);
+
+        fn zero(&self) -> Self::Fact {
+            (String::new(), 0)
+        }
+
+        fn initial_seeds(&self) -> Vec<(FuncId, Self::Fact)> {
+            vec![(self.entry_fn, self.zero())]
+        }
+
+        fn sparse_enabled(&self) -> bool {
+            true
+        }
+
+        fn sparse_fact_class(
+            &self,
+            _module: &Module,
+            _func: FuncId,
+            _fact_id: FactId,
+            fact: &Self::Fact,
+        ) -> Option<u64> {
+            (!fact.0.is_empty()).then_some(fact.1)
+        }
+
+        fn is_sparse_relevant(
+            &self,
+            _module: &Module,
+            _func: FuncId,
+            inst: InstId,
+            _fact_id: FactId,
+            fact: &Self::Fact,
+        ) -> bool {
+            fact.0.is_empty() && inst == self.seed_iid
+        }
+
+        fn normal_flow(
+            &self,
+            _module: &Module,
+            curr: InstId,
+            _succ: InstId,
+            source: &Self::Fact,
+            out: &mut Vec<Self::Fact>,
+        ) {
+            out.push(source.clone());
+            if source.0.is_empty() && curr == self.seed_iid {
+                out.push(("wire_a".to_owned(), 0xdead_beef_cafe_babe));
+                out.push(("wire_b".to_owned(), u64::MAX));
+                out.push(("wire_c".to_owned(), 0xdead_beef_cafe_babe));
+            }
+        }
+    }
+
+    let mut m = mk_module();
+    let (main, _) = add_static_fn(&mut m, "u64_cls_debug_det", 0);
+    let b0 = entry_of(&m, main);
+    let v0 = alloc_object(&mut m, b0);
+    let seed_iid = inst_of(&m, v0);
+    let _ = load_number(&mut m, b0, 1.0);
+    let _ = load_number(&mut m, b0, 2.0);
+    let ret_iid = emit_void(&mut m, b0, Op::Return { value: Some(v0) });
+
+    let cg = CallGraph::build(&m);
+    let prob = ArbitraryU64ClassProblem {
+        entry_fn: main,
+        seed_iid,
+    };
+
+    let res_first = IfdsSolver::new(&m, &prob, &cg, IfdsConfig::default()).solve();
+    let debug_first = format!("{res_first:?}");
+    for _ in 0..8 {
+        let res_next = IfdsSolver::new(&m, &prob, &cg, IfdsConfig::default()).solve();
+        assert_eq!(format!("{res_next:?}"), debug_first);
+        assert!(res_next.is_reached(ret_iid, &("wire_a".to_owned(), 0xdead_beef_cafe_babe)));
+        assert!(res_next.is_reached(ret_iid, &("wire_b".to_owned(), u64::MAX)));
+        assert!(res_next.is_reached(ret_iid, &("wire_c".to_owned(), 0xdead_beef_cafe_babe)));
+    }
+}

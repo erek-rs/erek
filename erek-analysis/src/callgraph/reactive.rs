@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use erek_ir::collections::{DetHashMap, DetHashSet, Worklist};
+use erek_ir::collections::{DetHashMap, DetHashSet, DetKey, Worklist};
 use erek_ir::op::ClassMemberValue;
 use erek_ir::query::{ConstPropKey, resolve_const_prop_key};
 use erek_ir::{
@@ -723,7 +723,7 @@ struct ReaderTable<K> {
     map: DetHashMap<K, Vec<u32>>,
 }
 
-impl<K> ReaderTable<K> {
+impl<K: DetKey> ReaderTable<K> {
     #[inline]
     fn new() -> Self {
         Self {
@@ -732,7 +732,7 @@ impl<K> ReaderTable<K> {
     }
 }
 
-impl<K: Eq + std::hash::Hash> ReaderTable<K> {
+impl<K: DetKey + Eq + std::hash::Hash> ReaderTable<K> {
     #[inline]
     fn push(&mut self, key: K, node: u32) {
         let list = self.map.entry(key).or_default();

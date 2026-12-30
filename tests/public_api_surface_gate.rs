@@ -79,6 +79,7 @@ const CRATE_SPECS: &[CrateSurfaceSpec] = &[
             "consts",
             "dom",
             "effects",
+            "exec",
             "frame",
             "function",
             "graph",
@@ -97,7 +98,7 @@ const CRATE_SPECS: &[CrateSurfaceSpec] = &[
             "usedef",
             "verify",
         ],
-        exact_root_exports: 102,
+        exact_root_exports: 103,
     },
     CrateSurfaceSpec {
         name: "erek-abc-ir",
@@ -125,7 +126,7 @@ const CRATE_SPECS: &[CrateSurfaceSpec] = &[
             "peephole",
             "sccp",
         ],
-        exact_root_exports: 3,
+        exact_root_exports: 5,
     },
     CrateSurfaceSpec {
         name: "erek-analysis",
@@ -216,7 +217,7 @@ const CRATE_SPECS: &[CrateSurfaceSpec] = &[
         approved_pub_mods: &[
             "error", "input", "lift", "observer", "pipeline", "preset", "session",
         ],
-        exact_root_exports: 41,
+        exact_root_exports: 42,
     },
     CrateSurfaceSpec {
         name: "erek-cli",

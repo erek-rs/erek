@@ -683,6 +683,8 @@ pub struct ModuleSlotRef {
     pub slot: u32,
 }
 
+impl erek_ir::collections::DetKey for ModuleSlotRef {}
+
 /// Resolution of one external `LoadModuleVar` index in an importing record.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExternalSlotTarget {

@@ -26,7 +26,7 @@
 //! natural-loop back-edge discovery, and exception-augmented walks) run over
 //! explicit heap workstacks with `O(1)` call-stack usage and zero recursion.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crate::function::EdgeKind;
 use crate::id::{BlockId, FuncId};
@@ -864,7 +864,7 @@ impl IndexedDom {
 #[derive(Clone, Debug)]
 pub struct DomTree {
     blocks: Vec<BlockId>,
-    block_to_idx: HashMap<BlockId, usize>,
+    block_to_idx: crate::collections::DetHashMap<BlockId, usize>,
     rpo_blocks: Vec<BlockId>,
     child_offsets: Vec<u32>,
     child_targets: Vec<BlockId>,
@@ -906,7 +906,7 @@ impl DomTree {
             return None;
         }
         let n = func.blocks.len();
-        let mut block_to_idx = HashMap::with_capacity(n);
+        let mut block_to_idx = crate::collections::det_hash_map_with_capacity(n);
         for (i, &bb) in func.blocks.iter().enumerate() {
             block_to_idx.entry(bb).or_insert(i);
         }
@@ -1155,7 +1155,7 @@ impl SplitValueDom {
     pub(crate) fn compute(
         module: &Module,
         func_blocks: &[BlockId],
-        block_to_idx: &HashMap<BlockId, usize>,
+        block_to_idx: &crate::collections::DetHashMap<BlockId, usize>,
         exc_map: &ExceptionHandlerMap,
     ) -> Self {
         Self::compute_with_index(

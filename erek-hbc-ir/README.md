@@ -17,10 +17,10 @@ Pure Safe Rust (`#![forbid(unsafe_code)]`), zero-recursion bidirectional Meta He
 
 | Module | Responsibility |
 | :--- | :--- |
-| [`src/lift/mod.rs`](src/lift/mod.rs) | Public lifting entrypoints (`lift_hbc`, `lift_hbc_with_options`, `lift_hbc_report`, `LiftOptions`, `LiftOutput`, `LiftDiagnostic`, `LiftDiagnosticKind`, `DEFAULT_MAX_SLD_ELEMENTS`) and Pass 1–3 orchestration |
+| [`src/lift/mod.rs`](src/lift/mod.rs) | Public lifting entrypoints (`lift_hbc`, `lift_hbc_with_options`, `lift_hbc_report`, `LiftOptions`, `LiftOutput`, `LiftDiagnostic`, `LiftDiagnosticKind`, `DEFAULT_MAX_SLD_ELEMENTS`) and windowed Pass 1–3 orchestration (`4,096` fns / `262,144` insns per parallel window) |
 | [`src/lift/error.rs`](src/lift/error.rs) | Typed `LiftError` taxonomy (`ADR-07` — zero `Unsupported*` variants) |
 | [`src/lift/prescan.rs`](src/lift/prescan.rs) | `ModuleRecord` (`Cjs` / `Metro`) setup, deterministic `SLD` & V1 `ShapeTable` budget enforcement, coroutine (`Generator` vs `Async`) classification, and helper reservation |
-| [`src/lift/backend.rs`](src/lift/backend.rs) | `ADR-09` string/`BigInt` pool pre-interning, `SeqBackend`, and Rayon `ParBackend` with `N20` deterministic `FuncEvent` replay |
+| [`src/lift/backend.rs`](src/lift/backend.rs) | `ADR-09` string/`BigInt` pool pre-interning, `SeqBackend`, and Rayon `ParBackend` with bounded-window `N20` deterministic `FuncEvent` replay and immediate fragment drop |
 | [`src/lift/cfg.rs`](src/lift/cfg.rs) | `erek_ir::ssa_build` `CfgInsn` adapter, version-aware outgoing frame-tail validation (`CallerExtraRegistersAtEnd = 6` on `v84`–`v96`, `7` on `v98`–`v99`), `NoReturn` builtin handling, reified V1 generator scope detection, and `try`-protected post-throw block splitting (`R2-D1`) |
 | [`src/lift/debug.rs`](src/lift/debug.rs) | `HbcDebugInfo` (`v84`–`v90` `lexicalData`, `v94`–`v96` `scopeDescData`, and `v98`–`v99` source locations) |
 | [`src/lift/diamond/`](src/lift/diamond/mod.rs) | Iterative post-SSA micro-diamond expansion (`IteratorNext`, `IteratorClose`, `CreateThis`, `SelectObject`, `CoerceThisNS`, `getMethod`, V1 `TypeOfIs`) |
@@ -43,7 +43,7 @@ Pure Safe Rust (`#![forbid(unsafe_code)]`), zero-recursion bidirectional Meta He
 
 ## Key Invariants
 
-1. **Zero Recursion & `N20` Bit-Exact Determinism**: Every CFG partitioner, micro-diamond expander, literal/shape walker, dominance-tree register allocator, parallel-copy resolver, and Rayon fragment merger runs on explicit heap workstacks (`256 KiB`-stack verified) with deterministic dense-ID / `BTreeMap` ordering.
+1. **Zero Recursion, Bounded Windowed Memory & `N20` Bit-Exact Determinism**: Every CFG partitioner, micro-diamond expander, literal/shape walker, dominance-tree register allocator, parallel-copy resolver, and windowed Rayon fragment merger runs on explicit heap workstacks (`256 KiB`-stack verified) with deterministic dense-ID / `BTreeMap` ordering and bounded per-window fragment memory.
 2. **Zero Exception-Edge Copies (`N21`)**: `try`-protected register writes split cleanly during lifting (`R2-D1`), and `lower` isolates catch-handler `Op::Phi` webs via write-through CSSA stores (`HandlerStorePlan`) without emitting exception-edge trampolines.
 3. **Exhaustive Opcode & IR Coverage (`ADR-07`, `ADR-26`)**: `lift` handles all `202` `HbcOp` and `66` `HbcBuiltin` variants across `v84`–`v99`; `lower` matches all `125` `erek_ir::Op` variants without wildcard arms, returning typed `LowerError::UnsupportedInstruction` only for non-ECMAScript static ops or `AsyncGenerator` constructs unsupported by upstream Hermes V1.
 

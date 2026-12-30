@@ -18,6 +18,7 @@ mod opt_inline_skip_reasons;
 mod opt_merge_empty_phi;
 mod opt_sccp_exception_soundness;
 mod opt_sccp_folds;
+mod opt_scratch_determinism;
 mod opt_static_arkts_folding;
 mod opt_switch_and_abi;
 mod opt_try_handler_survives;

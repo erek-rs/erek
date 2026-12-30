@@ -66,7 +66,8 @@ run_doctests() {
     cargo test --doc \
         -p erek-abc \
         -p erek-hbc \
-        -p erek-pkg
+        -p erek-pkg \
+        -p erek-ir
 }
 
 run_crate() {
