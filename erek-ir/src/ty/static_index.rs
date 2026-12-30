@@ -2240,6 +2240,8 @@ enum MemoNode {
     InlineUnion(usize, usize),
 }
 
+impl crate::collections::DetKey for MemoNode {}
+
 impl MemoNode {
     #[inline]
     fn from_canonical_sub_node(node: SubNode<'_>) -> Option<Self> {
@@ -2298,6 +2300,8 @@ enum RightUnionId {
     Class(ClassId),
     Inline(usize, usize),
 }
+
+impl crate::collections::DetKey for RightUnionId {}
 
 enum RightConeScanTask<'a> {
     Slice {

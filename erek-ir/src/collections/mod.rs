@@ -10,8 +10,8 @@ pub mod worklist;
 
 pub use bitset::{BitSet, BitSetOnesIter};
 pub use hash::{
-    DetBuildHasher, DetHashMap, DetHashSet, DetIntHasher, det_hash, det_hash_map_with_capacity,
-    det_hash_set_with_capacity,
+    DetBuildHasher, DetHashMap, DetHashSet, DetIntHasher, DetKey, det_hash,
+    det_hash_map_with_capacity, det_hash_set_with_capacity,
 };
 pub use hybrid_bitset::{DeltaScratch, HybridBitSet, HybridBitSetIter, WordAcc};
 pub use worklist::{DenseId, Worklist};

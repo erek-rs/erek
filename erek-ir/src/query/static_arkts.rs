@@ -2,8 +2,6 @@
 //! compiler-synthesized type-erasure bridge verification
 //! ([`verify_static_erasure_bridge`]) for [`crate::Dialect::StaticArkTS`] (`#146`).
 
-use std::collections::HashMap;
-
 use crate::cfg::{ExceptionHandlerMap, SplitValueDom};
 use crate::collections::{DetHashMap, DetHashSet, det_hash_map_with_capacity};
 use crate::consts::ConstView;
@@ -411,7 +409,7 @@ impl DominatedStaticCasts {
         };
 
         let n = func.blocks.len();
-        let mut block_to_idx: HashMap<BlockId, usize> = HashMap::with_capacity(n);
+        let mut block_to_idx: DetHashMap<BlockId, usize> = det_hash_map_with_capacity(n);
         let mut mov_keys: Vec<ValueId> = Vec::new();
         let mut mov_parents: DetHashMap<ValueId, ValueId> = DetHashMap::default();
         let mut carrier_keys: Vec<ValueId> = Vec::new();

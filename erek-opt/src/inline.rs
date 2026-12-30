@@ -62,8 +62,11 @@
 //!   replacements + [`erek_ir::DebugData`] pruning apply in one linear pass per
 //!   modified caller.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
+use erek_ir::collections::{
+    DetHashMap, DetHashSet, det_hash_map_with_capacity, det_hash_set_with_capacity,
+};
 use erek_ir::consts::ConstMethodIndex;
 use erek_ir::{
     BlockId, CallKind, Const, ConstId, ConstView, Dialect, Edge, EdgeKind, FrameSlots, FuncId,
@@ -228,8 +231,8 @@ struct CalleeSummary {
 struct InlineCtx {
     undef_cid: Option<ConstId>,
     const_method_index: Option<ConstMethodIndex>,
-    env_reads_cache: HashMap<FuncId, bool>,
-    callee_cache: HashMap<FuncId, CalleeSummary>,
+    env_reads_cache: DetHashMap<FuncId, bool>,
+    callee_cache: DetHashMap<FuncId, CalleeSummary>,
 }
 
 impl InlineCtx {
@@ -246,8 +249,8 @@ pub fn inline_module(module: &mut Module, policy: &InlinePolicy) -> InlineReport
     let mut ctx = InlineCtx {
         undef_cid: None,
         const_method_index: None,
-        env_reads_cache: HashMap::new(),
-        callee_cache: HashMap::new(),
+        env_reads_cache: DetHashMap::default(),
+        callee_cache: DetHashMap::default(),
     };
     for fi in 0..module.functions.len() {
         inline_func(
@@ -394,7 +397,7 @@ fn inline_func(
     }
 
     let mut budget = policy.max_inlined_insts_per_caller;
-    let mut call_result_subst: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut call_result_subst: DetHashMap<ValueId, ValueId> = DetHashMap::default();
     let mut inlined_any = false;
 
     for iid in sites {
@@ -574,7 +577,7 @@ fn collect_method_refs_from_const(
     module: &Module,
     root_cid: ConstId,
     ctx: &mut InlineCtx,
-    local_seen_consts: &mut HashSet<ConstId>,
+    local_seen_consts: &mut DetHashSet<ConstId>,
     out_funcs: &mut Vec<FuncId>,
 ) {
     let Some(root_konst) = module.consts.get(root_cid) else {
@@ -607,7 +610,7 @@ fn collect_nested_funcs_from_op(
     module: &Module,
     op: &Op,
     ctx: &mut InlineCtx,
-    local_seen_consts: &mut HashSet<ConstId>,
+    local_seen_consts: &mut DetHashSet<ConstId>,
     out_funcs: &mut Vec<FuncId>,
 ) -> bool {
     op.for_each_func_id(|fid| out_funcs.push(fid));
@@ -730,7 +733,7 @@ fn summarize_callee(module: &Module, ctx: &mut InlineCtx, callee: FuncId) -> Opt
     }
 
     let blocks = func.blocks.clone();
-    let block_set: HashSet<BlockId> = blocks.iter().copied().collect();
+    let block_set: DetHashSet<BlockId> = blocks.iter().copied().collect();
     let params_len = func.params.len();
 
     let mut inst_count = 0usize;
@@ -746,7 +749,7 @@ fn summarize_callee(module: &Module, ctx: &mut InlineCtx, callee: FuncId) -> Opt
     }
 
     let mut nested_roots: Vec<FuncId> = Vec::new();
-    let mut visited_consts: HashSet<ConstId> = HashSet::new();
+    let mut visited_consts: DetHashSet<ConstId> = DetHashSet::default();
     let mut unresolved_closure = false;
     let mut has_module_ops = false;
     let mut body_skip: Option<SkipReason> = None;
@@ -972,9 +975,9 @@ fn nested_definitions_read_outer_env(
             }
             continue;
         }
-        let mut visited_set: HashSet<FuncId> = HashSet::new();
+        let mut visited_set: DetHashSet<FuncId> = DetHashSet::default();
         let mut visited_order: Vec<FuncId> = Vec::new();
-        let mut visited_consts: HashSet<ConstId> = HashSet::new();
+        let mut visited_consts: DetHashSet<ConstId> = DetHashSet::default();
         let mut stack: Vec<FuncId> = vec![root];
         let mut reads = false;
         let mut trigger_fid: Option<FuncId> = None;
@@ -1064,7 +1067,7 @@ fn nested_definitions_read_outer_env(
 struct SiteConstMaterializer {
     undef_cid: ConstId,
     insert_pos: usize,
-    materialized: HashMap<ConstId, ValueId>,
+    materialized: DetHashMap<ConstId, ValueId>,
 }
 
 impl SiteConstMaterializer {
@@ -1072,7 +1075,7 @@ impl SiteConstMaterializer {
         Self {
             undef_cid,
             insert_pos: call_pos,
-            materialized: HashMap::new(),
+            materialized: DetHashMap::default(),
         }
     }
 
@@ -1159,7 +1162,7 @@ fn inline_site(
     this: &Option<ValueId>,
     args: &[ValueId],
     kind: CallKind,
-    call_result_subst: &mut HashMap<ValueId, ValueId>,
+    call_result_subst: &mut DetHashMap<ValueId, ValueId>,
 ) -> Result<(), SkipReason> {
     let nt_binding = new_target_binding(kind).ok_or(SkipReason::CalleeKind)?;
     let initial_call_pos = module
@@ -1176,7 +1179,7 @@ fn inline_site(
         return Err(SkipReason::CallTypeUnknown);
     }
 
-    let mut value_map: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut value_map: DetHashMap<ValueId, ValueId> = DetHashMap::default();
     for (param, role) in callee_params.iter().copied().zip(roles.iter().copied()) {
         let binding = match role {
             SlotRole::Func => callee_val,
@@ -1200,7 +1203,7 @@ fn inline_site(
     // `ValueDef::Const(cid)` operands referenced inside `callee` (`#93` — never
     // share `frame_init_consts` `ValueId`s across functions!).
     let mut callee_const_operands: Vec<(ValueId, ConstId, Ty)> = Vec::new();
-    let mut seen_callee_consts: HashSet<ValueId> = HashSet::new();
+    let mut seen_callee_consts: DetHashSet<ValueId> = DetHashSet::default();
     for &gb in &callee_blocks {
         let Some(block) = module.block(gb) else {
             return Err(SkipReason::CalleeNoBody);
@@ -1238,7 +1241,8 @@ fn inline_site(
     }
 
     // ── Step B: clone blocks (fresh BlockIds, arena append) ──────────
-    let mut block_map: HashMap<BlockId, BlockId> = HashMap::with_capacity(callee_blocks.len());
+    let mut block_map: DetHashMap<BlockId, BlockId> =
+        det_hash_map_with_capacity(callee_blocks.len());
     for &gb in &callee_blocks {
         let fresh = BlockId::new(module.blocks.len() as u32);
         module.blocks.push(erek_ir::Block::default());
@@ -1368,7 +1372,7 @@ fn inline_site(
             .ok_or(SkipReason::CalleeNoBody)?;
         (pos, block.insts[pos + 1..].to_vec())
     };
-    let mut post_results: HashSet<ValueId> = HashSet::new();
+    let mut post_results: DetHashSet<ValueId> = DetHashSet::default();
     for &iid in &post {
         if let Some(res) = module.inst(iid).and_then(|i| i.result) {
             post_results.insert(res);
@@ -1725,7 +1729,7 @@ fn inline_site(
                     entries.push(PhiInput::new(cont_edge, cont_val));
                 }
             }
-            let mut seen_edges = HashSet::with_capacity(entries.len());
+            let mut seen_edges = det_hash_set_with_capacity(entries.len());
             entries.retain(|entry| seen_edges.insert(entry.edge));
         }
     }
@@ -1841,11 +1845,11 @@ mod tests {
         let mut ctx = InlineCtx {
             undef_cid: None,
             const_method_index: None,
-            env_reads_cache: HashMap::new(),
-            callee_cache: HashMap::new(),
+            env_reads_cache: DetHashMap::default(),
+            callee_cache: DetHashMap::default(),
         };
 
-        let mut seen = HashSet::new();
+        let mut seen = DetHashSet::default();
         let mut out = Vec::new();
         collect_method_refs_from_const(&module, ConstId::new(9999), &mut ctx, &mut seen, &mut out);
         collect_method_refs_from_const(&module, c_num, &mut ctx, &mut seen, &mut out);
@@ -1855,7 +1859,7 @@ mod tests {
             "out-of-bounds and scalar consts must not build ConstMethodIndex"
         );
 
-        let mut seen_direct = HashSet::new();
+        let mut seen_direct = DetHashSet::default();
         let mut out_direct = Vec::new();
         collect_method_refs_from_const(&module, mr_a, &mut ctx, &mut seen_direct, &mut out_direct);
         collect_method_refs_from_const(&module, mr_a, &mut ctx, &mut seen_direct, &mut out_direct);
@@ -1876,12 +1880,12 @@ mod tests {
         assert_eq!(index.get(root), &[f_a, f_b]);
 
         // Query cyc0 first, then cyc1: neither may cache an incomplete cycle-cut subset.
-        let mut seen_cyc0 = HashSet::new();
+        let mut seen_cyc0 = DetHashSet::default();
         let mut out_cyc0 = Vec::new();
         collect_method_refs_from_const(&module, cyc0, &mut ctx, &mut seen_cyc0, &mut out_cyc0);
         assert_eq!(out_cyc0, vec![f_b]);
 
-        let mut seen_cyc1 = HashSet::new();
+        let mut seen_cyc1 = DetHashSet::default();
         let mut out_cyc1 = Vec::new();
         collect_method_refs_from_const(&module, cyc1, &mut ctx, &mut seen_cyc1, &mut out_cyc1);
         assert_eq!(out_cyc1, vec![f_b]);
@@ -1905,10 +1909,10 @@ mod tests {
         let mut ctx = InlineCtx {
             undef_cid: None,
             const_method_index: None,
-            env_reads_cache: HashMap::new(),
-            callee_cache: HashMap::new(),
+            env_reads_cache: DetHashMap::default(),
+            callee_cache: DetHashMap::default(),
         };
-        let mut seen1 = HashSet::new();
+        let mut seen1 = DetHashSet::default();
         let mut out1 = Vec::new();
         collect_method_refs_from_const(&module, arr1, &mut ctx, &mut seen1, &mut out1);
         assert_eq!(out1, vec![f1]);
@@ -1934,7 +1938,7 @@ mod tests {
             "index snapshot still reflects pre-append pool_len before next composite query"
         );
 
-        let mut seen2 = HashSet::new();
+        let mut seen2 = DetHashSet::default();
         let mut out2 = Vec::new();
         collect_method_refs_from_const(&module, late_obj, &mut ctx, &mut seen2, &mut out2);
         assert_eq!(out2, vec![f1, f2]);

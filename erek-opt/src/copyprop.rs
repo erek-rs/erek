@@ -17,41 +17,106 @@
 //!   [`erek_ir::Op::for_each_operand_mut`] pass per iteration, and prunes
 //!   [`erek_ir::DebugData`] instruction references once convergence is reached.
 
-use std::collections::{HashMap, HashSet};
-
+use erek_ir::collections::{DetHashMap, DetHashSet};
 use erek_ir::{BlockId, FuncId, InstId, Module, Op, ValueId};
 
-use crate::FuncPass;
 use crate::const_eval::{
-    compatible_subst_ty, prune_func_debug_data, replace_uses_map_in_func, resolve_subst,
+    DebugPruneScratch, compatible_subst_ty, prune_func_debug_data_with_scratch,
+    replace_uses_map_in_func, resolve_subst,
 };
+use crate::{
+    FuncPass, clear_det_map_for_len, clear_det_set_for_len, clear_or_reset_map, clear_or_reset_set,
+    clear_or_reset_vec,
+};
+
+/// Reusable deterministic tables and buffers for [`CopyProp`] (`N20`).
+#[derive(Debug, Default)]
+pub(crate) struct CopyPropScratch {
+    blocks_buf: Vec<BlockId>,
+    insts_buf: Vec<InstId>,
+    pub(crate) owned_values: DetHashSet<ValueId>,
+    subst: DetHashMap<ValueId, ValueId>,
+    pub(crate) dead_insts: DetHashSet<InstId>,
+}
+
+impl CopyPropScratch {
+    pub(crate) fn trim(&mut self) {
+        clear_or_reset_vec(&mut self.blocks_buf);
+        clear_or_reset_vec(&mut self.insts_buf);
+        clear_or_reset_set(&mut self.owned_values);
+        clear_or_reset_map(&mut self.subst);
+        clear_or_reset_set(&mut self.dead_insts);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_capacity(&self) -> usize {
+        [
+            self.blocks_buf.capacity(),
+            self.insts_buf.capacity(),
+            self.owned_values.capacity(),
+            self.subst.capacity(),
+            self.dead_insts.capacity(),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0)
+    }
+}
 
 /// The copy-propagation pass.
 pub struct CopyProp;
 
 impl FuncPass for CopyProp {
     fn run(&self, module: &mut Module, func: FuncId) -> bool {
+        let mut scratch = CopyPropScratch::default();
+        let mut debug_scratch = DebugPruneScratch::default();
+        self.run_with_scratch(module, func, &mut scratch, &mut debug_scratch)
+    }
+}
+
+impl CopyProp {
+    pub(crate) fn run_with_scratch(
+        &self,
+        module: &mut Module,
+        func: FuncId,
+        scratch: &mut CopyPropScratch,
+        debug_scratch: &mut DebugPruneScratch,
+    ) -> bool {
         let mut changed = false;
         loop {
-            if !propagate_copies_and_phis(module, func) {
+            if !propagate_copies_and_phis(module, func, scratch) {
                 break;
             }
             changed = true;
         }
         if changed {
-            let _ = prune_func_debug_data(module, func);
+            let _ = prune_func_debug_data_with_scratch(module, func, debug_scratch);
         }
         changed
     }
 }
 
-/// Collect all valid `ValueId`s owned by `func` so `Op::Mov` copy propagation
-/// never substitutes a dangling or foreign `ValueId` on unverified IR.
-fn collect_owned_values(module: &Module, func: FuncId) -> HashSet<ValueId> {
+/// Collect all valid `ValueId`s owned by `func` into `owned` so `Op::Mov` copy
+/// propagation never substitutes a dangling or foreign `ValueId` on unverified IR.
+fn collect_owned_values_into(module: &Module, func: FuncId, owned: &mut DetHashSet<ValueId>) {
     let Some(func_data) = module.func(func) else {
-        return HashSet::new();
+        clear_det_set_for_len(owned, 0);
+        return;
     };
-    let mut owned = HashSet::new();
+    let catch_vals: usize = func_data.try_regions.iter().map(|r| r.catches.len()).sum();
+    let block_insts: usize = func_data
+        .blocks
+        .iter()
+        .filter_map(|&bb| module.block(bb))
+        .map(|b| b.insts.len())
+        .sum();
+    let est_vals = func_data
+        .params
+        .len()
+        .saturating_add(func_data.frame_init_consts.len())
+        .saturating_add(catch_vals)
+        .saturating_add(block_insts);
+    clear_det_set_for_len(owned, est_vals);
     for &v in func_data
         .params
         .iter()
@@ -80,27 +145,33 @@ fn collect_owned_values(module: &Module, func: FuncId) -> HashSet<ValueId> {
             }
         }
     }
-    owned
 }
 
 /// Find and eliminate trivial `Op::Phi`s and `Op::Mov` copies in one batched
 /// substitution pass (`#29`, `#93`).
-fn propagate_copies_and_phis(module: &mut Module, func: FuncId) -> bool {
+fn propagate_copies_and_phis(
+    module: &mut Module,
+    func: FuncId,
+    scratch: &mut CopyPropScratch,
+) -> bool {
     let Some(func_data) = module.func(func) else {
         return false;
     };
-    let blocks: Vec<BlockId> = func_data.blocks.clone();
-    let owned_values = collect_owned_values(module, func);
-    let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
+    scratch.blocks_buf.clear();
+    scratch.blocks_buf.extend_from_slice(&func_data.blocks);
+    collect_owned_values_into(module, func, &mut scratch.owned_values);
+    clear_det_map_for_len(&mut scratch.subst, scratch.owned_values.len());
 
-    for bb in blocks {
-        let insts: Vec<InstId> = module
-            .block(bb)
-            .map(|b| b.insts.clone())
-            .unwrap_or_default();
-        let mut dead_insts: HashSet<InstId> = HashSet::new();
+    for bi in 0..scratch.blocks_buf.len() {
+        let bb = scratch.blocks_buf[bi];
+        scratch.insts_buf.clear();
+        if let Some(b) = module.block(bb) {
+            scratch.insts_buf.extend_from_slice(&b.insts);
+        }
+        clear_det_set_for_len(&mut scratch.dead_insts, scratch.insts_buf.len());
 
-        for inst_id in insts {
+        for ii in 0..scratch.insts_buf.len() {
+            let inst_id = scratch.insts_buf[ii];
             let Some(inst) = module.inst(inst_id) else {
                 continue;
             };
@@ -113,7 +184,7 @@ fn propagate_copies_and_phis(module: &mut Module, func: FuncId) -> bool {
                     let mut unique: Option<ValueId> = None;
                     let mut is_trivial = true;
                     for entry in entries {
-                        let resolved = resolve_subst(&subst, entry.value);
+                        let resolved = resolve_subst(&scratch.subst, entry.value);
                         if resolved == result {
                             continue;
                         }
@@ -128,20 +199,20 @@ fn propagate_copies_and_phis(module: &mut Module, func: FuncId) -> bool {
                     }
                     if is_trivial
                         && let Some(replacement) = unique
-                        && owned_values.contains(&replacement)
+                        && scratch.owned_values.contains(&replacement)
                         && let (Some(res_ty), Some(rep_ty)) = (
                             module.value(result).map(|v| &v.ty),
                             module.value(replacement).map(|v| &v.ty),
                         )
                         && compatible_subst_ty(res_ty, rep_ty)
                     {
-                        subst.insert(result, replacement);
-                        dead_insts.insert(inst_id);
+                        scratch.subst.insert(result, replacement);
+                        scratch.dead_insts.insert(inst_id);
                     }
                 }
                 Op::Mov { src } => {
-                    let resolved = resolve_subst(&subst, *src);
-                    if resolved == result || !owned_values.contains(&resolved) {
+                    let resolved = resolve_subst(&scratch.subst, *src);
+                    if resolved == result || !scratch.owned_values.contains(&resolved) {
                         continue;
                     }
                     let compatible_ty = match (
@@ -152,24 +223,25 @@ fn propagate_copies_and_phis(module: &mut Module, func: FuncId) -> bool {
                         _ => false,
                     };
                     if compatible_ty {
-                        subst.insert(result, resolved);
-                        dead_insts.insert(inst_id);
+                        scratch.subst.insert(result, resolved);
+                        scratch.dead_insts.insert(inst_id);
                     }
                 }
                 _ => {}
             }
         }
 
-        if !dead_insts.is_empty()
+        if !scratch.dead_insts.is_empty()
             && let Some(block) = module.block_mut(bb)
         {
+            let dead_insts = &scratch.dead_insts;
             block.insts.retain(|id| !dead_insts.contains(id));
         }
     }
 
-    if subst.is_empty() {
+    if scratch.subst.is_empty() {
         return false;
     }
-    replace_uses_map_in_func(module, func, &subst);
+    replace_uses_map_in_func(module, func, &scratch.subst);
     true
 }

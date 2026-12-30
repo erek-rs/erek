@@ -28,25 +28,32 @@
 //!   pass per block (`R3-X7`), and folded terminators prune dropped
 //!   predecessor edges and phi entries (`N23`, `N27`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
+use erek_ir::collections::{DetHashMap, DetHashSet};
 use erek_ir::{
     BlockId, Const, ConstView, EdgeKind, ExceptionHandlerMap, FuncId, InstId, Module, Op, PhiInput,
     SwitchCase, ValueDef, ValueId, normal_succs,
 };
 
-use crate::FuncPass;
 use crate::const_eval::{
-    SwitchEval, block_phis, eval_binary_op, eval_compare_op, eval_ets_is_null_value,
-    eval_static_binary_op, eval_static_cast_op, eval_static_compare_op, eval_static_unary_op,
-    eval_switch, eval_truthiness, eval_unary_op, fold_terminator_to_jump, has_static_ty,
-    is_sccp_lattice_const,
+    SwitchEval, eval_binary_op, eval_compare_op, eval_ets_is_null_value, eval_static_binary_op,
+    eval_static_cast_op, eval_static_compare_op, eval_static_unary_op, eval_switch,
+    eval_truthiness, eval_unary_op, fold_terminator_to_jump, has_static_ty, is_sccp_lattice_const,
 };
+use crate::{
+    FuncPass, clear_det_map_for_len, clear_det_set_for_len, clear_or_reset_deque,
+    clear_or_reset_map, clear_or_reset_set, clear_or_reset_std_set, clear_or_reset_vec,
+    clear_std_set_for_len,
+};
+
+const MAX_POOLED_USE_VECS: usize = 256;
+const MAX_POOLED_USE_VEC_CAP: usize = 32;
 
 /// Lattice value for SCCP. [`Const::Number`] stores raw IEEE-754 `u64` bits so
 /// `meet()` compares bit-exactly (`meet(+0.0, -0.0) == Bottom`, `R3-H5` / `N37`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum LatticeVal {
+pub(crate) enum LatticeVal {
     /// Unknown / not yet reached.
     Top,
     /// Known scalar constant.
@@ -55,96 +62,232 @@ enum LatticeVal {
     Bottom,
 }
 
-/// The SCCP pass.
-pub struct Sccp;
-
 /// A kinded CFG edge in the reachability worklist: `(from, to, kind)`.
 type CfgEdge = (BlockId, BlockId, EdgeKind);
 
+/// Reusable deterministic tables and worklists for [`Sccp`] (`N20`).
+#[derive(Debug, Default)]
+pub(crate) struct SccpScratch {
+    blocks_buf: Vec<BlockId>,
+    insts_buf: Vec<InstId>,
+    folded_phis: Vec<InstId>,
+    reordered_insts: Vec<InstId>,
+    handler_blocks: DetHashSet<BlockId>,
+    pub(crate) lattice: DetHashMap<ValueId, LatticeVal>,
+    use_list: DetHashMap<ValueId, Vec<InstId>>,
+    use_vec_pool: Vec<Vec<InstId>>,
+    cfg_worklist: VecDeque<CfgEdge>,
+    ssa_worklist: VecDeque<ValueId>,
+    /// Lookup-only `(from, to, EdgeKind)` reachability set keyed with
+    /// `RandomState` SipHash so attacker-chosen `(BlockId, BlockId)` branch
+    /// pairs cannot induce quadratic fixed-seed collision chains (never
+    /// iterated, `N20`).
+    reachable_edges: HashSet<CfgEdge>,
+    reachable_blocks: DetHashSet<BlockId>,
+    folded_set: DetHashSet<InstId>,
+}
+
+impl SccpScratch {
+    fn recycle_use_list(&mut self) {
+        for (_, mut users) in self.use_list.drain() {
+            if users.capacity() <= MAX_POOLED_USE_VEC_CAP
+                && self.use_vec_pool.len() < MAX_POOLED_USE_VECS
+            {
+                users.clear();
+                self.use_vec_pool.push(users);
+            }
+        }
+    }
+
+    pub(crate) fn trim(&mut self) {
+        self.recycle_use_list();
+        clear_or_reset_vec(&mut self.blocks_buf);
+        clear_or_reset_vec(&mut self.insts_buf);
+        clear_or_reset_vec(&mut self.folded_phis);
+        clear_or_reset_vec(&mut self.reordered_insts);
+        clear_or_reset_set(&mut self.handler_blocks);
+        clear_or_reset_map(&mut self.lattice);
+        clear_or_reset_map(&mut self.use_list);
+        if self.use_vec_pool.capacity() > MAX_POOLED_USE_VECS {
+            self.use_vec_pool.truncate(MAX_POOLED_USE_VECS);
+            self.use_vec_pool.shrink_to(MAX_POOLED_USE_VECS);
+        }
+        clear_or_reset_deque(&mut self.cfg_worklist);
+        clear_or_reset_deque(&mut self.ssa_worklist);
+        clear_or_reset_std_set(&mut self.reachable_edges);
+        clear_or_reset_set(&mut self.reachable_blocks);
+        clear_or_reset_set(&mut self.folded_set);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_capacity(&self) -> usize {
+        [
+            self.blocks_buf.capacity(),
+            self.insts_buf.capacity(),
+            self.folded_phis.capacity(),
+            self.reordered_insts.capacity(),
+            self.handler_blocks.capacity(),
+            self.lattice.capacity(),
+            self.use_list.capacity(),
+            self.use_vec_pool.capacity(),
+            self.cfg_worklist.capacity(),
+            self.ssa_worklist.capacity(),
+            self.reachable_edges.capacity(),
+            self.reachable_blocks.capacity(),
+            self.folded_set.capacity(),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0)
+    }
+}
+
+/// The SCCP pass.
+pub struct Sccp;
+
 impl FuncPass for Sccp {
     fn run(&self, module: &mut Module, func: FuncId) -> bool {
+        let mut scratch = SccpScratch::default();
+        self.run_with_scratch(module, func, &mut scratch)
+    }
+}
+
+impl Sccp {
+    pub(crate) fn run_with_scratch(
+        &self,
+        module: &mut Module,
+        func: FuncId,
+        scratch: &mut SccpScratch,
+    ) -> bool {
         let Some(func_data) = module.func(func) else {
             return false;
         };
         let Some(entry) = func_data.entry() else {
             return false;
         };
-        let blocks: Vec<BlockId> = func_data.blocks.clone();
+        scratch.blocks_buf.clear();
+        scratch.blocks_buf.extend_from_slice(&func_data.blocks);
 
         // N38(ii): catch-handler blocks. Exception dispatch transfers control
         // mid-block, so handler phis are forced to lattice Bottom.
-        let handler_blocks: HashSet<BlockId> = func_data
-            .try_regions
+        let has_try_regions = !func_data.try_regions.is_empty();
+        let handler_count: usize = func_data.try_regions.iter().map(|r| r.catches.len()).sum();
+        clear_det_set_for_len(&mut scratch.handler_blocks, handler_count);
+        if has_try_regions {
+            for region in &func_data.try_regions {
+                for catch in &region.catches {
+                    scratch.handler_blocks.insert(catch.handler);
+                }
+            }
+        }
+        let params_len = func_data.params.len();
+        let total_insts: usize = scratch
+            .blocks_buf
             .iter()
-            .flat_map(|region| region.catches.iter().map(|c| c.handler))
-            .collect();
-        let Some(exc_map) = ExceptionHandlerMap::build(module, func) else {
-            return false;
+            .filter_map(|&bb| module.block(bb))
+            .map(|b| b.insts.len())
+            .sum();
+        let est_vals = params_len.saturating_add(total_insts);
+        let exc_map = if has_try_regions {
+            let Some(map) = ExceptionHandlerMap::build(module, func) else {
+                return false;
+            };
+            Some(map)
+        } else {
+            None
         };
 
-        let mut lattice: HashMap<ValueId, LatticeVal> = HashMap::new();
+        clear_det_map_for_len(&mut scratch.lattice, est_vals);
         for &val in module
             .func(func)
             .map(|f| f.params.as_slice())
             .unwrap_or(&[])
         {
-            lattice.insert(val, LatticeVal::Bottom);
+            scratch.lattice.insert(val, LatticeVal::Bottom);
         }
 
         // Build use-list: Value → Vec<Inst> that use it.
-        let mut use_list: HashMap<ValueId, Vec<InstId>> = HashMap::new();
-        for &bb in &blocks {
-            let Some(block) = module.block(bb) else {
-                continue;
-            };
-            for &inst_id in &block.insts {
-                let Some(inst) = module.inst(inst_id) else {
+        scratch.recycle_use_list();
+        clear_det_map_for_len(&mut scratch.use_list, est_vals);
+        {
+            let use_list = &mut scratch.use_list;
+            let use_vec_pool = &mut scratch.use_vec_pool;
+            for &bb in &scratch.blocks_buf {
+                let Some(block) = module.block(bb) else {
                     continue;
                 };
-                inst.op.for_each_operand(|val| {
-                    use_list.entry(val).or_default().push(inst_id);
-                });
+                for &inst_id in &block.insts {
+                    let Some(inst) = module.inst(inst_id) else {
+                        continue;
+                    };
+                    inst.op.for_each_operand(|val| {
+                        use_list
+                            .entry(val)
+                            .or_insert_with(|| use_vec_pool.pop().unwrap_or_default())
+                            .push(inst_id);
+                    });
+                }
             }
         }
 
-        let mut cfg_worklist: VecDeque<CfgEdge> = VecDeque::new();
-        let mut ssa_worklist: VecDeque<ValueId> = VecDeque::new();
-        let mut reachable_edges: HashSet<CfgEdge> = HashSet::new();
-        let mut reachable_blocks: HashSet<BlockId> = HashSet::new();
+        scratch.cfg_worklist.clear();
+        scratch.ssa_worklist.clear();
+        let est_edges = scratch
+            .blocks_buf
+            .len()
+            .saturating_mul(2)
+            .saturating_add(handler_count);
+        clear_std_set_for_len(&mut scratch.reachable_edges, est_edges);
+        clear_det_set_for_len(&mut scratch.reachable_blocks, scratch.blocks_buf.len());
 
         // Seed entry block accurately: record `Exceptional` handler edges for
         // `entry`, evaluate its instructions in order, and seed outgoing Normal
         // edges via `add_cfg_edges` so an already-constant entry `CondBranch`
         // never marks its dead arm reachable.
-        reachable_blocks.insert(entry);
+        scratch.reachable_blocks.insert(entry);
         visit_block_first_time(
             module,
             entry,
-            &exc_map,
-            &mut lattice,
-            &mut ssa_worklist,
-            &mut cfg_worklist,
-            &reachable_edges,
-            &handler_blocks,
+            exc_map.as_ref(),
+            &mut scratch.lattice,
+            &mut scratch.ssa_worklist,
+            &mut scratch.cfg_worklist,
+            &scratch.reachable_edges,
+            &scratch.handler_blocks,
             true,
         );
 
         loop {
-            if cfg_worklist.is_empty() && ssa_worklist.is_empty() {
+            if scratch.cfg_worklist.is_empty() && scratch.ssa_worklist.is_empty() {
                 break;
             }
 
-            while let Some((from, to, kind)) = cfg_worklist.pop_front() {
-                if !reachable_edges.insert((from, to, kind)) {
+            while let Some((from, to, kind)) = scratch.cfg_worklist.pop_front() {
+                if !scratch.reachable_edges.insert((from, to, kind)) {
                     continue;
                 }
-                let first_time = reachable_blocks.insert(to);
+                let first_time = scratch.reachable_blocks.insert(to);
 
-                for phi_id in block_phis(module, to) {
-                    if let Some(new_val) =
-                        evaluate_phi(module, phi_id, &lattice, &reachable_edges, &handler_blocks)
-                    {
-                        record_result(module, phi_id, new_val, &mut lattice, &mut ssa_worklist);
+                if let Some(to_block) = module.block(to) {
+                    for &phi_id in &to_block.insts {
+                        if !module.inst(phi_id).is_some_and(|i| i.op.is_phi()) {
+                            break;
+                        }
+                        if let Some(new_val) = evaluate_phi(
+                            module,
+                            phi_id,
+                            &scratch.lattice,
+                            &scratch.reachable_edges,
+                            &scratch.handler_blocks,
+                        ) {
+                            record_result(
+                                module,
+                                phi_id,
+                                new_val,
+                                &mut scratch.lattice,
+                                &mut scratch.ssa_worklist,
+                            );
+                        }
                     }
                 }
 
@@ -152,26 +295,26 @@ impl FuncPass for Sccp {
                     visit_block_first_time(
                         module,
                         to,
-                        &exc_map,
-                        &mut lattice,
-                        &mut ssa_worklist,
-                        &mut cfg_worklist,
-                        &reachable_edges,
-                        &handler_blocks,
+                        exc_map.as_ref(),
+                        &mut scratch.lattice,
+                        &mut scratch.ssa_worklist,
+                        &mut scratch.cfg_worklist,
+                        &scratch.reachable_edges,
+                        &scratch.handler_blocks,
                         false,
                     );
                 }
             }
 
-            while let Some(val) = ssa_worklist.pop_front() {
-                let Some(users) = use_list.get(&val) else {
+            while let Some(val) = scratch.ssa_worklist.pop_front() {
+                let Some(users) = scratch.use_list.get(&val) else {
                     continue;
                 };
                 for &inst_id in users {
                     let Some(inst_block) = module.inst(inst_id).map(|i| i.block) else {
                         continue;
                     };
-                    if !reachable_blocks.contains(&inst_block) {
+                    if !scratch.reachable_blocks.contains(&inst_block) {
                         continue;
                     }
                     let is_phi = module.inst(inst_id).is_some_and(|i| i.op.is_phi());
@@ -179,29 +322,35 @@ impl FuncPass for Sccp {
                         if let Some(new_val) = evaluate_phi(
                             module,
                             inst_id,
-                            &lattice,
-                            &reachable_edges,
-                            &handler_blocks,
+                            &scratch.lattice,
+                            &scratch.reachable_edges,
+                            &scratch.handler_blocks,
                         ) {
                             record_result(
                                 module,
                                 inst_id,
                                 new_val,
-                                &mut lattice,
-                                &mut ssa_worklist,
+                                &mut scratch.lattice,
+                                &mut scratch.ssa_worklist,
                             );
                         }
                     } else {
-                        if let Some(new_val) = evaluate_inst(module, inst_id, &lattice) {
+                        if let Some(new_val) = evaluate_inst(module, inst_id, &scratch.lattice) {
                             record_result(
                                 module,
                                 inst_id,
                                 new_val,
-                                &mut lattice,
-                                &mut ssa_worklist,
+                                &mut scratch.lattice,
+                                &mut scratch.ssa_worklist,
                             );
                         }
-                        add_cfg_edges(module, &exc_map, inst_id, &lattice, &mut cfg_worklist);
+                        add_cfg_edges(
+                            module,
+                            exc_map.as_ref(),
+                            inst_id,
+                            &scratch.lattice,
+                            &mut scratch.cfg_worklist,
+                        );
                     }
                 }
             }
@@ -210,21 +359,22 @@ impl FuncPass for Sccp {
         // Apply results: replace constants and fold dead or identical-target branches.
         let mut changed = false;
 
-        for &bb in &blocks {
-            if !reachable_blocks.contains(&bb) {
+        for &bb in &scratch.blocks_buf {
+            if !scratch.reachable_blocks.contains(&bb) {
                 continue;
             }
             let Some(block) = module.block(bb) else {
                 continue;
             };
-            let all_insts: Vec<InstId> = block.insts.clone();
+            scratch.insts_buf.clear();
+            scratch.insts_buf.extend_from_slice(&block.insts);
+            scratch.folded_phis.clear();
 
-            let mut folded_phis: Vec<InstId> = Vec::new();
-            for inst_id in all_insts {
+            for &inst_id in &scratch.insts_buf {
                 let Some(result) = module.inst(inst_id).and_then(|i| i.result) else {
                     continue;
                 };
-                if let Some(LatticeVal::Constant(c)) = lattice.get(&result) {
+                if let Some(LatticeVal::Constant(c)) = scratch.lattice.get(&result) {
                     let view = c.as_view();
                     if inst_is_const(module, inst_id, view) {
                         continue;
@@ -235,7 +385,7 @@ impl FuncPass for Sccp {
                         inst.op = Op::LoadConst(cid);
                     }
                     if was_phi {
-                        folded_phis.push(inst_id);
+                        scratch.folded_phis.push(inst_id);
                     }
                     changed = true;
                 }
@@ -243,32 +393,39 @@ impl FuncPass for Sccp {
 
             // Batch-move all folded phis out of the leading phi prefix in a
             // single `O(|insts|)` pass per block (`R3-X7`).
-            if !folded_phis.is_empty()
+            if !scratch.folded_phis.is_empty()
                 && let Some(block) = module.block(bb)
             {
-                let folded_set: HashSet<InstId> = folded_phis.iter().copied().collect();
-                let mut reordered = Vec::with_capacity(block.insts.len());
+                clear_det_set_for_len(&mut scratch.folded_set, scratch.folded_phis.len());
+                scratch
+                    .folded_set
+                    .extend(scratch.folded_phis.iter().copied());
+                scratch.reordered_insts.clear();
+                scratch.reordered_insts.reserve(block.insts.len());
                 let mut tail_start = 0usize;
                 for (idx, &iid) in block.insts.iter().enumerate() {
-                    if folded_set.contains(&iid) {
+                    if scratch.folded_set.contains(&iid) {
                         tail_start = idx + 1;
                         continue;
                     }
                     if module.inst(iid).is_some_and(|inst| inst.op.is_phi()) {
-                        reordered.push(iid);
+                        scratch.reordered_insts.push(iid);
                         tail_start = idx + 1;
                     } else {
                         break;
                     }
                 }
-                reordered.extend(folded_phis.iter().copied());
+                scratch
+                    .reordered_insts
+                    .extend_from_slice(&scratch.folded_phis);
                 for &iid in &block.insts[tail_start..] {
-                    if !folded_set.contains(&iid) {
-                        reordered.push(iid);
+                    if !scratch.folded_set.contains(&iid) {
+                        scratch.reordered_insts.push(iid);
                     }
                 }
                 if let Some(block) = module.block_mut(bb) {
-                    block.insts = reordered;
+                    block.insts.clear();
+                    block.insts.extend_from_slice(&scratch.reordered_insts);
                 }
             }
 
@@ -287,7 +444,7 @@ impl FuncPass for Sccp {
                     if true_dest == false_dest {
                         Some(true_dest)
                     } else {
-                        let cond_lat = get_lattice(module, &lattice, cond);
+                        let cond_lat = get_lattice(module, &scratch.lattice, cond);
                         let known_const = match &cond_lat {
                             LatticeVal::Constant(c) => Some(c.as_view()),
                             _ => None,
@@ -300,7 +457,7 @@ impl FuncPass for Sccp {
                     if normal_succs(op).len() == 1 {
                         Some(data.default_dest)
                     } else {
-                        let disc_lat = get_lattice(module, &lattice, data.discriminant);
+                        let disc_lat = get_lattice(module, &scratch.lattice, data.discriminant);
                         match &disc_lat {
                             LatticeVal::Constant(disc_c) => {
                                 match eval_switch(module, disc_c.as_view(), data) {
@@ -325,6 +482,14 @@ impl FuncPass for Sccp {
     }
 }
 
+#[inline]
+fn throwing_handlers(exc_map: Option<&ExceptionHandlerMap>, bb: BlockId) -> &[BlockId] {
+    match exc_map {
+        Some(map) => map.throwing_handlers_of(bb),
+        None => &[],
+    }
+}
+
 /// Evaluate a newly reached block's instructions and seed its outgoing
 /// normal and exceptional CFG edges.
 #[expect(
@@ -334,27 +499,26 @@ impl FuncPass for Sccp {
 fn visit_block_first_time(
     module: &Module,
     bb: BlockId,
-    exc_map: &ExceptionHandlerMap,
-    lattice: &mut HashMap<ValueId, LatticeVal>,
+    exc_map: Option<&ExceptionHandlerMap>,
+    lattice: &mut DetHashMap<ValueId, LatticeVal>,
     ssa_worklist: &mut VecDeque<ValueId>,
     cfg_worklist: &mut VecDeque<CfgEdge>,
     reachable_edges: &HashSet<CfgEdge>,
-    handler_blocks: &HashSet<BlockId>,
+    handler_blocks: &DetHashSet<BlockId>,
     eval_leading_phis: bool,
 ) {
     // Seed implicit exception edges immediately when `bb` becomes reachable
     // (`N38(i)`, `N47`, `#100`) so catch handlers of throwing blocks are reached
     // even if `bb` ends in `Return`/`Unreachable` or lacks a terminator in
     // unverified IR, without seeding dead handlers of non-throwing blocks.
-    for &handler in exc_map.throwing_handlers_of(bb) {
+    for &handler in throwing_handlers(exc_map, bb) {
         cfg_worklist.push_back((bb, handler, EdgeKind::Exceptional));
     }
 
-    let insts: Vec<InstId> = module
-        .block(bb)
-        .map(|b| b.insts.clone())
-        .unwrap_or_default();
-    for inst_id in insts {
+    let Some(block) = module.block(bb) else {
+        return;
+    };
+    for &inst_id in &block.insts {
         let is_phi = module.inst(inst_id).is_some_and(|i| i.op.is_phi());
         if is_phi {
             if eval_leading_phis
@@ -378,7 +542,7 @@ fn record_result(
     module: &Module,
     inst_id: InstId,
     new_val: LatticeVal,
-    lattice: &mut HashMap<ValueId, LatticeVal>,
+    lattice: &mut DetHashMap<ValueId, LatticeVal>,
     ssa_worklist: &mut VecDeque<ValueId>,
 ) {
     let Some(result) = module.inst(inst_id).and_then(|i| i.result) else {
@@ -405,7 +569,7 @@ fn meet(a: &LatticeVal, b: &LatticeVal) -> LatticeVal {
 fn evaluate_inst(
     module: &Module,
     inst_id: InstId,
-    lattice: &HashMap<ValueId, LatticeVal>,
+    lattice: &DetHashMap<ValueId, LatticeVal>,
 ) -> Option<LatticeVal> {
     let inst = module.inst(inst_id)?;
     inst.result?;
@@ -576,9 +740,9 @@ fn evaluate_inst(
 fn evaluate_phi(
     module: &Module,
     phi_id: InstId,
-    lattice: &HashMap<ValueId, LatticeVal>,
+    lattice: &DetHashMap<ValueId, LatticeVal>,
     reachable_edges: &HashSet<CfgEdge>,
-    handler_blocks: &HashSet<BlockId>,
+    handler_blocks: &DetHashSet<BlockId>,
 ) -> Option<LatticeVal> {
     let phi_block = module.inst(phi_id)?.block;
     if handler_blocks.contains(&phi_block) {
@@ -603,9 +767,9 @@ fn evaluate_phi(
 /// plus protecting [`ExceptionHandlerMap`] edges (`N38(i)`, `N47`).
 fn add_cfg_edges(
     module: &Module,
-    exc_map: &ExceptionHandlerMap,
+    exc_map: Option<&ExceptionHandlerMap>,
     inst_id: InstId,
-    lattice: &HashMap<ValueId, LatticeVal>,
+    lattice: &DetHashMap<ValueId, LatticeVal>,
     cfg_worklist: &mut VecDeque<CfgEdge>,
 ) {
     let Some(inst) = module.inst(inst_id) else {
@@ -691,7 +855,7 @@ fn add_cfg_edges(
         _ if inst.op.is_terminator() => {}
         _ => return,
     }
-    for &handler in exc_map.throwing_handlers_of(block) {
+    for &handler in throwing_handlers(exc_map, block) {
         cfg_worklist.push_back((block, handler, EdgeKind::Exceptional));
     }
 }
@@ -699,7 +863,7 @@ fn add_cfg_edges(
 /// Lattice lookup resolving `ValueDef::Const` and `ValueDef::ExceptionParam` on demand.
 fn get_lattice(
     module: &Module,
-    lattice: &HashMap<ValueId, LatticeVal>,
+    lattice: &DetHashMap<ValueId, LatticeVal>,
     val: ValueId,
 ) -> LatticeVal {
     if let Some(v) = lattice.get(&val) {

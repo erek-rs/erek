@@ -178,7 +178,7 @@ jobs:
         if: matrix.label == 'ubuntu-22.04-x64'
         run: |
           cargo test --doc --locked \
-            -p erek-abc -p erek-hbc -p erek-pkg
+            -p erek-abc -p erek-hbc -p erek-pkg -p erek-ir
           cargo nextest run -p erek-cli -p erek-model-ohos -p erek-model-rn --no-default-features --locked
           cargo nextest run --manifest-path oracles/abc-cpp/Cargo.toml --workspace --locked
       - name: cargo nextest (i686-linux)

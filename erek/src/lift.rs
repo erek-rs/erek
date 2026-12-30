@@ -352,15 +352,22 @@ pub fn lift_abc_report_arc(
     let mut opts = *lift_opts;
     opts.forensic = exec.forensic;
     let t_lift = observer.wants_timings().then(Instant::now);
-    let report = erek_abc_ir::lift::lift_file_report(&file, &opts).map_err(|e| {
-        ErekError::new(
-            ErrorStage::Lift,
-            ErrorCode::Lift,
-            format!("failed to lift {name} ({provenance}): {e}"),
-        )
-        .with_module(name, provenance)
-        .with_source(e)
-    })?;
+    let lift_call = || {
+        erek_abc_ir::lift::lift_file_report(&file, &opts).map_err(|e| {
+            ErekError::new(
+                ErrorStage::Lift,
+                ErrorCode::Lift,
+                format!("failed to lift {name} ({provenance}): {e}"),
+            )
+            .with_module(name, provenance)
+            .with_source(e)
+        })
+    };
+    let report = if opts.parallel {
+        crate::observer::PoolConfig::run_with_jobs(None, lift_call)?
+    } else {
+        lift_call()?
+    };
     if opts.forensic {
         for d in &report.diagnostics {
             observer.on_forensic_warning(ForensicWarning {
@@ -474,15 +481,22 @@ pub fn lift_hbc_report_arc(
     let mut opts = *lift_opts;
     opts.forensic = exec.forensic;
     let t_lift = observer.wants_timings().then(Instant::now);
-    let report = erek_hbc_ir::lift::lift_hbc_report(&file, opts).map_err(|e| {
-        ErekError::new(
-            ErrorStage::Lift,
-            ErrorCode::Lift,
-            format!("failed to lift {name} ({provenance}): {e}"),
-        )
-        .with_module(name, provenance)
-        .with_source(e)
-    })?;
+    let lift_call = || {
+        erek_hbc_ir::lift::lift_hbc_report(&file, opts).map_err(|e| {
+            ErekError::new(
+                ErrorStage::Lift,
+                ErrorCode::Lift,
+                format!("failed to lift {name} ({provenance}): {e}"),
+            )
+            .with_module(name, provenance)
+            .with_source(e)
+        })
+    };
+    let report = if opts.parallel {
+        crate::observer::PoolConfig::run_with_jobs(None, lift_call)?
+    } else {
+        lift_call()?
+    };
     if opts.forensic {
         for d in &report.diagnostics {
             observer.on_forensic_warning(ForensicWarning {

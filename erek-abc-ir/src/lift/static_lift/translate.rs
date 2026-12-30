@@ -215,6 +215,7 @@ impl<'a, 'f> ParStaticBackend<'a, 'f> {
         total_method_count: usize,
         insn_hint: usize,
     ) -> Self {
+        let capped_hint = insn_hint.min(crate::lift::parallel::PARALLEL_WINDOW_TARGET_INSNS);
         Self {
             file,
             table,
@@ -226,9 +227,9 @@ impl<'a, 'f> ParStaticBackend<'a, 'f> {
             total_method_count,
             record_fidelity: false,
             arenas: LocalArenas::with_capacity(
-                if insn_hint > 0 { 4 } else { 0 },
-                insn_hint,
-                insn_hint,
+                if capped_hint > 0 { 4 } else { 0 },
+                capped_hint,
+                capped_hint,
             ),
             const_events: Vec::new(),
             raw_occurrences: Vec::new(),

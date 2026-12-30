@@ -125,12 +125,29 @@ fn workspace_crates_obey_layered_dependency_ring_and_allocator_policy() {
                 ));
             }
 
-            // ADR-27: Layer-0 foundational leaves must stay `rayon`-free.
+            // ADR-27 & #166 Part A: Layer-0/2 foundational leaves remain `rayon`-free across
+            // all dependency kinds, and serial analysis/opt/taint/model packs remain
+            // `rayon`-free on runtime/build dependencies.
             if matches!(name, "erek-ir" | "erek-abc" | "erek-hbc" | "erek-pkg")
                 && (dep_name == "rayon" || dep_name == "rayon-core")
             {
                 violations.push(format!(
                     "[{name}] zero-dependency leaf crate must not depend on `{dep_name}` ({kind})"
+                ));
+            }
+            if kind != "dev"
+                && matches!(
+                    name,
+                    "erek-opt"
+                        | "erek-analysis"
+                        | "erek-taint"
+                        | "erek-model-ohos"
+                        | "erek-model-rn"
+                )
+                && (dep_name == "rayon" || dep_name == "rayon-core")
+            {
+                violations.push(format!(
+                    "[{name}] serial IR pass / analysis / model crate must not depend on `{dep_name}` ({kind})"
                 ));
             }
 
@@ -386,5 +403,395 @@ fn workspace_crates_obey_test_hygiene_and_domain_naming_policy() {
         "Workspace test-hygiene violations ({}):\n  {}",
         violations.len(),
         violations.join("\n  ")
+    );
+}
+
+/// Two-way self-cleaning allowlist of every `impl ... DetKey for <Type>` outside
+/// `erek-ir/src/collections/hash.rs` (`#166`, Systemic Pillar `S3`).
+///
+/// Every entry must be an internal dense arena ID, bit-packed solver token, or
+/// fixed-arity structural key over internal IDs — **never** carrying external
+/// strings (`String`, `&str`, `Box<str>`, `Arc<str>`), arbitrary byte buffers,
+/// `erek_ir::Const`, or untrusted wire 64/128-bit literals.
+const APPROVED_CROSS_MODULE_DET_KEY_IMPLS: &[(&str, &str)] = &[
+    // `erek-ir` internal static-type DAG memo keys
+    ("erek-ir/src/ty/static_index.rs", "MemoNode"),
+    ("erek-ir/src/ty/static_index.rs", "RightUnionId"),
+    // `erek-analysis` internal dense / structural solver keys
+    (
+        "erek-analysis/src/callgraph/closed_dispatch/param_flow.rs",
+        "EmitSourceKey",
+    ),
+    (
+        "erek-analysis/src/callgraph/closed_dispatch/param_flow.rs",
+        "PackedAtKey",
+    ),
+    (
+        "erek-analysis/src/callgraph/closed_dispatch/param_flow.rs",
+        "StorePostingKey",
+    ),
+    (
+        "erek-analysis/src/callgraph/closed_dispatch/param_flow.rs",
+        "SubsiteBatchSig",
+    ),
+    ("erek-analysis/src/dataflow/const_strings.rs", "AccessorKey"),
+    ("erek-analysis/src/dataflow/ifds/summaries.rs", "CallSiteId"),
+    ("erek-analysis/src/dataflow/ifds/summaries.rs", "ExitKey"),
+    ("erek-analysis/src/dataflow/lex_env.rs", "ChainId"),
+    ("erek-analysis/src/dataflow/lex_env.rs", "StaticEnvKey"),
+    ("erek-analysis/src/dataflow/pta/mod.rs", "LexKindKey"),
+    ("erek-analysis/src/dataflow/pta/mod.rs", "Obj"),
+    ("erek-analysis/src/dataflow/pta/mod.rs", "ObjLoc"),
+    ("erek-analysis/src/dataflow/pta/mod.rs", "PackedCtx"),
+    ("erek-analysis/src/dataflow/pta/mod.rs", "Ptr"),
+    ("erek-analysis/src/dataflow/pta/mod.rs", "Slot"),
+    ("erek-analysis/src/module_link.rs", "ModuleSlotRef"),
+    // `erek-taint` internal channel / cone / corridor keys
+    ("erek-taint/src/problem/channel.rs", "ProjKey"),
+    ("erek-taint/src/problem/channel.rs", "ProjRootSetKey"),
+    ("erek-taint/src/problem/channel_index.rs", "AllowedRootsKey"),
+    (
+        "erek-taint/src/problem/channel_subsumption.rs",
+        "ChannelBaseKey",
+    ),
+    (
+        "erek-taint/src/problem/channel_subsumption.rs",
+        "StickyDeliveryKey",
+    ),
+    ("erek-taint/src/problem/cones.rs", "ConeLeafKey"),
+    ("erek-taint/src/problem/corridor.rs", "HeapConeKey"),
+    ("erek-taint/src/problem/corridor.rs", "StateMemoKey"),
+];
+
+fn strip_comments_and_string_literals(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let mut block_depth = 0usize;
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        // Raw string literal `r###"..."###` or `br###"..."###`
+        if bytes[i] == b'r' || (bytes[i] == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'r') {
+            let mut j = if bytes[i] == b'b' { i + 2 } else { i + 1 };
+            let mut hashes = 0usize;
+            while j < bytes.len() && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                j += 1;
+                while j < bytes.len() {
+                    if bytes[j] == b'\n' {
+                        out.push('\n');
+                    }
+                    if bytes[j] == b'"'
+                        && j + hashes < bytes.len()
+                        && bytes[j + 1..=j + hashes].iter().all(|&b| b == b'#')
+                    {
+                        j += hashes + 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                out.push_str("\"\"");
+                i = j;
+                continue;
+            }
+        }
+        // Character or byte-character literal (`'"'`, `'\''`, `b'"'`, `'\x7f'`, `'\u{...}'`)
+        // distinguished from lifetime labels (`'a`, `'static`).
+        if bytes[i] == b'\'' || (bytes[i] == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'\'') {
+            let quote_idx = if bytes[i] == b'b' { i + 1 } else { i };
+            if quote_idx + 2 < bytes.len() {
+                if bytes[quote_idx + 1] == b'\\' {
+                    let mut k = quote_idx + 2;
+                    while k < bytes.len() && k <= quote_idx + 12 && bytes[k] != b'\n' {
+                        if bytes[k] == b'\'' {
+                            out.push_str("' '");
+                            i = k + 1;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    if i > quote_idx {
+                        continue;
+                    }
+                } else if bytes[quote_idx + 2] == b'\'' {
+                    out.push_str("' '");
+                    i = quote_idx + 3;
+                    continue;
+                }
+            }
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                // Character or byte-character literal (`'"'`, `'\''`, `b'"'`, `'\x7f'`, `'\u{...}'`)
+                // distinguished from lifetime labels (`'a`, `'static`).
+                if bytes[i] == b'\''
+                    || (bytes[i] == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'\'')
+                {
+                    let quote_idx = if bytes[i] == b'b' { i + 1 } else { i };
+                    if quote_idx + 2 < bytes.len() {
+                        if bytes[quote_idx + 1] == b'\\' {
+                            let mut k = quote_idx + 2;
+                            while k < bytes.len() && k <= quote_idx + 12 && bytes[k] != b'\n' {
+                                if bytes[k] == b'\'' {
+                                    out.push_str("' '");
+                                    i = k + 1;
+                                    break;
+                                }
+                                k += 1;
+                            }
+                            if i > quote_idx {
+                                continue;
+                            }
+                        } else if bytes[quote_idx + 2] == b'\'' {
+                            out.push_str("' '");
+                            i = quote_idx + 3;
+                            continue;
+                        }
+                    }
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str("\"\"");
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn collect_det_key_impl_targets(clean_src: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = clean_src;
+    while let Some(pos) = rest.find("impl") {
+        let before_ok = pos == 0
+            || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                && rest.as_bytes()[pos - 1] != b'_';
+        let after = &rest[pos + 4..];
+        let after_ok = after
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b.is_ascii_whitespace() || b == b'<');
+        if before_ok
+            && after_ok
+            && let Some(brace_rel) = after.find('{')
+        {
+            let header = &after[..brace_rel];
+            if !header.contains(';')
+                && let Some(for_pos) = header.find(" for ")
+            {
+                let trait_part = header[..for_pos].trim();
+                let is_det_key_trait = trait_part == "DetKey"
+                    || trait_part.ends_with("::DetKey")
+                    || trait_part
+                        .split_whitespace()
+                        .last()
+                        .is_some_and(|last| last == "DetKey" || last.ends_with("::DetKey"));
+                if is_det_key_trait {
+                    let rhs = header[for_pos + 5..].trim();
+                    let target = rhs.split("where").next().unwrap_or(rhs).trim();
+                    let collapsed = target.split_whitespace().collect::<Vec<_>>().join(" ");
+                    found.push(collapsed);
+                }
+            }
+        }
+        rest = after;
+    }
+    found
+}
+
+#[test]
+fn workspace_det_key_impls_obey_ratcheted_hash_dos_allowlist() {
+    let root = workspace_root();
+    let out = Command::new(cargo_bin())
+        .current_dir(&root)
+        .args(["metadata", "--no-deps", "--locked", "--format-version", "1"])
+        .output()
+        .expect("run cargo metadata --no-deps --locked");
+    assert!(out.status.success(), "cargo metadata failed");
+    let meta: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse cargo metadata JSON");
+    let packages = meta["packages"].as_array().expect("packages array");
+
+    let canonical_hash_rs = "erek-ir/src/collections/hash.rs";
+    let hash_src = strip_comments_and_string_literals(
+        &std::fs::read_to_string(root.join(canonical_hash_rs)).expect("read hash.rs"),
+    );
+
+    // Ensure `hash.rs` never adds `DetKey` for external strings, slices, `Const`, or 64/128-bit wire ints.
+    for forbidden in [
+        "String", "str", "Cow", "Vec", "Box", "Arc", "Rc", "Const", "u64", "i64", "u128", "i128",
+    ] {
+        // Check `impl_det_key!(...)` list and explicit `impl ... DetKey for ...` headers.
+        if let Some(macro_pos) = hash_src.find("impl_det_key!(")
+            && let Some(end_pos) = hash_src[macro_pos..].find(");")
+        {
+            let body = &hash_src[macro_pos..macro_pos + end_pos];
+            let has_token = body
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|tok| tok == forbidden);
+            assert!(
+                !has_token,
+                "`{canonical_hash_rs}` must never implement `DetKey` for Hash-DoS-sensitive `{forbidden}`"
+            );
+        }
+        for target in collect_det_key_impl_targets(&hash_src) {
+            let has_token = target
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|tok| tok == forbidden);
+            assert!(
+                !has_token && !target.contains('['),
+                "`{canonical_hash_rs}` must never implement `DetKey` for `{target}` (forbidden `{forbidden}` or slice/array)"
+            );
+        }
+    }
+
+    let mut discovered: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut raw_det_hasher_files: BTreeSet<String> = BTreeSet::new();
+    let mut build_hasher_default_sites: Vec<String> = Vec::new();
+    let mut raw_det_build_hasher_sites: Vec<String> = Vec::new();
+    for pkg in packages {
+        let name = pkg["name"].as_str().expect("package name");
+        let manifest_path = Path::new(pkg["manifest_path"].as_str().expect("manifest_path"));
+        let crate_dir = manifest_path.parent().expect("crate dir");
+
+        let mut workstack: Vec<PathBuf> = Vec::new();
+        if name == "erek-workspace" {
+            workstack.push(crate_dir.join("tests"));
+        } else {
+            for sub in ["src", "tests"] {
+                let p = crate_dir.join(sub);
+                if p.is_dir() {
+                    workstack.push(p);
+                }
+            }
+        }
+
+        while let Some(dir) = workstack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    workstack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(&root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let raw = std::fs::read_to_string(&path).expect("read .rs");
+                if !raw.contains("DetKey")
+                    && !raw.contains("DetIntHasher")
+                    && !raw.contains("DetBuildHasher")
+                    && !raw.contains("BuildHasherDefault")
+                {
+                    continue;
+                }
+                let clean = strip_comments_and_string_literals(&raw);
+                let has_ident = |ident: &str| {
+                    clean
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .any(|tok| tok == ident)
+                };
+                if has_ident("BuildHasherDefault") {
+                    build_hasher_default_sites.push(rel.clone());
+                }
+                if rel != canonical_hash_rs
+                    && rel != "erek-ir/src/collections/mod.rs"
+                    && has_ident("DetBuildHasher")
+                {
+                    raw_det_build_hasher_sites.push(rel.clone());
+                }
+                if rel != canonical_hash_rs
+                    && rel != "erek-ir/src/collections/mod.rs"
+                    && has_ident("DetIntHasher")
+                {
+                    raw_det_hasher_files.insert(rel.clone());
+                }
+                if rel == canonical_hash_rs {
+                    continue;
+                }
+                for target in collect_det_key_impl_targets(&clean) {
+                    discovered.insert((rel.clone(), target));
+                }
+            }
+        }
+    }
+
+    assert!(
+        build_hasher_default_sites.is_empty(),
+        "`BuildHasherDefault` is forbidden in workspace crates (use `DetBuildHasher<K: DetKey>` for internal IDs or `RandomState` `std::collections::HashMap` for unrestricted/external domains): {build_hasher_default_sites:?}"
+    );
+    assert!(
+        raw_det_build_hasher_sites.is_empty(),
+        "Direct `DetBuildHasher` references outside `erek-ir/src/collections/` are forbidden (use `DetHashMap<K, V>` / `DetHashSet<K>` aliases so key type `K` and hasher key `<K>` cannot diverge): {raw_det_build_hasher_sites:?}"
+    );
+
+    let approved_raw_hasher: BTreeSet<String> = ["erek-analysis/src/callgraph/class_hierarchy.rs"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        raw_det_hasher_files, approved_raw_hasher,
+        "Direct `DetIntHasher` usage outside `erek-ir/src/collections/` is restricted two-way to deterministic module-shape digests (`#166`)"
+    );
+
+    let approved: BTreeSet<(String, String)> = APPROVED_CROSS_MODULE_DET_KEY_IMPLS
+        .iter()
+        .map(|&(p, t)| (p.to_owned(), t.to_owned()))
+        .collect();
+
+    let unlisted: Vec<_> = discovered.difference(&approved).collect();
+    let stale: Vec<_> = approved.difference(&discovered).collect();
+    assert!(
+        unlisted.is_empty() && stale.is_empty(),
+        "Cross-module `impl DetKey` ratchet mismatch (`#166` Hash-DoS gate):\n  unlisted (audit fields for external strings/bytes/64-bit wire literals before allowlisting): {unlisted:?}\n  stale allowlist entries (delete from APPROVED_CROSS_MODULE_DET_KEY_IMPLS): {stale:?}"
     );
 }

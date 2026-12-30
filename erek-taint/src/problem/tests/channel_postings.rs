@@ -2452,8 +2452,8 @@ fn enter_harness_root_postings_match_naive_across_all_taint_bases_and_escape_lab
         );
         assert_eq!(idx.all_enter_roots.len(), idx.harness_roots.len());
 
-        let mut by_tag: super::super::DetHashMap<&str, EnterRootsSlice> =
-            super::super::DetHashMap::default();
+        let mut by_tag: std::collections::BTreeMap<&str, EnterRootsSlice> =
+            std::collections::BTreeMap::new();
         for &(tag, ref tf) in &facts {
             let mut naive: Vec<(u32, u32)> = Vec::new();
             for &(r_idx, h_call, h_idx, callee) in idx.harness_roots.iter() {

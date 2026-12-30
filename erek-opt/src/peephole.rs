@@ -33,18 +33,49 @@
 
 use erek_ir::{BlockId, Const, FuncId, InstId, Module, Op, normal_succs};
 
-use crate::FuncPass;
 use crate::const_eval::{
     SwitchEval, const_ref_of_value, eval_binary_op, eval_compare_op, eval_ets_is_null_value,
     eval_static_binary_op, eval_static_cast_op, eval_static_compare_op, eval_static_unary_op,
     eval_switch, eval_truthiness, eval_unary_op, fold_terminator_to_jump, has_static_ty,
 };
+use crate::{FuncPass, clear_or_reset_vec};
+
+/// Reusable temporary buffers for [`Peephole`].
+#[derive(Debug, Default)]
+pub(crate) struct PeepholeScratch {
+    blocks_buf: Vec<BlockId>,
+    insts_buf: Vec<InstId>,
+}
+
+impl PeepholeScratch {
+    pub(crate) fn trim(&mut self) {
+        clear_or_reset_vec(&mut self.blocks_buf);
+        clear_or_reset_vec(&mut self.insts_buf);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_capacity(&self) -> usize {
+        self.blocks_buf.capacity().max(self.insts_buf.capacity())
+    }
+}
 
 /// The peephole pass: local constant folding and branch/switch simplification.
 pub struct Peephole;
 
 impl FuncPass for Peephole {
     fn run(&self, module: &mut Module, func: FuncId) -> bool {
+        let mut scratch = PeepholeScratch::default();
+        self.run_with_scratch(module, func, &mut scratch)
+    }
+}
+
+impl Peephole {
+    pub(crate) fn run_with_scratch(
+        &self,
+        module: &mut Module,
+        func: FuncId,
+        scratch: &mut PeepholeScratch,
+    ) -> bool {
         let mut changed = false;
         let Some(func_data) = module.func(func) else {
             return false;
@@ -52,14 +83,16 @@ impl FuncPass for Peephole {
         let Some(entry) = func_data.entry() else {
             return false;
         };
-        let blocks: Vec<BlockId> = func_data.blocks.clone();
+        scratch.blocks_buf.clear();
+        scratch.blocks_buf.extend_from_slice(&func_data.blocks);
 
-        for bb in blocks {
+        for &bb in &scratch.blocks_buf {
             let Some(block) = module.block(bb) else {
                 continue;
             };
-            let insts: Vec<InstId> = block.insts.clone();
-            for inst_id in insts {
+            scratch.insts_buf.clear();
+            scratch.insts_buf.extend_from_slice(&block.insts);
+            for &inst_id in &scratch.insts_buf {
                 if let Some(folded) = try_fold(module, inst_id) {
                     let cid = module.consts.intern(folded);
                     if let Some(inst) = module.inst_mut(inst_id) {

@@ -3,9 +3,10 @@
 
 use erek_ir::parallel_copy::resolve_parallel_copies;
 use erek_ir::regalloc::{
-    ColorConfig, ColoringConflict, DomColorer, RegAllocHooks, allocate_registers_with_hooks,
-    count_colorable_values, count_colorable_values_with_hooks, merge_try_block_ranges,
-    partition_handler_phi_stores, verify_coloring, verify_coloring_with_hooks,
+    ColorConfig, ColorError, ColoringConflict, DomColorer, RegAllocHooks,
+    allocate_registers_with_hooks, count_colorable_values, count_colorable_values_with_hooks,
+    merge_try_block_ranges, partition_handler_phi_stores, verify_coloring,
+    verify_coloring_with_hooks,
 };
 use erek_ir::{
     BinOp, BlockId, CallKind, Catch, Dialect, FrameAbi, FuncBuilder, FunctionKind, InstId, Module,
@@ -372,4 +373,197 @@ fn regalloc_fusion_hooks_and_coloring_verifier_conflict_detection() {
         verify_coloring_with_hooks(&module, fid, &res2, &cfg_relaxed, &hooks),
         Err(ColoringConflict::UncoloredValue { value }) if value == live_across
     ));
+}
+
+#[test]
+fn dynamic_color_words_high_precolored_forbidden_ranges_overflow_and_catch_phis() {
+    // 1. Tiny 2-value function with high precolored register `v0 -> r500`, low & high
+    //    `forbidden_ranges`, and low & high `initial_in_use`.
+    let mut module = Module::new();
+    let fname = module.sym.intern("high_precolored_two_vals");
+    let mut b = FuncBuilder::new(
+        &mut module,
+        fname,
+        FunctionKind::Function,
+        Dialect::DynamicEcma,
+        FrameAbi::HERMES_DEFAULT,
+        &[Ty::Any],
+    );
+    let p0 = b.param(0).expect("p0");
+    let negated = b.emit_val(
+        Op::UnaryOp {
+            op: UnOp::LogicalNot,
+            operand: p0,
+        },
+        Ty::Any,
+    );
+    b.ret(Some(negated));
+    let fid_tiny = b.finish();
+    assert!(verify_module(&module).is_ok());
+
+    let precolored = [(p0, 500u16)];
+    let forbidden = [(0u16, 3u16), (40_000u16, 128u16)];
+    let initial_in_use = [4u16, 55_000u16];
+    let cfg_high = ColorConfig {
+        first_alloc_color: 0,
+        max_colors: 65_536,
+        precolored: &precolored,
+        forbidden_ranges: &forbidden,
+        initial_in_use: &initial_in_use,
+        ..ColorConfig::default()
+    };
+    let res_high = DomColorer::allocate(&module, fid_tiny, &cfg_high).expect("high precolored");
+    assert_eq!(
+        verify_coloring(&module, fid_tiny, &res_high, &cfg_high),
+        Ok(())
+    );
+    assert_eq!(res_high.color_of(p0), Some(500));
+    // `r0..=r2` are forbidden, so lowest free color for `negated` is `r3`!
+    assert_eq!(res_high.color_of(negated), Some(3));
+    assert_eq!(res_high.num_colors_used, 501);
+
+    // 2. `RegisterOverflow` when precolored register `>= max_colors`:
+    let cfg_pre_oob = ColorConfig {
+        first_alloc_color: 0,
+        max_colors: 500,
+        precolored: &precolored,
+        ..ColorConfig::default()
+    };
+    assert_eq!(
+        DomColorer::allocate(&module, fid_tiny, &cfg_pre_oob).unwrap_err(),
+        ColorError::RegisterOverflow {
+            needed: 501,
+            max: 500,
+        }
+    );
+
+    // 3. `RegisterOverflow` when `first_alloc_color >= max_colors`:
+    let cfg_first_oob = ColorConfig {
+        first_alloc_color: 4,
+        max_colors: 4,
+        ..ColorConfig::default()
+    };
+    assert_eq!(
+        DomColorer::allocate(&module, fid_tiny, &cfg_first_oob).unwrap_err(),
+        ColorError::RegisterOverflow { needed: 5, max: 4 }
+    );
+
+    // 4. Catch-handler phi (`N21`), non-dominated live-in pinning, unreachable dead block,
+    //    and exact `RegisterOverflow` under tight `max_colors`:
+    let cname = module.sym.intern("catch_phi_and_pressure");
+    let mut cb = FuncBuilder::new(
+        &mut module,
+        cname,
+        FunctionKind::Function,
+        Dialect::DynamicEcma,
+        FrameAbi::HERMES_DEFAULT,
+        &[
+            Ty::DynPrim(erek_ir::DynPrim::Number),
+            Ty::DynPrim(erek_ir::DynPrim::Number),
+        ],
+    );
+    let cp0 = cb.param(0).expect("cp0");
+    let cp1 = cb.param(1).expect("cp1");
+    let c_entry = cb.entry_block();
+    let prot_a = cb.new_block();
+    let prot_b = cb.new_block();
+    let handler = cb.new_block();
+    let dead_bb = cb.new_block();
+
+    cb.switch_to_block(handler);
+    let exc_v = cb.exception_param(Ty::Any);
+
+    cb.switch_to_block(c_entry);
+    cb.cond_branch(cp0, prot_a, prot_b);
+
+    cb.switch_to_block(prot_a);
+    let snap_a = cb.emit_val(
+        Op::BinaryOp {
+            op: BinOp::Add,
+            lhs: cp0,
+            rhs: cp1,
+        },
+        Ty::Any,
+    );
+    let _ = cb.emit_val(
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: cp1,
+            this: Some(cp0),
+            args: vec![snap_a],
+        },
+        Ty::Any,
+    );
+    cb.ret(Some(snap_a));
+
+    cb.switch_to_block(prot_b);
+    let snap_b = cb.emit_val(
+        Op::BinaryOp {
+            op: BinOp::Sub,
+            lhs: cp0,
+            rhs: cp1,
+        },
+        Ty::Any,
+    );
+    let _ = cb.emit_val(
+        Op::Call {
+            kind: CallKind::Dynamic,
+            callee: cp1,
+            this: Some(cp0),
+            args: vec![snap_b],
+        },
+        Ty::Any,
+    );
+    cb.ret(Some(snap_b));
+
+    cb.add_try_region(TryRegion {
+        protected: vec![prot_a, prot_b],
+        catches: vec![Catch {
+            handler,
+            exception: exc_v,
+            type_class: None,
+        }],
+    });
+
+    cb.switch_to_block(handler);
+    let h_phi = cb.emit_phi_edges(
+        vec![
+            PhiInput::exceptional(prot_a, snap_a),
+            PhiInput::exceptional(prot_b, snap_b),
+        ],
+        Ty::Any,
+    );
+    let h_res = cb.emit_val(
+        Op::BinaryOp {
+            op: BinOp::Add,
+            lhs: h_phi,
+            rhs: exc_v,
+        },
+        Ty::Any,
+    );
+    cb.ret(Some(h_res));
+
+    cb.switch_to_block(dead_bb);
+    let dead_v = cb.emit_val(Op::Mov { src: cp0 }, Ty::Any);
+    cb.ret(Some(dead_v));
+
+    let fid_catch = cb.finish();
+    assert!(verify_module(&module).is_ok());
+
+    let cfg_catch = ColorConfig::register_vm(2, 65_536);
+    let res_catch = DomColorer::allocate(&module, fid_catch, &cfg_catch).expect("catch phi alloc");
+    assert_eq!(
+        verify_coloring(&module, fid_catch, &res_catch, &cfg_catch),
+        Ok(())
+    );
+    assert_eq!(res_catch.handler_phi_stores.len(), 2);
+    assert!(res_catch.color_of(dead_v).is_some());
+
+    // Tight `max_colors = 3` (`first_alloc_color = 2` -> only 1 general slot `r2` for
+    // simultaneously live `cp0`, `cp1`, and pinned `h_phi`) triggers `RegisterOverflow`.
+    let cfg_tight = ColorConfig::register_vm(2, 3);
+    assert_eq!(
+        DomColorer::allocate(&module, fid_catch, &cfg_tight).unwrap_err(),
+        ColorError::RegisterOverflow { needed: 4, max: 3 }
+    );
 }

@@ -3,10 +3,11 @@
 //! IFDS tabulation engine (`#78`, `#84`, `#96`, `#99`).
 
 use std::collections::VecDeque;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::sync::OnceLock;
 
 use erek_ir::cfg::ExceptionHandlerMap;
-use erek_ir::collections::det_hash;
 pub(super) use erek_ir::collections::{DetHashMap, DetHashSet};
 use erek_ir::{BlockId, FuncId, InstId, Module, Op};
 use hashbrown::HashTable;
@@ -462,6 +463,7 @@ pub(super) struct TabulationState<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle
     graph: Supergraph<'m, 'b>,
     facts: Vec<P::Fact>,
     fact_table: HashTable<u32>,
+    fact_hasher: RandomState,
     zero_id: u32,
     /// Per-function local `AnchorId` bijection (`AnchorId(0)` is always `zero_id`; `#99`).
     anchors: FuncAnchorTable,
@@ -549,6 +551,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         graph: Supergraph<'m, 'b>,
         facts: Vec<P::Fact>,
         fact_table: HashTable<u32>,
+        fact_hasher: RandomState,
         zero_id: u32,
     ) -> Self {
         let num_funcs = module.functions.len();
@@ -562,6 +565,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             graph,
             facts,
             fact_table,
+            fact_hasher,
             zero_id,
             anchors: FuncAnchorTable::new(num_funcs, zero_id),
             fg: FactoredGraph::new(),
@@ -690,7 +694,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
     }
 
     fn try_intern_fact(&mut self, fact: P::Fact) -> Result<u32, ExecutionError> {
-        let hash = det_hash(&fact);
+        let hash = self.fact_hasher.hash_one(&fact);
         let facts_ref = &self.facts;
         if let Some(&id) = self
             .fact_table
@@ -710,8 +714,9 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
             })?;
         self.facts.push(fact);
         let facts_ref = &self.facts;
+        let hasher = &self.fact_hasher;
         self.fact_table
-            .insert_unique(hash, id, |&idx| det_hash(&facts_ref[idx as usize]));
+            .insert_unique(hash, id, |&idx| hasher.hash_one(&facts_ref[idx as usize]));
         if self.global_lane.is_enabled() && id != self.zero_id {
             let is_glob = self
                 .problem
@@ -1184,6 +1189,7 @@ impl<'m, 'b, 'p, P: IfdsProblem, C: CallGraphOracle> TabulationState<'m, 'b, 'p,
         Ok(IfdsResult {
             facts: self.facts,
             fact_table: self.fact_table,
+            fact_hasher: self.fact_hasher,
             anchors: self.anchors,
             node_funcs,
             node_facts,

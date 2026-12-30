@@ -146,11 +146,19 @@ const fn cone_canon_pair(a: u32, b: u32) -> (u32, u32) {
     if a <= b { (a, b) } else { (b, a) }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ConeLeafKey {
+    word_idx: u32,
+    mask: u64,
+}
+
+impl erek_ir::collections::DetKey for ConeLeafKey {}
+
 /// Persistent hash-consed 64-bit-leaf binary Patricia bit-tree DAG over `FuncId`s
 /// (`0` = empty set; `N20` deterministic, zero recursion).
 pub(super) struct FuncConeDag {
     nodes: Vec<ConeNode>,
-    leaf_intern: DetHashMap<(u32, u64), u32>,
+    leaf_intern: DetHashMap<ConeLeafKey, u32>,
     branch_intern: DetHashMap<(u32, u32, u32, u32), u32>,
     union_memo: DetHashMap<(u32, u32), u32>,
     work_stack: Vec<ConeUnionFrame>,
@@ -196,12 +204,16 @@ impl FuncConeDag {
         if mask == 0 {
             return 0;
         }
-        if let Some(&id) = self.leaf_intern.get(&(chunk, mask)) {
+        let key = ConeLeafKey {
+            word_idx: chunk,
+            mask,
+        };
+        if let Some(&id) = self.leaf_intern.get(&key) {
             return id;
         }
         let id = self.nodes.len() as u32;
         self.nodes.push(ConeNode::Leaf { chunk, mask });
-        self.leaf_intern.insert((chunk, mask), id);
+        self.leaf_intern.insert(key, id);
         id
     }
 

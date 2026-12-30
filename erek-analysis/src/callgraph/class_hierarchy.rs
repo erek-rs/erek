@@ -275,6 +275,14 @@ fn hash_ann_value_exact(
     }
 }
 
+#[inline]
+fn mix_static_digest_seed(seed: u64) -> u64 {
+    use core::hash::Hasher as _;
+    let mut h = erek_ir::collections::DetIntHasher::new();
+    h.write_u64(seed);
+    h.finish()
+}
+
 /// Compute a deterministic `u128` structural digest of all module state that
 /// governs [`SharedStaticTypeTables`] using two independent seeded 64-bit
 /// accumulators (`N20`, `#146`).
@@ -302,9 +310,9 @@ pub(crate) fn compute_module_static_digest(module: &Module) -> u128 {
     use core::hash::Hasher;
 
     let mut h_lo = erek_ir::collections::DetIntHasher::new();
-    h_lo.write_u64(erek_ir::collections::det_hash(&0x9e37_79b9_7f4a_7c15u64));
+    h_lo.write_u64(mix_static_digest_seed(0x9e37_79b9_7f4a_7c15));
     let mut h_hi = SecondSeedHasher(erek_ir::collections::DetIntHasher::new());
-    h_hi.write_u64(erek_ir::collections::det_hash(&0xc2b2_ae3d_27d4_eb4fu64));
+    h_hi.write_u64(mix_static_digest_seed(0xc2b2_ae3d_27d4_eb4f));
 
     let sym_len = module.sym.len();
     hash_dual(&sym_len, &mut h_lo, &mut h_hi);

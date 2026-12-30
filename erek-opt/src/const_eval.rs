@@ -44,13 +44,15 @@
 //!     integer [`erek_ir::Op::CondBranch`] truthiness.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
 
+use erek_ir::collections::{DetHashMap, DetHashSet};
 use erek_ir::{
     BinOp, BlockId, CmpOp, Const, ConstId, ConstView, Edge, EdgeKind, FuncId, InstId, LocalScope,
     Module, Op, StaticBinOp, StaticCmpOp, StaticCmpTy, StaticScalarTy, StaticTy, StaticUnOp,
     SwitchCase, SwitchData, Sym, SymbolTable, Ty, UnOp, ValueDef, ValueId, normal_succs,
 };
+
+use crate::{clear_det_set_for_len, clear_or_reset_set, clear_or_reset_vec};
 
 /// Canonical quiet `f64` `NaN` bit pattern (`+qNaN`, `#60`).
 pub const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
@@ -1678,7 +1680,10 @@ pub(crate) fn compatible_subst_ty(old_ty: &Ty, new_ty: &Ty) -> bool {
 /// degenerate self or mutual cycle never loops infinitely.
 #[must_use]
 #[inline]
-pub(crate) fn resolve_subst(replacements: &HashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
+pub(crate) fn resolve_subst(
+    replacements: &DetHashMap<ValueId, ValueId>,
+    mut v: ValueId,
+) -> ValueId {
     for _ in 0..=replacements.len() {
         match replacements.get(&v) {
             Some(&next) if next != v => v = next,
@@ -1693,7 +1698,7 @@ pub(crate) fn resolve_subst(replacements: &HashMap<ValueId, ValueId>, mut v: Val
 pub(crate) fn replace_uses_map_in_func(
     module: &mut Module,
     func_id: FuncId,
-    replacements: &HashMap<ValueId, ValueId>,
+    replacements: &DetHashMap<ValueId, ValueId>,
 ) -> usize {
     if replacements.is_empty() {
         return 0;
@@ -1727,12 +1732,41 @@ pub(crate) fn replace_uses_map_in_func(
     count
 }
 
+/// Reusable tables for [`prune_func_debug_data_with_scratch`].
+#[derive(Debug, Default)]
+pub(crate) struct DebugPruneScratch {
+    live_set: DetHashSet<InstId>,
+    sorted_live: Vec<InstId>,
+}
+
+impl DebugPruneScratch {
+    pub(crate) fn trim(&mut self) {
+        clear_or_reset_set(&mut self.live_set);
+        clear_or_reset_vec(&mut self.sorted_live);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_capacity(&self) -> usize {
+        self.live_set.capacity().max(self.sorted_live.capacity())
+    }
+}
+
 /// Prune dead or out-of-function [`InstId`] references from `func_id`'s
 /// [`erek_ir::DebugData`] (`line_table`, `column_table`, and `local_names`
 /// [`LocalScope`] extents) so [`erek_ir::verify_module`]'s
 /// `DebugInstNotInFunc` / `InstOutOfArena` invariants hold after instruction or
 /// block removal (`N20`).
 pub(crate) fn prune_func_debug_data(module: &mut Module, func_id: FuncId) -> bool {
+    let mut scratch = DebugPruneScratch::default();
+    prune_func_debug_data_with_scratch(module, func_id, &mut scratch)
+}
+
+/// Scratch-reusing implementation of [`prune_func_debug_data`].
+pub(crate) fn prune_func_debug_data_with_scratch(
+    module: &mut Module,
+    func_id: FuncId,
+    scratch: &mut DebugPruneScratch,
+) -> bool {
     let has_debug = module
         .func(func_id)
         .and_then(|f| f.debug.as_ref())
@@ -1745,23 +1779,28 @@ pub(crate) fn prune_func_debug_data(module: &mut Module, func_id: FuncId) -> boo
         return false;
     }
 
-    let blocks: Vec<BlockId> = module
-        .func(func_id)
-        .map(|f| f.blocks.clone())
-        .unwrap_or_default();
-    let mut live_set: HashSet<InstId> = HashSet::new();
-    let mut sorted_live: Vec<InstId> = Vec::new();
-    for bb in blocks {
-        let Some(block) = module.block(bb) else {
-            continue;
-        };
-        for &iid in &block.insts {
-            if module.inst(iid).is_some() && live_set.insert(iid) {
-                sorted_live.push(iid);
+    let total_insts: usize = module.func(func_id).map_or(0, |f| {
+        f.blocks
+            .iter()
+            .filter_map(|&bb| module.block(bb))
+            .map(|b| b.insts.len())
+            .sum()
+    });
+    clear_det_set_for_len(&mut scratch.live_set, total_insts);
+    scratch.sorted_live.clear();
+    if let Some(func) = module.func(func_id) {
+        for &bb in &func.blocks {
+            let Some(block) = module.block(bb) else {
+                continue;
+            };
+            for &iid in &block.insts {
+                if module.inst(iid).is_some() && scratch.live_set.insert(iid) {
+                    scratch.sorted_live.push(iid);
+                }
             }
         }
     }
-    sorted_live.sort_unstable_by_key(|id| id.index());
+    scratch.sorted_live.sort_unstable_by_key(|id| id.index());
 
     let Some(dbg) = module.func_mut(func_id).and_then(|f| f.debug.as_mut()) else {
         return false;
@@ -1770,14 +1809,14 @@ pub(crate) fn prune_func_debug_data(module: &mut Module, func_id: FuncId) -> boo
 
     let old_lines = dbg.line_table.len();
     dbg.line_table
-        .retain(|entry| live_set.contains(&entry.inst));
+        .retain(|entry| scratch.live_set.contains(&entry.inst));
     if dbg.line_table.len() != old_lines {
         changed = true;
     }
 
     let old_cols = dbg.column_table.len();
     dbg.column_table
-        .retain(|entry| live_set.contains(&entry.inst));
+        .retain(|entry| scratch.live_set.contains(&entry.inst));
     if dbg.column_table.len() != old_cols {
         changed = true;
     }
@@ -1786,14 +1825,14 @@ pub(crate) fn prune_func_debug_data(module: &mut Module, func_id: FuncId) -> boo
         let Some(scope) = ln.scope else {
             continue;
         };
-        if live_set.contains(&scope.start) && live_set.contains(&scope.end) {
+        if scratch.live_set.contains(&scope.start) && scratch.live_set.contains(&scope.end) {
             continue;
         }
-        let s_idx = sorted_live.partition_point(|&id| id < scope.start);
-        let e_idx = sorted_live.partition_point(|&id| id <= scope.end);
+        let s_idx = scratch.sorted_live.partition_point(|&id| id < scope.start);
+        let e_idx = scratch.sorted_live.partition_point(|&id| id <= scope.end);
         let new_scope = if s_idx < e_idx {
-            let start = sorted_live[s_idx];
-            let end = sorted_live[e_idx - 1];
+            let start = scratch.sorted_live[s_idx];
+            let end = scratch.sorted_live[e_idx - 1];
             (start.index() <= end.index()).then_some(LocalScope { start, end })
         } else {
             None

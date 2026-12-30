@@ -11,7 +11,8 @@ use erek_ir::{ClassId, FuncId, InstId, Sym};
 use crate::fact::{HeapKey, TaintBase, TaintFact};
 
 use super::channel::{
-    ChannelObserverIndex, DecodedScopeKey, EntryRoot, POST_ENTRY_POS, is_escaped_wildcard_site,
+    ChannelObserverIndex, DecodedScopeKey, EntryRoot, POST_ENTRY_POS, ProjKey,
+    is_escaped_wildcard_site,
 };
 use super::lex_env::is_synthetic_slot_sym;
 use super::{DetHashMap, DetHashSet, FuncBitSet, TaintProblem};
@@ -27,6 +28,8 @@ pub(super) enum ChannelBaseKey {
     HeapUnknown,
     HeapSite(InstId),
 }
+
+impl erek_ir::collections::DetKey for ChannelBaseKey {}
 
 impl ChannelBaseKey {
     #[inline]
@@ -97,8 +100,13 @@ pub(super) struct StickyPrefixDelivery {
     pub(super) obs_pid_funcs: DetHashMap<u32, (u32, Box<[FuncId]>)>,
 }
 
-pub(super) type StickyDeliveryMap =
-    RefCell<DetHashMap<(ChannelBaseKey, FieldChain), StickyPrefixDelivery>>;
+/// Key `(ChannelBaseKey, sticky_prefix)` for [`StickyDeliveryMap`] (`#99`, `N20`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct StickyDeliveryKey(pub(super) ChannelBaseKey, pub(super) FieldChain);
+
+impl erek_ir::collections::DetKey for StickyDeliveryKey {}
+
+pub(super) type StickyDeliveryMap = RefCell<DetHashMap<StickyDeliveryKey, StickyPrefixDelivery>>;
 
 /// Precomputed bitset of untainted `EntryRoot::UserCall` roots reachable from a
 /// global-channel publisher at a fixed `tainted_uc_epoch` (`#99`, `N20`).
@@ -162,14 +170,14 @@ impl ChannelObserverIndex {
             if cp == *fields {
                 continue;
             }
-            if self.is_proj_scope_emitted(&(wild_site, cp.clone()), target_scope) {
+            if self.is_proj_scope_emitted(&ProjKey(wild_site, cp.clone()), target_scope) {
                 return true;
             }
             if let Some(batch_id) = sticky_batch_id
                 && let Some(sub) = self
                     .sticky_delivery
                     .borrow()
-                    .get(&(ChannelBaseKey::HeapSite(wild_site), cp))
+                    .get(&StickyDeliveryKey(ChannelBaseKey::HeapSite(wild_site), cp))
                 && let Some(batch) = self.proj_root_batches.borrow().get(batch_id)
                 && (batch.min_pos >= POST_ENTRY_POS || batch.min_pos >= sub.max_obs_pos)
                 && self.is_pid_bitset_subset(&batch.pids_bits, &sub.any_pos_pids)
@@ -197,7 +205,7 @@ impl ChannelObserverIndex {
                 continue;
             }
             let cp = build_sticky_prefix(elems, m);
-            if cp != *fields && self.is_proj_root_emitted(&(wild_site, cp), root_idx) {
+            if cp != *fields && self.is_proj_root_emitted(&ProjKey(wild_site, cp), root_idx) {
                 return true;
             }
         }
@@ -222,14 +230,14 @@ impl<'m> TaintProblem<'m> {
         };
         idx.sticky_bases.borrow_mut().insert(base_key);
         let mut map = idx.sticky_delivery.borrow_mut();
-        let entry =
-            map.entry((base_key, tf.fields.clone()))
-                .or_insert_with(|| StickyPrefixDelivery {
-                    any_pos_pids: FuncBitSet::new(idx.num_profiles),
-                    observer_pids: FuncBitSet::new(idx.num_profiles),
-                    max_obs_pos: 0,
-                    obs_pid_funcs: DetHashMap::default(),
-                });
+        let entry = map
+            .entry(StickyDeliveryKey(base_key, tf.fields.clone()))
+            .or_insert_with(|| StickyPrefixDelivery {
+                any_pos_pids: FuncBitSet::new(idx.num_profiles),
+                observer_pids: FuncBitSet::new(idx.num_profiles),
+                max_obs_pos: 0,
+                obs_pid_funcs: DetHashMap::default(),
+            });
         entry.any_pos_pids.or_with(newly_delivered);
         entry.observer_pids.or_with(obs_bs);
         if self.harness.has_entry_order && !new_obs_entries.is_empty() {
@@ -281,7 +289,7 @@ impl<'m> TaintProblem<'m> {
             return;
         };
         let mut map = idx.sticky_delivery.borrow_mut();
-        let Some(sub) = map.get_mut(&(base_key, tf.fields.clone())) else {
+        let Some(sub) = map.get_mut(&StickyDeliveryKey(base_key, tf.fields.clone())) else {
             return;
         };
         let mut changed = false;
@@ -348,7 +356,7 @@ impl<'m> TaintProblem<'m> {
             if cp == tf.fields {
                 continue;
             }
-            let Some(sub) = map.get_mut(&(base_key, cp)) else {
+            let Some(sub) = map.get_mut(&StickyDeliveryKey(base_key, cp)) else {
                 continue;
             };
             if check_entry_order && pub_min_pos < sub.max_obs_pos {

@@ -97,9 +97,9 @@
 //! - **[`preset`]** — `"ohos"` / `"rn"` / `"rnoh"` [`TaintPreset`]s, shared
 //!   [`preset::rnoh_composite_platform`], and `taint.toml` configuration parser.
 //! - **[`observer`]** — terminal-free [`PipelineObserver`] ([`ForensicWarning`],
-//!   [`PhaseTiming`], [`CollectedDiagnostics`]) and caller-owned `8 MiB`-stack
-//!   [`PoolConfig`] (zero writes to `stdout`/`stderr`, zero global allocator or
-//!   global Rayon pool mutation).
+//!   [`PhaseTiming`], [`CollectedDiagnostics`]), caller-owned `8 MiB`-stack
+//!   [`PoolConfig`], and [`PoolExec`] ([`ir::exec::Executor`]; zero writes to
+//!   `stdout`/`stderr`, zero global allocator or global Rayon pool mutation).
 //! - **[`pipeline`]** — one-shot `info`, `dis`, `asm`, `decompile`, `analyze`,
 //!   `taint`, and `rewrite` pipelines returning typed reports and
 //!   [`pipeline::WrittenArtifact`] / [`pipeline::SplitWriteStats`].
@@ -203,7 +203,7 @@ pub use error::{ErekError, ErrorKind, Result};
 pub use input::{ExtractedModule, InputModule, ModuleSelection};
 pub use observer::{
     CollectedDiagnostics, DEFAULT_WORKER_STACK_BYTES, ExecOptions, ForensicWarning, NoopObserver,
-    PhaseTiming, PipelineObserver, PoolConfig,
+    PhaseTiming, PipelineObserver, PoolConfig, PoolExec,
 };
 pub use preset::TaintPreset;
 

@@ -63,10 +63,10 @@ mod summaries;
 
 pub use self::global_lane::GlobalOrigin;
 
-use std::hash::Hash;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hash};
 use std::sync::OnceLock;
 
-use erek_ir::collections::det_hash;
 use erek_ir::{FuncId, InstId, Module};
 use hashbrown::HashTable;
 
@@ -770,12 +770,13 @@ pub struct PathEdge<D> {
 }
 
 /// The solver's result: everything tabulation computed, queryable.
-#[derive(Debug)]
 pub struct IfdsResult<D> {
     /// Interned fact ID → client fact.
     facts: Vec<D>,
-    /// Client fact → interned `u32` index into `facts` (lookup-only deterministic integer mixer; `N20`).
+    /// Client fact → interned `u32` index into `facts` (lookup-only SipHash index; `N20`).
     fact_table: HashTable<u32>,
+    /// Per-solver randomized SipHash state backing `fact_table`.
+    fact_hasher: RandomState,
     /// Per-function local `AnchorId` bijection (`AnchorId(0)` is always `zero`; `#99`).
     anchors: FuncAnchorTable,
     /// Owning `FuncId::raw()` (`u32::MAX` if `None`) per entry in `node_facts` (`#99`).
@@ -808,6 +809,30 @@ pub struct IfdsResult<D> {
     capped: bool,
 }
 
+impl<D: core::fmt::Debug> core::fmt::Debug for IfdsResult<D> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IfdsResult")
+            .field("facts", &self.facts)
+            .field("fact_table_len", &self.fact_table.len())
+            .field("anchors", &self.anchors)
+            .field("node_funcs", &self.node_funcs)
+            .field("node_facts", &self.node_facts)
+            .field("node_anchors", &self.node_anchors)
+            .field("anchor_slab", &self.anchor_slab)
+            .field("total_path_edges", &self.total_path_edges)
+            .field("sparse_bypassed_calls", &self.sparse_bypassed_calls)
+            .field("global_origins", &self.global_origins)
+            .field("global_origin_lookup", &self.global_origin_lookup)
+            .field("node_csr", &self.node_csr)
+            .field("ordered_edges", &self.ordered_edges)
+            .field("csr", &self.csr)
+            .field("path_edges", &self.path_edges)
+            .field("steps_taken", &self.steps_taken)
+            .field("capped", &self.capped)
+            .finish()
+    }
+}
+
 impl<D: Clone> Clone for IfdsResult<D> {
     fn clone(&self) -> Self {
         let node_csr = match self.node_csr.get() {
@@ -829,6 +854,7 @@ impl<D: Clone> Clone for IfdsResult<D> {
         Self {
             facts: self.facts.clone(),
             fact_table: self.fact_table.clone(),
+            fact_hasher: self.fact_hasher.clone(),
             anchors: self.anchors.clone(),
             node_funcs: self.node_funcs.clone(),
             node_facts: self.node_facts.clone(),
@@ -1511,7 +1537,7 @@ impl<D: Clone + Eq + Hash> IfdsResult<D> {
     /// Look up the interned `u32` ID of `fact`, if `fact` was interned during tabulation.
     #[must_use]
     pub fn id_of_fact(&self, fact: &D) -> Option<u32> {
-        let hash = det_hash(fact);
+        let hash = self.fact_hasher.hash_one(fact);
         self.fact_table
             .find(hash, |&idx| self.facts[idx as usize] == *fact)
             .copied()
@@ -1616,6 +1642,8 @@ pub struct IfdsSolver<'m, 'p, P: IfdsProblem, C: CallGraphOracle> {
     facts: Vec<P::Fact>,
     /// Reverse interning index (`P::Fact` hash → `u32` id into `facts`; lookup-only).
     fact_table: HashTable<u32>,
+    /// Per-solver randomized SipHash state backing `fact_table`.
+    fact_hasher: RandomState,
     /// Interned ID of `problem.zero()` (always `0`).
     zero_id: u32,
 }
@@ -1625,11 +1653,14 @@ impl<'m, 'p, P: IfdsProblem, C: CallGraphOracle> IfdsSolver<'m, 'p, P, C> {
     /// per visited function during [`Self::solve`] / [`Self::solve_with_block_func`].
     pub fn new(module: &'m Module, problem: &'p P, callgraph: &'p C, config: IfdsConfig) -> Self {
         let zero = problem.zero();
-        let zero_hash = det_hash(&zero);
+        let fact_hasher = RandomState::new();
+        let zero_hash = fact_hasher.hash_one(&zero);
         let mut facts = Vec::with_capacity(1);
         let mut fact_table = HashTable::with_capacity(1);
         facts.push(zero);
-        fact_table.insert_unique(zero_hash, 0, |&idx| det_hash(&facts[idx as usize]));
+        fact_table.insert_unique(zero_hash, 0, |&idx| {
+            fact_hasher.hash_one(&facts[idx as usize])
+        });
         IfdsSolver {
             module,
             problem,
@@ -1638,6 +1669,7 @@ impl<'m, 'p, P: IfdsProblem, C: CallGraphOracle> IfdsSolver<'m, 'p, P, C> {
             shared_block_func: None,
             facts,
             fact_table,
+            fact_hasher,
             zero_id: 0,
         }
     }
@@ -1735,6 +1767,7 @@ impl<'m, 'p, P: IfdsProblem, C: CallGraphOracle> IfdsSolver<'m, 'p, P, C> {
             graph,
             self.facts,
             self.fact_table,
+            self.fact_hasher,
             self.zero_id,
         );
         let res = state.try_run()?;

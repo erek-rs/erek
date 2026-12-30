@@ -432,7 +432,25 @@ pub(super) type EnterRootsSlice = std::rc::Rc<[(u32, u32)]>;
 pub(super) type EnterRootsMemo<K> = std::cell::RefCell<DetHashMap<K, EnterRootsSlice>>;
 pub(super) type PidReach3cMemo =
     std::cell::RefCell<DetHashMap<u32, Option<std::rc::Rc<MultiSourceCfgReach>>>>;
-pub(super) type ProjKey = (InstId, FieldChain);
+/// Escaped wildcard-site projection key `(wild_site, fields)` (`#99`, `N20`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ProjKey(pub(super) InstId, pub(super) FieldChain);
+
+impl erek_ir::collections::DetKey for ProjKey {}
+
+/// Interned sorted `EntryRoot` index slice (`[u32]`) for profile and
+/// `ProjRootBatch` deduplication (`#99`, `N20`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ProjRootSetKey(pub(super) Box<[u32]>);
+
+impl std::borrow::Borrow<[u32]> for ProjRootSetKey {
+    #[inline]
+    fn borrow(&self) -> &[u32] {
+        &self.0
+    }
+}
+
+impl erek_ir::collections::DetKey for ProjRootSetKey {}
 pub(super) type OverflowCase3PubEntry = (u32, Option<ClassId>, bool);
 pub(super) type OverflowCase3PubMap =
     std::cell::RefCell<DetHashMap<(u32, Option<ClassId>, u32, bool), u32>>;
@@ -507,7 +525,7 @@ pub(super) struct ChannelObserverIndex {
     pub(super) allowed_id_by_global: std::cell::RefCell<DetHashMap<Sym, u32>>,
     pub(super) allowed_id_by_modvar: std::cell::RefCell<DetHashMap<(ClassId, u32), u32>>,
     pub(super) proj_root_batches: std::cell::RefCell<Vec<ProjRootBatch>>,
-    pub(super) batch_id_by_roots: std::cell::RefCell<DetHashMap<Box<[u32]>, u32>>,
+    pub(super) batch_id_by_roots: std::cell::RefCell<DetHashMap<ProjRootSetKey, u32>>,
     pub(super) batch_3c_memo: Batch3cMemo,
     pub(super) batch_hpub_memo: BatchHpubMemo,
     pub(super) proj_emitted_scopes: std::cell::RefCell<DetHashSet<(ProjKey, u32)>>,
@@ -2358,7 +2376,7 @@ impl<'m> TaintProblem<'m> {
         };
         let n_funcs = module.functions.len();
         let owner_opt = escaped_wildcard_owner(wild_site);
-        let proj_key = (wild_site, tf.fields.clone());
+        let proj_key = ProjKey(wild_site, tf.fields.clone());
         let mk_proj_fact = || {
             Fact::of(TaintFact {
                 base: TaintBase::Heap(HeapKey::weak(wild_site)),

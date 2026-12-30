@@ -25,8 +25,8 @@ use super::channel::{
     DecodedScopeKey, EnterRootsSlice, EntryRoot, FuncInstCfg, HARNESS_PUB_TAG,
     HARNESS_ROOT_ENTER_TAG, HARNESS_ROOT_MASK, LEX_CLASS_PUB_TAG, MultiSourceCfgReach,
     OVERFLOW_CASE3_PUB_TAG, POST_ENTRY_POS, PROJ_CASE3_BASE_TAG, PROJ_ROOT_BATCH_TAG,
-    PUB_INST_MASK, PidGroupedPostings, ProjKey, SiteObserverPostings, USER_ROOT_PUB_TAG,
-    UserCallRootMap,
+    PUB_INST_MASK, PidGroupedPostings, ProjKey, ProjRootSetKey, SiteObserverPostings,
+    USER_ROOT_PUB_TAG, UserCallRootMap,
 };
 use super::channel_subsumption::CandUcSet;
 use super::indexes::is_any_index_compatible_prop_str;
@@ -38,7 +38,20 @@ use super::{DetHashMap, DetHashSet, FuncBitSet, InteropPropAccess, TaintProblem}
 // per-call order pruning and fall back to conservative whole-SCC `EntryRoot::UserScc` indexing.
 const MAX_USER_ROOT_BLOCKS: usize = 512;
 
-pub(super) type AllowedIdBySliceMemo = std::cell::RefCell<DetHashMap<Box<[(u32, u32)]>, u32>>;
+/// Interned sorted `(root_idx, h_idx)` enter-root slice key (`#99`, `N20`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct AllowedRootsKey(pub(super) Box<[(u32, u32)]>);
+
+impl std::borrow::Borrow<[(u32, u32)]> for AllowedRootsKey {
+    #[inline]
+    fn borrow(&self) -> &[(u32, u32)] {
+        &self.0
+    }
+}
+
+impl erek_ir::collections::DetKey for AllowedRootsKey {}
+
+pub(super) type AllowedIdBySliceMemo = std::cell::RefCell<DetHashMap<AllowedRootsKey, u32>>;
 pub(super) type Batch3cMemo =
     std::cell::RefCell<DetHashMap<(u32, u32, Option<FuncId>), Option<u32>>>;
 pub(super) type BatchHpubMemo =
@@ -91,7 +104,7 @@ impl RawSiteObserverPostings {
     }
 }
 
-fn finalize_postings<K: Eq + std::hash::Hash>(
+fn finalize_postings<K: Eq + std::hash::Hash + erek_ir::collections::DetKey>(
     raw: DetHashMap<K, Vec<CandInst>>,
 ) -> DetHashMap<K, Box<[CandInst]>> {
     let mut out = DetHashMap::with_capacity_and_hasher(raw.len(), Default::default());
@@ -103,7 +116,7 @@ fn finalize_postings<K: Eq + std::hash::Hash>(
     out
 }
 
-fn finalize_grouped_postings<K: Eq + std::hash::Hash>(
+fn finalize_grouped_postings<K: Eq + std::hash::Hash + erek_ir::collections::DetKey>(
     raw: DetHashMap<K, Vec<CandInst>>,
 ) -> DetHashMap<K, PidGroupedPostings> {
     let mut out = DetHashMap::with_capacity_and_hasher(raw.len(), Default::default());
@@ -568,7 +581,7 @@ impl<'m> TaintProblem<'m> {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let mut profile_of_func = vec![u32::MAX; n_funcs];
-        let mut profile_interner: DetHashMap<Box<[u32]>, u32> = DetHashMap::default();
+        let mut profile_interner: DetHashMap<ProjRootSetKey, u32> = DetHashMap::default();
         let mut profile_roots: Vec<Box<[u32]>> = Vec::new();
         let mut raw_funcs_of_profile: Vec<Vec<FuncId>> = Vec::new();
         for &fid in &active_user_funcs {
@@ -579,14 +592,15 @@ impl<'m> TaintProblem<'m> {
                     .max()
                     .unwrap_or(0);
             }
-            let r_slice: Box<[u32]> = roots_of_func[fid.index()].clone().into_boxed_slice();
-            let pid = if let Some(&existing) = profile_interner.get(&r_slice) {
+            let r_vec = &roots_of_func[fid.index()];
+            let pid = if let Some(&existing) = profile_interner.get(r_vec.as_slice()) {
                 existing
             } else {
                 let next_id = profile_roots.len() as u32;
+                let r_slice: Box<[u32]> = r_vec.as_slice().into();
                 profile_roots.push(r_slice.clone());
                 raw_funcs_of_profile.push(Vec::new());
-                profile_interner.insert(r_slice, next_id);
+                profile_interner.insert(ProjRootSetKey(r_slice), next_id);
                 next_id
             };
             profile_of_func[fid.index()] = pid;
@@ -2437,7 +2451,7 @@ impl ChannelObserverIndex {
         }
         let mut by_id = self.allowed_slice_by_id.borrow_mut();
         let id = by_id.len() as u32;
-        let key: Box<[(u32, u32)]> = Box::from(slice.as_ref());
+        let key = AllowedRootsKey(Box::from(slice.as_ref()));
         by_id.push(slice);
         self.allowed_id_by_slice.borrow_mut().insert(key, id);
         id
@@ -2500,7 +2514,7 @@ impl ChannelObserverIndex {
         });
         self.batch_id_by_roots
             .borrow_mut()
-            .insert(roots.into_boxed_slice(), id);
+            .insert(ProjRootSetKey(roots.into_boxed_slice()), id);
         Some(id)
     }
 

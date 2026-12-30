@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::cfg::{DomTree, ExceptionHandlerMap, compute_rpo, normal_succs};
+use crate::cfg::{ExceptionHandlerMap, IndexedDom, compute_rpo, normal_succs};
 use crate::collections::{
     DetHashMap, DetHashSet, det_hash_map_with_capacity, det_hash_set_with_capacity,
 };
@@ -17,12 +17,6 @@ use super::types::{
     ColorConfig, ColorError, DefaultRegAllocHooks, FnSkipHooks, HandlerStorePlan, RegAllocHooks,
     ValueOrder, partition_handler_phi_stores_with_options,
 };
-
-#[derive(Clone, Copy)]
-enum DomStep {
-    Enter(BlockId),
-    Exit,
-}
 
 #[inline]
 pub(super) fn bit_test(words: &[u64], bit: usize) -> bool {
@@ -221,7 +215,6 @@ struct RpoTopology {
     is_handler_idx: Vec<bool>,
     handler_exc_by_block: Vec<Vec<ValueId>>,
     handler_exc_ordered: Vec<(BlockId, ValueId)>,
-    exc_map: Option<ExceptionHandlerMap>,
     normal_succ_indices: Vec<Vec<usize>>,
     exc_succ_indices: Vec<Vec<usize>>,
     has_normal_pred: Vec<bool>,
@@ -298,7 +291,6 @@ impl RpoTopology {
             is_handler_idx,
             handler_exc_by_block,
             handler_exc_ordered,
-            exc_map,
             normal_succ_indices,
             exc_succ_indices,
             has_normal_pred,
@@ -604,7 +596,6 @@ pub fn allocate_registers_with_hooks<H: RegAllocHooks>(
         is_handler_idx,
         handler_exc_by_block,
         handler_exc_ordered,
-        exc_map,
         normal_succ_indices,
         exc_succ_indices,
         has_normal_pred,
@@ -987,22 +978,61 @@ pub fn allocate_registers_with_hooks<H: RegAllocHooks>(
         }
     }
 
-    let color_words = 65_536usize.div_ceil(64);
-    let mut base_forbidden_colors = vec![0u64; color_words];
+    for &(_, r) in config.precolored {
+        if u32::from(r) >= config.max_colors {
+            return Err(ColorError::RegisterOverflow {
+                needed: u32::from(r) + 1,
+                max: config.max_colors,
+            });
+        }
+    }
+
     let first_alloc = usize::from(config.first_alloc_color);
-    for c in 0..first_alloc.min(65_536) {
+    let hard_limit = config.max_colors.min(65_536) as usize;
+    let forbidden_ranges_total_len = config
+        .forbidden_ranges
+        .iter()
+        .fold(0usize, |acc, &(_, len)| {
+            acc.saturating_add(usize::from(len))
+        });
+    let forbidden_upper = first_alloc
+        .saturating_add(config.initial_in_use.len())
+        .saturating_add(forbidden_ranges_total_len)
+        .saturating_add(config.precolored.len());
+    let max_valid_precolored_plus_one = config
+        .precolored
+        .iter()
+        .map(|&(_, r)| usize::from(r) + 1)
+        .max()
+        .unwrap_or(0);
+    let needed_bound = forbidden_upper
+        .saturating_add(num_vals)
+        .saturating_add(1)
+        .max(max_valid_precolored_plus_one);
+    let color_bound = hard_limit.min(needed_bound);
+    let color_words = color_bound.div_ceil(64).max(1);
+    let color_cap = color_words * 64;
+
+    let mut base_forbidden_colors = vec![0u64; color_words];
+    for c in 0..first_alloc.min(color_bound) {
         bit_set(&mut base_forbidden_colors, c);
     }
-    for c in (config.max_colors.min(65_536) as usize)..65_536 {
+    for c in color_bound..color_cap {
         bit_set(&mut base_forbidden_colors, c);
     }
     for &c in config.initial_in_use {
-        bit_set(&mut base_forbidden_colors, usize::from(c));
+        let idx = usize::from(c);
+        if idx < color_bound {
+            bit_set(&mut base_forbidden_colors, idx);
+        }
     }
     for &(start, len) in config.forbidden_ranges {
-        let end = u32::from(start).saturating_add(u32::from(len)).min(65_536) as usize;
-        for c in usize::from(start)..end {
-            bit_set(&mut base_forbidden_colors, c);
+        let start_idx = usize::from(start);
+        let end = (u32::from(start).saturating_add(u32::from(len)) as usize).min(color_bound);
+        if start_idx < end {
+            for c in start_idx..end {
+                bit_set(&mut base_forbidden_colors, c);
+            }
         }
     }
 
@@ -1011,12 +1041,6 @@ pub fn allocate_registers_with_hooks<H: RegAllocHooks>(
 
     let mut pin_forbidden = base_forbidden_colors.clone();
     for &(val, r) in config.precolored {
-        if u32::from(r) >= config.max_colors {
-            return Err(ColorError::RegisterOverflow {
-                needed: u32::from(r) + 1,
-                max: config.max_colors,
-            });
-        }
         if let Some(&bit) = val_to_bit.get(&val)
             && val_color[bit].is_none()
         {
@@ -1037,39 +1061,47 @@ pub fn allocate_registers_with_hooks<H: RegAllocHooks>(
         max_reg_plus_one = max_reg_plus_one.max(u32::from(slot) + 1);
     }
 
-    let dom = match &exc_map {
-        Some(em) => DomTree::compute_augmented_with_map(module, func_id, em),
-        None => DomTree::compute_augmented(module, func_id),
-    };
-    if let Some(ref dt) = dom {
-        for (b_idx, &bb) in rpo.iter().enumerate() {
-            if !dt.is_reachable(bb) {
-                continue;
+    let mut dom_offsets = Vec::with_capacity(num_blocks + 1);
+    let mut dom_targets = Vec::with_capacity(num_blocks * 2);
+    dom_offsets.push(0);
+    for b_idx in 0..num_blocks {
+        let norm = &normal_succ_indices[b_idx];
+        for &si in norm {
+            dom_targets.push(si as u32);
+        }
+        for &hi in &exc_succ_indices[b_idx] {
+            if !norm.contains(&hi) {
+                dom_targets.push(hi as u32);
             }
-            for (w_idx, &word) in live_in_bits[b_idx].iter().enumerate() {
-                let mut w = word;
-                while w != 0 {
-                    let tz = w.trailing_zeros() as usize;
-                    let bit = (w_idx << 6) + tz;
-                    w &= w - 1;
-                    if val_color[bit].is_some() {
-                        continue;
-                    }
-                    let dominates_use = match def_b_idx[bit] {
-                        Some(def_idx) => {
-                            let def_bb = rpo[def_idx];
-                            def_idx != b_idx && dt.is_reachable(def_bb) && dt.dominates(def_bb, bb)
-                        }
-                        None => false,
-                    };
-                    if !dominates_use {
-                        let slot =
-                            find_lowest_free_color(&pin_forbidden, first_alloc, config.max_colors)?;
-                        val_color[bit] = Some(slot);
-                        bit_set(&mut pin_forbidden, usize::from(slot));
-                        bit_set(&mut base_forbidden_colors, usize::from(slot));
-                        max_reg_plus_one = max_reg_plus_one.max(u32::from(slot) + 1);
-                    }
+        }
+        dom_offsets.push(dom_targets.len() as u32);
+    }
+    let idom = IndexedDom::compute_csr(num_blocks, &dom_offsets, &dom_targets);
+
+    for (b_idx, block_live_in) in live_in_bits.iter().enumerate() {
+        if !idom.is_reachable(b_idx) {
+            continue;
+        }
+        for (w_idx, &word) in block_live_in.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                let bit = (w_idx << 6) + tz;
+                w &= w - 1;
+                if val_color[bit].is_some() {
+                    continue;
+                }
+                let dominates_use = match def_b_idx[bit] {
+                    Some(def_idx) => def_idx != b_idx && idom.dominates(def_idx, b_idx),
+                    None => false,
+                };
+                if !dominates_use {
+                    let slot =
+                        find_lowest_free_color(&pin_forbidden, first_alloc, config.max_colors)?;
+                    val_color[bit] = Some(slot);
+                    bit_set(&mut pin_forbidden, usize::from(slot));
+                    bit_set(&mut base_forbidden_colors, usize::from(slot));
+                    max_reg_plus_one = max_reg_plus_one.max(u32::from(slot) + 1);
                 }
             }
         }
@@ -1102,40 +1134,21 @@ pub fn allocate_registers_with_hooks<H: RegAllocHooks>(
         max_reg_plus_one: &mut max_reg_plus_one,
     };
 
-    let entry = rpo[0];
     let mut visited_blocks = vec![false; num_blocks];
-    if let Some(ref dt) = dom
-        && dt.is_reachable(entry)
-    {
-        let mut dom_stack: Vec<DomStep> = vec![DomStep::Enter(entry)];
-        let mut children_buf: Vec<(usize, BlockId)> = Vec::new();
-        while let Some(step) = dom_stack.pop() {
-            match step {
-                DomStep::Enter(bb) => {
-                    let Some(&b_idx) = bb_to_idx.get(&bb) else {
-                        continue;
-                    };
-                    if visited_blocks[b_idx] {
-                        continue;
-                    }
-                    visited_blocks[b_idx] = true;
-                    let undo_mark = worker.undo_log.len();
-                    worker.color_block(b_idx, bb)?;
-                    worker.unwind_to(undo_mark);
+    if idom.is_reachable(0) {
+        let mut dom_stack: Vec<usize> = Vec::with_capacity(num_blocks);
+        dom_stack.push(0);
+        while let Some(b_idx) = dom_stack.pop() {
+            if visited_blocks[b_idx] {
+                continue;
+            }
+            visited_blocks[b_idx] = true;
+            let undo_mark = worker.undo_log.len();
+            worker.color_block(b_idx, rpo[b_idx])?;
+            worker.unwind_to(undo_mark);
 
-                    dom_stack.push(DomStep::Exit);
-                    children_buf.clear();
-                    for &child in dt.dom_children(bb) {
-                        if let Some(&c_idx) = bb_to_idx.get(&child) {
-                            children_buf.push((c_idx, child));
-                        }
-                    }
-                    children_buf.sort_unstable_by_key(|&(c_idx, _)| c_idx);
-                    for &(_, child) in children_buf.iter().rev() {
-                        dom_stack.push(DomStep::Enter(child));
-                    }
-                }
-                DomStep::Exit => {}
+            for &child_u32 in idom.children(b_idx).iter().rev() {
+                dom_stack.push(child_u32 as usize);
             }
         }
     }

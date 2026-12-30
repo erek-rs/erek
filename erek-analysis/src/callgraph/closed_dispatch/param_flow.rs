@@ -2474,9 +2474,15 @@ const fn decode_callable(packed: u32) -> (FuncId, bool) {
     (FuncId::new(packed >> 1), (packed & 1) != 0)
 }
 
+/// Packed `(ValueId, InstId)` lookup key (`(v.raw() << 32) | iid.raw()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PackedAtKey(u64);
+
+impl erek_ir::collections::DetKey for PackedAtKey {}
+
 #[inline]
-const fn pack_val_inst(v: ValueId, iid: InstId) -> u64 {
-    ((v.raw() as u64) << 32) | (iid.raw() as u64)
+const fn pack_val_inst(v: ValueId, iid: InstId) -> PackedAtKey {
+    PackedAtKey(((v.raw() as u64) << 32) | (iid.raw() as u64))
 }
 
 fn site_is_pta_unmodeled_unsealed_new(
@@ -2774,7 +2780,7 @@ struct AffixPatternKey {
 #[derive(Default)]
 pub(super) struct AffixTable {
     entries: Vec<AffixPatternKey>,
-    intern_map: DetHashMap<AffixPatternKey, u32>,
+    intern_map: HashMap<AffixPatternKey, u32>,
     canon_idx_bits: BitSet,
     sym_match_cache: DetHashMap<Sym, Box<[u32]>>,
     compat_affixes: Vec<Box<[u32]>>,
@@ -5613,6 +5619,8 @@ struct StorePostingKey {
     field: SiteCalField,
 }
 
+impl erek_ir::collections::DetKey for StorePostingKey {}
+
 #[derive(Default)]
 struct StorePostingCache {
     seen_targets: HybridBitSet,
@@ -5868,6 +5876,14 @@ enum EmitSourceKey {
     Val { root_val: ValueId, lane: u8 },
     Inst { iid: InstId, subkey: u64, lane: u8 },
 }
+
+impl erek_ir::collections::DetKey for EmitSourceKey {}
+
+/// Deterministic 64-bit word-fold signature for interning `HybridBitSet` subsite batches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SubsiteBatchSig(u64);
+
+impl erek_ir::collections::DetKey for SubsiteBatchSig {}
 
 #[derive(Clone, Copy)]
 enum EmitBase {
@@ -6543,16 +6559,16 @@ struct ReopenSolver<'a> {
     pta_site_idx_sub_watchers: DetHashMap<u32, HybridBitSet>,
     pta_site_all_cal_watchers: DetHashMap<u32, HybridBitSet>,
     pta_site_all_sub_watchers: DetHashMap<u32, HybridBitSet>,
-    subscribed_named_cal_at: DetHashMap<(u64, Sym), HybridBitSet>,
-    subscribed_named_sub_at: DetHashMap<(u64, Sym), HybridBitSet>,
-    subscribed_wildcard_cal_at: DetHashMap<u64, HybridBitSet>,
-    subscribed_wildcard_sub_at: DetHashMap<u64, HybridBitSet>,
-    subscribed_affix_cal_at: DetHashMap<u64, HybridBitSet>,
-    subscribed_affix_sub_at: DetHashMap<u64, HybridBitSet>,
-    subscribed_idx_cal_at: DetHashMap<u64, HybridBitSet>,
-    subscribed_idx_sub_at: DetHashMap<u64, HybridBitSet>,
-    subscribed_all_cal_at: DetHashMap<u64, HybridBitSet>,
-    subscribed_all_sub_at: DetHashMap<u64, HybridBitSet>,
+    subscribed_named_cal_at: DetHashMap<(PackedAtKey, Sym), HybridBitSet>,
+    subscribed_named_sub_at: DetHashMap<(PackedAtKey, Sym), HybridBitSet>,
+    subscribed_wildcard_cal_at: DetHashMap<PackedAtKey, HybridBitSet>,
+    subscribed_wildcard_sub_at: DetHashMap<PackedAtKey, HybridBitSet>,
+    subscribed_affix_cal_at: DetHashMap<PackedAtKey, HybridBitSet>,
+    subscribed_affix_sub_at: DetHashMap<PackedAtKey, HybridBitSet>,
+    subscribed_idx_cal_at: DetHashMap<PackedAtKey, HybridBitSet>,
+    subscribed_idx_sub_at: DetHashMap<PackedAtKey, HybridBitSet>,
+    subscribed_all_cal_at: DetHashMap<PackedAtKey, HybridBitSet>,
+    subscribed_all_sub_at: DetHashMap<PackedAtKey, HybridBitSet>,
     dyn_val_watchers: DetHashMap<ValueId, HybridBitSet>,
     store_target_root_watchers: DetHashMap<ValueId, HybridBitSet>,
     mod_slot_watchers: DetHashMap<ModuleSlotRef, HybridBitSet>,
@@ -6563,12 +6579,12 @@ struct ReopenSolver<'a> {
     val_ora_csites: DenseValBitSets,
     val_ora_csites_empty: BitSet,
     val_oracle_empty: BitSet,
-    oracle_nonempty: DetHashMap<u64, AllocSiteSet>,
-    oracle_empty: DetHashSet<u64>,
-    subscribed_ora_val_at: DetHashSet<u64>,
-    subscribed_anc_val_at: DetHashMap<u64, HybridBitSet>,
-    subscribed_flag_val_at: DetHashMap<u64, HybridBitSet>,
-    static_recv_unsealed_cache: DetHashMap<u64, bool>,
+    oracle_nonempty: DetHashMap<PackedAtKey, AllocSiteSet>,
+    oracle_empty: DetHashSet<PackedAtKey>,
+    subscribed_ora_val_at: DetHashSet<PackedAtKey>,
+    subscribed_anc_val_at: DetHashMap<PackedAtKey, HybridBitSet>,
+    subscribed_flag_val_at: DetHashMap<PackedAtKey, HybridBitSet>,
+    static_recv_unsealed_cache: DetHashMap<PackedAtKey, bool>,
     val_pta_cal_plan: DetHashMap<ValueId, PtaCalPlan>,
 
     // Fast non-emptiness guards for dense site bitsets
@@ -6655,7 +6671,7 @@ struct ReopenSolver<'a> {
     csite_written_syms: DetHashMap<u32, HybridBitSet>,
     csite_written_affixes: DetHashMap<u32, HybridBitSet>,
     subsite_batches: Vec<HybridBitSet>,
-    subsite_batch_intern: DetHashMap<u64, Vec<u32>>,
+    subsite_batch_intern: DetHashMap<SubsiteBatchSig, Vec<u32>>,
     store_sub_emits: DetHashMap<EmitSourceKey, StoreSubEmit>,
     store_posting_caches: DetHashMap<StorePostingKey, StorePostingCache>,
     sym_batches: DetHashMap<Sym, FieldBatchGroup>,
@@ -7197,9 +7213,9 @@ struct SpreadConeSiteMatcher<'a> {
     oracle: &'a dyn ClosedDispatchOracle,
     loc_indep: bool,
     may_val: DetHashMap<ValueId, Option<AllocSiteSet>>,
-    may_at: DetHashMap<u64, Option<AllocSiteSet>>,
+    may_at: DetHashMap<PackedAtKey, Option<AllocSiteSet>>,
     known_val: DetHashMap<ValueId, Option<AllocSiteSet>>,
-    known_at: DetHashMap<u64, Option<AllocSiteSet>>,
+    known_at: DetHashMap<PackedAtKey, Option<AllocSiteSet>>,
     copy_lookup: Option<PropCopyLookup>,
 }
 
@@ -10743,7 +10759,10 @@ impl<'a> ReopenSolver<'a> {
             h = (h ^ u64::from(w)).wrapping_mul(0x517c_c1b7_2722_0a95);
             h = (h ^ mask).wrapping_mul(0x517c_c1b7_2722_0a95);
         });
-        let bucket = self.subsite_batch_intern.entry(h).or_default();
+        let bucket = self
+            .subsite_batch_intern
+            .entry(SubsiteBatchSig(h))
+            .or_default();
         for &cand in bucket.iter() {
             let existing = &self.subsite_batches[cand as usize];
             if existing.len() == set.len() && set.iter().all(|x| existing.contains(x)) {

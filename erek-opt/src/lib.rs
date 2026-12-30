@@ -28,11 +28,11 @@
 //! - **No panics on data**: arena lookups return `Option` and passes skip any
 //!   construct that cannot be rewritten soundly.
 //!
-//! # Fixed Two-Round Pass Schedule & Opt-In Inlining
+//! # Fixed Two-Round Pass Schedule, Reusable [`OptScratch`] & Opt-In Inlining
 //!
-//! [`optimize_func`] (and [`optimize_module`] across every non-empty function
-//! body) executes a deterministic two-round pass schedule with conditional
-//! trailing copy/dead-code cleanup:
+//! [`optimize_func`], [`optimize_func_with_scratch`], and [`optimize_module`]
+//! (across every non-empty function body) execute a deterministic two-round
+//! pass schedule with conditional trailing copy/dead-code cleanup:
 //!
 //! 1. **Round 1**: [`peephole::Peephole`] → [`sccp::Sccp`] → [`dce::Adce`] →
 //!    [`dce::CfgSimplify`] → [`copyprop::CopyProp`]
@@ -43,6 +43,17 @@
 //!    chain, a final [`dce::Adce`] + [`dce::CfgSimplify`] pair sweeps the
 //!    orphaned instructions, non-throwing [`erek_ir::EdgeKind::Exceptional`]
 //!    edges, and stale [`erek_ir::DebugData`] entries.
+//!
+//! Single-ID pass lookup tables use [`erek_ir::collections::DetHashMap`] /
+//! [`erek_ir::collections::DetHashSet`], while lookup-only multi-ID edge/pair
+//! tables use `RandomState` hash tables inside [`OptScratch`] to prevent
+//! adversarial branch-pair probe chains (with zero hash-order iteration
+//! anywhere, `N20`). [`optimize_module`] allocates one [`OptScratch`] and
+//! reuses its buffers across all functions—shrinking oversized inner-loop
+//! tables immediately and resetting any table that grew past `4,096` entries on
+//! an outlier function so steady-state scratch memory remains `< 1 MiB`—and
+//! callers driving custom function loops can reuse an [`OptScratch::new`]
+//! directly via [`optimize_func_with_scratch`].
 //!
 //! | Module | Entrypoint | Responsibility |
 //! | :--- | :--- | :--- |
@@ -216,13 +227,207 @@ pub mod inline;
 pub mod peephole;
 pub mod sccp;
 
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use erek_ir::collections::{DetHashMap, DetHashSet, DetKey};
 use erek_ir::{FuncId, Module};
+
+/// Maximum capacity retained per internal [`OptScratch`] buffer or hash table
+/// across function boundaries (`< 1 MiB` steady-state scratch footprint).
+pub(crate) const MAX_RETAINED_SCRATCH_CAP: usize = 4_096;
+
+#[inline]
+pub(crate) fn clear_or_reset_vec<T>(v: &mut Vec<T>) {
+    if v.capacity() > MAX_RETAINED_SCRATCH_CAP {
+        *v = Vec::new();
+    } else {
+        v.clear();
+    }
+}
+
+#[inline]
+pub(crate) fn clear_or_reset_deque<T>(q: &mut VecDeque<T>) {
+    if q.capacity() > MAX_RETAINED_SCRATCH_CAP {
+        *q = VecDeque::new();
+    } else {
+        q.clear();
+    }
+}
+
+#[inline]
+pub(crate) fn clear_or_reset_map<K: DetKey, V>(m: &mut DetHashMap<K, V>) {
+    if m.capacity() > MAX_RETAINED_SCRATCH_CAP {
+        *m = DetHashMap::default();
+    } else {
+        m.clear();
+    }
+}
+
+#[inline]
+pub(crate) fn clear_or_reset_set<T: DetKey>(s: &mut DetHashSet<T>) {
+    if s.capacity() > MAX_RETAINED_SCRATCH_CAP {
+        *s = DetHashSet::default();
+    } else {
+        s.clear();
+    }
+}
+
+#[inline]
+pub(crate) fn clear_or_reset_std_map<K, V>(m: &mut HashMap<K, V>) {
+    if m.capacity() > MAX_RETAINED_SCRATCH_CAP {
+        *m = HashMap::new();
+    } else {
+        m.clear();
+    }
+}
+
+#[inline]
+pub(crate) fn clear_or_reset_std_set<T>(s: &mut HashSet<T>) {
+    if s.capacity() > MAX_RETAINED_SCRATCH_CAP {
+        *s = HashSet::new();
+    } else {
+        s.clear();
+    }
+}
+
+#[inline]
+pub(crate) fn clear_det_set_for_len<T: DetKey>(set: &mut DetHashSet<T>, incoming_len: usize) {
+    if set.capacity() > incoming_len.saturating_mul(4).max(64) {
+        *set = DetHashSet::default();
+    } else {
+        set.clear();
+    }
+}
+
+#[inline]
+pub(crate) fn clear_det_map_for_len<K: DetKey, V>(map: &mut DetHashMap<K, V>, incoming_len: usize) {
+    if map.capacity() > incoming_len.saturating_mul(4).max(64) {
+        *map = DetHashMap::default();
+    } else {
+        map.clear();
+    }
+}
+
+#[inline]
+pub(crate) fn clear_std_set_for_len<T>(set: &mut HashSet<T>, incoming_len: usize) {
+    if set.capacity() > incoming_len.saturating_mul(4).max(64) {
+        *set = HashSet::new();
+    } else {
+        set.clear();
+    }
+}
+
+#[inline]
+pub(crate) fn clear_std_map_for_len<K, V>(map: &mut HashMap<K, V>, incoming_len: usize) {
+    if map.capacity() > incoming_len.saturating_mul(4).max(64) {
+        *map = HashMap::new();
+    } else {
+        map.clear();
+    }
+}
+
+/// Reusable deterministic scratch tables and temporary buffers across
+/// [`optimize_func_with_scratch`] and [`optimize_module`] (`N20`).
+///
+/// Reusing one `OptScratch` across many function optimizations eliminates
+/// per-function hash-table and block/instruction buffer allocations while
+/// resetting any table that exceeded `4,096` entries on an outlier function so
+/// steady-state retained memory stays under `1 MiB`.
+#[derive(Debug, Default)]
+pub struct OptScratch {
+    pub(crate) peephole: peephole::PeepholeScratch,
+    pub(crate) sccp: sccp::SccpScratch,
+    pub(crate) adce: dce::AdceScratch,
+    pub(crate) cfg: dce::CfgSimplifyScratch,
+    pub(crate) copyprop: copyprop::CopyPropScratch,
+    pub(crate) debug: const_eval::DebugPruneScratch,
+}
+
+impl OptScratch {
+    /// Construct an empty reusable scratch arena for
+    /// [`optimize_func_with_scratch`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn trim_after_func(&mut self) {
+        self.peephole.trim();
+        self.sccp.trim();
+        self.adce.trim();
+        self.cfg.trim();
+        self.copyprop.trim();
+        self.debug.trim();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_retained_capacity(&self) -> usize {
+        self.peephole
+            .max_capacity()
+            .max(self.sccp.max_capacity())
+            .max(self.adce.max_capacity())
+            .max(self.cfg.max_capacity())
+            .max(self.copyprop.max_capacity())
+            .max(self.debug.max_capacity())
+    }
+}
 
 /// A function-level optimization pass.
 pub trait FuncPass {
     /// Run the pass on `func` within `module`.
     /// Returns `true` if the IR was modified.
     fn run(&self, module: &mut Module, func: FuncId) -> bool;
+}
+
+/// Run the fixed two-round optimization pipeline on a single function (`func`),
+/// reusing caller-supplied [`OptScratch`] tables (`N20`):
+///
+/// 1. **Round 1**: [`peephole::Peephole`] → [`sccp::Sccp`] → [`dce::Adce`] →
+///    [`dce::CfgSimplify`] → [`copyprop::CopyProp`]
+/// 2. **Round 2 (cleanup)**: [`peephole::Peephole`] → [`dce::Adce`] →
+///    [`dce::CfgSimplify`] → [`copyprop::CopyProp`], followed by conditional
+///    trailing [`dce::Adce`] + [`dce::CfgSimplify`] whenever Round 2
+///    [`copyprop::CopyProp`] folds newly exposed trivial phis or copies.
+///
+/// Any internal scratch buffer or hash table that grew beyond `4,096` entries
+/// during `func` is reset to empty default capacity before returning.
+///
+/// Returns `true` if any pass modified `module`.
+pub fn optimize_func_with_scratch(
+    module: &mut Module,
+    func: FuncId,
+    scratch: &mut OptScratch,
+) -> bool {
+    let mut changed = false;
+
+    // Round 1: peephole → sccp → adce + cfg simplify → copyprop
+    changed |= peephole::Peephole.run_with_scratch(module, func, &mut scratch.peephole);
+    changed |= sccp::Sccp.run_with_scratch(module, func, &mut scratch.sccp);
+    changed |= dce::Adce.run_with_scratch(module, func, &mut scratch.adce, &mut scratch.debug);
+    changed |=
+        dce::CfgSimplify.run_with_scratch(module, func, &mut scratch.cfg, &mut scratch.debug);
+    changed |= copyprop::CopyProp.run_with_scratch(
+        module,
+        func,
+        &mut scratch.copyprop,
+        &mut scratch.debug,
+    );
+
+    // Round 2: peephole → adce + cfg simplify → trailing copyprop (`R3-A12`)
+    changed |= peephole::Peephole.run_with_scratch(module, func, &mut scratch.peephole);
+    changed |= dce::Adce.run_with_scratch(module, func, &mut scratch.adce, &mut scratch.debug);
+    changed |=
+        dce::CfgSimplify.run_with_scratch(module, func, &mut scratch.cfg, &mut scratch.debug);
+    if copyprop::CopyProp.run_with_scratch(module, func, &mut scratch.copyprop, &mut scratch.debug)
+    {
+        changed = true;
+        let _ = dce::Adce.run_with_scratch(module, func, &mut scratch.adce, &mut scratch.debug);
+        let _ =
+            dce::CfgSimplify.run_with_scratch(module, func, &mut scratch.cfg, &mut scratch.debug);
+    }
+
+    scratch.trim_after_func();
+    changed
 }
 
 /// Run the fixed two-round optimization pipeline on a single function (`func`):
@@ -234,34 +439,22 @@ pub trait FuncPass {
 ///    trailing [`dce::Adce`] + [`dce::CfgSimplify`] whenever Round 2
 ///    [`copyprop::CopyProp`] folds newly exposed trivial phis or copies.
 ///
+/// Callers optimizing multiple functions sequentially should prefer allocating
+/// one [`OptScratch::new`] and calling [`optimize_func_with_scratch`] (or
+/// [`optimize_module`]).
+///
 /// Returns `true` if any pass modified `module`.
 pub fn optimize_func(module: &mut Module, func: FuncId) -> bool {
-    let mut changed = false;
-
-    // Round 1: peephole → sccp → adce + cfg simplify → copyprop
-    changed |= peephole::Peephole.run(module, func);
-    changed |= sccp::Sccp.run(module, func);
-    changed |= dce::Adce.run(module, func);
-    changed |= dce::CfgSimplify.run(module, func);
-    changed |= copyprop::CopyProp.run(module, func);
-
-    // Round 2: peephole → adce + cfg simplify → trailing copyprop (`R3-A12`)
-    changed |= peephole::Peephole.run(module, func);
-    changed |= dce::Adce.run(module, func);
-    changed |= dce::CfgSimplify.run(module, func);
-    if copyprop::CopyProp.run(module, func) {
-        changed = true;
-        let _ = dce::Adce.run(module, func);
-        let _ = dce::CfgSimplify.run(module, func);
-    }
-
-    changed
+    let mut scratch = OptScratch::new();
+    optimize_func_with_scratch(module, func, &mut scratch)
 }
 
-/// Run the optimization pipeline on all functions in the module. Bodyless
+/// Run the optimization pipeline on all functions in the module, reusing a
+/// single [`OptScratch`] across all non-empty function bodies. Bodyless
 /// functions (external/native declarations) are skipped.
 pub fn optimize_module(module: &mut Module) -> bool {
     let func_count = module.functions.len();
+    let mut scratch = OptScratch::new();
     let mut changed = false;
     for i in 0..func_count {
         let func_id = FuncId::new(i as u32);
@@ -271,7 +464,7 @@ pub fn optimize_module(module: &mut Module) -> bool {
         if func.blocks.is_empty() {
             continue;
         }
-        changed |= optimize_func(module, func_id);
+        changed |= optimize_func_with_scratch(module, func_id, &mut scratch);
     }
     changed
 }
@@ -956,5 +1149,1271 @@ mod tests {
             Some(&1)
         );
         assert!(verify_module(&b_mod).is_ok());
+    }
+
+    #[test]
+    fn unit_opt_scratch_outlier_trim_and_multi_func_bit_exact_parity() {
+        use erek_ir::{
+            Catch, Dialect, FrameAbi, Signature, SourceLang, StaticBinOp, StaticCmpOp, StaticCmpTy,
+            StaticScalarTy, StaticTy, StaticUnOp, SwitchCase, SwitchData, TryRegion,
+        };
+
+        let emit_typed = |module: &mut Module, bb: BlockId, op: Op, ty: Ty| -> (InstId, ValueId) {
+            let iid = InstId::new(module.insts.len() as u32);
+            let vid = ValueId::new(module.values.len() as u32);
+            module.values.push(Value {
+                def: ValueDef::Inst(iid),
+                ty,
+            });
+            module.insts.push(Inst {
+                op,
+                result: Some(vid),
+                block: bb,
+                loc: None,
+            });
+            module.blocks[bb.index()].insts.push(iid);
+            (iid, vid)
+        };
+
+        let add_block = |module: &mut Module, fid: FuncId, preds: Vec<Edge>| -> BlockId {
+            let bb = BlockId::new(module.blocks.len() as u32);
+            module.blocks.push(Block {
+                preds,
+                insts: Vec::new(),
+            });
+            module.functions[fid.index()].blocks.push(bb);
+            bb
+        };
+
+        let mut base = Module::new();
+        let dyn_cid = add_global_class(&mut base);
+
+        let arkts_sym = base.sym.intern("LETSGLOBAL;");
+        let static_cid = ClassId::new(base.classes.len() as u32);
+        let mut static_cls = ClassData::new(arkts_sym, arkts_sym);
+        static_cls.role = ClassRole::Global;
+        static_cls.source_lang = SourceLang::ArkTS;
+        base.classes.push(static_cls);
+
+        let err_sym = base.sym.intern("Lstd/core/ArithmeticError;");
+        let err_cid = ClassId::new(base.classes.len() as u32);
+        let mut err_cls = ClassData::new(err_sym, err_sym);
+        err_cls.source_lang = SourceLang::ArkTS;
+        err_cls.modifiers |= Modifiers::EXTERNAL;
+        base.classes.push(err_cls);
+
+        // Function 0: normal warm-up function with diamond Phi + Mov + DebugData.
+        let (f_warm, warm_entry) = new_func(&mut base, dyn_cid, "f0_warmup");
+        let warm_left = add_block(
+            &mut base,
+            f_warm,
+            vec![Edge {
+                from: warm_entry,
+                kind: EdgeKind::Normal,
+            }],
+        );
+        let warm_right = add_block(
+            &mut base,
+            f_warm,
+            vec![Edge {
+                from: warm_entry,
+                kind: EdgeKind::Normal,
+            }],
+        );
+        let warm_join = add_block(
+            &mut base,
+            f_warm,
+            vec![
+                Edge {
+                    from: warm_left,
+                    kind: EdgeKind::Normal,
+                },
+                Edge {
+                    from: warm_right,
+                    kind: EdgeKind::Normal,
+                },
+            ],
+        );
+        let c_true = base.consts.intern(Const::Bool(true));
+        let c_seven = base.consts.intern(Const::number(7.0));
+        let c_nine = base.consts.intern(Const::number(9.0));
+        let (i_wt, v_wt) = emit_val(&mut base, warm_entry, Op::LoadConst(c_true));
+        emit_void(
+            &mut base,
+            warm_entry,
+            Op::CondBranch {
+                cond: v_wt,
+                true_dest: warm_left,
+                false_dest: warm_right,
+            },
+        );
+        let (_, v_w7) = emit_val(&mut base, warm_left, Op::LoadConst(c_seven));
+        let (i_wmov, v_w7m) = emit_val(&mut base, warm_left, Op::Mov { src: v_w7 });
+        emit_void(&mut base, warm_left, Op::Branch { dest: warm_join });
+        let (i_wdead, v_w9) = emit_val(&mut base, warm_right, Op::LoadConst(c_nine));
+        emit_void(&mut base, warm_right, Op::Branch { dest: warm_join });
+        let (_, v_wphi) = emit_val(
+            &mut base,
+            warm_join,
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(warm_left, v_w7m),
+                    PhiInput::normal(warm_right, v_w9),
+                ],
+            },
+        );
+        let i_wret = emit_void(
+            &mut base,
+            warm_join,
+            Op::Return {
+                value: Some(v_wphi),
+            },
+        );
+        let loc_sym = base.sym.intern("loc0");
+        base.functions[f_warm.index()].debug = Some(DebugData {
+            source_file: None,
+            source_code: None,
+            line_table: vec![
+                LineEntry {
+                    inst: i_wt,
+                    line: 10,
+                },
+                LineEntry {
+                    inst: i_wdead,
+                    line: 20,
+                },
+            ],
+            column_table: vec![
+                ColumnEntry {
+                    inst: i_wmov,
+                    column: 3,
+                },
+                ColumnEntry {
+                    inst: i_wret,
+                    column: 5,
+                },
+            ],
+            param_names: Vec::new(),
+            local_names: vec![LocalName {
+                name: loc_sym,
+                ty: None,
+                scope: Some(LocalScope {
+                    start: i_wmov,
+                    end: i_wret,
+                }),
+            }],
+            scope_names: None,
+        });
+
+        // Function 1: outlier mega-function exceeding MAX_RETAINED_SCRATCH_CAP (> 4,096).
+        let (f_mega, mega_entry) = new_func(&mut base, dyn_cid, "f1_outlier_mega");
+        let p_mega = ValueId::new(base.values.len() as u32);
+        base.values.push(Value {
+            def: ValueDef::Param(0),
+            ty: Ty::Any,
+        });
+        base.functions[f_mega.index()].params.push(p_mega);
+        let c_one = base.consts.intern(Const::number(1.0));
+        let c_two = base.consts.intern(Const::number(2.0));
+        let (_, mut mega_acc) = emit_val(&mut base, mega_entry, Op::LoadConst(c_one));
+        let (_, v_two) = emit_val(&mut base, mega_entry, Op::LoadConst(c_two));
+        let mut cur_bb = mega_entry;
+        let mut mega_line_entries = Vec::new();
+        for step in 0..1_500u32 {
+            // 3 value-producing ops per iteration -> 4,500+ instructions & values (> 4,096).
+            let (i_add, v_sum) = emit_val(
+                &mut base,
+                cur_bb,
+                Op::BinaryOp {
+                    op: BinOp::Add,
+                    lhs: mega_acc,
+                    rhs: v_two,
+                },
+            );
+            let (_, _dead_mul) = emit_val(
+                &mut base,
+                cur_bb,
+                Op::BinaryOp {
+                    op: BinOp::Mul,
+                    lhs: v_sum,
+                    rhs: v_two,
+                },
+            );
+            let (_, v_mov) = emit_val(&mut base, cur_bb, Op::Mov { src: v_sum });
+            mega_acc = v_mov;
+            mega_line_entries.push(LineEntry {
+                inst: i_add,
+                line: step + 1,
+            });
+            if step % 250 == 249 {
+                let next_bb = add_block(
+                    &mut base,
+                    f_mega,
+                    vec![Edge {
+                        from: cur_bb,
+                        kind: EdgeKind::Normal,
+                    }],
+                );
+                emit_void(&mut base, cur_bb, Op::Branch { dest: next_bb });
+                cur_bb = next_bb;
+            }
+        }
+        let (_, mega_live) = emit_val(
+            &mut base,
+            cur_bb,
+            Op::BinaryOp {
+                op: BinOp::Add,
+                lhs: p_mega,
+                rhs: mega_acc,
+            },
+        );
+        emit_void(
+            &mut base,
+            cur_bb,
+            Op::Return {
+                value: Some(mega_live),
+            },
+        );
+        base.functions[f_mega.index()].debug = Some(DebugData {
+            source_file: None,
+            source_code: None,
+            line_table: mega_line_entries,
+            column_table: Vec::new(),
+            param_names: Vec::new(),
+            local_names: Vec::new(),
+            scope_names: None,
+        });
+
+        // Function 2: TryRegion with both throwing and folded non-throwing protected blocks + catch Phi.
+        let (f_try, try_entry) = new_func(&mut base, dyn_cid, "f2_try_region");
+        let try_b1 = add_block(
+            &mut base,
+            f_try,
+            vec![Edge {
+                from: try_entry,
+                kind: EdgeKind::Normal,
+            }],
+        );
+        let try_b2 = add_block(
+            &mut base,
+            f_try,
+            vec![Edge {
+                from: try_b1,
+                kind: EdgeKind::Normal,
+            }],
+        );
+        let catch_bb = add_block(
+            &mut base,
+            f_try,
+            vec![
+                Edge {
+                    from: try_b1,
+                    kind: EdgeKind::Exceptional,
+                },
+                Edge {
+                    from: try_b2,
+                    kind: EdgeKind::Exceptional,
+                },
+            ],
+        );
+        let exit_bb = add_block(
+            &mut base,
+            f_try,
+            vec![
+                Edge {
+                    from: try_b2,
+                    kind: EdgeKind::Normal,
+                },
+                Edge {
+                    from: catch_bb,
+                    kind: EdgeKind::Normal,
+                },
+            ],
+        );
+        let c10 = base.consts.intern(Const::number(10.0));
+        let c20 = base.consts.intern(Const::number(20.0));
+        let (_, v10) = emit_val(&mut base, try_entry, Op::LoadConst(c10));
+        let (_, v20) = emit_val(&mut base, try_entry, Op::LoadConst(c20));
+        emit_void(&mut base, try_entry, Op::Branch { dest: try_b1 });
+        let g_sym = base.sym.intern("mightThrow");
+        let (_, v_glob) = emit_val(
+            &mut base,
+            try_b1,
+            Op::TryGetGlobal {
+                name: g_sym,
+                default: None,
+            },
+        );
+        emit_void(&mut base, try_b1, Op::Branch { dest: try_b2 });
+        // Untyped BinaryOp over two constants initially has `may_throw` until folded to LoadConst!
+        let (_, v_fold30) = emit_val(
+            &mut base,
+            try_b2,
+            Op::BinaryOp {
+                op: BinOp::Add,
+                lhs: v10,
+                rhs: v20,
+            },
+        );
+        let (_, v_try_res) = emit_val(
+            &mut base,
+            try_b2,
+            Op::BinaryOp {
+                op: BinOp::Add,
+                lhs: v_glob,
+                rhs: v_fold30,
+            },
+        );
+        emit_void(&mut base, try_b2, Op::Branch { dest: exit_bb });
+        let exc_val = ValueId::new(base.values.len() as u32);
+        base.values.push(Value {
+            def: ValueDef::ExceptionParam(catch_bb),
+            ty: Ty::Any,
+        });
+        base.functions[f_try.index()].try_regions.push(TryRegion {
+            protected: vec![try_b1, try_b2],
+            catches: vec![Catch {
+                type_class: None,
+                handler: catch_bb,
+                exception: exc_val,
+            }],
+        });
+        let (_, v_cphi) = emit_val(
+            &mut base,
+            catch_bb,
+            Op::Phi {
+                entries: vec![
+                    PhiInput::new(
+                        Edge {
+                            from: try_b1,
+                            kind: EdgeKind::Exceptional,
+                        },
+                        v10,
+                    ),
+                    PhiInput::new(
+                        Edge {
+                            from: try_b2,
+                            kind: EdgeKind::Exceptional,
+                        },
+                        v20,
+                    ),
+                ],
+            },
+        );
+        let (_, v_catch_sum) = emit_val(
+            &mut base,
+            catch_bb,
+            Op::BinaryOp {
+                op: BinOp::Add,
+                lhs: v_cphi,
+                rhs: exc_val,
+            },
+        );
+        emit_void(&mut base, catch_bb, Op::Branch { dest: exit_bb });
+        let (_, v_exit_phi) = emit_val(
+            &mut base,
+            exit_bb,
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(try_b2, v_try_res),
+                    PhiInput::normal(catch_bb, v_catch_sum),
+                ],
+            },
+        );
+        emit_void(
+            &mut base,
+            exit_bb,
+            Op::Return {
+                value: Some(v_exit_phi),
+            },
+        );
+
+        // Function 3: Switch (`===` folding + uniform Switch collapse) + empty jump + chain + Phi + Mov.
+        let (f_sw, sw_entry) = new_func(&mut base, dyn_cid, "f3_switch_phi_mov");
+        let p_sw = ValueId::new(base.values.len() as u32);
+        base.values.push(Value {
+            def: ValueDef::Param(0),
+            ty: Ty::Any,
+        });
+        base.functions[f_sw.index()].params.push(p_sw);
+        let sw_arm0 = add_block(
+            &mut base,
+            f_sw,
+            vec![Edge {
+                from: sw_entry,
+                kind: EdgeKind::Normal,
+            }],
+        );
+        let sw_arm1 = add_block(
+            &mut base,
+            f_sw,
+            vec![Edge {
+                from: sw_entry,
+                kind: EdgeKind::Normal,
+            }],
+        );
+        let sw_def = add_block(
+            &mut base,
+            f_sw,
+            vec![Edge {
+                from: sw_entry,
+                kind: EdgeKind::Normal,
+            }],
+        );
+        let sw_empty = add_block(
+            &mut base,
+            f_sw,
+            vec![Edge {
+                from: sw_arm1,
+                kind: EdgeKind::Normal,
+            }],
+        );
+        let sw_tail = add_block(
+            &mut base,
+            f_sw,
+            vec![
+                Edge {
+                    from: sw_arm0,
+                    kind: EdgeKind::Normal,
+                },
+                Edge {
+                    from: sw_empty,
+                    kind: EdgeKind::Normal,
+                },
+                Edge {
+                    from: sw_def,
+                    kind: EdgeKind::Normal,
+                },
+            ],
+        );
+        let sw_final = add_block(
+            &mut base,
+            f_sw,
+            vec![Edge {
+                from: sw_tail,
+                kind: EdgeKind::Normal,
+            }],
+        );
+        let c_neg0 = base.consts.intern(Const::number(-0.0));
+        let c_pos0 = base.consts.intern(Const::number(0.0));
+        let c_42 = base.consts.intern(Const::number(42.0));
+        let c_77 = base.consts.intern(Const::number(77.0));
+        let (_, v_disc) = emit_val(&mut base, sw_entry, Op::LoadConst(c_neg0));
+        emit_void(
+            &mut base,
+            sw_entry,
+            Op::Switch(Box::new(SwitchData {
+                discriminant: v_disc,
+                cases: vec![
+                    SwitchCase::new(c_42, sw_arm0),
+                    SwitchCase::new(c_pos0, sw_arm1), // -0.0 === +0.0 matches arm1!
+                ],
+                default_dest: sw_def,
+            })),
+        );
+        let (_, v_a0) = emit_val(&mut base, sw_arm0, Op::LoadConst(c_42));
+        emit_void(&mut base, sw_arm0, Op::Branch { dest: sw_tail });
+        let (_, v_a1) = emit_val(&mut base, sw_arm1, Op::LoadConst(c_77));
+        let (_, v_a1_m1) = emit_val(&mut base, sw_arm1, Op::Mov { src: v_a1 });
+        let (_, v_a1_m2) = emit_val(&mut base, sw_arm1, Op::Mov { src: v_a1_m1 });
+        emit_void(&mut base, sw_arm1, Op::Branch { dest: sw_empty });
+        emit_void(&mut base, sw_empty, Op::Branch { dest: sw_tail });
+        let (_, v_ad) = emit_val(&mut base, sw_def, Op::LoadConst(c_one));
+        emit_void(&mut base, sw_def, Op::Branch { dest: sw_tail });
+        let (_, v_sw_phi) = emit_val(
+            &mut base,
+            sw_tail,
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(sw_arm0, v_a0),
+                    PhiInput::normal(sw_empty, v_a1_m2),
+                    PhiInput::normal(sw_def, v_ad),
+                ],
+            },
+        );
+        // Uniform-target Switch on parameter collapses to Branch(sw_final).
+        emit_void(
+            &mut base,
+            sw_tail,
+            Op::Switch(Box::new(SwitchData {
+                discriminant: p_sw,
+                cases: vec![SwitchCase::new(c_42, sw_final)],
+                default_dest: sw_final,
+            })),
+        );
+        emit_void(
+            &mut base,
+            sw_final,
+            Op::Return {
+                value: Some(v_sw_phi),
+            },
+        );
+
+        // Function 4: Dialect::StaticArkTS fixed-width arithmetic, cast, nullvalue, & non-zero div TryRegion.
+        let st_sym = base.sym.intern("f4_static_arkts");
+        let f_static = FuncId::new(base.functions.len() as u32);
+        let mut st_fn = FunctionData::new(static_cid, st_sym, FunctionKind::Function);
+        st_fn.dialect = Dialect::StaticArkTS;
+        st_fn.modifiers = Modifiers::PUBLIC | Modifiers::STATIC;
+        st_fn.frame_abi = FrameAbi::for_static_arkts(true);
+        st_fn.sig = Some(Signature {
+            param_tys: vec![Ty::Static(StaticTy::I32)],
+            return_ty: Some(Ty::Static(StaticTy::I32)),
+        });
+        let p_st = ValueId::new(base.values.len() as u32);
+        base.values.push(Value {
+            def: ValueDef::Param(0),
+            ty: Ty::Static(StaticTy::I32),
+        });
+        st_fn.params.push(p_st);
+        let st_entry = BlockId::new(base.blocks.len() as u32);
+        base.blocks.push(Block::default());
+        st_fn.blocks.push(st_entry);
+        base.functions.push(st_fn);
+        base.classes[static_cid.index()].methods.push(f_static);
+
+        let st_div_bb = add_block(
+            &mut base,
+            f_static,
+            vec![Edge {
+                from: st_entry,
+                kind: EdgeKind::Normal,
+            }],
+        );
+        let st_true_bb = add_block(
+            &mut base,
+            f_static,
+            vec![Edge {
+                from: st_div_bb,
+                kind: EdgeKind::Normal,
+            }],
+        );
+        let st_false_bb = add_block(
+            &mut base,
+            f_static,
+            vec![Edge {
+                from: st_div_bb,
+                kind: EdgeKind::Normal,
+            }],
+        );
+        let st_catch_bb = add_block(
+            &mut base,
+            f_static,
+            vec![Edge {
+                from: st_div_bb,
+                kind: EdgeKind::Exceptional,
+            }],
+        );
+
+        let ci100 = base.consts.intern(Const::Int32(100));
+        let ci4 = base.consts.intern(Const::Int32(4));
+        let ci0 = base.consts.intern(Const::Int32(0));
+        let (_, vi100) = emit_typed(
+            &mut base,
+            st_entry,
+            Op::LoadConst(ci100),
+            Ty::Static(StaticTy::I32),
+        );
+        let (_, vi4) = emit_typed(
+            &mut base,
+            st_entry,
+            Op::LoadConst(ci4),
+            Ty::Static(StaticTy::I32),
+        );
+        let (_, vi0) = emit_typed(
+            &mut base,
+            st_entry,
+            Op::LoadConst(ci0),
+            Ty::Static(StaticTy::I32),
+        );
+        let (_, v_neg) = emit_typed(
+            &mut base,
+            st_entry,
+            Op::StaticUnary {
+                op: StaticUnOp::Neg,
+                ty: StaticScalarTy::I32,
+                src: vi4,
+            },
+            Ty::Static(StaticTy::I32),
+        );
+        let (_, v_cast64) = emit_typed(
+            &mut base,
+            st_entry,
+            Op::StaticCast {
+                from: StaticScalarTy::I32,
+                to: StaticScalarTy::I64,
+                src: v_neg,
+            },
+            Ty::Static(StaticTy::I64),
+        );
+        let (_, v_back32) = emit_typed(
+            &mut base,
+            st_entry,
+            Op::StaticCast {
+                from: StaticScalarTy::I64,
+                to: StaticScalarTy::I32,
+                src: v_cast64,
+            },
+            Ty::Static(StaticTy::I32),
+        );
+        let (_, v_env) = emit_typed(
+            &mut base,
+            st_entry,
+            Op::EtsNullValue,
+            Ty::Static(StaticTy::Reference(err_cid)),
+        );
+        let (_, v_is_nv) = emit_typed(
+            &mut base,
+            st_entry,
+            Op::EtsIsNullValue { val: v_env },
+            Ty::Static(StaticTy::U1),
+        );
+        emit_void(&mut base, st_entry, Op::Branch { dest: st_div_bb });
+
+        // Non-zero constant division inside TryRegion folds to 25 and prunes st_catch_bb!
+        let (_, v_q25) = emit_typed(
+            &mut base,
+            st_div_bb,
+            Op::StaticBinary {
+                op: StaticBinOp::Div,
+                ty: StaticScalarTy::I32,
+                lhs: vi100,
+                rhs: vi4,
+            },
+            Ty::Static(StaticTy::I32),
+        );
+        let (_, v_cmp) = emit_typed(
+            &mut base,
+            st_div_bb,
+            Op::StaticCompare {
+                op: StaticCmpOp::Gt,
+                ty: StaticCmpTy::I32,
+                lhs: v_q25,
+                rhs: v_back32,
+            },
+            Ty::Static(StaticTy::U1),
+        );
+        let (_, v_and_cond) = emit_typed(
+            &mut base,
+            st_div_bb,
+            Op::StaticBinary {
+                op: StaticBinOp::BitAnd,
+                ty: StaticScalarTy::U1,
+                lhs: v_cmp,
+                rhs: v_is_nv,
+            },
+            Ty::Static(StaticTy::U1),
+        );
+        emit_void(
+            &mut base,
+            st_div_bb,
+            Op::CondBranch {
+                cond: v_and_cond,
+                true_dest: st_true_bb,
+                false_dest: st_false_bb,
+            },
+        );
+        let st_exc = ValueId::new(base.values.len() as u32);
+        base.values.push(Value {
+            def: ValueDef::ExceptionParam(st_catch_bb),
+            ty: Ty::Static(StaticTy::Reference(err_cid)),
+        });
+        base.functions[f_static.index()]
+            .try_regions
+            .push(TryRegion {
+                protected: vec![st_div_bb],
+                catches: vec![Catch {
+                    type_class: Some(err_cid),
+                    handler: st_catch_bb,
+                    exception: st_exc,
+                }],
+            });
+        let (_, v_st_ans) = emit_typed(
+            &mut base,
+            st_true_bb,
+            Op::StaticBinary {
+                op: StaticBinOp::Add,
+                ty: StaticScalarTy::I32,
+                lhs: p_st,
+                rhs: v_q25,
+            },
+            Ty::Static(StaticTy::I32),
+        );
+        emit_void(
+            &mut base,
+            st_true_bb,
+            Op::Return {
+                value: Some(v_st_ans),
+            },
+        );
+        emit_void(&mut base, st_false_bb, Op::Return { value: Some(vi0) });
+        emit_void(&mut base, st_catch_bb, Op::Return { value: Some(vi0) });
+
+        // Function 5: bodyless external declaration (skipped by `optimize_module`).
+        let ext_sym = base.sym.intern("f5_external");
+        let f_ext = FuncId::new(base.functions.len() as u32);
+        let mut ext_fn = FunctionData::new(dyn_cid, ext_sym, FunctionKind::Function);
+        ext_fn.modifiers = Modifiers::STATIC | Modifiers::EXTERNAL;
+        ext_fn.is_external = true;
+        base.functions.push(ext_fn);
+        base.classes[dyn_cid.index()].methods.push(f_ext);
+
+        let base_ver = verify_module(&base);
+        assert!(
+            base_ver.is_ok(),
+            "initial verify failed: {:?}",
+            base_ver.errors
+        );
+
+        // Prove `f_mega` exceeds MAX_RETAINED_SCRATCH_CAP during pass execution
+        // before `optimize_func_with_scratch` trims it back!
+        {
+            let mut probe_mod = base.clone();
+            let mut raw_sccp = sccp::SccpScratch::default();
+            let _ = sccp::Sccp.run_with_scratch(&mut probe_mod, f_mega, &mut raw_sccp);
+            assert!(
+                raw_sccp.max_capacity() > MAX_RETAINED_SCRATCH_CAP,
+                "f_mega must push SccpScratch past MAX_RETAINED_SCRATCH_CAP ({}), got {}",
+                MAX_RETAINED_SCRATCH_CAP,
+                raw_sccp.max_capacity()
+            );
+            let mut raw_adce = dce::AdceScratch::default();
+            let mut raw_dbg = const_eval::DebugPruneScratch::default();
+            let _ = dce::Adce.run_with_scratch(&mut probe_mod, f_mega, &mut raw_adce, &mut raw_dbg);
+            assert!(
+                raw_adce.max_capacity() > MAX_RETAINED_SCRATCH_CAP,
+                "f_mega must push AdceScratch past MAX_RETAINED_SCRATCH_CAP ({}), got {}",
+                MAX_RETAINED_SCRATCH_CAP,
+                raw_adce.max_capacity()
+            );
+        }
+
+        // 1) `optimize_module` (reuses one internal OptScratch across f0..f5).
+        let mut mod_via_module = base.clone();
+        assert!(optimize_module(&mut mod_via_module));
+        let ver_mod = verify_module(&mod_via_module);
+        assert!(
+            ver_mod.is_ok(),
+            "optimize_module verify: {:?}",
+            ver_mod.errors
+        );
+
+        // 2) `optimize_func_with_scratch` reusing one caller-owned OptScratch,
+        //    asserting capacity bounding after every function (including f_mega!).
+        let mut mod_via_scratch = base.clone();
+        let mut shared_scratch = OptScratch::new();
+        assert_eq!(shared_scratch.max_retained_capacity(), 0);
+        for fi in 0..mod_via_scratch.functions.len() {
+            let fid = FuncId::new(fi as u32);
+            if mod_via_scratch.functions[fi].blocks.is_empty() {
+                continue;
+            }
+            let _ = optimize_func_with_scratch(&mut mod_via_scratch, fid, &mut shared_scratch);
+            assert!(
+                shared_scratch.max_retained_capacity() <= MAX_RETAINED_SCRATCH_CAP,
+                "OptScratch retained capacity {} exceeded cap {} after func {}",
+                shared_scratch.max_retained_capacity(),
+                MAX_RETAINED_SCRATCH_CAP,
+                fi
+            );
+            if fid == f_mega {
+                // Tables inflated past 4,096 in Round 1 either reset to 0 in
+                // `trim_after_func` (`sccp.lattice`, `adce.all_insts`) or
+                // already shrank to `<= 64` in Round 2 via `clear_det_*_for_len`
+                // once Round 1 folded `f_mega` down to 3 instructions!
+                assert_eq!(shared_scratch.sccp.lattice.capacity(), 0);
+                assert_eq!(shared_scratch.adce.all_insts.capacity(), 0);
+                assert!(shared_scratch.adce.live.capacity() <= 64);
+                assert!(shared_scratch.adce.def_inst.capacity() <= 64);
+                assert!(shared_scratch.copyprop.owned_values.capacity() <= 64);
+            } else {
+                assert!(shared_scratch.max_retained_capacity() > 0);
+            }
+        }
+        let ver_scratch = verify_module(&mod_via_scratch);
+        assert!(
+            ver_scratch.is_ok(),
+            "optimize_func_with_scratch verify: {:?}",
+            ver_scratch.errors
+        );
+
+        // 3) Fresh `optimize_func` per function on a cloned module.
+        let mut mod_via_fresh = base;
+        for fi in 0..mod_via_fresh.functions.len() {
+            let fid = FuncId::new(fi as u32);
+            if mod_via_fresh.functions[fi].blocks.is_empty() {
+                continue;
+            }
+            let _ = optimize_func(&mut mod_via_fresh, fid);
+        }
+        let ver_fresh = verify_module(&mod_via_fresh);
+        assert!(
+            ver_fresh.is_ok(),
+            "fresh optimize_func verify: {:?}",
+            ver_fresh.errors
+        );
+
+        // Bit-exact IR parity across all three execution paths (`N20`).
+        let dump_fresh = format!("{mod_via_fresh:#?}");
+        let dump_module = format!("{mod_via_module:#?}");
+        let dump_scratch = format!("{mod_via_scratch:#?}");
+        assert_eq!(
+            dump_module, dump_fresh,
+            "optimize_module diverged from fresh per-function optimize_func"
+        );
+        assert_eq!(
+            dump_scratch, dump_fresh,
+            "optimize_func_with_scratch diverged from fresh per-function optimize_func"
+        );
+    }
+
+    #[test]
+    fn unit_inner_loop_hash_clear_shrinks_after_first_small_block() {
+        use erek_ir::{SwitchCase, SwitchData};
+
+        // ── 1) CopyProp `dead_insts`: 1 block with 2,048 removable Movs + N blocks with 1 Mov ──
+        let build_mov_spike =
+            |num_small_blocks: usize, pad_live_in_entry: bool| -> (Module, FuncId) {
+                let mut m = Module::new();
+                let cid = add_global_class(&mut m);
+                let (fid, entry) = new_func(&mut m, cid, "mov_spike");
+                let p_cond = ValueId::new(m.values.len() as u32);
+                m.values.push(Value {
+                    def: ValueDef::Param(0),
+                    ty: Ty::Any,
+                });
+                let p_x = ValueId::new(m.values.len() as u32);
+                m.values.push(Value {
+                    def: ValueDef::Param(1),
+                    ty: Ty::Any,
+                });
+                m.functions[fid.index()].params.extend([p_cond, p_x]);
+
+                let mut cur = p_x;
+                for _ in 0..2_048 {
+                    let (_, nxt) = emit_val(&mut m, entry, Op::Mov { src: cur });
+                    cur = nxt;
+                }
+                if pad_live_in_entry {
+                    for _ in 0..2_048 {
+                        let (_, sum) = emit_val(
+                            &mut m,
+                            entry,
+                            Op::BinaryOp {
+                                op: BinOp::Add,
+                                lhs: cur,
+                                rhs: p_x,
+                            },
+                        );
+                        cur = sum;
+                    }
+                }
+                if num_small_blocks == 0 {
+                    emit_void(&mut m, entry, Op::Return { value: Some(cur) });
+                    return (m, fid);
+                }
+
+                let mut small_bbs = Vec::with_capacity(num_small_blocks);
+                for _ in 0..num_small_blocks {
+                    let bb = BlockId::new(m.blocks.len() as u32);
+                    m.blocks.push(Block::default());
+                    m.functions[fid.index()].blocks.push(bb);
+                    small_bbs.push(bb);
+                }
+                let exit_bb = BlockId::new(m.blocks.len() as u32);
+                m.blocks.push(Block::default());
+                m.functions[fid.index()].blocks.push(exit_bb);
+
+                emit_void(
+                    &mut m,
+                    entry,
+                    Op::CondBranch {
+                        cond: p_cond,
+                        true_dest: small_bbs[0],
+                        false_dest: exit_bb,
+                    },
+                );
+                m.blocks[small_bbs[0].index()].preds.push(Edge {
+                    from: entry,
+                    kind: EdgeKind::Normal,
+                });
+                m.blocks[exit_bb.index()].preds.push(Edge {
+                    from: entry,
+                    kind: EdgeKind::Normal,
+                });
+
+                let mut phi_entries = vec![PhiInput::normal(entry, cur)];
+                for i in 0..num_small_blocks {
+                    let bb = small_bbs[i];
+                    let (_, moved) = emit_val(&mut m, bb, Op::Mov { src: cur });
+                    cur = moved;
+                    if i + 1 < num_small_blocks {
+                        let nxt_bb = small_bbs[i + 1];
+                        emit_void(
+                            &mut m,
+                            bb,
+                            Op::CondBranch {
+                                cond: p_cond,
+                                true_dest: nxt_bb,
+                                false_dest: exit_bb,
+                            },
+                        );
+                        m.blocks[nxt_bb.index()].preds.push(Edge {
+                            from: bb,
+                            kind: EdgeKind::Normal,
+                        });
+                        m.blocks[exit_bb.index()].preds.push(Edge {
+                            from: bb,
+                            kind: EdgeKind::Normal,
+                        });
+                    } else {
+                        emit_void(&mut m, bb, Op::Branch { dest: exit_bb });
+                        m.blocks[exit_bb.index()].preds.push(Edge {
+                            from: bb,
+                            kind: EdgeKind::Normal,
+                        });
+                    }
+                    phi_entries.push(PhiInput::normal(bb, cur));
+                }
+                let (_, joined) = emit_val(
+                    &mut m,
+                    exit_bb,
+                    Op::Phi {
+                        entries: phi_entries,
+                    },
+                );
+                emit_void(
+                    &mut m,
+                    exit_bb,
+                    Op::Return {
+                        value: Some(joined),
+                    },
+                );
+                (m, fid)
+            };
+
+        // Sanity: 2,048 Movs in a single large block grows `dead_insts` > 64.
+        {
+            let (mut m0, f0) = build_mov_spike(0, true);
+            assert!(verify_module(&m0).is_ok());
+            let mut cp_scratch = copyprop::CopyPropScratch::default();
+            let mut dbg_scratch = const_eval::DebugPruneScratch::default();
+            assert!(copyprop::CopyProp.run_with_scratch(
+                &mut m0,
+                f0,
+                &mut cp_scratch,
+                &mut dbg_scratch
+            ));
+            assert!(
+                cp_scratch.dead_insts.capacity() > 64,
+                "expected > 64 capacity on large block alone, got {}",
+                cp_scratch.dead_insts.capacity()
+            );
+        }
+
+        // First small block (1 Mov) shrinks `dead_insts` back to <= 64 immediately.
+        {
+            let (mut m1, f1) = build_mov_spike(1, false);
+            assert!(verify_module(&m1).is_ok());
+            let mut cp_scratch = copyprop::CopyPropScratch::default();
+            let mut dbg_scratch = const_eval::DebugPruneScratch::default();
+            assert!(copyprop::CopyProp.run_with_scratch(
+                &mut m1,
+                f1,
+                &mut cp_scratch,
+                &mut dbg_scratch
+            ));
+            assert!(
+                cp_scratch.dead_insts.capacity() <= 64,
+                "dead_insts capacity must shrink to <= 64 after first small block, got {}",
+                cp_scratch.dead_insts.capacity()
+            );
+        }
+
+        // Full 2,048-Mov block + 1,024 1-Mov blocks: capacity <= 64 and bit-exact with optimize_func.
+        {
+            let (m_base, f_all) = build_mov_spike(1_024, false);
+            assert!(verify_module(&m_base).is_ok());
+            let mut m_scratch = m_base.clone();
+            let mut scratch = OptScratch::new();
+            assert!(optimize_func_with_scratch(
+                &mut m_scratch,
+                f_all,
+                &mut scratch
+            ));
+            assert!(
+                scratch.copyprop.dead_insts.capacity() <= 64,
+                "dead_insts capacity must stay <= 64 across 1,024 small blocks, got {}",
+                scratch.copyprop.dead_insts.capacity()
+            );
+            assert!(verify_module(&m_scratch).is_ok());
+
+            let mut m_fresh = m_base;
+            assert!(optimize_func(&mut m_fresh, f_all));
+            assert!(verify_module(&m_fresh).is_ok());
+            assert_eq!(format!("{m_scratch:#?}"), format!("{m_fresh:#?}"));
+        }
+
+        // ── 2) CfgSimplify `seen_phi_edges`: 2,048-entry Phi + N blocks with 2-entry Phi ──
+        let build_phi_spike = |num_small_phis: usize| -> (Module, FuncId) {
+            let mut m = Module::new();
+            let cid = add_global_class(&mut m);
+            let (fid, entry) = new_func(&mut m, cid, "phi_spike");
+            let p_disc = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(0),
+                ty: Ty::Any,
+            });
+            let p_cond = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(1),
+                ty: Ty::Any,
+            });
+            let p_x = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(2),
+                ty: Ty::Any,
+            });
+            m.functions[fid.index()]
+                .params
+                .extend([p_disc, p_cond, p_x]);
+
+            let (_, v_alt) = emit_val(
+                &mut m,
+                entry,
+                Op::BinaryOp {
+                    op: BinOp::Add,
+                    lhs: p_x,
+                    rhs: p_disc,
+                },
+            );
+
+            let mut arms = Vec::with_capacity(2_048);
+            for _ in 0..2_048 {
+                let arm = BlockId::new(m.blocks.len() as u32);
+                m.blocks.push(Block {
+                    preds: vec![Edge {
+                        from: entry,
+                        kind: EdgeKind::Normal,
+                    }],
+                    insts: Vec::new(),
+                });
+                m.functions[fid.index()].blocks.push(arm);
+                arms.push(arm);
+            }
+            // One extra chain hop `arms[0] -> arm0_hop -> big_join` triggers CfgSimplify
+            // chain contraction -> `rebuild_predecessors`.
+            let arm0_hop = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block {
+                preds: vec![Edge {
+                    from: arms[0],
+                    kind: EdgeKind::Normal,
+                }],
+                insts: Vec::new(),
+            });
+            m.functions[fid.index()].blocks.push(arm0_hop);
+
+            let big_join = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            m.functions[fid.index()].blocks.push(big_join);
+
+            let mut cases = Vec::with_capacity(2_047);
+            for (k, &arm) in arms[..2_047].iter().enumerate() {
+                let ck = m.consts.intern(Const::Int32(k as u32));
+                cases.push(SwitchCase::new(ck, arm));
+            }
+            emit_void(
+                &mut m,
+                entry,
+                Op::Switch(Box::new(SwitchData {
+                    discriminant: p_disc,
+                    cases,
+                    default_dest: arms[2_047],
+                })),
+            );
+
+            emit_void(&mut m, arms[0], Op::Branch { dest: arm0_hop });
+            emit_void(&mut m, arm0_hop, Op::Branch { dest: big_join });
+            m.blocks[big_join.index()].preds.push(Edge {
+                from: arm0_hop,
+                kind: EdgeKind::Normal,
+            });
+            let mut big_phi_entries = Vec::with_capacity(2_048);
+            big_phi_entries.push(PhiInput::normal(arm0_hop, v_alt));
+            for &arm in &arms[1..] {
+                // Keep each switch arm non-empty so `big_join` retains all 2,048
+                // incoming edges rather than collapsing empty switch arms.
+                let (_, arm_v) = emit_val(
+                    &mut m,
+                    arm,
+                    Op::BinaryOp {
+                        op: BinOp::Add,
+                        lhs: p_x,
+                        rhs: p_cond,
+                    },
+                );
+                emit_void(&mut m, arm, Op::Branch { dest: big_join });
+                m.blocks[big_join.index()].preds.push(Edge {
+                    from: arm,
+                    kind: EdgeKind::Normal,
+                });
+                big_phi_entries.push(PhiInput::normal(arm, arm_v));
+            }
+
+            let (_, mut cur_val) = emit_val(
+                &mut m,
+                big_join,
+                Op::Phi {
+                    entries: big_phi_entries,
+                },
+            );
+            let mut cur_bb = big_join;
+
+            for _ in 0..num_small_phis {
+                let left = BlockId::new(m.blocks.len() as u32);
+                m.blocks.push(Block {
+                    preds: vec![Edge {
+                        from: cur_bb,
+                        kind: EdgeKind::Normal,
+                    }],
+                    insts: Vec::new(),
+                });
+                let right = BlockId::new(m.blocks.len() as u32);
+                m.blocks.push(Block {
+                    preds: vec![Edge {
+                        from: cur_bb,
+                        kind: EdgeKind::Normal,
+                    }],
+                    insts: Vec::new(),
+                });
+                let join = BlockId::new(m.blocks.len() as u32);
+                m.blocks.push(Block {
+                    preds: vec![
+                        Edge {
+                            from: left,
+                            kind: EdgeKind::Normal,
+                        },
+                        Edge {
+                            from: right,
+                            kind: EdgeKind::Normal,
+                        },
+                    ],
+                    insts: Vec::new(),
+                });
+                m.functions[fid.index()].blocks.extend([left, right, join]);
+                emit_void(
+                    &mut m,
+                    cur_bb,
+                    Op::CondBranch {
+                        cond: p_cond,
+                        true_dest: left,
+                        false_dest: right,
+                    },
+                );
+                // Keep left/right non-empty so empty-jump threading doesn't collapse the diamond!
+                let (_, l_val) = emit_val(
+                    &mut m,
+                    left,
+                    Op::BinaryOp {
+                        op: BinOp::Add,
+                        lhs: cur_val,
+                        rhs: p_x,
+                    },
+                );
+                emit_void(&mut m, left, Op::Branch { dest: join });
+                let (_, r_val) = emit_val(
+                    &mut m,
+                    right,
+                    Op::BinaryOp {
+                        op: BinOp::Sub,
+                        lhs: cur_val,
+                        rhs: v_alt,
+                    },
+                );
+                emit_void(&mut m, right, Op::Branch { dest: join });
+                let (_, j_phi) = emit_val(
+                    &mut m,
+                    join,
+                    Op::Phi {
+                        entries: vec![
+                            PhiInput::normal(left, l_val),
+                            PhiInput::normal(right, r_val),
+                        ],
+                    },
+                );
+                cur_val = j_phi;
+                cur_bb = join;
+            }
+            emit_void(
+                &mut m,
+                cur_bb,
+                Op::Return {
+                    value: Some(cur_val),
+                },
+            );
+            (m, fid)
+        };
+
+        // Sanity: 2,048-entry Phi alone grows `seen_phi_edges` > 64.
+        {
+            let (mut m0, f0) = build_phi_spike(0);
+            assert!(verify_module(&m0).is_ok());
+            let mut cfg_scratch = dce::CfgSimplifyScratch::default();
+            let mut dbg_scratch = const_eval::DebugPruneScratch::default();
+            assert!(dce::CfgSimplify.run_with_scratch(
+                &mut m0,
+                f0,
+                &mut cfg_scratch,
+                &mut dbg_scratch
+            ));
+            assert!(
+                cfg_scratch.seen_phi_edges.capacity() > 64,
+                "expected > 64 capacity on 2,048-entry Phi alone, got {}",
+                cfg_scratch.seen_phi_edges.capacity()
+            );
+        }
+
+        // First small 2-entry Phi block shrinks `seen_phi_edges` back to <= 64 immediately.
+        {
+            let (mut m1, f1) = build_phi_spike(1);
+            assert!(verify_module(&m1).is_ok());
+            let mut cfg_scratch = dce::CfgSimplifyScratch::default();
+            let mut dbg_scratch = const_eval::DebugPruneScratch::default();
+            assert!(dce::CfgSimplify.run_with_scratch(
+                &mut m1,
+                f1,
+                &mut cfg_scratch,
+                &mut dbg_scratch
+            ));
+            assert!(
+                cfg_scratch.seen_phi_edges.capacity() <= 64,
+                "seen_phi_edges capacity must shrink to <= 64 after first 2-entry Phi, got {}",
+                cfg_scratch.seen_phi_edges.capacity()
+            );
+        }
+
+        // Full 2,048-entry Phi + 1,024 2-entry Phi blocks: capacity <= 64 and bit-exact with optimize_func.
+        {
+            let (m_base, f_all) = build_phi_spike(1_024);
+            assert!(verify_module(&m_base).is_ok());
+            let mut m_scratch = m_base.clone();
+            let mut scratch = OptScratch::new();
+            assert!(optimize_func_with_scratch(
+                &mut m_scratch,
+                f_all,
+                &mut scratch
+            ));
+            assert!(
+                scratch.cfg.seen_phi_edges.capacity() <= 64,
+                "seen_phi_edges capacity must stay <= 64 across 1,024 2-entry Phis, got {}",
+                scratch.cfg.seen_phi_edges.capacity()
+            );
+            assert!(verify_module(&m_scratch).is_ok());
+
+            let mut m_fresh = m_base;
+            assert!(optimize_func(&mut m_fresh, f_all));
+            assert!(verify_module(&m_fresh).is_ok());
+            assert_eq!(format!("{m_scratch:#?}"), format!("{m_fresh:#?}"));
+        }
     }
 }

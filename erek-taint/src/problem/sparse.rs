@@ -306,7 +306,7 @@ impl FuncSparseIndex {
     }
 }
 
-fn finalize_inst_map<K: Eq + std::hash::Hash>(
+fn finalize_inst_map<K: Eq + std::hash::Hash + erek_ir::collections::DetKey>(
     raw: DetHashMap<K, Vec<InstId>>,
 ) -> DetHashMap<K, Box<[InstId]>> {
     let mut out = DetHashMap::with_capacity_and_hasher(raw.len(), Default::default());

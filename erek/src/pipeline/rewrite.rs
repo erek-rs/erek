@@ -7,12 +7,12 @@ use std::time::Instant;
 
 use erek_abc::File;
 use erek_abc_ir::lower::LowerOptions;
-use erek_ir::verify_module;
+use erek_ir::verify_module_with_exec;
 use serde::Serialize;
 
 use crate::error::{ErekError, ErrorCode, ErrorStage, Result};
 use crate::input::InputModule;
-use crate::observer::{NoopObserver, PhaseTiming, PipelineObserver};
+use crate::observer::{NoopObserver, PhaseTiming, PipelineObserver, PoolConfig, PoolExec};
 
 pub use super::WrittenArtifact;
 
@@ -73,14 +73,39 @@ fn output_io_err(msg: String, err: std::io::Error) -> ErekError {
 
 /// Rewrite one [`InputModule`] through `decode -> lift -> [opt] -> lower -> encode`.
 pub fn rewrite(module: &InputModule, opts: RewriteOptions) -> Result<RewrittenModule> {
-    rewrite_core(
-        module.name.clone(),
-        module.kind,
-        module.provenance.clone(),
-        Arc::clone(&module.abc),
-        opts,
-        &mut NoopObserver,
-    )
+    let name = module.name.clone();
+    let kind = module.kind;
+    let provenance = module.provenance.clone();
+    let abc = Arc::clone(&module.abc);
+    PoolConfig::run_with_jobs(None, move || {
+        rewrite_core(name, kind, provenance, abc, opts, &mut NoopObserver)
+    })
+}
+
+enum OrderedRewriteEvent {
+    Warning(crate::observer::ForensicWarning),
+    Timing(PhaseTiming),
+}
+
+struct OrderedRewriteObserver {
+    wants_timings: bool,
+    events: Vec<OrderedRewriteEvent>,
+}
+
+impl PipelineObserver for OrderedRewriteObserver {
+    fn wants_timings(&self) -> bool {
+        self.wants_timings
+    }
+
+    fn on_forensic_warning(&mut self, warning: crate::observer::ForensicWarning) {
+        self.events.push(OrderedRewriteEvent::Warning(warning));
+    }
+
+    fn on_phase_timing(&mut self, timing: PhaseTiming) {
+        if self.wants_timings {
+            self.events.push(OrderedRewriteEvent::Timing(timing));
+        }
+    }
 }
 
 /// Owned twin of [`rewrite`] accepting `observer` for optional [`PhaseTiming`] telemetry.
@@ -96,7 +121,24 @@ pub fn rewrite_owned(
         provenance,
         ..
     } = module;
-    rewrite_core(name, kind, provenance, abc, opts, observer)
+    if rayon::current_thread_index().is_some() {
+        return rewrite_core(name, kind, provenance, abc, opts, observer);
+    }
+    let mut ordered = OrderedRewriteObserver {
+        wants_timings: observer.wants_timings(),
+        events: Vec::new(),
+    };
+    let (out, events) = PoolConfig::run_with_jobs(None, move || {
+        let out = rewrite_core(name, kind, provenance, abc, opts, &mut ordered);
+        Ok((out, ordered.events))
+    })?;
+    for ev in events {
+        match ev {
+            OrderedRewriteEvent::Warning(w) => observer.on_forensic_warning(w),
+            OrderedRewriteEvent::Timing(t) => observer.on_phase_timing(t),
+        }
+    }
+    out
 }
 
 fn rewrite_core(
@@ -164,7 +206,7 @@ fn rewrite_core(
     }
 
     let t_ver = timings.then(Instant::now);
-    let report = verify_module(&lifted.module);
+    let report = verify_module_with_exec(&lifted.module, &PoolExec::AMBIENT);
     if !report.is_ok() {
         return Err(ErekError::new(
             ErrorStage::Verify,
@@ -184,7 +226,7 @@ fn rewrite_core(
     let t_rw = timings.then(Instant::now);
     let optimized_changed = opts.optimize && erek_opt::optimize_module(&mut lifted.module);
     if optimized_changed {
-        let opt_report = verify_module(&lifted.module);
+        let opt_report = verify_module_with_exec(&lifted.module, &PoolExec::AMBIENT);
         if !opt_report.is_ok() {
             return Err(ErekError::new(
                 ErrorStage::Optimize,
@@ -356,7 +398,7 @@ fn rewrite_hbc(
     }
 
     let t_ver = timings.then(Instant::now);
-    let report = verify_module(&ir);
+    let report = verify_module_with_exec(&ir, &PoolExec::AMBIENT);
     if !report.is_ok() {
         return Err(ErekError::new(
             ErrorStage::Verify,
@@ -376,7 +418,7 @@ fn rewrite_hbc(
     let t_rw = timings.then(Instant::now);
     let optimized_changed = opts.optimize && erek_opt::optimize_module(&mut ir);
     if optimized_changed {
-        let opt_report = verify_module(&ir);
+        let opt_report = verify_module_with_exec(&ir, &PoolExec::AMBIENT);
         if !opt_report.is_ok() {
             return Err(ErekError::new(
                 ErrorStage::Optimize,
@@ -509,7 +551,7 @@ fn check_or_count_emitted_hbc(
             .with_source(e)
         })?;
         drop(redecoded);
-        let verify_report = verify_module(&relifted);
+        let verify_report = verify_module_with_exec(&relifted, &PoolExec::AMBIENT);
         if !verify_report.is_ok() {
             return Err(ErekError::new(
                 ErrorStage::Verify,
@@ -653,7 +695,7 @@ fn check_emitted_with_static_sigs(
         .with_source(e)
     })?;
     drop(redecoded);
-    let verify_report = verify_module(&relifted);
+    let verify_report = verify_module_with_exec(&relifted, &PoolExec::AMBIENT);
     if !verify_report.is_ok() {
         return Err(ErekError::new(
             ErrorStage::Verify,

@@ -42,7 +42,7 @@ use crate::summary::SummaryRegistry;
 
 use super::super::TaintProblem;
 use super::super::channel::{ESCAPED_SITE_WILDCARD_ID, POST_ENTRY_POS, PROJ_ROOT_BATCH_TAG};
-use super::super::channel_subsumption::ChannelBaseKey;
+use super::super::channel_subsumption::{ChannelBaseKey, StickyDeliveryKey};
 use super::super::lex_env::lex_slot_sym;
 
 fn mk_esm_module(record_desc: &str) -> (Module, ClassId) {
@@ -565,7 +565,7 @@ fn sticky_obs_pid_funcs_subsumes_post_entry_and_lowers_min_seeded_pos_for_earlie
             idx.min_seeded_pos.borrow()[f_shared.index()],
             POST_ENTRY_POS
         );
-        let key = (
+        let key = StickyDeliveryKey(
             ChannelBaseKey::HeapSite(ESCAPED_SITE_WILDCARD_ID),
             chain_of(&[FieldKey::AnyDynamic]),
         );

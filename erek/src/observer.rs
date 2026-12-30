@@ -260,6 +260,84 @@ impl CachedPoolInitError {
     }
 }
 
+fn shared_fallback_pool()
+-> std::result::Result<&'static rayon::ThreadPool, &'static CachedPoolInitError> {
+    static SHARED_POOL: OnceLock<std::result::Result<rayon::ThreadPool, CachedPoolInitError>> =
+        OnceLock::new();
+    SHARED_POOL
+        .get_or_init(|| PoolConfig::new().build_pool_preserve_cause())
+        .as_ref()
+}
+
+/// Object-safe [`erek_ir::exec::Executor`] adapter backed by a caller-owned
+/// [`rayon::ThreadPool`] or `erek`'s ambient / `8 MiB`-stack shared fallback
+/// pool without ever touching Rayon's process-global pool (`ADR-27`, `#166`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PoolExec<'a> {
+    pool: Option<&'a rayon::ThreadPool>,
+}
+
+impl PoolExec<'static> {
+    /// Ambient [`PoolExec`] reusing the caller's active Rayon pool when already
+    /// installed inside one, or `erek`'s `8 MiB`-stack shared fallback pool
+    /// otherwise.
+    pub const AMBIENT: Self = Self { pool: None };
+
+    /// Construct an ambient [`PoolExec`].
+    #[must_use]
+    pub const fn ambient() -> Self {
+        Self { pool: None }
+    }
+}
+
+impl<'a> PoolExec<'a> {
+    /// Bind this [`PoolExec`] to an explicit [`rayon::ThreadPool`].
+    #[must_use]
+    pub const fn with_pool(pool: &'a rayon::ThreadPool) -> Self {
+        Self { pool: Some(pool) }
+    }
+}
+
+impl erek_ir::exec::Executor for PoolExec<'_> {
+    fn parallelism(&self) -> usize {
+        if let Some(pool) = self.pool {
+            return pool.current_num_threads().max(1);
+        }
+        if rayon::current_thread_index().is_some() {
+            return rayon::current_num_threads().max(1);
+        }
+        shared_fallback_pool().map_or(1, |pool| pool.current_num_threads().max(1))
+    }
+
+    fn for_each_chunk(&self, num_chunks: usize, run_chunk: &(dyn Fn(usize) + Sync)) {
+        use rayon::prelude::*;
+
+        if num_chunks == 0 {
+            return;
+        }
+        if num_chunks == 1 {
+            run_chunk(0);
+            return;
+        }
+        if let Some(pool) = self.pool {
+            pool.install(|| (0..num_chunks).into_par_iter().for_each(run_chunk));
+            return;
+        }
+        if rayon::current_thread_index().is_some() {
+            (0..num_chunks).into_par_iter().for_each(run_chunk);
+            return;
+        }
+        match shared_fallback_pool() {
+            Ok(pool) => pool.install(|| (0..num_chunks).into_par_iter().for_each(run_chunk)),
+            Err(_) => {
+                for ci in 0..num_chunks {
+                    run_chunk(ci);
+                }
+            }
+        }
+    }
+}
+
 impl PoolConfig {
     /// Execute `op` inside an isolated `jobs`-sized `8 MiB`-stack pool when
     /// `jobs` is `Some(n)`. When `jobs` is `None`, runs `op` directly inside the
@@ -280,12 +358,7 @@ impl PoolConfig {
         if rayon::current_thread_index().is_some() {
             return op();
         }
-        static SHARED_POOL: OnceLock<std::result::Result<rayon::ThreadPool, CachedPoolInitError>> =
-            OnceLock::new();
-        let pool = SHARED_POOL
-            .get_or_init(|| Self::new().build_pool_preserve_cause())
-            .as_ref()
-            .map_err(CachedPoolInitError::to_erek_error)?;
+        let pool = shared_fallback_pool().map_err(CachedPoolInitError::to_erek_error)?;
         pool.install(op)
     }
 }
@@ -295,6 +368,64 @@ mod tests {
     use std::error::Error as _;
 
     use super::*;
+
+    #[test]
+    fn pool_exec_dispatches_chunks_and_matches_serial_verify_module() {
+        use erek_ir::exec::{Executor, map_ordered};
+        use erek_ir::{
+            BinOp, Dialect, FrameAbi, FuncBuilder, FunctionKind, Module, Op, Ty, verify_module,
+            verify_module_with_exec,
+        };
+
+        let pool = PoolConfig::new()
+            .with_jobs(Some(3))
+            .build_pool()
+            .expect("build 3-worker pool");
+        let exec = PoolExec::with_pool(&pool);
+        let dyn_exec: &dyn Executor = &exec;
+        assert_eq!(dyn_exec.parallelism(), 3);
+
+        let nums: Vec<u32> = (0..200).collect();
+        let mapped = map_ordered(dyn_exec, &nums, 16, |idx, &v| (idx as u32, v * 2));
+        for (i, &(idx, doubled)) in mapped.iter().enumerate() {
+            assert_eq!(idx, i as u32);
+            assert_eq!(doubled, (i as u32) * 2);
+        }
+
+        // Ambient executor outside an active pool uses `SHARED_POOL` cleanly.
+        let ambient_mapped = map_ordered(&PoolExec::AMBIENT, &nums, 16, |_, &v| v + 1);
+        assert_eq!(ambient_mapped.len(), 200);
+        assert_eq!(ambient_mapped[199], 200);
+
+        let mut module = Module::new();
+        for fi in 0..96u32 {
+            let fname = module.sym.intern(&format!("f_{fi}"));
+            let mut b = FuncBuilder::new(
+                &mut module,
+                fname,
+                FunctionKind::Function,
+                Dialect::DynamicEcma,
+                FrameAbi::DYNAMIC_DEFAULT,
+                &[Ty::Any, Ty::Any, Ty::Any, Ty::Any, Ty::Any],
+            );
+            let lhs = b.param(3).expect("p3");
+            let rhs = b.param(4).expect("p4");
+            let sum = b.emit_val(
+                Op::BinaryOp {
+                    op: BinOp::Add,
+                    lhs,
+                    rhs,
+                },
+                Ty::Any,
+            );
+            b.ret(Some(sum));
+            let _ = b.finish();
+        }
+        let serial_report = verify_module(&module);
+        let par_report = verify_module_with_exec(&module, dyn_exec);
+        assert!(serial_report.is_ok());
+        assert_eq!(par_report, serial_report);
+    }
 
     #[test]
     fn cached_pool_init_error_preserves_direct_rayon_thread_pool_build_error_downcast() {
