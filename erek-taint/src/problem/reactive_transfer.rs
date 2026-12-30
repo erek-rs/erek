@@ -12,25 +12,64 @@ use erek_ir::{FuncId, FunctionKind, InstId, Module, Op, Sym, ValueDef, ValueId};
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact};
 use crate::names::{call_base_value, peel_movs_fast};
 use crate::reactive::{
-    CONTEXT_ANY_SYM, ScopedPropKey, channel_any_sym, channel_domain_of_sym, channel_sym,
-    is_context_sym, is_domain_sym, is_scoped_param_sym, matches_channel_sym,
+    CONTEXT_ANY_SYM, SATURATED_HANDLE_HEAP_SYM, SATURATED_HANDLE_READ_SYM, ScopedPropKey,
+    channel_any_sym, channel_domain_of_sym, channel_sym, is_context_sym, is_domain_sym,
+    is_exact_channel_sym, is_scoped_param_sym, matches_channel_sym,
 };
 
 use super::TaintProblem;
 use super::lex_env::is_synthetic_slot_sym;
 
 impl<'m> TaintProblem<'m> {
-    /// Lazily pre-index all candidate heap allocation sites written to channel `want`
-    /// (including dynamic-writer fallbacks) so [`Self::channel_fact_matches`] runs in
-    /// `O(1)` hash lookup + binary search on cache hits.
+    /// Lazily pre-index per-symbol raw candidate heap allocation sites written to
+    /// each reactive channel so [`Self::channel_fact_matches`] checks exact and
+    /// dynamic-writer slices in `O(1)` hash lookup + binary search without copying
+    /// wildcard writes into every exact symbol's memo.
     pub(super) fn channel_write_heap_sites_match(&self, want: Sym, hk: HeapKey) -> bool {
         let Some(site) = hk.site() else {
             return false;
         };
+        if want == CONTEXT_ANY_SYM {
+            self.wildcard_union_write_sites_match(want, site)
+        } else if let Some(dom) = channel_domain_of_sym(want) {
+            let any = channel_any_sym(dom);
+            if want == any {
+                self.wildcard_union_write_sites_match(want, site)
+            } else {
+                self.raw_channel_write_sites_match(want, site)
+                    || (self.reactive.has_dynamic_writer(dom)
+                        && self.raw_channel_write_sites_match(any, site))
+            }
+        } else if is_exact_channel_sym(want) {
+            self.raw_channel_write_sites_match(want, site)
+        } else {
+            self.raw_channel_write_sites_match(want, site)
+                || (is_context_sym(want)
+                    && self.reactive.has_dynamic_context_writer
+                    && self.raw_channel_write_sites_match(CONTEXT_ANY_SYM, site))
+        }
+    }
+
+    pub(super) fn raw_channel_write_sites_match(&self, csym: Sym, site: InstId) -> bool {
+        if !self.reactive.channel_writes_by_sym.contains_key(&csym) {
+            return false;
+        }
+        if let Some(slice) = self.raw_channel_write_sites_memo.borrow().get(&csym) {
+            return Self::site_in_sorted_slice(site, slice);
+        }
+        let built = self.build_raw_channel_write_heap_sites(csym);
+        let matched = Self::site_in_sorted_slice(site, &built);
+        self.raw_channel_write_sites_memo
+            .borrow_mut()
+            .insert(csym, built);
+        matched
+    }
+
+    fn wildcard_union_write_sites_match(&self, want: Sym, site: InstId) -> bool {
         if let Some(slice) = self.channel_write_sites_memo.borrow().get(&want) {
             return Self::site_in_sorted_slice(site, slice);
         }
-        let built = self.build_channel_write_heap_sites(want);
+        let built = self.build_wildcard_union_write_heap_sites(want);
         let matched = Self::site_in_sorted_slice(site, &built);
         self.channel_write_sites_memo
             .borrow_mut()
@@ -38,14 +77,41 @@ impl<'m> TaintProblem<'m> {
         matched
     }
 
-    pub(super) fn for_each_channel_write_heap_site(&self, want: Sym, mut f: impl FnMut(InstId)) {
+    pub(super) fn for_each_raw_channel_write_heap_site(
+        &self,
+        csym: Sym,
+        mut f: impl FnMut(InstId),
+    ) {
+        if !self.reactive.channel_writes_by_sym.contains_key(&csym) {
+            return;
+        }
+        if let Some(slice) = self.raw_channel_write_sites_memo.borrow().get(&csym) {
+            for &s in slice.iter() {
+                f(s);
+            }
+            return;
+        }
+        let built = self.build_raw_channel_write_heap_sites(csym);
+        for &s in built.iter() {
+            f(s);
+        }
+        self.raw_channel_write_sites_memo
+            .borrow_mut()
+            .insert(csym, built);
+    }
+
+    pub(super) fn for_each_wildcard_union_write_heap_site(
+        &self,
+        want: Sym,
+        mut f: impl FnMut(InstId),
+    ) {
         if let Some(slice) = self.channel_write_sites_memo.borrow().get(&want) {
             for &s in slice.iter() {
                 f(s);
             }
             return;
         }
-        let built = self.build_channel_write_heap_sites(want);
+        let built = self.build_wildcard_union_write_heap_sites(want);
         for &s in built.iter() {
             f(s);
         }
@@ -63,56 +129,56 @@ impl<'m> TaintProblem<'m> {
         }
     }
 
-    fn collect_raw_channel_write_sites(&self, csym: Sym, out: &mut Vec<InstId>) {
-        let Some(writes) = self.reactive.channel_writes_by_sym.get(&csym) else {
-            return;
-        };
-        for &(wiid, wval) in writes {
-            if self.cannot_be_user_heap_site(wval) {
-                continue;
-            }
-            if let Some(cached) = self.throw_replay_sites.get(&(wiid, wval)) {
-                out.extend(cached.iter());
-                continue;
-            }
-            out.extend(self.oracle.borrow().known_sites_at(wval, wiid).iter());
-            if let Some(fs) = self.fresh_result_site(wval) {
-                out.push(fs);
-            }
-            if let Some(cs) = self.closed_param_sites(wval) {
-                out.extend(cs.iter());
+    fn build_raw_channel_write_heap_sites(&self, csym: Sym) -> Box<[InstId]> {
+        let mut out: Vec<InstId> = Vec::new();
+        if let Some(writes) = self.reactive.channel_writes_by_sym.get(&csym) {
+            for &(wiid, wval) in writes {
+                if self.cannot_be_user_heap_site(wval) {
+                    continue;
+                }
+                if let Some(cached) = self.throw_replay_sites.get(&(wiid, wval)) {
+                    out.extend(cached.iter());
+                    continue;
+                }
+                out.extend(self.oracle.borrow().known_sites_at(wval, wiid).iter());
+                if let Some(fs) = self.fresh_result_site(wval) {
+                    out.push(fs);
+                }
+                if let Some(cs) = self.closed_param_sites(wval) {
+                    out.extend(cs.iter());
+                }
             }
         }
+        out.sort_unstable();
+        out.dedup();
+        out.into_boxed_slice()
     }
 
-    fn build_channel_write_heap_sites(&self, want: Sym) -> Box<[InstId]> {
+    fn build_wildcard_union_write_heap_sites(&self, want: Sym) -> Box<[InstId]> {
         let mut out: Vec<InstId> = Vec::new();
         if want == CONTEXT_ANY_SYM {
-            for &s in self.reactive.channel_writes_by_sym.keys() {
-                if is_context_sym(s) {
-                    self.collect_raw_channel_write_sites(s, &mut out);
-                }
+            let mut syms: Vec<Sym> = self
+                .reactive
+                .channel_writes_by_sym
+                .keys()
+                .copied()
+                .filter(|&s| is_context_sym(s))
+                .collect();
+            syms.sort_unstable();
+            for s in syms {
+                self.for_each_raw_channel_write_heap_site(s, |ws| out.push(ws));
             }
         } else if let Some(dom) = channel_domain_of_sym(want) {
-            let any = channel_any_sym(dom);
-            if want == any {
-                for &s in self.reactive.channel_writes_by_sym.keys() {
-                    if is_domain_sym(dom, s) {
-                        self.collect_raw_channel_write_sites(s, &mut out);
-                    }
-                }
-            } else {
-                self.collect_raw_channel_write_sites(want, &mut out);
-                if self.reactive.has_dynamic_writer(dom) {
-                    self.collect_raw_channel_write_sites(any, &mut out);
-                }
-            }
-        } else if is_scoped_param_sym(want) {
-            self.collect_raw_channel_write_sites(want, &mut out);
-        } else {
-            self.collect_raw_channel_write_sites(want, &mut out);
-            if is_context_sym(want) && self.reactive.has_dynamic_context_writer {
-                self.collect_raw_channel_write_sites(CONTEXT_ANY_SYM, &mut out);
+            let mut syms: Vec<Sym> = self
+                .reactive
+                .channel_writes_by_sym
+                .keys()
+                .copied()
+                .filter(|&s| is_domain_sym(dom, s))
+                .collect();
+            syms.sort_unstable();
+            for s in syms {
+                self.for_each_raw_channel_write_heap_site(s, |ws| out.push(ws));
             }
         }
         out.sort_unstable();
@@ -156,7 +222,7 @@ impl<'m> TaintProblem<'m> {
                     } else {
                         check_sym(want) || (self.reactive.has_dynamic_writer(dom) && check_sym(any))
                     }
-                } else if is_scoped_param_sym(want) {
+                } else if is_exact_channel_sym(want) {
                     check_sym(want)
                 } else {
                     check_sym(want)
@@ -317,17 +383,36 @@ impl<'m> TaintProblem<'m> {
         }
         if let Some(h_sites) = self.reactive.handle_get_sites_at(load_iid) {
             let chain = build_chain();
-            let mut hs_set = AllocSiteSet::new();
-            for &hs in h_sites {
-                hs_set.insert(hs);
-                if let Some(info) = self.reactive.channel_handle_info(hs)
-                    && info.is_two_way
-                {
+            if h_sites.contains(&crate::reactive::SATURATED_CHANNEL_HANDLE) {
+                for &csym in self.reactive.saturated_two_way_channel_syms() {
                     out.emit(Fact::of(TaintFact {
-                        base: TaintBase::Global(info.channel_sym),
+                        base: TaintBase::Global(csym),
                         fields: chain.clone(),
                     }));
                 }
+            } else {
+                for &hs in h_sites {
+                    if let Some(info) = self.reactive.channel_handle_info(hs)
+                        && info.is_two_way
+                    {
+                        out.emit(Fact::of(TaintFact {
+                            base: TaintBase::Global(info.channel_sym),
+                            fields: chain.clone(),
+                        }));
+                    }
+                }
+            }
+            let (hs_set, overflowed) = self.reactive.collect_bounded_handle_set_sites(h_sites);
+            if overflowed {
+                out.emit(Fact::of(TaintFact {
+                    base: TaintBase::Global(SATURATED_HANDLE_HEAP_SYM),
+                    fields: chain.clone(),
+                }));
+            } else if self.reactive.has_any_saturated_handle_read() {
+                out.emit(Fact::of(TaintFact {
+                    base: TaintBase::Global(SATURATED_HANDLE_READ_SYM),
+                    fields: chain.clone(),
+                }));
             }
             if !hs_set.is_empty() {
                 self.emit_heap_sites(&hs_set, false, &chain, out);
@@ -387,16 +472,12 @@ impl<'m> TaintProblem<'m> {
         if let Some(h_sites) = self.reactive.handle_get_sites_at(call)
             && let Some(res) = result
         {
-            let heap_hit = matches!(
-                &fact.base,
-                TaintBase::Heap(sites) if h_sites.iter().any(|&hs| sites.contains(hs))
+            let hit = self.reactive.handle_get_matches(
+                h_sites,
+                |hs| matches!(&fact.base, TaintBase::Heap(sites) if sites.contains(hs)),
+                |csym| self.channel_fact_matches(csym, fact),
             );
-            let chan_hit = h_sites.iter().any(|&hs| {
-                self.reactive
-                    .channel_handle_info(hs)
-                    .is_some_and(|info| self.channel_fact_matches(info.channel_sym, fact))
-            });
-            if heap_hit || chan_hit {
+            if hit {
                 out.emit(Fact::of(fact.rebased(TaintBase::Local(res))));
             }
         }
@@ -404,14 +485,28 @@ impl<'m> TaintProblem<'m> {
         if let Some((h_sites, val_v)) = self.reactive.handle_set_call(call)
             && self.operand_matches_fact(val_v, fact, call)
         {
-            let mut hs_set = AllocSiteSet::new();
-            for &hs in h_sites {
-                hs_set.insert(hs);
-                if let Some(info) = self.reactive.channel_handle_info(hs)
-                    && info.is_two_way
-                {
-                    out.emit(Fact::of(fact.rebased(TaintBase::Global(info.channel_sym))));
+            if h_sites.contains(&crate::reactive::SATURATED_CHANNEL_HANDLE) {
+                for &csym in self.reactive.saturated_two_way_channel_syms() {
+                    out.emit(Fact::of(fact.rebased(TaintBase::Global(csym))));
                 }
+            } else {
+                for &hs in h_sites {
+                    if let Some(info) = self.reactive.channel_handle_info(hs)
+                        && info.is_two_way
+                    {
+                        out.emit(Fact::of(fact.rebased(TaintBase::Global(info.channel_sym))));
+                    }
+                }
+            }
+            let (hs_set, overflowed) = self.reactive.collect_bounded_handle_set_sites(h_sites);
+            if overflowed {
+                out.emit(Fact::of(
+                    fact.rebased(TaintBase::Global(SATURATED_HANDLE_HEAP_SYM)),
+                ));
+            } else if self.reactive.has_any_saturated_handle_read() {
+                out.emit(Fact::of(
+                    fact.rebased(TaintBase::Global(SATURATED_HANDLE_READ_SYM)),
+                ));
             }
             if !hs_set.is_empty() {
                 self.emit_heap_sites(&hs_set, false, &fact.fields, out);
@@ -692,7 +787,8 @@ impl<'m> TaintProblem<'m> {
         }
         if let Some((h_sites, val_v)) = self.reactive.handle_set_call(iid) {
             let val_known = self.oracle.borrow().known_sites_at(val_v, iid);
-            for &hs in h_sites {
+            let (bounded_hs, _) = self.reactive.collect_bounded_handle_set_sites(h_sites);
+            for hs in bounded_hs.iter() {
                 let list = store_edges.entry(hs).or_default();
                 for vs in val_known.iter() {
                     if list.last() != Some(&vs) {
@@ -740,9 +836,15 @@ impl<'m> TaintProblem<'m> {
                 .oracle
                 .borrow()
                 .known_sites_at(hps.owner_object, hps.store_inst);
+            if owner_known.is_empty() {
+                continue;
+            }
+            let (bounded_hs, _) = self
+                .reactive
+                .collect_bounded_handle_set_sites(&hps.handle_sites);
             for cs in owner_known.iter() {
                 let list = store_edges.entry(cs).or_default();
-                for &hs in &hps.handle_sites {
+                for hs in bounded_hs.iter() {
                     if list.last() != Some(&hs) {
                         list.push(hs);
                     }
@@ -752,6 +854,31 @@ impl<'m> TaintProblem<'m> {
     }
 
     pub(super) fn finalize_reactive_tables(&mut self) {
+        self.reactive.rebuild_saturated_handle_caches();
+        let has_sat_write = self.reactive.has_any_saturated_handle_write();
+        let has_sat_read = self.reactive.has_any_saturated_handle_read();
+        if has_sat_write || has_sat_read || !self.reactive.saturated_all_channel_syms().is_empty() {
+            let mut extra_readers: Vec<(Sym, FuncId)> = Vec::new();
+            for (&get_iid, h_sites) in &self.reactive.handle_get_calls {
+                let Some(fid) = self.links.inst_func(self.module, get_iid) else {
+                    continue;
+                };
+                if has_sat_write {
+                    extra_readers.push((SATURATED_HANDLE_HEAP_SYM, fid));
+                }
+                if crate::reactive::ReactiveTaintIndex::handle_sites_overflow_heap_cap(h_sites) {
+                    extra_readers.push((SATURATED_HANDLE_READ_SYM, fid));
+                    if h_sites.contains(&crate::reactive::SATURATED_CHANNEL_HANDLE) {
+                        for &csym in self.reactive.saturated_all_channel_syms() {
+                            extra_readers.push((csym, fid));
+                        }
+                    }
+                }
+            }
+            if !extra_readers.is_empty() {
+                self.reactive.channel_global_readers.extend(extra_readers);
+            }
+        }
         self.reactive.rebuild_derived_channel_tables();
         for (&pop_iid, pop_info) in &self.reactive.lazy_pops {
             let uses = self.reactive.lazy_pop_uses.entry(pop_iid).or_default();
@@ -906,32 +1033,229 @@ impl<'m> TaintProblem<'m> {
             }
         };
 
+        let uncertain = self.reactive.is_uncertain_reactive_call(call);
+        let also_ordinary_callee =
+            uncertain && self.callgraph.callees_of_call_at(call).contains(&callee);
+        let mut handled_exclusively = false;
+
         if let Some(dw) = self.reactive.declare_watch_at(call) {
-            let Fact::Taint(fact) = source else {
-                return true;
-            };
-            if !dw.watch_funcs.contains(&callee) {
-                return true;
+            if dw.watch_funcs.contains(&callee) {
+                if let (Fact::Taint(fact), Some(fd)) = (source, module.func(callee)) {
+                    let binding = param_binding(module, callee);
+                    if fact.is_state_base() {
+                        if self.allow_state_into_callee_id(call, callee, source_id, fact) {
+                            out.pass_through();
+                        }
+                        if let TaintBase::Heap(sites) = fact.base
+                            && !fact.fields.is_empty()
+                            && self.heap_may_reach(sites, dw.recv_this, call)
+                        {
+                            let allow_prop = match fact.fields.elements().first() {
+                                Some(&FieldKey::Named(prop)) => {
+                                    self.can_callee_touch_this_prop(prop, callee)
+                                }
+                                _ => true,
+                            };
+                            if allow_prop {
+                                match binding {
+                                    ParamBinding::Precise {
+                                        this_slot: Some(ts),
+                                        ..
+                                    } => {
+                                        if let Some(&tp) = fd.params.get(ts) {
+                                            out.emit(Fact::of(fact.rebased(TaintBase::Local(tp))));
+                                        }
+                                    }
+                                    ParamBinding::OverApproxAll => {
+                                        for &p in &fd.params {
+                                            out.emit(Fact::of(fact.rebased(TaintBase::Local(p))));
+                                        }
+                                    }
+                                    ParamBinding::Precise {
+                                        this_slot: None, ..
+                                    } => {}
+                                }
+                            }
+                        }
+                        if self.operand_matches_fact(dw.prop_arg, fact, call) {
+                            emit_formal_zero(fd, binding, fact.clone(), out);
+                        }
+                    } else if let Some(lv) = fact.local_base() {
+                        let matches_this = lv == dw.recv_this
+                            || peel_movs(module, lv) == peel_movs(module, dw.recv_this)
+                            || self.local_alias_evidence(lv, dw.recv_this, call);
+                        if matches_this {
+                            let allow_prop = match fact.fields.elements().first() {
+                                Some(&FieldKey::Named(prop)) => {
+                                    self.can_callee_touch_this_prop(prop, callee)
+                                }
+                                _ => true,
+                            };
+                            if allow_prop {
+                                match binding {
+                                    ParamBinding::Precise {
+                                        this_slot: Some(ts),
+                                        ..
+                                    } if !matches!(
+                                        fd.kind,
+                                        FunctionKind::Arrow | FunctionKind::AsyncArrow
+                                    ) =>
+                                    {
+                                        if let Some(&tp) = fd.params.get(ts) {
+                                            out.emit(Fact::of(fact.rebased(TaintBase::Local(tp))));
+                                        }
+                                    }
+                                    ParamBinding::OverApproxAll => {
+                                        for &p in &fd.params {
+                                            out.emit(Fact::of(fact.rebased(TaintBase::Local(p))));
+                                        }
+                                    }
+                                    _ => {
+                                        // Arrow watch closure inside `ctor` reading captured `this`:
+                                        // materialize `new_ctor_this_param` local fields onto `Heap(new_sites)`.
+                                        if !fact.fields.is_empty()
+                                            && self.new_ctor_this_param(lv, call).is_some()
+                                            && let Some(caller_fid) =
+                                                self.links.inst_func(module, call)
+                                        {
+                                            let mut new_sites = AllocSiteSet::new();
+                                            for &nc in self.callgraph.callers_of(caller_fid) {
+                                                new_sites.insert(nc);
+                                            }
+                                            if !new_sites.is_empty() {
+                                                self.emit_heap_sites(
+                                                    &new_sites,
+                                                    false,
+                                                    &fact.fields,
+                                                    out,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if lv == dw.prop_arg
+                            || peel_movs(module, lv) == peel_movs(module, dw.prop_arg)
+                        {
+                            emit_formal_zero(fd, binding, fact.clone(), out);
+                        }
+                    }
+                }
+                if !also_ordinary_callee {
+                    handled_exclusively = true;
+                }
+            } else if !uncertain {
+                handled_exclusively = true;
             }
-            let Some(fd) = module.func(callee) else {
-                return true;
-            };
-            let binding = param_binding(module, callee);
-            if fact.is_state_base() {
-                if self.allow_state_into_callee_id(call, callee, source_id, fact) {
+        }
+
+        if let Some(rc) = self.reactive.render_closure_at(call) {
+            if rc.cb_funcs.contains(&callee) {
+                if let Fact::Taint(fact) = source
+                    && fact.is_state_base()
+                    && self.allow_state_into_callee_id(call, callee, source_id, fact)
+                {
                     out.pass_through();
                 }
-                if let TaintBase::Heap(sites) = fact.base
-                    && !fact.fields.is_empty()
-                    && self.heap_may_reach(sites, dw.recv_this, call)
-                {
-                    let allow_prop = match fact.fields.elements().first() {
-                        Some(&FieldKey::Named(prop)) => {
-                            self.can_callee_touch_this_prop(prop, callee)
+                if !also_ordinary_callee {
+                    handled_exclusively = true;
+                }
+            } else if !uncertain {
+                handled_exclusively = true;
+            }
+        }
+
+        if let Some(fe) = self.reactive.foreach_update_at(call) {
+            if fe.gen_funcs.contains(&callee) {
+                if let (Fact::Taint(fact), Some(fd)) = (source, module.func(callee)) {
+                    let binding = param_binding(module, callee);
+                    if fact.is_state_base() {
+                        if self.allow_state_into_callee_id(call, callee, source_id, fact) {
+                            out.pass_through();
                         }
-                        _ => true,
-                    };
-                    if allow_prop {
+                        if let TaintBase::Heap(sites) = fact.base {
+                            if self.heap_may_reach(sites, fe.arr, call)
+                                && let Some(rest) = self.cut_first(&fact.fields, FieldKey::AnyIndex)
+                            {
+                                let fields = self.prepend_wrap_field(fe.wrap_field, &rest);
+                                emit_formal_zero(fd, binding, fact.with_fields(fields), out);
+                            }
+                            if let Some(elem_s) = sites.site()
+                                && self.summary_container_reaches(elem_s, fe.arr, call, true)
+                            {
+                                let fields = self.prepend_wrap_field(fe.wrap_field, &fact.fields);
+                                emit_formal_zero(fd, binding, fact.with_fields(fields), out);
+                            }
+                        }
+                    } else if let TaintBase::Local(lv) = &fact.base
+                        && self.local_alias_evidence(*lv, fe.arr, call)
+                        && let Some(rest) = self.cut_first(&fact.fields, FieldKey::AnyIndex)
+                    {
+                        let fields = self.prepend_wrap_field(fe.wrap_field, &rest);
+                        emit_formal_zero(fd, binding, fact.with_fields(fields), out);
+                    }
+                }
+                if !also_ordinary_callee {
+                    handled_exclusively = true;
+                }
+            } else if !uncertain {
+                handled_exclusively = true;
+            }
+        }
+
+        if let Some(anim_cbs) = self.reactive.animate_to_callbacks(call) {
+            if anim_cbs.contains(&callee) {
+                if let Fact::Taint(fact) = source
+                    && fact.is_state_base()
+                    && self.allow_state_into_callee_id(call, callee, source_id, fact)
+                {
+                    out.pass_through();
+                }
+                if !also_ordinary_callee {
+                    handled_exclusively = true;
+                }
+            } else if !uncertain {
+                handled_exclusively = true;
+            }
+        }
+
+        if let Some(lf_pop) = self.reactive.lazy_pops.get(&call) {
+            if lf_pop.gen_funcs.contains(&callee) {
+                if let (Fact::Taint(fact), Some(fd)) = (source, module.func(callee)) {
+                    if fact.is_state_base() {
+                        if self.allow_state_into_callee_id(call, callee, source_id, fact) {
+                            out.pass_through();
+                        }
+                    } else if fact.local_base() == Some(lf_pop.bridge_val)
+                        || (!lf_pop.has_resolved_get_data
+                            && fact.local_base() == Some(lf_pop.data_source)
+                            && fact.fields.is_empty())
+                    {
+                        emit_formal_zero(fd, param_binding(module, callee), fact.clone(), out);
+                    }
+                }
+                if !also_ordinary_callee {
+                    handled_exclusively = true;
+                }
+            } else if !uncertain {
+                handled_exclusively = true;
+            }
+        }
+
+        if let Some(lf_create) = self.reactive.lazy_creates.get(&call) {
+            let is_gd = lf_create.get_data_funcs.contains(&callee);
+            let is_unpaired_gen = lf_create.unpaired_gen_funcs.contains(&callee);
+            if (is_gd || is_unpaired_gen)
+                && let (Fact::Taint(fact), Some(fd)) = (source, module.func(callee))
+            {
+                let binding = param_binding(module, callee);
+                if is_gd {
+                    if fact.is_state_base() {
+                        if self.allow_state_into_callee_id(call, callee, source_id, fact) {
+                            out.pass_through();
+                        }
+                    } else if fact.local_base() == Some(lf_create.data_source) {
                         match binding {
                             ParamBinding::Precise {
                                 this_slot: Some(ts),
@@ -952,218 +1276,31 @@ impl<'m> TaintProblem<'m> {
                         }
                     }
                 }
-                if self.operand_matches_fact(dw.prop_arg, fact, call) {
-                    emit_formal_zero(fd, binding, fact.clone(), out);
-                }
-                return true;
-            }
-            if let Some(lv) = fact.local_base() {
-                let matches_this = lv == dw.recv_this
-                    || peel_movs(module, lv) == peel_movs(module, dw.recv_this)
-                    || self.local_alias_evidence(lv, dw.recv_this, call);
-                if matches_this {
-                    let allow_prop = match fact.fields.elements().first() {
-                        Some(&FieldKey::Named(prop)) => {
-                            self.can_callee_touch_this_prop(prop, callee)
+                if is_unpaired_gen {
+                    if fact.is_state_base() {
+                        if self.allow_state_into_callee_id(call, callee, source_id, fact) {
+                            out.pass_through();
                         }
-                        _ => true,
-                    };
-                    if allow_prop {
-                        match binding {
-                            ParamBinding::Precise {
-                                this_slot: Some(ts),
-                                ..
-                            } if !matches!(
-                                fd.kind,
-                                FunctionKind::Arrow | FunctionKind::AsyncArrow
-                            ) =>
-                            {
-                                if let Some(&tp) = fd.params.get(ts) {
-                                    out.emit(Fact::of(fact.rebased(TaintBase::Local(tp))));
-                                }
-                            }
-                            ParamBinding::OverApproxAll => {
-                                for &p in &fd.params {
-                                    out.emit(Fact::of(fact.rebased(TaintBase::Local(p))));
-                                }
-                            }
-                            _ => {
-                                // Arrow watch closure inside `ctor` reading captured `this`:
-                                // materialize `new_ctor_this_param` local fields onto `Heap(new_sites)`.
-                                if !fact.fields.is_empty()
-                                    && self.new_ctor_this_param(lv, call).is_some()
-                                    && let Some(caller_fid) = self.links.inst_func(module, call)
-                                {
-                                    let mut new_sites = AllocSiteSet::new();
-                                    for &nc in self.callgraph.callers_of(caller_fid) {
-                                        new_sites.insert(nc);
-                                    }
-                                    if !new_sites.is_empty() {
-                                        self.emit_heap_sites(&new_sites, false, &fact.fields, out);
-                                    }
-                                }
-                            }
+                        if let TaintBase::Heap(sites) = fact.base
+                            && sites.intersects(&lf_create.get_data_ret_sites)
+                        {
+                            emit_formal_zero(fd, binding, fact.clone(), out);
                         }
-                    }
-                }
-                if lv == dw.prop_arg || peel_movs(module, lv) == peel_movs(module, dw.prop_arg) {
-                    emit_formal_zero(fd, binding, fact.clone(), out);
-                }
-            }
-            return true;
-        }
-
-        if let Some(rc) = self.reactive.render_closure_at(call) {
-            let Fact::Taint(fact) = source else {
-                return true;
-            };
-            if rc.cb_funcs.contains(&callee)
-                && fact.is_state_base()
-                && self.allow_state_into_callee_id(call, callee, source_id, fact)
-            {
-                out.pass_through();
-            }
-            return true;
-        }
-
-        if let Some(fe) = self.reactive.foreach_update_at(call) {
-            let Fact::Taint(fact) = source else {
-                return true;
-            };
-            if !fe.gen_funcs.contains(&callee) {
-                return true;
-            }
-            let Some(fd) = module.func(callee) else {
-                return true;
-            };
-            let binding = param_binding(module, callee);
-            if fact.is_state_base() {
-                if self.allow_state_into_callee_id(call, callee, source_id, fact) {
-                    out.pass_through();
-                }
-                if let TaintBase::Heap(sites) = fact.base {
-                    if self.heap_may_reach(sites, fe.arr, call)
-                        && let Some(rest) = self.cut_first(&fact.fields, FieldKey::AnyIndex)
+                    } else if lf_create.get_data_funcs.is_empty()
+                        && self.operand_matches_fact(lf_create.data_source, fact, call)
                     {
-                        let fields = self.prepend_wrap_field(fe.wrap_field, &rest);
-                        emit_formal_zero(fd, binding, fact.with_fields(fields), out);
-                    }
-                    if let Some(elem_s) = sites.site()
-                        && self.summary_container_reaches(elem_s, fe.arr, call, true)
-                    {
-                        let fields = self.prepend_wrap_field(fe.wrap_field, &fact.fields);
-                        emit_formal_zero(fd, binding, fact.with_fields(fields), out);
+                        emit_formal_zero(fd, binding, fact.clone(), out);
                     }
                 }
-                return true;
             }
-            if let TaintBase::Local(lv) = &fact.base
-                && self.local_alias_evidence(*lv, fe.arr, call)
-                && let Some(rest) = self.cut_first(&fact.fields, FieldKey::AnyIndex)
+            if ((is_gd || is_unpaired_gen) && !also_ordinary_callee)
+                || (!is_gd && !is_unpaired_gen && !uncertain)
             {
-                let fields = self.prepend_wrap_field(fe.wrap_field, &rest);
-                emit_formal_zero(fd, binding, fact.with_fields(fields), out);
+                handled_exclusively = true;
             }
-            return true;
         }
 
-        if let Some(anim_cbs) = self.reactive.animate_to_callbacks(call) {
-            let Fact::Taint(fact) = source else {
-                return true;
-            };
-            if anim_cbs.contains(&callee)
-                && fact.is_state_base()
-                && self.allow_state_into_callee_id(call, callee, source_id, fact)
-            {
-                out.pass_through();
-            }
-            return true;
-        }
-
-        if let Some(lf_pop) = self.reactive.lazy_pops.get(&call) {
-            let Fact::Taint(fact) = source else {
-                return true;
-            };
-            if !lf_pop.gen_funcs.contains(&callee) {
-                return true;
-            }
-            let Some(fd) = module.func(callee) else {
-                return true;
-            };
-            if fact.is_state_base() {
-                if self.allow_state_into_callee_id(call, callee, source_id, fact) {
-                    out.pass_through();
-                }
-                return true;
-            }
-            if fact.local_base() == Some(lf_pop.bridge_val)
-                || (!lf_pop.has_resolved_get_data
-                    && fact.local_base() == Some(lf_pop.data_source)
-                    && fact.fields.is_empty())
-            {
-                emit_formal_zero(fd, param_binding(module, callee), fact.clone(), out);
-            }
-            return true;
-        }
-
-        let Some(lf_create) = self.reactive.lazy_creates.get(&call) else {
-            return false;
-        };
-        let Fact::Taint(fact) = source else {
-            return true;
-        };
-        let Some(fd) = module.func(callee) else {
-            return true;
-        };
-        let binding = param_binding(module, callee);
-        if lf_create.get_data_funcs.contains(&callee) {
-            if fact.is_state_base() {
-                if self.allow_state_into_callee_id(call, callee, source_id, fact) {
-                    out.pass_through();
-                }
-                return true;
-            }
-            if fact.local_base() == Some(lf_create.data_source) {
-                match binding {
-                    ParamBinding::Precise {
-                        this_slot: Some(ts),
-                        ..
-                    } => {
-                        if let Some(&tp) = fd.params.get(ts) {
-                            out.emit(Fact::of(fact.rebased(TaintBase::Local(tp))));
-                        }
-                    }
-                    ParamBinding::OverApproxAll => {
-                        for &p in &fd.params {
-                            out.emit(Fact::of(fact.rebased(TaintBase::Local(p))));
-                        }
-                    }
-                    ParamBinding::Precise {
-                        this_slot: None, ..
-                    } => {}
-                }
-            }
-            return true;
-        }
-        if lf_create.unpaired_gen_funcs.contains(&callee) {
-            if fact.is_state_base() {
-                if self.allow_state_into_callee_id(call, callee, source_id, fact) {
-                    out.pass_through();
-                }
-                if let TaintBase::Heap(sites) = fact.base
-                    && sites.intersects(&lf_create.get_data_ret_sites)
-                {
-                    emit_formal_zero(fd, binding, fact.clone(), out);
-                }
-                return true;
-            }
-            if lf_create.get_data_funcs.is_empty()
-                && self.operand_matches_fact(lf_create.data_source, fact, call)
-            {
-                emit_formal_zero(fd, binding, fact.clone(), out);
-            }
-        }
-        true
+        handled_exclusively
     }
 
     #[expect(
@@ -1182,60 +1319,94 @@ impl<'m> TaintProblem<'m> {
         fact: &TaintFact,
         out: &mut FlowSink<Fact>,
     ) -> bool {
+        let uncertain = self.reactive.is_uncertain_reactive_call(call);
+        let also_ordinary_callee =
+            uncertain && self.callgraph.callees_of_call_at(call).contains(&callee);
+        let mut handled_exclusively = false;
+        let mut emitted = false;
+
         if let Some(dw) = self.reactive.declare_watch_at(call) {
-            if dw.watch_funcs.contains(&callee)
-                && !fact.fields.is_empty()
-                && let Some(fd) = module.func(callee)
+            if dw.watch_funcs.contains(&callee) {
+                if !fact.fields.is_empty()
+                    && let Some(fd) = module.func(callee)
+                {
+                    match param_binding(module, callee) {
+                        ParamBinding::Precise {
+                            this_slot,
+                            formal_base,
+                        } => {
+                            if this_slot.and_then(|ts| fd.params.get(ts)) == Some(&local_v) {
+                                out.emit(Fact::of(fact.rebased(TaintBase::Local(dw.recv_this))));
+                                emitted = true;
+                            }
+                            if fd.params.get(formal_base) == Some(&local_v) {
+                                out.emit(Fact::of(fact.rebased(TaintBase::Local(dw.prop_arg))));
+                                emitted = true;
+                            }
+                        }
+                        ParamBinding::OverApproxAll => {
+                            if fd.params.contains(&local_v) {
+                                out.emit(Fact::of(fact.rebased(TaintBase::Local(dw.recv_this))));
+                                out.emit(Fact::of(fact.rebased(TaintBase::Local(dw.prop_arg))));
+                                emitted = true;
+                            }
+                        }
+                    }
+                }
+                if !also_ordinary_callee {
+                    handled_exclusively = true;
+                }
+            } else if !uncertain {
+                handled_exclusively = true;
+            }
+        }
+        if let Some(rc) = self.reactive.render_closure_at(call)
+            && ((rc.cb_funcs.contains(&callee) && !also_ordinary_callee)
+                || (!rc.cb_funcs.contains(&callee) && !uncertain))
+        {
+            handled_exclusively = true;
+        }
+        if let Some(fe) = self.reactive.foreach_update_at(call)
+            && ((fe.gen_funcs.contains(&callee) && !also_ordinary_callee)
+                || (!fe.gen_funcs.contains(&callee) && !uncertain))
+        {
+            handled_exclusively = true;
+        }
+        if let Some(anim_cbs) = self.reactive.animate_to_callbacks(call)
+            && ((anim_cbs.contains(&callee) && !also_ordinary_callee)
+                || (!anim_cbs.contains(&callee) && !uncertain))
+        {
+            handled_exclusively = true;
+        }
+        if let Some(lf_pop) = self.reactive.lazy_pops.get(&call)
+            && ((lf_pop.gen_funcs.contains(&callee) && !also_ordinary_callee)
+                || (!lf_pop.gen_funcs.contains(&callee) && !uncertain))
+        {
+            handled_exclusively = true;
+        }
+        if let Some(lf_create) = self.reactive.lazy_creates.get(&call) {
+            let is_gd = lf_create.get_data_funcs.contains(&callee);
+            let is_unpaired_gen = lf_create.unpaired_gen_funcs.contains(&callee);
+            if is_gd
+                && ret_value == &Some(local_v)
+                && let Some(bridge_v) = lf_create.bridge_val
             {
-                let mut emitted = false;
-                match param_binding(module, callee) {
-                    ParamBinding::Precise {
-                        this_slot,
-                        formal_base,
-                    } => {
-                        if this_slot.and_then(|ts| fd.params.get(ts)) == Some(&local_v) {
-                            out.emit(Fact::of(fact.rebased(TaintBase::Local(dw.recv_this))));
-                            emitted = true;
-                        }
-                        if fd.params.get(formal_base) == Some(&local_v) {
-                            out.emit(Fact::of(fact.rebased(TaintBase::Local(dw.prop_arg))));
-                            emitted = true;
-                        }
-                    }
-                    ParamBinding::OverApproxAll => {
-                        if fd.params.contains(&local_v) {
-                            out.emit(Fact::of(fact.rebased(TaintBase::Local(dw.recv_this))));
-                            out.emit(Fact::of(fact.rebased(TaintBase::Local(dw.prop_arg))));
-                            emitted = true;
-                        }
-                    }
-                }
-                if emitted && let Some(call_inst) = module.inst(call) {
-                    self.apply_block_entry_phis_sink(call_inst.block, return_site, source, out);
-                }
+                out.emit(Fact::of(fact.rebased(TaintBase::Local(bridge_v))));
+                emitted = true;
             }
-            return true;
-        }
-        if self.reactive.render_closure_calls.contains_key(&call)
-            || self.reactive.foreach_update_calls.contains_key(&call)
-            || self.reactive.is_animate_to_call(call)
-            || self.reactive.lazy_pops.contains_key(&call)
-        {
-            return true;
-        }
-        let Some(lf_create) = self.reactive.lazy_creates.get(&call) else {
-            return false;
-        };
-        if lf_create.get_data_funcs.contains(&callee)
-            && ret_value == &Some(local_v)
-            && let Some(bridge_v) = lf_create.bridge_val
-        {
-            out.emit(Fact::of(fact.rebased(TaintBase::Local(bridge_v))));
-            if let Some(call_inst) = module.inst(call) {
-                self.apply_block_entry_phis_sink(call_inst.block, return_site, source, out);
+            if ((is_gd || is_unpaired_gen) && !also_ordinary_callee)
+                || (!is_gd && !is_unpaired_gen && !uncertain)
+            {
+                handled_exclusively = true;
             }
         }
-        true
+        if handled_exclusively
+            && emitted
+            && let Some(call_inst) = module.inst(call)
+        {
+            self.apply_block_entry_phis_sink(call_inst.block, return_site, source, out);
+        }
+        handled_exclusively
     }
 }
 

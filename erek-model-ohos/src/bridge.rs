@@ -267,6 +267,7 @@ pub fn extract_ohos_bridge_surface_in_range(
     let start = func_range.start.min(end);
     let range = start..end;
 
+    let peeled = crate::reactive::PeeledVals::build(module);
     let mut cands_by_ctor: BTreeMap<FuncId, RawClassCand> = BTreeMap::new();
     let mut val_to_ctor: BTreeMap<ValueId, FuncId> = BTreeMap::new();
     let mut slot_to_ctor: BTreeMap<(ClassId, u32), FuncId> = BTreeMap::new();
@@ -323,26 +324,26 @@ pub fn extract_ohos_bridge_surface_in_range(
                 match &inst.op {
                     Op::Mov { src } => {
                         if let (Some(res), Some(&ctor)) =
-                            (inst.result, val_to_ctor.get(&peel_movs(module, *src)))
+                            (inst.result, val_to_ctor.get(&peeled.mov(*src)))
                         {
                             val_to_ctor.insert(res, ctor);
                         }
                     }
                     Op::StoreModuleVar { index, value } => {
-                        if let Some(&ctor) = val_to_ctor.get(&peel_movs(module, *value)) {
+                        if let Some(&ctor) = val_to_ctor.get(&peeled.mov(*value)) {
                             slot_to_ctor.insert((cid, *index), ctor);
                         }
                     }
                     Op::StoreGlobal { name, value }
                     | Op::StoreGlobalRecord { name, value, .. }
                     | Op::TryStoreGlobal { name, value } => {
-                        if let Some(&ctor) = val_to_ctor.get(&peel_movs(module, *value)) {
+                        if let Some(&ctor) = val_to_ctor.get(&peeled.mov(*value)) {
                             global_to_ctor.insert(sym_str(module, *name).to_owned(), ctor);
                         }
                     }
                     Op::LoadProp { object, name } if sym_str(module, *name) == "prototype" => {
                         if let (Some(res), Some(&ctor)) =
-                            (inst.result, val_to_ctor.get(&peel_movs(module, *object)))
+                            (inst.result, val_to_ctor.get(&peeled.mov(*object)))
                         {
                             proto_to_ctor.insert(res, ctor);
                         }
@@ -358,7 +359,7 @@ pub fn extract_ohos_bridge_surface_in_range(
                         value,
                         ..
                     } => {
-                        let obj_root = peel_movs(module, *object);
+                        let obj_root = peeled.mov(*object);
                         let prop = sym_str(module, *name);
                         if prop == "NAME"
                             && let Some(&ctor) = val_to_ctor.get(&obj_root)
@@ -370,7 +371,7 @@ pub fn extract_ohos_bridge_surface_in_range(
                         } else if let Some(&ctor) = proto_to_ctor.get(&obj_root)
                             && let Some(mfid) = peel_closure_func_with_policy(
                                 module,
-                                *value,
+                                peeled.get(*value),
                                 CarrierPolicy::METHOD_OR_CLOSURE,
                             )
                             && is_user_method_name(prop)
@@ -382,12 +383,12 @@ pub fn extract_ohos_bridge_surface_in_range(
                     Op::DefineMethod {
                         object, name, func, ..
                     } => {
-                        let obj_root = peel_movs(module, *object);
+                        let obj_root = peeled.mov(*object);
                         let prop = sym_str(module, *name);
                         if let Some(&ctor) = proto_to_ctor.get(&obj_root)
                             && let Some(mfid) = peel_closure_func_with_policy(
                                 module,
-                                *func,
+                                peeled.get(*func),
                                 CarrierPolicy::METHOD_OR_CLOSURE,
                             )
                             && is_user_method_name(prop)

@@ -1,4 +1,5 @@
-//! Wave 43B (`#99`, `N20`) unit tests:
+//! Channel observer postings, scope-projection factoring, and witness-path replay
+//! unit tests (`#99`, `N20`):
 //! 1. Property-partitioned `SiteObserverPostings` (`by_prop`, `bridged_peers`, `GetLexVar`
 //!    slot symbols, `dyn_wildcards`, `any_index_readers`, `unfiltered`, `all_readers`) and
 //!    precomputed `CallDirectObsSpec` (indexing only referenced summary params/base and
@@ -2498,6 +2499,2481 @@ fn enter_harness_root_postings_match_naive_across_all_taint_bases_and_escape_lab
             assert_eq!(by_tag["Heap(class_container_slots)"].len(), 1);
             assert!(by_tag["Global(named)"].len() > by_tag["Global(unread)"].len());
             assert!(by_tag["Global(DYN_GLOBAL_ANY_SYM)"].len() > by_tag["Global(named)"].len());
+        }
+    }
+}
+
+#[test]
+fn sibling_escaping_func_get_lex_var_value_param_reaches_sink() {
+    use erek_ir::op::EnvBase;
+
+    let (mut m, cid) = mk_esm_module("Lsibling_lex_env;");
+    let s_src = m.sym.intern("SRC_SIBLING_LEX");
+    let s_sink = m.sym.intern("sink_sibling_lex");
+
+    // Sibling top-level function (NOT a `DefineFunc` descendant of `f_owner`) reading
+    // `GetLexVar(Value(p_env), 0, 3)` where `closed_param_sites(p_env)` contains both
+    // `env_site` (`is_env_alloc_site == true`) and a plain `AllocObject` (`all_env == false`,
+    // keeping `has_unknown == true` so `get_lex_iid` lands in BOTH `unknown_lex_env_by_class_slot`
+    // and `heap_by_site[env_site]`).
+    let (f_sibling, b_sib) = add_fn_in(&mut m, cid, "siblingReader", FunctionKind::Function, 4);
+    let p_env = m.functions[f_sibling.index()].params[3];
+    let (get_lex_iid, v_slot3) = push_op(
+        &mut m,
+        b_sib,
+        Op::GetLexVar {
+            env: EnvBase::Value(p_env),
+            level: 0,
+            slot: 3,
+            kind: LexEnvKind::Plain,
+        },
+        true,
+    );
+    let sink_iid = call_sink(&mut m, b_sib, s_sink, v_slot3);
+    let _ = push_op(&mut m, b_sib, Op::Return { value: None }, false);
+
+    // `f_owner` allocates `NewLexEnv(4)`, writes `SRC_SIBLING_LEX` to slot 3, publishes `v_env`
+    // globally (`StoreGlobal`) so `ChannelObserverIndex` dispatches `Heap(env_site)`, and
+    // forwards `v_env` on a branch to `p_sib` (defined in `func_main_0`, NOT a lexical
+    // descendant of `f_owner`) so `v_phi_env` has `{env_site}` AND `has_unknown = true`.
+    let s_g_env = m.sym.intern("GLOBAL_ESCAPED_ENV");
+    let c_false = m.consts.intern(Const::Bool(false));
+    let (f_owner, b_own) = add_fn_in(&mut m, cid, "envOwner", FunctionKind::Function, 5);
+    let b_own_pass = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    let b_own_exit = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    m.functions[f_owner.index()]
+        .blocks
+        .extend([b_own_pass, b_own_exit]);
+    m.blocks[b_own_pass.index()].preds.push(Edge {
+        from: b_own,
+        kind: EdgeKind::Normal,
+    });
+    m.blocks[b_own_exit.index()].preds.extend([
+        Edge {
+            from: b_own,
+            kind: EdgeKind::Normal,
+        },
+        Edge {
+            from: b_own_pass,
+            kind: EdgeKind::Normal,
+        },
+    ]);
+    let p_own_sib = m.functions[f_owner.index()].params[3];
+    let p_own_cond = m.functions[f_owner.index()].params[4];
+    let (env_site, v_env) = push_op(
+        &mut m,
+        b_own,
+        Op::NewLexEnv {
+            num_vars: 4,
+            parent: EnvBase::Current,
+            kind: LexEnvKind::Plain,
+        },
+        true,
+    );
+    let v_src = get_global(&mut m, b_own, s_src);
+    let _ = push_op(
+        &mut m,
+        b_own,
+        Op::PutLexVar {
+            env: EnvBase::Value(v_env),
+            level: 0,
+            slot: 3,
+            value: v_src,
+            kind: LexEnvKind::Plain,
+        },
+        false,
+    );
+    let _ = push_op(
+        &mut m,
+        b_own,
+        Op::TryStoreGlobal {
+            name: s_g_env,
+            value: v_env,
+        },
+        false,
+    );
+    let _ = push_op(
+        &mut m,
+        b_own,
+        Op::CondBranch {
+            cond: p_own_cond,
+            true_dest: b_own_pass,
+            false_dest: b_own_exit,
+        },
+        false,
+    );
+    let empty_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
+    let _ = push_op(
+        &mut m,
+        b_own_pass,
+        Op::Call {
+            callee: p_own_sib,
+            this: None,
+            args: vec![v_env],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let _ = push_op(&mut m, b_own_pass, Op::Branch { dest: b_own_exit }, false);
+    let _ = push_op(&mut m, b_own_exit, Op::Return { value: None }, false);
+
+    let (_f_main, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    if let Some(rec) = m.module_records.first_mut() {
+        rec.entry_func = Some(_f_main);
+    }
+    let (_, v_sib_fn) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineFunc {
+            body: f_sibling,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 1,
+        },
+        true,
+    );
+    let (_, v_own_fn) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineFunc {
+            body: f_owner,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 2,
+        },
+        true,
+    );
+    let v_false = load_const(&mut m, b_main, c_false);
+    let _ = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_own_fn,
+            this: None,
+            args: vec![v_sib_fn, v_false],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let (dummy_site, v_dummy_obj) =
+        push_op(&mut m, b_main, Op::AllocObject { shape: empty_shape }, true);
+    let _ = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_sib_fn,
+            this: None,
+            args: vec![v_dummy_obj],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let _ = push_op(&mut m, b_main, Op::Return { value: None }, false);
+
+    let cfg = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "SRC_SIBLING_LEX".to_owned(),
+        }],
+        sinks: vec![SinkSpec::Call {
+            name: "sink_sibling_lex".to_owned(),
+        }],
+        alias_rung: 2,
+        ..TaintConfig::default()
+    };
+    let reg = SummaryRegistry::with_builtins();
+    let (cg, _links, prob) = build_rung2_problem(&m, &reg, &cfg, PtaConfig::default());
+    let (_, _, mut prob_dense) = build_rung2_problem(&m, &reg, &cfg, PtaConfig::default());
+    prob_dense.set_disable_sparse_for_test(true);
+
+    let mixed_sites =
+        erek_analysis::dataflow::heap::AllocSiteSet::from_iter([env_site, dummy_site]);
+    prob.closed_param_memo
+        .borrow_mut()
+        .insert(p_env, Some(mixed_sites.clone()));
+    prob_dense
+        .closed_param_memo
+        .borrow_mut()
+        .insert(p_env, Some(mixed_sites));
+
+    assert!(
+        !prob.lexical_descendants_of(f_owner).get(f_sibling.index()),
+        "f_sibling must NOT be a lexical descendant of f_owner"
+    );
+    let obs_idx = prob.build_channel_observer_index(&m);
+    // Verify dual-bucket membership (`unknown_lex_env_by_class_slot` AND `heap_by_site[env_site]`)!
+    assert!(
+        obs_idx
+            .unknown_lex_env_by_class_slot
+            .get(&(Some(cid), 3))
+            .is_some_and(|s| s.iter().any(|c| c.iid == get_lex_iid)),
+        "expected get_lex_iid in unknown_lex_env_by_class_slot"
+    );
+    assert!(
+        obs_idx
+            .heap_by_site
+            .get(&env_site)
+            .and_then(|sp| sp.by_prop.get(&lex_slot_sym(3)))
+            .is_some_and(|p| p.items.iter().any(|&(_, ciid)| ciid == get_lex_iid)),
+        "expected get_lex_iid in heap_by_site[env_site]"
+    );
+
+    let ifds_cfg = IfdsConfig {
+        follow_returns_past_seeds: true,
+        step_budget: None,
+        cancel: None,
+    };
+    let gap_sparse = crate::gap::GapCallGraph::new(&cg, prob.gap_edges());
+    let gap_dense = crate::gap::GapCallGraph::new(&cg, prob_dense.gap_edges());
+    let res_sparse = IfdsSolver::new(&m, &prob, &gap_sparse, ifds_cfg.clone()).solve();
+    let res_dense = IfdsSolver::new(&m, &prob_dense, &gap_dense, ifds_cfg).solve();
+    let expected_sink_fact = Fact::of(TaintFact {
+        base: TaintBase::Local(v_slot3),
+        fields: FieldChain::new(),
+    });
+    assert!(
+        res_sparse
+            .facts_at(sink_iid, &Fact::Zero)
+            .contains(&expected_sink_fact),
+        "sparse ChannelObserverIndex must deliver Local(v_slot3) to sink_iid"
+    );
+    assert!(
+        res_dense
+            .facts_at(sink_iid, &Fact::Zero)
+            .contains(&expected_sink_fact),
+        "dense baseline must also deliver Local(v_slot3) to sink_iid"
+    );
+}
+
+#[test]
+fn five_hundred_twelve_dynamic_channel_writes_and_exact_readers_scale_linearly() {
+    use erek_ir::op::EnvBase;
+
+    const N: usize = 512;
+    let (mut m, cid) = mk_esm_module("Ldyn_wildcard_scale_512;");
+    let empty_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
+    let s_hub = m.sym.intern("SharedBus");
+    let s_set = m.sym.intern("Set");
+    let s_get = m.sym.intern("Get");
+    let s_secret = m.sym.intern("secret");
+    let s_clean = m.sym.intern("clean");
+    let s_src = m.sym.intern("SRC_DYN_WILDCARD_512");
+    let s_dyn_k = m.sym.intern("DYN_STORAGE_KEY");
+    let s_sink = m.sym.intern("sink_dyn_wildcard_512");
+    let s_sink_clean = m.sym.intern("sink_dyn_wildcard_512_clean");
+
+    let (f_writer, b_w) = add_fn_in(&mut m, cid, "dynWriter512", FunctionKind::Function, 3);
+    let v_hub_w = get_global(&mut m, b_w, s_hub);
+    let v_dyn_k = get_global(&mut m, b_w, s_dyn_k);
+    let v_src = get_global(&mut m, b_w, s_src);
+    let mut alloc_sites: Vec<InstId> = Vec::with_capacity(N);
+    let mut write_calls: Vec<(InstId, ValueId)> = Vec::with_capacity(N);
+    for i in 0..N {
+        let (asite, v_obj) = push_op(&mut m, b_w, Op::AllocObject { shape: empty_shape }, true);
+        if i == 0 || i == N - 1 {
+            let _ = push_op(
+                &mut m,
+                b_w,
+                Op::StoreProp {
+                    object: v_obj,
+                    name: s_secret,
+                    value: v_src,
+                },
+                false,
+            );
+        }
+        let (wiid, _) = call_method(&mut m, b_w, v_hub_w, s_set, vec![v_dyn_k, v_obj], false);
+        alloc_sites.push(asite);
+        write_calls.push((wiid, v_obj));
+    }
+    let _ = push_op(&mut m, b_w, Op::Return { value: None }, false);
+
+    let mut read_entries: Vec<(InstId, Sym, FuncId)> = Vec::with_capacity(N);
+    let mut reader_fids: Vec<FuncId> = Vec::with_capacity(N);
+    for j in 0..N {
+        let (rfid, rb) = add_fn_in(
+            &mut m,
+            cid,
+            &format!("exactReader_{j}"),
+            FunctionKind::Function,
+            3,
+        );
+        let v_hub_r = get_global(&mut m, rb, s_hub);
+        let ks = m.sym.intern(&format!("exact_key_{j}"));
+        let ck = m.consts.intern(Const::String(ks));
+        let vk = load_const(&mut m, rb, ck);
+        let (riid, v_got) = call_method(&mut m, rb, v_hub_r, s_get, vec![vk], true);
+        let (_, v_sec) = push_op(
+            &mut m,
+            rb,
+            Op::LoadProp {
+                object: v_got,
+                name: s_secret,
+            },
+            true,
+        );
+        let _ = call_sink(&mut m, rb, s_sink, v_sec);
+        if j == 0 || j == N - 1 {
+            let (_, v_cln) = push_op(
+                &mut m,
+                rb,
+                Op::LoadProp {
+                    object: v_got,
+                    name: s_clean,
+                },
+                true,
+            );
+            let _ = call_sink(&mut m, rb, s_sink_clean, v_cln);
+        }
+        let _ = push_op(&mut m, rb, Op::Return { value: None }, false);
+        let csym = crate::reactive::channel_sym(crate::reactive::ChannelDomain::DOMAIN_0, ks);
+        read_entries.push((riid, csym, rfid));
+        reader_fids.push(rfid);
+    }
+
+    let (_f_main, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    if let Some(rec) = m.module_records.first_mut() {
+        rec.entry_func = Some(_f_main);
+    }
+    let (_, v_wfn) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineFunc {
+            body: f_writer,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+        true,
+    );
+    let _ = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_wfn,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    for &rfid in &reader_fids {
+        let (_, v_rfn) = push_op(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: rfid,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+            true,
+        );
+        let _ = push_op(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: v_rfn,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+            false,
+        );
+    }
+    let _ = push_op(&mut m, b_main, Op::Return { value: None }, false);
+
+    let any_sym = crate::reactive::channel_any_sym(crate::reactive::ChannelDomain::DOMAIN_0);
+    let wc_clone = write_calls.clone();
+    let re_clone = read_entries.clone();
+    let model = crate::platform::test_support::TestHostModel::new()
+        .with_taint(move |_ctx, idx| {
+            idx.set_dynamic_writer(crate::reactive::ChannelDomain::DOMAIN_0);
+            for &(wiid, wval) in &wc_clone {
+                idx.channel_write_calls.insert(
+                    wiid,
+                    vec![crate::reactive::ChannelValueOperand::new(any_sym, wval)],
+                );
+                idx.channel_value_operands
+                    .push(crate::reactive::ChannelValueWrite::new(any_sym, wiid, wval));
+            }
+            for &(riid, csym, rfid) in &re_clone {
+                idx.channel_read_calls.insert(riid, csym);
+                idx.channel_global_readers.push((csym, rfid));
+            }
+        })
+        .into_arc();
+
+    let cfg = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "SRC_DYN_WILDCARD_512".to_owned(),
+        }],
+        sinks: vec![
+            SinkSpec::Call {
+                name: "sink_dyn_wildcard_512".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "sink_dyn_wildcard_512_clean".to_owned(),
+            },
+        ],
+        alias_rung: 2,
+        platform_model: Some(model),
+        ..TaintConfig::default()
+    };
+    let reg = SummaryRegistry::with_builtins();
+    let (_cg, _links, prob) = build_rung2_problem(&m, &reg, &cfg, PtaConfig::default());
+    let obs_idx = prob.build_channel_observer_index(&m);
+    assert_eq!(obs_idx.write_wildcard_domains_by_heap_site.len(), N);
+    for &asite in &alloc_sites {
+        assert!(
+            !obs_idx.write_channels_by_heap_site.contains_key(&asite),
+            "wildcard writes must not expand N exact symbols per heap site"
+        );
+    }
+    prob.ensure_heap_site_index();
+    {
+        let hs_ref = prob.heap_site_index.borrow();
+        let hs = hs_ref.as_ref().expect("HeapSiteIndex");
+        assert_eq!(hs.site_chan_groups.len(), N);
+        assert_eq!(hs.chan_groups.len(), 1);
+        assert_eq!(hs.chan_groups[0].readers.len(), N);
+        for &asite in &alloc_sites {
+            assert!(
+                hs.by_site.get(&asite).map_or(0, Vec::len) <= 1,
+                "HeapSiteIndex::by_site must stay O(1) per wildcard-written site"
+            );
+        }
+    }
+
+    let rep = run_taint(&m, &cfg);
+    assert_eq!(
+        rep.hits
+            .iter()
+            .filter(|h| h.sink == "sink_dyn_wildcard_512")
+            .count(),
+        N,
+        "all {N} exact readers must receive taint from dynamic channel writes"
+    );
+    assert!(
+        !rep.hits
+            .iter()
+            .any(|h| h.sink == "sink_dyn_wildcard_512_clean"),
+        "untainted `.clean` property must never hit"
+    );
+}
+
+#[test]
+fn five_hundred_twelve_exact_channel_keys_and_dynamic_readers_retain_linear_index_size() {
+    use erek_ir::op::EnvBase;
+
+    const N: usize = 512;
+    let (mut m, cid) = mk_esm_module("Lexact_keys_and_dyn_readers_512;");
+    let empty_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
+    let s_hub = m.sym.intern("SharedBus");
+    let s_set = m.sym.intern("Set");
+    let s_get = m.sym.intern("Get");
+    let s_secret = m.sym.intern("secret");
+    let s_clean = m.sym.intern("clean");
+    let s_src = m.sym.intern("SRC_EXACT_512");
+    let s_dyn_k = m.sym.intern("DYN_READ_KEY");
+    let s_sink_exact_0 = m.sym.intern("sink_exact_key_0");
+    let s_sink_exact_other = m.sym.intern("sink_exact_key_other");
+    let s_sink_dyn = m.sym.intern("sink_dyn_reader");
+    let s_sink_clean = m.sym.intern("sink_exact_512_clean");
+
+    let (f_writer, b_w) = add_fn_in(&mut m, cid, "exactWriter512", FunctionKind::Function, 3);
+    let v_hub_w = get_global(&mut m, b_w, s_hub);
+    let v_src = get_global(&mut m, b_w, s_src);
+    let mut alloc_sites: Vec<InstId> = Vec::with_capacity(N);
+    let mut write_calls: Vec<(InstId, Sym, ValueId)> = Vec::with_capacity(N);
+    let mut exact_csyms: Vec<Sym> = Vec::with_capacity(N);
+    for i in 0..N {
+        let ks = m.sym.intern(&format!("exact_k_{i}"));
+        let csym = crate::reactive::channel_sym(crate::reactive::ChannelDomain::DOMAIN_0, ks);
+        exact_csyms.push(csym);
+        let ck = m.consts.intern(Const::String(ks));
+        let vk = load_const(&mut m, b_w, ck);
+        let (asite, v_obj) = push_op(&mut m, b_w, Op::AllocObject { shape: empty_shape }, true);
+        if i == 0 {
+            let _ = push_op(
+                &mut m,
+                b_w,
+                Op::StoreProp {
+                    object: v_obj,
+                    name: s_secret,
+                    value: v_src,
+                },
+                false,
+            );
+        }
+        let (wiid, _) = call_method(&mut m, b_w, v_hub_w, s_set, vec![vk, v_obj], false);
+        alloc_sites.push(asite);
+        write_calls.push((wiid, csym, v_obj));
+    }
+    let _ = push_op(&mut m, b_w, Op::Return { value: None }, false);
+
+    let any_sym = crate::reactive::channel_any_sym(crate::reactive::ChannelDomain::DOMAIN_0);
+    let mut read_entries: Vec<(InstId, Sym, FuncId)> = Vec::with_capacity(N * 2);
+    let mut reader_fids: Vec<FuncId> = Vec::with_capacity(N * 2);
+    for (j, &csym) in exact_csyms.iter().enumerate() {
+        let (rfid, rb) = add_fn_in(
+            &mut m,
+            cid,
+            &format!("exactKeyReader_{j}"),
+            FunctionKind::Function,
+            3,
+        );
+        let v_hub_r = get_global(&mut m, rb, s_hub);
+        let ks = m.sym.intern(&format!("exact_k_{j}"));
+        let ck = m.consts.intern(Const::String(ks));
+        let vk = load_const(&mut m, rb, ck);
+        let (riid, v_got) = call_method(&mut m, rb, v_hub_r, s_get, vec![vk], true);
+        let (_, v_sec) = push_op(
+            &mut m,
+            rb,
+            Op::LoadProp {
+                object: v_got,
+                name: s_secret,
+            },
+            true,
+        );
+        let sink_sym = if j == 0 {
+            s_sink_exact_0
+        } else {
+            s_sink_exact_other
+        };
+        let _ = call_sink(&mut m, rb, sink_sym, v_sec);
+        let _ = push_op(&mut m, rb, Op::Return { value: None }, false);
+        read_entries.push((riid, csym, rfid));
+        reader_fids.push(rfid);
+    }
+    for j in 0..N {
+        let (rfid, rb) = add_fn_in(
+            &mut m,
+            cid,
+            &format!("dynKeyReader_{j}"),
+            FunctionKind::Function,
+            3,
+        );
+        let v_hub_r = get_global(&mut m, rb, s_hub);
+        let v_dk = get_global(&mut m, rb, s_dyn_k);
+        let (riid, v_got) = call_method(&mut m, rb, v_hub_r, s_get, vec![v_dk], true);
+        let (_, v_sec) = push_op(
+            &mut m,
+            rb,
+            Op::LoadProp {
+                object: v_got,
+                name: s_secret,
+            },
+            true,
+        );
+        let _ = call_sink(&mut m, rb, s_sink_dyn, v_sec);
+        if j == 0 {
+            let (_, v_cln) = push_op(
+                &mut m,
+                rb,
+                Op::LoadProp {
+                    object: v_got,
+                    name: s_clean,
+                },
+                true,
+            );
+            let _ = call_sink(&mut m, rb, s_sink_clean, v_cln);
+        }
+        let _ = push_op(&mut m, rb, Op::Return { value: None }, false);
+        read_entries.push((riid, any_sym, rfid));
+        reader_fids.push(rfid);
+    }
+
+    let (f_main, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    if let Some(rec) = m.module_records.first_mut() {
+        rec.entry_func = Some(f_main);
+    }
+    for fid in std::iter::once(f_writer).chain(reader_fids.iter().copied()) {
+        let (_, v_fn) = push_op(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: fid,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+            true,
+        );
+        let _ = push_op(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: v_fn,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+            false,
+        );
+    }
+    let _ = push_op(&mut m, b_main, Op::Return { value: None }, false);
+
+    let wc_clone = write_calls.clone();
+    let re_clone = read_entries.clone();
+    let model = crate::platform::test_support::TestHostModel::new()
+        .with_taint(move |_ctx, idx| {
+            for &(wiid, csym, wval) in &wc_clone {
+                idx.channel_write_calls.insert(
+                    wiid,
+                    vec![crate::reactive::ChannelValueOperand::new(csym, wval)],
+                );
+                idx.channel_value_operands
+                    .push(crate::reactive::ChannelValueWrite::new(csym, wiid, wval));
+            }
+            for &(riid, csym, rfid) in &re_clone {
+                idx.channel_read_calls.insert(riid, csym);
+                idx.channel_global_readers.push((csym, rfid));
+            }
+        })
+        .into_arc();
+
+    let cfg = TaintConfig {
+        sources: vec![SourceSpec::GlobalLoad {
+            name: "SRC_EXACT_512".to_owned(),
+        }],
+        sinks: vec![
+            SinkSpec::Call {
+                name: "sink_exact_key_0".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "sink_exact_key_other".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "sink_dyn_reader".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "sink_exact_512_clean".to_owned(),
+            },
+        ],
+        alias_rung: 2,
+        platform_model: Some(model),
+        ..TaintConfig::default()
+    };
+    let reg = SummaryRegistry::with_builtins();
+    let (_cg, _links, prob) = build_rung2_problem(&m, &reg, &cfg, PtaConfig::default());
+    let total_readers_by_sym: usize = prob.reactive.readers_by_sym.values().map(|s| s.len()).sum();
+    assert_eq!(
+        total_readers_by_sym, N,
+        "readers_by_sym must store only exact readers (O(N)), never N*N dynamic reader copies"
+    );
+    prob.ensure_heap_site_index();
+    {
+        let hs_ref = prob.heap_site_index.borrow();
+        let hs = hs_ref.as_ref().expect("HeapSiteIndex");
+        assert_eq!(hs.site_chan_groups.len(), N);
+        assert_eq!(hs.chan_groups.len(), N + 1);
+        for &asite in &alloc_sites {
+            assert_eq!(hs.by_site.get(&asite).map_or(0, Vec::len), 1);
+            assert_eq!(hs.sink_or_sum_by_site.get(&asite).map_or(0, Vec::len), 1);
+            assert_eq!(hs.site_chan_groups.get(&asite).map_or(0, |g| g.len()), 2);
+        }
+    }
+
+    let rep = run_taint(&m, &cfg);
+    assert_eq!(
+        rep.hits
+            .iter()
+            .filter(|h| h.sink == "sink_exact_key_0")
+            .count(),
+        1
+    );
+    assert_eq!(
+        rep.hits
+            .iter()
+            .filter(|h| h.sink == "sink_dyn_reader")
+            .count(),
+        N
+    );
+    assert!(!rep.hits.iter().any(|h| h.sink == "sink_exact_key_other"));
+    assert!(!rep.hits.iter().any(|h| h.sink == "sink_exact_512_clean"));
+}
+
+#[test]
+fn five_hundred_twelve_writes_and_readers_on_hot_exact_channel_stay_linear() {
+    use erek_ir::op::EnvBase;
+
+    const N: usize = 512;
+    let (mut m, cid) = mk_esm_module("Lhot_exact_channel_bipartite_512;");
+    let empty_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
+    let empty_arr = m.consts.push(Const::ArrayLiteral(Vec::new()));
+    let s_hub = m.sym.intern("SharedBus");
+    let s_set = m.sym.intern("Set");
+    let s_get = m.sym.intern("Get");
+    let s_push = m.sym.intern("push");
+    let s_hot = m.sym.intern("hot");
+    let s_secret = m.sym.intern("secret");
+    let s_item = m.sym.intern("item");
+    let s_clean = m.sym.intern("clean");
+    let s_src = m.sym.intern("SRC_HOT_EXACT_512");
+    let s_src_elem = m.sym.intern("SRC_HOT_ELEM_512");
+    let s_sink = m.sym.intern("sink_hot_exact_512");
+    let s_sink_elem = m.sym.intern("sink_hot_elem_512");
+    let s_sink_clean = m.sym.intern("sink_hot_512_clean");
+    let c_hot = m.consts.intern(Const::String(s_hot));
+    let c_zero = m.consts.intern(Const::number(0.0));
+    let hot_csym = crate::reactive::channel_sym(crate::reactive::ChannelDomain::DOMAIN_0, s_hot);
+
+    let (f_writer, b_w) = add_fn_in(&mut m, cid, "hotExactWriter512", FunctionKind::Function, 3);
+    let v_hub_w = get_global(&mut m, b_w, s_hub);
+    let v_src = get_global(&mut m, b_w, s_src);
+    let v_src_elem = get_global(&mut m, b_w, s_src_elem);
+    let mut alloc_sites: Vec<InstId> = Vec::with_capacity(N);
+    let mut write_calls: Vec<(InstId, Sym, ValueId)> = Vec::with_capacity(N + 1);
+    for i in 0..N {
+        let vk = load_const(&mut m, b_w, c_hot);
+        let (asite, v_obj) = push_op(&mut m, b_w, Op::AllocObject { shape: empty_shape }, true);
+        if i == 0 {
+            let _ = push_op(
+                &mut m,
+                b_w,
+                Op::StoreProp {
+                    object: v_obj,
+                    name: s_secret,
+                    value: v_src,
+                },
+                false,
+            );
+        }
+        let (wiid, _) = call_method(&mut m, b_w, v_hub_w, s_set, vec![vk, v_obj], false);
+        alloc_sites.push(asite);
+        write_calls.push((wiid, hot_csym, v_obj));
+    }
+    let (_, v_arr) = push_op(
+        &mut m,
+        b_w,
+        Op::AllocArray {
+            shape: Some(empty_arr),
+        },
+        true,
+    );
+    let (elem_site, v_elem) = push_op(&mut m, b_w, Op::AllocObject { shape: empty_shape }, true);
+    let _ = push_op(
+        &mut m,
+        b_w,
+        Op::StoreProp {
+            object: v_elem,
+            name: s_item,
+            value: v_src_elem,
+        },
+        false,
+    );
+    let _ = call_method(&mut m, b_w, v_arr, s_push, vec![v_elem], false);
+    let vk_arr = load_const(&mut m, b_w, c_hot);
+    let (wiid_arr, _) = call_method(&mut m, b_w, v_hub_w, s_set, vec![vk_arr, v_arr], false);
+    write_calls.push((wiid_arr, hot_csym, v_arr));
+    let _ = push_op(&mut m, b_w, Op::Return { value: None }, false);
+
+    let mut read_entries: Vec<(InstId, Sym, FuncId)> = Vec::with_capacity(N);
+    let mut reader_fids: Vec<FuncId> = Vec::with_capacity(N);
+    for j in 0..N {
+        let (rfid, rb) = add_fn_in(
+            &mut m,
+            cid,
+            &format!("hotExactReader_{j}"),
+            FunctionKind::Function,
+            3,
+        );
+        let v_hub_r = get_global(&mut m, rb, s_hub);
+        let vk = load_const(&mut m, rb, c_hot);
+        let (riid, v_got) = call_method(&mut m, rb, v_hub_r, s_get, vec![vk], true);
+        let (_, v_sec) = push_op(
+            &mut m,
+            rb,
+            Op::LoadProp {
+                object: v_got,
+                name: s_secret,
+            },
+            true,
+        );
+        let _ = call_sink(&mut m, rb, s_sink, v_sec);
+        if j == 0 {
+            let v_zero = load_const(&mut m, rb, c_zero);
+            let (_, v_e0) = push_op(
+                &mut m,
+                rb,
+                Op::LoadPropIdx {
+                    object: v_got,
+                    index: v_zero,
+                },
+                true,
+            );
+            let (_, v_it) = push_op(
+                &mut m,
+                rb,
+                Op::LoadProp {
+                    object: v_e0,
+                    name: s_item,
+                },
+                true,
+            );
+            let _ = call_sink(&mut m, rb, s_sink_elem, v_it);
+            let (_, v_cln) = push_op(
+                &mut m,
+                rb,
+                Op::LoadProp {
+                    object: v_got,
+                    name: s_clean,
+                },
+                true,
+            );
+            let _ = call_sink(&mut m, rb, s_sink_clean, v_cln);
+        }
+        let _ = push_op(&mut m, rb, Op::Return { value: None }, false);
+        read_entries.push((riid, hot_csym, rfid));
+        reader_fids.push(rfid);
+    }
+
+    let (f_main, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    if let Some(rec) = m.module_records.first_mut() {
+        rec.entry_func = Some(f_main);
+    }
+    for fid in std::iter::once(f_writer).chain(reader_fids.iter().copied()) {
+        let (_, v_fn) = push_op(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: fid,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+            true,
+        );
+        let _ = push_op(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: v_fn,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+            false,
+        );
+    }
+    let _ = push_op(&mut m, b_main, Op::Return { value: None }, false);
+
+    let wc_clone = write_calls.clone();
+    let re_clone = read_entries.clone();
+    let model = crate::platform::test_support::TestHostModel::new()
+        .with_taint(move |_ctx, idx| {
+            for &(wiid, csym, wval) in &wc_clone {
+                idx.channel_write_calls.insert(
+                    wiid,
+                    vec![crate::reactive::ChannelValueOperand::new(csym, wval)],
+                );
+                idx.channel_value_operands
+                    .push(crate::reactive::ChannelValueWrite::new(csym, wiid, wval));
+            }
+            for &(riid, csym, rfid) in &re_clone {
+                idx.channel_read_calls.insert(riid, csym);
+                idx.channel_global_readers.push((csym, rfid));
+            }
+        })
+        .into_arc();
+
+    let cfg = TaintConfig {
+        sources: vec![
+            SourceSpec::GlobalLoad {
+                name: "SRC_HOT_EXACT_512".to_owned(),
+            },
+            SourceSpec::GlobalLoad {
+                name: "SRC_HOT_ELEM_512".to_owned(),
+            },
+        ],
+        sinks: vec![
+            SinkSpec::Call {
+                name: "sink_hot_exact_512".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "sink_hot_elem_512".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "sink_hot_512_clean".to_owned(),
+            },
+        ],
+        alias_rung: 2,
+        platform_model: Some(model),
+        ..TaintConfig::default()
+    };
+    let reg = SummaryRegistry::with_builtins();
+    let (_cg, _links, prob) = build_rung2_problem(&m, &reg, &cfg, PtaConfig::default());
+    prob.ensure_heap_site_index();
+    {
+        let hs_ref = prob.heap_site_index.borrow();
+        let hs = hs_ref.as_ref().expect("HeapSiteIndex");
+        assert_eq!(hs.chan_groups.len(), 1);
+        assert_eq!(hs.chan_groups[0].readers.len(), N);
+        assert!(
+            hs.site_chan_groups.contains_key(&elem_site),
+            "summary_elem_edges must propagate channel group ID to element site"
+        );
+        assert!(
+            hs.by_site.get(&elem_site).map_or(0, Vec::len) <= 1,
+            "summary_elem_edges must not expand N channel readers into by_site[elem_site]"
+        );
+        let total_retained: usize = hs.by_site.values().map(Vec::len).sum::<usize>()
+            + hs.sink_or_sum_by_site.values().map(Vec::len).sum::<usize>()
+            + hs.site_chan_groups.values().map(|g| g.len()).sum::<usize>()
+            + hs.site_sink_or_sum_chan_groups
+                .values()
+                .map(|g| g.len())
+                .sum::<usize>()
+            + hs.chan_groups
+                .iter()
+                .map(|g| g.readers.len())
+                .sum::<usize>();
+        assert!(
+            total_retained < 4_096,
+            "HeapSiteIndex retained entries must stay O(N) (< 4,096), got {total_retained}"
+        );
+    }
+
+    let rep = run_taint(&m, &cfg);
+    assert_eq!(
+        rep.hits
+            .iter()
+            .filter(|h| h.sink == "sink_hot_exact_512")
+            .count(),
+        N,
+        "all {N} readers of `hot` must receive taint"
+    );
+    assert_eq!(
+        rep.hits
+            .iter()
+            .filter(|h| h.sink == "sink_hot_elem_512")
+            .count(),
+        1,
+        "array element written to `hot` must deliver taint"
+    );
+    assert!(!rep.hits.iter().any(|h| h.sink == "sink_hot_512_clean"));
+}
+
+#[test]
+fn uncertain_reactive_call_and_handle_carrier_preserve_native_identity_and_channel_flows() {
+    use erek_ir::op::EnvBase;
+    use erek_ir::query::peel_movs;
+
+    let (mut m, cid) = mk_esm_module("Luncertain_reactive_and_handle_native_id;");
+
+    let s_store = m.sym.intern("SharedStore");
+    let s_get = m.sym.intern("get");
+    let s_set = m.sym.intern("set");
+    let s_link = m.sym.intern("link");
+    let s_info = m.sym.intern("info");
+
+    let s_src_get_no_writer = m.sym.intern("SRC_UNC_GET_NO_WRITER");
+    let s_src_confirmed_no_writer = m.sym.intern("SRC_CONFIRMED_GET_NO_WRITER");
+    let s_src_chan_w = m.sym.intern("SRC_UNC_CHAN_WRITE");
+    let s_src_set_ret = m.sym.intern("SRC_UNC_SET_RET");
+    let s_src_info_a = m.sym.intern("SRC_UNC_INFO_A");
+    let s_src_hset_ret_a = m.sym.intern("SRC_UNC_HSET_RET_A");
+    let s_src_hchan_a = m.sym.intern("SRC_UNC_HCHAN_A");
+    let s_src_info_b = m.sym.intern("SRC_UNC_INFO_B");
+    let s_src_hset_ret_b = m.sym.intern("SRC_UNC_HSET_RET_B");
+    let s_src_hchan_b = m.sym.intern("SRC_UNC_HCHAN_B");
+
+    let s_sink_get_no_writer = m.sym.intern("sink_unc_get_no_writer");
+    let s_sink_confirmed_suppressed = m.sym.intern("sink_confirmed_get_suppressed");
+    let s_sink_get_with_writer = m.sym.intern("sink_unc_get_with_writer");
+    let s_sink_set_ret = m.sym.intern("sink_unc_set_ret");
+    let s_sink_info_a = m.sym.intern("sink_unc_info_a");
+    let s_sink_hset_ret_a = m.sym.intern("sink_unc_hset_ret_a");
+    let s_sink_hchan_a = m.sym.intern("sink_unc_hchan_a");
+    let s_sink_info_b = m.sym.intern("sink_unc_info_b");
+    let s_sink_hset_ret_b = m.sym.intern("sink_unc_hset_ret_b");
+    let s_sink_hchan_b = m.sym.intern("sink_unc_hchan_b");
+
+    let s_kw = m.sym.intern("kw");
+    let s_kw2 = m.sym.intern("kw2");
+    let s_ka = m.sym.intern("ka");
+    let s_kb = m.sym.intern("kb");
+    let s_kunw = m.sym.intern("kunwritten");
+    let s_kconf = m.sym.intern("kconfirmed_unwritten");
+
+    let c_kw = m.consts.intern(Const::String(s_kw));
+    let c_kw2 = m.consts.intern(Const::String(s_kw2));
+    let c_ka = m.consts.intern(Const::String(s_ka));
+    let c_kb = m.consts.intern(Const::String(s_kb));
+    let c_zero = m.consts.intern(Const::Int32(0));
+
+    let chan_unw = crate::reactive::channel_sym(crate::reactive::ChannelDomain::DOMAIN_0, s_kunw);
+    let chan_conf = crate::reactive::channel_sym(crate::reactive::ChannelDomain::DOMAIN_0, s_kconf);
+    let chan_kw = crate::reactive::channel_sym(crate::reactive::ChannelDomain::DOMAIN_0, s_kw);
+    let chan_kw2 = crate::reactive::channel_sym(crate::reactive::ChannelDomain::DOMAIN_0, s_kw2);
+    let chan_ka = crate::reactive::channel_sym(crate::reactive::ChannelDomain::DOMAIN_0, s_ka);
+    let chan_kb = crate::reactive::channel_sym(crate::reactive::ChannelDomain::DOMAIN_0, s_kb);
+
+    // Closure consuming lexical & module-var propagated uncertain handles `h_a` and `h_b`.
+    let (f_consumer, b_cons) = add_fn_in(
+        &mut m,
+        cid,
+        "uncertainHandleConsumer",
+        FunctionKind::Arrow,
+        3,
+    );
+    let (_, v_ha_lex) = push_op(
+        &mut m,
+        b_cons,
+        Op::GetLexVar {
+            env: EnvBase::Current,
+            level: 0,
+            slot: 0,
+            kind: LexEnvKind::Plain,
+        },
+        true,
+    );
+    let (_, v_ha) = push_op(&mut m, b_cons, Op::Mov { src: v_ha_lex }, true);
+    let v_src_info_a = get_global(&mut m, b_cons, s_src_info_a);
+    let (info_a_iid, v_info_a_res) =
+        call_method(&mut m, b_cons, v_ha, s_info, vec![v_src_info_a], true);
+    let _ = call_sink(&mut m, b_cons, s_sink_info_a, v_info_a_res);
+
+    let v_zero_a = load_const(&mut m, b_cons, c_zero);
+    let v_src_hset_ret_a = get_global(&mut m, b_cons, s_src_hset_ret_a);
+    let (hset_ret_a_iid, v_hset_ret_a_res) = call_method(
+        &mut m,
+        b_cons,
+        v_ha,
+        s_set,
+        vec![v_zero_a, v_src_hset_ret_a],
+        true,
+    );
+    let _ = call_sink(&mut m, b_cons, s_sink_hset_ret_a, v_hset_ret_a_res);
+
+    let v_src_hchan_a = get_global(&mut m, b_cons, s_src_hchan_a);
+    let (hset_chan_a_iid, _) = call_method(&mut m, b_cons, v_ha, s_set, vec![v_src_hchan_a], false);
+    let (hget_chan_a_iid, v_hgot_a) = call_method(&mut m, b_cons, v_ha, s_get, Vec::new(), true);
+    let _ = call_sink(&mut m, b_cons, s_sink_hchan_a, v_hgot_a);
+
+    let (_, v_hb_lex) = push_op(
+        &mut m,
+        b_cons,
+        Op::GetLexVar {
+            env: EnvBase::Current,
+            level: 0,
+            slot: 1,
+            kind: LexEnvKind::Plain,
+        },
+        true,
+    );
+    let v_src_info_b = get_global(&mut m, b_cons, s_src_info_b);
+    let (info_b_iid, v_info_b_res) =
+        call_method(&mut m, b_cons, v_hb_lex, s_info, vec![v_src_info_b], true);
+    let _ = call_sink(&mut m, b_cons, s_sink_info_b, v_info_b_res);
+
+    let (_, v_hb_mod) = push_op(
+        &mut m,
+        b_cons,
+        Op::LoadModuleVar {
+            index: 0,
+            kind: ModuleVarKind::Local,
+        },
+        true,
+    );
+    let v_zero_b = load_const(&mut m, b_cons, c_zero);
+    let v_src_hset_ret_b = get_global(&mut m, b_cons, s_src_hset_ret_b);
+    let (hset_ret_b_iid, v_hset_ret_b_res) = call_method(
+        &mut m,
+        b_cons,
+        v_hb_mod,
+        s_set,
+        vec![v_zero_b, v_src_hset_ret_b],
+        true,
+    );
+    let _ = call_sink(&mut m, b_cons, s_sink_hset_ret_b, v_hset_ret_b_res);
+
+    let v_src_hchan_b = get_global(&mut m, b_cons, s_src_hchan_b);
+    let (hset_chan_b_iid, _) =
+        call_method(&mut m, b_cons, v_hb_mod, s_set, vec![v_src_hchan_b], false);
+    let (hget_chan_b_iid, v_hgot_b) =
+        call_method(&mut m, b_cons, v_hb_lex, s_get, Vec::new(), true);
+    let _ = call_sink(&mut m, b_cons, s_sink_hchan_b, v_hgot_b);
+    let _ = push_op(&mut m, b_cons, Op::Return { value: None }, false);
+
+    // Worker function receiving external env parameter `ext_env` (`r = GetLexVar(Value(ext_env), 0, 0)`).
+    let (f_worker, b_work) = add_fn_in(
+        &mut m,
+        cid,
+        "uncertainStoreWorker",
+        FunctionKind::Function,
+        4,
+    );
+    let ext_env_param = m.functions[f_worker.index()].params[3];
+    let _ = push_op(
+        &mut m,
+        b_work,
+        Op::NewLexEnv {
+            parent: EnvBase::Current,
+            num_vars: 2,
+            kind: LexEnvKind::Plain,
+        },
+        true,
+    );
+    let (_, v_unc_r) = push_op(
+        &mut m,
+        b_work,
+        Op::GetLexVar {
+            env: EnvBase::Value(ext_env_param),
+            level: 0,
+            slot: 0,
+            kind: LexEnvKind::Plain,
+        },
+        true,
+    );
+    let v_confirmed_store = get_global(&mut m, b_work, s_store);
+
+    // 1a. Uncertain `r.get(source())` with no channel writer preserves native identity.
+    let v_src_no_w = get_global(&mut m, b_work, s_src_get_no_writer);
+    let (unc_get_no_w_iid, v_unc_got_no_w) =
+        call_method(&mut m, b_work, v_unc_r, s_get, vec![v_src_no_w], true);
+    let _ = call_sink(&mut m, b_work, s_sink_get_no_writer, v_unc_got_no_w);
+
+    // 1b. Confirmed `SharedStore.get(source())` with no channel writer suppresses native identity.
+    let v_src_conf = get_global(&mut m, b_work, s_src_confirmed_no_writer);
+    let (conf_get_no_w_iid, v_conf_got) = call_method(
+        &mut m,
+        b_work,
+        v_confirmed_store,
+        s_get,
+        vec![v_src_conf],
+        true,
+    );
+    let _ = call_sink(&mut m, b_work, s_sink_confirmed_suppressed, v_conf_got);
+
+    // 1c. Uncertain `r.set("kw", source())` + `r.get("kw")` fires positive channel flow AND return fallback.
+    let v_kw_w = load_const(&mut m, b_work, c_kw);
+    let v_src_w = get_global(&mut m, b_work, s_src_chan_w);
+    let (unc_set_w_iid, _) =
+        call_method(&mut m, b_work, v_unc_r, s_set, vec![v_kw_w, v_src_w], false);
+    let v_kw_r = load_const(&mut m, b_work, c_kw);
+    let (unc_get_w_iid, v_unc_got_w) =
+        call_method(&mut m, b_work, v_unc_r, s_get, vec![v_kw_r], true);
+    let _ = call_sink(&mut m, b_work, s_sink_get_with_writer, v_unc_got_w);
+
+    let v_kw2 = load_const(&mut m, b_work, c_kw2);
+    let v_src_sret = get_global(&mut m, b_work, s_src_set_ret);
+    let (unc_set_ret_iid, v_unc_set_ret) = call_method(
+        &mut m,
+        b_work,
+        v_unc_r,
+        s_set,
+        vec![v_kw2, v_src_sret],
+        true,
+    );
+    let _ = call_sink(&mut m, b_work, s_sink_set_ret, v_unc_set_ret);
+
+    // 2a. `r.link("ka")` marked via `mark_uncertain_reactive_call(link_a_iid)` -> `Mov` -> `PutLexVar`.
+    let v_ka = load_const(&mut m, b_work, c_ka);
+    let (link_a_iid, v_link_a_res) = call_method(&mut m, b_work, v_unc_r, s_link, vec![v_ka], true);
+    let (_, v_link_a_mov) = push_op(&mut m, b_work, Op::Mov { src: v_link_a_res }, true);
+    let _ = push_op(
+        &mut m,
+        b_work,
+        Op::PutLexVar {
+            env: EnvBase::Current,
+            level: 0,
+            slot: 0,
+            value: v_link_a_mov,
+            kind: LexEnvKind::Plain,
+        },
+        false,
+    );
+
+    // 2b. `r.link("kb")` marked via `mark_uncertain_handle_carrier(v_link_b_res)` -> `Mov` -> `PutLexVar` & `StoreModuleVar`.
+    let v_kb = load_const(&mut m, b_work, c_kb);
+    let (link_b_iid, v_link_b_res) = call_method(&mut m, b_work, v_unc_r, s_link, vec![v_kb], true);
+    let (_, v_link_b_mov) = push_op(&mut m, b_work, Op::Mov { src: v_link_b_res }, true);
+    let _ = push_op(
+        &mut m,
+        b_work,
+        Op::PutLexVar {
+            env: EnvBase::Current,
+            level: 0,
+            slot: 1,
+            value: v_link_b_mov,
+            kind: LexEnvKind::Plain,
+        },
+        false,
+    );
+    let _ = push_op(
+        &mut m,
+        b_work,
+        Op::StoreModuleVar {
+            index: 0,
+            value: v_link_b_mov,
+        },
+        false,
+    );
+
+    let (_, v_cons_fn) = push_op(
+        &mut m,
+        b_work,
+        Op::DefineFunc {
+            body: f_consumer,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+        true,
+    );
+    let _ = push_op(
+        &mut m,
+        b_work,
+        Op::Call {
+            callee: v_cons_fn,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let _ = push_op(&mut m, b_work, Op::Return { value: None }, false);
+
+    let (f_main, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    if let Some(rec) = m.module_records.first_mut() {
+        rec.entry_func = Some(f_main);
+    }
+    let s_ext_env = m.sym.intern("EXT_ENV_HANDLE");
+    let v_ext_seed = get_global(&mut m, b_main, s_ext_env);
+    let (_, v_work_fn) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineFunc {
+            body: f_worker,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 1,
+        },
+        true,
+    );
+    let _ = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_work_fn,
+            this: None,
+            args: vec![v_ext_seed],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let _ = push_op(&mut m, b_main, Op::Return { value: None }, false);
+
+    let model = crate::platform::test_support::TestHostModel::new()
+        .with_taint(move |ctx, idx| {
+            // Uncertain direct storage read/write calls vs confirmed storage read call.
+            idx.channel_read_calls.insert(unc_get_no_w_iid, chan_unw);
+            idx.channel_global_readers.push((chan_unw, f_worker));
+            idx.mark_uncertain_reactive_call(unc_get_no_w_iid);
+
+            idx.channel_read_calls.insert(conf_get_no_w_iid, chan_conf);
+            idx.channel_global_readers.push((chan_conf, f_worker));
+
+            idx.channel_write_calls.insert(
+                unc_set_w_iid,
+                vec![crate::reactive::ChannelValueOperand::new(chan_kw, v_src_w)],
+            );
+            idx.channel_value_operands
+                .push(crate::reactive::ChannelValueWrite::new(
+                    chan_kw,
+                    unc_set_w_iid,
+                    v_src_w,
+                ));
+            idx.mark_uncertain_reactive_call(unc_set_w_iid);
+
+            idx.channel_read_calls.insert(unc_get_w_iid, chan_kw);
+            idx.channel_global_readers.push((chan_kw, f_worker));
+            idx.mark_uncertain_reactive_call(unc_get_w_iid);
+
+            idx.channel_write_calls.insert(
+                unc_set_ret_iid,
+                vec![crate::reactive::ChannelValueOperand::new(
+                    chan_kw2, v_src_sret,
+                )],
+            );
+            idx.channel_value_operands
+                .push(crate::reactive::ChannelValueWrite::new(
+                    chan_kw2,
+                    unc_set_ret_iid,
+                    v_src_sret,
+                ));
+            idx.mark_uncertain_reactive_call(unc_set_ret_iid);
+
+            // Uncertain handle creation calls (`mark_uncertain_reactive_call` vs `mark_uncertain_handle_carrier`).
+            idx.channel_handles.insert(
+                link_a_iid,
+                crate::reactive::ChannelHandleInfo {
+                    channel_sym: chan_ka,
+                    is_two_way: true,
+                },
+            );
+            idx.mark_uncertain_reactive_call(link_a_iid);
+
+            idx.channel_handles.insert(
+                link_b_iid,
+                crate::reactive::ChannelHandleInfo {
+                    channel_sym: chan_kb,
+                    is_two_way: true,
+                },
+            );
+            idx.mark_uncertain_handle_carrier(v_link_b_res);
+
+            let (val_handles, _) =
+                idx.propagate_channel_handle_vals(ctx.module, ctx.links, ctx.static_lex_env);
+
+            let pv_ha = peel_movs(ctx.module, v_ha);
+            let pv_hb_lex = peel_movs(ctx.module, v_hb_lex);
+            let pv_hb_mod = peel_movs(ctx.module, v_hb_mod);
+            assert!(idx.is_uncertain_handle_carrier(v_ha));
+            assert!(idx.is_uncertain_handle_carrier(pv_ha));
+            assert!(idx.is_uncertain_handle_carrier(v_hb_lex));
+            assert!(idx.is_uncertain_handle_carrier(pv_hb_lex));
+            assert!(idx.is_uncertain_handle_carrier(v_hb_mod));
+            assert!(idx.is_uncertain_handle_carrier(pv_hb_mod));
+
+            if val_handles.contains_key(&pv_ha) && !idx.is_uncertain_handle_carrier(pv_ha) {
+                idx.bookkeeping_noop_calls.insert(info_a_iid);
+            }
+            if val_handles.contains_key(&pv_hb_lex) && !idx.is_uncertain_handle_carrier(pv_hb_lex) {
+                idx.bookkeeping_noop_calls.insert(info_b_iid);
+            }
+            assert!(!idx.bookkeeping_noop_calls.contains(&info_a_iid));
+            assert!(!idx.bookkeeping_noop_calls.contains(&info_b_iid));
+
+            // Wire `.set(0, source())` (first arg `0` as modeled handle value, second arg `source()` via native fallback)
+            // plus positive `.set(tainted)` -> `.get()` channel flows.
+            for (set_iid, recv_pv, val_arg, chan) in [
+                (hset_ret_a_iid, pv_ha, v_zero_a, chan_ka),
+                (hset_chan_a_iid, pv_ha, v_src_hchan_a, chan_ka),
+                (hset_ret_b_iid, pv_hb_mod, v_zero_b, chan_kb),
+                (hset_chan_b_iid, pv_hb_mod, v_src_hchan_b, chan_kb),
+            ] {
+                idx.wrapper_set_calls.insert(
+                    set_iid,
+                    crate::reactive::WrapperSetCall::new(recv_pv, val_arg),
+                );
+                idx.handle_set_calls.insert(
+                    set_iid,
+                    crate::reactive::HandleSetCall::new(val_handles[&recv_pv].clone(), val_arg),
+                );
+                idx.channel_value_operands
+                    .push(crate::reactive::ChannelValueWrite::new(
+                        chan, set_iid, val_arg,
+                    ));
+            }
+            for (get_iid, recv_pv, chan) in [
+                (hget_chan_a_iid, pv_ha, chan_ka),
+                (hget_chan_b_iid, pv_hb_lex, chan_kb),
+            ] {
+                idx.wrapper_get_calls.insert(get_iid, recv_pv);
+                idx.handle_get_calls
+                    .insert(get_iid, val_handles[&recv_pv].clone());
+                idx.channel_global_readers.push((chan, f_consumer));
+            }
+        })
+        .into_arc();
+
+    let cfg = TaintConfig {
+        sources: [
+            "SRC_UNC_GET_NO_WRITER",
+            "SRC_CONFIRMED_GET_NO_WRITER",
+            "SRC_UNC_CHAN_WRITE",
+            "SRC_UNC_SET_RET",
+            "SRC_UNC_INFO_A",
+            "SRC_UNC_HSET_RET_A",
+            "SRC_UNC_HCHAN_A",
+            "SRC_UNC_INFO_B",
+            "SRC_UNC_HSET_RET_B",
+            "SRC_UNC_HCHAN_B",
+        ]
+        .into_iter()
+        .map(|name| SourceSpec::GlobalLoad {
+            name: name.to_owned(),
+        })
+        .collect(),
+        sinks: [
+            "sink_unc_get_no_writer",
+            "sink_confirmed_get_suppressed",
+            "sink_unc_get_with_writer",
+            "sink_unc_set_ret",
+            "sink_unc_info_a",
+            "sink_unc_hset_ret_a",
+            "sink_unc_hchan_a",
+            "sink_unc_info_b",
+            "sink_unc_hset_ret_b",
+            "sink_unc_hchan_b",
+        ]
+        .into_iter()
+        .map(|name| SinkSpec::Call {
+            name: name.to_owned(),
+        })
+        .collect(),
+        alias_rung: 2,
+        native_identity: true,
+        platform_model: Some(model),
+        ..TaintConfig::default()
+    };
+
+    let (rep, _) = assert_dense_vs_sparse_equiv(&m, &cfg);
+    for expected in [
+        "sink_unc_get_no_writer",
+        "sink_unc_get_with_writer",
+        "sink_unc_set_ret",
+        "sink_unc_info_a",
+        "sink_unc_hset_ret_a",
+        "sink_unc_hchan_a",
+        "sink_unc_info_b",
+        "sink_unc_hset_ret_b",
+        "sink_unc_hchan_b",
+    ] {
+        assert!(
+            rep.hits.iter().any(|h| h.sink == expected),
+            "expected hit at `{expected}`, got {:?}",
+            rep.hits
+        );
+    }
+    assert!(
+        !rep.hits
+            .iter()
+            .any(|h| h.sink == "sink_confirmed_get_suppressed"),
+        "confirmed storage read without writer must still suppress native identity"
+    );
+}
+
+#[test]
+fn five_hundred_twelve_exact_channel_keys_along_deep_caller_chain_use_patricia_cone_dag() {
+    use erek_analysis::dataflow::FuncBitSet;
+    use erek_ir::op::EnvBase;
+    use std::collections::VecDeque;
+
+    const N: usize = 512;
+    let (mut m, cid) = mk_esm_module("Lpatricia_cone_dag_chain_512;");
+    let empty_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
+    let s_store = m.sym.intern("SharedStore");
+    let s_set = m.sym.intern("Set");
+    let s_get = m.sym.intern("Get");
+    let s_secret = m.sym.intern("secret");
+    let s_clean = m.sym.intern("clean");
+    let s_src_k0 = m.sym.intern("SRC_CHAIN_K0");
+    let s_src_k511 = m.sym.intern("SRC_CHAIN_K511");
+    let s_sink_k0 = m.sym.intern("sink_chain_k0");
+    let s_sink_k511 = m.sym.intern("sink_chain_k511");
+    let s_sink_mid = m.sym.intern("sink_chain_mid");
+    let s_sink_clean = m.sym.intern("sink_chain_clean");
+
+    let mut key_consts: Vec<ConstId> = Vec::with_capacity(N);
+    let mut exact_csyms: Vec<Sym> = Vec::with_capacity(N);
+    for i in 0..N {
+        let ks = m.sym.intern(&format!("k_{i}"));
+        key_consts.push(m.consts.intern(Const::String(ks)));
+        exact_csyms.push(crate::reactive::channel_sym(
+            crate::reactive::ChannelDomain::DOMAIN_0,
+            ks,
+        ));
+    }
+
+    let (f_writer, b_w) = add_fn_in(&mut m, cid, "chainWriter512", FunctionKind::Function, 3);
+    let v_store_w = get_global(&mut m, b_w, s_store);
+    let v_src_k0 = get_global(&mut m, b_w, s_src_k0);
+    let v_src_k511 = get_global(&mut m, b_w, s_src_k511);
+    let mut write_calls: Vec<(InstId, Sym, ValueId)> = Vec::with_capacity(N);
+    for i in 0..N {
+        let vk = load_const(&mut m, b_w, key_consts[i]);
+        let (_, v_obj) = push_op(&mut m, b_w, Op::AllocObject { shape: empty_shape }, true);
+        if i == 0 {
+            let _ = push_op(
+                &mut m,
+                b_w,
+                Op::StoreProp {
+                    object: v_obj,
+                    name: s_secret,
+                    value: v_src_k0,
+                },
+                false,
+            );
+        } else if i == N - 1 {
+            let _ = push_op(
+                &mut m,
+                b_w,
+                Op::StoreProp {
+                    object: v_obj,
+                    name: s_secret,
+                    value: v_src_k511,
+                },
+                false,
+            );
+        }
+        let (wiid, _) = call_method(&mut m, b_w, v_store_w, s_set, vec![vk, v_obj], false);
+        write_calls.push((wiid, exact_csyms[i], v_obj));
+    }
+    let _ = push_op(&mut m, b_w, Op::Return { value: None }, false);
+
+    // Pre-allocate `f_0 .. f_{N-1}` so `f_i` calls `f_{i+1}` in a 512-deep chain.
+    let mut chain_fids: Vec<(FuncId, BlockId)> = Vec::with_capacity(N);
+    for i in 0..N {
+        chain_fids.push(add_fn_in(
+            &mut m,
+            cid,
+            &format!("f_{i}"),
+            FunctionKind::Function,
+            3,
+        ));
+    }
+    let mut read_entries: Vec<(InstId, Sym, FuncId)> = Vec::with_capacity(N);
+    for i in 0..N {
+        let (fid, rb) = chain_fids[i];
+        let v_store_r = get_global(&mut m, rb, s_store);
+        let vk = load_const(&mut m, rb, key_consts[i]);
+        let (riid, v_got) = call_method(&mut m, rb, v_store_r, s_get, vec![vk], true);
+        let (_, v_sec) = push_op(
+            &mut m,
+            rb,
+            Op::LoadProp {
+                object: v_got,
+                name: s_secret,
+            },
+            true,
+        );
+        let sink_sym = if i == 0 {
+            s_sink_k0
+        } else if i == N - 1 {
+            s_sink_k511
+        } else {
+            s_sink_mid
+        };
+        let _ = call_sink(&mut m, rb, sink_sym, v_sec);
+        if i == 0 || i == N - 1 {
+            let (_, v_cln) = push_op(
+                &mut m,
+                rb,
+                Op::LoadProp {
+                    object: v_got,
+                    name: s_clean,
+                },
+                true,
+            );
+            let _ = call_sink(&mut m, rb, s_sink_clean, v_cln);
+        }
+        if i + 1 < N {
+            let next_fid = chain_fids[i + 1].0;
+            let (_, v_next_fn) = push_op(
+                &mut m,
+                rb,
+                Op::DefineFunc {
+                    body: next_fid,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+                true,
+            );
+            let _ = push_op(
+                &mut m,
+                rb,
+                Op::Call {
+                    callee: v_next_fn,
+                    this: None,
+                    args: Vec::new(),
+                    kind: CallKind::Direct,
+                },
+                false,
+            );
+        }
+        let _ = push_op(&mut m, rb, Op::Return { value: None }, false);
+        read_entries.push((riid, exact_csyms[i], fid));
+    }
+
+    let (f_main, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    if let Some(rec) = m.module_records.first_mut() {
+        rec.entry_func = Some(f_main);
+    }
+    for entry_target in [f_writer, chain_fids[0].0] {
+        let (_, v_fn) = push_op(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: entry_target,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+            true,
+        );
+        let _ = push_op(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: v_fn,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+            false,
+        );
+    }
+    let _ = push_op(&mut m, b_main, Op::Return { value: None }, false);
+
+    let wc_clone = write_calls.clone();
+    let re_clone = read_entries.clone();
+    let model = crate::platform::test_support::TestHostModel::new()
+        .with_taint(move |_ctx, idx| {
+            for &(wiid, csym, wval) in &wc_clone {
+                idx.channel_write_calls.insert(
+                    wiid,
+                    vec![crate::reactive::ChannelValueOperand::new(csym, wval)],
+                );
+                idx.channel_value_operands
+                    .push(crate::reactive::ChannelValueWrite::new(csym, wiid, wval));
+            }
+            for &(riid, csym, rfid) in &re_clone {
+                idx.channel_read_calls.insert(riid, csym);
+                idx.channel_global_readers.push((csym, rfid));
+            }
+        })
+        .into_arc();
+
+    let cfg = TaintConfig {
+        sources: vec![
+            SourceSpec::GlobalLoad {
+                name: "SRC_CHAIN_K0".to_owned(),
+            },
+            SourceSpec::GlobalLoad {
+                name: "SRC_CHAIN_K511".to_owned(),
+            },
+        ],
+        sinks: vec![
+            SinkSpec::Call {
+                name: "sink_chain_k0".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "sink_chain_k511".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "sink_chain_mid".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "sink_chain_clean".to_owned(),
+            },
+        ],
+        alias_rung: 2,
+        platform_model: Some(model),
+        ..TaintConfig::default()
+    };
+
+    let reg = SummaryRegistry::with_builtins();
+    let (_cg, _links, prob) = build_rung2_problem(&m, &reg, &cfg, PtaConfig::default());
+    let build_start = std::time::Instant::now();
+    prob.ensure_heap_site_index();
+    let build_elapsed = build_start.elapsed();
+    assert!(
+        build_elapsed.as_secs() < 5,
+        "HeapSiteIndex build over 512-deep caller chain must stay linear, took {build_elapsed:?}"
+    );
+
+    let n_funcs = m.functions.len();
+    {
+        let hs_ref = prob.heap_site_index.borrow();
+        let hs = hs_ref.as_ref().expect("HeapSiteIndex");
+        assert_eq!(hs.chan_groups.len(), N);
+        assert_eq!(
+            std::mem::size_of_val(&hs.chan_groups[0].caller_cone_trie),
+            4,
+            "ChannelReaderGroup must store a 4-byte trie handle instead of a full FuncBitSet"
+        );
+        let dag_nodes = hs.cone_dag.node_count();
+        assert!(
+            dag_nodes > 0 && dag_nodes < N * 8,
+            "FuncConeDag must stay compact O(N log(N/64)) (< {}), got {dag_nodes}",
+            N * 8
+        );
+
+        // Verify 100% bit-exact parity against `expand_backward_callers` across all 512 groups.
+        for grp in hs.chan_groups.iter() {
+            let mut expected = FuncBitSet::new(n_funcs);
+            let mut q = VecDeque::new();
+            for &rfid in grp.readers.iter() {
+                if rfid.index() < n_funcs && expected.set(rfid.index()) {
+                    q.push_back(rfid);
+                }
+            }
+            prob.expand_backward_callers(&mut expected, &mut q);
+
+            let mut materialized = FuncBitSet::new(n_funcs);
+            hs.cone_dag
+                .or_into_bitset(grp.caller_cone_trie, &mut materialized);
+            assert_eq!(materialized, expected);
+
+            for fi in 0..n_funcs {
+                let fid = FuncId::new(fi as u32);
+                assert_eq!(
+                    hs.cone_dag.contains(grp.caller_cone_trie, fid),
+                    expected.get(fi),
+                    "FuncConeDag::contains mismatch at fid={fi} for readers={:?}",
+                    grp.readers
+                );
+                let mut probe = FuncBitSet::new(n_funcs);
+                let _ = probe.set(fi);
+                assert_eq!(
+                    hs.cone_dag
+                        .intersects_roots_bitset(&[grp.caller_cone_trie], &probe),
+                    expected.get(fi)
+                );
+            }
+        }
+    }
+
+    let rep = run_taint(&m, &cfg);
+    assert_eq!(
+        rep.hits
+            .iter()
+            .filter(|h| h.sink == "sink_chain_k0")
+            .count(),
+        1
+    );
+    assert_eq!(
+        rep.hits
+            .iter()
+            .filter(|h| h.sink == "sink_chain_k511")
+            .count(),
+        1
+    );
+    assert!(!rep.hits.iter().any(|h| h.sink == "sink_chain_mid"));
+    assert!(!rep.hits.iter().any(|h| h.sink == "sink_chain_clean"));
+}
+
+#[test]
+fn uncertain_declare_watch_call_propagates_watch_callback_and_override_call_and_return_flows() {
+    use crate::reactive::DeclareWatchInfo;
+    use erek_ir::op::EnvBase;
+
+    let (mut m, cid) = mk_esm_module("Luncertain_declare_watch_dual_path;");
+    let empty_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
+
+    let s_host_comp = m.sym.intern("HostComponentBase");
+    let s_declare_watch = m.sym.intern("declareWatch");
+    let s_dual_watch = m.sym.intern("dualWatch");
+    let s_setup = m.sym.intern("setupWatches");
+    let s_watched_field = m.sym.intern("watchedVal");
+    let s_secret = m.sym.intern("secret");
+
+    let s_src_watch_this = m.sym.intern("SRC_WATCH_THIS");
+    let s_src_watch_prop = m.sym.intern("SRC_WATCH_PROP");
+    let s_src_watch_dead_ret = m.sym.intern("SRC_WATCH_DEAD_RET");
+    let s_src_override_arg = m.sym.intern("SRC_OVERRIDE_ARG");
+    let s_src_override_heap = m.sym.intern("SRC_OVERRIDE_HEAP");
+    let s_src_dual_prop = m.sym.intern("SRC_DUAL_PROP");
+    let s_src_dual_arg = m.sym.intern("SRC_DUAL_ARG");
+
+    let s_sink_watch_this = m.sym.intern("sink_watch_this");
+    let s_sink_watch_prop = m.sym.intern("sink_watch_prop");
+    let s_sink_arg = m.sym.intern("sink_arg");
+    let s_sink_arg_heap = m.sym.intern("sink_arg_heap");
+    let s_sink_ret = m.sym.intern("sink_ret");
+    let s_sink_ret_heap = m.sym.intern("sink_ret_heap");
+    let s_sink_dual_prop = m.sym.intern("sink_dual_prop");
+    let s_sink_dual_arg = m.sym.intern("sink_dual_arg");
+    let s_sink_dual_ret = m.sym.intern("sink_dual_ret");
+
+    let c_prop_literal = {
+        let sp = m.sym.intern("watchedVal");
+        m.consts.intern(Const::String(sp))
+    };
+
+    // 1. Reactive watch callback `onPropChanged(this, propName)`:
+    //    observes `this.watchedVal` and `propName`, and returns `SRC_WATCH_DEAD_RET`
+    //    (which must NEVER propagate into `declareWatch`'s return result).
+    let (f_watch_cb, b_wcb) = add_fn_in(&mut m, cid, "onPropChanged", FunctionKind::Function, 4);
+    let wcb_this = m.functions[f_watch_cb.index()].params[2];
+    let wcb_prop = m.functions[f_watch_cb.index()].params[3];
+    let (_, v_watched_val) = push_op(
+        &mut m,
+        b_wcb,
+        Op::LoadProp {
+            object: wcb_this,
+            name: s_watched_field,
+        },
+        true,
+    );
+    let _ = call_sink(&mut m, b_wcb, s_sink_watch_this, v_watched_val);
+    let _ = call_sink(&mut m, b_wcb, s_sink_watch_prop, wcb_prop);
+    let v_dead_ret = get_global(&mut m, b_wcb, s_src_watch_dead_ret);
+    let _ = push_op(
+        &mut m,
+        b_wcb,
+        Op::Return {
+            value: Some(v_dead_ret),
+        },
+        false,
+    );
+
+    // 2. Subclass ordinary override `subDeclareWatch(this, a, b) { sink_arg(b); sink_arg_heap(b.secret); return b; }`.
+    let (f_override, b_ovr) = add_fn_in(&mut m, cid, "subDeclareWatch", FunctionKind::Function, 5);
+    let ovr_b = m.functions[f_override.index()].params[4];
+    let _ = call_sink(&mut m, b_ovr, s_sink_arg, ovr_b);
+    let (_, v_ovr_b_sec) = push_op(
+        &mut m,
+        b_ovr,
+        Op::LoadProp {
+            object: ovr_b,
+            name: s_secret,
+        },
+        true,
+    );
+    let _ = call_sink(&mut m, b_ovr, s_sink_arg_heap, v_ovr_b_sec);
+    let _ = push_op(&mut m, b_ovr, Op::Return { value: Some(ovr_b) }, false);
+
+    // 3. Dual-role target `dualWatch(this, a, b)`: registered in BOTH `dw.watch_funcs` AND
+    //    resolved as the ordinary class method target on `this.dualWatch(prop, arg)`.
+    let (f_dual, b_dual) = add_fn_in(&mut m, cid, "subDualWatch", FunctionKind::Function, 5);
+    let dual_a = m.functions[f_dual.index()].params[3];
+    let dual_b = m.functions[f_dual.index()].params[4];
+    let _ = call_sink(&mut m, b_dual, s_sink_dual_prop, dual_a);
+    let _ = call_sink(&mut m, b_dual, s_sink_dual_arg, dual_b);
+    let _ = push_op(
+        &mut m,
+        b_dual,
+        Op::Return {
+            value: Some(dual_b),
+        },
+        false,
+    );
+
+    // 4. Shared method `setupWatches(this)` calling uncertain `this.declareWatch(...)` (value & heap)
+    //    and uncertain `this.dualWatch(...)`.
+    let (f_setup, b_setup) = add_fn_in(&mut m, cid, "setupWatches", FunctionKind::Function, 3);
+    let setup_this = m.functions[f_setup.index()].params[2];
+    let v_src_w_this = get_global(&mut m, b_setup, s_src_watch_this);
+    let _ = push_op(
+        &mut m,
+        b_setup,
+        Op::StoreProp {
+            object: setup_this,
+            name: s_watched_field,
+            value: v_src_w_this,
+        },
+        false,
+    );
+
+    let v_src_w_prop = get_global(&mut m, b_setup, s_src_watch_prop);
+    let v_src_o_arg = get_global(&mut m, b_setup, s_src_override_arg);
+    let (dw_val_call_iid, v_dw_val_res) = call_method(
+        &mut m,
+        b_setup,
+        setup_this,
+        s_declare_watch,
+        vec![v_src_w_prop, v_src_o_arg],
+        true,
+    );
+    let _ = call_sink(&mut m, b_setup, s_sink_ret, v_dw_val_res);
+
+    let v_prop_lit = load_const(&mut m, b_setup, c_prop_literal);
+    let (_, v_heap_arg) = push_op(
+        &mut m,
+        b_setup,
+        Op::AllocObject { shape: empty_shape },
+        true,
+    );
+    let v_src_o_heap = get_global(&mut m, b_setup, s_src_override_heap);
+    let _ = push_op(
+        &mut m,
+        b_setup,
+        Op::StoreProp {
+            object: v_heap_arg,
+            name: s_secret,
+            value: v_src_o_heap,
+        },
+        false,
+    );
+    let (dw_heap_call_iid, v_dw_heap_res) = call_method(
+        &mut m,
+        b_setup,
+        setup_this,
+        s_declare_watch,
+        vec![v_prop_lit, v_heap_arg],
+        true,
+    );
+    let (_, v_dw_heap_ret_sec) = push_op(
+        &mut m,
+        b_setup,
+        Op::LoadProp {
+            object: v_dw_heap_res,
+            name: s_secret,
+        },
+        true,
+    );
+    let _ = call_sink(&mut m, b_setup, s_sink_ret_heap, v_dw_heap_ret_sec);
+
+    let v_src_d_prop = get_global(&mut m, b_setup, s_src_dual_prop);
+    let v_src_d_arg = get_global(&mut m, b_setup, s_src_dual_arg);
+    let (dw_dual_call_iid, v_dw_dual_res) = call_method(
+        &mut m,
+        b_setup,
+        setup_this,
+        s_dual_watch,
+        vec![v_src_d_prop, v_src_d_arg],
+        true,
+    );
+    let _ = call_sink(&mut m, b_setup, s_sink_dual_ret, v_dw_dual_res);
+    let _ = push_op(&mut m, b_setup, Op::Return { value: None }, false);
+
+    // 5. `SubComponent extends HostComponentBase` defining `setupWatches`, `declareWatch`, and `dualWatch`.
+    let (f_sub_ctor, b_ctor) =
+        add_fn_in(&mut m, cid, "SubComponentCtor", FunctionKind::Function, 3);
+    let ctor_this = m.functions[f_sub_ctor.index()].params[2];
+    let _ = push_op(
+        &mut m,
+        b_ctor,
+        Op::Return {
+            value: Some(ctor_this),
+        },
+        false,
+    );
+    let c_setup_n = m.consts.push(Const::String(s_setup));
+    let c_setup_m = m.consts.push(Const::method_ref(f_setup));
+    let c_dw_n = m.consts.push(Const::String(s_declare_watch));
+    let c_dw_m = m.consts.push(Const::method_ref(f_override));
+    let c_dual_n = m.consts.push(Const::String(s_dual_watch));
+    let c_dual_m = m.consts.push(Const::method_ref(f_dual));
+    let c_cnt3 = m.consts.push(Const::Int32(3));
+    let sub_members = m.consts.push_array(vec![
+        c_setup_n, c_setup_m, c_dw_n, c_dw_m, c_dual_n, c_dual_m, c_cnt3,
+    ]);
+
+    let (f_entry, b_entry) = add_fn_in(&mut m, cid, "moduleEntry", FunctionKind::Function, 3);
+    m.functions[f_entry.index()].role = erek_ir::FuncRole::ModuleInit;
+    if let Some(rec) = m.module_records.first_mut() {
+        rec.entry_func = Some(f_entry);
+    }
+    let v_base_cls = get_global(&mut m, b_entry, s_host_comp);
+    let (_, v_sub_cls) = push_op(
+        &mut m,
+        b_entry,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: f_sub_ctor,
+            heritage: Some(v_base_cls),
+            members: sub_members,
+            member_attrs: Vec::new(),
+            count: 3,
+        })),
+        true,
+    );
+    let (_, v_sub_inst) = push_op(
+        &mut m,
+        b_entry,
+        Op::Call {
+            callee: v_sub_cls,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+        true,
+    );
+    let _ = call_method(&mut m, b_entry, v_sub_inst, s_setup, Vec::new(), false);
+    let _ = push_op(&mut m, b_entry, Op::Return { value: None }, false);
+    let _ = EnvBase::Current;
+
+    let model = crate::platform::test_support::TestHostModel::new()
+        .with_view_edges(move |_ctx, idx, gap_edges| {
+            for (call_iid, prop_v, cb_fid) in [
+                (dw_val_call_iid, v_src_w_prop, f_watch_cb),
+                (dw_heap_call_iid, v_prop_lit, f_watch_cb),
+                (dw_dual_call_iid, v_src_d_prop, f_dual),
+            ] {
+                idx.declare_watch_calls.insert(
+                    call_iid,
+                    DeclareWatchInfo {
+                        recv_this: setup_this,
+                        prop_arg: prop_v,
+                        watch_funcs: vec![cb_fid],
+                    },
+                );
+                idx.mark_uncertain_reactive_call(call_iid);
+                let g = gap_edges.entry(call_iid).or_default();
+                if !g.contains(&cb_fid) {
+                    g.push(cb_fid);
+                }
+            }
+        })
+        .into_arc();
+
+    for rung in [0u8, 1, 2] {
+        for native_id in [false, true] {
+            let cfg = TaintConfig {
+                sources: [
+                    "SRC_WATCH_THIS",
+                    "SRC_WATCH_PROP",
+                    "SRC_WATCH_DEAD_RET",
+                    "SRC_OVERRIDE_ARG",
+                    "SRC_OVERRIDE_HEAP",
+                    "SRC_DUAL_PROP",
+                    "SRC_DUAL_ARG",
+                ]
+                .into_iter()
+                .map(|name| SourceSpec::GlobalLoad {
+                    name: name.to_owned(),
+                })
+                .collect(),
+                sinks: [
+                    "sink_watch_this",
+                    "sink_watch_prop",
+                    "sink_arg",
+                    "sink_arg_heap",
+                    "sink_ret",
+                    "sink_ret_heap",
+                    "sink_dual_prop",
+                    "sink_dual_arg",
+                    "sink_dual_ret",
+                ]
+                .into_iter()
+                .map(|name| SinkSpec::Call {
+                    name: name.to_owned(),
+                })
+                .collect(),
+                alias_rung: rung,
+                native_identity: native_id,
+                platform_model: Some(std::sync::Arc::clone(&model)),
+                ..TaintConfig::default()
+            };
+
+            let (rep, _) = assert_dense_vs_sparse_equiv(&m, &cfg);
+            for expected in [
+                "sink_watch_this",
+                "sink_watch_prop",
+                "sink_arg",
+                "sink_arg_heap",
+                "sink_ret",
+                "sink_ret_heap",
+                "sink_dual_prop",
+                "sink_dual_arg",
+                "sink_dual_ret",
+            ] {
+                assert!(
+                    rep.hits.iter().any(|h| h.sink == expected),
+                    "rung={rung} native_identity={native_id}: expected hit at `{expected}`, got {:?}",
+                    rep.hits
+                );
+            }
+            if !native_id {
+                let ret_hits: Vec<_> = rep.hits.iter().filter(|h| h.sink == "sink_ret").collect();
+                assert_eq!(
+                    ret_hits.len(),
+                    1,
+                    "rung={rung}: `sink_ret` must receive `override_fn`'s `return b` without leaking `watch_cb`'s synthetic return: {ret_hits:?}"
+                );
+                assert!(
+                    ret_hits[0]
+                        .path
+                        .iter()
+                        .any(|step| m.blocks[b_ovr.index()].insts.contains(&step.inst)),
+                    "rung={rung}: witness path for `sink_ret` must traverse `subDeclareWatch`: {:?}",
+                    ret_hits[0].path
+                );
+            }
+            let cb_hit = rep
+                .hits
+                .iter()
+                .find(|h| h.sink == "sink_watch_this")
+                .expect("sink_watch_this hit");
+            assert!(
+                cb_hit
+                    .path
+                    .iter()
+                    .any(|step| m.blocks[b_wcb.index()].insts.contains(&step.inst)),
+                "rung={rung}: witness path for `sink_watch_this` must traverse `onPropChanged`: {:?}",
+                cb_hit.path
+            );
+        }
+    }
+}
+
+#[test]
+fn uncertain_render_closure_call_propagates_render_callback_and_override_call_and_return_flows() {
+    use crate::reactive::{RenderClosureInfo, RenderClosureKind};
+    use erek_ir::op::EnvBase;
+
+    let (mut m, cid) = mk_esm_module("Luncertain_render_closure_dual_path;");
+    let empty_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
+
+    let s_host_comp = m.sym.intern("HostComponentBase");
+    let s_render_section = m.sym.intern("renderSection");
+    let s_dual_render = m.sym.intern("dualRender");
+    let s_build = m.sym.intern("buildTree");
+    let s_section_secret = m.sym.intern("sectionSecret");
+    let s_secret = m.sym.intern("secret");
+
+    let s_src_render_state = m.sym.intern("SRC_RENDER_STATE");
+    let s_src_render_dead_ret = m.sym.intern("SRC_RENDER_DEAD_RET");
+    let s_src_render_this = m.sym.intern("SRC_RENDER_THIS");
+    let s_src_render_arg = m.sym.intern("SRC_RENDER_ARG");
+    let s_src_render_heap = m.sym.intern("SRC_RENDER_HEAP");
+    let s_src_dual_render_arg = m.sym.intern("SRC_DUAL_RENDER_ARG");
+
+    let s_sink_render_cb = m.sym.intern("sink_render_cb");
+    let s_sink_render_this = m.sym.intern("sink_render_this");
+    let s_sink_render_arg = m.sym.intern("sink_render_arg");
+    let s_sink_render_heap = m.sym.intern("sink_render_heap");
+    let s_sink_render_ret = m.sym.intern("sink_render_ret");
+    let s_sink_render_ret_heap = m.sym.intern("sink_render_ret_heap");
+    let s_sink_dual_render_state = m.sym.intern("sink_dual_render_state");
+    let s_sink_dual_render_arg = m.sym.intern("sink_dual_render_arg");
+    let s_sink_dual_render_ret = m.sym.intern("sink_dual_render_ret");
+
+    // 1. Reactive render closure `renderClosureCb(elmtId, isInitial)`:
+    //    reads module state slot `0` (`SRC_RENDER_STATE`) -> `sink_render_cb`
+    //    and returns `SRC_RENDER_DEAD_RET` (which must NOT leak into `renderSection`'s result).
+    let (f_render_cb, b_rcb) = add_fn_in(&mut m, cid, "renderClosureCb", FunctionKind::Arrow, 4);
+    let (_, v_mod_state) = push_op(
+        &mut m,
+        b_rcb,
+        Op::LoadModuleVar {
+            index: 0,
+            kind: ModuleVarKind::Local,
+        },
+        true,
+    );
+    let _ = call_sink(&mut m, b_rcb, s_sink_render_cb, v_mod_state);
+    let v_rcb_dead = get_global(&mut m, b_rcb, s_src_render_dead_ret);
+    let _ = push_op(
+        &mut m,
+        b_rcb,
+        Op::Return {
+            value: Some(v_rcb_dead),
+        },
+        false,
+    );
+
+    // 2. Subclass ordinary override `subRenderSection(this, a, b)`:
+    //    reads `this.sectionSecret` (verifying `LocalLiveness` / `can_skip_call_callee_this` keeps `this` live!),
+    //    reads `b` and `b.secret`, and returns `b`.
+    let (f_render_override, b_rovr) =
+        add_fn_in(&mut m, cid, "subRenderSection", FunctionKind::Function, 5);
+    let rovr_this = m.functions[f_render_override.index()].params[2];
+    let rovr_b = m.functions[f_render_override.index()].params[4];
+    let (_, v_rovr_this_sec) = push_op(
+        &mut m,
+        b_rovr,
+        Op::LoadProp {
+            object: rovr_this,
+            name: s_section_secret,
+        },
+        true,
+    );
+    let _ = call_sink(&mut m, b_rovr, s_sink_render_this, v_rovr_this_sec);
+    let _ = call_sink(&mut m, b_rovr, s_sink_render_arg, rovr_b);
+    let (_, v_rovr_b_sec) = push_op(
+        &mut m,
+        b_rovr,
+        Op::LoadProp {
+            object: rovr_b,
+            name: s_secret,
+        },
+        true,
+    );
+    let _ = call_sink(&mut m, b_rovr, s_sink_render_heap, v_rovr_b_sec);
+    let _ = push_op(
+        &mut m,
+        b_rovr,
+        Op::Return {
+            value: Some(rovr_b),
+        },
+        false,
+    );
+
+    // 3. Dual-role target `subDualRender(this, a, b)` in BOTH `rc.cb_funcs` AND `callgraph`.
+    let (f_dual_render, b_dren) =
+        add_fn_in(&mut m, cid, "subDualRender", FunctionKind::Function, 5);
+    let dren_b = m.functions[f_dual_render.index()].params[4];
+    let (_, v_dren_state) = push_op(
+        &mut m,
+        b_dren,
+        Op::LoadModuleVar {
+            index: 0,
+            kind: ModuleVarKind::Local,
+        },
+        true,
+    );
+    let _ = call_sink(&mut m, b_dren, s_sink_dual_render_state, v_dren_state);
+    let _ = call_sink(&mut m, b_dren, s_sink_dual_render_arg, dren_b);
+    let _ = push_op(
+        &mut m,
+        b_dren,
+        Op::Return {
+            value: Some(dren_b),
+        },
+        false,
+    );
+
+    // 4. Shared method `buildTree(this)` writing module state + `this.sectionSecret` and invoking
+    //    uncertain `this.renderSection(...)` (value & heap) and uncertain `this.dualRender(...)`.
+    let (f_build, b_build) = add_fn_in(&mut m, cid, "buildTree", FunctionKind::Function, 3);
+    let build_this = m.functions[f_build.index()].params[2];
+    let v_src_r_state = get_global(&mut m, b_build, s_src_render_state);
+    let _ = push_op(
+        &mut m,
+        b_build,
+        Op::StoreModuleVar {
+            index: 0,
+            value: v_src_r_state,
+        },
+        false,
+    );
+    let v_src_r_this = get_global(&mut m, b_build, s_src_render_this);
+    let _ = push_op(
+        &mut m,
+        b_build,
+        Op::StoreProp {
+            object: build_this,
+            name: s_section_secret,
+            value: v_src_r_this,
+        },
+        false,
+    );
+    let (_, v_rcb_fn) = push_op(
+        &mut m,
+        b_build,
+        Op::DefineFunc {
+            body: f_render_cb,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 2,
+        },
+        true,
+    );
+
+    let v_src_r_arg = get_global(&mut m, b_build, s_src_render_arg);
+    let (rc_val_call_iid, v_rc_val_res) = call_method(
+        &mut m,
+        b_build,
+        build_this,
+        s_render_section,
+        vec![v_rcb_fn, v_src_r_arg],
+        true,
+    );
+    let _ = call_sink(&mut m, b_build, s_sink_render_ret, v_rc_val_res);
+
+    let (_, v_r_heap_obj) = push_op(
+        &mut m,
+        b_build,
+        Op::AllocObject { shape: empty_shape },
+        true,
+    );
+    let v_src_r_heap = get_global(&mut m, b_build, s_src_render_heap);
+    let _ = push_op(
+        &mut m,
+        b_build,
+        Op::StoreProp {
+            object: v_r_heap_obj,
+            name: s_secret,
+            value: v_src_r_heap,
+        },
+        false,
+    );
+    let (rc_heap_call_iid, v_rc_heap_res) = call_method(
+        &mut m,
+        b_build,
+        build_this,
+        s_render_section,
+        vec![v_rcb_fn, v_r_heap_obj],
+        true,
+    );
+    let (_, v_rc_heap_ret_sec) = push_op(
+        &mut m,
+        b_build,
+        Op::LoadProp {
+            object: v_rc_heap_res,
+            name: s_secret,
+        },
+        true,
+    );
+    let _ = call_sink(&mut m, b_build, s_sink_render_ret_heap, v_rc_heap_ret_sec);
+
+    let v_src_dr_arg = get_global(&mut m, b_build, s_src_dual_render_arg);
+    let (rc_dual_call_iid, v_rc_dual_res) = call_method(
+        &mut m,
+        b_build,
+        build_this,
+        s_dual_render,
+        vec![v_rcb_fn, v_src_dr_arg],
+        true,
+    );
+    let _ = call_sink(&mut m, b_build, s_sink_dual_render_ret, v_rc_dual_res);
+    let _ = push_op(&mut m, b_build, Op::Return { value: None }, false);
+
+    // 5. `SubSection extends HostComponentBase` defining `buildTree`, `renderSection`, and `dualRender`.
+    let (f_sub_ctor, b_ctor) = add_fn_in(&mut m, cid, "SubSectionCtor", FunctionKind::Function, 3);
+    let ctor_this = m.functions[f_sub_ctor.index()].params[2];
+    let _ = push_op(
+        &mut m,
+        b_ctor,
+        Op::Return {
+            value: Some(ctor_this),
+        },
+        false,
+    );
+    let c_build_n = m.consts.push(Const::String(s_build));
+    let c_build_m = m.consts.push(Const::method_ref(f_build));
+    let c_rs_n = m.consts.push(Const::String(s_render_section));
+    let c_rs_m = m.consts.push(Const::method_ref(f_render_override));
+    let c_dr_n = m.consts.push(Const::String(s_dual_render));
+    let c_dr_m = m.consts.push(Const::method_ref(f_dual_render));
+    let c_cnt3 = m.consts.push(Const::Int32(3));
+    let sub_members = m.consts.push_array(vec![
+        c_build_n, c_build_m, c_rs_n, c_rs_m, c_dr_n, c_dr_m, c_cnt3,
+    ]);
+
+    let (f_entry, b_entry) = add_fn_in(&mut m, cid, "moduleEntry", FunctionKind::Function, 3);
+    m.functions[f_entry.index()].role = erek_ir::FuncRole::ModuleInit;
+    if let Some(rec) = m.module_records.first_mut() {
+        rec.entry_func = Some(f_entry);
+    }
+    let v_base_cls = get_global(&mut m, b_entry, s_host_comp);
+    let (_, v_sub_cls) = push_op(
+        &mut m,
+        b_entry,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: f_sub_ctor,
+            heritage: Some(v_base_cls),
+            members: sub_members,
+            member_attrs: Vec::new(),
+            count: 3,
+        })),
+        true,
+    );
+    let (_, v_sub_inst) = push_op(
+        &mut m,
+        b_entry,
+        Op::Call {
+            callee: v_sub_cls,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+        true,
+    );
+    let _ = call_method(&mut m, b_entry, v_sub_inst, s_build, Vec::new(), false);
+    let _ = push_op(&mut m, b_entry, Op::Return { value: None }, false);
+
+    let model = crate::platform::test_support::TestHostModel::new()
+        .with_view_edges(move |_ctx, idx, gap_edges| {
+            for (call_iid, cb_fid) in [
+                (rc_val_call_iid, f_render_cb),
+                (rc_heap_call_iid, f_render_cb),
+                (rc_dual_call_iid, f_dual_render),
+            ] {
+                idx.render_closure_calls.insert(
+                    call_iid,
+                    RenderClosureInfo {
+                        kind: RenderClosureKind::ObserveComponent,
+                        cb_funcs: vec![cb_fid],
+                    },
+                );
+                idx.mark_uncertain_reactive_call(call_iid);
+                let g = gap_edges.entry(call_iid).or_default();
+                if !g.contains(&cb_fid) {
+                    g.push(cb_fid);
+                }
+            }
+        })
+        .into_arc();
+
+    for rung in [0u8, 1, 2] {
+        for native_id in [false, true] {
+            let cfg = TaintConfig {
+                sources: [
+                    "SRC_RENDER_STATE",
+                    "SRC_RENDER_DEAD_RET",
+                    "SRC_RENDER_THIS",
+                    "SRC_RENDER_ARG",
+                    "SRC_RENDER_HEAP",
+                    "SRC_DUAL_RENDER_ARG",
+                ]
+                .into_iter()
+                .map(|name| SourceSpec::GlobalLoad {
+                    name: name.to_owned(),
+                })
+                .collect(),
+                sinks: [
+                    "sink_render_cb",
+                    "sink_render_this",
+                    "sink_render_arg",
+                    "sink_render_heap",
+                    "sink_render_ret",
+                    "sink_render_ret_heap",
+                    "sink_dual_render_state",
+                    "sink_dual_render_arg",
+                    "sink_dual_render_ret",
+                ]
+                .into_iter()
+                .map(|name| SinkSpec::Call {
+                    name: name.to_owned(),
+                })
+                .collect(),
+                alias_rung: rung,
+                native_identity: native_id,
+                platform_model: Some(std::sync::Arc::clone(&model)),
+                ..TaintConfig::default()
+            };
+
+            let (rep, _) = assert_dense_vs_sparse_equiv(&m, &cfg);
+            for expected in [
+                "sink_render_cb",
+                "sink_render_this",
+                "sink_render_arg",
+                "sink_render_heap",
+                "sink_render_ret",
+                "sink_render_ret_heap",
+                "sink_dual_render_state",
+                "sink_dual_render_arg",
+                "sink_dual_render_ret",
+            ] {
+                assert!(
+                    rep.hits.iter().any(|h| h.sink == expected),
+                    "rung={rung} native_identity={native_id}: expected hit at `{expected}`, got {:?}",
+                    rep.hits
+                );
+            }
+            if !native_id {
+                let ret_hits: Vec<_> = rep
+                    .hits
+                    .iter()
+                    .filter(|h| h.sink == "sink_render_ret")
+                    .collect();
+                assert_eq!(
+                    ret_hits.len(),
+                    1,
+                    "rung={rung}: `sink_render_ret` must receive `subRenderSection`'s `return b` without leaking `renderClosureCb`'s return: {ret_hits:?}"
+                );
+                assert!(
+                    ret_hits[0]
+                        .path
+                        .iter()
+                        .any(|step| m.blocks[b_rovr.index()].insts.contains(&step.inst)),
+                    "rung={rung}: witness path for `sink_render_ret` must traverse `subRenderSection`: {:?}",
+                    ret_hits[0].path
+                );
+            }
+            let cb_hit = rep
+                .hits
+                .iter()
+                .find(|h| h.sink == "sink_render_cb")
+                .expect("sink_render_cb hit");
+            assert!(
+                cb_hit
+                    .path
+                    .iter()
+                    .any(|step| m.blocks[b_rcb.index()].insts.contains(&step.inst)),
+                "rung={rung}: witness path for `sink_render_cb` must traverse `renderClosureCb`: {:?}",
+                cb_hit.path
+            );
         }
     }
 }

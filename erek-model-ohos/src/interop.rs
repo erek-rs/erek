@@ -431,7 +431,10 @@ fn plan_static_func_rewrites(
     let mut vals: BTreeMap<ValueId, InteropVal> = BTreeMap::new();
     let mut dom_cache: Option<Dominators> = None;
 
-    // Two bounded sweeps propagate `InteropVal` across forward/loop `Mov` / `CheckCast` / `Phi`.
+    // Bounded 2-pass intra-procedural `InteropVal` sweep across `Mov` / `CheckCast` / `Phi`
+    // (`#166`: truncation beyond 2 loop-carried hops leaves `vals` unpopulated, degrading
+    // conservatively without rewriting the dynamic `ESValue` call — callers fall back to
+    // unresolved `ESValue` interop summaries rather than silently dropping taint).
     for _ in 0..2 {
         let prev_len = vals.len();
         for &b in &fd.blocks {

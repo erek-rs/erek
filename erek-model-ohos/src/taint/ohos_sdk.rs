@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::module::ImportDecl;
 use erek_ir::query::peel_movs_and_hole_checks;
-use erek_ir::{CallKind, ClassId, ConstView, Module, Op, Sym, ValueDef, ValueId};
+use erek_ir::{CallKind, ClassId, Module, Op, Sym, ValueDef, ValueId};
 
 use super::names::normalize_sdk_specifier;
 use crate::ohmurl::OhmUrl;
@@ -19,59 +19,6 @@ pub(super) enum SdkBaseKind {
     ArkUiView,
     /// OpenHarmony Stage/FA Ability, `*ExtensionAbility`, or `AbilityStage`.
     OhosLifecycle,
-}
-
-/// Whether `val` evaluates exclusively to nullish (`undefined`, `null`, `hole`) constants
-/// across `Mov` and `Phi` edges (bounded iterative workstack).
-pub(super) fn is_nullish_val(module: &Module, root: ValueId) -> bool {
-    let mut stack = vec![root];
-    let mut seen: Vec<ValueId> = Vec::new();
-    let mut saw_leaf = false;
-    while let Some(cur) = stack.pop() {
-        let pv = peel_movs_and_hole_checks(module, cur);
-        if seen.contains(&pv) {
-            continue;
-        }
-        if seen.len() >= 16 {
-            return false;
-        }
-        seen.push(pv);
-        let Some(vinfo) = module.value(pv) else {
-            return false;
-        };
-        match vinfo.def {
-            ValueDef::Const(cid) => {
-                if matches!(
-                    module.consts.get(cid),
-                    Some(ConstView::Hole | ConstView::Null | ConstView::Undefined)
-                ) {
-                    saw_leaf = true;
-                } else {
-                    return false;
-                }
-            }
-            ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
-                Some(Op::LoadConst(cid))
-                    if matches!(
-                        module.consts.get(*cid),
-                        Some(ConstView::Hole | ConstView::Null | ConstView::Undefined)
-                    ) =>
-                {
-                    saw_leaf = true;
-                }
-                Some(Op::Phi { entries }) if !entries.is_empty() => {
-                    for entry in entries {
-                        if entry.value != pv {
-                            stack.push(entry.value);
-                        }
-                    }
-                }
-                _ => return false,
-            },
-            ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return false,
-        }
-    }
-    saw_leaf
 }
 
 #[inline]

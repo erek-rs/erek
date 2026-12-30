@@ -4484,17 +4484,22 @@ fn reactive_opaque_vs_uninterned_scalar_and_getter_before_accessor_placeholder()
     );
     assert_eq!(closed.resolved_callees(ga_call), Some([fn_a].as_slice()));
 
-    // Verify (3 & 3b): dynamic property/accessor writes on `C.prototype` clear `class_accessors`
-    // and mark `opaque_inst_member_classes`!
+    // Verify (3 & 3b): dynamic property/accessor writes on `C.prototype` preserve
+    // positive `class_accessors` (`"kept"` may still fire when `key != "kept"`) while
+    // marking `opaque_inst_member_classes` (`may_override_inst_member == true`)!
     for dyn_site in [dyn_proto_site, dyn_defgs_site] {
-        assert!(
-            reactive.accessors_of_class(dyn_site).is_empty(),
-            "dynamic write/DefineGetterSetterByValue on C.prototype must invalidate prototype accessors"
+        assert_eq!(
+            reactive.accessors_of_class(dyn_site).len(),
+            1,
+            "dynamic write/DefineGetterSetterByValue on C.prototype must preserve positive prototype accessors"
         );
         assert!(reactive.opaque_inst_member_classes.contains(&dyn_site));
+        assert!(reactive.may_override_inst_member(dyn_site, s_kept));
     }
 
-    // Verify (4): `opaque_inst_member_classes` on subclass stops `bridge_on` inheritance and marks `view_hierarchy_defines_member`!
+    // Verify (4): `opaque_inst_member_classes` on subclass records a `may`-override
+    // (`may_override_inst_member` + `view_hierarchy_defines_member`) while retaining
+    // positive `bridge_on` inheritance unless definitely shadowed!
     let title_bridge = ReactiveAccessorBridge {
         class_site: parent_bridge_site,
         prop: s_title,
@@ -4511,7 +4516,12 @@ fn reactive_opaque_vs_uninterned_scalar_and_getter_before_accessor_placeholder()
         reactive.bridge_on(parent_bridge_site, s_title),
         Some(title_bridge)
     );
-    assert_eq!(reactive.bridge_on(sub_op_bridge_site, s_title), None);
+    assert_eq!(
+        reactive.bridge_on(sub_op_bridge_site, s_title),
+        Some(title_bridge)
+    );
+    assert!(reactive.may_override_inst_member(sub_op_bridge_site, s_title));
+    assert!(!reactive.has_definite_own_non_bridge_inst_member(sub_op_bridge_site, s_title));
     assert!(reactive.view_hierarchy_defines_member(sub_op_bridge_site, s_title));
 }
 
@@ -5842,7 +5852,9 @@ fn pta_opaque_subclass_blocks_inherited_bridge_and_unseals_invalidated_accessor_
         }],
     );
     reactive.rebuild_derived_tables();
-    assert_eq!(reactive.bridge_on(sub_opaque_site, s_bridged), None);
+    assert!(reactive.bridge_on(sub_opaque_site, s_bridged).is_some());
+    assert!(reactive.may_override_inst_member(sub_opaque_site, s_bridged));
+    assert!(!reactive.has_definite_own_non_bridge_inst_member(sub_opaque_site, s_bridged));
 
     let links = ModuleLinkTable::build(&m);
     let base_cg = CallGraph::build_with_reactive(&m, &links, &reactive);
@@ -5865,8 +5877,10 @@ fn pta_opaque_subclass_blocks_inherited_bridge_and_unseals_invalidated_accessor_
     let raw_sites = oracle.query(raw_obj, ret_iid).sites;
     let read_ans = oracle.query(read_back, ret_iid);
     assert!(
-        !raw_sites.is_empty() && raw_sites.iter().all(|s| read_ans.sites.contains(s)),
-        "PTA must not inherit BaseBridgeCls bridge across SubOpaqueCls opaque member (raw field store must survive): raw={raw_sites:?}, read={read_ans:?}"
+        !raw_sites.is_empty()
+            && raw_sites.iter().all(|s| read_ans.sites.contains(s))
+            && read_ans.has_unknown,
+        "PTA must preserve raw field store and conservative unknown floor across SubOpaqueCls may-override: raw={raw_sites:?}, read={read_ans:?}"
     );
 }
 

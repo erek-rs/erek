@@ -24,9 +24,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use erek_decompile::sugar::{
     ArrayElem, Emitter, Expr, Leaf, Lit, LogicalOp, OptionalStep, RecoveredFunc, SNode, Stmt,
-    escaped_temps, expr_children, expr_children_mut, format_static_class_ty,
-    format_static_descriptor, format_static_ty, is_legal_ident, is_static_async_func, leaf_exprs,
-    lit_of, render_string, sanitize, sanitize_static_field_name, sym_str,
+    escaped_temps, expr_children_mut, format_static_class_ty, format_static_descriptor,
+    format_static_ty, is_legal_ident, is_static_async_func, leaf_exprs, lit_of, push_expr_children,
+    render_string, sanitize, sanitize_static_field_name, sym_str,
 };
 use erek_ir::function::FunctionData;
 use erek_ir::id::{ClassId, FieldId, FuncId};
@@ -1713,7 +1713,7 @@ fn is_pure_static_field_init_expr(root: &Expr, disallowed: &BTreeSet<String>) ->
             }
             _ => return false,
         }
-        stack.extend(expr_children(cur));
+        push_expr_children(cur, &mut stack);
     }
     true
 }
@@ -2081,7 +2081,7 @@ fn expr_references_any_ident(root: &Expr, target_names: &BTreeSet<String>) -> bo
         {
             return true;
         }
-        stack.extend(expr_children(cur));
+        push_expr_children(cur, &mut stack);
     }
     false
 }
@@ -3483,7 +3483,7 @@ fn collect_referenced_this_props_in_expr(
             }
             _ => {}
         }
-        stack.extend(expr_children(cur));
+        push_expr_children(cur, &mut stack);
     }
 }
 

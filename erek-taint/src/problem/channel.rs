@@ -18,7 +18,7 @@ use erek_ir::{BlockId, ClassId, FuncId, InstId, Module, Op, Sym, ValueId};
 
 use crate::fact::{Fact, HeapKey, TaintBase, TaintFact};
 use crate::names::{CallSiteView, is_call_op, resolve_static_field_sym};
-use crate::reactive::{ChannelDomain, channel_domain_of_sym, is_context_sym, is_scoped_param_sym};
+use crate::reactive::{ChannelDomain, channel_domain_of_sym, is_context_sym, is_exact_channel_sym};
 use crate::summary::Endpoint;
 
 use super::channel_index::{AllowedIdBySliceMemo, Batch3cMemo, BatchHpubMemo, ProjRootBatch};
@@ -520,6 +520,12 @@ pub(super) struct ChannelObserverIndex {
     pub(super) modvar_by_slot: DetHashMap<(ClassId, u32), PidGroupedPostings>,
     pub(super) lexvar_by_slot: DetHashMap<u16, PidGroupedPostings>,
     pub(super) heap_by_site: DetHashMap<InstId, SiteObserverPostings>,
+    pub(super) write_channels_by_heap_site: DetHashMap<InstId, Box<[Sym]>>,
+    pub(super) write_wildcard_domains_by_heap_site: DetHashMap<InstId, u16>,
+    pub(super) write_wildcard_context_sites: DetHashSet<InstId>,
+    pub(super) channel_heap_readers_by_sym: DetHashMap<Sym, PidGroupedPostings>,
+    pub(super) channel_domain_all_heap_readers: [PidGroupedPostings; ChannelDomain::COUNT],
+    pub(super) channel_context_all_heap_readers: PidGroupedPostings,
     pub(super) unknown_empty_by_prop: DetHashMap<Sym, PidGroupedPostings>,
     pub(super) unknown_empty_dyn_wildcards: PidGroupedPostings,
     pub(super) unknown_empty_unfiltered: PidGroupedPostings,
@@ -1243,10 +1249,11 @@ impl<'m> TaintProblem<'m> {
                                     out.extend_from_slice(rs);
                                 }
                             }
-                            let _ = self.explicit_callee_uses_heap_site(s, FuncId::new(0));
-                            if let Some(cone) = self.heap_site_cone.borrow().get(&s) {
-                                push_cone(cone, &mut out);
-                            }
+                            self.for_each_heap_site_cone_in(s, &idx.harness_callee_set, |fi| {
+                                if let Some(rs) = idx.roots_by_callee.get(&FuncId::new(fi as u32)) {
+                                    out.extend_from_slice(rs);
+                                }
+                            });
                         }
                         if has_hr && may_unk {
                             for &cal in labels.hr_callees.iter() {
@@ -1270,10 +1277,11 @@ impl<'m> TaintProblem<'m> {
                     if !self.links.has_multi_record_esm() {
                         return std::rc::Rc::clone(&idx.all_enter_roots);
                     }
-                    let _ = self.explicit_callee_uses_heap_site(s, FuncId::new(0));
-                    if let Some(cone) = self.heap_site_cone.borrow().get(&s) {
-                        push_cone(cone, &mut out);
-                    }
+                    self.for_each_heap_site_cone_in(s, &idx.harness_callee_set, |fi| {
+                        if let Some(rs) = idx.roots_by_callee.get(&FuncId::new(fi as u32)) {
+                            out.extend_from_slice(rs);
+                        }
+                    });
                     match self.links.inst_class(self.module, s) {
                         Some(cid) => {
                             if let Some(rs) = idx.roots_by_callee_class.get(&cid) {
@@ -1487,7 +1495,7 @@ impl<'m> TaintProblem<'m> {
                 if !idx.dyn_global_insts.is_empty() {
                     grouped_buckets.push(&idx.dyn_global_insts);
                 }
-                if is_scoped_param_sym(*sym) {
+                if is_exact_channel_sym(*sym) {
                     if let Some(p) = idx.reactive_scoped_param_by_sym.get(sym)
                         && !p.is_empty()
                     {
@@ -1573,6 +1581,31 @@ impl<'m> TaintProblem<'m> {
                                 }
                             }
                         }
+                    }
+                    if let Some(chan_syms) = idx.write_channels_by_heap_site.get(site) {
+                        for &csym in chan_syms.iter() {
+                            if let Some(p) = idx.channel_heap_readers_by_sym.get(&csym)
+                                && !p.is_empty()
+                            {
+                                grouped_buckets.push(p);
+                            }
+                        }
+                    }
+                    if let Some(&dom_mask) = idx.write_wildcard_domains_by_heap_site.get(site) {
+                        let mut m = dom_mask;
+                        while m != 0 {
+                            let di = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let p = &idx.channel_domain_all_heap_readers[di];
+                            if !p.is_empty() {
+                                grouped_buckets.push(p);
+                            }
+                        }
+                    }
+                    if idx.write_wildcard_context_sites.contains(site)
+                        && !idx.channel_context_all_heap_readers.is_empty()
+                    {
+                        grouped_buckets.push(&idx.channel_context_all_heap_readers);
                     }
                     if self.is_env_alloc_site(*site) {
                         let cls_key = if self.links.has_multi_record_esm() {
@@ -2016,6 +2049,9 @@ impl<'m> TaintProblem<'m> {
                 {
                     reachable_pids.for_each_set(|pid| reachable_pid_list.push(pid as u32));
                 }
+                let multi_source_cands = (flat_slices.len() + grouped_buckets.len()) > 1;
+                let mut visited_iids_small: Vec<InstId> = Vec::new();
+                let mut visited_iids_set: Option<DetHashSet<InstId>> = None;
                 let mut new_obs_pids: Option<FuncBitSet> =
                     req_cid.is_none().then(|| FuncBitSet::new(idx.num_profiles));
                 let mut new_obs_funcs: DetHashMap<u32, Vec<FuncId>> = DetHashMap::default();
@@ -2027,6 +2063,22 @@ impl<'m> TaintProblem<'m> {
                             && !desc.get(read_func.index())
                         {
                             return;
+                        }
+                        if multi_source_cands {
+                            if let Some(set) = visited_iids_set.as_mut() {
+                                if !set.insert(iid) {
+                                    return;
+                                }
+                            } else if visited_iids_small.contains(&iid) {
+                                return;
+                            } else if visited_iids_small.len() >= 16 {
+                                let mut set: DetHashSet<InstId> =
+                                    visited_iids_small.iter().copied().collect();
+                                set.insert(iid);
+                                visited_iids_set = Some(set);
+                            } else {
+                                visited_iids_small.push(iid);
+                            }
                         }
                         if idx.is_user_root_func.get(read_func.index()) {
                             if !self.can_reach_observer(idx, scope_key, iid, read_func, fact_id, tf)
@@ -2179,13 +2231,13 @@ impl<'m> TaintProblem<'m> {
         if idx.active_funcs_count <= 64 {
             out.sort_unstable();
             out.dedup();
-            let factored_site_cands = match tf.base {
+            let factored_site = match tf.base {
                 TaintBase::Heap(HeapKey::Site { site, .. })
                     if self
                         .projected_escaped_wildcard_site(site, fact_id, tf)
                         .is_some() =>
                 {
-                    Some(idx.heap_by_site.get(&site))
+                    Some(site)
                 }
                 _ => None,
             };
@@ -2213,10 +2265,47 @@ impl<'m> TaintProblem<'m> {
                         continue;
                     };
                     for &iid in &bb.insts {
-                        if let Some(site_cands) = factored_site_cands
-                            && site_cands.is_none_or(|cs| cs.all_iids.binary_search(&iid).is_err())
-                        {
-                            continue;
+                        if let Some(fsite) = factored_site {
+                            let in_heap = idx
+                                .heap_by_site
+                                .get(&fsite)
+                                .is_some_and(|cs| cs.all_iids.binary_search(&iid).is_ok());
+                            let in_two_hop = !in_heap
+                                && (idx.write_channels_by_heap_site.get(&fsite).is_some_and(
+                                    |syms| {
+                                        syms.iter().any(|csym| {
+                                            idx.channel_heap_readers_by_sym.get(csym).is_some_and(
+                                                |p| p.items.iter().any(|&(_, ciid)| ciid == iid),
+                                            )
+                                        })
+                                    },
+                                ) || idx
+                                    .write_wildcard_domains_by_heap_site
+                                    .get(&fsite)
+                                    .is_some_and(|&dom_mask| {
+                                        let mut m = dom_mask;
+                                        while m != 0 {
+                                            let di = m.trailing_zeros() as usize;
+                                            m &= m - 1;
+                                            if idx.channel_domain_all_heap_readers[di]
+                                                .items
+                                                .iter()
+                                                .any(|&(_, ciid)| ciid == iid)
+                                            {
+                                                return true;
+                                            }
+                                        }
+                                        false
+                                    })
+                                    || (idx.write_wildcard_context_sites.contains(&fsite)
+                                        && idx
+                                            .channel_context_all_heap_readers
+                                            .items
+                                            .iter()
+                                            .any(|&(_, ciid)| ciid == iid)));
+                            if !in_heap && !in_two_hop {
+                                continue;
+                            }
                         }
                         if self.can_reach_observer(idx, scope_key, iid, read_func, fact_id, tf)
                             && self.is_direct_state_observer(module, read_func, iid, fact_id, tf)

@@ -32,6 +32,9 @@ pub(super) fn is_non_mutating_reactive_call(
     reactive: &ReactiveModelIndex,
     call_iid: InstId,
 ) -> bool {
+    if reactive.is_uncertain_view_sdk_call(call_iid) {
+        return false;
+    }
     if let Some(psc) = reactive.view_param_sync_call(call_iid) {
         return psc.prop.is_some() || definitely_not_callable(module, psc.value);
     }
@@ -98,6 +101,9 @@ pub(super) fn is_safe_view_render_class_arg(
     call_iid: InstId,
     v: ValueId,
 ) -> bool {
+    if reactive.is_uncertain_view_sdk_call(call_iid) {
+        return false;
+    }
     let vc = match reactive.view_render_call(call_iid) {
         Some(ViewRenderCall::ObserveComponent {
             view_class: Some(vc),
@@ -135,6 +141,9 @@ pub(super) fn is_bound_declare_watch_cb_operand(
     call_iid: InstId,
     ov: ValueId,
 ) -> bool {
+    if reactive.is_uncertain_view_sdk_call(call_iid) {
+        return false;
+    }
     let Some(dc) = reactive.declare_watch_call(call_iid) else {
         return false;
     };

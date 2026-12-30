@@ -1707,7 +1707,7 @@ impl<'m> Pta<'m> {
                             let result = local(r);
                             if let Some(domain) = self.reactive.view_channel_handle_load(iid) {
                                 let ls_loc = ObjLoc::Site(iid, ctx);
-                                self.channel_handle_locs.insert(ls_loc, domain);
+                                self.locs.set_channel_handle(ls_loc, domain);
                                 self.add_fact(
                                     result,
                                     Obj::Site {

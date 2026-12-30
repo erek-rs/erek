@@ -106,16 +106,15 @@ fn outer_temp_avoids_shadowing_descendant_closure_bare_globals() {
     // Verify both indexed (`DecompileIndex::build` / `build_split`) and unindexed (`recover_func`).
     let idx = DecompileIndex::build(&m);
     assert!(idx.has_load_global_object());
-    assert!(
-        idx.descendant_bare_globals(f_outer)
-            .is_some_and(|s| s.contains("resolve"))
-    );
+    assert!(idx.has_descendant_bare_global(f_outer, "resolve"));
+    assert!(idx.descendant_bare_globals_set(f_outer).contains("resolve"));
     let idx_split = DecompileIndex::build_split(&m);
     assert!(idx_split.has_load_global_object());
+    assert!(idx_split.has_descendant_bare_global(f_outer, "resolve"));
     assert!(
         idx_split
-            .descendant_bare_globals(f_outer)
-            .is_some_and(|s| s.contains("resolve"))
+            .descendant_bare_globals_set(f_outer)
+            .contains("resolve")
     );
     assert_eq!(
         crate::emit::prepare_func_only(&m, Some(&idx), f_outer, true).body,

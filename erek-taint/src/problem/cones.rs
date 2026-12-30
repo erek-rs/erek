@@ -1,7 +1,7 @@
 //! Module, global, lexical, property, and heap-site reader/writer cones for [`TaintProblem`].
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use erek_analysis::callgraph::{
@@ -11,6 +11,7 @@ use erek_analysis::callgraph::{
 use erek_analysis::dataflow::heap::{AllocSiteSet, FieldKey, is_keyed_alloc};
 use erek_analysis::dataflow::ifds::CallGraphOracle;
 use erek_analysis::execution::{CancelToken, ExecutionError};
+use erek_ir::collections::{DetHashMap, DetHashSet};
 use erek_ir::op::{EtsAsyncKind, SuperKey};
 use erek_ir::{CallKind, ClassId, FuncId, InstId, Op, Sym, ValueDef, ValueId};
 
@@ -20,8 +21,8 @@ use crate::names::{
 };
 use crate::oracle::Oracle;
 use crate::reactive::{
-    CONTEXT_ANY_SYM, channel_any_sym, channel_domain_of_sym, is_context_sym, is_domain_sym,
-    is_scoped_param_sym, is_storage_channel_sym,
+    CONTEXT_ANY_SYM, ChannelDomain, channel_any_sym, channel_domain_of_sym, is_context_sym,
+    is_domain_sym, is_exact_channel_sym, is_storage_channel_sym,
 };
 
 use super::escape::LocalSiteEscape;
@@ -39,9 +40,936 @@ pub(super) struct GlobalReaderIndex {
     pub(super) dyn_global_readers: Vec<FuncId>,
 }
 
+const BASE_CHAN_SLOTS: usize = ChannelDomain::MAX_DOMAINS + 1;
+const WILDCARD_CONTEXT_SLOT: usize = ChannelDomain::MAX_DOMAINS;
+pub(super) const WILDCARD_CHAN_SLOTS: usize = BASE_CHAN_SLOTS * 2;
+
+#[inline]
+fn wildcard_channel_slot(csym: Sym) -> Option<usize> {
+    if csym == CONTEXT_ANY_SYM {
+        Some(WILDCARD_CONTEXT_SLOT)
+    } else if let Some(dom) = channel_domain_of_sym(csym)
+        && csym == channel_any_sym(dom)
+    {
+        Some(dom.idx())
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn exact_channel_dyn_slot(csym: Sym) -> Option<(usize, Option<ChannelDomain>)> {
+    if let Some(dom) = channel_domain_of_sym(csym) {
+        (csym != channel_any_sym(dom)).then_some((BASE_CHAN_SLOTS + dom.idx(), Some(dom)))
+    } else if is_context_sym(csym) && csym != CONTEXT_ANY_SYM {
+        Some((BASE_CHAN_SLOTS + WILDCARD_CONTEXT_SLOT, None))
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ConeNode {
+    Empty,
+    Leaf {
+        chunk: u32,
+        mask: u64,
+    },
+    Branch {
+        prefix: u32,
+        branching_bit: u32,
+        left: u32,
+        right: u32,
+    },
+}
+
+enum ConeUnionFrame {
+    OneChild {
+        pair: (u32, u32),
+        prefix: u32,
+        branching_bit: u32,
+        is_left: bool,
+        fixed_sibling: u32,
+    },
+    TwoChildNeedRight {
+        pair: (u32, u32),
+        prefix: u32,
+        branching_bit: u32,
+        r0: u32,
+        r1: u32,
+    },
+    TwoChildAssemble {
+        pair: (u32, u32),
+        prefix: u32,
+        branching_bit: u32,
+        new_left: u32,
+    },
+}
+
+enum ConeUnionStep {
+    Done(u32),
+    OneChild {
+        pair: (u32, u32),
+        prefix: u32,
+        branching_bit: u32,
+        is_left: bool,
+        fixed_sibling: u32,
+        sub: (u32, u32),
+    },
+    TwoChildren {
+        pair: (u32, u32),
+        prefix: u32,
+        branching_bit: u32,
+        left: (u32, u32),
+        right: (u32, u32),
+    },
+}
+
+#[inline]
+const fn cone_highest_diff_bit(p: u32, q: u32) -> u32 {
+    let diff = p ^ q;
+    1u32 << (31 - diff.leading_zeros())
+}
+
+#[inline]
+const fn cone_mask_prefix(key: u32, branching_bit: u32) -> u32 {
+    key & !(branching_bit | (branching_bit - 1))
+}
+
+#[inline]
+const fn cone_matches_prefix(key: u32, prefix: u32, branching_bit: u32) -> bool {
+    cone_mask_prefix(key, branching_bit) == prefix
+}
+
+#[inline]
+const fn cone_canon_pair(a: u32, b: u32) -> (u32, u32) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+/// Persistent hash-consed 64-bit-leaf binary Patricia bit-tree DAG over `FuncId`s
+/// (`0` = empty set; `N20` deterministic, zero recursion).
+pub(super) struct FuncConeDag {
+    nodes: Vec<ConeNode>,
+    leaf_intern: DetHashMap<(u32, u64), u32>,
+    branch_intern: DetHashMap<(u32, u32, u32, u32), u32>,
+    union_memo: DetHashMap<(u32, u32), u32>,
+    work_stack: Vec<ConeUnionFrame>,
+}
+
+impl Default for FuncConeDag {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FuncConeDag {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self {
+            nodes: vec![ConeNode::Empty],
+            leaf_intern: DetHashMap::default(),
+            branch_intern: DetHashMap::default(),
+            union_memo: DetHashMap::default(),
+            work_stack: Vec::new(),
+        }
+    }
+
+    /// Number of non-empty hash-consed Patricia trie nodes stored in this DAG.
+    #[inline]
+    #[cfg(test)]
+    pub(super) fn node_count(&self) -> usize {
+        self.nodes.len().saturating_sub(1)
+    }
+
+    /// Release hash-consing and union memoization tables once DAG construction finishes.
+    pub(super) fn drop_build_caches(&mut self) {
+        self.leaf_intern = DetHashMap::default();
+        self.branch_intern = DetHashMap::default();
+        self.union_memo = DetHashMap::default();
+        self.work_stack = Vec::new();
+        self.nodes.shrink_to_fit();
+    }
+
+    #[inline]
+    pub(super) fn intern_leaf(&mut self, chunk: u32, mask: u64) -> u32 {
+        if mask == 0 {
+            return 0;
+        }
+        if let Some(&id) = self.leaf_intern.get(&(chunk, mask)) {
+            return id;
+        }
+        let id = self.nodes.len() as u32;
+        self.nodes.push(ConeNode::Leaf { chunk, mask });
+        self.leaf_intern.insert((chunk, mask), id);
+        id
+    }
+
+    #[inline]
+    fn intern_branch(&mut self, prefix: u32, branching_bit: u32, left: u32, right: u32) -> u32 {
+        if left == 0 {
+            return right;
+        }
+        if right == 0 {
+            return left;
+        }
+        let key = (prefix, branching_bit, left, right);
+        if let Some(&id) = self.branch_intern.get(&key) {
+            return id;
+        }
+        let id = self.nodes.len() as u32;
+        self.nodes.push(ConeNode::Branch {
+            prefix,
+            branching_bit,
+            left,
+            right,
+        });
+        self.branch_intern.insert(key, id);
+        id
+    }
+
+    #[inline]
+    fn join(&mut self, p0: u32, t0: u32, p1: u32, t1: u32) -> u32 {
+        let b_bit = cone_highest_diff_bit(p0, p1);
+        let prefix = cone_mask_prefix(p0, b_bit);
+        if (p0 & b_bit) == 0 {
+            self.intern_branch(prefix, b_bit, t0, t1)
+        } else {
+            self.intern_branch(prefix, b_bit, t1, t0)
+        }
+    }
+
+    fn step_union(&mut self, a: u32, b: u32) -> ConeUnionStep {
+        if a == 0 {
+            return ConeUnionStep::Done(b);
+        }
+        if b == 0 || a == b {
+            return ConeUnionStep::Done(a);
+        }
+        let pair = cone_canon_pair(a, b);
+        if let Some(&cached) = self.union_memo.get(&pair) {
+            return ConeUnionStep::Done(cached);
+        }
+        let na = self.nodes[a as usize];
+        let nb = self.nodes[b as usize];
+        match (na, nb) {
+            (ConeNode::Empty, _) => ConeUnionStep::Done(b),
+            (_, ConeNode::Empty) => ConeUnionStep::Done(a),
+            (
+                ConeNode::Leaf {
+                    chunk: c0,
+                    mask: m0,
+                },
+                ConeNode::Leaf {
+                    chunk: c1,
+                    mask: m1,
+                },
+            ) => {
+                let res = if c0 == c1 {
+                    self.intern_leaf(c0, m0 | m1)
+                } else {
+                    self.join(c0, a, c1, b)
+                };
+                self.union_memo.insert(pair, res);
+                ConeUnionStep::Done(res)
+            }
+            (
+                ConeNode::Leaf { chunk, .. },
+                ConeNode::Branch {
+                    prefix,
+                    branching_bit,
+                    left,
+                    right,
+                },
+            ) => {
+                if !cone_matches_prefix(chunk, prefix, branching_bit) {
+                    let res = self.join(chunk, a, prefix, b);
+                    self.union_memo.insert(pair, res);
+                    ConeUnionStep::Done(res)
+                } else if (chunk & branching_bit) == 0 {
+                    ConeUnionStep::OneChild {
+                        pair,
+                        prefix,
+                        branching_bit,
+                        is_left: true,
+                        fixed_sibling: right,
+                        sub: (a, left),
+                    }
+                } else {
+                    ConeUnionStep::OneChild {
+                        pair,
+                        prefix,
+                        branching_bit,
+                        is_left: false,
+                        fixed_sibling: left,
+                        sub: (a, right),
+                    }
+                }
+            }
+            (
+                ConeNode::Branch {
+                    prefix,
+                    branching_bit,
+                    left,
+                    right,
+                },
+                ConeNode::Leaf { chunk, .. },
+            ) => {
+                if !cone_matches_prefix(chunk, prefix, branching_bit) {
+                    let res = self.join(prefix, a, chunk, b);
+                    self.union_memo.insert(pair, res);
+                    ConeUnionStep::Done(res)
+                } else if (chunk & branching_bit) == 0 {
+                    ConeUnionStep::OneChild {
+                        pair,
+                        prefix,
+                        branching_bit,
+                        is_left: true,
+                        fixed_sibling: right,
+                        sub: (left, b),
+                    }
+                } else {
+                    ConeUnionStep::OneChild {
+                        pair,
+                        prefix,
+                        branching_bit,
+                        is_left: false,
+                        fixed_sibling: left,
+                        sub: (right, b),
+                    }
+                }
+            }
+            (
+                ConeNode::Branch {
+                    prefix: p0,
+                    branching_bit: b0,
+                    left: l0,
+                    right: r0,
+                },
+                ConeNode::Branch {
+                    prefix: p1,
+                    branching_bit: b1,
+                    left: l1,
+                    right: r1,
+                },
+            ) => {
+                if b0 == b1 && p0 == p1 {
+                    ConeUnionStep::TwoChildren {
+                        pair,
+                        prefix: p0,
+                        branching_bit: b0,
+                        left: (l0, l1),
+                        right: (r0, r1),
+                    }
+                } else if b0 > b1 && cone_matches_prefix(p1, p0, b0) {
+                    if (p1 & b0) == 0 {
+                        ConeUnionStep::OneChild {
+                            pair,
+                            prefix: p0,
+                            branching_bit: b0,
+                            is_left: true,
+                            fixed_sibling: r0,
+                            sub: (l0, b),
+                        }
+                    } else {
+                        ConeUnionStep::OneChild {
+                            pair,
+                            prefix: p0,
+                            branching_bit: b0,
+                            is_left: false,
+                            fixed_sibling: l0,
+                            sub: (r0, b),
+                        }
+                    }
+                } else if b1 > b0 && cone_matches_prefix(p0, p1, b1) {
+                    if (p0 & b1) == 0 {
+                        ConeUnionStep::OneChild {
+                            pair,
+                            prefix: p1,
+                            branching_bit: b1,
+                            is_left: true,
+                            fixed_sibling: r1,
+                            sub: (a, l1),
+                        }
+                    } else {
+                        ConeUnionStep::OneChild {
+                            pair,
+                            prefix: p1,
+                            branching_bit: b1,
+                            is_left: false,
+                            fixed_sibling: l1,
+                            sub: (a, r1),
+                        }
+                    }
+                } else {
+                    let res = self.join(p0, a, p1, b);
+                    self.union_memo.insert(pair, res);
+                    ConeUnionStep::Done(res)
+                }
+            }
+        }
+    }
+
+    /// Memoized iterative Patricia trie union (`0` recursion).
+    pub(super) fn union(&mut self, a: u32, b: u32) -> u32 {
+        self.work_stack.clear();
+        let mut cur_pair = Some((a, b));
+        let mut last_res = 0u32;
+        loop {
+            if let Some((x, y)) = cur_pair.take() {
+                match self.step_union(x, y) {
+                    ConeUnionStep::Done(res) => {
+                        last_res = res;
+                    }
+                    ConeUnionStep::OneChild {
+                        pair,
+                        prefix,
+                        branching_bit,
+                        is_left,
+                        fixed_sibling,
+                        sub,
+                    } => {
+                        self.work_stack.push(ConeUnionFrame::OneChild {
+                            pair,
+                            prefix,
+                            branching_bit,
+                            is_left,
+                            fixed_sibling,
+                        });
+                        cur_pair = Some(sub);
+                        continue;
+                    }
+                    ConeUnionStep::TwoChildren {
+                        pair,
+                        prefix,
+                        branching_bit,
+                        left,
+                        right,
+                    } => {
+                        self.work_stack.push(ConeUnionFrame::TwoChildNeedRight {
+                            pair,
+                            prefix,
+                            branching_bit,
+                            r0: right.0,
+                            r1: right.1,
+                        });
+                        cur_pair = Some(left);
+                        continue;
+                    }
+                }
+            }
+
+            let Some(frame) = self.work_stack.pop() else {
+                return last_res;
+            };
+            match frame {
+                ConeUnionFrame::OneChild {
+                    pair,
+                    prefix,
+                    branching_bit,
+                    is_left,
+                    fixed_sibling,
+                } => {
+                    let res = if is_left {
+                        self.intern_branch(prefix, branching_bit, last_res, fixed_sibling)
+                    } else {
+                        self.intern_branch(prefix, branching_bit, fixed_sibling, last_res)
+                    };
+                    self.union_memo.insert(pair, res);
+                    last_res = res;
+                }
+                ConeUnionFrame::TwoChildNeedRight {
+                    pair,
+                    prefix,
+                    branching_bit,
+                    r0,
+                    r1,
+                } => {
+                    self.work_stack.push(ConeUnionFrame::TwoChildAssemble {
+                        pair,
+                        prefix,
+                        branching_bit,
+                        new_left: last_res,
+                    });
+                    cur_pair = Some((r0, r1));
+                }
+                ConeUnionFrame::TwoChildAssemble {
+                    pair,
+                    prefix,
+                    branching_bit,
+                    new_left,
+                } => {
+                    let res = self.intern_branch(prefix, branching_bit, new_left, last_res);
+                    self.union_memo.insert(pair, res);
+                    last_res = res;
+                }
+            }
+        }
+    }
+
+    /// Balanced pairwise tournament union over `roots` (`0` recursion).
+    pub(super) fn union_many(&mut self, roots: &[u32], scratch: &mut Vec<u32>) -> u32 {
+        scratch.clear();
+        for &r in roots {
+            if r != 0 {
+                scratch.push(r);
+            }
+        }
+        if scratch.is_empty() {
+            return 0;
+        }
+        scratch.sort_unstable();
+        scratch.dedup();
+        while scratch.len() > 1 {
+            let n = scratch.len();
+            let mut out_idx = 0usize;
+            let mut i = 0usize;
+            while i + 1 < n {
+                let u = self.union(scratch[i], scratch[i + 1]);
+                scratch[out_idx] = u;
+                out_idx += 1;
+                i += 2;
+            }
+            if i < n {
+                scratch[out_idx] = scratch[i];
+                out_idx += 1;
+            }
+            scratch.truncate(out_idx);
+        }
+        scratch[0]
+    }
+
+    /// Test membership of `fid` in `root` in `O(log(n_funcs / 64))` (`0` allocation, `0` recursion).
+    #[inline]
+    pub(super) fn contains(&self, root: u32, fid: FuncId) -> bool {
+        if root == 0 {
+            return false;
+        }
+        let chunk = fid.raw() >> 6;
+        let bit = fid.raw() & 63;
+        let mut cur = root;
+        loop {
+            match self.nodes.get(cur as usize).copied() {
+                None | Some(ConeNode::Empty) => return false,
+                Some(ConeNode::Leaf {
+                    chunk: leaf_chunk,
+                    mask,
+                }) => return leaf_chunk == chunk && ((mask >> bit) & 1) != 0,
+                Some(ConeNode::Branch {
+                    prefix,
+                    branching_bit,
+                    left,
+                    right,
+                }) => {
+                    if !cone_matches_prefix(chunk, prefix, branching_bit) {
+                        return false;
+                    }
+                    cur = if (chunk & branching_bit) == 0 {
+                        left
+                    } else {
+                        right
+                    };
+                }
+            }
+        }
+    }
+
+    /// Single-root zero-allocation iterative walk setting all bits of `root` in `dst`.
+    pub(super) fn or_into_bitset(&self, root: u32, dst: &mut FuncBitSet) {
+        if root == 0 {
+            return;
+        }
+        let mut inline_stack = [0u32; 40];
+        let mut sp = 1usize;
+        inline_stack[0] = root;
+        let mut spill: Vec<u32> = Vec::new();
+        loop {
+            let cur = if let Some(v) = spill.pop() {
+                v
+            } else if sp > 0 {
+                sp -= 1;
+                inline_stack[sp]
+            } else {
+                break;
+            };
+            match self.nodes.get(cur as usize).copied() {
+                None | Some(ConeNode::Empty) => {}
+                Some(ConeNode::Leaf { chunk, mask }) => {
+                    let base = (chunk as usize) * 64;
+                    let mut w = mask;
+                    while w != 0 {
+                        let tz = w.trailing_zeros() as usize;
+                        let _ = dst.set(base + tz);
+                        w &= w - 1;
+                    }
+                }
+                Some(ConeNode::Branch { left, right, .. }) => {
+                    if spill.is_empty() && sp + 2 <= inline_stack.len() {
+                        inline_stack[sp] = right;
+                        inline_stack[sp + 1] = left;
+                        sp += 2;
+                    } else {
+                        spill.push(right);
+                        spill.push(left);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Multi-root iterative union into `dst`, deduplicating shared DAG nodes across `roots`.
+    pub(super) fn or_roots_into_bitset(&self, roots: &[u32], dst: &mut FuncBitSet) {
+        match roots {
+            [] => {}
+            [r] => self.or_into_bitset(*r, dst),
+            _ => {
+                let mut visited: DetHashSet<u32> = DetHashSet::default();
+                let mut stack: Vec<u32> = Vec::with_capacity(roots.len() + 16);
+                for &r in roots.iter().rev() {
+                    if r != 0 && visited.insert(r) {
+                        stack.push(r);
+                    }
+                }
+                while let Some(cur) = stack.pop() {
+                    match self.nodes.get(cur as usize).copied() {
+                        None | Some(ConeNode::Empty) => {}
+                        Some(ConeNode::Leaf { chunk, mask }) => {
+                            let base = (chunk as usize) * 64;
+                            let mut w = mask;
+                            while w != 0 {
+                                let tz = w.trailing_zeros() as usize;
+                                let _ = dst.set(base + tz);
+                                w &= w - 1;
+                            }
+                        }
+                        Some(ConeNode::Branch { left, right, .. }) => {
+                            if visited.insert(right) {
+                                stack.push(right);
+                            }
+                            if visited.insert(left) {
+                                stack.push(left);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn intersects_single_bitset(&self, root: u32, target: &FuncBitSet) -> bool {
+        if root == 0 {
+            return false;
+        }
+        let mut inline_stack = [0u32; 40];
+        let mut sp = 1usize;
+        inline_stack[0] = root;
+        let mut spill: Vec<u32> = Vec::new();
+        loop {
+            let cur = if let Some(v) = spill.pop() {
+                v
+            } else if sp > 0 {
+                sp -= 1;
+                inline_stack[sp]
+            } else {
+                return false;
+            };
+            match self.nodes.get(cur as usize).copied() {
+                None | Some(ConeNode::Empty) => {}
+                Some(ConeNode::Leaf { chunk, mask }) => {
+                    let base = (chunk as usize) * 64;
+                    let mut w = mask;
+                    while w != 0 {
+                        let tz = w.trailing_zeros() as usize;
+                        if target.get(base + tz) {
+                            return true;
+                        }
+                        w &= w - 1;
+                    }
+                }
+                Some(ConeNode::Branch { left, right, .. }) => {
+                    if spill.is_empty() && sp + 2 <= inline_stack.len() {
+                        inline_stack[sp] = right;
+                        inline_stack[sp + 1] = left;
+                        sp += 2;
+                    } else {
+                        spill.push(right);
+                        spill.push(left);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether any `FuncId` in `roots` is set in `target`, deduplicating shared DAG nodes.
+    pub(super) fn intersects_roots_bitset(&self, roots: &[u32], target: &FuncBitSet) -> bool {
+        if roots.is_empty() || target.is_empty() {
+            return false;
+        }
+        if let [r] = roots {
+            return self.intersects_single_bitset(*r, target);
+        }
+        let mut visited: DetHashSet<u32> = DetHashSet::default();
+        let mut stack: Vec<u32> = Vec::with_capacity(roots.len() + 16);
+        for &r in roots.iter().rev() {
+            if r != 0 && visited.insert(r) {
+                stack.push(r);
+            }
+        }
+        while let Some(cur) = stack.pop() {
+            match self.nodes.get(cur as usize).copied() {
+                None | Some(ConeNode::Empty) => {}
+                Some(ConeNode::Leaf { chunk, mask }) => {
+                    let base = (chunk as usize) * 64;
+                    let mut w = mask;
+                    while w != 0 {
+                        let tz = w.trailing_zeros() as usize;
+                        if target.get(base + tz) {
+                            return true;
+                        }
+                        w &= w - 1;
+                    }
+                }
+                Some(ConeNode::Branch { left, right, .. }) => {
+                    if visited.insert(right) {
+                        stack.push(right);
+                    }
+                    if visited.insert(left) {
+                        stack.push(left);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Invoke `f(fi)` for every bit in `(⋃ roots) ∩ mask`, deduplicating shared DAG nodes.
+    pub(super) fn for_each_roots_in_bitset(
+        &self,
+        roots: &[u32],
+        mask: &FuncBitSet,
+        mut f: impl FnMut(usize),
+    ) {
+        if roots.is_empty() || mask.is_empty() {
+            return;
+        }
+        if let [root] = *roots {
+            if root == 0 {
+                return;
+            }
+            let mut inline_stack = [0u32; 40];
+            let mut sp = 1usize;
+            inline_stack[0] = root;
+            let mut spill: Vec<u32> = Vec::new();
+            loop {
+                let cur = if let Some(v) = spill.pop() {
+                    v
+                } else if sp > 0 {
+                    sp -= 1;
+                    inline_stack[sp]
+                } else {
+                    break;
+                };
+                match self.nodes.get(cur as usize).copied() {
+                    None | Some(ConeNode::Empty) => {}
+                    Some(ConeNode::Leaf {
+                        chunk,
+                        mask: leaf_mask,
+                    }) => {
+                        let base = (chunk as usize) * 64;
+                        let mut w = leaf_mask;
+                        while w != 0 {
+                            let tz = w.trailing_zeros() as usize;
+                            let fi = base + tz;
+                            if mask.get(fi) {
+                                f(fi);
+                            }
+                            w &= w - 1;
+                        }
+                    }
+                    Some(ConeNode::Branch { left, right, .. }) => {
+                        if spill.is_empty() && sp + 2 <= inline_stack.len() {
+                            inline_stack[sp] = right;
+                            inline_stack[sp + 1] = left;
+                            sp += 2;
+                        } else {
+                            spill.push(right);
+                            spill.push(left);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        let mut visited: DetHashSet<u32> = DetHashSet::default();
+        let mut stack: Vec<u32> = Vec::with_capacity(roots.len() + 16);
+        for &r in roots.iter().rev() {
+            if r != 0 && visited.insert(r) {
+                stack.push(r);
+            }
+        }
+        while let Some(cur) = stack.pop() {
+            match self.nodes.get(cur as usize).copied() {
+                None | Some(ConeNode::Empty) => {}
+                Some(ConeNode::Leaf {
+                    chunk,
+                    mask: leaf_mask,
+                }) => {
+                    let base = (chunk as usize) * 64;
+                    let mut w = leaf_mask;
+                    while w != 0 {
+                        let tz = w.trailing_zeros() as usize;
+                        let fi = base + tz;
+                        if mask.get(fi) {
+                            f(fi);
+                        }
+                        w &= w - 1;
+                    }
+                }
+                Some(ConeNode::Branch { left, right, .. }) => {
+                    if visited.insert(right) {
+                        stack.push(right);
+                    }
+                    if visited.insert(left) {
+                        stack.push(left);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct ChannelReaderGroup {
+    pub(super) readers: Box<[FuncId]>,
+    pub(super) caller_cone_trie: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ChanGroupList {
+    Inline { len: u8, ids: [u32; 3] },
+    Heap(Vec<u32>),
+}
+
+impl Default for ChanGroupList {
+    #[inline]
+    fn default() -> Self {
+        Self::Inline {
+            len: 0,
+            ids: [0; 3],
+        }
+    }
+}
+
+impl ChanGroupList {
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { len, ids } => &ids[..(*len as usize)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(super) fn insert(&mut self, gid: u32) -> bool {
+        let pos = match self.as_slice().binary_search(&gid) {
+            Ok(_) => return false,
+            Err(pos) => pos,
+        };
+        match self {
+            Self::Inline { len, ids } => {
+                let n = *len as usize;
+                if n < 3 {
+                    ids.copy_within(pos..n, pos + 1);
+                    ids[pos] = gid;
+                    *len = (n + 1) as u8;
+                } else {
+                    let mut v = Vec::with_capacity(4);
+                    v.extend_from_slice(&ids[..pos]);
+                    v.push(gid);
+                    v.extend_from_slice(&ids[pos..3]);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.insert(pos, gid),
+        }
+        true
+    }
+
+    pub(super) fn merge_sorted(&mut self, other: &[u32]) -> bool {
+        if other.is_empty() {
+            return false;
+        }
+        if self.is_empty() {
+            if other.len() <= 3 {
+                let mut ids = [0u32; 3];
+                ids[..other.len()].copy_from_slice(other);
+                *self = Self::Inline {
+                    len: other.len() as u8,
+                    ids,
+                };
+            } else {
+                *self = Self::Heap(other.to_vec());
+            }
+            return true;
+        }
+        if other.len() <= 3 {
+            let mut changed = false;
+            for &g in other {
+                changed |= self.insert(g);
+            }
+            return changed;
+        }
+        let cur = self.as_slice();
+        if other.iter().all(|g| cur.binary_search(g).is_ok()) {
+            return false;
+        }
+        let mut merged = Vec::with_capacity(cur.len() + other.len());
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < cur.len() && j < other.len() {
+            match cur[i].cmp(&other[j]) {
+                std::cmp::Ordering::Less => {
+                    merged.push(cur[i]);
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    merged.push(other[j]);
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    merged.push(cur[i]);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        if i < cur.len() {
+            merged.extend_from_slice(&cur[i..]);
+        }
+        if j < other.len() {
+            merged.extend_from_slice(&other[j..]);
+        }
+        *self = Self::Heap(merged);
+        true
+    }
+}
+
 pub(super) struct HeapSiteIndex {
     pub(super) by_site: HashMap<InstId, Vec<FuncId>>,
     pub(super) sink_or_sum_by_site: HashMap<InstId, Vec<FuncId>>,
+    pub(super) cone_dag: FuncConeDag,
+    pub(super) chan_groups: Box<[ChannelReaderGroup]>,
+    pub(super) site_chan_groups: DetHashMap<InstId, ChanGroupList>,
+    pub(super) site_sink_or_sum_chan_groups: DetHashMap<InstId, ChanGroupList>,
     /// Public container edges plus closure `[[Environment]]` capture edges for
     /// cross-phase lifecycle harness reachability (`HarnessHeapEscape`).
     pub(super) harness_store_edges: HashMap<InstId, Vec<InstId>>,
@@ -55,6 +983,169 @@ pub(super) struct HeapSiteIndex {
     pub(super) unknown_shallow_srcs: HashSet<InstId>,
     pub(super) shallow_copy_fwd: HashMap<InstId, Box<[InstId]>>,
     pub(super) is_rung2_oracle: bool,
+}
+
+impl HeapSiteIndex {
+    #[inline]
+    pub(super) fn has_any_sink_or_sum_reader(&self, site: InstId) -> bool {
+        self.sink_or_sum_by_site.contains_key(&site)
+            || self
+                .site_sink_or_sum_chan_groups
+                .get(&site)
+                .is_some_and(|g| !g.is_empty())
+    }
+
+    #[inline]
+    fn group_list_cone_has(&self, list: Option<&ChanGroupList>, callee: FuncId) -> bool {
+        let Some(groups) = list else {
+            return false;
+        };
+        groups.as_slice().iter().any(|&gid| {
+            self.chan_groups
+                .get(gid as usize)
+                .is_some_and(|grp| self.cone_dag.contains(grp.caller_cone_trie, callee))
+        })
+    }
+
+    #[inline]
+    fn group_list_cone_intersects(
+        &self,
+        list: Option<&ChanGroupList>,
+        target: &FuncBitSet,
+    ) -> bool {
+        let Some(groups) = list else {
+            return false;
+        };
+        let slice = groups.as_slice();
+        if slice.is_empty() {
+            return false;
+        }
+        if let [gid] = *slice {
+            return self.chan_groups.get(gid as usize).is_some_and(|grp| {
+                self.cone_dag
+                    .intersects_roots_bitset(&[grp.caller_cone_trie], target)
+            });
+        }
+        let mut roots: Vec<u32> = Vec::with_capacity(slice.len());
+        for &gid in slice {
+            if let Some(grp) = self.chan_groups.get(gid as usize)
+                && grp.caller_cone_trie != 0
+            {
+                roots.push(grp.caller_cone_trie);
+            }
+        }
+        self.cone_dag.intersects_roots_bitset(&roots, target)
+    }
+
+    #[inline]
+    fn or_group_list_cones(&self, list: Option<&ChanGroupList>, dst: &mut FuncBitSet) {
+        let Some(groups) = list else {
+            return;
+        };
+        let slice = groups.as_slice();
+        if slice.is_empty() {
+            return;
+        }
+        if let [gid] = *slice {
+            if let Some(grp) = self.chan_groups.get(gid as usize) {
+                self.cone_dag.or_into_bitset(grp.caller_cone_trie, dst);
+            }
+            return;
+        }
+        let mut roots: Vec<u32> = Vec::with_capacity(slice.len());
+        for &gid in slice {
+            if let Some(grp) = self.chan_groups.get(gid as usize)
+                && grp.caller_cone_trie != 0
+            {
+                roots.push(grp.caller_cone_trie);
+            }
+        }
+        self.cone_dag.or_roots_into_bitset(&roots, dst);
+    }
+
+    #[inline]
+    pub(super) fn site_chan_group_cone_has(&self, site: InstId, callee: FuncId) -> bool {
+        self.group_list_cone_has(self.site_chan_groups.get(&site), callee)
+    }
+
+    #[inline]
+    pub(super) fn site_sink_or_sum_chan_group_cone_has(
+        &self,
+        site: InstId,
+        callee: FuncId,
+    ) -> bool {
+        self.group_list_cone_has(self.site_sink_or_sum_chan_groups.get(&site), callee)
+    }
+
+    #[inline]
+    pub(super) fn site_chan_group_cone_intersects(
+        &self,
+        site: InstId,
+        target: &FuncBitSet,
+    ) -> bool {
+        self.group_list_cone_intersects(self.site_chan_groups.get(&site), target)
+    }
+
+    #[inline]
+    pub(super) fn site_sink_or_sum_chan_group_cone_intersects(
+        &self,
+        site: InstId,
+        target: &FuncBitSet,
+    ) -> bool {
+        self.group_list_cone_intersects(self.site_sink_or_sum_chan_groups.get(&site), target)
+    }
+
+    #[inline]
+    pub(super) fn or_site_chan_group_cones(&self, site: InstId, dst: &mut FuncBitSet) {
+        self.or_group_list_cones(self.site_chan_groups.get(&site), dst);
+    }
+
+    #[inline]
+    pub(super) fn or_site_sink_or_sum_chan_group_cones(&self, site: InstId, dst: &mut FuncBitSet) {
+        self.or_group_list_cones(self.site_sink_or_sum_chan_groups.get(&site), dst);
+    }
+
+    #[inline]
+    pub(super) fn compute_cone_chan_groups(
+        &self,
+        cone: &FuncBitSet,
+        out: &mut erek_ir::collections::BitSet,
+    ) {
+        *out = erek_ir::collections::BitSet::new(self.chan_groups.len());
+        for (gid, grp) in self.chan_groups.iter().enumerate() {
+            if grp.readers.iter().any(|f| cone.get(f.index())) {
+                out.set(gid);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn site_chan_groups_intersect(
+        &self,
+        site: InstId,
+        active_groups: &erek_ir::collections::BitSet,
+    ) -> bool {
+        self.site_chan_groups.get(&site).is_some_and(|g| {
+            g.as_slice()
+                .iter()
+                .any(|&gid| active_groups.contains(gid as usize))
+        })
+    }
+
+    #[inline]
+    pub(super) fn site_sink_or_sum_chan_groups_intersect(
+        &self,
+        site: InstId,
+        active_groups: &erek_ir::collections::BitSet,
+    ) -> bool {
+        self.site_sink_or_sum_chan_groups
+            .get(&site)
+            .is_some_and(|g| {
+                g.as_slice()
+                    .iter()
+                    .any(|&gid| active_groups.contains(gid as usize))
+            })
+    }
 }
 
 impl<'m> TaintProblem<'m> {
@@ -319,7 +1410,7 @@ impl<'m> TaintProblem<'m> {
             if let Some(idx) = idx_borrow.as_ref() {
                 if sym == DYN_GLOBAL_ANY_SYM {
                     for (&ksym, funcs) in &idx.by_sym {
-                        if is_scoped_param_sym(ksym)
+                        if is_exact_channel_sym(ksym)
                             || is_context_sym(ksym)
                             || is_storage_channel_sym(ksym)
                         {
@@ -338,7 +1429,7 @@ impl<'m> TaintProblem<'m> {
                         }
                     }
                 }
-                if is_scoped_param_sym(sym) {
+                if is_exact_channel_sym(sym) {
                     // Exact match via `idx.by_sym.get(&sym)` only; no wildcard or dynamic global readers.
                 } else if is_context_sym(sym) {
                     for &fid in self.reactive.dynamic_context_reader_funcs() {
@@ -1320,13 +2411,17 @@ impl<'m> TaintProblem<'m> {
                                 );
                             }
                             if let Some(h_sites) = self.reactive.handle_get_sites_at(iid) {
-                                for &hs in h_sites {
+                                let (bounded_hs, _) =
+                                    self.reactive.collect_bounded_handle_set_sites(h_sites);
+                                for hs in bounded_hs.iter() {
                                     push_fn(&mut by_site, hs, fid);
                                     push_fn(&mut sink_or_sum_by_site, hs, fid);
                                 }
                             }
                             if let Some((h_sites, _)) = self.reactive.handle_set_call(iid) {
-                                for &hs in h_sites {
+                                let (bounded_hs, _) =
+                                    self.reactive.collect_bounded_handle_set_sites(h_sites);
+                                for hs in bounded_hs.iter() {
                                     push_fn(&mut by_site, hs, fid);
                                 }
                             }
@@ -1895,6 +2990,29 @@ impl<'m> TaintProblem<'m> {
             }
         }
 
+        let mut site_chan_groups: DetHashMap<InstId, ChanGroupList> = DetHashMap::default();
+        let mut site_sink_or_sum_chan_groups: DetHashMap<InstId, ChanGroupList> =
+            DetHashMap::default();
+        let mut raw_chan_groups: Vec<Box<[FuncId]>> = Vec::new();
+        let mut chan_group_by_readers: HashMap<Box<[FuncId]>, u32> = HashMap::new();
+        let mut slot_group_id: [Option<Option<u32>>; WILDCARD_CHAN_SLOTS] =
+            [None; WILDCARD_CHAN_SLOTS];
+        let mut intern_chan_group = |mut active: Vec<FuncId>| -> Option<u32> {
+            active.sort_unstable();
+            active.dedup();
+            if active.is_empty() {
+                return None;
+            }
+            let boxed = active.into_boxed_slice();
+            if let Some(&gid) = chan_group_by_readers.get(&boxed) {
+                return Some(gid);
+            }
+            let gid = raw_chan_groups.len() as u32;
+            chan_group_by_readers.insert(boxed.clone(), gid);
+            raw_chan_groups.push(boxed);
+            Some(gid)
+        };
+        let mut sites_by_csym: BTreeMap<Sym, Vec<InstId>> = BTreeMap::new();
         for w in self.reactive.channel_value_operands() {
             let csym = w.channel_sym;
             let wiid = w.inst;
@@ -1914,14 +3032,93 @@ impl<'m> TaintProblem<'m> {
             if w_sites.is_empty() {
                 continue;
             }
-            let readers = self.reactive.readers_of_channel(csym);
-            for rfid in readers {
-                if Some(rfid) == self.harness.fid || !self.active_funcs.get(rfid.index()) {
-                    continue;
+            let dst = sites_by_csym.entry(csym).or_default();
+            for ws in w_sites.iter() {
+                dst.push(ws);
+            }
+        }
+        for (csym, mut ws_list) in sites_by_csym {
+            ws_list.sort_unstable();
+            ws_list.dedup();
+            if let Some(slot) = wildcard_channel_slot(csym) {
+                let gid_opt = match slot_group_id[slot] {
+                    Some(g) => g,
+                    None => {
+                        let raw_all = match channel_domain_of_sym(csym) {
+                            Some(dom) => self.reactive.domain_all_readers(dom),
+                            None => self.reactive.context_all_readers(),
+                        };
+                        let active: Vec<FuncId> = raw_all
+                            .iter()
+                            .copied()
+                            .filter(|&rfid| {
+                                Some(rfid) != self.harness.fid
+                                    && self.active_funcs.get(rfid.index())
+                            })
+                            .collect();
+                        let g = intern_chan_group(active);
+                        slot_group_id[slot] = Some(g);
+                        g
+                    }
+                };
+                if let Some(gid) = gid_opt {
+                    for &ws in &ws_list {
+                        site_chan_groups.entry(ws).or_default().insert(gid);
+                        site_sink_or_sum_chan_groups
+                            .entry(ws)
+                            .or_default()
+                            .insert(gid);
+                    }
                 }
-                for ws in w_sites.iter() {
-                    push_fn(&mut by_site, ws, rfid);
-                    push_fn(&mut sink_or_sum_by_site, ws, rfid);
+            } else {
+                let active_exact: Vec<FuncId> = self
+                    .reactive
+                    .exact_readers_of_channel(csym)
+                    .iter()
+                    .copied()
+                    .filter(|&rfid| {
+                        Some(rfid) != self.harness.fid && self.active_funcs.get(rfid.index())
+                    })
+                    .collect();
+                if let Some(gid) = intern_chan_group(active_exact) {
+                    for &ws in &ws_list {
+                        site_chan_groups.entry(ws).or_default().insert(gid);
+                        site_sink_or_sum_chan_groups
+                            .entry(ws)
+                            .or_default()
+                            .insert(gid);
+                    }
+                }
+                if let Some((slot, dom_opt)) = exact_channel_dyn_slot(csym) {
+                    let gid_opt = match slot_group_id[slot] {
+                        Some(g) => g,
+                        None => {
+                            let raw_dyn = match dom_opt {
+                                Some(dom) => self.reactive.dynamic_reader_funcs(dom),
+                                None => self.reactive.dynamic_context_reader_funcs(),
+                            };
+                            let active: Vec<FuncId> = raw_dyn
+                                .iter()
+                                .copied()
+                                .filter(|&rfid| {
+                                    Some(rfid) != self.harness.fid
+                                        && self.active_funcs.get(rfid.index())
+                                })
+                                .collect();
+                            let g = intern_chan_group(active);
+                            slot_group_id[slot] = Some(g);
+                            g
+                        }
+                    };
+                    if let Some(gid) = gid_opt {
+                        for &ws in &ws_list {
+                            site_chan_groups.entry(ws).or_default().insert(gid);
+                            site_sink_or_sum_chan_groups
+                                .entry(ws)
+                                .or_default()
+                                .insert(gid);
+                        }
+                    }
                 }
             }
         }
@@ -1988,6 +3185,7 @@ impl<'m> TaintProblem<'m> {
                     &summary_elem_edges,
                     &mut by_site,
                 );
+                propagate_summary_elem_chan_groups(&summary_elem_edges, &mut site_chan_groups);
             }
         }
 
@@ -2319,9 +3517,15 @@ impl<'m> TaintProblem<'m> {
             .collect();
         let unknown_shallow_srcs_set: HashSet<InstId> = unknown_shallow_srcs.into_iter().collect();
 
+        let (cone_dag, chan_groups) = self.build_chan_group_caller_cones(raw_chan_groups);
+
         *self.heap_site_index.borrow_mut() = Some(HeapSiteIndex {
             by_site,
             sink_or_sum_by_site,
+            cone_dag,
+            chan_groups,
+            site_chan_groups,
+            site_sink_or_sum_chan_groups,
             harness_store_edges,
             summary_elem_edges,
             summary_elem_reach_memo: RefCell::new(HashMap::new()),
@@ -2336,12 +3540,206 @@ impl<'m> TaintProblem<'m> {
         });
     }
 
-    pub(super) fn explicit_callee_uses_heap_site(&self, site: InstId, callee: FuncId) -> bool {
-        self.ensure_heap_site_index();
-        if let Some(reach) = self.heap_site_cone.borrow().get(&site) {
-            return reach.get(callee.index());
+    /// Build compact Patricia bit-tree caller cones (`FuncConeDag`) for all
+    /// `ChannelReaderGroup`s in `O((|V_reach| + |E_reach|) log(|V_reach| / 64))` via a
+    /// single backward caller BFS, iterative Tarjan SCC condensation, and balanced
+    /// pairwise tournament union (`0` recursion, `N20` deterministic).
+    fn build_chan_group_caller_cones(
+        &self,
+        raw_chan_groups: Vec<Box<[FuncId]>>,
+    ) -> (FuncConeDag, Box<[ChannelReaderGroup]>) {
+        if raw_chan_groups.is_empty() {
+            return (FuncConeDag::new(), Box::new([]));
+        }
+        let n_funcs = self.module.functions.len();
+        let mut seed_funcs: Vec<FuncId> = Vec::new();
+        for readers in &raw_chan_groups {
+            for &fid in readers.iter() {
+                if fid.index() < n_funcs {
+                    seed_funcs.push(fid);
+                }
+            }
+        }
+        seed_funcs.sort_unstable();
+        seed_funcs.dedup();
+        if seed_funcs.is_empty() {
+            let groups = raw_chan_groups
+                .into_iter()
+                .map(|readers| ChannelReaderGroup {
+                    readers,
+                    caller_cone_trie: 0,
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            return (FuncConeDag::new(), groups);
         }
 
+        let mut rev_req: DetHashMap<FuncId, Vec<FuncId>> = DetHashMap::default();
+        if !self.require_module_edges.is_empty() {
+            for (&req_iid, req_cals) in &self.require_module_edges {
+                if let Some(inst) = self.module.inst(req_iid)
+                    && let Some(caller_fid) = self.links.func_of_block(inst.block)
+                    && caller_fid.index() < n_funcs
+                    && Some(caller_fid) != self.harness.fid
+                {
+                    for &cal in req_cals {
+                        rev_req.entry(cal).or_default().push(caller_fid);
+                    }
+                }
+            }
+            for list in rev_req.values_mut() {
+                list.sort_unstable();
+                list.dedup();
+            }
+        }
+
+        let mut reach_id: DetHashMap<FuncId, u32> = DetHashMap::default();
+        let mut v_reach: Vec<FuncId> = Vec::with_capacity(seed_funcs.len());
+        let mut bfs_q: VecDeque<u32> = VecDeque::with_capacity(seed_funcs.len());
+        for fid in seed_funcs {
+            let id = v_reach.len() as u32;
+            reach_id.insert(fid, id);
+            v_reach.push(fid);
+            bfs_q.push_back(id);
+        }
+
+        let mut adj: Vec<Box<[u32]>> = Vec::with_capacity(v_reach.len());
+        let mut caller_fids_buf: Vec<FuncId> = Vec::new();
+        let mut neighbor_ids_buf: Vec<u32> = Vec::new();
+        while let Some(u) = bfs_q.pop_front() {
+            let curr = v_reach[u as usize];
+            caller_fids_buf.clear();
+            for &call_iid in self.callgraph.callers_of(curr) {
+                if let Some(inst) = self.module.inst(call_iid)
+                    && let Some(caller_fid) = self.links.func_of_block(inst.block)
+                    && caller_fid.index() < n_funcs
+                    && Some(caller_fid) != self.harness.fid
+                {
+                    caller_fids_buf.push(caller_fid);
+                }
+            }
+            if let Some(gap_callers) = self.rev_gap_callers.get(&curr) {
+                for &caller_fid in gap_callers {
+                    if caller_fid.index() < n_funcs && Some(caller_fid) != self.harness.fid {
+                        caller_fids_buf.push(caller_fid);
+                    }
+                }
+            }
+            if let Some(req_callers) = rev_req.get(&curr) {
+                caller_fids_buf.extend_from_slice(req_callers);
+            }
+            caller_fids_buf.sort_unstable();
+            caller_fids_buf.dedup();
+
+            neighbor_ids_buf.clear();
+            for &caller_fid in &caller_fids_buf {
+                let v = match reach_id.get(&caller_fid) {
+                    Some(&existing) => existing,
+                    None => {
+                        let next = v_reach.len() as u32;
+                        reach_id.insert(caller_fid, next);
+                        v_reach.push(caller_fid);
+                        bfs_q.push_back(next);
+                        next
+                    }
+                };
+                if v != u {
+                    neighbor_ids_buf.push(v);
+                }
+            }
+            debug_assert_eq!(adj.len(), u as usize);
+            adj.push(neighbor_ids_buf.as_slice().into());
+        }
+
+        let n_reach = v_reach.len();
+        let sccs = erek_ir::tarjan_scc(n_reach, |u| adj[u as usize].iter().copied());
+        let mut scc_of = vec![u32::MAX; n_reach];
+        for (cid, comp) in sccs.iter().enumerate() {
+            let cid_u32 = cid as u32;
+            for &u in comp {
+                scc_of[u as usize] = cid_u32;
+            }
+        }
+
+        let mut cone_dag = FuncConeDag::new();
+        let num_sccs = sccs.len();
+        let mut scc_trie = vec![0u32; num_sccs];
+        let mut comp_fids: Vec<FuncId> = Vec::new();
+        let mut out_sccs: Vec<u32> = Vec::new();
+        let mut to_union: Vec<u32> = Vec::new();
+        let mut tournament_scratch: Vec<u32> = Vec::new();
+
+        for (cid, comp) in sccs.iter().enumerate() {
+            comp_fids.clear();
+            out_sccs.clear();
+            for &u in comp {
+                comp_fids.push(v_reach[u as usize]);
+                for &w in adj[u as usize].iter() {
+                    let wc = scc_of[w as usize];
+                    if wc != cid as u32 {
+                        debug_assert!((wc as usize) < cid);
+                        out_sccs.push(wc);
+                    }
+                }
+            }
+            comp_fids.sort_unstable();
+            out_sccs.sort_unstable();
+            out_sccs.dedup();
+
+            to_union.clear();
+            let mut i = 0usize;
+            while i < comp_fids.len() {
+                let chunk = comp_fids[i].raw() >> 6;
+                let mut mask = 1u64 << (comp_fids[i].raw() & 63);
+                i += 1;
+                while i < comp_fids.len() && (comp_fids[i].raw() >> 6) == chunk {
+                    mask |= 1u64 << (comp_fids[i].raw() & 63);
+                    i += 1;
+                }
+                to_union.push(cone_dag.intern_leaf(chunk, mask));
+            }
+            for &wc in &out_sccs {
+                let tr = scc_trie[wc as usize];
+                if tr != 0 {
+                    to_union.push(tr);
+                }
+            }
+            scc_trie[cid] = cone_dag.union_many(&to_union, &mut tournament_scratch);
+        }
+
+        let mut chan_groups: Vec<ChannelReaderGroup> = Vec::with_capacity(raw_chan_groups.len());
+        for readers in raw_chan_groups {
+            to_union.clear();
+            for &rfid in readers.iter() {
+                if let Some(&u) = reach_id.get(&rfid) {
+                    let tr = scc_trie[scc_of[u as usize] as usize];
+                    if tr != 0 {
+                        to_union.push(tr);
+                    }
+                }
+            }
+            let caller_cone_trie = cone_dag.union_many(&to_union, &mut tournament_scratch);
+            chan_groups.push(ChannelReaderGroup {
+                readers,
+                caller_cone_trie,
+            });
+        }
+        cone_dag.drop_build_caches();
+        (cone_dag, chan_groups.into_boxed_slice())
+    }
+
+    fn ensure_direct_heap_site_cone(&self, site: InstId) -> bool {
+        let has_direct = self
+            .heap_site_index
+            .borrow()
+            .as_ref()
+            .is_some_and(|idx| idx.by_site.contains_key(&site));
+        if !has_direct {
+            return false;
+        }
+        if self.heap_site_cone.borrow().contains_key(&site) {
+            return true;
+        }
         let n_funcs = self.module.functions.len();
         let mut reach = FuncBitSet::new(n_funcs);
         let mut fn_queue = VecDeque::new();
@@ -2356,21 +3754,120 @@ impl<'m> TaintProblem<'m> {
             }
         }
         self.expand_backward_callers(&mut reach, &mut fn_queue);
-        let ans = reach.get(callee.index());
         self.heap_site_cone.borrow_mut().insert(site, reach);
-        ans
+        true
     }
 
-    pub(super) fn callee_passes_site_to_sink_or_summary(
+    pub(super) fn explicit_callee_uses_heap_site(&self, site: InstId, callee: FuncId) -> bool {
+        self.ensure_heap_site_index();
+        if self
+            .heap_site_index
+            .borrow()
+            .as_ref()
+            .is_some_and(|idx| idx.site_chan_group_cone_has(site, callee))
+        {
+            return true;
+        }
+        if !self.ensure_direct_heap_site_cone(site) {
+            return false;
+        }
+        self.heap_site_cone
+            .borrow()
+            .get(&site)
+            .is_some_and(|r| r.get(callee.index()))
+    }
+
+    pub(super) fn heap_site_cone_intersects(&self, site: InstId, target: &FuncBitSet) -> bool {
+        self.ensure_heap_site_index();
+        if self
+            .heap_site_index
+            .borrow()
+            .as_ref()
+            .is_some_and(|idx| idx.site_chan_group_cone_intersects(site, target))
+        {
+            return true;
+        }
+        if !self.ensure_direct_heap_site_cone(site) {
+            return false;
+        }
+        self.heap_site_cone
+            .borrow()
+            .get(&site)
+            .is_some_and(|r| r.intersects(target))
+    }
+
+    pub(super) fn or_with_heap_site_cone(&self, site: InstId, dst: &mut FuncBitSet) {
+        self.ensure_heap_site_index();
+        {
+            let idx_borrow = self.heap_site_index.borrow();
+            if let Some(idx) = idx_borrow.as_ref() {
+                idx.or_site_chan_group_cones(site, dst);
+            }
+        }
+        if self.ensure_direct_heap_site_cone(site)
+            && let Some(r) = self.heap_site_cone.borrow().get(&site)
+        {
+            dst.or_with(r);
+        }
+    }
+
+    pub(super) fn for_each_heap_site_cone_in(
         &self,
         site: InstId,
-        callee: FuncId,
-    ) -> bool {
-        self.ensure_heap_site_index();
-        if let Some(reach) = self.sink_or_sum_site_cone.borrow().get(&site) {
-            return reach.get(callee.index());
+        mask: &FuncBitSet,
+        mut f: impl FnMut(usize),
+    ) {
+        if mask.is_empty() {
+            return;
         }
+        self.ensure_heap_site_index();
+        {
+            let idx_borrow = self.heap_site_index.borrow();
+            if let Some(idx) = idx_borrow.as_ref()
+                && let Some(groups) = idx.site_chan_groups.get(&site)
+            {
+                let slice = groups.as_slice();
+                if let [gid] = *slice {
+                    if let Some(grp) = idx.chan_groups.get(gid as usize) {
+                        idx.cone_dag.for_each_roots_in_bitset(
+                            &[grp.caller_cone_trie],
+                            mask,
+                            &mut f,
+                        );
+                    }
+                } else if !slice.is_empty() {
+                    let mut roots: Vec<u32> = Vec::with_capacity(slice.len());
+                    for &gid in slice {
+                        if let Some(grp) = idx.chan_groups.get(gid as usize)
+                            && grp.caller_cone_trie != 0
+                        {
+                            roots.push(grp.caller_cone_trie);
+                        }
+                    }
+                    idx.cone_dag.for_each_roots_in_bitset(&roots, mask, &mut f);
+                }
+            }
+        }
+        if self.ensure_direct_heap_site_cone(site) {
+            let cone_borrow = self.heap_site_cone.borrow();
+            if let Some(r) = cone_borrow.get(&site) {
+                r.for_each_in(mask, &mut f);
+            }
+        }
+    }
 
+    fn ensure_direct_sink_or_sum_site_cone(&self, site: InstId) -> bool {
+        let has_direct = self
+            .heap_site_index
+            .borrow()
+            .as_ref()
+            .is_some_and(|idx| idx.sink_or_sum_by_site.contains_key(&site));
+        if !has_direct {
+            return false;
+        }
+        if self.sink_or_sum_site_cone.borrow().contains_key(&site) {
+            return true;
+        }
         let n_funcs = self.module.functions.len();
         let mut reach = FuncBitSet::new(n_funcs);
         let mut fn_queue = VecDeque::new();
@@ -2388,8 +3885,209 @@ impl<'m> TaintProblem<'m> {
             }
         }
         self.expand_backward_callers(&mut reach, &mut fn_queue);
-        let ans = reach.get(callee.index());
         self.sink_or_sum_site_cone.borrow_mut().insert(site, reach);
-        ans
+        true
+    }
+
+    pub(super) fn callee_passes_site_to_sink_or_summary(
+        &self,
+        site: InstId,
+        callee: FuncId,
+    ) -> bool {
+        self.ensure_heap_site_index();
+        if self
+            .heap_site_index
+            .borrow()
+            .as_ref()
+            .is_some_and(|idx| idx.site_sink_or_sum_chan_group_cone_has(site, callee))
+        {
+            return true;
+        }
+        if !self.ensure_direct_sink_or_sum_site_cone(site) {
+            return false;
+        }
+        self.sink_or_sum_site_cone
+            .borrow()
+            .get(&site)
+            .is_some_and(|r| r.get(callee.index()))
+    }
+
+    pub(super) fn sink_or_sum_site_cone_intersects(
+        &self,
+        site: InstId,
+        target: &FuncBitSet,
+    ) -> bool {
+        self.ensure_heap_site_index();
+        if self
+            .heap_site_index
+            .borrow()
+            .as_ref()
+            .is_some_and(|idx| idx.site_sink_or_sum_chan_group_cone_intersects(site, target))
+        {
+            return true;
+        }
+        if !self.ensure_direct_sink_or_sum_site_cone(site) {
+            return false;
+        }
+        self.sink_or_sum_site_cone
+            .borrow()
+            .get(&site)
+            .is_some_and(|r| r.intersects(target))
+    }
+
+    pub(super) fn or_with_sink_or_sum_site_cone(&self, site: InstId, dst: &mut FuncBitSet) {
+        self.ensure_heap_site_index();
+        {
+            let idx_borrow = self.heap_site_index.borrow();
+            if let Some(idx) = idx_borrow.as_ref() {
+                idx.or_site_sink_or_sum_chan_group_cones(site, dst);
+            }
+        }
+        if self.ensure_direct_sink_or_sum_site_cone(site)
+            && let Some(r) = self.sink_or_sum_site_cone.borrow().get(&site)
+        {
+            dst.or_with(r);
+        }
+    }
+}
+
+fn merge_sorted_group_ids(dst: &mut Vec<u32>, src: &[u32]) {
+    if src.is_empty() {
+        return;
+    }
+    if dst.is_empty() {
+        dst.extend_from_slice(src);
+        return;
+    }
+    if src.iter().all(|g| dst.binary_search(g).is_ok()) {
+        return;
+    }
+    let mut merged = Vec::with_capacity(dst.len() + src.len());
+    let (mut di, mut si) = (0usize, 0usize);
+    while di < dst.len() && si < src.len() {
+        match dst[di].cmp(&src[si]) {
+            std::cmp::Ordering::Less => {
+                merged.push(dst[di]);
+                di += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                merged.push(src[si]);
+                si += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                merged.push(dst[di]);
+                di += 1;
+                si += 1;
+            }
+        }
+    }
+    if di < dst.len() {
+        merged.extend_from_slice(&dst[di..]);
+    }
+    if si < src.len() {
+        merged.extend_from_slice(&src[si..]);
+    }
+    *dst = merged;
+}
+
+/// Propagate container channel-reader group IDs (`site_chan_groups[container]`)
+/// forward across `summary_elem_edges` (`container -> element`) in linear
+/// condensed-DAG order via iterative Tarjan's SCC without expanding `FuncId`s.
+pub(super) fn propagate_summary_elem_chan_groups(
+    summary_elem_edges: &HashMap<InstId, Box<[InstId]>>,
+    site_chan_groups: &mut DetHashMap<InstId, ChanGroupList>,
+) {
+    if summary_elem_edges.is_empty() || site_chan_groups.is_empty() {
+        return;
+    }
+    let mut nodes: Vec<InstId> = Vec::with_capacity(summary_elem_edges.len() * 2);
+    let mut any_seed = false;
+    for (&u, targets) in summary_elem_edges {
+        if !any_seed && site_chan_groups.contains_key(&u) {
+            any_seed = true;
+        }
+        nodes.push(u);
+        nodes.extend_from_slice(targets);
+    }
+    if !any_seed {
+        return;
+    }
+    nodes.sort_unstable();
+    nodes.dedup();
+    let n = nodes.len();
+    if n == 0 {
+        return;
+    }
+
+    let mut adj: Vec<Box<[u32]>> = vec![Box::new([]); n];
+    for (ui, &u) in nodes.iter().enumerate() {
+        if let Some(targets) = summary_elem_edges.get(&u) {
+            let mut mapped = Vec::with_capacity(targets.len());
+            for &v in targets.iter() {
+                if let Ok(vi) = nodes.binary_search(&v) {
+                    mapped.push(vi as u32);
+                }
+            }
+            adj[ui] = mapped.into_boxed_slice();
+        }
+    }
+
+    let sccs = erek_ir::tarjan_scc(n, |u| adj[u as usize].iter().copied());
+    let mut scc_of = vec![u32::MAX; n];
+    for (cid, comp) in sccs.iter().enumerate() {
+        let cid_u32 = cid as u32;
+        for &w_u32 in comp {
+            scc_of[w_u32 as usize] = cid_u32;
+        }
+    }
+
+    let num_sccs = sccs.len();
+    let mut scc_groups: Vec<Vec<u32>> = Vec::with_capacity(num_sccs);
+    for comp in &sccs {
+        let mut g = Vec::new();
+        for &u_u32 in comp {
+            if let Some(existing) = site_chan_groups.get(&nodes[u_u32 as usize]) {
+                g.extend_from_slice(existing.as_slice());
+            }
+        }
+        g.sort_unstable();
+        g.dedup();
+        scc_groups.push(g);
+    }
+
+    let mut out_sccs: Vec<u32> = Vec::new();
+    for c in (0..num_sccs).rev() {
+        if scc_groups[c].is_empty() {
+            continue;
+        }
+        out_sccs.clear();
+        for &u_u32 in &sccs[c] {
+            for &w_u32 in adj[u_u32 as usize].iter() {
+                let wc = scc_of[w_u32 as usize];
+                if wc != c as u32 {
+                    debug_assert!((wc as usize) < c);
+                    out_sccs.push(wc);
+                }
+            }
+        }
+        out_sccs.sort_unstable();
+        out_sccs.dedup();
+        let (lower, upper) = scc_groups.split_at_mut(c);
+        let src = &upper[0];
+        for &wc in &out_sccs {
+            merge_sorted_group_ids(&mut lower[wc as usize], src);
+        }
+    }
+
+    for (comp, groups) in sccs.into_iter().zip(scc_groups) {
+        if groups.is_empty() {
+            continue;
+        }
+        for &u_u32 in &comp {
+            site_chan_groups
+                .entry(nodes[u_u32 as usize])
+                .or_default()
+                .merge_sorted(&groups);
+        }
     }
 }

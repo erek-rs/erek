@@ -823,225 +823,226 @@ fn render_const_static_impl(module: &Module, id: ConstId, in_composite: bool) ->
 /// Iterative [`Lit`] renderer for `Dialect::StaticArkTS` (lossless `int`/`long`
 /// decimal integers without `n` suffixes, and `1.5` / `Double.*` for `f64`).
 pub(crate) fn render_lit_static(root: &Lit) -> String {
-    render_lit_impl(root, true, true)
+    let mut out = String::new();
+    write_lit_into(root, true, true, &mut out);
+    out
 }
 
 /// Iterative [`Lit`] renderer shared between Stage-A dumps (`js_method_ref = false`)
 /// and Stage-C JS emission (`js_method_ref = true`).
 pub(crate) fn render_lit_ex(root: &Lit, js_method_ref: bool) -> String {
-    render_lit_impl(root, js_method_ref, false)
+    let mut out = String::new();
+    write_lit_into(root, js_method_ref, false, &mut out);
+    out
 }
 
-fn render_lit_impl(root: &Lit, js_method_ref: bool, static_dialect: bool) -> String {
-    enum RenderFrame<'a> {
-        Array {
-            items: &'a [Lit],
-            idx: usize,
-            parts: Vec<String>,
-        },
-        Object {
-            entries: &'a [(Lit, Lit)],
-            idx: usize,
-            pending_key: Option<String>,
-            parts: Vec<String>,
-        },
+#[inline]
+fn push_usize_dec(buf: &mut String, mut n: usize) {
+    if n == 0 {
+        buf.push('0');
+        return;
     }
-    let scalar = |lit: &Lit| -> Option<String> {
-        Some(match lit {
-            Lit::Undefined | Lit::AccessorPlaceholder => "undefined".to_string(),
+    let mut tmp = [0u8; 20];
+    let mut pos = tmp.len();
+    while n > 0 {
+        pos -= 1;
+        tmp[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if let Ok(s) = std::str::from_utf8(&tmp[pos..]) {
+        buf.push_str(s);
+    }
+}
+
+pub(crate) fn write_object_lit_js(entries: &[(Lit, Lit)], static_dialect: bool, out: &mut String) {
+    use std::fmt::Write as _;
+    out.push('{');
+    for (i, (k, v)) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        if let Lit::String(s) = k
+            && s == "__proto__"
+        {
+            let _ = write!(out, "[{}]: ", render_string(s));
+        } else if let Lit::String(s) = k
+            && crate::legalize::is_legal_ident(s)
+        {
+            out.push_str(s);
+            out.push_str(": ");
+        } else if !matches!(k, Lit::Array(_) | Lit::Object(_)) {
+            let start = out.len();
+            write_lit_into(k, true, static_dialect, out);
+            let needs_brackets = out[start..].starts_with('-') || out[start..].ends_with('n');
+            if needs_brackets {
+                out.insert(start, '[');
+                out.push(']');
+            }
+            out.push_str(": ");
+        } else {
+            write_lit_into(k, true, static_dialect, out);
+            out.push_str(": ");
+        }
+        write_lit_into(v, true, static_dialect, out);
+    }
+    out.push('}');
+}
+
+pub(crate) fn write_array_lit_js(items: &[Lit], static_dialect: bool, out: &mut String) {
+    out.push('[');
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write_lit_into(item, true, static_dialect, out);
+    }
+    out.push(']');
+}
+
+fn write_lit_into(root: &Lit, js_method_ref: bool, static_dialect: bool, out: &mut String) {
+    use std::fmt::Write as _;
+    enum WriteTask<'a> {
+        Lit(&'a Lit),
+        Raw(&'static str),
+        ObjKey(&'a Lit),
+    }
+    let write_scalar = |lit: &Lit, buf: &mut String| -> bool {
+        match lit {
+            Lit::Undefined | Lit::AccessorPlaceholder => buf.push_str("undefined"),
             Lit::Hole => {
                 if static_dialect {
-                    "undefined".to_string()
+                    buf.push_str("undefined");
                 } else {
-                    "undefined/*hole*/".to_string()
+                    buf.push_str("undefined/*hole*/");
                 }
             }
-            Lit::Null => "null".to_string(),
-            Lit::Bool(b) => b.to_string(),
+            Lit::Null => buf.push_str("null"),
+            Lit::Bool(b) => buf.push_str(if *b { "true" } else { "false" }),
             Lit::Number(bits) => {
                 if static_dialect {
-                    render_static_float64(*bits)
+                    buf.push_str(&render_static_float64(*bits));
                 } else {
-                    render_number(*bits)
+                    buf.push_str(&render_number(*bits));
                 }
             }
             Lit::Int64(v) => {
                 if static_dialect {
                     if *v == i32::MIN as i64 {
-                        "(-2147483647 - 1)".to_string()
+                        buf.push_str("(-2147483647 - 1)");
                     } else if *v == i64::MIN {
-                        "(-9223372036854775807 - 1)".to_string()
+                        buf.push_str("(-9223372036854775807 - 1)");
                     } else {
-                        v.to_string()
+                        let _ = write!(buf, "{v}");
                     }
                 } else if v.unsigned_abs() > MAX_SAFE_INTEGER_MAGNITUDE {
-                    format!("{v}n")
+                    let _ = write!(buf, "{v}n");
                 } else {
-                    v.to_string()
+                    let _ = write!(buf, "{v}");
                 }
             }
             Lit::UInt64(v) => {
                 if static_dialect {
                     if *v <= i64::MAX as u64 {
-                        v.to_string()
+                        let _ = write!(buf, "{v}");
                     } else {
                         let sv = *v as i64;
                         if sv == i64::MIN {
-                            "(-9223372036854775807 - 1)".to_string()
+                            buf.push_str("(-9223372036854775807 - 1)");
                         } else {
-                            sv.to_string()
+                            let _ = write!(buf, "{sv}");
                         }
                     }
                 } else if *v > MAX_SAFE_INTEGER_MAGNITUDE {
-                    format!("{v}n")
+                    let _ = write!(buf, "{v}n");
                 } else {
-                    v.to_string()
+                    let _ = write!(buf, "{v}");
                 }
             }
-            Lit::String(s) => render_string(s),
-            Lit::Utf16(units) => render_utf16_string(units),
-            Lit::BigInt(s) => format!("{s}n"),
+            Lit::String(s) => buf.push_str(&render_string(s)),
+            Lit::Utf16(units) => buf.push_str(&render_utf16_string(units)),
+            Lit::BigInt(s) => {
+                buf.push_str(s);
+                buf.push('n');
+            }
             Lit::MethodRef(f) => {
                 if js_method_ref {
-                    format!("undefined /*method fn#{}*/", f.index())
+                    buf.push_str("undefined /*method fn#");
+                    push_usize_dec(buf, f.index());
+                    buf.push_str("*/");
                 } else {
-                    format!("<method fn#{}>", f.index())
+                    buf.push_str("<method fn#");
+                    push_usize_dec(buf, f.index());
+                    buf.push('>');
                 }
             }
-            Lit::Array(_) | Lit::Object(_) => return None,
-        })
+            Lit::Array(_) | Lit::Object(_) => return false,
+        }
+        true
     };
-    if let Some(s) = scalar(root) {
-        return s;
+    if write_scalar(root, out) {
+        return;
     }
-    let mut stack: Vec<RenderFrame<'_>> = Vec::new();
-    match root {
-        Lit::Array(items) => stack.push(RenderFrame::Array {
-            items,
-            idx: 0,
-            parts: Vec::with_capacity(items.len()),
-        }),
-        Lit::Object(entries) => stack.push(RenderFrame::Object {
-            entries,
-            idx: 0,
-            pending_key: None,
-            parts: Vec::with_capacity(entries.len()),
-        }),
-        _ => return String::new(),
-    }
-    let mut completed: Option<String> = None;
-
-    while let Some(top) = stack.last_mut() {
-        match top {
-            RenderFrame::Array { items, idx, parts } => {
-                if let Some(done) = completed.take() {
-                    parts.push(done);
-                }
-                if *idx < items.len() {
-                    let item = &items[*idx];
-                    *idx += 1;
-                    if let Some(s) = scalar(item) {
-                        parts.push(s);
-                    } else if let Lit::Array(sub) = item {
-                        stack.push(RenderFrame::Array {
-                            items: sub,
-                            idx: 0,
-                            parts: Vec::with_capacity(sub.len()),
-                        });
-                    } else if let Lit::Object(sub) = item {
-                        stack.push(RenderFrame::Object {
-                            entries: sub,
-                            idx: 0,
-                            pending_key: None,
-                            parts: Vec::with_capacity(sub.len()),
-                        });
+    let mut tasks: Vec<WriteTask<'_>> = vec![WriteTask::Lit(root)];
+    while let Some(task) = tasks.pop() {
+        match task {
+            WriteTask::Raw(s) => out.push_str(s),
+            WriteTask::ObjKey(k) => {
+                if js_method_ref
+                    && let Lit::String(s) = k
+                    && s == "__proto__"
+                {
+                    let _ = write!(out, "[{}]: ", render_string(s));
+                } else if let Lit::String(s) = k
+                    && crate::legalize::is_legal_ident(s)
+                {
+                    out.push_str(s);
+                    out.push_str(": ");
+                } else if !matches!(k, Lit::Array(_) | Lit::Object(_)) {
+                    let start = out.len();
+                    let _ = write_scalar(k, out);
+                    if js_method_ref
+                        && (out[start..].starts_with('-') || out[start..].ends_with('n'))
+                    {
+                        out.insert(start, '[');
+                        out.push(']');
                     }
+                    out.push_str(": ");
                 } else {
-                    let s = format!("[{}]", parts.join(", "));
-                    stack.pop();
-                    if stack.is_empty() {
-                        return s;
-                    }
-                    completed = Some(s);
+                    tasks.push(WriteTask::Raw(": "));
+                    tasks.push(WriteTask::Lit(k));
                 }
             }
-            RenderFrame::Object {
-                entries,
-                idx,
-                pending_key,
-                parts,
-            } => {
-                if let Some(done) = completed.take() {
-                    if let Some(k_str) = pending_key.take() {
-                        parts.push(format!("{k_str}: {done}"));
-                    } else {
-                        *pending_key = Some(done);
-                    }
+            WriteTask::Lit(lit) => {
+                if write_scalar(lit, out) {
+                    continue;
                 }
-                if let Some(k_str) = pending_key.take() {
-                    let (_, v) = &entries[*idx - 1];
-                    if let Some(vs) = scalar(v) {
-                        parts.push(format!("{k_str}: {vs}"));
-                    } else if let Lit::Array(sub) = v {
-                        *pending_key = Some(k_str);
-                        stack.push(RenderFrame::Array {
-                            items: sub,
-                            idx: 0,
-                            parts: Vec::with_capacity(sub.len()),
-                        });
-                    } else if let Lit::Object(sub) = v {
-                        *pending_key = Some(k_str);
-                        stack.push(RenderFrame::Object {
-                            entries: sub,
-                            idx: 0,
-                            pending_key: None,
-                            parts: Vec::with_capacity(sub.len()),
-                        });
-                    }
-                } else if *idx < entries.len() {
-                    let (k, _) = &entries[*idx];
-                    *idx += 1;
-                    if js_method_ref
-                        && let Lit::String(s) = k
-                        && s == "__proto__"
-                    {
-                        *pending_key = Some(format!("[{}]", render_string(s)));
-                    } else if let Lit::String(s) = k
-                        && crate::legalize::is_legal_ident(s)
-                    {
-                        *pending_key = Some(s.clone());
-                    } else if let Some(ks) = scalar(k) {
-                        if js_method_ref && (ks.starts_with('-') || ks.ends_with('n')) {
-                            *pending_key = Some(format!("[{ks}]"));
-                        } else {
-                            *pending_key = Some(ks);
+                match lit {
+                    Lit::Array(items) => {
+                        out.push('[');
+                        tasks.push(WriteTask::Raw("]"));
+                        for (i, item) in items.iter().enumerate().rev() {
+                            tasks.push(WriteTask::Lit(item));
+                            if i > 0 {
+                                tasks.push(WriteTask::Raw(", "));
+                            }
                         }
-                    } else if let Lit::Array(sub) = k {
-                        stack.push(RenderFrame::Array {
-                            items: sub,
-                            idx: 0,
-                            parts: Vec::with_capacity(sub.len()),
-                        });
-                    } else if let Lit::Object(sub) = k {
-                        stack.push(RenderFrame::Object {
-                            entries: sub,
-                            idx: 0,
-                            pending_key: None,
-                            parts: Vec::with_capacity(sub.len()),
-                        });
                     }
-                } else {
-                    let s = format!("{{{}}}", parts.join(", "));
-                    stack.pop();
-                    if stack.is_empty() {
-                        return s;
+                    Lit::Object(entries) => {
+                        out.push('{');
+                        tasks.push(WriteTask::Raw("}"));
+                        for (i, (k, v)) in entries.iter().enumerate().rev() {
+                            tasks.push(WriteTask::Lit(v));
+                            tasks.push(WriteTask::ObjKey(k));
+                            if i > 0 {
+                                tasks.push(WriteTask::Raw(", "));
+                            }
+                        }
                     }
-                    completed = Some(s);
+                    _ => {}
                 }
             }
         }
     }
-    String::new()
 }
 
 /// Map the vendor RegExp flag bits (arkcompiler

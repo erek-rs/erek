@@ -243,7 +243,16 @@ impl SnapshotModule {
     ) -> Result<Arc<Self>> {
         let ir = Arc::new(ir);
         let emit_opts = base_emit_options_for_kind(kind, forensic);
-        let base_prepared = Arc::new(PreparedDecompile::from_arc(Arc::clone(&ir), &emit_opts));
+        let raw_prepared = PreparedDecompile::from_arc(Arc::clone(&ir), &emit_opts);
+        let base_prepared = Arc::new(if kind.is_hbc() {
+            raw_prepared
+        } else {
+            raw_prepared.with_extension_scan(
+                &ir,
+                erek_model_ohos::decompile::arkui_extension(),
+                None,
+            )
+        });
 
         let callgraph = if kind.is_hbc() {
             let model = erek_model_rn::RnAnalysisModel::new();
@@ -673,7 +682,15 @@ impl DisplayOverlaySet {
             let ov_arc = Arc::new(raw_overlay);
             let mut emit_opts = base_emit_options_for_kind(m.kind, m.forensic);
             emit_opts.symbol_overlay = Some(Arc::clone(&ov_arc));
-            let replanned = Arc::new(m.base_prepared.replan_split(&m.ir, &emit_opts));
+            let replanned = Arc::new(
+                m.base_prepared
+                    .replan_split(&m.ir, &emit_opts)
+                    .with_extension_scan(
+                        &m.ir,
+                        erek_model_ohos::decompile::arkui_extension(),
+                        Some(&ov_arc),
+                    ),
+            );
             let plan_bytes = replanned.split_plan_approx_heap_bytes();
 
             let fn_vec = nc_ref.symbolicate_module_functions(&m.ir);

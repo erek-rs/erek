@@ -3,8 +3,9 @@
 //! and prototype accessor (`DefineGetterSetterByValue` & `DefineClass` getter/setter)
 //! integration for Rung-2 PTA (`#97`, `#98`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use erek_ir::collections::DetHashSet;
 use erek_ir::query::peel_closure_func;
 use erek_ir::{CallKind, FuncId, InstId, Op, Sym, ValueDef, ValueId};
 
@@ -13,7 +14,6 @@ use crate::callgraph::reactive::{
 };
 use crate::callgraph::{DYNAMIC_CONTEXT_CHANNEL_SYM, ReactiveAccessorBridge, ReactiveWrapperKind};
 use crate::dataflow::callable::const_string_sym;
-use crate::dataflow::const_strings::AccessorPair;
 use crate::dataflow::heap::peel_movs;
 use crate::frame::frame_slots_of;
 
@@ -94,7 +94,112 @@ fn is_object_proto_builtin_sym(module: &erek_ir::Module, sym: Sym) -> bool {
         .is_some_and(crate::builtins::is_object_proto_builtin_prop)
 }
 
-type ResolvedClassInstProp = Result<ReactiveAccessorBridge, AccessorPair>;
+#[derive(Default)]
+pub(super) struct ClassInstPropLookup {
+    pub(super) bridge: Option<ReactiveAccessorBridge>,
+    pub(super) getters: Vec<FuncId>,
+    pub(super) setters: Vec<FuncId>,
+    pub(super) may_shadowed: bool,
+    pub(super) all_paths_governed: bool,
+}
+
+#[derive(Default)]
+struct ResolvedCopyProp {
+    direct_getters: Vec<FuncId>,
+    bridges: Vec<Sym>,
+    getters: BTreeSet<FuncId>,
+    may_shadowed: bool,
+}
+
+#[inline]
+fn extend_unique_funcs(
+    out: &mut Vec<FuncId>,
+    seen: &mut Option<DetHashSet<FuncId>>,
+    incoming: &[FuncId],
+) {
+    if incoming.is_empty() {
+        return;
+    }
+    if out.is_empty() {
+        out.extend_from_slice(incoming);
+        return;
+    }
+    if seen.is_none() && out.len().saturating_add(incoming.len()) > 16 {
+        let mut set = DetHashSet::default();
+        set.reserve(out.len().saturating_add(incoming.len()));
+        for &prev in out.iter() {
+            set.insert(prev);
+        }
+        *seen = Some(set);
+    }
+    if let Some(set) = seen {
+        for &f in incoming {
+            if set.insert(f) {
+                out.push(f);
+            }
+        }
+    } else {
+        for &f in incoming {
+            if !out.contains(&f) {
+                out.push(f);
+            }
+        }
+    }
+}
+
+/// Cycle-safe superclass chain walk guard over `Pta::class_super_sites`.
+///
+/// Tracks the first `16` visited `DefineClass` sites inline on the stack (`0`
+/// heap allocations) and promotes to [`erek_ir::collections::DetHashSet`] on
+/// the `17`th hop, bounded by `class_super_sites.len() + 1`.
+pub(super) struct SuperChainGuard {
+    inline: [InstId; 16],
+    len: usize,
+    spilled: Option<erek_ir::collections::DetHashSet<InstId>>,
+    max_steps: usize,
+    steps: usize,
+}
+
+impl SuperChainGuard {
+    #[inline]
+    pub(super) fn for_map(map: &erek_ir::collections::DetHashMap<InstId, InstId>) -> Self {
+        Self {
+            inline: [InstId::new(0); 16],
+            len: 0,
+            spilled: None,
+            max_steps: map.len().saturating_add(1),
+            steps: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn visit(&mut self, cls_site: InstId) -> bool {
+        if self.steps >= self.max_steps {
+            return false;
+        }
+        self.steps += 1;
+        if let Some(set) = &mut self.spilled {
+            return set.insert(cls_site);
+        }
+        if self.inline[..self.len].contains(&cls_site) {
+            return false;
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = cls_site;
+            self.len += 1;
+            true
+        } else {
+            let mut set = erek_ir::collections::DetHashSet::default();
+            set.reserve(self.inline.len() + 4);
+            for &prev in &self.inline {
+                set.insert(prev);
+            }
+            let fresh = set.insert(cls_site);
+            self.spilled = Some(set);
+            fresh
+        }
+    }
+}
 
 impl<'m> Pta<'m> {
     /// Seed `DefineClass` and static/prototype `DefineGetterSetterByValue`
@@ -110,6 +215,16 @@ impl<'m> Pta<'m> {
         for acc in accs {
             if acc.is_static {
                 to_attach.push((cls_loc, acc.prop, acc.getter, acc.setter));
+            } else if let Some(&b) = self
+                .reactive
+                .bridges_by_class_prop
+                .get(&(cls_site, acc.prop))
+            {
+                let alt_g = acc.getter.filter(|&g| g != b.getter);
+                let alt_s = acc.setter.filter(|&s| b.setter != Some(s));
+                if alt_g.is_some() || alt_s.is_some() {
+                    to_attach.push((proto_loc, acc.prop, alt_g, alt_s));
+                }
             } else if self
                 .reactive
                 .non_bridge_accessor_on(cls_site, false, acc.prop)
@@ -142,7 +257,7 @@ impl<'m> Pta<'m> {
         self.note_loc_accessor_funcs(loc, getter, setter);
         let is_new_key = !self.loc_accessors.contains_key(&(loc, prop));
         if is_new_key {
-            self.loc_accessor_props.entry(loc).or_default().push(prop);
+            self.locs.push_accessor_prop(loc, prop);
         }
         let entry = self
             .loc_accessors
@@ -166,7 +281,7 @@ impl<'m> Pta<'m> {
             self.drain_filter_this_named_waiters(loc, prop);
         }
         if changed_get {
-            if !self.mega_loc_membership.is_empty() {
+            if self.locs.has_any_mega_membership() {
                 self.rearm_mega_storage_accessor_deferred(loc, prop);
             }
             if let Some(loads) = self.named_loads_by_loc.get(&(loc, prop)) {
@@ -178,7 +293,7 @@ impl<'m> Pta<'m> {
                     self.enqueue_fire(id, o);
                 }
             }
-            if let Some(dyn_loads) = self.dyn_loads_by_obj.get(&loc) {
+            if let Some(dyn_loads) = self.locs.dyn_loads(loc) {
                 let rearm: Vec<(u32, Obj)> = dyn_loads.iter().copied().collect();
                 for &(id, o) in &rearm {
                     self.graph.clear_fired(id, o);
@@ -205,12 +320,8 @@ impl<'m> Pta<'m> {
     /// site(s) of constructor `ctor`.
     pub(super) fn register_constructed_instance_classes(&mut self, inst_loc: ObjLoc, ctor: FuncId) {
         if let Some(sites) = self.ctor_class_sites.get(&ctor).cloned() {
-            let mut changed = false;
-            let set = self.inst_classes.entry(inst_loc).or_default();
-            for s in sites {
-                changed |= set.insert(s);
-            }
-            if changed && !self.mega_loc_membership.is_empty() {
+            let changed = self.locs.insert_inst_classes(inst_loc, &sites);
+            if changed && self.locs.has_any_mega_membership() {
                 self.rearm_mega_storage_inst_classes_deferred(inst_loc);
             }
         }
@@ -366,32 +477,79 @@ impl<'m> Pta<'m> {
         }
     }
 
-    /// Resolve the nearest prototype property declaration (`Bridge`, non-bridge
-    /// `Accessor`, or shadowing non-bridge own member) on `start_site` for `prop`.
+    /// Resolve prototype property declarations (`Bridge`, non-bridge `Accessor`s,
+    /// and definite shadowing non-bridge own members) along `start_site`'s
+    /// superclass chain for `prop`, stopping only at a reactive bridge or a
+    /// definite own non-bridge member while unioning any conditional subclass
+    /// getters/setters encountered below it.
     pub(super) fn resolve_class_inst_prop(
         &self,
         start_site: InstId,
         prop: Sym,
-    ) -> Option<ResolvedClassInstProp> {
+    ) -> ClassInstPropLookup {
+        let mut out = ClassInstPropLookup::default();
+        let mut seen_getters: Option<DetHashSet<FuncId>> = None;
+        let mut seen_setters: Option<DetHashSet<FuncId>> = None;
         let mut cur = start_site;
-        let mut steps = 0usize;
-        while steps < 32 {
-            steps += 1;
-            if let Some(b) = self
+        let mut guard = SuperChainGuard::for_map(&self.class_super_sites);
+        while guard.visit(cur) {
+            if self.reactive.may_override_inst_member(cur, prop) {
+                out.may_shadowed = true;
+            }
+            let cur_bridge = self
                 .reactive
-                .bridges_of_class(cur)
-                .iter()
-                .find(|b| b.prop == prop)
-            {
-                return Some(Ok(*b));
+                .bridges_by_class_prop
+                .get(&(cur, prop))
+                .copied();
+            let (gs, ss) = self
+                .reactive
+                .non_bridge_multi_accessors_on(cur, false, prop);
+            let cur_has_accessor = !gs.is_empty() || !ss.is_empty();
+            extend_unique_funcs(&mut out.getters, &mut seen_getters, gs);
+            extend_unique_funcs(&mut out.setters, &mut seen_setters, ss);
+            if let Some(b) = cur_bridge {
+                if cur_has_accessor {
+                    out.may_shadowed = true;
+                }
+                out.bridge = Some(b);
+                out.all_paths_governed = !out.may_shadowed;
+                return out;
             }
-            if let Some(pair) = self.reactive.non_bridge_accessor_on(cur, false, prop) {
-                return Some(Err(pair));
-            }
-            if self.reactive.has_own_non_bridge_inst_member(cur, prop)
-                || self.reactive.has_opaque_inst_member(cur)
+            if self
+                .reactive
+                .has_definite_own_non_bridge_inst_member(cur, prop)
             {
-                return None;
+                out.all_paths_governed = cur_has_accessor && !out.may_shadowed;
+                return out;
+            }
+            if cur_has_accessor {
+                out.may_shadowed = true;
+            }
+            match self.class_super_sites.get(&cur).copied() {
+                Some(sup) => cur = sup,
+                None => break,
+            }
+        }
+        out
+    }
+
+    pub(super) fn static_accessors_for_class_loc(
+        &self,
+        loc: ObjLoc,
+        prop: Sym,
+    ) -> Option<(&[FuncId], &[FuncId])> {
+        let ObjLoc::Site(cls_site, _) = loc else {
+            return None;
+        };
+        if !self.class_sites.contains(&cls_site) {
+            return None;
+        }
+        let mut cur = cls_site;
+        let mut guard = SuperChainGuard::for_map(&self.class_super_sites);
+        while guard.visit(cur) {
+            let (gs, ss) = self.reactive.non_bridge_multi_accessors_on(cur, true, prop);
+            if !gs.is_empty() || !ss.is_empty() {
+                return Some((gs, ss));
             }
             match self.class_super_sites.get(&cur).copied() {
                 Some(sup) => cur = sup,
@@ -401,30 +559,18 @@ impl<'m> Pta<'m> {
         None
     }
 
-    pub(super) fn static_accessor_for_class_loc(
-        &self,
-        loc: ObjLoc,
-        prop: Sym,
-    ) -> Option<AccessorPair> {
-        let ObjLoc::Site(cls_site, _) = loc else {
-            return None;
-        };
-        if !self.class_sites.contains(&cls_site) {
-            return None;
-        }
-        let mut cur = cls_site;
-        let mut steps = 0usize;
-        while steps < 32 {
-            steps += 1;
-            if let Some(pair) = self.reactive.non_bridge_accessor_on(cur, true, prop) {
-                return Some(pair);
-            }
-            match self.class_super_sites.get(&cur).copied() {
-                Some(sup) => cur = sup,
-                None => break,
-            }
-        }
-        None
+    #[inline]
+    pub(super) fn own_non_bridge_inst_props_of_class(&self, cls_site: InstId) -> &[Sym] {
+        self.own_non_bridge_inst_props_by_class
+            .get(&cls_site)
+            .map_or(&[], Box::as_ref)
+    }
+
+    #[inline]
+    pub(super) fn may_own_non_bridge_inst_props_of_class(&self, cls_site: InstId) -> &[Sym] {
+        self.may_own_non_bridge_inst_props_by_class
+            .get(&cls_site)
+            .map_or(&[], Box::as_ref)
     }
 
     /// Invoke any own or prototype/bridge getters on `src_loc` when copying
@@ -438,25 +584,126 @@ impl<'m> Pta<'m> {
         excl_idx: u32,
         invoke_accessors: bool,
     ) {
-        let mut props_to_read: BTreeSet<Sym> = BTreeSet::new();
-        for &(loc, prop) in self.loc_accessors.keys() {
-            if loc == src_loc {
-                props_to_read.insert(prop);
+        let excluded = self.copy_excluded.get(excl_idx as usize);
+        let is_excluded = |prop: Sym| excluded.is_some_and(|ex| ex.contains(&prop));
+
+        let mut resolved_by_prop: BTreeMap<Sym, ResolvedCopyProp> = BTreeMap::new();
+        let mut handled_direct_props: DetHashSet<Sym> = DetHashSet::default();
+
+        for &prop in self.locs.accessor_props(src_loc) {
+            if is_excluded(prop) {
+                continue;
+            }
+            if let Some(&(Some(gfid), _)) = self.loc_accessors.get(&(src_loc, prop)) {
+                handled_direct_props.insert(prop);
+                let mut direct_getters = vec![gfid];
+                let mut seen_direct: Option<DetHashSet<FuncId>> = None;
+                if self.accessor_props.contains(&prop)
+                    && let Some((gs, _)) = self.static_accessors_for_class_loc(src_loc, prop)
+                {
+                    extend_unique_funcs(&mut direct_getters, &mut seen_direct, gs);
+                } else if let ObjLoc::ClassProto(cls_site, _) = src_loc {
+                    let (gs, _) = self
+                        .reactive
+                        .non_bridge_multi_accessors_on(cls_site, false, prop);
+                    extend_unique_funcs(&mut direct_getters, &mut seen_direct, gs);
+                }
+                resolved_by_prop.insert(
+                    prop,
+                    ResolvedCopyProp {
+                        direct_getters,
+                        ..ResolvedCopyProp::default()
+                    },
+                );
             }
         }
-        if invoke_accessors && let Some(sites) = self.inst_classes.get(&src_loc).cloned() {
-            for cls_site in sites {
+
+        if invoke_accessors && !self.locs.inst_classes(src_loc).is_empty() {
+            let mut seen_on_cls: DetHashSet<Sym> = DetHashSet::default();
+            let mut seen_may_syms: DetHashSet<Sym> = DetHashSet::default();
+            let has_escaped_proto_opaque = self.reactive.has_escaped_unknown_proto_opaque();
+            for &cls_site in self.locs.inst_classes(src_loc) {
+                seen_on_cls.clear();
+                seen_may_syms.clear();
+                let mut saw_escaped_cls = false;
+                let mut saw_opaque_cls = self.reactive.global_opaque_inst_members;
                 let mut cur = cls_site;
-                let mut steps = 0usize;
-                while steps < 32 {
-                    steps += 1;
+                let mut guard = SuperChainGuard::for_map(&self.class_super_sites);
+                while guard.visit(cur) {
+                    if self.reactive.is_escaped_cls_site(cur) {
+                        saw_escaped_cls = true;
+                    }
+                    if self.reactive.opaque_inst_member_classes.contains(&cur) {
+                        saw_opaque_cls = true;
+                    }
+                    for &msym in self.may_own_non_bridge_inst_props_of_class(cur) {
+                        seen_may_syms.insert(msym);
+                    }
+                    let is_may_shadowed = |rm: &crate::callgraph::ReactiveModelIndex,
+                                           may_syms: &DetHashSet<Sym>,
+                                           p: Sym| {
+                        saw_opaque_cls
+                            || rm.global_own_non_bridge_inst_member_syms.contains(&p)
+                            || may_syms.contains(&p)
+                            || (saw_escaped_cls
+                                && (has_escaped_proto_opaque || rm.is_escaped_unknown_proto_sym(p)))
+                    };
                     for b in self.reactive.bridges_of_class(cur) {
-                        props_to_read.insert(b.prop);
+                        if !is_excluded(b.prop)
+                            && !handled_direct_props.contains(&b.prop)
+                            && !seen_on_cls.contains(&b.prop)
+                        {
+                            let entry = resolved_by_prop.entry(b.prop).or_default();
+                            if !entry.bridges.contains(&b.backing_prop) {
+                                entry.bridges.push(b.backing_prop);
+                            }
+                            if is_may_shadowed(&self.reactive, &seen_may_syms, b.prop) {
+                                entry.may_shadowed = true;
+                            }
+                        }
                     }
                     for acc in self.reactive.accessors_of_class(cur) {
-                        if !acc.is_static {
-                            props_to_read.insert(acc.prop);
+                        if !acc.is_static
+                            && !is_excluded(acc.prop)
+                            && !handled_direct_props.contains(&acc.prop)
+                            && !seen_on_cls.contains(&acc.prop)
+                        {
+                            let cur_bridge =
+                                self.reactive.bridges_by_class_prop.get(&(cur, acc.prop));
+                            let alt_g = acc
+                                .getter
+                                .filter(|&g| cur_bridge.is_none_or(|b| b.getter != g));
+                            let alt_s = acc
+                                .setter
+                                .filter(|&s| cur_bridge.is_none_or(|b| b.setter != Some(s)));
+                            if let Some(gf) = alt_g {
+                                let entry = resolved_by_prop.entry(acc.prop).or_default();
+                                entry.getters.insert(gf);
+                                if cur_bridge.is_some()
+                                    || is_may_shadowed(&self.reactive, &seen_may_syms, acc.prop)
+                                {
+                                    entry.may_shadowed = true;
+                                }
+                            } else if alt_s.is_some() {
+                                if cur_bridge.is_some() {
+                                    if let Some(entry) = resolved_by_prop.get_mut(&acc.prop) {
+                                        entry.may_shadowed = true;
+                                    }
+                                    seen_may_syms.insert(acc.prop);
+                                } else if !self
+                                    .reactive
+                                    .has_definite_own_non_bridge_inst_member(cur, acc.prop)
+                                {
+                                    seen_may_syms.insert(acc.prop);
+                                }
+                            }
                         }
+                    }
+                    for b in self.reactive.bridges_of_class(cur) {
+                        seen_on_cls.insert(b.prop);
+                    }
+                    for &own_sym in self.own_non_bridge_inst_props_of_class(cur) {
+                        seen_on_cls.insert(own_sym);
                     }
                     match self.class_super_sites.get(&cur).copied() {
                         Some(sup) => cur = sup,
@@ -465,7 +712,8 @@ impl<'m> Pta<'m> {
                 }
             }
         }
-        if props_to_read.is_empty() {
+
+        if resolved_by_prop.is_empty() {
             return;
         }
         let src_obj = match src_loc {
@@ -477,60 +725,34 @@ impl<'m> Pta<'m> {
             },
             other => Obj::Proto(other),
         };
-        for prop in props_to_read {
-            if self
-                .copy_excluded
-                .get(excl_idx as usize)
-                .is_some_and(|ex| ex.contains(&prop))
-            {
-                continue;
-            }
+        for (prop, resolved) in resolved_by_prop {
             let dst_field = Ptr::Field(dst_loc, Slot::Named(prop));
-            let mut read_any = false;
-            if let Some(&(Some(gfid), _)) = self.loc_accessors.get(&(src_loc, prop)) {
-                self.wire_implicit_getter_deferred(copy_id, gfid, src_obj, dst_field);
-                read_any = true;
-            } else if invoke_accessors && let Some(sites) = self.inst_classes.get(&src_loc).cloned()
-            {
-                let mut bridges = Vec::new();
-                let mut getters = BTreeSet::new();
-                for cls_site in sites {
-                    match self.resolve_class_inst_prop(cls_site, prop) {
-                        Some(Ok(b)) => {
-                            if !bridges.contains(&b.backing_prop) {
-                                bridges.push(b.backing_prop);
-                            }
-                        }
-                        Some(Err(AccessorPair {
-                            getter: Some(gf), ..
-                        })) => {
-                            getters.insert(gf);
-                        }
-                        _ => {}
-                    }
+            if !resolved.direct_getters.is_empty() {
+                for gfid in resolved.direct_getters {
+                    self.wire_implicit_getter_deferred(copy_id, gfid, src_obj, dst_field);
                 }
-                for bp in bridges {
+            } else {
+                for bp in resolved.bridges {
                     self.register_deferred(
                         Ptr::Field(src_loc, Slot::Named(bp)),
                         Handler::ReactiveUnwrapVal { dst: dst_field },
                     );
-                    read_any = true;
                 }
-                for gfid in getters {
+                for gfid in resolved.getters {
                     self.wire_implicit_getter_deferred(copy_id, gfid, src_obj, dst_field);
-                    read_any = true;
                 }
             }
-            if read_any {
-                if invoke_accessors
-                    && self.fire_store_named_accessor(copy_id, dst_obj, dst_loc, prop, dst_field)
-                {
-                    continue;
-                }
-                let rearm = self.note_bucket_rearms(dst_loc, Slot::Named(prop));
-                for (rid, ro) in rearm.into_iter().rev() {
-                    self.fire_stack.push(FireStep::Fire(rid, ro));
-                }
+            if resolved.may_shadowed {
+                self.add_fact(dst_field, Obj::Unknown);
+            }
+            if invoke_accessors
+                && self.fire_store_named_accessor(copy_id, dst_obj, dst_loc, prop, dst_field)
+            {
+                continue;
+            }
+            let rearm = self.note_bucket_rearms(dst_loc, Slot::Named(prop));
+            for (rid, ro) in rearm.into_iter().rev() {
+                self.fire_stack.push(FireStep::Fire(rid, ro));
             }
         }
     }
@@ -553,24 +775,40 @@ impl<'m> Pta<'m> {
         }
         if let Some(&(Some(gfid), _)) = self.loc_accessors.get(&(loc, prop)) {
             self.wire_implicit_getter_deferred(load_id, gfid, o, result);
+            if self.accessor_props.contains(&prop)
+                && let Some((gs, _)) = self.static_accessors_for_class_loc(loc, prop)
+            {
+                let extra_gs: Vec<FuncId> = gs.iter().copied().filter(|&g| g != gfid).collect();
+                for extra_g in extra_gs {
+                    self.wire_implicit_getter_deferred(load_id, extra_g, o, result);
+                }
+            } else if let ObjLoc::ClassProto(cls_site, _) = loc {
+                let (gs, _) = self
+                    .reactive
+                    .non_bridge_multi_accessors_on(cls_site, false, prop);
+                let extra_gs: Vec<FuncId> = gs.iter().copied().filter(|&g| g != gfid).collect();
+                for extra_g in extra_gs {
+                    self.wire_implicit_getter_deferred(load_id, extra_g, o, result);
+                }
+            }
             return;
         }
-        if let Some(sites) = self.inst_classes.get(&loc).cloned() {
+        if !self.locs.inst_classes(loc).is_empty() {
             let mut backing_props = Vec::new();
             let mut getters = BTreeSet::new();
-            for cls_site in sites {
-                match self.resolve_class_inst_prop(cls_site, prop) {
-                    Some(Ok(bridge)) => {
-                        if !backing_props.contains(&bridge.backing_prop) {
-                            backing_props.push(bridge.backing_prop);
-                        }
-                    }
-                    Some(Err(AccessorPair {
-                        getter: Some(gfid), ..
-                    })) => {
-                        getters.insert(gfid);
-                    }
-                    _ => {}
+            let mut any_may_shadowed = false;
+            for &cls_site in self.locs.inst_classes(loc) {
+                let lookup = self.resolve_class_inst_prop(cls_site, prop);
+                if lookup.bridge.is_some() || !lookup.getters.is_empty() {
+                    any_may_shadowed |= lookup.may_shadowed;
+                }
+                if let Some(bridge) = lookup.bridge
+                    && !backing_props.contains(&bridge.backing_prop)
+                {
+                    backing_props.push(bridge.backing_prop);
+                }
+                for gfid in lookup.getters {
+                    getters.insert(gfid);
                 }
             }
             for bp in backing_props {
@@ -582,14 +820,18 @@ impl<'m> Pta<'m> {
             for gfid in getters {
                 self.wire_implicit_getter_deferred(load_id, gfid, o, result);
             }
+            if any_may_shadowed {
+                self.add_fact(result, Obj::Unknown);
+            }
             return;
         }
         if self.accessor_props.contains(&prop)
-            && let Some(AccessorPair {
-                getter: Some(gfid), ..
-            }) = self.static_accessor_for_class_loc(loc, prop)
+            && let Some((gs, _)) = self.static_accessors_for_class_loc(loc, prop)
         {
-            self.wire_implicit_getter_deferred(load_id, gfid, o, result);
+            let gs_owned: Vec<FuncId> = gs.to_vec();
+            for gfid in gs_owned {
+                self.wire_implicit_getter_deferred(load_id, gfid, o, result);
+            }
         }
     }
 
@@ -614,35 +856,45 @@ impl<'m> Pta<'m> {
             if let Some(sfid) = setter {
                 self.wire_implicit_setter_deferred(store_id, sfid, o, value);
             }
+            if self.accessor_props.contains(&prop)
+                && let Some((_, ss)) = self.static_accessors_for_class_loc(loc, prop)
+            {
+                let extra_ss: Vec<FuncId> =
+                    ss.iter().copied().filter(|&s| Some(s) != setter).collect();
+                for extra_s in extra_ss {
+                    self.wire_implicit_setter_deferred(store_id, extra_s, o, value);
+                }
+            } else if let ObjLoc::ClassProto(cls_site, _) = loc {
+                let (_, ss) = self
+                    .reactive
+                    .non_bridge_multi_accessors_on(cls_site, false, prop);
+                let extra_ss: Vec<FuncId> =
+                    ss.iter().copied().filter(|&s| Some(s) != setter).collect();
+                for extra_s in extra_ss {
+                    self.wire_implicit_setter_deferred(store_id, extra_s, o, value);
+                }
+            }
             if getter.is_some() || setter.is_some() {
                 return true;
             }
         }
-        if let Some(sites) = self.inst_classes.get(&loc).cloned()
-            && !sites.is_empty()
-        {
+        if !self.locs.inst_classes(loc).is_empty() {
             let mut all_governed = true;
             let mut backing_props = Vec::new();
             let mut setters = BTreeSet::new();
-            for cls_site in sites {
-                match self.resolve_class_inst_prop(cls_site, prop) {
-                    Some(Ok(bridge)) => {
-                        if bridge.setter.is_some() && !backing_props.contains(&bridge.backing_prop)
-                        {
-                            backing_props.push(bridge.backing_prop);
-                        }
-                    }
-                    Some(Err(AccessorPair { getter, setter })) => {
-                        if let Some(sfid) = setter {
-                            setters.insert(sfid);
-                        }
-                        if getter.is_none() && setter.is_none() {
-                            all_governed = false;
-                        }
-                    }
-                    None => {
-                        all_governed = false;
-                    }
+            for &cls_site in self.locs.inst_classes(loc) {
+                let lookup = self.resolve_class_inst_prop(cls_site, prop);
+                if !lookup.all_paths_governed {
+                    all_governed = false;
+                }
+                if let Some(bridge) = lookup.bridge
+                    && bridge.setter.is_some()
+                    && !backing_props.contains(&bridge.backing_prop)
+                {
+                    backing_props.push(bridge.backing_prop);
+                }
+                for sfid in lookup.setters {
+                    setters.insert(sfid);
                 }
             }
             for bp in backing_props {
@@ -657,13 +909,14 @@ impl<'m> Pta<'m> {
             return all_governed;
         }
         if self.accessor_props.contains(&prop)
-            && let Some(AccessorPair { getter, setter }) =
-                self.static_accessor_for_class_loc(loc, prop)
+            && let Some((gs, ss)) = self.static_accessors_for_class_loc(loc, prop)
         {
-            if let Some(sfid) = setter {
+            let has_any = !gs.is_empty() || !ss.is_empty();
+            let ss_owned: Vec<FuncId> = ss.to_vec();
+            for sfid in ss_owned {
                 self.wire_implicit_setter_deferred(store_id, sfid, o, value);
             }
-            if getter.is_some() || setter.is_some() {
+            if has_any {
                 return true;
             }
         }
@@ -1004,6 +1257,9 @@ impl<'m> Pta<'m> {
         } else {
             PackedCtx::some(call_site).unwrap_or(PackedCtx::COLLAPSED)
         };
+        if record_target {
+            self.reactive_wired.insert((call_site, caller_ctx, callee));
+        }
         let callee_params = fd.params.clone();
         let callee_variadics = self
             .variadic_sinks
@@ -1127,20 +1383,20 @@ impl<'m> Pta<'m> {
     }
 
     fn loc_inherits_external_get_data(&self, loc: ObjLoc, get_data_syms: &[Sym]) -> bool {
-        let Some(cls_sites) = self.inst_classes.get(&loc) else {
+        let cls_sites = self.locs.inst_classes(loc);
+        if cls_sites.is_empty() {
             return false;
-        };
+        }
         for &start_cls in cls_sites {
             let mut cur = start_cls;
-            let mut steps = 0usize;
+            let mut guard = SuperChainGuard::for_map(&self.class_super_sites);
             let mut has_own_get_data = false;
             let mut reaches_ext_super = false;
-            while steps < 32 {
-                steps += 1;
-                if get_data_syms
-                    .iter()
-                    .any(|&gs| self.reactive.has_own_non_bridge_inst_member(cur, gs))
-                {
+            while guard.visit(cur) {
+                if get_data_syms.iter().any(|&gs| {
+                    self.reactive
+                        .has_definite_own_non_bridge_inst_member(cur, gs)
+                }) {
                     has_own_get_data = true;
                     break;
                 }
@@ -1484,7 +1740,7 @@ impl<'m> Pta<'m> {
             Handler::ReactiveInitWrapper { cell_loc, two_way } => {
                 let dst_slot = Ptr::Field(cell_loc, Slot::ReactiveCellVal);
                 if let Some(src_loc) = o.loc()
-                    && self.wrapper_locs.contains(&src_loc)
+                    && self.locs.is_wrapper(src_loc)
                 {
                     let src_slot = Ptr::Field(src_loc, Slot::ReactiveCellVal);
                     self.fire_stack.push(FireStep::AddEdge(src_slot, dst_slot));
@@ -1545,7 +1801,7 @@ impl<'m> Pta<'m> {
                     Ptr::Field(ObjLoc::ContextChannel(alias, false), Slot::ReactiveCellVal);
                 let target_slot = if is_recorded { rec_slot } else { base_slot };
                 if let Some(w_loc) = o.loc()
-                    && self.wrapper_locs.contains(&w_loc)
+                    && self.locs.is_wrapper(w_loc)
                 {
                     let w_slot = Ptr::Field(w_loc, Slot::ReactiveCellVal);
                     self.fire_stack.push(FireStep::AddEdge(w_slot, target_slot));
@@ -1567,7 +1823,7 @@ impl<'m> Pta<'m> {
                         self.fire_mega_storage_wrapper_read_deferred(w_loc, dst);
                         return;
                     }
-                    if self.wrapper_locs.contains(&w_loc) {
+                    if self.locs.is_wrapper(w_loc) {
                         self.fire_stack.push(FireStep::AddEdge(
                             Ptr::Field(w_loc, Slot::ReactiveCellVal),
                             dst,
@@ -1584,7 +1840,7 @@ impl<'m> Pta<'m> {
                         self.register_deferred(value, Handler::TaintEscape);
                         return;
                     }
-                    if self.wrapper_locs.contains(&w_loc) {
+                    if self.locs.is_wrapper(w_loc) {
                         self.register_deferred(
                             value,
                             Handler::ReactiveInitWrapper {
@@ -1601,7 +1857,7 @@ impl<'m> Pta<'m> {
                         self.fire_mega_storage_wrapper_read_deferred(w_loc, result);
                         return;
                     }
-                    if self.wrapper_locs.contains(&w_loc) {
+                    if self.locs.is_wrapper(w_loc) {
                         self.fire_stack.push(FireStep::AddEdge(
                             Ptr::Field(w_loc, Slot::ReactiveCellVal),
                             result,
@@ -1616,7 +1872,7 @@ impl<'m> Pta<'m> {
                         self.register_deferred(value, Handler::TaintEscape);
                         return;
                     }
-                    if self.wrapper_locs.contains(&w_loc) {
+                    if self.locs.is_wrapper(w_loc) {
                         self.register_deferred(
                             value,
                             Handler::ReactiveInitWrapper {
@@ -1772,7 +2028,7 @@ impl<'m> Pta<'m> {
 
         if let Some(wc) = self.reactive.wrapper_call(iid) {
             let w_loc = ObjLoc::Site(iid, ctx);
-            self.wrapper_locs.insert(w_loc);
+            self.locs.mark_wrapper(w_loc);
             if let Some(r) = result {
                 self.add_fact(
                     local(r),
@@ -1908,7 +2164,7 @@ impl<'m> Pta<'m> {
 
         if matches!(kind, CallKind::Direct | CallKind::Dynamic) {
             if self.reactive.is_view_this_bookkeeping_call(iid) {
-                return true;
+                return !self.reactive.is_uncertain_view_sdk_call(iid);
             }
 
             if let Some(dc) = self.reactive.declare_watch_call(iid) {
@@ -1932,7 +2188,7 @@ impl<'m> Pta<'m> {
                     self.materialize_const_callable(dc.cb, iid, ctx);
                     self.register(local(dc.cb), dw_h);
                 }
-                return true;
+                return !self.reactive.is_uncertain_view_sdk_call(iid);
             }
 
             if let Some(vrc) = self.reactive.view_render_call(iid).cloned() {
@@ -2008,7 +2264,7 @@ impl<'m> Pta<'m> {
                         }
                     }
                 }
-                return true;
+                return !self.reactive.is_uncertain_view_sdk_call(iid);
             }
 
             if let Some(psc) = self.reactive.view_param_sync_call(iid) {
@@ -2024,7 +2280,7 @@ impl<'m> Pta<'m> {
                         is_own_define: false,
                     },
                 );
-                return true;
+                return !self.reactive.is_uncertain_view_sdk_call(iid);
             }
 
             if let Some((param_v, cb_v)) = self.reactive.animate_to_call(iid) {
@@ -2099,21 +2355,21 @@ impl<'m> Pta<'m> {
         let Some(loc) = o.loc() else {
             return false;
         };
-        if self.tainted_locs.contains(&loc)
+        if self.locs.is_tainted(loc)
             || self.loc_accessors.contains_key(&(loc, method_sym))
-            || self.buckets.get(&loc).is_some_and(|b: &BTreeSet<Slot>| {
-                b.contains(&Slot::Named(method_sym)) || b.contains(&Slot::Dynamic)
-            })
+            || self
+                .locs
+                .buckets(loc)
+                .is_some_and(|b| b.has_named(method_sym) || b.has_dynamic())
         {
             return false;
         }
-        self.inst_classes.get(&loc).is_some_and(|sites| {
-            !sites.is_empty()
-                && sites.iter().all(|&cs| {
-                    self.reactive.is_view_class(cs)
-                        && !self.reactive.view_hierarchy_defines_member(cs, method_sym)
-                })
-        })
+        let sites = self.locs.inst_classes(loc);
+        !sites.is_empty()
+            && sites.iter().all(|&cs| {
+                self.reactive.is_view_class(cs)
+                    && !self.reactive.view_hierarchy_defines_member(cs, method_sym)
+            })
     }
 
     fn is_untainted_subscriber_manager_stub(&self, o: Obj, method_sym: Sym) -> bool {
@@ -2124,13 +2380,11 @@ impl<'m> Pta<'m> {
                 ctx: obj_ctx,
                 ..
             } if self.reactive.is_subscriber_registry_get_call(site)
-                && !self.tainted_locs.contains(&ObjLoc::Site(site, obj_ctx))
+                && !self.locs.is_tainted(ObjLoc::Site(site, obj_ctx))
                 && !self
-                    .buckets
-                    .get(&ObjLoc::Site(site, obj_ctx))
-                    .is_some_and(|b: &BTreeSet<Slot>| {
-                        b.contains(&Slot::Named(method_sym)) || b.contains(&Slot::Dynamic)
-                    })
+                    .locs
+                    .buckets(ObjLoc::Site(site, obj_ctx))
+                    .is_some_and(|b| b.has_named(method_sym) || b.has_dynamic())
         )
     }
 
@@ -2149,7 +2403,7 @@ impl<'m> Pta<'m> {
         if let Some(recv) = self.reactive.wrapper_method_load_recv(load_iid)
             && self.graph.pts_nonempty_all(Ptr::Local(recv, ctx), |o| {
                 o.loc().is_some_and(|l| {
-                    self.wrapper_locs.contains(&l) || self.channel_handle_locs.contains_key(&l)
+                    self.locs.is_wrapper(l) || self.locs.channel_handle(l).is_some()
                 })
             })
         {
@@ -2210,13 +2464,11 @@ impl<'m> Pta<'m> {
                             ctx: obj_ctx,
                             ..
                         } if self.reactive.data_source_call(site).is_some()
-                            && !self.tainted_locs.contains(&ObjLoc::Site(site, obj_ctx))
+                            && !self.locs.is_tainted(ObjLoc::Site(site, obj_ctx))
                             && !self
-                                .buckets
-                                .get(&ObjLoc::Site(site, obj_ctx))
-                                .is_some_and(|b: &BTreeSet<Slot>| {
-                                    b.contains(&Slot::Named(*name)) || b.contains(&Slot::Dynamic)
-                                })
+                                .locs
+                                .buckets(ObjLoc::Site(site, obj_ctx))
+                                .is_some_and(|b| b.has_named(*name) || b.has_dynamic())
                     )
                 })
             {
@@ -2241,11 +2493,12 @@ impl<'m> Pta<'m> {
                                     | ViewRenderCall::Callbacks { .. }
                                     | ViewRenderCall::ForEachUpdate { .. } => false,
                                 },
-                            )) && !self.tainted_locs.contains(&loc)
+                            )) && !self.locs.is_tainted(loc)
                                 && !self.loc_accessors.contains_key(&(loc, *name))
-                                && !self.buckets.get(&loc).is_some_and(|b: &BTreeSet<Slot>| {
-                                    b.contains(&Slot::Named(*name)) || b.contains(&Slot::Dynamic)
-                                })
+                                && !self
+                                    .locs
+                                    .buckets(loc)
+                                    .is_some_and(|b| b.has_named(*name) || b.has_dynamic())
                         }
                         _ => false,
                     })
@@ -2284,10 +2537,9 @@ impl<'m> Pta<'m> {
                                 self.module
                                     .class(canon_rcid)
                                     .is_some_and(|c| !c.is_external())
-                                    && !self.tainted_locs.contains(&loc)
-                                    && !self.buckets.get(&loc).is_some_and(|b: &BTreeSet<Slot>| {
-                                        b.contains(&Slot::Dynamic)
-                                            || opt_name.is_none_or(|n| b.contains(&Slot::Named(n)))
+                                    && !self.locs.is_tainted(loc)
+                                    && !self.locs.buckets(loc).is_some_and(|b| {
+                                        b.has_dynamic() || opt_name.is_none_or(|n| b.has_named(n))
                                     })
                             }
                             _ => false,
@@ -2318,11 +2570,12 @@ impl<'m> Pta<'m> {
                                 && tables
                                     .static_accessors_of(canon_rcid)
                                     .is_none_or(|acc| acc.getters_for(*field).is_empty())
-                                && !self.tainted_locs.contains(&loc)
+                                && !self.locs.is_tainted(loc)
                                 && !self.loc_accessors.contains_key(&(loc, *field))
-                                && !self.buckets.get(&loc).is_some_and(|b: &BTreeSet<Slot>| {
-                                    b.contains(&Slot::Named(*field)) || b.contains(&Slot::Dynamic)
-                                })
+                                && !self
+                                    .locs
+                                    .buckets(loc)
+                                    .is_some_and(|b| b.has_named(*field) || b.has_dynamic())
                         }
                         _ => false,
                     })
@@ -2341,10 +2594,11 @@ impl<'m> Pta<'m> {
                             matches!(
                                 self.module.inst(site).map(|i| &i.op),
                                 Some(Op::NewArray { .. })
-                            ) && !self.tainted_locs.contains(&loc)
-                                && !self.buckets.get(&loc).is_some_and(|b: &BTreeSet<Slot>| {
-                                    b.contains(&Slot::Index) || b.contains(&Slot::Dynamic)
-                                })
+                            ) && !self.locs.is_tainted(loc)
+                                && !self
+                                    .locs
+                                    .buckets(loc)
+                                    .is_some_and(|b| b.has_index() || b.has_dynamic())
                         }
                         _ => false,
                     }) =>
@@ -2369,7 +2623,7 @@ impl<'m> Pta<'m> {
             && self
                 .graph
                 .pts_nonempty_all(Ptr::Local(wms.recv, caller_ctx), |o| {
-                    o.loc().is_some_and(|l| self.wrapper_locs.contains(&l))
+                    o.loc().is_some_and(|l| self.locs.is_wrapper(l))
                 })
         {
             return true;
@@ -2425,7 +2679,7 @@ impl<'m> Pta<'m> {
                         ctx: obj_ctx,
                         ..
                     } if self.reactive.data_source_call(site).is_some()
-                        && !self.tainted_locs.contains(&ObjLoc::Site(site, obj_ctx))
+                        && !self.locs.is_tainted(ObjLoc::Site(site, obj_ctx))
                 )
             })
     }

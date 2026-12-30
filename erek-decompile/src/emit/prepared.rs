@@ -13,8 +13,9 @@ use super::static_arkts::{
     decompile_static_single_function_with_names, render_static_split_entry_with_names,
 };
 use super::{
-    BatchLimits, DecompileExtension, DecompiledModule, EmitOptions, Emitter, PreparedFunc,
-    consumed_functions_cached, precompute_func_inst_weights, prepare_func_ex_with_static_names,
+    BatchLimits, DecompileExtension, DecompiledModule, EmitOptions, Emitter, PrebuiltModuleTables,
+    PreparedFunc, compute_extension_module_scan, consumed_functions_cached,
+    precompute_func_inst_weights, prepare_func_ex_with_static_names, run_batch_extension_hooks,
     try_decompile_module_with_prebuilt, try_extend_batch_funcs_cached,
 };
 use crate::anchor::AnchorOverflowError;
@@ -1844,6 +1845,12 @@ pub struct PreparedDecompile {
     static_names_overlay: Option<Arc<erek_ir::SymbolOverlay>>,
     single_static_names: Option<Arc<StaticNameTable>>,
     split_static_names: Option<Arc<StaticNameTable>>,
+    owns_single_static_names: bool,
+    owns_split_static_names: bool,
+    ext_scan_owner: Option<Arc<dyn DecompileExtension>>,
+    ext_scan_overlay: Option<Arc<erek_ir::SymbolOverlay>>,
+    ext_module_scan: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    owns_ext_scan: bool,
 }
 
 impl std::fmt::Debug for PreparedDecompile {
@@ -1886,6 +1893,16 @@ impl PreparedDecompile {
         let static_names_overlay = options.active_overlay_arc().cloned();
         let (single_static_names, split_static_names) =
             build_cached_static_name_tables(module, &index, &split_plan, options);
+        let owns_single_static_names = single_static_names.is_some();
+        let owns_split_static_names = split_static_names.is_some();
+        let ext_scan_owner = options.unwrapped_sugar_extension();
+        let ext_scan_overlay = if ext_scan_owner.is_some() {
+            options.active_overlay_arc().cloned()
+        } else {
+            None
+        };
+        let ext_module_scan = compute_extension_module_scan(module, options);
+        let owns_ext_scan = ext_module_scan.is_some();
         Self {
             pinned_module,
             module_fp,
@@ -1897,6 +1914,12 @@ impl PreparedDecompile {
             static_names_overlay,
             single_static_names,
             split_static_names,
+            owns_single_static_names,
+            owns_split_static_names,
+            ext_scan_owner,
+            ext_scan_overlay,
+            ext_module_scan,
+            owns_ext_scan,
         }
     }
 
@@ -1925,6 +1948,51 @@ impl PreparedDecompile {
     pub fn from_arc(module: Arc<Module>, options: &EmitOptions) -> Self {
         let pinned = Arc::clone(&module);
         Self::build_inner(Some(pinned), &module, options)
+    }
+
+    /// Precompute and attach `extension.scan_module(module, overlay)` to this
+    /// [`PreparedDecompile`] without altering its planned `--split-modules`
+    /// file extensions or preamble policy.
+    ///
+    /// When `module` does not match the [`Module`] snapshot used to build
+    /// `self`, clears any cached extension scan without attaching `module`'s
+    /// scan so subsequent queries against `self`'s module compute a fresh scan
+    /// rather than reusing mismatched metadata.
+    #[must_use]
+    pub fn with_extension_scan(
+        mut self,
+        module: &Module,
+        extension: Arc<dyn DecompileExtension>,
+        overlay: Option<&Arc<erek_ir::SymbolOverlay>>,
+    ) -> Self {
+        if !self.matches_module(module) {
+            self.ext_scan_owner = None;
+            self.ext_scan_overlay = None;
+            self.ext_module_scan = None;
+            self.owns_ext_scan = false;
+            return self;
+        }
+        let mut unwrapped = Some(extension);
+        while let Some(inner_opt) = unwrapped
+            .as_deref()
+            .and_then(DecompileExtension::unwrap_forensic_inner)
+        {
+            unwrapped = inner_opt;
+        }
+        let owner = unwrapped.filter(|e| e.is_sugar_extension());
+        let active_ov_arc = overlay.filter(|ov| !ov.is_empty());
+        if let Some(ext) = owner {
+            self.ext_module_scan = ext.scan_module(module, active_ov_arc.map(Arc::as_ref));
+            self.ext_scan_owner = Some(ext);
+            self.ext_scan_overlay = active_ov_arc.cloned();
+            self.owns_ext_scan = self.ext_module_scan.is_some();
+        } else {
+            self.ext_scan_owner = None;
+            self.ext_scan_overlay = None;
+            self.ext_module_scan = None;
+            self.owns_ext_scan = false;
+        }
+        self
     }
 
     #[inline]
@@ -1971,6 +2039,33 @@ impl PreparedDecompile {
             (None, None) => true,
             (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
             _ => false,
+        }
+    }
+
+    fn matches_cached_ext_scan(&self, opts: &EmitOptions) -> bool {
+        let cur_owner = opts.unwrapped_sugar_extension();
+        match (&cur_owner, &self.ext_scan_owner) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
+            _ => return false,
+        }
+        match (opts.active_overlay_arc(), self.ext_scan_overlay.as_ref()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
+            _ => false,
+        }
+    }
+
+    fn resolve_ext_scan(
+        &self,
+        module: &Module,
+        opts: &EmitOptions,
+    ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        opts.unwrapped_sugar_extension()?;
+        if self.matches_cached_ext_scan(opts) {
+            self.ext_module_scan.clone()
+        } else {
+            compute_extension_module_scan(module, opts)
         }
     }
 
@@ -2028,24 +2123,55 @@ impl PreparedDecompile {
         let can_reuse_single_static = self.matches_cached_static_names(module, options);
         let can_reuse_split_static = can_reuse_single_static
             && same_split_policy(self.plan_fingerprint.split_policy, options.split_policy);
-        let (single_static_names, split_static_names) = if can_reuse_split_static {
+        let (
+            single_static_names,
+            split_static_names,
+            owns_single_static_names,
+            owns_split_static_names,
+        ) = if can_reuse_split_static {
             (
                 self.single_static_names.clone(),
                 self.split_static_names.clone(),
+                false,
+                false,
             )
         } else if can_reuse_single_static && module.dialect == Dialect::StaticArkTS {
-            let split_sn = match &split_plan {
-                CachedSplitPlan::Static(p) => {
-                    Some(build_split_static_name_table(module, &index, p, options))
-                }
-                CachedSplitPlan::Dynamic(_) => self.single_static_names.clone(),
+            let (split_sn, owns_split) = match &split_plan {
+                CachedSplitPlan::Static(p) => (
+                    Some(build_split_static_name_table(module, &index, p, options)),
+                    true,
+                ),
+                CachedSplitPlan::Dynamic(_) => (self.single_static_names.clone(), false),
             };
-            (self.single_static_names.clone(), split_sn)
+            (
+                self.single_static_names.clone(),
+                split_sn,
+                false,
+                owns_split,
+            )
         } else {
-            build_cached_static_name_tables(module, &index, &split_plan, options)
+            let (single_sn, split_sn) =
+                build_cached_static_name_tables(module, &index, &split_plan, options);
+            let owns_single = single_sn.is_some();
+            let owns_split = split_sn.is_some();
+            (single_sn, split_sn, owns_single, owns_split)
         };
         let plan_fingerprint = SplitPlanOptionsFingerprint::of(module, options);
         let static_names_overlay = options.active_overlay_arc().cloned();
+        let ext_scan_owner = options.unwrapped_sugar_extension();
+        let ext_scan_overlay = if ext_scan_owner.is_some() {
+            options.active_overlay_arc().cloned()
+        } else {
+            None
+        };
+        let reused_ext_scan = self.matches_cached_ext_scan(options);
+        let (ext_module_scan, owns_ext_scan) = if reused_ext_scan {
+            (self.ext_module_scan.clone(), false)
+        } else {
+            let scan = compute_extension_module_scan(module, options);
+            let owns = scan.is_some();
+            (scan, owns)
+        };
         Self {
             pinned_module,
             module_fp: self.module_fp,
@@ -2057,6 +2183,12 @@ impl PreparedDecompile {
             static_names_overlay,
             single_static_names,
             split_static_names,
+            owns_single_static_names,
+            owns_split_static_names,
+            ext_scan_owner,
+            ext_scan_overlay,
+            ext_module_scan,
+            owns_ext_scan,
         }
     }
 
@@ -2113,6 +2245,56 @@ impl PreparedDecompile {
     /// that share the same `Arc`-backed index, use
     /// [`Self::split_plan_approx_heap_bytes`] to measure each derived view's
     /// incremental split-plan footprint without double-counting the shared index.
+    fn cached_plan_approx_heap_bytes(&self, include_unowned: bool) -> u64 {
+        let count_single = self.single_static_names.is_some()
+            && (include_unowned || self.owns_single_static_names);
+        let count_split =
+            self.split_static_names.is_some() && (include_unowned || self.owns_split_static_names);
+        let mut static_names_bytes = 0u64;
+        if count_single && let Some(single) = &self.single_static_names {
+            static_names_bytes = static_names_bytes
+                .saturating_add(arc_box_heap_bytes::<StaticNameTable>())
+                .saturating_add(single.base_approx_heap_bytes());
+        }
+        if count_split && let Some(split) = &self.split_static_names {
+            let same_arc = count_single
+                && self
+                    .single_static_names
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(s, split));
+            if !same_arc {
+                static_names_bytes =
+                    static_names_bytes.saturating_add(arc_box_heap_bytes::<StaticNameTable>());
+                let base_already_owned = self
+                    .single_static_names
+                    .as_ref()
+                    .is_some_and(|s| s.shares_base_with(split))
+                    && (count_single || (!include_unowned && !self.owns_single_static_names));
+                if !base_already_owned {
+                    static_names_bytes =
+                        static_names_bytes.saturating_add(split.base_approx_heap_bytes());
+                }
+            }
+        }
+        let ext_scan_bytes = if include_unowned || self.owns_ext_scan {
+            match (&self.ext_scan_owner, &self.ext_module_scan) {
+                (Some(ext), Some(scan)) => ext.scan_approx_heap_bytes(scan.as_ref()),
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        self.split_plan
+            .plan_approx_heap_bytes()
+            .saturating_add(self.plan_fingerprint.fingerprint_approx_heap_bytes())
+            .saturating_add(static_names_bytes)
+            .saturating_add(ext_scan_bytes)
+    }
+
+    /// Estimate the total heap memory footprint (in bytes) of this snapshot's
+    /// owned and `Arc`-referenced precomputed tables (excluding any caller-owned
+    /// `Arc<Module>` allocation) using 32-bit-safe `u64` saturating arithmetic
+    /// (`#148`).
     #[must_use]
     pub fn approx_heap_bytes(&self) -> u64 {
         let shared_index_bytes = arc_box_heap_bytes::<DecompileIndex>()
@@ -2120,44 +2302,18 @@ impl PreparedDecompile {
             .saturating_add(arc_box_heap_bytes::<BTreeSet<FuncId>>())
             .saturating_add(btreeset_heap_bytes(&self.consumed, |_| 0))
             .saturating_add(arc_slice_heap_bytes::<u32>(self.inst_weights.len()));
-        shared_index_bytes.saturating_add(self.split_plan_approx_heap_bytes())
+        shared_index_bytes.saturating_add(self.cached_plan_approx_heap_bytes(true))
     }
 
     /// Estimate the incremental heap memory footprint (in bytes) of this
-    /// snapshot's cached `--split-modules` plan and overlay-dependent static
-    /// name tables (excluding the `Arc`-shared module-wide [`DecompileIndex`],
-    /// consumed-function set, instruction weights, and caller `Arc<Module>`)
-    /// using 32-bit-safe `u64` saturating arithmetic (`#148`).
+    /// snapshot's cached `--split-modules` plan and newly-owned overlay-dependent
+    /// static name or extension scan tables (excluding `Arc`-shared tables cloned
+    /// from a parent snapshot via [`Self::replan_split`], the module-wide
+    /// [`DecompileIndex`], consumed-function set, instruction weights, and caller
+    /// `Arc<Module>`) using 32-bit-safe `u64` saturating arithmetic (`#148`).
     #[must_use]
     pub fn split_plan_approx_heap_bytes(&self) -> u64 {
-        let mut static_names_bytes = 0u64;
-        if let Some(single) = &self.single_static_names {
-            static_names_bytes = static_names_bytes
-                .saturating_add(arc_box_heap_bytes::<StaticNameTable>())
-                .saturating_add(single.base_approx_heap_bytes());
-        }
-        if let Some(split) = &self.split_static_names {
-            let same_arc = self
-                .single_static_names
-                .as_ref()
-                .is_some_and(|s| Arc::ptr_eq(s, split));
-            if !same_arc {
-                static_names_bytes =
-                    static_names_bytes.saturating_add(arc_box_heap_bytes::<StaticNameTable>());
-                let shares_base = self
-                    .single_static_names
-                    .as_ref()
-                    .is_some_and(|s| s.shares_base_with(split));
-                if !shares_base {
-                    static_names_bytes =
-                        static_names_bytes.saturating_add(split.base_approx_heap_bytes());
-                }
-            }
-        }
-        self.split_plan
-            .plan_approx_heap_bytes()
-            .saturating_add(self.plan_fingerprint.fingerprint_approx_heap_bytes())
-            .saturating_add(static_names_bytes)
+        self.cached_plan_approx_heap_bytes(false)
     }
 
     /// Return the total persistent inheritance-scope arena nodes allocated across
@@ -2197,6 +2353,7 @@ impl PreparedDecompile {
         let active = self.active_for(module, options, &mut fallback);
         let matches_static = active.matches_cached_static_names(module, options);
         if module.dialect == Dialect::StaticArkTS {
+            let ext_scan = active.resolve_ext_scan(module, options);
             let owned_sn;
             let sn = if matches_static && let Some(cached) = active.single_static_names.as_ref() {
                 cached
@@ -2213,10 +2370,15 @@ impl PreparedDecompile {
                 module,
                 &active.index,
                 Some(sn),
+                ext_scan.as_ref(),
                 func,
                 options,
             );
         }
+        let ext_scan = active
+            .matches_cached_ext_scan(options)
+            .then(|| active.ext_module_scan.clone())
+            .flatten();
         if module.func(func).is_none() {
             return Ok(DecompiledModule {
                 text: String::new(),
@@ -2300,20 +2462,31 @@ impl PreparedDecompile {
         folds::desugar_hbc_v1_coroutines(module, Some(&active.index), &mut prepared_map);
         folds::desugar_lexical_this_and_new_target(
             module,
+            Some(&active.index),
             &active.index.const_method_refs,
             &mut prepared_map,
         );
 
         let mut em = Emitter::new_internal(module, Some(&active.index), options, module.dialect);
         em.static_names = eff_sn_arc.cloned();
+        em.ext_module_scan = ext_scan;
         em.split_mode_override = Some(false);
         if options.ts || options.has_sugar_extension() {
             em.ts_enums = crate::ts_enum::desugar_ts_enums_in_batch(
                 module,
+                Some(&active.index.desugar_summary),
                 &active.index.const_method_refs,
                 &mut prepared_map,
             );
         }
+        run_batch_extension_hooks(
+            module,
+            options,
+            em.ext_module_scan.as_deref(),
+            &prepared_map,
+            &mut em.ext_func_memo,
+            &mut em.ext_plans,
+        );
         em.prepared = prepared_map;
 
         let mut text = String::new();
@@ -2330,6 +2503,7 @@ impl PreparedDecompile {
         }
         em.sugar_components.clear();
         em.prepared.clear();
+        em.ext_plans.clear();
 
         let anchors = crate::anchor::finalize_anchors(
             text.len(),
@@ -2357,6 +2531,7 @@ impl PreparedDecompile {
         let active = self.active_for(module, options, &mut fallback);
         let same_plan = active.is_same_split_plan(module, options);
         let matches_static = active.matches_cached_static_names(module, options);
+        let ext_scan = active.resolve_ext_scan(module, options);
         match &active.split_plan {
             CachedSplitPlan::Static(cached) => {
                 let owned_plan;
@@ -2389,6 +2564,7 @@ impl PreparedDecompile {
                     &active.index,
                     plan,
                     sn,
+                    ext_scan.as_ref(),
                     entry_index,
                     options,
                     BatchLimits::default(),
@@ -2416,6 +2592,7 @@ impl PreparedDecompile {
                     &active.inst_weights,
                     plan,
                     pre_sn,
+                    ext_scan.as_ref(),
                     entry_index,
                     options,
                     BatchLimits::default(),
@@ -2437,15 +2614,17 @@ impl PreparedDecompile {
             .matches_cached_static_names(module, options)
             .then_some(active.single_static_names.as_ref())
             .flatten();
+        let ext_scan = active.resolve_ext_scan(module, options);
         try_decompile_module_with_prebuilt(
             module,
             options,
-            Some((
-                &active.index,
-                &active.consumed,
-                &active.inst_weights,
-                pre_sn,
-            )),
+            Some(PrebuiltModuleTables {
+                index: &active.index,
+                consumed: &active.consumed,
+                inst_weights: &active.inst_weights,
+                static_names: pre_sn,
+                ext_scan: ext_scan.as_ref(),
+            }),
             BatchLimits::default(),
         )
     }
@@ -2469,6 +2648,7 @@ impl PreparedDecompile {
             && same_split_policy(active.plan_fingerprint.split_policy, options.split_policy))
         .then_some(active.split_static_names.as_ref())
         .flatten();
+        let ext_scan = active.resolve_ext_scan(module, options);
         try_decompile_module_split_with_prebuilt(
             module,
             options,
@@ -2477,6 +2657,7 @@ impl PreparedDecompile {
             dyn_plan,
             st_plan,
             pre_sn,
+            ext_scan.as_ref(),
         )
     }
 }
@@ -3290,5 +3471,345 @@ mod tests {
                 .unwrap();
             assert_eq!(&entry, exp);
         }
+    }
+
+    #[test]
+    fn replan_split_owns_accounting_and_with_extension_scan_prewarming() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct PrewarmScanPayload {
+            tag: u64,
+        }
+
+        #[derive(Debug, Default)]
+        struct CountingScanExt {
+            scan_calls: AtomicUsize,
+            saw_scan_in_analyze: AtomicUsize,
+            analyze_calls: AtomicUsize,
+        }
+
+        impl super::super::DecompileExtension for CountingScanExt {
+            fn default_split_ext(&self) -> Option<&'static str> {
+                Some("extjs")
+            }
+
+            fn scan_module(
+                &self,
+                module: &Module,
+                _overlay: Option<&SymbolOverlay>,
+            ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+                self.scan_calls.fetch_add(1, Ordering::Relaxed);
+                Some(Arc::new(PrewarmScanPayload {
+                    tag: module.functions.len() as u64,
+                }))
+            }
+
+            fn scan_approx_heap_bytes(&self, scan: &(dyn std::any::Any + Send + Sync)) -> u64 {
+                if scan.downcast_ref::<PrewarmScanPayload>().is_some() {
+                    8192
+                } else {
+                    0
+                }
+            }
+
+            fn analyze_func(
+                &self,
+                _module: &Module,
+                scan: Option<&(dyn std::any::Any + Send + Sync)>,
+                _func: erek_ir::id::FuncId,
+                _pre: &super::super::PreparedFunc,
+            ) -> u8 {
+                self.analyze_calls.fetch_add(1, Ordering::Relaxed);
+                if let Some(p) = scan.and_then(|s| s.downcast_ref::<PrewarmScanPayload>()) {
+                    assert!(p.tag >= 1);
+                    self.saw_scan_in_analyze.fetch_add(1, Ordering::Relaxed);
+                    0x1
+                } else {
+                    0
+                }
+            }
+        }
+
+        let mut m = Module::new();
+        for desc in ["Lpkg/prewarm_a;", "Lpkg/prewarm_b;"] {
+            let sym = m.sym.intern(desc);
+            let mut cls = ClassData::new(sym, sym);
+            cls.role = ClassRole::ModuleRecord;
+            let cid = ClassId::new(m.classes.len() as u32);
+            m.classes.push(cls);
+
+            let f_sym = m.sym.intern("func_main_0");
+            let fid = erek_ir::id::FuncId::new(m.functions.len() as u32);
+            let mut fd = erek_ir::function::FunctionData::new(
+                cid,
+                f_sym,
+                erek_ir::module::FunctionKind::Function,
+            );
+            fd.role = erek_ir::module::FuncRole::ModuleInit;
+            let bid = erek_ir::id::BlockId::new(m.blocks.len() as u32);
+            let mut blk = erek_ir::function::Block::default();
+            let iid = erek_ir::id::InstId::new(m.insts.len() as u32);
+            m.insts.push(erek_ir::function::Inst {
+                op: erek_ir::op::Op::Return { value: None },
+                result: None,
+                block: bid,
+                loc: None,
+            });
+            blk.insts.push(iid);
+            m.blocks.push(blk);
+            fd.blocks.push(bid);
+            m.functions.push(fd);
+            m.classes[cid.index()].methods.push(fid);
+        }
+
+        let ext = Arc::new(CountingScanExt::default());
+        let ext_dyn: Arc<dyn super::super::DecompileExtension> = ext.clone();
+        let base_opts = EmitOptions::default();
+        let ext_opts = EmitOptions {
+            extension: Some(Arc::clone(&ext_dyn)),
+            ..EmitOptions::default()
+        };
+
+        // 1. `with_extension_scan` prewarms `ext_module_scan` while keeping `.js` `split_plan()`:
+        let plain_prep = PreparedDecompile::new(&m, &base_opts);
+        assert!(
+            plain_prep
+                .split_plan()
+                .iter()
+                .all(|e| e.rel_path.ends_with(".js"))
+        );
+        let prewarmed = PreparedDecompile::new(&m, &base_opts).with_extension_scan(
+            &m,
+            Arc::clone(&ext_dyn),
+            None,
+        );
+        assert_eq!(ext.scan_calls.load(Ordering::Relaxed), 1);
+        assert!(
+            prewarmed
+                .split_plan()
+                .iter()
+                .all(|e| e.rel_path.ends_with(".js")),
+            "with_extension_scan must preserve planned `.js` split paths"
+        );
+        assert!(prewarmed.approx_heap_bytes() >= plain_prep.approx_heap_bytes() + 8192);
+        assert!(
+            prewarmed.split_plan_approx_heap_bytes()
+                >= plain_prep.split_plan_approx_heap_bytes() + 8192
+        );
+
+        // Plain non-extension queries short-circuit `resolve_ext_scan` in O(1) (`0` scans):
+        let _ = prewarmed
+            .decompile_function(&m, erek_ir::id::FuncId::new(0), &base_opts)
+            .unwrap();
+        let _ = prewarmed
+            .decompile_split_entry(&m, 0, &base_opts)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ext.scan_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(ext.analyze_calls.load(Ordering::Relaxed), 0);
+
+        // Extension-enabled `decompile_function` and `decompile_split_entry` hit prewarmed scan:
+        let _ = prewarmed
+            .decompile_function(&m, erek_ir::id::FuncId::new(0), &ext_opts)
+            .unwrap();
+        assert_eq!(ext.scan_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(ext.saw_scan_in_analyze.load(Ordering::Relaxed), 1);
+
+        let split_entry_ext = prewarmed
+            .decompile_split_entry(&m, 0, &ext_opts)
+            .unwrap()
+            .unwrap();
+        assert!(split_entry_ext.rel_path.ends_with(".extjs"));
+        assert_eq!(ext.scan_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(ext.saw_scan_in_analyze.load(Ordering::Relaxed), 2);
+
+        // Dynamic single-function query with an uncached overlay does NOT trigger O(|Module|) `scan_module`:
+        let uncached_ov = Arc::new(SymbolOverlay::from_parts(SymbolOverlayParts {
+            covered_classes: vec![true, true],
+            record_segment_fallbacks: BTreeMap::from([("prewarm_a".to_owned(), "Main".to_owned())]),
+            ..SymbolOverlayParts::default()
+        }));
+        let uncached_ext_opts = EmitOptions {
+            symbol_overlay: Some(uncached_ov),
+            ..ext_opts.clone()
+        };
+        let _ = prewarmed
+            .decompile_function(&m, erek_ir::id::FuncId::new(0), &uncached_ext_opts)
+            .unwrap();
+        assert_eq!(
+            ext.scan_calls.load(Ordering::Relaxed),
+            1,
+            "dynamic decompile_function must not trigger O(|Module|) scan_module on overlay miss"
+        );
+
+        // 2. Chaining `replan_split` `K = 4` times with same extension & overlay never
+        //    double-charges shared `ext_module_scan` bytes in `split_plan_approx_heap_bytes()`:
+        ext.scan_calls.store(0, Ordering::Relaxed);
+        let root_ext_prep = PreparedDecompile::new(&m, &ext_opts);
+        assert_eq!(ext.scan_calls.load(Ordering::Relaxed), 1);
+        let mut cur = root_ext_prep.replan_split(&m, &ext_opts);
+        for _ in 0..4 {
+            assert_eq!(ext.scan_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(cur.approx_heap_bytes(), root_ext_prep.approx_heap_bytes());
+            assert!(
+                root_ext_prep.split_plan_approx_heap_bytes()
+                    >= cur.split_plan_approx_heap_bytes() + 8192,
+                "replanned split_plan_approx_heap_bytes ({}) must exclude shared 8192B ext_module_scan owned by root ({})",
+                cur.split_plan_approx_heap_bytes(),
+                root_ext_prep.split_plan_approx_heap_bytes()
+            );
+            cur = cur.replan_split(&m, &ext_opts);
+        }
+    }
+
+    #[test]
+    fn with_extension_scan_rejects_mismatched_module_snapshot_without_poisoning() {
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct StyledFuncScan {
+            styled_names: HashSet<String>,
+        }
+
+        #[derive(Debug, Default)]
+        struct StyledTopFuncExt {
+            scan_calls: AtomicUsize,
+        }
+
+        impl super::super::DecompileExtension for StyledTopFuncExt {
+            fn scan_module(
+                &self,
+                module: &Module,
+                _overlay: Option<&SymbolOverlay>,
+            ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+                self.scan_calls.fetch_add(1, Ordering::Relaxed);
+                let mut styled_names = HashSet::new();
+                for fd in &module.functions {
+                    if let Some(name) = module.sym.as_str(fd.name)
+                        && name.starts_with("style_")
+                    {
+                        styled_names.insert(name.to_owned());
+                    }
+                }
+                Some(Arc::new(StyledFuncScan { styled_names }))
+            }
+
+            fn scan_approx_heap_bytes(&self, _scan: &(dyn std::any::Any + Send + Sync)) -> u64 {
+                4096
+            }
+
+            fn try_emit_top_level_func(
+                &self,
+                em: &mut super::super::Emitter<'_>,
+                func: erek_ir::id::FuncId,
+                out: &mut String,
+            ) -> Option<super::super::TopLevelSugarEmit> {
+                let raw_name = em
+                    .module()
+                    .func(func)
+                    .and_then(|fd| em.module().sym.as_str(fd.name))?
+                    .to_owned();
+                let is_styled = em
+                    .extension_module_scan()
+                    .and_then(|s| s.downcast_ref::<StyledFuncScan>())
+                    .is_some_and(|s| s.styled_names.contains(&raw_name));
+                if !is_styled {
+                    return None;
+                }
+                let emitted_name = crate::legalize::sanitize(&raw_name);
+                out.push_str(&format!("custom_style {emitted_name}() {{}}\n"));
+                Some(super::super::TopLevelSugarEmit {
+                    emitted_name,
+                    raw_name,
+                })
+            }
+        }
+
+        let make_single_fn_module = |record_desc: &str, fn_name: &str| -> Module {
+            let mut m = Module::new();
+            let sym = m.sym.intern(record_desc);
+            let mut cls = ClassData::new(sym, sym);
+            cls.role = ClassRole::ModuleRecord;
+            let cid = ClassId::new(0);
+            m.classes.push(cls);
+
+            let f_sym = m.sym.intern(fn_name);
+            let fid = erek_ir::id::FuncId::new(0);
+            let mut fd = erek_ir::function::FunctionData::new(
+                cid,
+                f_sym,
+                erek_ir::module::FunctionKind::Function,
+            );
+            fd.role = erek_ir::module::FuncRole::Normal;
+            let bid = erek_ir::id::BlockId::new(0);
+            let mut blk = erek_ir::function::Block::default();
+            let iid = erek_ir::id::InstId::new(0);
+            m.insts.push(erek_ir::function::Inst {
+                op: erek_ir::op::Op::Return { value: None },
+                result: None,
+                block: bid,
+                loc: None,
+            });
+            blk.insts.push(iid);
+            m.blocks.push(blk);
+            fd.blocks.push(bid);
+            m.functions.push(fd);
+            m.classes[0].methods.push(fid);
+            m
+        };
+
+        let styled_a = make_single_fn_module("Lpkg/styled_a;", "style_primaryBox");
+        let empty_b = make_single_fn_module("Lpkg/empty_b;", "plainHelper");
+
+        let ext = Arc::new(StyledTopFuncExt::default());
+        let ext_dyn: Arc<dyn super::super::DecompileExtension> = ext.clone();
+        let plain_opts = EmitOptions::default();
+        let ext_opts = EmitOptions {
+            extension: Some(Arc::clone(&ext_dyn)),
+            ..EmitOptions::default()
+        };
+
+        let base_a = PreparedDecompile::new(&styled_a, &plain_opts);
+        let mismatched = PreparedDecompile::new(&styled_a, &plain_opts).with_extension_scan(
+            &empty_b,
+            Arc::clone(&ext_dyn),
+            None,
+        );
+        assert_eq!(
+            ext.scan_calls.load(Ordering::Relaxed),
+            0,
+            "with_extension_scan must not scan or attach a mismatched Module snapshot"
+        );
+        assert_eq!(mismatched.approx_heap_bytes(), base_a.approx_heap_bytes());
+
+        // Subsequent queries on `&styled_a` must compute `styled_a`'s true scan
+        // and never misclassify `style_primaryBox` as a plain function!
+        let mod_out = mismatched
+            .try_decompile_module(&styled_a, &ext_opts)
+            .unwrap();
+        assert!(
+            mod_out.text.contains("custom_style style_primaryBox() {}"),
+            "expected styled declaration rather than poisoned empty scan:\n{}",
+            mod_out.text
+        );
+        let split_out = mismatched
+            .try_decompile_split(&styled_a, &ext_opts)
+            .unwrap();
+        assert!(
+            split_out.files[0]
+                .text
+                .contains("custom_style style_primaryBox() {}")
+        );
+        let entry_out = mismatched
+            .decompile_split_entry(&styled_a, 0, &ext_opts)
+            .unwrap()
+            .unwrap();
+        assert!(
+            entry_out
+                .text
+                .contains("custom_style style_primaryBox() {}")
+        );
     }
 }

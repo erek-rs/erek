@@ -9,7 +9,7 @@ pub(crate) use self::harness::plan_ohos_entry_model_with_ctx;
 pub use self::harness::{plan_ohos_entry_model, synthesize_ohos_harness};
 pub use self::manifest::parse_manifest_src_entries;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use erek_analysis::bridge::BridgeHostContextSpec;
 use erek_analysis::module_link::ModuleLinkTable;
@@ -248,6 +248,9 @@ pub(super) fn discover_components_with_provider(
 
     let mut out = Vec::new();
     let mut seen_ctors = BTreeSet::new();
+    let peeled = crate::reactive::PeeledVals::build(module);
+    let mut lazy_lex_puts: Option<UniqueRecLexPuts> = None;
+    let mut heritage_memo = HeritageMemo::default();
 
     for (fi, f) in module.functions.iter().enumerate() {
         let fid = FuncId::new(fi as u32);
@@ -286,7 +289,7 @@ pub(super) fn discover_components_with_provider(
                 };
                 match &inst.op {
                     Op::LoadProp { object, name } if sym_str(module, *name) == "prototype" => {
-                        let root = peel_movs(module, *object);
+                        let root = peeled.mov(*object);
                         if class_def_vals.contains(&root)
                             && let Some(res) = inst.result
                         {
@@ -304,7 +307,7 @@ pub(super) fn discover_components_with_provider(
                         value,
                         ..
                     } if !proto_to_cls.is_empty() => {
-                        let root_obj = peel_movs(module, *object);
+                        let root_obj = peeled.mov(*object);
                         if let Some(&cls_val) = proto_to_cls.get(&root_obj)
                             && let Some(mfid) = peel_closure_func_with_policy(
                                 module,
@@ -327,7 +330,7 @@ pub(super) fn discover_components_with_provider(
                     Op::DefineMethod {
                         object, name, func, ..
                     } if !proto_to_cls.is_empty() => {
-                        let root_obj = peel_movs(module, *object);
+                        let root_obj = peeled.mov(*object);
                         if let Some(&cls_val) = proto_to_cls.get(&root_obj)
                             && let Some(mfid) = peel_closure_func_with_policy(
                                 module,
@@ -353,7 +356,7 @@ pub(super) fn discover_components_with_provider(
                         kind: CallKind::Direct | CallKind::Dynamic,
                         ..
                     } => {
-                        let croot = peel_movs(module, *callee);
+                        let croot = peeled.mov(*callee);
                         if let Some(ValueDef::Inst(ciid)) = module.value(croot).map(|v| v.def)
                             && let Some(Op::TryGetGlobal { name, .. }) =
                                 module.inst(ciid).map(|i| &i.op)
@@ -364,7 +367,7 @@ pub(super) fn discover_components_with_provider(
                                 }
                                 "loadDocument" => {
                                     if let Some(&first_arg) = args.first() {
-                                        let new_v = peel_movs(module, first_arg);
+                                        let new_v = peeled.mov(first_arg);
                                         if let Some(ValueDef::Inst(niid)) =
                                             module.value(new_v).map(|v| v.def)
                                             && let Some(Op::Call {
@@ -373,7 +376,7 @@ pub(super) fn discover_components_with_provider(
                                                 ..
                                             }) = module.inst(niid).map(|i| &i.op)
                                         {
-                                            let cls_root = peel_movs(module, *new_callee);
+                                            let cls_root = peeled.mov(*new_callee);
                                             if class_def_vals.contains(&cls_root) {
                                                 route_registered_classes.insert(cls_root);
                                             }
@@ -418,7 +421,15 @@ pub(super) fn discover_components_with_provider(
             let is_route_target =
                 has_register_named_route || route_registered_classes.contains(&cls_val);
             let heritage_kind = heritage.and_then(|h| {
-                classify_heritage(module, provider.cached_link_table(module), fid, h)
+                classify_heritage_with_lex(
+                    Some(&peeled),
+                    module,
+                    provider.cached_link_table(module),
+                    &mut lazy_lex_puts,
+                    &mut heritage_memo,
+                    fid,
+                    h,
+                )
             });
             let inferred_kind = heritage_kind
                 .or_else(|| {
@@ -702,14 +713,75 @@ fn collect_member_methods(module: &Module, op: &Op) -> BTreeMap<String, Vec<Func
     map
 }
 
-fn classify_heritage(
+type UniqueRecLexPuts =
+    erek_ir::collections::DetHashMap<(ClassId, u8, u16), Option<(FuncId, ValueId)>>;
+
+fn build_unique_rec_lex_puts(
+    peeled: Option<&crate::reactive::PeeledVals>,
     module: &Module,
     links: &ModuleLinkTable,
+) -> UniqueRecLexPuts {
+    let mut map: UniqueRecLexPuts = erek_ir::collections::DetHashMap::default();
+    for (fi, fd) in module.functions.iter().enumerate() {
+        if fd.blocks.is_empty() {
+            continue;
+        }
+        let fid = FuncId::new(fi as u32);
+        let cid = links.func_class(fid).unwrap_or(fd.class_id);
+        for &b in &fd.blocks {
+            let Some(bb) = module.block(b) else { continue };
+            for &iid in &bb.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                if let Op::PutLexVar {
+                    slot, value, kind, ..
+                } = &inst.op
+                    && *kind != erek_ir::LexEnvKind::Patch
+                    && !erek_analysis::dataflow::const_strings::is_nullish_val(module, *value)
+                {
+                    let pv = match peeled {
+                        Some(p) => p.get(*value),
+                        None => erek_ir::query::peel_movs_and_hole_checks(module, *value),
+                    };
+                    let key = (cid, crate::reactive::lex_kind_tag(*kind), *slot);
+                    match map.get_mut(&key) {
+                        None => {
+                            map.insert(key, Some((fid, pv)));
+                        }
+                        Some(Some((_, prev_v))) if *prev_v == pv => {}
+                        Some(cur @ Some(_)) => {
+                            *cur = None;
+                        }
+                        Some(None) => {}
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn classify_heritage_with_lex(
+    peeled: Option<&crate::reactive::PeeledVals>,
+    module: &Module,
+    links: &ModuleLinkTable,
+    lazy_lex_puts: &mut Option<UniqueRecLexPuts>,
+    heritage_memo: &mut HeritageMemo,
     in_func: FuncId,
     heritage: ValueId,
 ) -> Option<OhosComponentKind> {
-    let base_name = resolve_heritage_name(module, links, in_func, heritage)?;
-    classify_base_class_name(&base_name)
+    let rope = resolve_heritage_rope_inner(
+        peeled,
+        module,
+        links,
+        lazy_lex_puts,
+        heritage_memo,
+        in_func,
+        heritage,
+    )?;
+    let leaf = heritage_memo.tail_leaf(module, rope)?;
+    classify_base_class_name(leaf)
 }
 
 fn classify_base_class_name(name: &str) -> Option<OhosComponentKind> {
@@ -757,36 +829,262 @@ pub fn resolve_heritage_name(
     in_func: FuncId,
     val: ValueId,
 ) -> Option<String> {
-    let mut cur_func = in_func;
-    let mut cur = val;
-    let mut suffixes: Vec<&str> = Vec::new();
-    let mut visited: HashSet<(FuncId, ValueId)> = HashSet::new();
-    let mut class_hops = 0usize;
-    let mut acc = loop {
-        let root = peel_movs(module, cur);
-        if !visited.insert((cur_func, root)) {
-            return None;
+    let mut lazy_lex_puts = None;
+    let mut heritage_memo = HeritageMemo::default();
+    let rope = resolve_heritage_rope_inner(
+        None,
+        module,
+        links,
+        &mut lazy_lex_puts,
+        &mut heritage_memo,
+        in_func,
+        val,
+    )?;
+    heritage_memo.materialize_string(module, rope)
+}
+
+type HeritageStateKey = (FuncId, ValueId, bool);
+
+#[derive(Clone, Copy)]
+enum HeritageRopeNode {
+    Sym(Sym),
+    SymByteOffset { sym: Sym, start: u32 },
+    Dot { base: u32, leaf: Sym },
+}
+
+#[derive(Clone, Copy)]
+enum HeritageMemoVal {
+    InProgress,
+    Done {
+        rope: Option<u32>,
+        from_define_class: bool,
+    },
+}
+
+#[derive(Default)]
+struct HeritageMemo {
+    nodes: Vec<HeritageRopeNode>,
+    states: HashMap<HeritageStateKey, HeritageMemoVal>,
+}
+
+impl HeritageMemo {
+    fn push_node(&mut self, node: HeritageRopeNode) -> Option<u32> {
+        let idx = u32::try_from(self.nodes.len()).ok()?;
+        self.nodes.push(node);
+        Some(idx)
+    }
+
+    fn push_dot(&mut self, base: u32, leaf: Sym) -> Option<u32> {
+        self.push_node(HeritageRopeNode::Dot { base, leaf })
+    }
+
+    fn tail_leaf<'a>(&'a self, module: &'a Module, rope: u32) -> Option<&'a str> {
+        match self.nodes.get(rope as usize)? {
+            HeritageRopeNode::Sym(sym) => {
+                let s = sym_str(module, *sym);
+                Some(s.rsplit('.').next().unwrap_or(s))
+            }
+            HeritageRopeNode::SymByteOffset { sym, start } => {
+                let s = sym_str(module, *sym).get(*start as usize..)?;
+                Some(s.rsplit('.').next().unwrap_or(s))
+            }
+            HeritageRopeNode::Dot { leaf, .. } => Some(sym_str(module, *leaf)),
         }
-        let ValueDef::Inst(iid) = module.value(root)?.def else {
-            return None;
+    }
+
+    fn materialize_string(&self, module: &Module, rope: u32) -> Option<String> {
+        let mut leaves: Vec<&str> = Vec::new();
+        let mut cur = rope;
+        let mut total_len: usize = 0;
+        let mut steps: usize = 0;
+        let max_steps = self.nodes.len();
+        let root_atom: &str = loop {
+            if steps > max_steps {
+                return None;
+            }
+            steps += 1;
+            match self.nodes.get(cur as usize)? {
+                HeritageRopeNode::Sym(sym) => {
+                    let s = sym_str(module, *sym);
+                    total_len = total_len.saturating_add(s.len());
+                    break s;
+                }
+                HeritageRopeNode::SymByteOffset { sym, start } => {
+                    let s = sym_str(module, *sym).get(*start as usize..)?;
+                    total_len = total_len.saturating_add(s.len());
+                    break s;
+                }
+                HeritageRopeNode::Dot { base, leaf } => {
+                    let ls = sym_str(module, *leaf);
+                    total_len = total_len.saturating_add(1 + ls.len());
+                    leaves.push(ls);
+                    cur = *base;
+                }
+            }
         };
-        match &module.inst(iid)?.op {
-            Op::TryGetGlobal { name, .. } => break sym_str(module, *name).to_owned(),
+        let mut out = String::with_capacity(total_len);
+        out.push_str(root_atom);
+        while let Some(ls) = leaves.pop() {
+            out.push('.');
+            out.push_str(ls);
+        }
+        Some(out)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HeritageFrameOp {
+    PassThrough,
+    DefineClass,
+    AppendSuffix(Sym),
+}
+
+struct HeritageDfsFrame {
+    state: HeritageStateKey,
+    op: HeritageFrameOp,
+}
+
+fn resolve_heritage_rope_inner(
+    peeled: Option<&crate::reactive::PeeledVals>,
+    module: &Module,
+    links: &ModuleLinkTable,
+    lazy_lex_puts: &mut Option<UniqueRecLexPuts>,
+    heritage_memo: &mut HeritageMemo,
+    in_func: FuncId,
+    val: ValueId,
+) -> Option<u32> {
+    let peel_val = |v: ValueId| -> ValueId {
+        match peeled {
+            Some(p) => p.get(v),
+            None => erek_ir::query::peel_movs_and_hole_checks(module, v),
+        }
+    };
+    let peel_mov = |v: ValueId| -> ValueId {
+        match peeled {
+            Some(p) => p.mov(v),
+            None => peel_movs(module, v),
+        }
+    };
+    let start_state: HeritageStateKey = (in_func, peel_val(val), false);
+    if let Some(&HeritageMemoVal::Done { rope, .. }) = heritage_memo.states.get(&start_state) {
+        return rope;
+    }
+
+    let mut stack: Vec<HeritageDfsFrame> = Vec::new();
+    let mut cur_state: Option<HeritageStateKey> = Some(start_state);
+    let mut child_res: (Option<u32>, bool) = (None, false);
+
+    while let Some(state) = cur_state.take() {
+        match heritage_memo.states.get(&state).copied() {
+            Some(HeritageMemoVal::Done {
+                rope,
+                from_define_class,
+            }) => {
+                child_res = (rope, from_define_class);
+                break;
+            }
+            Some(HeritageMemoVal::InProgress) => {
+                child_res = (None, false);
+                break;
+            }
+            None => {}
+        }
+        heritage_memo
+            .states
+            .insert(state, HeritageMemoVal::InProgress);
+        let (cur_func, root, under_prop_suffix) = state;
+        let Some(ValueDef::Inst(iid)) = module.value(root).map(|v| v.def) else {
+            heritage_memo.states.insert(
+                state,
+                HeritageMemoVal::Done {
+                    rope: None,
+                    from_define_class: false,
+                },
+            );
+            child_res = (None, false);
+            break;
+        };
+        let Some(inst) = module.inst(iid) else {
+            heritage_memo.states.insert(
+                state,
+                HeritageMemoVal::Done {
+                    rope: None,
+                    from_define_class: false,
+                },
+            );
+            child_res = (None, false);
+            break;
+        };
+        match &inst.op {
+            Op::TryGetGlobal { name, .. } => {
+                let r = heritage_memo.push_node(HeritageRopeNode::Sym(*name));
+                heritage_memo.states.insert(
+                    state,
+                    HeritageMemoVal::Done {
+                        rope: r,
+                        from_define_class: false,
+                    },
+                );
+                child_res = (r, false);
+                break;
+            }
             Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
-                class_hops += 1;
-                if class_hops > 32 {
-                    return None;
+                if let Some(parent_h) = cls.heritage {
+                    let next_func = links.inst_func(module, iid).unwrap_or(cur_func);
+                    stack.push(HeritageDfsFrame {
+                        state,
+                        op: HeritageFrameOp::DefineClass,
+                    });
+                    cur_state = Some((next_func, peel_val(parent_h), false));
+                } else {
+                    heritage_memo.states.insert(
+                        state,
+                        HeritageMemoVal::Done {
+                            rope: None,
+                            from_define_class: true,
+                        },
+                    );
+                    child_res = (None, true);
+                    break;
                 }
-                let parent_h = cls.heritage?;
-                if let Some(owner_f) = links.inst_func(module, iid) {
-                    cur_func = owner_f;
+            }
+            Op::GetLexVar { slot, kind, .. } if *kind != erek_ir::LexEnvKind::Patch => {
+                let next_hop = links
+                    .func_class(cur_func)
+                    .or_else(|| module.func(cur_func).map(|f| f.class_id))
+                    .and_then(|cid| {
+                        let map = lazy_lex_puts.get_or_insert_with(|| {
+                            build_unique_rec_lex_puts(peeled, module, links)
+                        });
+                        map.get(&(cid, crate::reactive::lex_kind_tag(*kind), *slot))
+                            .and_then(Option::as_ref)
+                            .copied()
+                    });
+                if let Some((store_fid, stored_val)) = next_hop {
+                    stack.push(HeritageDfsFrame {
+                        state,
+                        op: HeritageFrameOp::PassThrough,
+                    });
+                    cur_state = Some((store_fid, peel_val(stored_val), under_prop_suffix));
+                } else {
+                    heritage_memo.states.insert(
+                        state,
+                        HeritageMemoVal::Done {
+                            rope: None,
+                            from_define_class: false,
+                        },
+                    );
+                    child_res = (None, false);
+                    break;
                 }
-                suffixes.clear();
-                cur = parent_h;
             }
             Op::ThrowUndefinedIfHoleWithName { value, .. }
             | Op::ThrowUndefinedIfHole { value, .. } => {
-                cur = *value;
+                stack.push(HeritageDfsFrame {
+                    state,
+                    op: HeritageFrameOp::PassThrough,
+                });
+                cur_state = Some((cur_func, peel_val(*value), under_prop_suffix));
             }
             Op::Call {
                 callee,
@@ -794,7 +1092,7 @@ pub fn resolve_heritage_name(
                 kind: CallKind::Direct | CallKind::Dynamic,
                 ..
             } => {
-                let pcal = peel_movs(module, *callee);
+                let pcal = peel_mov(*callee);
                 let callee_name = match module.value(pcal).map(|v| v.def) {
                     Some(ValueDef::Inst(ci)) => match module.inst(ci).map(|i| &i.op) {
                         Some(Op::TryGetGlobal { name, .. } | Op::LoadProp { name, .. }) => {
@@ -804,80 +1102,195 @@ pub fn resolve_heritage_name(
                     },
                     _ => None,
                 };
-                if callee_name.is_some_and(|s| s == "__decorate" || s.ends_with("__decorate"))
+                let inner_val = if callee_name
+                    .is_some_and(|s| s == "__decorate" || s.ends_with("__decorate"))
                     && args.len() == 2
                 {
-                    cur = args[1];
+                    Some(args[1])
                 } else if args.len() == 1
                     && callee_name
                         .and_then(crate::generated::arkui_tables::classify_arkui_decorator_ident)
                         .is_some()
                 {
-                    cur = args[0];
+                    Some(args[0])
                 } else {
-                    return None;
+                    None
+                };
+                if let Some(inner_v) = inner_val {
+                    stack.push(HeritageDfsFrame {
+                        state,
+                        op: HeritageFrameOp::PassThrough,
+                    });
+                    cur_state = Some((cur_func, peel_val(inner_v), under_prop_suffix));
+                } else {
+                    heritage_memo.states.insert(
+                        state,
+                        HeritageMemoVal::Done {
+                            rope: None,
+                            from_define_class: false,
+                        },
+                    );
+                    child_res = (None, false);
+                    break;
                 }
             }
             Op::LoadProp { object, name } => {
                 let leaf = sym_str(module, *name);
-                if suffixes.is_empty() && classify_base_class_name(leaf).is_some() {
-                    break leaf.to_owned();
+                if !under_prop_suffix && classify_base_class_name(leaf).is_some() {
+                    let r = heritage_memo.push_node(HeritageRopeNode::Sym(*name));
+                    heritage_memo.states.insert(
+                        state,
+                        HeritageMemoVal::Done {
+                            rope: r,
+                            from_define_class: false,
+                        },
+                    );
+                    child_res = (r, false);
+                    break;
                 }
-                suffixes.push(leaf);
-                cur = *object;
+                stack.push(HeritageDfsFrame {
+                    state,
+                    op: HeritageFrameOp::AppendSuffix(*name),
+                });
+                cur_state = Some((cur_func, peel_val(*object), true));
             }
             Op::LoadModuleVar { index, kind } => {
-                class_hops += 1;
-                if class_hops > 32 {
-                    return None;
-                }
-                let cid = links
+                let Some(cid) = links
                     .func_class(cur_func)
-                    .or_else(|| module.func(cur_func).map(|f| f.class_id))?;
+                    .or_else(|| module.func(cur_func).map(|f| f.class_id))
+                else {
+                    heritage_memo.states.insert(
+                        state,
+                        HeritageMemoVal::Done {
+                            rope: None,
+                            from_define_class: false,
+                        },
+                    );
+                    child_res = (None, false);
+                    break;
+                };
                 if kind.is_local() {
-                    let (store_fid, stored_val) = find_module_slot_store(links, cid, *index)?;
-                    cur_func = store_fid;
-                    cur = stored_val;
-                    continue;
-                }
-                let target = links.external_load(cid, *index)?;
-                let mut resolved: Option<String> = None;
-                for &(spec, imp) in &target.external_imports {
-                    let imp_s = sym_str(module, imp);
-                    let spec_s = sym_str(module, spec);
-                    if imp_s != "default" && classify_base_class_name(imp_s).is_some() {
-                        resolved = Some(imp_s.to_owned());
-                        break;
-                    }
-                    if let Some(tail) = spec_s.rsplit(['.', ':']).next()
-                        && classify_base_class_name(tail).is_some()
+                    if let Some((store_fid, stored_val)) =
+                        find_module_slot_store(links, cid, *index)
                     {
-                        resolved = Some(tail.to_owned());
+                        stack.push(HeritageDfsFrame {
+                            state,
+                            op: HeritageFrameOp::PassThrough,
+                        });
+                        cur_state = Some((store_fid, peel_val(stored_val), under_prop_suffix));
+                    } else {
+                        heritage_memo.states.insert(
+                            state,
+                            HeritageMemoVal::Done {
+                                rope: None,
+                                from_define_class: false,
+                            },
+                        );
+                        child_res = (None, false);
                         break;
                     }
-                }
-                if let Some(sdk_name) = resolved {
-                    break sdk_name;
-                }
-                let mut next_hop: Option<(FuncId, ValueId)> = None;
-                for sr in &target.slots {
-                    if let Some(hop) = find_module_slot_store(links, sr.class_id, sr.slot) {
-                        next_hop = Some(hop);
+                } else if let Some(target) = links.external_load(cid, *index) {
+                    let mut resolved: Option<HeritageRopeNode> = None;
+                    for &(spec, imp) in &target.external_imports {
+                        let imp_s = sym_str(module, imp);
+                        if imp_s != "default" && classify_base_class_name(imp_s).is_some() {
+                            resolved = Some(HeritageRopeNode::Sym(imp));
+                            break;
+                        }
+                        let spec_s = sym_str(module, spec);
+                        if let Some(tail) = spec_s.rsplit(['.', ':']).next()
+                            && classify_base_class_name(tail).is_some()
+                            && let Ok(start) = u32::try_from(spec_s.len() - tail.len())
+                        {
+                            resolved = Some(HeritageRopeNode::SymByteOffset { sym: spec, start });
+                            break;
+                        }
+                    }
+                    if let Some(sdk_node) = resolved {
+                        let r = heritage_memo.push_node(sdk_node);
+                        heritage_memo.states.insert(
+                            state,
+                            HeritageMemoVal::Done {
+                                rope: r,
+                                from_define_class: false,
+                            },
+                        );
+                        child_res = (r, false);
                         break;
                     }
+                    let mut next_hop: Option<(FuncId, ValueId)> = None;
+                    for sr in &target.slots {
+                        if let Some(hop) = find_module_slot_store(links, sr.class_id, sr.slot) {
+                            next_hop = Some(hop);
+                            break;
+                        }
+                    }
+                    if let Some((store_fid, stored_val)) = next_hop {
+                        stack.push(HeritageDfsFrame {
+                            state,
+                            op: HeritageFrameOp::PassThrough,
+                        });
+                        cur_state = Some((store_fid, peel_val(stored_val), under_prop_suffix));
+                    } else {
+                        heritage_memo.states.insert(
+                            state,
+                            HeritageMemoVal::Done {
+                                rope: None,
+                                from_define_class: false,
+                            },
+                        );
+                        child_res = (None, false);
+                        break;
+                    }
+                } else {
+                    heritage_memo.states.insert(
+                        state,
+                        HeritageMemoVal::Done {
+                            rope: None,
+                            from_define_class: false,
+                        },
+                    );
+                    child_res = (None, false);
+                    break;
                 }
-                let (store_fid, stored_val) = next_hop?;
-                cur_func = store_fid;
-                cur = stored_val;
             }
-            _ => return None,
+            _ => {
+                heritage_memo.states.insert(
+                    state,
+                    HeritageMemoVal::Done {
+                        rope: None,
+                        from_define_class: false,
+                    },
+                );
+                child_res = (None, false);
+                break;
+            }
         }
-    };
-    for suf in suffixes.into_iter().rev() {
-        acc.push('.');
-        acc.push_str(suf);
     }
-    Some(acc)
+
+    while let Some(frame) = stack.pop() {
+        match frame.op {
+            HeritageFrameOp::PassThrough => {}
+            HeritageFrameOp::DefineClass => {
+                child_res.1 = true;
+            }
+            HeritageFrameOp::AppendSuffix(leaf_sym) => {
+                if !child_res.1 {
+                    child_res.0 = child_res
+                        .0
+                        .and_then(|base| heritage_memo.push_dot(base, leaf_sym));
+                }
+            }
+        }
+        heritage_memo.states.insert(
+            frame.state,
+            HeritageMemoVal::Done {
+                rope: child_res.0,
+                from_define_class: child_res.1,
+            },
+        );
+    }
+    child_res.0
 }
 
 fn infer_kind_from_methods(

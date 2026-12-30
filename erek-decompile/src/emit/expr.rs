@@ -190,10 +190,18 @@ impl<'m> Emitter<'m> {
                 out.push_str(&format!("/{body}/{flags}"));
             }
             Expr::ObjectLit { entries } => {
-                out.push_str(&self.render_lit_js(&Lit::Object(entries.clone())));
+                crate::consts::write_object_lit_js(
+                    entries,
+                    self.current_dialect == erek_ir::Dialect::StaticArkTS,
+                    out,
+                );
             }
             Expr::ArrayLit { elements } => {
-                out.push_str(&self.render_lit_js(&Lit::Array(elements.clone())));
+                crate::consts::write_array_lit_js(
+                    elements,
+                    self.current_dialect == erek_ir::Dialect::StaticArkTS,
+                    out,
+                );
             }
             Expr::ObjectBuild { entries } => {
                 out.push('{');

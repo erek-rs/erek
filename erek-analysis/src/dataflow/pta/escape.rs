@@ -602,12 +602,9 @@ impl<'m> Pta<'m> {
         getter: Option<FuncId>,
         setter: Option<FuncId>,
     ) {
-        let already_escaped = self.demand_base_ctx && self.activation_escaped_locs.contains(&loc);
+        let already_escaped = self.demand_base_ctx && self.locs.is_activation_escaped(loc);
         for f in [getter, setter].into_iter().flatten() {
-            let list = self.loc_accessor_funcs.entry(loc).or_default();
-            if !list.contains(&f) {
-                list.push(f);
-            }
+            self.locs.push_accessor_func(loc, f);
             if already_escaped {
                 self.activate(f, PackedCtx::NONE);
             }
@@ -648,7 +645,7 @@ impl<'m> Pta<'m> {
                         self.enqueue_taint_mega_canary_into_stack(grp, &mut stack);
                         continue;
                     }
-                    if !self.tainted_locs.insert(loc) {
+                    if !self.locs.mark_tainted(loc) {
                         continue;
                     }
                     self.drain_filter_this_wild_waiters(loc);
@@ -659,19 +656,18 @@ impl<'m> Pta<'m> {
                             self.fire_stack.push(FireStep::Fire(rid, ro));
                         }
                     }
-                    let mut field_slots: Vec<Slot> = self
-                        .buckets
-                        .get(&loc)
-                        .map(|b| {
-                            b.iter()
-                                .copied()
-                                .filter(|s| !matches!(s, Slot::Private(_)))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if self.wrapper_locs.contains(&loc) {
-                        field_slots.push(Slot::ReactiveCellVal);
-                    }
+                    let is_wrapper = self.locs.is_wrapper(loc);
+                    let field_slots = self
+                        .locs
+                        .buckets(loc)
+                        .map(|b| b.collect_non_private_with_wrapper(is_wrapper))
+                        .unwrap_or_else(|| {
+                            if is_wrapper {
+                                vec![Slot::ReactiveCellVal]
+                            } else {
+                                Vec::new()
+                            }
+                        });
                     for slot in field_slots {
                         self.graph.push_pts_objs(Ptr::Field(loc, slot), &mut stack);
                     }
@@ -765,55 +761,51 @@ impl<'m> Pta<'m> {
                 self.enqueue_activate_mega_canary_into_stack(grp, &mut stack);
                 continue;
             }
-            if !self.activation_escaped_locs.insert(loc) {
+            if !self.locs.mark_activation_escaped(loc) {
                 continue;
             }
-            if let Some(afids) = self.loc_accessor_funcs.get(&loc).cloned() {
-                for afid in afids {
-                    self.activate(afid, PackedCtx::NONE);
-                }
+            let afids = self.locs.accessor_funcs(loc).to_vec();
+            for afid in afids {
+                self.activate(afid, PackedCtx::NONE);
             }
-            if let Some(cls_sites) = self.inst_classes.get(&loc).cloned() {
-                for cls_site in cls_sites {
-                    let mut cur = cls_site;
-                    let mut depth = 0usize;
-                    while depth < 32 {
-                        depth += 1;
-                        let accs: Vec<(Option<FuncId>, Option<FuncId>)> = self
-                            .reactive
-                            .accessors_of_class(cur)
-                            .iter()
-                            .map(|a| (a.getter, a.setter))
-                            .collect();
-                        for (gf, sf) in accs {
-                            if let Some(g) = gf {
-                                self.activate(g, PackedCtx::NONE);
-                            }
-                            if let Some(s) = sf {
-                                self.activate(s, PackedCtx::NONE);
-                            }
+            let cls_sites = self.locs.inst_classes(loc).to_vec();
+            for cls_site in cls_sites {
+                let mut cur = cls_site;
+                let mut guard = super::reactive::SuperChainGuard::for_map(&self.class_super_sites);
+                while guard.visit(cur) {
+                    let accs: Vec<(Option<FuncId>, Option<FuncId>)> = self
+                        .reactive
+                        .accessors_of_class(cur)
+                        .iter()
+                        .map(|a| (a.getter, a.setter))
+                        .collect();
+                    for (gf, sf) in accs {
+                        if let Some(g) = gf {
+                            self.activate(g, PackedCtx::NONE);
                         }
-                        match self.class_super_sites.get(&cur).copied() {
-                            Some(sup) => cur = sup,
-                            None => break,
+                        if let Some(s) = sf {
+                            self.activate(s, PackedCtx::NONE);
                         }
+                    }
+                    match self.class_super_sites.get(&cur).copied() {
+                        Some(sup) => cur = sup,
+                        None => break,
                     }
                 }
             }
 
-            let mut field_slots: Vec<Slot> = self
-                .buckets
-                .get(&loc)
-                .map(|b| {
-                    b.iter()
-                        .copied()
-                        .filter(|s| !matches!(s, Slot::Private(_)))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if self.wrapper_locs.contains(&loc) {
-                field_slots.push(Slot::ReactiveCellVal);
-            }
+            let is_wrapper = self.locs.is_wrapper(loc);
+            let field_slots = self
+                .locs
+                .buckets(loc)
+                .map(|b| b.collect_non_private_with_wrapper(is_wrapper))
+                .unwrap_or_else(|| {
+                    if is_wrapper {
+                        vec![Slot::ReactiveCellVal]
+                    } else {
+                        Vec::new()
+                    }
+                });
             for slot in field_slots {
                 self.graph.push_pts_objs(Ptr::Field(loc, slot), &mut stack);
             }
@@ -1027,8 +1019,8 @@ impl<'m> Pta<'m> {
         let Obj::Site { site, .. } = o else {
             return false;
         };
-        if self.channel_handle_locs.contains_key(&loc)
-            || self.wrapper_locs.contains(&loc)
+        if self.locs.channel_handle(loc).is_some()
+            || self.locs.is_wrapper(loc)
             || self.reactive.is_channel_api_call(site)
             || self
                 .reactive
@@ -1042,7 +1034,7 @@ impl<'m> Pta<'m> {
                         true
                     }
                 })
-            || !self.inst_classes.get(&loc).is_none_or(BTreeSet::is_empty)
+            || !self.locs.inst_classes(loc).is_empty()
         {
             return false;
         }
@@ -1577,10 +1569,7 @@ impl<'m> Pta<'m> {
             self.taint_escaped_obj_deferred(o);
             return;
         }
-        self.dyn_loads_by_obj
-            .entry(loc)
-            .or_default()
-            .insert((id, o));
+        self.locs.insert_dyn_load(loc, (id, o));
 
         // 1. `GetV(o, "toJSON")`: own/prototype/static `toJSON` getters and data methods.
         let wire_tj_handlers = self.stringify_to_json_wired.insert((id, loc));
@@ -1589,22 +1578,36 @@ impl<'m> Pta<'m> {
             let mut tj_getters: BTreeSet<FuncId> = BTreeSet::new();
             if let Some(&(Some(gfid), _)) = self.loc_accessors.get(&(loc, tj_sym)) {
                 tj_getters.insert(gfid);
-            } else if let Some(sites) = self.inst_classes.get(&loc).cloned() {
-                for cls_site in sites {
-                    if let Some(Err(crate::dataflow::const_strings::AccessorPair {
-                        getter: Some(gfid),
-                        ..
-                    })) = self.resolve_class_inst_prop(cls_site, tj_sym)
-                    {
-                        tj_getters.insert(gfid);
+                if let Some((gs, _)) = self.static_accessors_for_class_loc(loc, tj_sym) {
+                    for &extra_g in gs {
+                        tj_getters.insert(extra_g);
+                    }
+                } else if let ObjLoc::ClassProto(cls_site, _) = loc {
+                    let (gs, _) = self
+                        .reactive
+                        .non_bridge_multi_accessors_on(cls_site, false, tj_sym);
+                    for &extra_g in gs {
+                        tj_getters.insert(extra_g);
                     }
                 }
-            } else if let Some(crate::dataflow::const_strings::AccessorPair {
-                getter: Some(gfid),
-                ..
-            }) = self.static_accessor_for_class_loc(loc, tj_sym)
-            {
-                tj_getters.insert(gfid);
+            } else if !self.locs.inst_classes(loc).is_empty() {
+                let mut any_may_shadowed_tj = false;
+                for &cls_site in self.locs.inst_classes(loc) {
+                    let lookup = self.resolve_class_inst_prop(cls_site, tj_sym);
+                    if !lookup.getters.is_empty() {
+                        any_may_shadowed_tj |= lookup.may_shadowed;
+                        for gfid in lookup.getters {
+                            tj_getters.insert(gfid);
+                        }
+                    }
+                }
+                if any_may_shadowed_tj {
+                    self.taint_escaped_obj_deferred(o);
+                }
+            } else if let Some((gs, _)) = self.static_accessors_for_class_loc(loc, tj_sym) {
+                for &gfid in gs {
+                    tj_getters.insert(gfid);
+                }
             }
             for gfid in tj_getters {
                 self.invoke_stringify_getter_for_to_json(id, call_site, caller_ctx, gfid, o);
@@ -1621,10 +1624,7 @@ impl<'m> Pta<'m> {
                 );
             }
         }
-        if self
-            .buckets
-            .get(&loc)
-            .is_some_and(|b| b.contains(&Slot::Dynamic))
+        if self.locs.buckets(loc).is_some_and(|b| b.has_dynamic())
             && self.stringify_dyn_to_json_wired.insert((id, loc))
         {
             self.register_deferred(
@@ -1646,11 +1646,17 @@ impl<'m> Pta<'m> {
 
         // 2. Own enumerable getters attached to `loc`.
         let mut own_getters: BTreeSet<(Sym, FuncId)> = BTreeSet::new();
-        for (&(acc_loc, prop), &(getter_opt, _)) in &self.loc_accessors {
-            if acc_loc == loc
-                && let Some(gfid) = getter_opt
-            {
+        for &prop in self.locs.accessor_props(loc) {
+            if let Some(&(Some(gfid), _)) = self.loc_accessors.get(&(loc, prop)) {
                 own_getters.insert((prop, gfid));
+                if let ObjLoc::ClassProto(cls_site, _) = loc {
+                    let (gs, _) = self
+                        .reactive
+                        .non_bridge_multi_accessors_on(cls_site, false, prop);
+                    for &extra_g in gs {
+                        own_getters.insert((prop, extra_g));
+                    }
+                }
             }
         }
         for (_prop, gfid) in own_getters {
@@ -1658,19 +1664,18 @@ impl<'m> Pta<'m> {
         }
 
         // 3. Public own data fields (plus reactive wrapper slot if `loc` is a wrapper).
-        let mut slots: Vec<Slot> = self
-            .buckets
-            .get(&loc)
-            .map(|b| {
-                b.iter()
-                    .copied()
-                    .filter(|s| !matches!(s, Slot::Private(_) | Slot::ReactiveCellVal))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if self.wrapper_locs.contains(&loc) {
-            slots.push(Slot::ReactiveCellVal);
-        }
+        let is_wrapper = self.locs.is_wrapper(loc);
+        let slots = self
+            .locs
+            .buckets(loc)
+            .map(|b| b.collect_public_with_wrapper(is_wrapper))
+            .unwrap_or_else(|| {
+                if is_wrapper {
+                    vec![Slot::ReactiveCellVal]
+                } else {
+                    Vec::new()
+                }
+            });
         for slot in slots {
             self.attach_existing_handler_deferred(id, Ptr::Field(loc, slot));
         }

@@ -1384,9 +1384,10 @@ impl<'m> Pta<'m> {
         {
             return true;
         }
-        all_targets
-            .iter()
-            .any(|&callee| !self.wired.contains(&(call, caller_ctx, callee)))
+        all_targets.iter().any(|&callee| {
+            !self.wired.contains(&(call, caller_ctx, callee))
+                && !self.reactive_wired.contains(&(call, caller_ctx, callee))
+        })
     }
 
     /// Detect an inherited non-callback `Array.prototype` method call on a
@@ -1429,11 +1430,9 @@ impl<'m> Pta<'m> {
                             self.module.inst(site).map(|i| &i.op),
                             Some(Op::AllocArray { .. })
                         ) && !self
-                            .buckets
-                            .get(&ObjLoc::Site(site, ctx))
-                            .is_some_and(|b| {
-                                b.contains(&Slot::Named(*method_sym)) || b.contains(&Slot::Dynamic)
-                            })
+                            .locs
+                            .buckets(ObjLoc::Site(site, ctx))
+                            .is_some_and(|b| b.has_named(*method_sym) || b.has_dynamic())
                 )
             })
             .then_some((*recv, stores_args))

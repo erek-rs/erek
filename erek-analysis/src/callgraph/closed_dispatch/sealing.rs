@@ -2483,7 +2483,9 @@ pub(super) fn seal_carriers_and_instances(
                             args,
                             kind,
                         } => {
-                            if let Some(psc) = reactive.view_param_sync_call(iid) {
+                            if let Some(psc) = reactive.view_param_sync_call(iid)
+                                && !reactive.is_uncertain_view_sdk_call(iid)
+                            {
                                 if psc.prop.is_none()
                                     && !definitely_not_callable(module, psc.value)
                                     && !is_fresh_plain_alloc_val(module, psc.recv)

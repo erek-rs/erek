@@ -14,7 +14,10 @@ use crate::fact::{HeapKey, TaintBase, TaintFact};
 use crate::names::{CallSiteView, is_call_op, peel_movs_fast, resolve_static_field_sym};
 use crate::oracle::Oracle;
 use crate::reactive::{
-    ChannelDomain, ScopedPropKey, channel_domain_of_sym, is_context_sym, is_scoped_param_sym,
+    ANY_REGISTERED_HANDLE_CHANNEL_SYM, CONTEXT_ANY_SYM, ChannelDomain, SATURATED_CHANNEL_HANDLE,
+    SATURATED_HANDLE_HEAP_SYM, SATURATED_HANDLE_READ_SYM, ScopedPropKey, channel_any_sym,
+    channel_domain_of_sym, is_context_sym, is_domain_sym, is_exact_channel_sym,
+    is_scoped_param_sym,
 };
 
 use super::channel::{
@@ -31,6 +34,8 @@ use super::lex_env::{extract_lex_slot, is_synthetic_slot_sym, lex_slot_sym};
 use super::sparse::{CALL_REACTIVE, CALL_SINK, CALL_SPREAD, CallDirectObsSpec};
 use super::{DetHashMap, DetHashSet, FuncBitSet, InteropPropAccess, TaintProblem};
 
+// Soundness of 512-block `EntryRoot::UserSelf` window (#166): larger root functions skip
+// per-call order pruning and fall back to conservative whole-SCC `EntryRoot::UserScc` indexing.
 const MAX_USER_ROOT_BLOCKS: usize = 512;
 
 pub(super) type AllowedIdBySliceMemo = std::cell::RefCell<DetHashMap<Box<[(u32, u32)]>, u32>>;
@@ -703,6 +708,7 @@ impl<'m> TaintProblem<'m> {
         let mut raw_lexvar_by_slot: DetHashMap<u16, Vec<CandInst>> = DetHashMap::default();
         let mut raw_heap_by_site: DetHashMap<InstId, RawSiteObserverPostings> =
             DetHashMap::default();
+        let mut raw_channel_heap_readers: DetHashMap<Sym, Vec<CandInst>> = DetHashMap::default();
         let mut raw_unk_empty_by_prop: DetHashMap<Sym, Vec<CandInst>> = DetHashMap::default();
         let mut raw_unk_empty_dyn_wildcards: Vec<CandInst> = Vec::new();
         let mut raw_unk_empty_unfiltered: Vec<CandInst> = Vec::new();
@@ -887,7 +893,7 @@ impl<'m> TaintProblem<'m> {
                         continue;
                     }
                     let c = mk_cand(iid);
-                    if is_scoped_param_sym(want) {
+                    if is_exact_channel_sym(want) {
                         raw_reactive_scoped_param.entry(want).or_default().push(c);
                     } else if is_context_sym(want) {
                         raw_reactive_context.push(c);
@@ -982,13 +988,7 @@ impl<'m> TaintProblem<'m> {
                                 .get(&ScopedPropKey::new(func_cid, func_csite, *name))
                             {
                                 for &want in syms {
-                                    self.for_each_channel_write_heap_site(want, |ws| {
-                                        raw_heap_by_site
-                                            .entry(ws)
-                                            .or_default()
-                                            .unfiltered
-                                            .push(cand);
-                                    });
+                                    raw_channel_heap_readers.entry(want).or_default().push(cand);
                                 }
                             }
                         }
@@ -1504,23 +1504,42 @@ impl<'m> TaintProblem<'m> {
                                 if let Some(h_sites) = self.reactive.handle_get_sites_at(iid)
                                     && has_res
                                 {
-                                    for &hs in h_sites {
+                                    if self.reactive.has_any_saturated_handle_write() {
+                                        raw_channel_heap_readers
+                                            .entry(SATURATED_HANDLE_HEAP_SYM)
+                                            .or_default()
+                                            .push(cand);
+                                    }
+                                    if crate::reactive::ReactiveTaintIndex::handle_sites_overflow_heap_cap(h_sites) {
+                                        raw_channel_heap_readers
+                                            .entry(SATURATED_HANDLE_READ_SYM)
+                                            .or_default()
+                                            .push(cand);
+                                    }
+                                    let (bounded_hs, _) =
+                                        self.reactive.collect_bounded_handle_set_sites(h_sites);
+                                    for hs in bounded_hs.iter() {
                                         raw_heap_by_site
                                             .entry(hs)
                                             .or_default()
                                             .unfiltered
                                             .push(cand);
-                                        if let Some(info) = self.reactive.channel_handle_info(hs) {
-                                            self.for_each_channel_write_heap_site(
-                                                info.channel_sym,
-                                                |ws| {
-                                                    raw_heap_by_site
-                                                        .entry(ws)
-                                                        .or_default()
-                                                        .unfiltered
-                                                        .push(cand);
-                                                },
-                                            );
+                                    }
+                                    if h_sites.contains(&SATURATED_CHANNEL_HANDLE) {
+                                        raw_channel_heap_readers
+                                            .entry(ANY_REGISTERED_HANDLE_CHANNEL_SYM)
+                                            .or_default()
+                                            .push(cand);
+                                    } else {
+                                        for &hs in h_sites {
+                                            if let Some(info) =
+                                                self.reactive.channel_handle_info(hs)
+                                            {
+                                                raw_channel_heap_readers
+                                                    .entry(info.channel_sym)
+                                                    .or_default()
+                                                    .push(cand);
+                                            }
                                         }
                                     }
                                 }
@@ -1543,13 +1562,7 @@ impl<'m> TaintProblem<'m> {
                                 if has_res
                                     && let Some(&rsym) = self.reactive.channel_read_calls.get(&iid)
                                 {
-                                    self.for_each_channel_write_heap_site(rsym, |ws| {
-                                        raw_heap_by_site
-                                            .entry(ws)
-                                            .or_default()
-                                            .unfiltered
-                                            .push(cand);
-                                    });
+                                    raw_channel_heap_readers.entry(rsym).or_default().push(cand);
                                 }
                                 if has_res
                                     && let Some(&recv_w) = self.reactive.wrapper_get_calls.get(&iid)
@@ -1558,13 +1571,10 @@ impl<'m> TaintProblem<'m> {
                                         self.reactive.readable_wrapper_vals.get(&recv_w)
                                     {
                                         for &want in syms {
-                                            self.for_each_channel_write_heap_site(want, |ws| {
-                                                raw_heap_by_site
-                                                    .entry(ws)
-                                                    .or_default()
-                                                    .unfiltered
-                                                    .push(cand);
-                                            });
+                                            raw_channel_heap_readers
+                                                .entry(want)
+                                                .or_default()
+                                                .push(cand);
                                         }
                                     }
                                     if let Some(ValueDef::Inst(liid)) =
@@ -1577,13 +1587,10 @@ impl<'m> TaintProblem<'m> {
                                             .get(&ScopedPropKey::new(func_cid, func_csite, *name))
                                     {
                                         for &want in syms {
-                                            self.for_each_channel_write_heap_site(want, |ws| {
-                                                raw_heap_by_site
-                                                    .entry(ws)
-                                                    .or_default()
-                                                    .unfiltered
-                                                    .push(cand);
-                                            });
+                                            raw_channel_heap_readers
+                                                .entry(want)
+                                                .or_default()
+                                                .push(cand);
                                         }
                                     }
                                 }
@@ -1735,6 +1742,110 @@ impl<'m> TaintProblem<'m> {
         raw_unk_esc_any_index.extend_from_slice(&raw_unk_esc_dyn_wildcards);
         raw_unk_esc_any_index.extend_from_slice(&raw_unk_esc_unfiltered);
 
+        let mut raw_domain_all_heap_readers: [Vec<CandInst>; ChannelDomain::COUNT] =
+            std::array::from_fn(|_| Vec::new());
+        let mut raw_context_all_heap_readers: Vec<CandInst> = Vec::new();
+        for (&sym, cands) in &raw_channel_heap_readers {
+            if sym == ANY_REGISTERED_HANDLE_CHANNEL_SYM {
+                let sat_syms = self.reactive.saturated_all_channel_syms();
+                for dom in ChannelDomain::ALL {
+                    if sat_syms.iter().any(|&s| is_domain_sym(dom, s)) {
+                        raw_domain_all_heap_readers[dom.idx()].extend_from_slice(cands);
+                    }
+                }
+                if sat_syms.iter().any(|&s| is_context_sym(s)) {
+                    raw_context_all_heap_readers.extend_from_slice(cands);
+                }
+            } else if let Some(dom) = channel_domain_of_sym(sym) {
+                raw_domain_all_heap_readers[dom.idx()].extend_from_slice(cands);
+            } else if is_context_sym(sym) {
+                raw_context_all_heap_readers.extend_from_slice(cands);
+            }
+        }
+        let channel_domain_all_heap_readers =
+            raw_domain_all_heap_readers.map(PidGroupedPostings::from_vec);
+        let channel_context_all_heap_readers =
+            PidGroupedPostings::from_vec(raw_context_all_heap_readers);
+        let channel_heap_readers_by_sym = finalize_grouped_postings(raw_channel_heap_readers);
+
+        let mut write_wildcard_domains_by_heap_site: DetHashMap<InstId, u16> =
+            DetHashMap::default();
+        for dom in ChannelDomain::ALL {
+            if self.reactive.has_dynamic_writer(dom)
+                && !channel_domain_all_heap_readers[dom.idx()].is_empty()
+            {
+                let bit = 1u16 << (dom.idx() as u16);
+                self.for_each_raw_channel_write_heap_site(channel_any_sym(dom), |ws| {
+                    *write_wildcard_domains_by_heap_site.entry(ws).or_default() |= bit;
+                });
+            }
+        }
+        let mut write_wildcard_context_sites: DetHashSet<InstId> = DetHashSet::default();
+        if self.reactive.has_dynamic_context_writer && !channel_context_all_heap_readers.is_empty()
+        {
+            self.for_each_raw_channel_write_heap_site(CONTEXT_ANY_SYM, |ws| {
+                write_wildcard_context_sites.insert(ws);
+            });
+        }
+
+        let mut raw_write_channels_by_heap_site: DetHashMap<InstId, Vec<Sym>> =
+            DetHashMap::default();
+        if !channel_heap_readers_by_sym.is_empty() {
+            let mut read_chan_syms: Vec<Sym> =
+                channel_heap_readers_by_sym.keys().copied().collect();
+            read_chan_syms.sort_unstable();
+            for want in read_chan_syms {
+                if want == ANY_REGISTERED_HANDLE_CHANNEL_SYM {
+                    let mut ws_union: Vec<InstId> = Vec::new();
+                    for &csym in self.reactive.saturated_all_channel_syms() {
+                        if csym == CONTEXT_ANY_SYM
+                            || channel_domain_of_sym(csym)
+                                .is_some_and(|dom| csym == channel_any_sym(dom))
+                        {
+                            self.for_each_wildcard_union_write_heap_site(csym, |ws| {
+                                ws_union.push(ws);
+                            });
+                        } else {
+                            self.for_each_raw_channel_write_heap_site(csym, |ws| ws_union.push(ws));
+                        }
+                    }
+                    ws_union.sort_unstable();
+                    ws_union.dedup();
+                    for ws in ws_union {
+                        raw_write_channels_by_heap_site
+                            .entry(ws)
+                            .or_default()
+                            .push(ANY_REGISTERED_HANDLE_CHANNEL_SYM);
+                    }
+                } else if want == CONTEXT_ANY_SYM
+                    || channel_domain_of_sym(want).is_some_and(|dom| want == channel_any_sym(dom))
+                {
+                    self.for_each_wildcard_union_write_heap_site(want, |ws| {
+                        raw_write_channels_by_heap_site
+                            .entry(ws)
+                            .or_default()
+                            .push(want);
+                    });
+                } else {
+                    self.for_each_raw_channel_write_heap_site(want, |ws| {
+                        raw_write_channels_by_heap_site
+                            .entry(ws)
+                            .or_default()
+                            .push(want);
+                    });
+                }
+            }
+        }
+        let write_channels_by_heap_site: DetHashMap<InstId, Box<[Sym]>> =
+            raw_write_channels_by_heap_site
+                .into_iter()
+                .map(|(ws, mut syms)| {
+                    syms.sort_unstable();
+                    syms.dedup();
+                    (ws, syms.into_boxed_slice())
+                })
+                .collect();
+
         ChannelObserverIndex {
             #[cfg(debug_assertions)]
             active_funcs_count: active_user_funcs.len(),
@@ -1806,6 +1917,12 @@ impl<'m> TaintProblem<'m> {
             modvar_by_slot: finalize_grouped_postings(raw_modvar_by_slot),
             lexvar_by_slot: finalize_grouped_postings(raw_lexvar_by_slot),
             heap_by_site: finalize_site_postings(raw_heap_by_site, is_any_index_prop),
+            write_channels_by_heap_site,
+            write_wildcard_domains_by_heap_site,
+            write_wildcard_context_sites,
+            channel_heap_readers_by_sym,
+            channel_domain_all_heap_readers,
+            channel_context_all_heap_readers,
             unknown_empty_by_prop: finalize_grouped_postings(raw_unk_empty_by_prop),
             unknown_empty_dyn_wildcards: PidGroupedPostings::from_vec(raw_unk_empty_dyn_wildcards),
             unknown_empty_unfiltered: PidGroupedPostings::from_vec(raw_unk_empty_unfiltered),

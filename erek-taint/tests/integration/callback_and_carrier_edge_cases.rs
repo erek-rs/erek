@@ -2134,9 +2134,9 @@ fn p3_taint_4f_prepared_module_dropped_index_runs_cleanly_at_rungs_0_1_2() {
 }
 
 /// `P3-TAINT-1` (post-convergence certifying): When `class Sub extends getBase()`
-/// only links to `Base` after `getBase()`'s `func_ret_prov` resolves in Round 0 Step 6,
+/// only links to `Base` after `getBase()`'s `func_ret_prov` resolves in Iteration 0 Step 6,
 /// `Sub`'s unsealed instance (`Object.defineProperty(subInst, ...)`) unseals `Base` in
-/// Round 1 Step 4 and MUST invalidate `Base.dispatch`'s provisional Round-0
+/// Iteration 1 Step 4 and MUST invalidate `Base.dispatch`'s provisional iteration-0
 /// `this.run(x)` closed-call certification.
 #[test]
 fn p3_taint_1_post_convergence_certifying_drops_provisional_closed_call() {
@@ -2385,7 +2385,7 @@ fn p3_taint_1_post_convergence_certifying_drops_provisional_closed_call() {
         let hit_calls: Vec<_> = report.hits.iter().map(|h| h.call).collect();
         assert!(
             hit_calls.contains(&sink_iid),
-            "rung {rung}: Round-0 provisional closed call in `Base.dispatch` must be invalidated once `Sub extends getBase()` unseals `Base`: {hit_calls:?}"
+            "rung {rung}: iteration-0 provisional closed call in `Base.dispatch` must be invalidated once `Sub extends getBase()` unseals `Base`: {hit_calls:?}"
         );
     }
 }

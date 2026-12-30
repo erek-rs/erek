@@ -53,11 +53,12 @@ const MAX_ENV_DEPTH: usize = 8;
 /// Maximum alternative `NewLexEnv` sites retained at a single lexical level.
 const MAX_ENV_SITES_PER_SLOT: usize = 4;
 
-/// Number of closure-capture propagation rounds for the fast lexical-slot index.
-const LEX_CAPTURE_ROUNDS: usize = 2;
+/// Maximum worklist pops per function for the dirty-function lexical capture worklist
+/// (`DualEnvStack` has height `<= 2 * MAX_ENV_DEPTH * MAX_ENV_SITES_PER_SLOT = 64`).
+const MAX_LEX_CAPTURE_POPS_PER_FUNC: usize = 64;
 
 /// Number of monotone field/return provenance rounds.
-const PROV_ROUNDS: usize = 3;
+const PROV_ROUNDS: usize = 8;
 
 /// Maximum total `ClassId` arms retained across `expanded_union_cache`
 /// (`<= 32,768` `ClassId`s = `128 KiB`), preventing `Θ(N²)` cache growth on
@@ -1623,6 +1624,7 @@ pub(crate) struct ClassHierarchyIndex<'m> {
     unsealed_static_class_fields: HashSet<(Sym, Sym)>,
     func_returns: Vec<BTreeSet<Prov>>,
     func_returns_complete: Vec<bool>,
+    prov_converged: bool,
     static_cone_cache: RefCell<ClassSliceCacheMap>,
     cha_virtual_cache: RefCell<ChaVirtualCacheMap>,
     cha_named_cache: RefCell<ChaNamedCacheMap>,
@@ -1670,6 +1672,15 @@ impl<'m> ClassHierarchyIndex<'m> {
         module: &'m Module,
         links: &'m ModuleLinkTable,
         reactive: &'m ReactiveModelIndex,
+    ) -> Self {
+        Self::build_with_reactive_and_prov_rounds(module, links, reactive, PROV_ROUNDS)
+    }
+
+    pub(crate) fn build_with_reactive_and_prov_rounds(
+        module: &'m Module,
+        links: &'m ModuleLinkTable,
+        reactive: &'m ReactiveModelIndex,
+        prov_rounds: usize,
     ) -> Self {
         let num_funcs = module.functions.len();
         let num_insts = module.insts.len();
@@ -1755,7 +1766,7 @@ impl<'m> ClassHierarchyIndex<'m> {
                 func_has_incomplete_exit[fi] = true;
             }
         }
-        let mut capture_sites: Vec<(InstId, FuncId)> = Vec::new();
+        let mut capture_sites_by_parent: Vec<Vec<(InstId, FuncId)>> = vec![Vec::new(); num_funcs];
         let mut child_funcs_of: Vec<Vec<FuncId>> = vec![Vec::new(); num_funcs];
         let mut has_env_mut_ops = vec![false; num_funcs];
         let mut any_ssa_env = false;
@@ -1788,7 +1799,7 @@ impl<'m> ClassHierarchyIndex<'m> {
                                 &mut ctor_to_classes,
                                 &mut method_owner,
                                 &mut enclosing_sendable_class,
-                                &mut capture_sites,
+                                &mut capture_sites_by_parent[fi],
                                 &mut child_funcs_of[fi],
                                 iid,
                             );
@@ -1862,7 +1873,7 @@ impl<'m> ClassHierarchyIndex<'m> {
                             define_methods.push((fid, *object, *name, *func));
                             if let Some(body) = peel_closure_func(module, *func) {
                                 mark_lex_or_cap = true;
-                                capture_sites.push((iid, body));
+                                capture_sites_by_parent[fi].push((iid, body));
                                 push_unique_func(&mut child_funcs_of[fi], body);
                             }
                         }
@@ -1870,7 +1881,7 @@ impl<'m> ClassHierarchyIndex<'m> {
                             for &inner in [getter, setter] {
                                 if let Some(body) = peel_closure_func(module, inner) {
                                     mark_lex_or_cap = true;
-                                    capture_sites.push((iid, body));
+                                    capture_sites_by_parent[fi].push((iid, body));
                                     push_unique_func(&mut child_funcs_of[fi], body);
                                 }
                             }
@@ -1880,7 +1891,7 @@ impl<'m> ClassHierarchyIndex<'m> {
                                 any_ssa_env = true;
                             }
                             mark_lex_or_cap = true;
-                            capture_sites.push((iid, *body));
+                            capture_sites_by_parent[fi].push((iid, *body));
                             push_unique_func(&mut child_funcs_of[fi], *body);
                         }
                         Op::AllocClosure { func }
@@ -1888,7 +1899,7 @@ impl<'m> ClassHierarchyIndex<'m> {
                         | Op::CreateAsyncGenerator { func } => {
                             if let Some(body) = peel_closure_func(module, *func) {
                                 mark_lex_or_cap = true;
-                                capture_sites.push((iid, body));
+                                capture_sites_by_parent[fi].push((iid, body));
                                 push_unique_func(&mut child_funcs_of[fi], body);
                             }
                         }
@@ -2133,7 +2144,7 @@ impl<'m> ClassHierarchyIndex<'m> {
             }
         }
 
-        // ── Pass 1C: Fast lexical-slot index (monotonic RPO worklist + 2 capture rounds) ────
+        // ── Pass 1C: Fast lexical-slot index (monotonic RPO + dirty-function capture FIFO) ──
         let mut rpo_by_func: Vec<Option<(Vec<BlockId>, ExceptionHandlerMap)>> =
             Vec::with_capacity(num_funcs);
         for (fi, &has_mut) in has_env_mut_ops.iter().enumerate() {
@@ -2148,6 +2159,8 @@ impl<'m> ClassHierarchyIndex<'m> {
 
         let mut captured_entry: Vec<DualEnvStack> = vec![DualEnvStack::default(); num_funcs];
         let mut stack_at: HashMap<InstId, DualEnvStack> = HashMap::new();
+        let mut dirty_wl: VecDeque<usize> = VecDeque::new();
+        let mut in_dirty_wl = vec![false; num_funcs];
 
         for (fi, rpo_entry) in rpo_by_func.iter().enumerate() {
             if let Some((rpo, exc_map)) = rpo_entry {
@@ -2159,48 +2172,61 @@ impl<'m> ClassHierarchyIndex<'m> {
                     &is_lex_or_cap,
                     &mut stack_at,
                 );
+                for &(cap_iid, child_fn) in &capture_sites_by_parent[fi] {
+                    let ci = child_fn.index();
+                    if ci < num_funcs
+                        && let Some(cap_stack) = stack_at.get(&cap_iid)
+                        && merge_dual_env_stacks(&mut captured_entry[ci], cap_stack)
+                        && !in_dirty_wl[ci]
+                    {
+                        in_dirty_wl[ci] = true;
+                        dirty_wl.push_back(ci);
+                    }
+                }
             }
         }
 
-        for _ in 0..LEX_CAPTURE_ROUNDS {
-            let mut dirty = vec![false; num_funcs];
-            for &(cap_iid, child_fn) in &capture_sites {
-                if let Some(cap_stack) = stack_at.get(&cap_iid).cloned()
-                    && let Some(dst) = captured_entry.get_mut(child_fn.index())
-                    && merge_dual_env_stacks(dst, &cap_stack)
-                    && let Some(d) = dirty.get_mut(child_fn.index())
-                {
-                    *d = true;
-                }
-            }
-            if !dirty.iter().any(|&d| d) {
+        let max_capture_pops = num_funcs
+            .saturating_mul(MAX_LEX_CAPTURE_POPS_PER_FUNC)
+            .max(256);
+        let mut capture_pops = 0usize;
+        while capture_pops < max_capture_pops {
+            let Some(fi) = dirty_wl.pop_front() else {
                 break;
-            }
-            for (fi, &is_dirty) in dirty.iter().enumerate() {
-                if !is_dirty {
-                    continue;
-                }
-                if let Some((rpo, exc_map)) = &rpo_by_func[fi] {
-                    compute_func_env_stacks(
-                        module,
-                        rpo,
-                        exc_map,
-                        &captured_entry[fi],
-                        &is_lex_or_cap,
-                        &mut stack_at,
-                    );
-                } else {
-                    let entry_stack = &captured_entry[fi];
-                    for &iid in &func_lex_or_cap_insts[fi] {
-                        match stack_at.get_mut(&iid) {
-                            Some(existing) => {
-                                merge_dual_env_stacks(existing, entry_stack);
-                            }
-                            None => {
-                                stack_at.insert(iid, entry_stack.clone());
-                            }
+            };
+            in_dirty_wl[fi] = false;
+            capture_pops += 1;
+            if let Some((rpo, exc_map)) = &rpo_by_func[fi] {
+                compute_func_env_stacks(
+                    module,
+                    rpo,
+                    exc_map,
+                    &captured_entry[fi],
+                    &is_lex_or_cap,
+                    &mut stack_at,
+                );
+            } else {
+                let entry_stack = &captured_entry[fi];
+                for &iid in &func_lex_or_cap_insts[fi] {
+                    match stack_at.get_mut(&iid) {
+                        Some(existing) => {
+                            merge_dual_env_stacks(existing, entry_stack);
+                        }
+                        None => {
+                            stack_at.insert(iid, entry_stack.clone());
                         }
                     }
+                }
+            }
+            for &(cap_iid, child_fn) in &capture_sites_by_parent[fi] {
+                let ci = child_fn.index();
+                if ci < num_funcs
+                    && let Some(cap_stack) = stack_at.get(&cap_iid)
+                    && merge_dual_env_stacks(&mut captured_entry[ci], cap_stack)
+                    && !in_dirty_wl[ci]
+                {
+                    in_dirty_wl[ci] = true;
+                    dirty_wl.push_back(ci);
                 }
             }
         }
@@ -2302,6 +2328,7 @@ impl<'m> ClassHierarchyIndex<'m> {
             unsealed_static_class_fields: HashSet::new(),
             func_returns: vec![BTreeSet::new(); num_funcs],
             func_returns_complete: vec![false; num_funcs],
+            prov_converged: false,
             static_cone_cache: RefCell::new(HashMap::new()),
             cha_virtual_cache: RefCell::new(HashMap::new()),
             cha_named_cache: RefCell::new(HashMap::new()),
@@ -2434,8 +2461,12 @@ impl<'m> ClassHierarchyIndex<'m> {
             index.classes[ci].sub_classes = subs.into_iter().collect();
         }
 
-        // ── Pass 2B: 3 bounded monotone rounds of field/return provenance ─
-        for _ in 0..PROV_ROUNDS {
+        // ── Pass 2B: Bounded monotone rounds of field/return provenance ──
+        let mut prov_converged = prov_rounds > 0
+            && prop_stores.is_empty()
+            && static_field_stores.is_empty()
+            && return_values.is_empty();
+        for _ in 0..prov_rounds {
             let mut changed = false;
             for &(func, object, name, value) in &prop_stores {
                 let obj_provs = index.infer_prov(func, object);
@@ -2539,18 +2570,28 @@ impl<'m> ClassHierarchyIndex<'m> {
                 changed = true;
             }
             if !changed {
+                prov_converged = true;
                 break;
             }
+        }
+
+        // Conservative `!prov_converged` soundness floor: if field/return provenance
+        // did not converge within `prov_rounds`, clear all `func_returns_complete`
+        // flags and treat all static/instance fields as unsealed.
+        index.prov_converged = prov_converged;
+        if !prov_converged {
+            index.func_returns_complete.fill(false);
         }
 
         // Certify which static/instance fields only ever receive closed concrete
         // `NewObject` values across closed non-external static receivers (with
         // zero dynamic property stores or external object escapes).
-        let module_has_open_field_mutation = has_open_static_field_mutation(
-            module,
-            &index.static_types,
-            &index.canonical_static_record,
-        );
+        let module_has_open_field_mutation = !prov_converged
+            || has_open_static_field_mutation(
+                module,
+                &index.static_types,
+                &index.canonical_static_record,
+            );
         for &(func, object, name, value) in &prop_stores {
             if !index.is_sealed_instance_store(
                 module_has_open_field_mutation,
@@ -4704,6 +4745,7 @@ impl<'m> ClassHierarchyIndex<'m> {
         root_val: ValueId,
         allow_sealed_fields: bool,
     ) -> Option<BTreeSet<ClassId>> {
+        let allow_sealed_fields = allow_sealed_fields && self.prov_converged;
         enum ClosedCont {
             Root,
             CheckCast { target: ClassId },
@@ -10321,4 +10363,318 @@ fn union_prov_set_checked(
         changed = true;
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{add_func_named, emit, emit_void, entry_of, mk_module};
+    use erek_ir::module::{ClassData, FieldData, StaticNominalRole};
+    use erek_ir::{Dialect, EnvBase};
+
+    #[test]
+    fn lex_capture_worklist_resolves_six_hop_closure_capture_chain() {
+        let mut m = mk_module();
+        let target_fn = add_func_named(&mut m, "target_leaf_callee");
+        let bt = entry_of(&m, target_fn);
+        emit_void(&mut m, bt, Op::Return { value: None });
+
+        // Reverse arena order (`f5 .. f0`) so propagation requires 5 dirty-parent hops
+        // (> legacy `LEX_CAPTURE_ROUNDS = 2` dense scan!).
+        let mut chain = Vec::new();
+        for depth in (0..6).rev() {
+            chain.push(add_func_named(&mut m, &format!("capture_hop_{depth}")));
+        }
+        chain.reverse();
+
+        let b0 = entry_of(&m, chain[0]);
+        let _ = emit(
+            &mut m,
+            b0,
+            Op::NewLexEnv {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let target_clos = emit(
+            &mut m,
+            b0,
+            Op::DefineFunc {
+                body: target_fn,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        emit_void(
+            &mut m,
+            b0,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: target_clos,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let _ = emit(
+            &mut m,
+            b0,
+            Op::DefineFunc {
+                body: chain[1],
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        emit_void(&mut m, b0, Op::Return { value: None });
+
+        for d in 1..5 {
+            let bd = entry_of(&m, chain[d]);
+            let _ = emit(
+                &mut m,
+                bd,
+                Op::NewLexEnv {
+                    parent: EnvBase::Current,
+                    num_vars: 1,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let _ = emit(
+                &mut m,
+                bd,
+                Op::DefineFunc {
+                    body: chain[d + 1],
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+            );
+            emit_void(&mut m, bd, Op::Return { value: None });
+        }
+
+        let b5 = entry_of(&m, chain[5]);
+        let loaded_fn = emit(
+            &mut m,
+            b5,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 4,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        emit_void(&mut m, b5, Op::Return { value: None });
+
+        let links = ModuleLinkTable::build(&m);
+        let lex_env = crate::dataflow::lex_env::StaticLexEnvIndex::build(&m, &links);
+        let reactive =
+            ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(&m, &links, &lex_env);
+        let cha = ClassHierarchyIndex::build_with_reactive(&m, &links, &reactive);
+        assert_eq!(
+            cha.resolve_call(chain[5], loaded_fn, CallKind::Dynamic),
+            vec![target_fn]
+        );
+    }
+
+    #[test]
+    fn unconverged_prov_rounds_degrade_func_returns_complete_and_field_sealing_conservatively() {
+        let mut m = Module::new();
+
+        let obj_desc = m.sym.intern("Lstd/core/Object;");
+        let obj_cid = ClassId::new(m.classes.len() as u32);
+        let mut obj_cd = ClassData::new(obj_desc, obj_desc);
+        obj_cd.source_lang = SourceLang::ArkTS;
+        obj_cd.static_type = StaticClassType::Nominal(StaticNominalRole::ObjectRoot);
+        m.classes.push(obj_cd);
+
+        let isvc_desc = m.sym.intern("Lpkg/ISvc;");
+        let isvc_cid = ClassId::new(m.classes.len() as u32);
+        let mut isvc_cd = ClassData::new(isvc_desc, isvc_desc);
+        isvc_cd.source_lang = SourceLang::ArkTS;
+        isvc_cd.modifiers = Modifiers::PUBLIC
+            .union(Modifiers::ABSTRACT)
+            .union(Modifiers::INTERFACE);
+        isvc_cd.static_type = StaticClassType::Nominal(StaticNominalRole::Regular);
+        m.classes.push(isvc_cd);
+
+        let impl_desc = m.sym.intern("Lpkg/ImplA;");
+        let impl_cid = ClassId::new(m.classes.len() as u32);
+        let mut impl_cd = ClassData::new(impl_desc, impl_desc);
+        impl_cd.source_lang = SourceLang::ArkTS;
+        impl_cd.modifiers = Modifiers::PUBLIC;
+        impl_cd.super_class = Some(obj_cid);
+        impl_cd.interfaces = vec![isvc_cid];
+        impl_cd.static_type = StaticClassType::Nominal(StaticNominalRole::Regular);
+        m.classes.push(impl_cd);
+
+        let holder_desc = m.sym.intern("Lpkg/Holder;");
+        let svc_sym = m.sym.intern("svc");
+        let g_svc_sym = m.sym.intern("g_svc");
+        let holder_cid = ClassId::new(m.classes.len() as u32);
+        let mut holder_cd = ClassData::new(holder_desc, holder_desc);
+        holder_cd.source_lang = SourceLang::ArkTS;
+        holder_cd.modifiers = Modifiers::PUBLIC;
+        holder_cd.super_class = Some(obj_cid);
+        holder_cd.static_type = StaticClassType::Nominal(StaticNominalRole::Regular);
+        holder_cd.fields.push(FieldData {
+            name: svc_sym,
+            ty: Ty::Static(StaticTy::Reference(isvc_cid)),
+            modifiers: Modifiers::PUBLIC,
+            initial_value: None,
+            annotations: Vec::new(),
+        });
+        holder_cd.fields.push(FieldData {
+            name: g_svc_sym,
+            ty: Ty::Static(StaticTy::Reference(isvc_cid)),
+            modifiers: Modifiers::PUBLIC.union(Modifiers::STATIC),
+            initial_value: None,
+            annotations: Vec::new(),
+        });
+        m.classes.push(holder_cd);
+
+        let mk_static_fn = |m: &mut Module, name: &str| -> FuncId {
+            let sym = m.sym.intern(name);
+            let fid = FuncId::new(m.functions.len() as u32);
+            let mut fd = FunctionData::new(holder_cid, sym, FunctionKind::Function);
+            fd.dialect = Dialect::StaticArkTS;
+            fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+            m.functions.push(fd);
+            m.classes[holder_cid.index()].methods.push(fid);
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(erek_ir::function::Block::default());
+            m.func_mut(fid).unwrap().blocks.push(bid);
+            fid
+        };
+
+        // 4-hop `CallStatic` chain in forward `FuncId` order (`h0 -> h1 -> h2 -> h3 -> NewObject(ImplA)`)
+        // so 2 provenance rounds leave `changed == true` (`!prov_converged`), whereas 8 rounds converge!
+        let h0 = mk_static_fn(&mut m, "h0");
+        let h1 = mk_static_fn(&mut m, "h1");
+        let h2 = mk_static_fn(&mut m, "h2");
+        let h3 = mk_static_fn(&mut m, "h3");
+        let driver = mk_static_fn(&mut m, "driver");
+
+        for (caller, callee) in [(h0, h1), (h1, h2), (h2, h3)] {
+            let bb = entry_of(&m, caller);
+            let r = emit(
+                &mut m,
+                bb,
+                Op::CallStatic {
+                    callee,
+                    args: Box::new([]),
+                },
+            );
+            m.values[r.index()].ty = Ty::Static(StaticTy::Reference(isvc_cid));
+            emit_void(&mut m, bb, Op::Return { value: Some(r) });
+        }
+        {
+            let bb = entry_of(&m, h3);
+            let inst_v = emit(&mut m, bb, Op::NewObject { class: impl_cid });
+            m.values[inst_v.index()].ty = Ty::Static(StaticTy::Reference(impl_cid));
+            emit_void(
+                &mut m,
+                bb,
+                Op::Return {
+                    value: Some(inst_v),
+                },
+            );
+        }
+
+        let b_drv = entry_of(&m, driver);
+        let holder_v = emit(&mut m, b_drv, Op::NewObject { class: holder_cid });
+        m.values[holder_v.index()].ty = Ty::Static(StaticTy::Reference(holder_cid));
+        let svc_v = emit(
+            &mut m,
+            b_drv,
+            Op::CallStatic {
+                callee: h0,
+                args: Box::new([]),
+            },
+        );
+        m.values[svc_v.index()].ty = Ty::Static(StaticTy::Reference(isvc_cid));
+        emit_void(
+            &mut m,
+            b_drv,
+            Op::StoreField {
+                obj: holder_v,
+                class: holder_cid,
+                field: FieldId::new(0),
+                val: svc_v,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_drv,
+            Op::StoreStaticField {
+                class: holder_cid,
+                field: FieldId::new(1),
+                val: svc_v,
+            },
+        );
+        let ld_inst = emit(
+            &mut m,
+            b_drv,
+            Op::LoadField {
+                obj: holder_v,
+                class: holder_cid,
+                field: FieldId::new(0),
+            },
+        );
+        m.values[ld_inst.index()].ty = Ty::Static(StaticTy::Reference(isvc_cid));
+        let ld_stat = emit(
+            &mut m,
+            b_drv,
+            Op::LoadStaticField {
+                class: holder_cid,
+                field: FieldId::new(1),
+            },
+        );
+        m.values[ld_stat.index()].ty = Ty::Static(StaticTy::Reference(isvc_cid));
+        emit_void(&mut m, b_drv, Op::Return { value: None });
+
+        let links = ModuleLinkTable::build(&m);
+        let lex_env = crate::dataflow::lex_env::StaticLexEnvIndex::build(&m, &links);
+        let reactive =
+            ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(&m, &links, &lex_env);
+
+        // 1. Forced non-convergence (`prov_rounds = 2`): conservative floor must clear
+        //    all `func_returns_complete` flags and mark both fields unsealed!
+        let unconverged =
+            ClassHierarchyIndex::build_with_reactive_and_prov_rounds(&m, &links, &reactive, 2);
+        assert!(!unconverged.prov_converged);
+        assert!(unconverged.func_returns_complete.iter().all(|&c| !c));
+        assert!(unconverged.unsealed_instance_field_names.contains(&svc_sym));
+        assert!(
+            unconverged
+                .unsealed_static_class_fields
+                .contains(&(holder_desc, g_svc_sym))
+        );
+        assert_eq!(
+            unconverged.trace_closed_static_receivers(driver, ld_inst, true),
+            None
+        );
+        assert_eq!(
+            unconverged.trace_closed_static_receivers(driver, ld_stat, true),
+            None
+        );
+
+        // 2. Default `PROV_ROUNDS` (`8`): converges completely and seals both fields!
+        let converged = ClassHierarchyIndex::build_with_reactive(&m, &links, &reactive);
+        assert!(converged.prov_converged);
+        for f in [h0, h1, h2, h3] {
+            assert!(converged.func_returns_complete[f.index()]);
+        }
+        assert!(converged.unsealed_instance_field_names.is_empty());
+        assert!(converged.unsealed_static_class_fields.is_empty());
+        assert_eq!(
+            converged.trace_closed_static_receivers(driver, ld_inst, true),
+            Some(BTreeSet::from([impl_cid]))
+        );
+        assert_eq!(
+            converged.trace_closed_static_receivers(driver, ld_stat, true),
+            Some(BTreeSet::from([impl_cid]))
+        );
+    }
 }

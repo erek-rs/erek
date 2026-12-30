@@ -33,7 +33,7 @@ use super::scan::{
     class_named_methods, is_numeric_prop_sym, is_pure_primitive_op, is_super_call_kind,
 };
 use super::solver::{FireStep, Pta};
-use super::{LexKindKey, Obj, ObjLoc, Ptr, Slot};
+use super::{LexKindKey, Obj, ObjLoc, Ptr};
 
 /// Precomputed static eligibility and class-dispatch index for [`Handler::FilterThis`].
 #[derive(Default)]
@@ -1452,17 +1452,14 @@ impl<'m> Pta<'m> {
                     return;
                 };
                 let inst_loc = ObjLoc::Site(inst_site, inst_ctx);
-                let overridden_on_inst = self.tainted_locs.contains(&inst_loc)
-                    || self.copied_locs.contains(&inst_loc)
+                let overridden_on_inst = self.locs.is_tainted(inst_loc)
+                    || self.locs.is_copied(inst_loc)
                     || self.loc_accessors.contains_key(&(inst_loc, prop))
-                    || self
-                        .buckets
-                        .get(&inst_loc)
-                        .is_some_and(|b| b.contains(&Slot::Dynamic))
-                    || self.own_written_slots.get(&inst_loc).is_some_and(|ow| {
-                        ow.contains(&Slot::Named(prop))
-                            || ow.contains(&Slot::Dynamic)
-                            || (is_numeric_prop_sym(self.module, prop) && ow.contains(&Slot::Index))
+                    || self.locs.buckets(inst_loc).is_some_and(|b| b.has_dynamic())
+                    || self.locs.own_written_slots(inst_loc).is_some_and(|ow| {
+                        ow.has_named(prop)
+                            || ow.has_dynamic()
+                            || (is_numeric_prop_sym(self.module, prop) && ow.has_index())
                     });
                 if overridden_on_inst
                     || self
@@ -1471,10 +1468,7 @@ impl<'m> Pta<'m> {
                 {
                     self.add_fact(dst, o);
                 } else {
-                    self.filter_this_wild_waiters
-                        .entry(inst_loc)
-                        .or_default()
-                        .push((handler_id, o));
+                    self.locs.push_wild_waiter(inst_loc, (handler_id, o));
                     if self.this_filter.may_have_named_override(prop) {
                         self.filter_this_named_waiters
                             .entry((inst_loc, prop))
@@ -1482,10 +1476,7 @@ impl<'m> Pta<'m> {
                             .push((handler_id, o));
                     }
                     if is_numeric_prop_sym(self.module, prop) {
-                        self.filter_this_index_waiters
-                            .entry(inst_loc)
-                            .or_default()
-                            .push((handler_id, o));
+                        self.locs.push_index_waiter(inst_loc, (handler_id, o));
                     }
                 }
             }
@@ -1495,7 +1486,8 @@ impl<'m> Pta<'m> {
     /// One-shot drain of wildcard `FilterThis` waiters when `loc` permanently
     /// gains `Slot::Dynamic`, `copied_locs`, or `tainted_locs`.
     pub(super) fn drain_filter_this_wild_waiters(&mut self, loc: ObjLoc) {
-        if let Some(waiters) = self.filter_this_wild_waiters.remove(&loc) {
+        let waiters = self.locs.take_wild_waiters(loc);
+        if !waiters.is_empty() {
             for &(id, o) in &waiters {
                 self.graph.clear_fired(id, o);
             }
@@ -1521,7 +1513,8 @@ impl<'m> Pta<'m> {
     /// One-shot drain of numeric-index `FilterThis` waiters when `loc` permanently
     /// gains an own `Slot::Index`.
     pub(super) fn drain_filter_this_index_waiters(&mut self, loc: ObjLoc) {
-        if let Some(waiters) = self.filter_this_index_waiters.remove(&loc) {
+        let waiters = self.locs.take_index_waiters(loc);
+        if !waiters.is_empty() {
             for &(id, o) in &waiters {
                 self.graph.clear_fired(id, o);
             }

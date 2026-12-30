@@ -727,25 +727,18 @@ impl<'m> TaintProblem<'m> {
             return finish(FuncBitSet::new(n_funcs));
         }
 
-        let probe = FuncId::new(0);
         let first = fact.fields.elements().first().copied();
         let has_env = sites.iter().any(|s| self.is_env_alloc_site(s));
         if !has_env && let Some(FieldKey::Named(prop)) = first {
             let mut exp_union = FuncBitSet::new(n_funcs);
             for &s in &escaping_sites {
-                let _ = self.explicit_callee_uses_heap_site(s, probe);
-                if let Some(r) = self.heap_site_cone.borrow().get(&s) {
-                    exp_union.or_with(r);
-                }
+                self.or_with_heap_site_cone(s, &mut exp_union);
             }
             self.with_prop_read_cone(prop, |pr| exp_union.and_with(pr));
             let mut out = exp_union;
             if !is_synthetic_slot_sym(prop) {
                 for &s in &escaping_sites {
-                    let _ = self.callee_passes_site_to_sink_or_summary(s, probe);
-                    if let Some(r) = self.sink_or_sum_site_cone.borrow().get(&s) {
-                        out.or_with(r);
-                    }
+                    self.or_with_sink_or_sum_site_cone(s, &mut out);
                 }
             }
             if escaping_sites
@@ -774,10 +767,7 @@ impl<'m> TaintProblem<'m> {
                     }
                     continue;
                 }
-                let _ = self.explicit_callee_uses_heap_site(s, probe);
-                if let Some(r) = self.heap_site_cone.borrow().get(&s) {
-                    out.or_with(r);
-                }
+                self.or_with_heap_site_cone(s, &mut out);
                 if is_r2 && self.is_variadic_args_site(s) {
                     continue;
                 }
@@ -952,10 +942,9 @@ impl<'m> TaintProblem<'m> {
                 let mut push_heap_site_cone = |out: &mut Vec<InstId>| {
                     if !pushed_heap_cone {
                         pushed_heap_cone = true;
-                        let _ = self.explicit_callee_uses_heap_site(site, FuncId::new(0));
-                        if let Some(cone) = self.heap_site_cone.borrow().get(&site) {
-                            push_cone(cone, out);
-                        }
+                        self.for_each_heap_site_cone_in(site, &self.harness.callee_set, |fi| {
+                            push_callee(FuncId::new(fi as u32), out)
+                        });
                     }
                 };
 
@@ -1129,7 +1118,6 @@ impl<'m> TaintProblem<'m> {
                                 self.ensure_lex_env_reader_index();
                             }
                         } else {
-                            let _ = self.explicit_callee_uses_heap_site(s, caller_fid);
                             has_non_env = true;
                         }
                     }
@@ -1138,14 +1126,6 @@ impl<'m> TaintProblem<'m> {
                         Some(&FieldKey::Named(prop)) if has_non_env => {
                             let _ = self.can_callee_read_prop(prop, caller_fid);
                             let _ = self.can_callee_unknown_read_named_prop(prop, caller_fid);
-                            if !is_synthetic_slot_sym(prop) {
-                                for s in sites.iter() {
-                                    if !self.is_env_alloc_site(s) {
-                                        let _ = self
-                                            .callee_passes_site_to_sink_or_summary(s, caller_fid);
-                                    }
-                                }
-                            }
                             Some(prop)
                         }
                         _ => None,
@@ -1171,11 +1151,7 @@ impl<'m> TaintProblem<'m> {
                                 }
                                 return false;
                             }
-                            let exp_anc = self
-                                .heap_site_cone
-                                .borrow()
-                                .get(&s)
-                                .is_some_and(|r| r.intersects(strict_anc));
+                            let exp_anc = self.heap_site_cone_intersects(s, strict_anc);
                             let may_unk = self.site_may_reach_unknown(s);
                             if may_unk {
                                 if let Some(prop) = first_named {
@@ -1197,11 +1173,7 @@ impl<'m> TaintProblem<'m> {
                             }
                             if let Some(prop) = first_named {
                                 if !is_synthetic_slot_sym(prop)
-                                    && self
-                                        .sink_or_sum_site_cone
-                                        .borrow()
-                                        .get(&s)
-                                        .is_some_and(|r| r.intersects(strict_anc))
+                                    && self.sink_or_sum_site_cone_intersects(s, strict_anc)
                                 {
                                     return true;
                                 }

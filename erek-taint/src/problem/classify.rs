@@ -388,6 +388,7 @@ impl<'m> TaintProblem<'m> {
         }
         if let Some(cfd) = self.module.func(caller) {
             let oracle = self.oracle.borrow();
+            let mut visiting = std::collections::HashSet::new();
             for &b in &cfd.blocks {
                 let Some(bb) = self.module.block(b) else {
                     continue;
@@ -445,9 +446,14 @@ impl<'m> TaintProblem<'m> {
                         .iter()
                         .any(|&asite| oracle.known_sites_at(sobj, siid).contains(asite));
                     if matches_site {
-                        for f in gap::resolve_callback_funcs(self.module, &oracle, sval, call) {
-                            out.insert(f);
-                        }
+                        gap::resolve_callback_funcs_into(
+                            self.module,
+                            &oracle,
+                            sval,
+                            call,
+                            &mut visiting,
+                            &mut out,
+                        );
                     }
                 }
             }
@@ -517,6 +523,10 @@ impl<'m> TaintProblem<'m> {
     #[inline(never)]
     pub(super) fn classify_interop_prop_key(&self, raw_key: ValueId) -> FieldKey {
         let mut cur = raw_key;
+        // Soundness of bounded 6-step peel (#166): unwraps at most 6 nested 1-arg
+        // `ESValue.wrap*` / `JSRuntime.newJSValue*` boxing calls. Deeper nesting
+        // leaves `cur` at a call result, which `classify_dyn_prop_key_precise`
+        // conservatively classifies as `FieldKey::AnyDynamic`.
         for _ in 0..6 {
             cur = erek_ir::query::peel_static_carriers(self.module, cur);
             let Some(ValueDef::Inst(def_iid)) = self.module.value(cur).map(|v| v.def) else {
@@ -1613,6 +1623,8 @@ impl<'m> TaintProblem<'m> {
 
     pub(super) fn can_skip_call_callee_this(&self, iid: InstId) -> bool {
         if self.module.inst(iid).is_none()
+            || self.reactive.is_uncertain_reactive_call(iid)
+            || self.reactive.is_uncertain_handle_call(iid)
             || self.reactive.is_modeled_reactive_ctr_call(iid)
             || self.is_sink_call_site(iid)
             || self.source_cb_edges.contains_key(&iid)
@@ -2292,24 +2304,14 @@ impl<'m> TaintProblem<'m> {
                                 .get(&s)
                                 .is_some_and(|r| r.intersects(anc))
                         } else {
-                            let _ = self.explicit_callee_uses_heap_site(s, caller_fid);
-                            self.heap_site_cone
-                                .borrow()
-                                .get(&s)
-                                .is_some_and(|r| r.intersects(anc))
+                            self.heap_site_cone_intersects(s, anc)
                         };
 
                     if let Some(prop) = named_non_env {
-                        if !is_synthetic_slot_sym(prop) {
-                            let _ = self.callee_passes_site_to_sink_or_summary(s, caller_fid);
-                            if self
-                                .sink_or_sum_site_cone
-                                .borrow()
-                                .get(&s)
-                                .is_some_and(|r| r.intersects(anc))
-                            {
-                                return true;
-                            }
+                        if !is_synthetic_slot_sym(prop)
+                            && self.sink_or_sum_site_cone_intersects(s, anc)
+                        {
+                            return true;
                         }
                         exp_anc && self.with_prop_read_cone(prop, |pr| pr.intersects(anc))
                     } else {

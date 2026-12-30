@@ -294,6 +294,9 @@ impl<'m> TaintProblem<'m> {
             if !visited.insert(pv) {
                 continue;
             }
+            // Soundness of bounded 32-node / 3-hop must-primitive peel (#166): hitting any
+            // node, depth, or caller-fan-out cap returns `false`, conservatively refusing to
+            // prune taint on values not proven strictly primitive.
             if visited.len() > 32 {
                 return false;
             }
@@ -787,6 +790,8 @@ impl<'m> TaintProblem<'m> {
     }
 
     pub(super) fn closed_param_sites_uncached(&self, pv: ValueId) -> Option<AllocSiteSet> {
+        // Soundness of bounded 3-hop / 256-caller closed-param peel (#166): exceeding
+        // either bound returns `None`, conservatively refusing closed-site narrowing.
         const MAX_DEPTH: u8 = 3;
         const MAX_CALLERS: usize = 256;
         self.ensure_param_owner();

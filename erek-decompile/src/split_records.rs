@@ -110,7 +110,7 @@ fn expr_has_require_call(root: &Expr) -> bool {
             }
             _ => {}
         }
-        stack.extend(crate::folds::expr_children(cur));
+        crate::folds::push_expr_children(cur, &mut stack);
     }
     false
 }

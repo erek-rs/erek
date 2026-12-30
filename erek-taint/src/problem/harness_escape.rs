@@ -968,23 +968,12 @@ impl<'m> TaintProblem<'m> {
                     }
                 }
 
-                let _ = self.explicit_callee_uses_heap_site(s, probe_fid);
-                let exp_h = self
-                    .heap_site_cone
-                    .borrow()
-                    .get(&s)
-                    .is_some_and(|r| r.intersects(h_callees));
+                let exp_h = self.heap_site_cone_intersects(s, h_callees);
                 if let Some(prop) = named_non_env {
-                    if !is_synthetic_slot_sym(prop) {
-                        let _ = self.callee_passes_site_to_sink_or_summary(s, probe_fid);
-                        if self
-                            .sink_or_sum_site_cone
-                            .borrow()
-                            .get(&s)
-                            .is_some_and(|r| r.intersects(h_callees))
-                        {
-                            return true;
-                        }
+                    if !is_synthetic_slot_sym(prop)
+                        && self.sink_or_sum_site_cone_intersects(s, h_callees)
+                    {
+                        return true;
                     }
                     exp_h && self.with_prop_read_cone(prop, |pr| pr.intersects(h_callees))
                 } else {

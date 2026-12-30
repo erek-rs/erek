@@ -50,6 +50,7 @@ mod ctor_return;
 mod env;
 mod escape;
 mod graph;
+mod loc_table;
 mod oracle;
 mod reactive;
 mod scan;

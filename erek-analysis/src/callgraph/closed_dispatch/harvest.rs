@@ -1393,7 +1393,9 @@ impl ClosedHarvest {
             }
         }
 
-        let mut has_any_opaque_or_dyn_accessor = !reactive.opaque_inst_member_classes.is_empty()
+        let mut has_any_opaque_or_dyn_accessor = reactive.global_opaque_inst_members
+            || !reactive.opaque_inst_member_classes.is_empty()
+            || reactive.has_escaped_unknown_proto_opaque()
             || classes.iter().any(|c| c.has_opaque_instance_key);
         let mut possible_internal_setter_props: HashSet<Sym> = HashSet::new();
         for c in &classes {

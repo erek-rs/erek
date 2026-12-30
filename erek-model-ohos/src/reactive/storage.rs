@@ -4,25 +4,21 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use erek_analysis::callgraph::reactive::{
-    CandChannelHandleCall, CandChannelOp, ChannelApiCall, ReactiveAccessorBridge,
-    ReactiveWrapperKind, WrapperCallSite, WrapperMethodSite,
+    CandChannelHandleCall, CandChannelOp, ChannelApiCall, ReactiveWrapperKind, WrapperCallSite,
+    WrapperMethodSite,
 };
-use erek_analysis::dataflow::const_strings::{AccessorKey, AccessorPair, ConstStringAnalysis};
-use erek_analysis::dataflow::{StaticLexEnvIndex, is_definitely_pure_primitive_val, peel_movs};
-use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::{CallKind, ClassId, FuncId, InstId, Modifiers, Module, Op, Sym, ValueDef, ValueId};
+use erek_analysis::dataflow::const_strings::ConstStringAnalysis;
+use erek_analysis::dataflow::is_definitely_pure_primitive_val;
+use erek_ir::{CallKind, FuncId, InstId, Modifiers, Module, Op, Sym, ValueDef, ValueId};
 
 use crate::ohmurl::OhmUrl;
 
-use super::OhosChannelDomains;
 use super::sdk::{
     IndexedSdkAndStorage, SdkStorageCtx, init_and_index_sdk_super, is_local_storage_method_name,
     record_writer,
 };
 use super::storage_handles::{propagate_storage_handles, resolve_storage_global_with_carriers};
-use super::view_methods::view_family_defines_member_in;
-
-type AccessorLookup = HashMap<AccessorKey, AccessorPair>;
+use super::view_methods::ViewFamilyMemberIndex;
 
 fn is_arkui_storage_sdk_origin(stripped: &str) -> bool {
     stripped.starts_with("arkui/")
@@ -88,55 +84,12 @@ pub(crate) fn classify_static_app_storage_call<'m, 'a>(
     Some((mname, explicit_args))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal reactive indexing pass taking pre-collected class/bridge tables"
-)]
 pub(super) fn index_sdk_super_and_storage(
-    module: &Module,
-    links: &ModuleLinkTable,
-    lex_env: &StaticLexEnvIndex,
-    channels: OhosChannelDomains,
-    explicit_global_written_syms: &HashSet<Sym>,
-    sdk_ident_carriers: &HashMap<ValueId, String>,
-    class_sites_ordered: &[(InstId, FuncId, FuncId, Option<ValueId>)],
-    view_class_sites: &HashSet<InstId>,
+    ctx: SdkStorageCtx<'_>,
     sdk_lifecycle_class_sites: HashSet<InstId>,
-    view_related_funcs: &HashSet<FuncId>,
-    view_inst_func_owners: &HashMap<FuncId, Vec<InstId>>,
-    class_super_site: &HashMap<InstId, InstId>,
-    proto_to_cls: &HashMap<ValueId, InstId>,
-    val_cls: &HashMap<ValueId, Vec<InstId>>,
-    own_non_bridge_inst_members: &HashSet<(InstId, Sym)>,
-    opaque_inst_member_classes: &HashSet<InstId>,
-    bridges_by_class_prop: &HashMap<(InstId, Sym), ReactiveAccessorBridge>,
-    accessor_lookup: &AccessorLookup,
-    observed_decorator_calls: &HashSet<InstId>,
-    carrier_insts: &[(ClassId, InstId)],
     wrapper_calls: &mut BTreeMap<InstId, WrapperCallSite>,
     wrapper_method_calls: &mut BTreeMap<InstId, WrapperMethodSite>,
 ) -> IndexedSdkAndStorage {
-    let ctx = SdkStorageCtx {
-        module,
-        links,
-        lex_env,
-        channels,
-        explicit_global_written_syms,
-        sdk_ident_carriers,
-        class_sites_ordered,
-        view_class_sites,
-        view_related_funcs,
-        view_inst_func_owners,
-        class_super_site,
-        proto_to_cls,
-        val_cls,
-        own_non_bridge_inst_members,
-        opaque_inst_member_classes,
-        bridges_by_class_prop,
-        accessor_lookup,
-        observed_decorator_calls,
-        carrier_insts,
-    };
     let mut sup = init_and_index_sdk_super(&ctx, sdk_lifecycle_class_sites);
     let handles = propagate_storage_handles(&ctx, &mut sup);
     classify_storage_calls(
@@ -148,7 +101,7 @@ pub(super) fn index_sdk_super_and_storage(
         handles.local_storage_shadowed,
         &handles.confirmed_ls_vals,
         &handles.view_this_vals,
-        &handles.class_sub_sites,
+        &handles.family_idx,
         wrapper_calls,
         wrapper_method_calls,
     );
@@ -168,19 +121,17 @@ fn classify_storage_calls(
     local_storage_shadowed: bool,
     confirmed_ls_vals: &HashSet<ValueId>,
     view_this_vals: &HashMap<ValueId, Vec<InstId>>,
-    class_sub_sites: &HashMap<InstId, Vec<InstId>>,
+    family_idx: &ViewFamilyMemberIndex,
     wrapper_calls: &mut BTreeMap<InstId, WrapperCallSite>,
     wrapper_method_calls: &mut BTreeMap<InstId, WrapperMethodSite>,
 ) {
+    let peeled = ctx.peeled;
     let module = ctx.module;
     let links = ctx.links;
     let lex_env = ctx.lex_env;
     let class_super_site = ctx.class_super_site;
     let accessor_lookup = ctx.accessor_lookup;
     let observed_decorator_calls = ctx.observed_decorator_calls;
-    let own_non_bridge_inst_members = ctx.own_non_bridge_inst_members;
-    let opaque_inst_member_classes = ctx.opaque_inst_member_classes;
-    let bridges_by_class_prop = ctx.bridges_by_class_prop;
     let resolve_storage_global = |in_func: FuncId, v: ValueId| -> Option<&'static str> {
         resolve_storage_global_with_carriers(
             ctx,
@@ -204,7 +155,7 @@ fn classify_storage_calls(
     let app_dom = ctx.channels.app_storage;
     let ls_dom = ctx.channels.local_storage;
     let resolve_storage_key =
-        |k: ValueId| -> Option<Sym> { const_analysis.const_string_sym(module, k) };
+        |k: ValueId| -> Option<Sym> { const_analysis.const_string_sym(module, peeled.mov(k)) };
     let has_any_local_storage_source = !out.view_local_storage_loads.is_empty()
         || out.storage_api_calls.values().any(|sac| {
             matches!(
@@ -238,7 +189,7 @@ fn classify_storage_calls(
                     match mname {
                         "setOrCreate" | "SetOrCreate" | "set" | "Set" if s_args.len() >= 2 => {
                             let key = resolve_storage_key(s_args[0]);
-                            if !is_definitely_pure_primitive_val(module, s_args[1]) {
+                            if !is_definitely_pure_primitive_val(module, peeled.mov(s_args[1])) {
                                 record_writer(out, app_dom, fid, key);
                             }
                             out.storage_api_calls.insert(
@@ -293,7 +244,7 @@ fn classify_storage_calls(
                         }
                         "setAndProp" | "SetAndProp" if s_args.len() >= 2 => {
                             let key = resolve_storage_key(s_args[0]);
-                            if !is_definitely_pure_primitive_val(module, s_args[1]) {
+                            if !is_definitely_pure_primitive_val(module, peeled.mov(s_args[1])) {
                                 record_writer(out, app_dom, fid, key);
                             }
                             storage_wrapper_calls.insert(
@@ -348,7 +299,7 @@ fn classify_storage_calls(
                 else {
                     continue;
                 };
-                let pcal = peel_movs(module, *callee);
+                let pcal = peeled.mov(*callee);
                 let Some(ValueDef::Inst(load_iid)) = module.value(pcal).map(|v| v.def) else {
                     continue;
                 };
@@ -356,8 +307,8 @@ fn classify_storage_calls(
                 else {
                     continue;
                 };
-                let recv = peel_movs(module, *object);
-                if !this.is_none_or(|t| peel_movs(module, t) == recv) {
+                let recv = peeled.mov(*object);
+                if !this.is_none_or(|t| peeled.mov(t) == recv) {
                     continue;
                 }
                 let Some(mname) = module.sym.resolve(*name) else {
@@ -379,18 +330,9 @@ fn classify_storage_calls(
                     if let Some(owners) = view_owners
                         && !owners.is_empty()
                     {
-                        let overridden = owners.iter().any(|&cs| {
-                            view_family_defines_member_in(
-                                cs,
-                                *name,
-                                class_super_site,
-                                class_sub_sites,
-                                own_non_bridge_inst_members,
-                                opaque_inst_member_classes,
-                                bridges_by_class_prop,
-                                accessor_lookup,
-                            )
-                        });
+                        let overridden = owners
+                            .iter()
+                            .any(|&cs| family_idx.family_defines_member(cs, *name));
                         if overridden {
                             wrapper_calls.remove(&iid);
                         } else {
@@ -411,7 +353,7 @@ fn classify_storage_calls(
                             if !shadowed
                                 && (two_way
                                     || init_arg.is_some_and(|iv| {
-                                        !is_definitely_pure_primitive_val(module, iv)
+                                        !is_definitely_pure_primitive_val(module, peeled.mov(iv))
                                     }))
                             {
                                 record_writer(out, ch, fid, key);
@@ -445,7 +387,7 @@ fn classify_storage_calls(
                     match mname {
                         "setOrCreate" | "SetOrCreate" | "set" | "Set" if args.len() >= 2 => {
                             let key = resolve_storage_key(args[0]);
-                            if !is_definitely_pure_primitive_val(module, args[1]) {
+                            if !is_definitely_pure_primitive_val(module, peeled.mov(args[1])) {
                                 record_writer(out, ch, fid, key);
                             }
                             out.storage_api_calls.insert(
@@ -495,7 +437,7 @@ fn classify_storage_calls(
                         }
                         "setAndProp" | "SetAndProp" if args.len() >= 2 => {
                             let key = resolve_storage_key(args[0]);
-                            if !is_definitely_pure_primitive_val(module, args[1]) {
+                            if !is_definitely_pure_primitive_val(module, peeled.mov(args[1])) {
                                 record_writer(out, ch, fid, key);
                             }
                             storage_wrapper_calls.insert(
@@ -646,7 +588,7 @@ fn classify_storage_calls(
         if wc.channel_two_way
             || wc
                 .init_arg
-                .is_some_and(|iv| !is_definitely_pure_primitive_val(module, iv))
+                .is_some_and(|iv| !is_definitely_pure_primitive_val(module, peeled.mov(iv)))
         {
             record_writer(out, ch, wc.func, wc.channel_key);
         }

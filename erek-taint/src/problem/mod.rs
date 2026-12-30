@@ -346,7 +346,9 @@ pub struct TaintProblem<'m> {
     param_owner: RefCell<Option<DetHashMap<ValueId, (FuncId, usize)>>>,
     /// Memoized closed caller-argument site set for formal parameters (`#78`, `#84`).
     closed_param_memo: RefCell<DetHashMap<ValueId, Option<AllocSiteSet>>>,
-    /// Lazily memoized sorted candidate heap sites written to each reactive channel `Sym` (`#97`, `#99`).
+    /// Lazily memoized sorted raw candidate heap sites written directly to each reactive channel `Sym`.
+    raw_channel_write_sites_memo: RefCell<DetHashMap<Sym, Box<[InstId]>>>,
+    /// Lazily memoized domain/context union heap sites for wildcard `want` (`channel_any_sym` / `CONTEXT_ANY_SYM`).
     channel_write_sites_memo: RefCell<DetHashMap<Sym, Box<[InstId]>>>,
     /// Memoized closed-caller-aware dynamic property-key classification (`#98`),
     /// retained across [`Self::shrink_for_path_replay`] for witness-replay exactness.
@@ -1040,6 +1042,7 @@ fn alloc_raw_boxed_problem<'m>(
         site_upward_escape_memo: RefCell::default(),
         param_owner: RefCell::default(),
         closed_param_memo: RefCell::default(),
+        raw_channel_write_sites_memo: RefCell::default(),
         channel_write_sites_memo: RefCell::default(),
         dyn_key_memo: RefCell::default(),
         dyn_key_writes: RefCell::default(),
@@ -1682,6 +1685,7 @@ impl<'m> TaintProblem<'m> {
         *self.site_upward_escape_memo.borrow_mut() = HashMap::new();
         *self.param_owner.borrow_mut() = None;
         *self.closed_param_memo.borrow_mut() = DetHashMap::default();
+        *self.raw_channel_write_sites_memo.borrow_mut() = DetHashMap::default();
         *self.channel_write_sites_memo.borrow_mut() = DetHashMap::default();
         *self.dyn_key_writes.borrow_mut() = None;
         *self.closed_dispatch.borrow_mut() = None;

@@ -2180,6 +2180,7 @@ impl RoundState {
                                     let cls_def = self.classes[rc as usize].def_inst;
                                     if has_own_prop_override
                                         || reactive.bridge_for(cls_def, sname).is_none()
+                                        || reactive.bridge_may_be_overridden_on(cls_def, sname)
                                     {
                                         next_inst_callable[rc as usize].insert(sname);
                                     }
@@ -2215,15 +2216,19 @@ impl RoundState {
                         | ClosedProvItem::ClassInstSubtree(cidx) => {
                             for rc in related_class_family(&self.classes, cidx) {
                                 let cls_def = self.classes[rc as usize].def_inst;
-                                if let Some(bridge) = reactive.bridge_for(cls_def, sname) {
-                                    if bridge.setter.is_some() {
-                                        bridged_setter_writes.push((
-                                            rc,
-                                            bridge.backing_prop,
-                                            val_prov.clone(),
-                                        ));
-                                    }
-                                } else {
+                                let bridge_opt = reactive.bridge_for(cls_def, sname);
+                                if let Some(bridge) = bridge_opt
+                                    && bridge.setter.is_some()
+                                {
+                                    bridged_setter_writes.push((
+                                        rc,
+                                        bridge.backing_prop,
+                                        val_prov.clone(),
+                                    ));
+                                }
+                                if bridge_opt.is_none()
+                                    || reactive.bridge_may_be_overridden_on(cls_def, sname)
+                                {
                                     let entry = inst_acc
                                         .entry((rc, sname))
                                         .or_insert_with(|| Some(BTreeSet::new()));

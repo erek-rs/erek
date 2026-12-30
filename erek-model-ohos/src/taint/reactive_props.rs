@@ -5,13 +5,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use erek_analysis::callgraph::reactive::ChannelDomain;
-use erek_analysis::dataflow::heap::peel_movs;
 use erek_ir::{CallKind, ClassId, FuncId, InstId, Modifiers, Op, Sym, ValueDef, ValueId};
 use erek_taint::platform::ReactiveTaintBuildCtx;
 use erek_taint::reactive::{
-    CONTEXT_ANY_SYM, ChannelValueWrite, ContextProviderLink, HandleSetCall, ReactiveTaintIndex,
-    ScopedPropKey, WrapperOwnerProp, WrapperReadPruneCtx, WrapperSetCall, channel_any_sym,
-    context_sym, is_domain_sym, prune_pure_wrapper_channel_reads,
+    CONTEXT_ANY_SYM, ChannelHandleInfo, ChannelValueWrite, ContextProviderLink, HandleSetCall,
+    ReactiveTaintIndex, SATURATED_CHANNEL_HANDLE, ScopedPropKey, WrapperOwnerProp,
+    WrapperReadPruneCtx, WrapperSetCall, channel_any_sym, channel_domain_of_sym, context_sym,
+    is_context_sym, is_domain_sym, prune_pure_wrapper_channel_reads,
 };
 
 use crate::reactive::OhosChannelDomains;
@@ -29,6 +29,7 @@ pub(super) fn associate_reactive_props_and_readers(
     let module = ctx.module;
     let links = ctx.links;
     let HarvestedPass1 {
+        peeled,
         mut idx,
         pre_scan,
         confirmed_channel_has_calls,
@@ -118,6 +119,33 @@ pub(super) fn associate_reactive_props_and_readers(
         }
     }
 
+    let is_unshadowed_handle_info = |info: &ChannelHandleInfo| -> bool {
+        if is_domain_sym(app_dom, info.channel_sym) {
+            !pre_scan.app_storage_shadowed
+        } else if is_domain_sym(v2_dom, info.channel_sym) {
+            !pre_scan.app_storage_v2_shadowed
+        } else {
+            !pre_scan.local_storage_shadowed
+        }
+    };
+    let any_unshadowed_handle = idx
+        .channel_handles
+        .iter()
+        .any(|(&hs, info)| hs != SATURATED_CHANNEL_HANDLE && is_unshadowed_handle_info(info));
+    let hs_list_is_valid =
+        |channel_handles: &HashMap<InstId, ChannelHandleInfo>, hs_list: &[InstId]| -> bool {
+            !hs_list.is_empty()
+                && hs_list.iter().all(|&hs| {
+                    if hs == SATURATED_CHANNEL_HANDLE {
+                        any_unshadowed_handle
+                    } else {
+                        channel_handles
+                            .get(&hs)
+                            .is_some_and(is_unshadowed_handle_info)
+                    }
+                })
+        };
+
     for (fi, fd) in module.functions.iter().enumerate() {
         if fd.blocks.is_empty() {
             continue;
@@ -146,7 +174,7 @@ pub(super) fn associate_reactive_props_and_readers(
                     ..
                 } = &inst.op
                 {
-                    let pv = peel_movs(module, *value);
+                    let pv = peeled.mov(*value);
                     if wrapper_val_sites.contains(&pv) {
                         local_wrapper_prop.insert(pv, *name);
                         if let Some(ValueDef::Inst(wiid)) = module.value(pv).map(|v| v.def) {
@@ -209,7 +237,7 @@ pub(super) fn associate_reactive_props_and_readers(
                     value: val_arg,
                 }) = provide_calls.get(&iid)
                 {
-                    let pv = peel_movs(module, val_arg);
+                    let pv = peeled.mov(val_arg);
                     let bound_prop = local_wrapper_prop.get(&pv).copied().or_else(|| {
                         let ValueDef::Inst(liid) = module.value(pv)?.def else {
                             return None;
@@ -238,7 +266,7 @@ pub(super) fn associate_reactive_props_and_readers(
                     kind: CallKind::Direct | CallKind::Dynamic,
                 } = &inst.op
                 {
-                    let pcal = peel_movs(module, *callee);
+                    let pcal = peeled.mov(*callee);
                     let Some(ValueDef::Inst(load_iid)) = module.value(pcal).map(|v| v.def) else {
                         continue;
                     };
@@ -246,23 +274,13 @@ pub(super) fn associate_reactive_props_and_readers(
                     else {
                         continue;
                     };
-                    if !this.is_none_or(|t| peel_movs(module, t) == peel_movs(module, *object)) {
+                    if !this.is_none_or(|t| peeled.mov(t) == peeled.mov(*object)) {
                         continue;
                     }
-                    let recv = peel_movs(module, *object);
+                    let recv = peeled.mov(*object);
                     if let Some(hs_list) =
                         val_handles.get(object).or_else(|| val_handles.get(&recv))
-                        && hs_list.iter().all(|&hs| {
-                            idx.channel_handles.get(&hs).is_some_and(|info| {
-                                if is_domain_sym(app_dom, info.channel_sym) {
-                                    !pre_scan.app_storage_shadowed
-                                } else if is_domain_sym(v2_dom, info.channel_sym) {
-                                    !pre_scan.app_storage_v2_shadowed
-                                } else {
-                                    !pre_scan.local_storage_shadowed
-                                }
-                            })
-                        })
+                        && hs_list_is_valid(&idx.channel_handles, hs_list)
                     {
                         match (module.sym.resolve(*name), args.as_slice()) {
                             (Some("get" | "getUnmonitored"), []) => {
@@ -282,7 +300,9 @@ pub(super) fn associate_reactive_props_and_readers(
                                     | "propName",
                                 ),
                                 _,
-                            ) => {
+                            ) if !idx.is_uncertain_handle_carrier(*object)
+                                && !idx.is_uncertain_handle_carrier(recv) =>
+                            {
                                 bookkeeping_noop_calls.insert(iid);
                             }
                             _ => {}
@@ -336,11 +356,11 @@ pub(super) fn associate_reactive_props_and_readers(
                         && let Some(raw_mname) = module.sym.resolve(cfd.name)
                     {
                         let mname = raw_mname.rsplit(['#', '.']).next().unwrap_or(raw_mname);
-                        let recv = peel_movs(module, raw_recv);
+                        let recv = peeled.mov(raw_recv);
                         if let Some(hs_list) = val_handles
                             .get(&raw_recv)
                             .or_else(|| val_handles.get(&recv))
-                            && !pre_scan.app_storage_shadowed
+                            && hs_list_is_valid(&idx.channel_handles, hs_list)
                         {
                             match (mname, s_args) {
                                 ("get" | "getUnmonitored", []) => {
@@ -359,7 +379,9 @@ pub(super) fn associate_reactive_props_and_readers(
                                     | "info"
                                     | "propName",
                                     _,
-                                ) => {
+                                ) if !idx.is_uncertain_handle_carrier(raw_recv)
+                                    && !idx.is_uncertain_handle_carrier(recv) =>
+                                {
                                     bookkeeping_noop_calls.insert(iid);
                                 }
                                 _ => {}
@@ -445,6 +467,47 @@ pub(super) fn associate_reactive_props_and_readers(
         );
     }
 
+    let has_any_saturated_call = handle_get_calls
+        .values()
+        .any(|l| l.contains(&SATURATED_CHANNEL_HANDLE))
+        || handle_set_calls
+            .values()
+            .any(|h| h.handle_sites.contains(&SATURATED_CHANNEL_HANDLE));
+    let (sat_read_syms, sat_two_way_syms): (Vec<Sym>, Vec<Sym>) = if has_any_saturated_call {
+        const SATURATED_FOLD_THRESHOLD: usize = 32;
+        let fold = idx
+            .channel_handles
+            .keys()
+            .filter(|&&hs| hs != SATURATED_CHANNEL_HANDLE)
+            .count()
+            > SATURATED_FOLD_THRESHOLD;
+        let map_sym = |csym: Sym| -> Sym {
+            if !fold {
+                csym
+            } else if let Some(dom) = channel_domain_of_sym(csym) {
+                channel_any_sym(dom)
+            } else if is_context_sym(csym) {
+                CONTEXT_ANY_SYM
+            } else {
+                csym
+            }
+        };
+        let mut r_syms = BTreeSet::new();
+        let mut tw_syms = BTreeSet::new();
+        for (&hs, info) in &idx.channel_handles {
+            if hs != SATURATED_CHANNEL_HANDLE && is_unshadowed_handle_info(info) {
+                let mapped = map_sym(info.channel_sym);
+                r_syms.insert(mapped);
+                if info.is_two_way {
+                    tw_syms.insert(mapped);
+                }
+            }
+        }
+        (r_syms.into_iter().collect(), tw_syms.into_iter().collect())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
     for (fi, fd) in module.functions.iter().enumerate() {
         if fd.blocks.is_empty() {
             continue;
@@ -463,7 +526,11 @@ pub(super) fn associate_reactive_props_and_readers(
                 }
                 if let Some(hs_list) = handle_get_calls.get(&iid) {
                     for &hs in hs_list {
-                        if let Some(info) = idx.channel_handles.get(&hs) {
+                        if hs == SATURATED_CHANNEL_HANDLE {
+                            for &csym in &sat_read_syms {
+                                reader_set.insert((csym, fid));
+                            }
+                        } else if let Some(info) = idx.channel_handles.get(&hs) {
                             reader_set.insert((info.channel_sym, fid));
                         }
                     }
@@ -474,7 +541,19 @@ pub(super) fn associate_reactive_props_and_readers(
                 }) = handle_set_calls.get(&iid)
                 {
                     for &hs in hs_list {
-                        if let Some(info) = idx.channel_handles.get(&hs)
+                        if hs == SATURATED_CHANNEL_HANDLE {
+                            for &csym in &sat_two_way_syms {
+                                mark_dyn_writer(
+                                    csym,
+                                    &mut has_dynamic_provider,
+                                    &mut has_dynamic_app_storage_writer,
+                                    &mut has_dynamic_local_storage_writer,
+                                    &mut has_dynamic_v2_storage_writer,
+                                );
+                                channel_value_operands
+                                    .push(ChannelValueWrite::new(csym, iid, *val_v));
+                            }
+                        } else if let Some(info) = idx.channel_handles.get(&hs)
                             && info.is_two_way
                         {
                             mark_dyn_writer(
@@ -517,7 +596,7 @@ pub(super) fn associate_reactive_props_and_readers(
                         value,
                         ..
                     } => {
-                        if !wrapper_val_sites.contains(&peel_movs(module, *value))
+                        if !wrapper_val_sites.contains(&peeled.mov(*value))
                             && let Some(syms) = writable_channel_props
                                 .get(&ScopedPropKey::new(f_cid, cls_site, *name))
                         {
@@ -534,7 +613,7 @@ pub(super) fn associate_reactive_props_and_readers(
                             }
                         }
                         if let Some(ValueDef::Inst(load_iid)) =
-                            module.value(peel_movs(module, *object)).map(|v| v.def)
+                            module.value(peeled.mov(*object)).map(|v| v.def)
                         {
                             if let Some(&csym) = channel_read_calls
                                 .get(&load_iid)
@@ -553,7 +632,23 @@ pub(super) fn associate_reactive_props_and_readers(
                             }
                             if let Some(hs_list) = handle_get_calls.get(&load_iid) {
                                 for &hs in hs_list {
-                                    if let Some(info) = idx.channel_handles.get(&hs)
+                                    if hs == SATURATED_CHANNEL_HANDLE {
+                                        for &csym in &sat_two_way_syms {
+                                            if csym == dom0_any
+                                                || csym == dom1_any
+                                                || csym == dom_v2_any
+                                            {
+                                                post_read_dyn_loads.push((load_iid, csym));
+                                            }
+                                            mark_dyn_writer(
+                                                csym,
+                                                &mut has_dynamic_provider,
+                                                &mut has_dynamic_app_storage_writer,
+                                                &mut has_dynamic_local_storage_writer,
+                                                &mut has_dynamic_v2_storage_writer,
+                                            );
+                                        }
+                                    } else if let Some(info) = idx.channel_handles.get(&hs)
                                         && info.is_two_way
                                     {
                                         if info.channel_sym == dom0_any
@@ -579,7 +674,7 @@ pub(super) fn associate_reactive_props_and_readers(
                     | Op::StorePropIdx { object, .. }
                     | Op::StoreOwnPropIdx { object, .. } => {
                         if let Some(ValueDef::Inst(load_iid)) =
-                            module.value(peel_movs(module, *object)).map(|v| v.def)
+                            module.value(peeled.mov(*object)).map(|v| v.def)
                         {
                             if let Some(&csym) = channel_read_calls
                                 .get(&load_iid)
@@ -598,7 +693,23 @@ pub(super) fn associate_reactive_props_and_readers(
                             }
                             if let Some(hs_list) = handle_get_calls.get(&load_iid) {
                                 for &hs in hs_list {
-                                    if let Some(info) = idx.channel_handles.get(&hs)
+                                    if hs == SATURATED_CHANNEL_HANDLE {
+                                        for &csym in &sat_two_way_syms {
+                                            if csym == dom0_any
+                                                || csym == dom1_any
+                                                || csym == dom_v2_any
+                                            {
+                                                post_read_dyn_loads.push((load_iid, csym));
+                                            }
+                                            mark_dyn_writer(
+                                                csym,
+                                                &mut has_dynamic_provider,
+                                                &mut has_dynamic_app_storage_writer,
+                                                &mut has_dynamic_local_storage_writer,
+                                                &mut has_dynamic_v2_storage_writer,
+                                            );
+                                        }
+                                    } else if let Some(info) = idx.channel_handles.get(&hs)
                                         && info.is_two_way
                                     {
                                         if info.channel_sym == dom0_any

@@ -219,6 +219,8 @@ struct LocalFrameChain {
 }
 
 impl LocalFrameChain {
+    // Soundness of bounded 32-frame lexical stack window (#166): evicting deeper frames
+    // sets `self.overflowed = true`, injecting `LocalFrameItem::Unknown` on subsequent pops/joins.
     const MAX_DEPTH: usize = 32;
 
     fn seed_for_func(fid: FuncId) -> Self {
@@ -751,6 +753,8 @@ impl ExplicitLexEnvIndex {
                     continue;
                 }
                 steps += 1;
+                // Soundness of bounded 512-step explicit-env walk (#166): hitting the step cap
+                // sets `has_unknown = true` and `has_non_site_env = true` (conservative unknown env floor).
                 if steps > 512 {
                     has_unknown = true;
                     has_non_site_env = true;
@@ -1753,6 +1757,8 @@ impl<'m> TaintProblem<'m> {
     }
 
     fn owner_local_env_call_scope_uncached(&self, owner: FuncId) -> Option<FuncBitSet> {
+        // Soundness of bounded 5-hop / 64-func local-env scope check (#166): exceeding
+        // either bound returns `None` (conservatively treating the env site as non-local).
         const MAX_CALL_DEPTH: u8 = 5;
         const MAX_VISITED_FUNCS: usize = 64;
 
@@ -2328,8 +2334,11 @@ impl<'m> TaintProblem<'m> {
                                     return None;
                                 }
 
-                                if self.reactive.is_bookkeeping_noop_call(iid)
-                                    || self.reactive.is_view_create_call(iid)
+                                let is_uncertain_reactive =
+                                    self.reactive.is_uncertain_reactive_call(iid);
+                                if !is_uncertain_reactive
+                                    && (self.reactive.is_bookkeeping_noop_call(iid)
+                                        || self.reactive.is_view_create_call(iid))
                                 {
                                     if !this_hit && !arg_hit {
                                         continue;
@@ -2338,7 +2347,9 @@ impl<'m> TaintProblem<'m> {
                                 }
 
                                 let in_owner_lex = cur_fid == owner || desc.get(cur_fid.index());
-                                if let Some(rc) = self.reactive.render_closure_at(iid) {
+                                if !is_uncertain_reactive
+                                    && let Some(rc) = self.reactive.render_closure_at(iid)
+                                {
                                     let cb_idx = match rc.kind {
                                         RenderClosureKind::ObserveComponent => 0,
                                         RenderClosureKind::IfElseBranch => 1,
@@ -2370,7 +2381,9 @@ impl<'m> TaintProblem<'m> {
                                     return None;
                                 }
 
-                                if let Some(fe) = self.reactive.foreach_update_at(iid) {
+                                if !is_uncertain_reactive
+                                    && let Some(fe) = self.reactive.foreach_update_at(iid)
+                                {
                                     let fe_arr_root =
                                         crate::names::peel_movs_fast(self.module, fe.arr);
                                     if !raw_callee_hit
@@ -2406,7 +2419,9 @@ impl<'m> TaintProblem<'m> {
                                     return None;
                                 }
 
-                                if let Some(dw) = self.reactive.declare_watch_at(iid) {
+                                if !is_uncertain_reactive
+                                    && let Some(dw) = self.reactive.declare_watch_at(iid)
+                                {
                                     if !raw_callee_hit
                                         && !this_hit
                                         && (in_owner_lex || is_rung2)
@@ -2435,7 +2450,9 @@ impl<'m> TaintProblem<'m> {
                                 }
 
                                 // 1b) Modeled lazy iterator creation: `args[3..]` generator closures.
-                                if let Some(lf) = self.reactive.lazy_create_at(iid) {
+                                if !is_uncertain_reactive
+                                    && let Some(lf) = self.reactive.lazy_create_at(iid)
+                                {
                                     let gen_slice: &[FuncId] = match lf.paired_pop {
                                         Some(pop_iid) => self
                                             .reactive
@@ -2472,7 +2489,9 @@ impl<'m> TaintProblem<'m> {
                                 }
 
                                 // 1c) Modeled animation / immediate callback dispatch.
-                                if let Some(anim_cbs) = self.reactive.animate_to_callbacks(iid) {
+                                if !is_uncertain_reactive
+                                    && let Some(anim_cbs) = self.reactive.animate_to_callbacks(iid)
+                                {
                                     if anim_cbs.is_empty()
                                         || raw_callee_hit
                                         || this_hit
@@ -3140,13 +3159,13 @@ impl<'m> TaintProblem<'m> {
             return;
         };
         if self.is_func_main_0_site(site) || Some(owner) == self.harness.fid {
-            let _ = self.explicit_callee_uses_heap_site(site, owner);
-            let full = self
-                .heap_site_cone
-                .borrow()
-                .get(&site)
-                .cloned()
-                .unwrap_or_else(|| FuncBitSet::new_all_set(n_funcs));
+            let full = if self.heap_site_index.borrow().is_some() {
+                let mut reach = FuncBitSet::new(n_funcs);
+                self.or_with_heap_site_cone(site, &mut reach);
+                reach
+            } else {
+                FuncBitSet::new_all_set(n_funcs)
+            };
             self.outside_site_cone.borrow_mut().insert(site, full);
             return;
         }
@@ -3199,13 +3218,44 @@ impl<'m> TaintProblem<'m> {
         let mut queue = VecDeque::new();
         {
             let idx_borrow = self.heap_site_index.borrow();
-            if let Some(funcs) = idx_borrow.as_ref().and_then(|idx| idx.by_site.get(&site)) {
-                for &fid in funcs {
-                    if (fid != owner || owner_reenters)
-                        && fid.index() < n_funcs
-                        && reach.set(fid.index())
-                    {
-                        queue.push_back(fid);
+            if let Some(idx) = idx_borrow.as_ref() {
+                if let Some(funcs) = idx.by_site.get(&site) {
+                    for &fid in funcs {
+                        if (fid != owner || owner_reenters)
+                            && fid.index() < n_funcs
+                            && reach.set(fid.index())
+                        {
+                            queue.push_back(fid);
+                        }
+                    }
+                }
+                if let Some(groups) = idx.site_chan_groups.get(&site) {
+                    let can_fast_or = self.require_module_edges.is_empty();
+                    let mut fast_roots: Vec<u32> = Vec::new();
+                    for &gid in groups.as_slice() {
+                        let Some(grp) = idx.chan_groups.get(gid as usize) else {
+                            continue;
+                        };
+                        if can_fast_or
+                            && (owner_reenters
+                                || !idx.cone_dag.contains(grp.caller_cone_trie, owner))
+                        {
+                            if grp.caller_cone_trie != 0 {
+                                fast_roots.push(grp.caller_cone_trie);
+                            }
+                        } else {
+                            for &fid in &grp.readers {
+                                if (fid != owner || owner_reenters)
+                                    && fid.index() < n_funcs
+                                    && reach.set(fid.index())
+                                {
+                                    queue.push_back(fid);
+                                }
+                            }
+                        }
+                    }
+                    if !fast_roots.is_empty() {
+                        idx.cone_dag.or_roots_into_bitset(&fast_roots, &mut reach);
                     }
                 }
             }

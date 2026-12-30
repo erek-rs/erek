@@ -348,46 +348,44 @@ impl<'m> Pta<'m> {
     }
 
     /// Enumerate every `Sym` on `inst_loc`'s `inst_classes` (`DefineClass` +
-    /// superclass chain, cycle-guarded at 32 hops) for which
+    /// cycle-safe superclass chain) for which
     /// `resolve_class_inst_prop` resolves a reactive bridge or prototype getter.
     fn collect_inst_classes_active_props(&self, inst_loc: ObjLoc) -> BTreeSet<Sym> {
         let mut props = BTreeSet::new();
-        let Some(sites) = self.inst_classes.get(&inst_loc) else {
+        let sites = self.locs.inst_classes(inst_loc);
+        if sites.is_empty() {
             return props;
-        };
-        let mut cand_props = BTreeSet::new();
+        }
+        let mut seen_on_cls = DetHashSet::default();
         for &cls_site in sites {
+            seen_on_cls.clear();
             let mut cur = cls_site;
-            let mut steps = 0usize;
-            while steps < 32 {
-                steps += 1;
+            let mut guard = super::reactive::SuperChainGuard::for_map(&self.class_super_sites);
+            while guard.visit(cur) {
                 for b in self.reactive.bridges_of_class(cur) {
-                    cand_props.insert(b.prop);
+                    if seen_on_cls.insert(b.prop) {
+                        props.insert(b.prop);
+                    }
                 }
                 for acc in self.reactive.accessors_of_class(cur) {
-                    if !acc.is_static {
-                        cand_props.insert(acc.prop);
+                    if !acc.is_static
+                        && !seen_on_cls.contains(&acc.prop)
+                        && !self
+                            .reactive
+                            .bridges_by_class_prop
+                            .contains_key(&(cur, acc.prop))
+                        && acc.getter.is_some()
+                    {
+                        props.insert(acc.prop);
                     }
+                }
+                for &own_sym in self.own_non_bridge_inst_props_of_class(cur) {
+                    seen_on_cls.insert(own_sym);
                 }
                 match self.class_super_sites.get(&cur).copied() {
                     Some(sup) => cur = sup,
                     None => break,
                 }
-            }
-        }
-        for prop in cand_props {
-            let has_bridge_or_getter = sites.iter().any(|&cls_site| {
-                matches!(
-                    self.resolve_class_inst_prop(cls_site, prop),
-                    Some(Ok(_))
-                        | Some(Err(crate::dataflow::const_strings::AccessorPair {
-                            getter: Some(_),
-                            ..
-                        }))
-                )
-            });
-            if has_bridge_or_getter {
-                props.insert(prop);
             }
         }
         props
@@ -402,32 +400,37 @@ impl<'m> Pta<'m> {
         let mut props = BTreeSet::new();
 
         // (a) Direct per-location getters in `self.loc_accessors`:
-        if let Some(acc_props) = self.loc_accessor_props.get(&m_loc) {
-            for &prop in acc_props {
-                if matches!(self.loc_accessors.get(&(m_loc, prop)), Some(&(Some(_), _))) {
-                    props.insert(prop);
-                }
+        for &prop in self.locs.accessor_props(m_loc) {
+            if matches!(self.loc_accessors.get(&(m_loc, prop)), Some(&(Some(_), _))) {
+                props.insert(prop);
             }
         }
 
         // (b) Constructed instance class reactive bridges & prototype getters
-        //     (`else if let Some(sites) = self.inst_classes.get(&m_loc)` — also
+        //     (`else if !self.locs.inst_classes(m_loc).is_empty()` — also
         //     reached when `loc_accessors.get(&(m_loc, prop))` is `Some(&(None, Some(setter)))`):
-        if self.inst_classes.contains_key(&m_loc) {
+        if !self.locs.inst_classes(m_loc).is_empty() {
             props.extend(self.collect_inst_classes_active_props(m_loc));
         } else if let ObjLoc::Site(cls_site, _) = m_loc
             && self.class_sites.contains(&cls_site)
         {
             // (c) Static class getters (only when `m_loc` is NOT in `self.inst_classes`,
             //     matching the `if / else if / else if` precedence chain):
-            let mut cand_static_props = BTreeSet::new();
+            let mut seen_static = DetHashSet::default();
             let mut cur = cls_site;
-            let mut steps = 0usize;
-            while steps < 32 {
-                steps += 1;
+            let mut guard = super::reactive::SuperChainGuard::for_map(&self.class_super_sites);
+            while guard.visit(cur) {
                 for acc in self.reactive.accessors_of_class(cur) {
-                    if acc.is_static {
-                        cand_static_props.insert(acc.prop);
+                    if acc.is_static && !seen_static.contains(&acc.prop) {
+                        let (gs, ss) = self
+                            .reactive
+                            .non_bridge_multi_accessors_on(cur, true, acc.prop);
+                        if !gs.is_empty() || !ss.is_empty() {
+                            seen_static.insert(acc.prop);
+                            if !gs.is_empty() && self.accessor_props.contains(&acc.prop) {
+                                props.insert(acc.prop);
+                            }
+                        }
                     }
                 }
                 match self.class_super_sites.get(&cur).copied() {
@@ -435,28 +438,12 @@ impl<'m> Pta<'m> {
                     None => break,
                 }
             }
-            for prop in cand_static_props {
-                if !props.contains(&prop)
-                    && self.accessor_props.contains(&prop)
-                    && matches!(
-                        self.static_accessor_for_class_loc(m_loc, prop),
-                        Some(crate::dataflow::const_strings::AccessorPair {
-                            getter: Some(_),
-                            ..
-                        })
-                    )
-                {
-                    props.insert(prop);
-                }
-            }
         }
 
         // (d) Own/inherited `Slot::Named(prop)` field buckets on `m_loc`:
-        if let Some(b) = self.buckets.get(&m_loc) {
-            for &slot in b {
-                if let Slot::Named(prop) = slot {
-                    props.insert(prop);
-                }
+        if let Some(b) = self.locs.buckets(m_loc) {
+            for prop in b.iter_named() {
+                props.insert(prop);
             }
         }
 
@@ -464,13 +451,14 @@ impl<'m> Pta<'m> {
     }
 
     fn insert_mega_loc_into_views_deferred(&mut self, m_loc: ObjLoc, m_obj: Obj, target_mask: u64) {
-        let existing_mask = self.mega_loc_membership.get(&m_loc).copied().unwrap_or(0);
+        let existing_mask = self.locs.mega_membership(m_loc).unwrap_or(0);
         let new_mask = target_mask & !existing_mask;
         if new_mask == 0 {
             return;
         }
         if existing_mask == 0 {
-            if let Some(sites) = self.inst_classes.get(&m_loc) {
+            let sites = self.locs.inst_classes(m_loc);
+            if !sites.is_empty() {
                 for &cs in sites {
                     self.mega_class_dep_locs
                         .entry(cs)
@@ -486,18 +474,19 @@ impl<'m> Pta<'m> {
                     .insert(m_loc);
             }
         }
-        let is_wrapper = self.wrapper_locs.contains(&m_loc);
+        let is_wrapper = self.locs.is_wrapper(m_loc);
         let active_named_props = self.collect_mega_loc_active_named_props(m_loc);
-        let (has_idx, has_dyn) = self.buckets.get(&m_loc).map_or((false, false), |b| {
-            (b.contains(&Slot::Index), b.contains(&Slot::Dynamic))
-        });
+        let (has_idx, has_dyn) = self
+            .locs
+            .buckets(m_loc)
+            .map_or((false, false), |b| (b.has_index(), b.has_dynamic()));
 
         for vi in 0..StorageCanaryGroup::VIEW_COUNT {
             if (new_mask & (1u64 << vi)) == 0 || self.mega_storage_locs[vi].contains_key(&m_loc) {
                 continue;
             }
             self.mega_storage_locs[vi].insert(m_loc, m_obj);
-            *self.mega_loc_membership.entry(m_loc).or_insert(0) |= 1u64 << vi;
+            self.locs.or_mega_membership(m_loc, 1u64 << vi);
             for &prop in &active_named_props {
                 self.mega_view_by_named_prop[vi]
                     .entry(prop)
@@ -577,23 +566,34 @@ impl<'m> Pta<'m> {
     ) {
         if let Some(&(Some(gfid), _)) = self.loc_accessors.get(&(m_loc, prop)) {
             self.wire_implicit_getter_deferred(load_id, gfid, m_obj, result);
-        } else if let Some(sites) = self.inst_classes.get(&m_loc).cloned() {
+            if self.accessor_props.contains(&prop)
+                && let Some((gs, _)) = self.static_accessors_for_class_loc(m_loc, prop)
+            {
+                let extra_gs: Vec<_> = gs.iter().copied().filter(|&g| g != gfid).collect();
+                for extra_g in extra_gs {
+                    self.wire_implicit_getter_deferred(load_id, extra_g, m_obj, result);
+                }
+            } else if let ObjLoc::ClassProto(cls_site, _) = m_loc {
+                let (gs, _) = self
+                    .reactive
+                    .non_bridge_multi_accessors_on(cls_site, false, prop);
+                let extra_gs: Vec<_> = gs.iter().copied().filter(|&g| g != gfid).collect();
+                for extra_g in extra_gs {
+                    self.wire_implicit_getter_deferred(load_id, extra_g, m_obj, result);
+                }
+            }
+        } else if !self.locs.inst_classes(m_loc).is_empty() {
             let mut backing_props = Vec::new();
             let mut getters = BTreeSet::new();
-            for cls_site in sites {
-                match self.resolve_class_inst_prop(cls_site, prop) {
-                    Some(Ok(bridge)) => {
-                        if !backing_props.contains(&bridge.backing_prop) {
-                            backing_props.push(bridge.backing_prop);
-                        }
-                    }
-                    Some(Err(crate::dataflow::const_strings::AccessorPair {
-                        getter: Some(gfid),
-                        ..
-                    })) => {
-                        getters.insert(gfid);
-                    }
-                    _ => {}
+            for &cls_site in self.locs.inst_classes(m_loc) {
+                let lookup = self.resolve_class_inst_prop(cls_site, prop);
+                if let Some(bridge) = lookup.bridge
+                    && !backing_props.contains(&bridge.backing_prop)
+                {
+                    backing_props.push(bridge.backing_prop);
+                }
+                for gfid in lookup.getters {
+                    getters.insert(gfid);
                 }
             }
             for bp in backing_props {
@@ -606,25 +606,26 @@ impl<'m> Pta<'m> {
                 self.wire_implicit_getter_deferred(load_id, gfid, m_obj, result);
             }
         } else if self.accessor_props.contains(&prop)
-            && let Some(crate::dataflow::const_strings::AccessorPair {
-                getter: Some(gfid), ..
-            }) = self.static_accessor_for_class_loc(m_loc, prop)
+            && let Some((gs, _)) = self.static_accessors_for_class_loc(m_loc, prop)
         {
-            self.wire_implicit_getter_deferred(load_id, gfid, m_obj, result);
+            let gs_owned = gs.to_vec();
+            for gfid in gs_owned {
+                self.wire_implicit_getter_deferred(load_id, gfid, m_obj, result);
+            }
         }
 
-        if let Some(b) = self.buckets.get(&m_loc) {
-            if b.contains(&Slot::Named(prop)) {
+        if let Some(b) = self.locs.buckets(m_loc) {
+            if b.has_named(prop) {
                 self.fire_stack.push(FireStep::AddEdge(
                     Ptr::Field(m_loc, Slot::Named(prop)),
                     result,
                 ));
             }
-            if is_numeric_prop_sym(self.module, prop) && b.contains(&Slot::Index) {
+            if is_numeric_prop_sym(self.module, prop) && b.has_index() {
                 self.fire_stack
                     .push(FireStep::AddEdge(Ptr::Field(m_loc, Slot::Index), result));
             }
-            if b.contains(&Slot::Dynamic) {
+            if b.has_dynamic() {
                 self.fire_stack
                     .push(FireStep::AddEdge(Ptr::Field(m_loc, Slot::Dynamic), result));
             }
@@ -729,7 +730,7 @@ impl<'m> Pta<'m> {
     /// Re-arm any registered mega-canary `Read::Named` / `Read::Index` projections
     /// when `loc` newly gains `slot` in `self.buckets`.
     pub(super) fn rearm_mega_storage_bucket_deferred(&mut self, loc: ObjLoc, slot: Slot) {
-        let Some(&mask) = self.mega_loc_membership.get(&loc) else {
+        let Some(mask) = self.locs.mega_membership(loc) else {
             return;
         };
         for vi in 0..StorageCanaryGroup::VIEW_COUNT {
@@ -785,7 +786,7 @@ impl<'m> Pta<'m> {
     /// Re-arm any registered mega-canary `Read::Named(prop)` loads when `loc`
     /// dynamically gains a getter for `prop`.
     pub(super) fn rearm_mega_storage_accessor_deferred(&mut self, loc: ObjLoc, prop: Sym) {
-        let Some(&mask) = self.mega_loc_membership.get(&loc) else {
+        let Some(mask) = self.locs.mega_membership(loc) else {
             return;
         };
         for vi in 0..StorageCanaryGroup::VIEW_COUNT {
@@ -812,16 +813,14 @@ impl<'m> Pta<'m> {
     /// Re-arm any registered mega-canary `Read::Named` loads when `inst_loc`
     /// gains a newly resolved class in `self.inst_classes`.
     pub(super) fn rearm_mega_storage_inst_classes_deferred(&mut self, inst_loc: ObjLoc) {
-        let Some(&mask) = self.mega_loc_membership.get(&inst_loc) else {
+        let Some(mask) = self.locs.mega_membership(inst_loc) else {
             return;
         };
-        if let Some(sites) = self.inst_classes.get(&inst_loc) {
-            for &cs in sites {
-                self.mega_class_dep_locs
-                    .entry(cs)
-                    .or_default()
-                    .insert(inst_loc);
-            }
+        for &cs in self.locs.inst_classes(inst_loc) {
+            self.mega_class_dep_locs
+                .entry(cs)
+                .or_default()
+                .insert(inst_loc);
         }
         let inst_props = self.collect_inst_classes_active_props(inst_loc);
         if inst_props.is_empty() {
@@ -873,7 +872,7 @@ impl<'m> Pta<'m> {
             }
         }
         for m_loc in affected_locs {
-            let Some(&mask) = self.mega_loc_membership.get(&m_loc) else {
+            let Some(mask) = self.locs.mega_membership(m_loc) else {
                 continue;
             };
             let active_props = self.collect_mega_loc_active_named_props(m_loc);

@@ -21,10 +21,11 @@ use crate::consts::{render_pool_string, render_sym_string, sym_str};
 use crate::emit::{
     BatchLimits, DecompileExtension, DecompileStats, EmitOptions, Emitter, ExportLocalIndex,
     ExtFuncMemo, ORPHAN_SCAN_BATCH, OrphanScopeTable, PreparedFunc, accumulate_decompile_stats,
-    collect_orphans_for_funcs, collect_root_init_decls, consumed_functions_cached,
-    emit_esm_imports, func_may_have_orphan_lexenv, index_has_fallback_module_slot,
-    module_facing_name, next_bounded_top_batch_split_cached, precompute_func_inst_weights,
-    prepare_func_ex_with_static_names, try_extend_batch_funcs_split_cached,
+    collect_orphans_for_funcs, collect_root_init_decls, compute_extension_module_scan,
+    consumed_functions_cached, emit_esm_imports, func_may_have_orphan_lexenv,
+    index_has_fallback_module_slot, module_facing_name, next_bounded_top_batch_split_cached,
+    precompute_func_inst_weights, prepare_func_ex_with_static_names, run_batch_extension_hooks,
+    try_extend_batch_funcs_split_cached,
 };
 use crate::legalize::sanitize;
 use crate::names::{DecompileIndex, module_slot_fallback};
@@ -473,9 +474,13 @@ pub fn try_decompile_module_split(
     module: &Module,
     options: &EmitOptions,
 ) -> Result<SplitDecompiledModule, AnchorOverflowError> {
-    try_decompile_module_split_with_prebuilt(module, options, None, None, None, None, None)
+    try_decompile_module_split_with_prebuilt(module, options, None, None, None, None, None, None)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "prebuilt split runner threads module, options, shared index, weights, dynamic/static plans, static names, and extension scan"
+)]
 pub(crate) fn try_decompile_module_split_with_prebuilt(
     module: &Module,
     options: &EmitOptions,
@@ -484,6 +489,7 @@ pub(crate) fn try_decompile_module_split_with_prebuilt(
     prebuilt_dynamic_plan: Option<&DynamicSplitPlan>,
     prebuilt_static_plan: Option<&crate::emit::static_arkts::StaticSplitPlan>,
     prebuilt_static_names: Option<&std::sync::Arc<crate::static_folds::StaticNameTable>>,
+    prebuilt_ext_scan: Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 ) -> Result<SplitDecompiledModule, AnchorOverflowError> {
     let mut files = Vec::new();
     let mut overflow: Option<AnchorOverflowError> = None;
@@ -495,6 +501,7 @@ pub(crate) fn try_decompile_module_split_with_prebuilt(
         prebuilt_dynamic_plan,
         prebuilt_static_plan,
         prebuilt_static_names,
+        prebuilt_ext_scan,
         BatchLimits::default(),
         |sf| -> Result<(), Infallible> {
             files.push(sf);
@@ -858,7 +865,7 @@ pub(crate) fn build_dynamic_split_plan_with_consumed(
 /// records' ASTs resident.
 #[allow(
     clippy::too_many_arguments,
-    reason = "on-demand dynamic split renderer threads module, shared index, weights, split plan, optional prebuilt static name table, entry index, options, and batch limits"
+    reason = "on-demand dynamic split renderer threads module, shared index, weights, split plan, optional prebuilt static name table and extension scan, entry index, options, and batch limits"
 )]
 pub(crate) fn render_dynamic_split_entry(
     module: &Module,
@@ -866,6 +873,7 @@ pub(crate) fn render_dynamic_split_entry(
     inst_weights: &[u32],
     split_plan: &DynamicSplitPlan,
     prebuilt_static_names: Option<&std::sync::Arc<crate::static_folds::StaticNameTable>>,
+    prebuilt_ext_scan: Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>>,
     entry_index: usize,
     opts: &EmitOptions,
     limits: BatchLimits,
@@ -903,6 +911,11 @@ pub(crate) fn render_dynamic_split_entry(
             None => None,
         };
     let sn_ref = mixed_static_names.as_deref();
+    let ext_module_scan: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> =
+        match prebuilt_ext_scan {
+            Some(scan) => Some(std::sync::Arc::clone(scan)),
+            None => compute_extension_module_scan(module, opts),
+        };
 
     let policy = opts
         .split_policy
@@ -944,6 +957,9 @@ pub(crate) fn render_dynamic_split_entry(
 
     let mut batch_prepared: BTreeMap<FuncId, PreparedFunc> = BTreeMap::new();
     let mut batch_ts_enums: BTreeMap<FuncId, crate::ts_enum::TsEnumDecl> = BTreeMap::new();
+    let mut batch_ext_func_memo = ExtFuncMemo::default();
+    let mut batch_ext_plans: BTreeMap<FuncId, Box<dyn std::any::Any + Send + Sync>> =
+        BTreeMap::new();
     let mut orphans: BTreeSet<String> = BTreeSet::new();
 
     if single_oversized {
@@ -994,16 +1010,26 @@ pub(crate) fn render_dynamic_split_entry(
                 crate::folds::desugar_hbc_v1_coroutines(module, Some(index), &mut init_prep);
                 crate::folds::desugar_lexical_this_and_new_target(
                     module,
+                    Some(index),
                     &index.const_method_refs,
                     &mut init_prep,
                 );
                 if opts.ts || opts.has_sugar_extension() {
                     batch_ts_enums.extend(crate::ts_enum::desugar_ts_enums_in_batch(
                         module,
+                        Some(&index.desugar_summary),
                         &index.const_method_refs,
                         &mut init_prep,
                     ));
                 }
+                run_batch_extension_hooks(
+                    module,
+                    opts,
+                    ext_module_scan.as_deref(),
+                    &init_prep,
+                    &mut batch_ext_func_memo,
+                    &mut batch_ext_plans,
+                );
                 let mut init_decls: HashMap<FuncId, HashSet<String>> = HashMap::new();
                 for &ifid in &rec_inits {
                     if split_plan.unwrapped_inits.contains(&ifid)
@@ -1075,21 +1101,33 @@ pub(crate) fn render_dynamic_split_entry(
         crate::folds::desugar_hbc_v1_coroutines(module, Some(index), &mut batch_prepared);
         crate::folds::desugar_lexical_this_and_new_target(
             module,
+            Some(index),
             &index.const_method_refs,
             &mut batch_prepared,
         );
         if opts.ts || opts.has_sugar_extension() {
             batch_ts_enums.extend(crate::ts_enum::desugar_ts_enums_in_batch(
                 module,
+                Some(&index.desugar_summary),
                 &index.const_method_refs,
                 &mut batch_prepared,
             ));
         }
+        run_batch_extension_hooks(
+            module,
+            opts,
+            ext_module_scan.as_deref(),
+            &batch_prepared,
+            &mut batch_ext_func_memo,
+            &mut batch_ext_plans,
+        );
 
         let mut init_decls: HashMap<FuncId, HashSet<String>> = HashMap::new();
-        for &ifid in &split_plan.unwrapped_inits {
-            if let Some(p) = batch_prepared.get(&ifid) {
-                init_decls.insert(ifid, collect_root_init_decls(p));
+        if !split_plan.unwrapped_inits.is_empty() {
+            for (&ifid, p) in &batch_prepared {
+                if split_plan.unwrapped_inits.contains(&ifid) {
+                    init_decls.insert(ifid, collect_root_init_decls(p));
+                }
             }
         }
         let empty_decls = HashSet::new();
@@ -1166,6 +1204,9 @@ pub(crate) fn render_dynamic_split_entry(
 
     let mut em = Emitter::new_internal(module, Some(index), opts, module.dialect);
     em.static_names = mixed_static_names;
+    em.ext_module_scan = ext_module_scan;
+    em.ext_func_memo = batch_ext_func_memo;
+    em.ext_plans = batch_ext_plans;
     em.prepared = batch_prepared;
     em.split_mode_override = Some(true);
     em.ts_enums = batch_ts_enums;
@@ -1201,6 +1242,10 @@ pub(crate) fn render_dynamic_split_entry(
         policy,
         split_plan.path_map.as_ref(),
     );
+    em.prepared.clear();
+    em.ts_enums.clear();
+    em.ext_plans.clear();
+    em.sugar_components.clear();
     let anchors = crate::anchor::finalize_anchors(
         text.len(),
         opts.capture_anchors,
@@ -1227,7 +1272,7 @@ where
     F: FnMut(SplitFile) -> Result<(), E>,
 {
     decompile_module_split_each_capturing(
-        module, opts, None, None, None, None, None, limits, on_file, None,
+        module, opts, None, None, None, None, None, None, limits, on_file, None,
     )
 }
 
@@ -1243,6 +1288,7 @@ pub(crate) fn decompile_module_split_each_capturing<F, E>(
     prebuilt_dynamic_plan: Option<&DynamicSplitPlan>,
     prebuilt_static_plan: Option<&crate::emit::static_arkts::StaticSplitPlan>,
     prebuilt_static_names: Option<&std::sync::Arc<crate::static_folds::StaticNameTable>>,
+    prebuilt_ext_scan: Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>>,
     limits: BatchLimits,
     mut on_file: F,
     mut on_overflow: Option<&mut Option<AnchorOverflowError>>,
@@ -1257,6 +1303,7 @@ where
             prebuilt_index,
             prebuilt_static_plan,
             prebuilt_static_names,
+            prebuilt_ext_scan,
             limits,
             on_file,
             on_overflow,
@@ -1309,6 +1356,11 @@ where
             None => None,
         };
     let sn_ref = mixed_static_names.as_deref();
+    let ext_module_scan: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> =
+        match prebuilt_ext_scan {
+            Some(scan) => Some(std::sync::Arc::clone(scan)),
+            None => compute_extension_module_scan(module, opts),
+        };
 
     let ext = split_plan.active_ext.as_str();
     let planned = &split_plan.planned;
@@ -1395,6 +1447,8 @@ where
         let mut batch_prepared: BTreeMap<FuncId, PreparedFunc> = BTreeMap::new();
         let mut batch_ts_enums: BTreeMap<FuncId, crate::ts_enum::TsEnumDecl> = BTreeMap::new();
         let mut batch_ext_func_memo = ExtFuncMemo::default();
+        let mut batch_ext_plans: BTreeMap<FuncId, Box<dyn std::any::Any + Send + Sync>> =
+            BTreeMap::new();
         let mut batch_orphans: HashMap<ClassId, BTreeSet<String>> = HashMap::new();
 
         if single_oversized {
@@ -1447,16 +1501,26 @@ where
                     crate::folds::desugar_hbc_v1_coroutines(module, Some(index), &mut init_prep);
                     crate::folds::desugar_lexical_this_and_new_target(
                         module,
+                        Some(index),
                         &index.const_method_refs,
                         &mut init_prep,
                     );
                     if opts.ts || opts.has_sugar_extension() {
                         batch_ts_enums.extend(crate::ts_enum::desugar_ts_enums_in_batch(
                             module,
+                            Some(&index.desugar_summary),
                             &index.const_method_refs,
                             &mut init_prep,
                         ));
                     }
+                    run_batch_extension_hooks(
+                        module,
+                        opts,
+                        ext_module_scan.as_deref(),
+                        &init_prep,
+                        &mut batch_ext_func_memo,
+                        &mut batch_ext_plans,
+                    );
                     let mut init_decls: HashMap<FuncId, HashSet<String>> = HashMap::new();
                     for &ifid in &rec_inits {
                         if unwrapped_inits.contains(&ifid)
@@ -1540,21 +1604,33 @@ where
             crate::folds::desugar_hbc_v1_coroutines(module, Some(index), &mut batch_prepared);
             crate::folds::desugar_lexical_this_and_new_target(
                 module,
+                Some(index),
                 &index.const_method_refs,
                 &mut batch_prepared,
             );
             if opts.ts || opts.has_sugar_extension() {
                 batch_ts_enums.extend(crate::ts_enum::desugar_ts_enums_in_batch(
                     module,
+                    Some(&index.desugar_summary),
                     &index.const_method_refs,
                     &mut batch_prepared,
                 ));
             }
+            run_batch_extension_hooks(
+                module,
+                opts,
+                ext_module_scan.as_deref(),
+                &batch_prepared,
+                &mut batch_ext_func_memo,
+                &mut batch_ext_plans,
+            );
 
             let mut init_decls: HashMap<FuncId, HashSet<String>> = HashMap::new();
-            for &ifid in unwrapped_inits {
-                if let Some(p) = batch_prepared.get(&ifid) {
-                    init_decls.insert(ifid, collect_root_init_decls(p));
+            if !unwrapped_inits.is_empty() {
+                for (&ifid, p) in &batch_prepared {
+                    if unwrapped_inits.contains(&ifid) {
+                        init_decls.insert(ifid, collect_root_init_decls(p));
+                    }
                 }
             }
             let empty_decls = HashSet::new();
@@ -1646,10 +1722,12 @@ where
 
             let mut em = Emitter::new_internal(module, Some(index), opts, module.dialect);
             em.static_names = mixed_static_names.clone();
+            em.ext_module_scan = ext_module_scan.clone();
             em.prepared = std::mem::take(&mut batch_prepared);
             em.split_mode_override = Some(true);
             em.ts_enums = std::mem::take(&mut batch_ts_enums);
             em.ext_func_memo = std::mem::take(&mut batch_ext_func_memo);
+            em.ext_plans = std::mem::take(&mut batch_ext_plans);
             em.split_rewrite = Some(SplitRequireContext {
                 module,
                 my_idx,
@@ -1685,6 +1763,7 @@ where
             batch_prepared = std::mem::take(&mut em.prepared);
             batch_ts_enums = std::mem::take(&mut em.ts_enums);
             batch_ext_func_memo = std::mem::take(&mut em.ext_func_memo);
+            batch_ext_plans = std::mem::take(&mut em.ext_plans);
             let file_stats = em.stats;
             let anchors = match crate::anchor::finalize_anchors(
                 text.len(),
@@ -1715,6 +1794,9 @@ where
         }
 
         // `batch_prepared`, `batch_ts_enums`, `batch_ext_func_memo`, and `batch_orphans` drop here before the next batch.
+        batch_prepared.clear();
+        batch_ts_enums.clear();
+        batch_ext_plans.clear();
         batch_start = batch_end;
     }
 
@@ -1977,16 +2059,42 @@ fn emit_single_record(
             if module.func(f).is_some_and(|fd| {
                 fd.role.is_module_init() || sym_str(module, fd.name) == "func_main_0"
             }) {
-                let pre = em.peek_prepared(f, true);
-                if ext_unwraps_init && let Some(ext) = opts.extension.as_deref() {
-                    suppressed_lets.extend(ext.main_suppressed_let_names(&pre));
-                    suppressed_lets.extend(crate::ts_enum::collect_emitted_enum_names(
-                        &pre.body, &ts_enums,
-                    ));
-                } else {
-                    suppressed_lets.extend(crate::ts_enum::collect_root_module_stored_enum_names(
-                        &pre.body, &ts_enums,
-                    ));
+                if !em.prepared.contains_key(&f) {
+                    let _ = em.peek_prepared(f, true);
+                }
+                let rewritten_pre: Option<PreparedFunc> =
+                    match (&em.split_rewrite, em.prepared.get(&f)) {
+                        (Some(ctx), Some(p))
+                            if p.top_level
+                                && crate::split_records::nodes_have_require_call(&p.body) =>
+                        {
+                            let mut owned = p.clone();
+                            crate::split_records::rewrite_split_prepared_func(ctx, &mut owned);
+                            Some(owned)
+                        }
+                        (_, Some(p)) if p.top_level => None,
+                        _ => Some(em.peek_prepared(f, true).into_owned()),
+                    };
+                let pre_ref: Option<&PreparedFunc> =
+                    rewritten_pre.as_ref().or_else(|| em.prepared.get(&f));
+                if let Some(pre) = pre_ref {
+                    if ext_unwraps_init && let Some(ext) = opts.extension.as_deref() {
+                        if let Some(plan) = em.ext_plans.get(&f) {
+                            suppressed_lets
+                                .extend(ext.planned_suppressed_let_names(plan.as_ref(), pre));
+                        } else {
+                            suppressed_lets.extend(ext.main_suppressed_let_names(pre));
+                        }
+                        suppressed_lets.extend(crate::ts_enum::collect_emitted_enum_names(
+                            &pre.body, &ts_enums,
+                        ));
+                    } else {
+                        suppressed_lets.extend(
+                            crate::ts_enum::collect_root_module_stored_enum_names(
+                                &pre.body, &ts_enums,
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -2058,6 +2166,8 @@ fn emit_single_record(
     let mut entry_call: Option<String> = None;
     if chunk_top_funcs {
         let mut pre_prepared_inits = std::mem::take(&mut em.prepared);
+        let mut pre_prepared_enums = std::mem::take(&mut em.ts_enums);
+        let mut pre_prepared_plans = std::mem::take(&mut em.ext_plans);
         let owned_cache;
         let method_refs = match em.index {
             Some(idx) => &idx.const_method_refs,
@@ -2079,12 +2189,20 @@ fn emit_single_record(
             let chunk = &top_funcs[cursor..cursor + take];
             cursor += take;
             let mut reused_batch: BTreeMap<FuncId, PreparedFunc> = BTreeMap::new();
+            let mut reused_plans: BTreeMap<FuncId, Box<dyn std::any::Any + Send + Sync>> =
+                BTreeMap::new();
             let mut to_prepare: Vec<FuncId> = Vec::with_capacity(batch_fids.len());
             for fid in batch_fids {
                 let top_level = !consumed.contains(&fid);
                 if let Some(pre) = pre_prepared_inits.remove(&fid) {
                     if pre.top_level == top_level {
                         reused_batch.insert(fid, pre);
+                        if let Some(ed) = pre_prepared_enums.remove(&fid) {
+                            em.ts_enums.insert(fid, ed);
+                        }
+                        if let Some(p) = pre_prepared_plans.remove(&fid) {
+                            reused_plans.insert(fid, p);
+                        }
                         continue;
                     }
                     pre_prepared_inits.insert(fid, pre);
@@ -2118,6 +2236,7 @@ fn emit_single_record(
             crate::folds::desugar_hbc_v1_coroutines(module, em.index, &mut em.prepared);
             crate::folds::desugar_lexical_this_and_new_target(
                 module,
+                em.index,
                 method_refs,
                 &mut em.prepared,
             );
@@ -2125,9 +2244,21 @@ fn emit_single_record(
                 em.ts_enums
                     .extend(crate::ts_enum::desugar_ts_enums_in_batch(
                         module,
+                        em.index.map(|ix| &ix.desugar_summary),
                         method_refs,
                         &mut em.prepared,
                     ));
+            }
+            run_batch_extension_hooks(
+                module,
+                opts,
+                em.ext_module_scan.as_deref(),
+                &em.prepared,
+                &mut em.ext_func_memo,
+                &mut em.ext_plans,
+            );
+            for (pfid, pplan) in reused_plans {
+                em.ext_plans.entry(pfid).or_insert(pplan);
             }
 
             for &f in chunk {
@@ -2152,6 +2283,8 @@ fn emit_single_record(
                 }
             }
             em.prepared.clear();
+            em.ts_enums.clear();
+            em.ext_plans.clear();
             em.sugar_components.clear();
         }
     } else {

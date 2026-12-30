@@ -16,8 +16,8 @@ use erek_ir::op::{CallKind, UnOp};
 
 use crate::consts::lit_of;
 use crate::expr::{ArrayElem, Expr, Lit, LogicalOp};
-use crate::folds::{expr_children, leaf_exprs};
-use crate::legalize::{is_ident_name, is_legal_ident, sanitize};
+use crate::folds::{leaf_exprs, push_expr_children};
+use crate::legalize::{is_ident_name, is_legal_ident, sanitize, sanitize_cow};
 use crate::recover::Stmt;
 use crate::structure::{Leaf, SNode};
 
@@ -108,9 +108,7 @@ impl ClassDecoratorPlan {
     #[inline]
     #[must_use]
     pub fn is_consumed_root_node(&self, root_node_idx: usize) -> bool {
-        self.consumed_nodes
-            .get(&Vec::<usize>::new())
-            .is_some_and(|set| set.contains(&root_node_idx))
+        self.is_consumed_node_at(&[], root_node_idx)
     }
 
     /// Whether `leaf_idx` inside the root-level `SNode::Stmts` at
@@ -118,9 +116,73 @@ impl ClassDecoratorPlan {
     #[inline]
     #[must_use]
     pub fn is_consumed_root_leaf(&self, root_node_idx: usize, leaf_idx: usize) -> bool {
+        self.is_consumed_leaf_at(&[root_node_idx], leaf_idx)
+    }
+
+    /// Whether the `SNode` at `node_idx` inside the `Vec<SNode>` container
+    /// addressed by `parent_path` (`&[]` for root `nodes`, `&[i]` for a
+    /// root-level `Block`/`Labeled` body, `&[i, 0]` for a `Try` body,
+    /// `&[i, 1 + c]` for catch `c`, `&[i, 1 + catches.len()]` for `finally`)
+    /// was consumed as standalone decorator plumbing.
+    #[inline]
+    #[must_use]
+    pub fn is_consumed_node_at(&self, parent_path: &[usize], node_idx: usize) -> bool {
+        self.consumed_nodes
+            .get(parent_path)
+            .is_some_and(|set| set.contains(&node_idx))
+    }
+
+    /// Whether `leaf_idx` inside the `SNode::Stmts` container addressed by
+    /// `stmts_path` (e.g. `&[root_node_idx]` for a root-level `SNode::Stmts`)
+    /// was consumed as decorator plumbing.
+    #[inline]
+    #[must_use]
+    pub fn is_consumed_leaf_at(&self, stmts_path: &[usize], leaf_idx: usize) -> bool {
         self.consumed_leaves
-            .get(&vec![root_node_idx])
+            .get(stmts_path)
             .is_some_and(|set| set.contains(&leaf_idx))
+    }
+
+    /// Whether `ident` (either raw or identifier-sanitized) was recorded as a
+    /// dead local decorator helper binding whose declaration can be elided.
+    #[inline]
+    #[must_use]
+    pub fn is_dead_helper(&self, ident: &str) -> bool {
+        if self.dead_helpers.is_empty() {
+            return false;
+        }
+        if self.dead_helpers.contains(ident) {
+            return true;
+        }
+        let clean = sanitize_cow(ident);
+        clean.as_ref() != ident && self.dead_helpers.contains(clean.as_ref())
+    }
+
+    /// Mark the `SNode` at `node_idx` inside the `Vec<SNode>` container at
+    /// `parent_path` (`Vec::new()` for root-level `nodes`) as consumed
+    /// decorator plumbing without cloning or mutating the [`SNode`] tree.
+    pub fn mark_consumed_node(&mut self, parent_path: Vec<usize>, node_idx: usize) {
+        self.consumed_nodes
+            .entry(parent_path)
+            .or_default()
+            .insert(node_idx);
+    }
+
+    /// Mark `leaf_idx` inside the `SNode::Stmts` container at `stmts_path`
+    /// (e.g. `vec![root_node_idx]` for a root-level `SNode::Stmts`) as consumed
+    /// decorator plumbing without cloning or mutating the [`SNode`] tree.
+    pub fn mark_consumed_leaf(&mut self, stmts_path: Vec<usize>, leaf_idx: usize) {
+        self.consumed_leaves
+            .entry(stmts_path)
+            .or_default()
+            .insert(leaf_idx);
+    }
+
+    /// Record `ident` as a dead local helper binding consumed by decorator
+    /// recovery so non-cloning emission overlays or [`Self::strip_consumed`]
+    /// elide its declaration.
+    pub fn mark_dead_helper(&mut self, ident: String) {
+        self.dead_helpers.insert(ident);
     }
 
     /// Retain only decorator entries that will be concretely claimed by a
@@ -586,79 +648,80 @@ fn set_store_binding_rhs(leaf: &mut Leaf, new_rhs: Expr) {
 }
 
 fn strip_in_container(root_nodes: &mut Vec<SNode>, plan: &ClassDecoratorPlan) {
-    // Iterative path-tracked traversal over `Block`, `Labeled`, and `Try` containers.
-    // Because paths were recorded BEFORE deleting elements, we filter leaves at
-    // original node indices first, then drop consumed/empty `SNode`s!
-    enum Step<'a> {
-        VisitSeq {
-            seq: &'a mut Vec<SNode>,
-            path: Vec<usize>,
-        },
+    // Iterative path-tracked traversal over `Block`, `Labeled`, and `Try` containers
+    // sharing a single push/pop `cur_path` buffer. Because paths were recorded
+    // BEFORE deleting elements, we filter leaves at original node indices first,
+    // then drop consumed/empty `SNode`s!
+    enum StripStep<'a> {
+        VisitSeq(&'a mut Vec<SNode>),
+        PushPath(usize),
+        PopPath,
     }
-    let mut stack = vec![Step::VisitSeq {
-        seq: root_nodes,
-        path: Vec::new(),
-    }];
-    while let Some(Step::VisitSeq { seq, path }) = stack.pop() {
-        let dead_nodes = plan.consumed_nodes.get(&path);
-        for (idx, node) in seq.iter_mut().enumerate() {
-            if dead_nodes.is_some_and(|s| s.contains(&idx)) {
-                *node = SNode::Stmts(Vec::new());
-                continue;
+    let mut cur_path: Vec<usize> = Vec::new();
+    let mut stack = vec![StripStep::VisitSeq(root_nodes)];
+    while let Some(step) = stack.pop() {
+        match step {
+            StripStep::PushPath(p) => cur_path.push(p),
+            StripStep::PopPath => {
+                cur_path.pop();
             }
-            let mut child_path = path.clone();
-            child_path.push(idx);
-            match node {
-                SNode::Stmts(leaves) => {
-                    let dead_l = plan.consumed_leaves.get(&child_path);
-                    let mut li = 0usize;
-                    leaves.retain(|leaf| {
-                        let cur = li;
-                        li += 1;
-                        if dead_l.is_some_and(|s| s.contains(&cur)) {
-                            return false;
-                        }
-                        if !plan.dead_helpers.is_empty()
-                            && is_dead_helper_decl(leaf, &plan.dead_helpers)
-                        {
-                            return false;
-                        }
-                        true
-                    });
-                }
-                SNode::Block(body) | SNode::Labeled { body, .. } => {
-                    stack.push(Step::VisitSeq {
-                        seq: body,
-                        path: child_path,
-                    });
-                }
-                SNode::Try {
-                    body,
-                    catches,
-                    finally,
-                    ..
-                } => {
-                    if let Some(fin) = finally {
-                        let mut fp = child_path.clone();
-                        fp.push(1 + catches.len());
-                        stack.push(Step::VisitSeq { seq: fin, path: fp });
+            StripStep::VisitSeq(seq) => {
+                let dead_nodes = plan.consumed_nodes.get(&cur_path);
+                for (idx, node) in seq.iter_mut().enumerate() {
+                    if dead_nodes.is_some_and(|s| s.contains(&idx)) {
+                        *node = SNode::Stmts(Vec::new());
+                        continue;
                     }
-                    for (ci, c) in catches.iter_mut().enumerate().rev() {
-                        let mut cp = child_path.clone();
-                        cp.push(1 + ci);
-                        stack.push(Step::VisitSeq {
-                            seq: &mut c.body,
-                            path: cp,
-                        });
+                    match node {
+                        SNode::Stmts(leaves) => {
+                            cur_path.push(idx);
+                            let dead_l = plan.consumed_leaves.get(&cur_path);
+                            let mut li = 0usize;
+                            leaves.retain(|leaf| {
+                                let cur = li;
+                                li += 1;
+                                if dead_l.is_some_and(|s| s.contains(&cur)) {
+                                    return false;
+                                }
+                                if !plan.dead_helpers.is_empty() && is_dead_helper_decl(leaf, plan)
+                                {
+                                    return false;
+                                }
+                                true
+                            });
+                            cur_path.pop();
+                        }
+                        SNode::Block(body) | SNode::Labeled { body, .. } => {
+                            stack.push(StripStep::PopPath);
+                            stack.push(StripStep::VisitSeq(body));
+                            stack.push(StripStep::PushPath(idx));
+                        }
+                        SNode::Try {
+                            body,
+                            catches,
+                            finally,
+                            ..
+                        } => {
+                            let n_catches = catches.len();
+                            stack.push(StripStep::PopPath);
+                            if let Some(fin) = finally {
+                                stack.push(StripStep::PopPath);
+                                stack.push(StripStep::VisitSeq(fin));
+                                stack.push(StripStep::PushPath(1 + n_catches));
+                            }
+                            for (ci, c) in catches.iter_mut().enumerate().rev() {
+                                stack.push(StripStep::PopPath);
+                                stack.push(StripStep::VisitSeq(&mut c.body));
+                                stack.push(StripStep::PushPath(1 + ci));
+                            }
+                            stack.push(StripStep::PopPath);
+                            stack.push(StripStep::VisitSeq(body));
+                            stack.push(StripStep::PushPath(0));
+                            stack.push(StripStep::PushPath(idx));
+                        }
+                        _ => {}
                     }
-                    let mut bp = child_path;
-                    bp.push(0);
-                    stack.push(Step::VisitSeq {
-                        seq: body,
-                        path: bp,
-                    });
                 }
-                _ => {}
             }
         }
     }
@@ -667,10 +730,10 @@ fn strip_in_container(root_nodes: &mut Vec<SNode>, plan: &ClassDecoratorPlan) {
     });
 }
 
-fn is_dead_helper_decl(leaf: &Leaf, dead_helpers: &BTreeSet<String>) -> bool {
+fn is_dead_helper_decl(leaf: &Leaf, plan: &ClassDecoratorPlan) -> bool {
     match leaf {
         Leaf::Decl { name, .. } | Leaf::Raw(Stmt::Declare { name, .. }) => {
-            dead_helpers.contains(&sanitize(name))
+            plan.is_dead_helper(name)
         }
         _ => false,
     }
@@ -693,45 +756,58 @@ pub fn extract_ts_decorators(
     let void_allow: HashSet<&str> = known_void_class_decorators.iter().copied().collect();
     let mut plan = ClassDecoratorPlan::default();
 
-    let mut stack: Vec<(&[SNode], Vec<usize>)> = vec![(nodes, Vec::new())];
-    while let Some((seq, path)) = stack.pop() {
-        scan_seq_for_decorators(seq, &path, &census, &void_allow, &mut plan);
+    enum ExtractStep<'a> {
+        VisitSeq(&'a [SNode]),
+        PushPath(usize),
+        PopPath,
+    }
 
-        for (idx, node) in seq.iter().enumerate().rev() {
-            if plan
-                .consumed_nodes
-                .get(&path)
-                .is_some_and(|s| s.contains(&idx))
-            {
-                continue;
+    let mut cur_path: Vec<usize> = Vec::new();
+    let mut stack: Vec<ExtractStep<'_>> = vec![ExtractStep::VisitSeq(nodes)];
+    while let Some(step) = stack.pop() {
+        match step {
+            ExtractStep::PushPath(p) => cur_path.push(p),
+            ExtractStep::PopPath => {
+                cur_path.pop();
             }
-            let mut child_path = path.clone();
-            child_path.push(idx);
-            match node {
-                SNode::Block(body) | SNode::Labeled { body, .. } => {
-                    stack.push((body, child_path));
-                }
-                SNode::Try {
-                    body,
-                    catches,
-                    finally,
-                    ..
-                } => {
-                    if let Some(fin) = finally {
-                        let mut fp = child_path.clone();
-                        fp.push(1 + catches.len());
-                        stack.push((fin, fp));
+            ExtractStep::VisitSeq(seq) => {
+                scan_seq_for_decorators(seq, &cur_path, &census, &void_allow, &mut plan);
+                let dead_here = plan.consumed_nodes.get(&cur_path);
+                for (idx, node) in seq.iter().enumerate().rev() {
+                    if dead_here.is_some_and(|s| s.contains(&idx)) {
+                        continue;
                     }
-                    for (ci, c) in catches.iter().enumerate().rev() {
-                        let mut cp = child_path.clone();
-                        cp.push(1 + ci);
-                        stack.push((&c.body, cp));
+                    match node {
+                        SNode::Block(body) | SNode::Labeled { body, .. } => {
+                            stack.push(ExtractStep::PopPath);
+                            stack.push(ExtractStep::VisitSeq(body));
+                            stack.push(ExtractStep::PushPath(idx));
+                        }
+                        SNode::Try {
+                            body,
+                            catches,
+                            finally,
+                            ..
+                        } => {
+                            stack.push(ExtractStep::PopPath);
+                            if let Some(fin) = finally {
+                                stack.push(ExtractStep::PopPath);
+                                stack.push(ExtractStep::VisitSeq(fin));
+                                stack.push(ExtractStep::PushPath(1 + catches.len()));
+                            }
+                            for (ci, c) in catches.iter().enumerate().rev() {
+                                stack.push(ExtractStep::PopPath);
+                                stack.push(ExtractStep::VisitSeq(&c.body));
+                                stack.push(ExtractStep::PushPath(1 + ci));
+                            }
+                            stack.push(ExtractStep::PopPath);
+                            stack.push(ExtractStep::VisitSeq(body));
+                            stack.push(ExtractStep::PushPath(0));
+                            stack.push(ExtractStep::PushPath(idx));
+                        }
+                        _ => {}
                     }
-                    let mut bp = child_path;
-                    bp.push(0);
-                    stack.push((body, bp));
                 }
-                _ => {}
             }
         }
     }
@@ -783,11 +859,11 @@ fn collect_child_referenced_helpers(
     }
 
     let note_helper_use = |raw: &str, blocked: &mut HashSet<String>| {
-        let clean = sanitize(raw);
-        if census.local_decorate_helpers.contains(&clean) {
-            blocked.insert(clean.clone());
+        let clean = sanitize_cow(raw);
+        if census.local_decorate_helpers.contains(clean.as_ref()) {
+            blocked.insert(clean.as_ref().to_string());
         }
-        let base = clean.split('$').next().unwrap_or(&clean);
+        let base = clean.split('$').next().unwrap_or(clean.as_ref());
         if census.local_decorate_helpers.contains(base) {
             blocked.insert(base.to_string());
         }
@@ -802,6 +878,7 @@ fn collect_child_referenced_helpers(
             Some(idx) => crate::recover::recover_func_with_index(module, fid, idx),
             None => crate::recover::recover_func(module, fid),
         };
+        let mut estack: Vec<&Expr> = Vec::new();
         for blk in &rf.blocks {
             for st in &blk.stmts {
                 match st {
@@ -815,7 +892,7 @@ fn collect_child_referenced_helpers(
                     _ => {}
                 }
                 for expr in crate::folds::stmt_exprs(st) {
-                    let mut estack = vec![expr];
+                    estack.push(expr);
                     while let Some(cur) = estack.pop() {
                         match cur {
                             Expr::Ident(n) | Expr::Temp { name: n, .. } => {
@@ -854,7 +931,7 @@ fn collect_child_referenced_helpers(
                             }
                             _ => {}
                         }
-                        estack.extend(expr_children(cur));
+                        push_expr_children(cur, &mut estack);
                     }
                 }
             }
@@ -866,79 +943,157 @@ fn collect_child_referenced_helpers(
     blocked
 }
 
-fn mark_consumed_setup_temp_reads(
-    root_nodes: &[SNode],
+fn mark_consumed_setup_temp_reads<'a>(
+    root_nodes: &'a [SNode],
     plan: &ClassDecoratorPlan,
     census: &DecoratorUseCensus,
     out: &mut HashMap<String, usize>,
 ) {
-    let count_expr = |e: &Expr, out: &mut HashMap<String, usize>| {
-        let mut stack = vec![e];
-        while let Some(cur) = stack.pop() {
+    let mut estack: Vec<&'a Expr> = Vec::new();
+    let mut count_expr = |e: &'a Expr, out: &mut HashMap<String, usize>| {
+        estack.clear();
+        estack.push(e);
+        while let Some(cur) = estack.pop() {
             if let Expr::Ident(n) | Expr::Temp { name: n, .. } = cur {
-                let clean = sanitize(n);
-                if census.proto_aliases.contains_key(&clean)
-                    || census.array_aliases.contains_key(&clean)
+                let clean = sanitize_cow(n);
+                if census.proto_aliases.contains_key(clean.as_ref())
+                    || census.array_aliases.contains_key(clean.as_ref())
                 {
-                    *out.entry(clean).or_insert(0) += 1;
+                    *out.entry(clean.into_owned()).or_insert(0) += 1;
                 }
             }
-            stack.extend(expr_children(cur));
+            push_expr_children(cur, &mut estack);
         }
     };
-    let mut stack: Vec<(&[SNode], Vec<usize>, bool)> = vec![(root_nodes, Vec::new(), false)];
-    while let Some((seq, path, parent_dead)) = stack.pop() {
-        let dead_nodes = plan.consumed_nodes.get(&path);
-        for (idx, node) in seq.iter().enumerate() {
-            let node_dead = parent_dead || dead_nodes.is_some_and(|s| s.contains(&idx));
-            let mut child_path = path.clone();
-            child_path.push(idx);
-            match node {
-                SNode::Stmts(leaves) => {
-                    let dead_l = plan.consumed_leaves.get(&child_path);
-                    for (li, leaf) in leaves.iter().enumerate() {
-                        if node_dead || dead_l.is_some_and(|s| s.contains(&li)) {
-                            for e in leaf_exprs(leaf) {
-                                count_expr(e, out);
+    enum SetupReadStep<'a> {
+        VisitSeq { seq: &'a [SNode], parent_dead: bool },
+        PushPath(usize),
+        PopPath,
+    }
+    let mut cur_path: Vec<usize> = Vec::new();
+    let mut stack: Vec<SetupReadStep<'_>> = vec![SetupReadStep::VisitSeq {
+        seq: root_nodes,
+        parent_dead: false,
+    }];
+    while let Some(step) = stack.pop() {
+        match step {
+            SetupReadStep::PushPath(p) => cur_path.push(p),
+            SetupReadStep::PopPath => {
+                cur_path.pop();
+            }
+            SetupReadStep::VisitSeq { seq, parent_dead } => {
+                let dead_nodes = (!parent_dead)
+                    .then(|| plan.consumed_nodes.get(&cur_path))
+                    .flatten();
+                for (idx, node) in seq.iter().enumerate() {
+                    let node_dead = parent_dead || dead_nodes.is_some_and(|s| s.contains(&idx));
+                    match node {
+                        SNode::Stmts(leaves) => {
+                            if node_dead {
+                                for leaf in leaves {
+                                    for e in leaf_exprs(leaf) {
+                                        count_expr(e, out);
+                                    }
+                                }
+                            } else {
+                                cur_path.push(idx);
+                                if let Some(dead_l) = plan.consumed_leaves.get(&cur_path) {
+                                    for (li, leaf) in leaves.iter().enumerate() {
+                                        if dead_l.contains(&li) {
+                                            for e in leaf_exprs(leaf) {
+                                                count_expr(e, out);
+                                            }
+                                        }
+                                    }
+                                }
+                                cur_path.pop();
                             }
                         }
+                        SNode::If {
+                            cond,
+                            then,
+                            otherwise,
+                        } => {
+                            if node_dead {
+                                count_expr(cond, out);
+                                stack.push(SetupReadStep::VisitSeq {
+                                    seq: otherwise,
+                                    parent_dead: true,
+                                });
+                                stack.push(SetupReadStep::VisitSeq {
+                                    seq: then,
+                                    parent_dead: true,
+                                });
+                            }
+                        }
+                        SNode::Block(body) | SNode::Labeled { body, .. } => {
+                            if node_dead {
+                                stack.push(SetupReadStep::VisitSeq {
+                                    seq: body,
+                                    parent_dead: true,
+                                });
+                            } else {
+                                stack.push(SetupReadStep::PopPath);
+                                stack.push(SetupReadStep::VisitSeq {
+                                    seq: body,
+                                    parent_dead: false,
+                                });
+                                stack.push(SetupReadStep::PushPath(idx));
+                            }
+                        }
+                        SNode::Try {
+                            body,
+                            catches,
+                            finally,
+                            ..
+                        } => {
+                            if node_dead {
+                                if let Some(fin) = finally {
+                                    stack.push(SetupReadStep::VisitSeq {
+                                        seq: fin,
+                                        parent_dead: true,
+                                    });
+                                }
+                                for c in catches.iter().rev() {
+                                    stack.push(SetupReadStep::VisitSeq {
+                                        seq: &c.body,
+                                        parent_dead: true,
+                                    });
+                                }
+                                stack.push(SetupReadStep::VisitSeq {
+                                    seq: body,
+                                    parent_dead: true,
+                                });
+                            } else {
+                                stack.push(SetupReadStep::PopPath);
+                                if let Some(fin) = finally {
+                                    stack.push(SetupReadStep::PopPath);
+                                    stack.push(SetupReadStep::VisitSeq {
+                                        seq: fin,
+                                        parent_dead: false,
+                                    });
+                                    stack.push(SetupReadStep::PushPath(1 + catches.len()));
+                                }
+                                for (ci, c) in catches.iter().enumerate().rev() {
+                                    stack.push(SetupReadStep::PopPath);
+                                    stack.push(SetupReadStep::VisitSeq {
+                                        seq: &c.body,
+                                        parent_dead: false,
+                                    });
+                                    stack.push(SetupReadStep::PushPath(1 + ci));
+                                }
+                                stack.push(SetupReadStep::PopPath);
+                                stack.push(SetupReadStep::VisitSeq {
+                                    seq: body,
+                                    parent_dead: false,
+                                });
+                                stack.push(SetupReadStep::PushPath(0));
+                                stack.push(SetupReadStep::PushPath(idx));
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                SNode::If {
-                    cond,
-                    then,
-                    otherwise,
-                } => {
-                    if node_dead {
-                        count_expr(cond, out);
-                        stack.push((otherwise, Vec::new(), true));
-                        stack.push((then, Vec::new(), true));
-                    }
-                }
-                SNode::Block(body) | SNode::Labeled { body, .. } => {
-                    stack.push((body, child_path, node_dead));
-                }
-                SNode::Try {
-                    body,
-                    catches,
-                    finally,
-                    ..
-                } => {
-                    if let Some(fin) = finally {
-                        let mut fp = child_path.clone();
-                        fp.push(1 + catches.len());
-                        stack.push((fin, fp, node_dead));
-                    }
-                    for (ci, c) in catches.iter().enumerate().rev() {
-                        let mut cp = child_path.clone();
-                        cp.push(1 + ci);
-                        stack.push((&c.body, cp, node_dead));
-                    }
-                    let mut bp = child_path;
-                    bp.push(0);
-                    stack.push((body, bp, node_dead));
-                }
-                _ => {}
             }
         }
     }
@@ -1235,14 +1390,14 @@ impl DecoratorUseCensus {
                 }
                 _ => {}
             }
-            stack.extend(expr_children(cur));
+            push_expr_children(cur, &mut stack);
         }
     }
 
     fn is_local_temp_with_uses(&self, name: &str, expected_reads: usize) -> bool {
-        let clean = sanitize(name);
-        self.write_counts.get(&clean) == Some(&1)
-            && self.read_counts.get(&clean) == Some(&expected_reads)
+        let clean = sanitize_cow(name);
+        self.write_counts.get(clean.as_ref()) == Some(&1)
+            && self.read_counts.get(clean.as_ref()) == Some(&expected_reads)
     }
 }
 
@@ -1441,10 +1596,10 @@ fn is_builtin_or_helper_ident_base(clean: &str) -> bool {
 fn is_builtin_or_helper_callee(e: &Expr) -> bool {
     match e {
         Expr::Ident(n) | Expr::Temp { name: n, .. } => {
-            is_builtin_or_helper_ident_base(&sanitize(n))
+            is_builtin_or_helper_ident_base(&sanitize_cow(n))
         }
         Expr::PropName { object, name, .. } => {
-            is_builtin_or_helper_ident_base(&sanitize(name))
+            is_builtin_or_helper_ident_base(&sanitize_cow(name))
                 || ident_or_temp_name(object)
                     .is_some_and(|id| matches!(id.as_str(), "Object" | "Reflect"))
         }
@@ -1584,8 +1739,12 @@ fn scan_seq_for_decorators(
             active_cls.clear();
             continue;
         };
-        let mut stmts_path = seq_path.to_vec();
-        stmts_path.push(node_idx);
+        let mk_stmts_path = || {
+            let mut p = Vec::with_capacity(seq_path.len() + 1);
+            p.extend_from_slice(seq_path);
+            p.push(node_idx);
+            p
+        };
 
         let mut li = 0usize;
         while let Some(cur) = next_non_elided_leaf(leaves, li) {
@@ -1663,6 +1822,7 @@ fn scan_seq_for_decorators(
                 && !mname.is_empty()
                 && ident_or_temp_name(&args[3]).as_deref() == Some(dname.as_str())
             {
+                let sp = mk_stmts_path();
                 plan.entries.push(DecoratorEntry {
                     cls_name,
                     target: DecoratorTargetKind::Method(DecoratedMemberKey {
@@ -1670,10 +1830,7 @@ fn scan_seq_for_decorators(
                         name: mname.clone(),
                     }),
                     decorators: decs,
-                    consumed_leaves: vec![
-                        (stmts_path.clone(), cur),
-                        (stmts_path.clone(), call_idx),
-                    ],
+                    consumed_leaves: vec![(sp.clone(), cur), (sp, call_idx)],
                     consumed_nodes: Vec::new(),
                     decorate_helper: opt_helper,
                 });
@@ -1721,7 +1878,7 @@ fn scan_seq_for_decorators(
                         cls_name,
                         target,
                         decorators: decs,
-                        consumed_leaves: vec![(stmts_path.clone(), cur)],
+                        consumed_leaves: vec![(mk_stmts_path(), cur)],
                         consumed_nodes: Vec::new(),
                         decorate_helper: opt_helper,
                     });
@@ -1748,7 +1905,7 @@ fn scan_seq_for_decorators(
                     cls_name: lhs_cls,
                     target: DecoratorTargetKind::Class,
                     decorators: decs,
-                    consumed_leaves: vec![(stmts_path.clone(), cur)],
+                    consumed_leaves: vec![(mk_stmts_path(), cur)],
                     consumed_nodes: Vec::new(),
                     decorate_helper: opt_helper,
                 });
@@ -1846,12 +2003,13 @@ fn scan_seq_for_decorators(
                         })
                     && let Some(dec_expr) = check_dec_call(inner_call)
                 {
+                    let sp = mk_stmts_path();
                     let mut cleaves = Vec::with_capacity(3);
                     if opt_dec_temp.is_some() {
-                        cleaves.push((stmts_path.clone(), cur));
+                        cleaves.push((sp.clone(), cur));
                     }
-                    cleaves.push((stmts_path.clone(), desc_step_idx));
-                    cleaves.push((stmts_path.clone(), after_desc));
+                    cleaves.push((sp.clone(), desc_step_idx));
+                    cleaves.push((sp, after_desc));
                     plan.entries.push(DecoratorEntry {
                         cls_name,
                         target: DecoratorTargetKind::Method(DecoratedMemberKey {
@@ -1909,13 +2067,14 @@ fn scan_seq_for_decorators(
                             }
                         }
                     {
+                        let sp = mk_stmts_path();
                         let mut cleaves = Vec::with_capacity(4);
                         if opt_dec_temp.is_some() {
-                            cleaves.push((stmts_path.clone(), cur));
+                            cleaves.push((sp.clone(), cur));
                         }
-                        cleaves.push((stmts_path.clone(), desc_step_idx));
-                        cleaves.push((stmts_path.clone(), after_desc));
-                        cleaves.push((stmts_path.clone(), def_idx));
+                        cleaves.push((sp.clone(), desc_step_idx));
+                        cleaves.push((sp.clone(), after_desc));
+                        cleaves.push((sp, def_idx));
                         plan.entries.push(DecoratorEntry {
                             cls_name,
                             target: DecoratorTargetKind::Method(DecoratedMemberKey {
@@ -1941,12 +2100,13 @@ fn scan_seq_for_decorators(
                             next_node, &r_name, &cls_name, is_static, mname, census,
                         )
                     {
+                        let sp = mk_stmts_path();
                         let mut cleaves = Vec::with_capacity(3);
                         if opt_dec_temp.is_some() {
-                            cleaves.push((stmts_path.clone(), cur));
+                            cleaves.push((sp.clone(), cur));
                         }
-                        cleaves.push((stmts_path.clone(), desc_step_idx));
-                        cleaves.push((stmts_path.clone(), after_desc));
+                        cleaves.push((sp.clone(), desc_step_idx));
+                        cleaves.push((sp, after_desc));
                         let next_idx = node_idx + 1;
                         consumed_nodes_here.insert(next_idx);
                         plan.consumed_nodes
@@ -1994,11 +2154,12 @@ fn scan_seq_for_decorators(
                     None
                 };
                 if let Some(dec_expr) = matched_dec {
+                    let sp = mk_stmts_path();
                     let mut cleaves = Vec::with_capacity(2);
                     if opt_dec_temp.is_some() {
-                        cleaves.push((stmts_path.clone(), cur));
+                        cleaves.push((sp.clone(), cur));
                     }
-                    cleaves.push((stmts_path.clone(), call_step_idx));
+                    cleaves.push((sp, call_step_idx));
                     plan.entries.push(DecoratorEntry {
                         cls_name,
                         target: DecoratorTargetKind::Field(DecoratedMemberKey {
@@ -2045,11 +2206,12 @@ fn scan_seq_for_decorators(
                     None
                 };
                 if let Some(dec_expr) = matched_dec {
+                    let sp = mk_stmts_path();
                     let mut cleaves = Vec::with_capacity(2);
                     if opt_dec_temp.is_some() {
-                        cleaves.push((stmts_path.clone(), cur));
+                        cleaves.push((sp.clone(), cur));
                     }
-                    cleaves.push((stmts_path.clone(), call_step_idx));
+                    cleaves.push((sp, call_step_idx));
                     plan.entries.push(DecoratorEntry {
                         cls_name: lhs_cls,
                         target: DecoratorTargetKind::Class,
@@ -2117,12 +2279,13 @@ fn scan_seq_for_decorators(
                             _ => false,
                         }
                     {
+                        let sp = mk_stmts_path();
                         let mut cleaves = Vec::with_capacity(3);
                         if opt_dec_temp.is_some() {
-                            cleaves.push((stmts_path.clone(), cur));
+                            cleaves.push((sp.clone(), cur));
                         }
-                        cleaves.push((stmts_path.clone(), call_step_idx));
-                        cleaves.push((stmts_path.clone(), assign_idx));
+                        cleaves.push((sp.clone(), call_step_idx));
+                        cleaves.push((sp, assign_idx));
                         plan.entries.push(DecoratorEntry {
                             cls_name,
                             target: DecoratorTargetKind::Class,
@@ -2140,11 +2303,12 @@ fn scan_seq_for_decorators(
                         && let Some(next_node) = seq.get(node_idx + 1)
                         && match_if_reassign_class_node(next_node, &r_name, &cls_name)
                     {
+                        let sp = mk_stmts_path();
                         let mut cleaves = Vec::with_capacity(2);
                         if opt_dec_temp.is_some() {
-                            cleaves.push((stmts_path.clone(), cur));
+                            cleaves.push((sp.clone(), cur));
                         }
-                        cleaves.push((stmts_path.clone(), call_step_idx));
+                        cleaves.push((sp, call_step_idx));
                         let next_idx = node_idx + 1;
                         consumed_nodes_here.insert(next_idx);
                         plan.consumed_nodes
@@ -2188,11 +2352,12 @@ fn scan_seq_for_decorators(
                     && let Some(root_id) = decorator_root_ident(&dec_expr)
                     && void_allow.contains(root_id.as_str())
                 {
+                    let sp = mk_stmts_path();
                     let mut cleaves = Vec::with_capacity(2);
                     if opt_dec_temp.is_some() {
-                        cleaves.push((stmts_path.clone(), cur));
+                        cleaves.push((sp.clone(), cur));
                     }
-                    cleaves.push((stmts_path.clone(), call_step_idx));
+                    cleaves.push((sp, call_step_idx));
                     plan.entries.push(DecoratorEntry {
                         cls_name,
                         target: DecoratorTargetKind::Class,
