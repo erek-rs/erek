@@ -159,7 +159,7 @@ checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
 name = "erek"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "erek-abc",
  "erek-abc-ir",
@@ -182,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "erek-abc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bitflags",
  "hashbrown",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "erek-abc-ir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "erek-abc",
  "erek-ir",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "erek-analysis"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "erek-abc",
  "erek-abc-ir",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "erek-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "erek",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "erek-decompile"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "erek-ir",
  "rayon",
@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "erek-hbc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bitflags",
  "thiserror",
@@ -240,7 +240,7 @@ dependencies = [
 
 [[package]]
 name = "erek-hbc-ir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "erek-decompile",
  "erek-hbc",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "erek-ir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bitflags",
  "hashbrown",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "erek-model-ohos"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "erek-abc",
  "erek-abc-ir",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "erek-model-rn"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "erek-analysis",
  "erek-decompile",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "erek-opt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "erek-abc",
  "erek-abc-ir",
@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "erek-pkg"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "miniz_oxide",
  "thiserror",
@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "erek-taint"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "erek-abc",
  "erek-abc-ir",

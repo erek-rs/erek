@@ -79,7 +79,7 @@ def _make_zip(entries: dict[str, bytes]) -> bytes:
 
 
 def test_version_and_classify_payload() -> None:
-    assert erek.__version__ == "0.1.0"
+    assert erek.__version__ == "0.2.0"
     assert erek.classify_payload(b"PANDA\x00\x00\x00") == {
         "kind": "abc",
         "version": None,
