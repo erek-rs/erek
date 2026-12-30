@@ -472,8 +472,8 @@ jobs:
             erek-model-rn
             erek
           )
-          for c in "${CRATES[@]}"; do
-            ALREADY="$(python3 - "$c" "$REL_VERSION" <<'PY'
+          check_published() {
+            python3 - "$1" "$REL_VERSION" <<'PY'
           import json, sys, urllib.error, urllib.request
           crate_name, ver = sys.argv[1], sys.argv[2]
           req = urllib.request.Request(
@@ -487,11 +487,32 @@ jobs:
           except urllib.error.HTTPError:
               print("no")
           PY
-            )"
-            if [ "$ALREADY" = "yes" ]; then
+          }
+
+          for c in "${CRATES[@]}"; do
+            if [ "$(check_published "$c")" = "yes" ]; then
               echo "==> [SKIP] ${c} v${REL_VERSION} already published on crates.io"
               continue
             fi
-            echo "==> [PUBLISH] ${c} v${REL_VERSION} -> crates.io"
-            cargo publish --locked -p "$c"
+            PUBLISHED=0
+            for attempt in 1 2 3 4; do
+              echo "==> [PUBLISH] ${c} v${REL_VERSION} -> crates.io (attempt ${attempt}/4)"
+              if cargo publish --locked -p "$c"; then
+                PUBLISHED=1
+                break
+              fi
+              if [ "$(check_published "$c")" = "yes" ]; then
+                echo "==> [OK] ${c} v${REL_VERSION} confirmed on crates.io after transient return"
+                PUBLISHED=1
+                break
+              fi
+              if [ "$attempt" -lt 4 ]; then
+                echo "==> [RETRY] waiting 15s for crates.io sparse index propagation before retry..."
+                sleep 15
+              fi
+            done
+            if [ "$PUBLISHED" -ne 1 ]; then
+              echo "failed to publish ${c} v${REL_VERSION} after 4 attempts" >&2
+              exit 1
+            fi
           done

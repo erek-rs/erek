@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "erek"
-version = "0.1.0"
+version = "0.2.0"
 description = "EREK (ECMAScript Reverse Engineering Kit) — Python bindings for mobile JS/TS/ArkTS bytecode & package inspection"
 readme = "README.md"
 requires-python = ">=3.9"
