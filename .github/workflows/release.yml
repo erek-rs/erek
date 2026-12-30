@@ -203,7 +203,7 @@ jobs:
             kind: linux
             maturin_target: aarch64-unknown-linux-gnu
             py_arch: arm64
-          - os: macos-14
+          - os: macos-15
             label: macos-aarch64
             kind: macos
             maturin_target: aarch64-apple-darwin
