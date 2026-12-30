@@ -30,13 +30,118 @@ use super::*;
 // Where the shape is unprovable the `/* scope-push […] */` comment and
 // the plain assignments stay, unchanged.
 
-/// One LexStore or Ident/Temp read occurrence: its enclosing JS block path,
-/// node index within that block, walk-order `Stmts` run id, and leaf index.
-#[derive(Clone)]
+/// Compact Euler-interval tree of AST scope paths (`O(1)` per node/identifier,
+/// zero `Vec<usize>` path cloning on statement or expression visits).
+pub(crate) struct ScopePathTree {
+    nodes: Vec<ScopePathNode>,
+    children: Vec<Vec<u32>>,
+    clock: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ScopePathNode {
+    parent: u32,
+    step: usize,
+    depth: u32,
+    tin: u32,
+    tout: u32,
+}
+
+impl ScopePathTree {
+    /// Create a tree rooted at node `0` (the empty root path).
+    #[inline]
+    pub(crate) fn with_root() -> Self {
+        Self {
+            nodes: vec![ScopePathNode {
+                parent: 0,
+                step: 0,
+                depth: 0,
+                tin: 0,
+                tout: u32::MAX,
+            }],
+            children: vec![Vec::new()],
+            clock: 1,
+        }
+    }
+
+    /// Enter a child scope step under `parent`, assigning its pre-order `tin`.
+    #[inline]
+    pub(crate) fn push_child(&mut self, parent: u32, step: usize) -> u32 {
+        let id = self.nodes.len() as u32;
+        let parent_depth = self.nodes.get(parent as usize).map_or(0, |n| n.depth);
+        let tin = self.clock;
+        self.clock = self.clock.saturating_add(1);
+        self.nodes.push(ScopePathNode {
+            parent,
+            step,
+            depth: parent_depth.saturating_add(1),
+            tin,
+            tout: u32::MAX,
+        });
+        self.children.push(Vec::new());
+        if let Some(ch) = self.children.get_mut(parent as usize) {
+            ch.push(id);
+        }
+        id
+    }
+
+    /// Close `id` on post-order exit, assigning `tout` and returning `parent`.
+    #[inline]
+    pub(crate) fn finish_child(&mut self, id: u32) -> u32 {
+        let tout = self.clock;
+        self.clock = self.clock.saturating_add(1);
+        if let Some(node) = self.nodes.get_mut(id as usize) {
+            node.tout = tout;
+            node.parent
+        } else {
+            0
+        }
+    }
+
+    /// `O(1)` prefix check: whether `anc_id` is an ancestor-or-equal of `desc_id`.
+    #[inline]
+    pub(crate) fn is_prefix(&self, anc_id: u32, desc_id: u32) -> bool {
+        if anc_id == desc_id {
+            return true;
+        }
+        let (Some(anc), Some(desc)) = (
+            self.nodes.get(anc_id as usize),
+            self.nodes.get(desc_id as usize),
+        ) else {
+            return false;
+        };
+        anc.depth <= desc.depth && anc.tin <= desc.tin && desc.tout <= anc.tout
+    }
+
+    /// For a strict descendant `desc_id` of `anc_id`, return the `step` of the
+    /// direct child of `anc_id` on the path to `desc_id` (`O(log deg(anc_id))`).
+    #[inline]
+    pub(crate) fn child_step_under(&self, anc_id: u32, desc_id: u32) -> usize {
+        let Some(desc) = self.nodes.get(desc_id as usize) else {
+            return 0;
+        };
+        let Some(ch) = self.children.get(anc_id as usize) else {
+            return 0;
+        };
+        let pos = ch.partition_point(|&cid| {
+            self.nodes
+                .get(cid as usize)
+                .is_some_and(|cn| cn.tin <= desc.tin)
+        });
+        pos.checked_sub(1)
+            .and_then(|idx| ch.get(idx))
+            .and_then(|&cid| self.nodes.get(cid as usize))
+            .map_or(0, |cn| cn.step)
+    }
+}
+
+/// One LexStore or Ident/Temp read occurrence: its enclosing `ScopePathTree`
+/// node id, node index within that block, walk-order `Stmts` run id, and leaf index.
+#[derive(Clone, Copy)]
 pub(in crate::folds) struct LexStoreSite {
-    /// Path of `(node_index, branch_slot)` from the function root block.
-    pub(in crate::folds) path: Vec<(usize, usize)>,
-    /// Index of the `SNode` within the innermost `path` block.
+    /// Compact `ScopePathTree` node id for the enclosing JS block path.
+    pub(in crate::folds) scope_id: u32,
+    /// Index of the `SNode` within the innermost `scope_id` block.
     pub(in crate::folds) node_idx: usize,
     /// The run's walk-order id (`usize::MAX` for non-leaf header expressions).
     pub(in crate::folds) run: usize,
@@ -45,18 +150,19 @@ pub(in crate::folds) struct LexStoreSite {
 }
 
 fn site_visible_from_push(
-    use_site: &LexStoreSite,
-    decl_path: &[(usize, usize)],
+    tree: &ScopePathTree,
+    use_site: LexStoreSite,
+    decl_scope: u32,
     decl_node: usize,
     push_leaf: usize,
 ) -> bool {
-    if !use_site.path.starts_with(decl_path) {
+    if !tree.is_prefix(decl_scope, use_site.scope_id) {
         return false;
     }
-    if use_site.path.len() == decl_path.len() {
+    if use_site.scope_id == decl_scope {
         (use_site.node_idx, use_site.index) > (decl_node, push_leaf)
     } else {
-        use_site.path[decl_path.len()].0 > decl_node
+        tree.child_step_under(decl_scope, use_site.scope_id) > decl_node
     }
 }
 
@@ -67,7 +173,8 @@ pub fn scope_fold(nodes: &mut Vec<SNode>, params: &[String], stats: &mut FoldSta
     wrap_lexical_scope_blocks(nodes, params, stats);
 
     // Pass 1: census of every LexStore name and every Ident/Temp read → its sites.
-    let mut runs = 0usize;
+    let mut tree = ScopePathTree::with_root();
+    let mut run_scopes: Vec<u32> = Vec::new();
     let mut stores: std::collections::HashMap<String, Vec<LexStoreSite>> =
         std::collections::HashMap::new();
     let mut reads: std::collections::HashMap<String, Vec<LexStoreSite>> =
@@ -75,40 +182,44 @@ pub fn scope_fold(nodes: &mut Vec<SNode>, params: &[String], stats: &mut FoldSta
 
     fn record_expr_reads(
         root: &Expr,
-        site: &LexStoreSite,
+        site: LexStoreSite,
         reads: &mut std::collections::HashMap<String, Vec<LexStoreSite>>,
     ) {
         let mut estack = vec![root];
         while let Some(cur) = estack.pop() {
             match cur {
                 Expr::Ident(n) | Expr::Temp { name: n, .. } => {
-                    reads
-                        .entry(crate::legalize::sanitize(n))
-                        .or_default()
-                        .push(site.clone());
+                    let clean = crate::legalize::sanitize_cow(n);
+                    if let Some(list) = reads.get_mut(clean.as_ref()) {
+                        list.push(site);
+                    } else {
+                        reads.insert(clean.into_owned(), vec![site]);
+                    }
                 }
                 _ => {}
             }
-            estack.extend(expr_children(cur));
+            push_expr_children(cur, &mut estack);
         }
     }
 
     enum CensusTask<'a> {
         Seq { slice: &'a [SNode], node_idx: usize },
-        PushPath((usize, usize)),
+        PushPath(usize),
         PopPath,
     }
 
-    let mut cur_path: Vec<(usize, usize)> = Vec::new();
+    let mut cur_scope: u32 = 0;
     let mut cstack: Vec<CensusTask<'_>> = vec![CensusTask::Seq {
         slice: nodes.as_slice(),
         node_idx: 0,
     }];
     while let Some(task) = cstack.pop() {
         match task {
-            CensusTask::PushPath(step) => cur_path.push(step),
+            CensusTask::PushPath(step) => {
+                cur_scope = tree.push_child(cur_scope, step);
+            }
             CensusTask::PopPath => {
-                cur_path.pop();
+                cur_scope = tree.finish_child(cur_scope);
             }
             CensusTask::Seq { slice, node_idx } => {
                 let Some((first, rest)) = slice.split_first() else {
@@ -121,27 +232,27 @@ pub fn scope_fold(nodes: &mut Vec<SNode>, params: &[String], stats: &mut FoldSta
                     });
                 }
                 let hdr_site = LexStoreSite {
-                    path: cur_path.clone(),
+                    scope_id: cur_scope,
                     node_idx,
                     run: usize::MAX,
                     index: usize::MAX,
                 };
                 match first {
                     SNode::Stmts(leaves) => {
-                        let run = runs;
-                        runs += 1;
+                        let run = run_scopes.len();
+                        run_scopes.push(cur_scope);
                         for (index, l) in leaves.iter().enumerate() {
                             let lsite = LexStoreSite {
-                                path: cur_path.clone(),
+                                scope_id: cur_scope,
                                 node_idx,
                                 run,
                                 index,
                             };
                             if let Leaf::Raw(Stmt::LexStore { name, .. }) = l {
-                                stores.entry(name.clone()).or_default().push(lsite.clone());
+                                stores.entry(name.clone()).or_default().push(lsite);
                             }
                             for e in leaf_exprs(l) {
-                                record_expr_reads(e, &lsite, &mut reads);
+                                record_expr_reads(e, lsite, &mut reads);
                             }
                         }
                     }
@@ -150,65 +261,63 @@ pub fn scope_fold(nodes: &mut Vec<SNode>, params: &[String], stats: &mut FoldSta
                         then,
                         otherwise,
                     } => {
-                        record_expr_reads(cond, &hdr_site, &mut reads);
+                        record_expr_reads(cond, hdr_site, &mut reads);
                         cstack.push(CensusTask::PopPath);
                         cstack.push(CensusTask::Seq {
                             slice: otherwise,
                             node_idx: 0,
                         });
-                        cstack.push(CensusTask::PushPath((node_idx, 1)));
+                        cstack.push(CensusTask::PushPath(node_idx));
                         cstack.push(CensusTask::PopPath);
                         cstack.push(CensusTask::Seq {
                             slice: then,
                             node_idx: 0,
                         });
-                        cstack.push(CensusTask::PushPath((node_idx, 0)));
+                        cstack.push(CensusTask::PushPath(node_idx));
                     }
                     SNode::While { cond, body, .. } => {
                         if let Some(c) = cond {
-                            record_expr_reads(c, &hdr_site, &mut reads);
+                            record_expr_reads(c, hdr_site, &mut reads);
                         }
                         cstack.push(CensusTask::PopPath);
                         cstack.push(CensusTask::Seq {
                             slice: body,
                             node_idx: 0,
                         });
-                        cstack.push(CensusTask::PushPath((node_idx, 0)));
+                        cstack.push(CensusTask::PushPath(node_idx));
                     }
                     SNode::DoWhile { body, cond, .. } => {
-                        let mut cond_path = cur_path.clone();
-                        cond_path.push((node_idx, 0));
+                        cur_scope = tree.push_child(cur_scope, node_idx);
                         let cond_site = LexStoreSite {
-                            path: cond_path,
+                            scope_id: cur_scope,
                             node_idx: body.len(),
                             run: usize::MAX,
                             index: usize::MAX,
                         };
-                        record_expr_reads(cond, &cond_site, &mut reads);
+                        record_expr_reads(cond, cond_site, &mut reads);
                         cstack.push(CensusTask::PopPath);
                         cstack.push(CensusTask::Seq {
                             slice: body,
                             node_idx: 0,
                         });
-                        cstack.push(CensusTask::PushPath((node_idx, 0)));
                     }
                     SNode::ForOf { iter, body, .. } => {
-                        record_expr_reads(iter, &hdr_site, &mut reads);
+                        record_expr_reads(iter, hdr_site, &mut reads);
                         cstack.push(CensusTask::PopPath);
                         cstack.push(CensusTask::Seq {
                             slice: body,
                             node_idx: 0,
                         });
-                        cstack.push(CensusTask::PushPath((node_idx, 0)));
+                        cstack.push(CensusTask::PushPath(node_idx));
                     }
                     SNode::ForIn { obj, body, .. } => {
-                        record_expr_reads(obj, &hdr_site, &mut reads);
+                        record_expr_reads(obj, hdr_site, &mut reads);
                         cstack.push(CensusTask::PopPath);
                         cstack.push(CensusTask::Seq {
                             slice: body,
                             node_idx: 0,
                         });
-                        cstack.push(CensusTask::PushPath((node_idx, 0)));
+                        cstack.push(CensusTask::PushPath(node_idx));
                     }
                     SNode::Block(body) | SNode::Labeled { body, .. } => {
                         cstack.push(CensusTask::PopPath);
@@ -216,7 +325,7 @@ pub fn scope_fold(nodes: &mut Vec<SNode>, params: &[String], stats: &mut FoldSta
                             slice: body,
                             node_idx: 0,
                         });
-                        cstack.push(CensusTask::PushPath((node_idx, 0)));
+                        cstack.push(CensusTask::PushPath(node_idx));
                     }
                     SNode::Try {
                         body,
@@ -230,35 +339,35 @@ pub fn scope_fold(nodes: &mut Vec<SNode>, params: &[String], stats: &mut FoldSta
                                 slice: f,
                                 node_idx: 0,
                             });
-                            cstack.push(CensusTask::PushPath((node_idx, catches.len() + 1)));
+                            cstack.push(CensusTask::PushPath(node_idx));
                         }
-                        for (ci, c) in catches.iter().enumerate().rev() {
+                        for c in catches.iter().rev() {
                             cstack.push(CensusTask::PopPath);
                             cstack.push(CensusTask::Seq {
                                 slice: &c.body,
                                 node_idx: 0,
                             });
-                            cstack.push(CensusTask::PushPath((node_idx, ci + 1)));
+                            cstack.push(CensusTask::PushPath(node_idx));
                         }
                         cstack.push(CensusTask::PopPath);
                         cstack.push(CensusTask::Seq {
                             slice: body,
                             node_idx: 0,
                         });
-                        cstack.push(CensusTask::PushPath((node_idx, 0)));
+                        cstack.push(CensusTask::PushPath(node_idx));
                     }
                     SNode::Switch { disc, cases } => {
-                        record_expr_reads(disc, &hdr_site, &mut reads);
-                        for (ci, c) in cases.iter().enumerate().rev() {
+                        record_expr_reads(disc, hdr_site, &mut reads);
+                        for c in cases.iter().rev() {
                             for t in &c.tests {
-                                record_expr_reads(t, &hdr_site, &mut reads);
+                                record_expr_reads(t, hdr_site, &mut reads);
                             }
                             cstack.push(CensusTask::PopPath);
                             cstack.push(CensusTask::Seq {
                                 slice: &c.body,
                                 node_idx: 0,
                             });
-                            cstack.push(CensusTask::PushPath((node_idx, ci)));
+                            cstack.push(CensusTask::PushPath(node_idx));
                         }
                     }
                     SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
@@ -271,12 +380,13 @@ pub fn scope_fold(nodes: &mut Vec<SNode>, params: &[String], stats: &mut FoldSta
     let mut converted: std::collections::HashSet<String> = std::collections::HashSet::new();
     #[allow(
         clippy::too_many_arguments,
-        reason = "per-run scope conversion threads run id, block path, store/read tables, params, converted set, and stats"
+        reason = "per-run scope conversion threads run id, scope tree, store/read tables, params, converted set, and stats"
     )]
     fn convert_run(
         leaves: &mut Vec<Leaf>,
         run: usize,
-        decl_path: &[(usize, usize)],
+        tree: &ScopePathTree,
+        decl_scope: u32,
         decl_node: usize,
         stores: &std::collections::HashMap<String, Vec<LexStoreSite>>,
         reads: &std::collections::HashMap<String, Vec<LexStoreSite>>,
@@ -360,7 +470,7 @@ pub fn scope_fold(nodes: &mut Vec<SNode>, params: &[String], stats: &mut FoldSta
                     .get(&clean)
                     .into_iter()
                     .flatten()
-                    .all(|r| site_visible_from_push(r, decl_path, decl_node, p));
+                    .all(|&r| site_visible_from_push(tree, r, decl_scope, decl_node, p));
                 if !stores_ok || !reads_ok {
                     continue;
                 }
@@ -429,125 +539,67 @@ pub fn scope_fold(nodes: &mut Vec<SNode>, params: &[String], stats: &mut FoldSta
             }
         }
     }
-    enum MutTask<'a> {
-        Seq {
-            slice: &'a mut [SNode],
-            node_idx: usize,
-        },
-        PushPath((usize, usize)),
-        PopPath,
-    }
-
     let mut runs = 0usize;
-    let mut cur_path: Vec<(usize, usize)> = Vec::new();
-    let mut mstack: Vec<MutTask<'_>> = vec![MutTask::Seq {
-        slice: nodes.as_mut_slice(),
-        node_idx: 0,
-    }];
-    while let Some(task) = mstack.pop() {
-        match task {
-            MutTask::PushPath(step) => cur_path.push(step),
-            MutTask::PopPath => {
-                cur_path.pop();
+    let mut mstack: Vec<(&mut [SNode], usize)> = vec![(nodes.as_mut_slice(), 0)];
+    while let Some((slice, node_idx)) = mstack.pop() {
+        let Some((first, rest)) = slice.split_first_mut() else {
+            continue;
+        };
+        if !rest.is_empty() {
+            mstack.push((rest, node_idx + 1));
+        }
+        match first {
+            SNode::Stmts(leaves) => {
+                let run = runs;
+                runs += 1;
+                let decl_scope = run_scopes.get(run).copied().unwrap_or(0);
+                convert_run(
+                    leaves,
+                    run,
+                    &tree,
+                    decl_scope,
+                    node_idx,
+                    &stores,
+                    &reads,
+                    params,
+                    &mut converted,
+                    stats,
+                );
             }
-            MutTask::Seq { slice, node_idx } => {
-                let Some((first, rest)) = slice.split_first_mut() else {
-                    continue;
-                };
-                if !rest.is_empty() {
-                    mstack.push(MutTask::Seq {
-                        slice: rest,
-                        node_idx: node_idx + 1,
-                    });
+            SNode::If {
+                then, otherwise, ..
+            } => {
+                mstack.push((otherwise, 0));
+                mstack.push((then, 0));
+            }
+            SNode::Block(body)
+            | SNode::While { body, .. }
+            | SNode::DoWhile { body, .. }
+            | SNode::Labeled { body, .. }
+            | SNode::ForOf { body, .. }
+            | SNode::ForIn { body, .. } => {
+                mstack.push((body, 0));
+            }
+            SNode::Try {
+                body,
+                catches,
+                finally,
+                ..
+            } => {
+                if let Some(f) = finally {
+                    mstack.push((f, 0));
                 }
-                match first {
-                    SNode::Stmts(leaves) => {
-                        let run = runs;
-                        runs += 1;
-                        convert_run(
-                            leaves,
-                            run,
-                            &cur_path,
-                            node_idx,
-                            &stores,
-                            &reads,
-                            params,
-                            &mut converted,
-                            stats,
-                        );
-                    }
-                    SNode::If {
-                        then, otherwise, ..
-                    } => {
-                        mstack.push(MutTask::PopPath);
-                        mstack.push(MutTask::Seq {
-                            slice: otherwise,
-                            node_idx: 0,
-                        });
-                        mstack.push(MutTask::PushPath((node_idx, 1)));
-                        mstack.push(MutTask::PopPath);
-                        mstack.push(MutTask::Seq {
-                            slice: then,
-                            node_idx: 0,
-                        });
-                        mstack.push(MutTask::PushPath((node_idx, 0)));
-                    }
-                    SNode::Block(body)
-                    | SNode::While { body, .. }
-                    | SNode::DoWhile { body, .. }
-                    | SNode::Labeled { body, .. }
-                    | SNode::ForOf { body, .. }
-                    | SNode::ForIn { body, .. } => {
-                        mstack.push(MutTask::PopPath);
-                        mstack.push(MutTask::Seq {
-                            slice: body,
-                            node_idx: 0,
-                        });
-                        mstack.push(MutTask::PushPath((node_idx, 0)));
-                    }
-                    SNode::Try {
-                        body,
-                        catches,
-                        finally,
-                        ..
-                    } => {
-                        let n_catches = catches.len();
-                        if let Some(f) = finally {
-                            mstack.push(MutTask::PopPath);
-                            mstack.push(MutTask::Seq {
-                                slice: f,
-                                node_idx: 0,
-                            });
-                            mstack.push(MutTask::PushPath((node_idx, n_catches + 1)));
-                        }
-                        for (ci, c) in catches.iter_mut().enumerate().rev() {
-                            mstack.push(MutTask::PopPath);
-                            mstack.push(MutTask::Seq {
-                                slice: &mut c.body,
-                                node_idx: 0,
-                            });
-                            mstack.push(MutTask::PushPath((node_idx, ci + 1)));
-                        }
-                        mstack.push(MutTask::PopPath);
-                        mstack.push(MutTask::Seq {
-                            slice: body,
-                            node_idx: 0,
-                        });
-                        mstack.push(MutTask::PushPath((node_idx, 0)));
-                    }
-                    SNode::Switch { cases, .. } => {
-                        for (ci, c) in cases.iter_mut().enumerate().rev() {
-                            mstack.push(MutTask::PopPath);
-                            mstack.push(MutTask::Seq {
-                                slice: &mut c.body,
-                                node_idx: 0,
-                            });
-                            mstack.push(MutTask::PushPath((node_idx, ci)));
-                        }
-                    }
-                    SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+                for c in catches.iter_mut().rev() {
+                    mstack.push((&mut c.body, 0));
+                }
+                mstack.push((body, 0));
+            }
+            SNode::Switch { cases, .. } => {
+                for c in cases.iter_mut().rev() {
+                    mstack.push((&mut c.body, 0));
                 }
             }
+            SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
         }
     }
 }
@@ -739,14 +791,16 @@ fn nodes_contain_closure(nodes: &[SNode]) -> bool {
         if found {
             return;
         }
+        let mut estack = Vec::new();
         for e in leaf_exprs(l) {
-            let mut estack = vec![e];
+            estack.clear();
+            estack.push(e);
             while let Some(cur) = estack.pop() {
                 if matches!(cur, Expr::Closure { .. }) {
                     found = true;
                     return;
                 }
-                estack.extend(expr_children(cur));
+                push_expr_children(cur, &mut estack);
             }
         }
     });
@@ -1199,9 +1253,7 @@ pub(in crate::folds) fn collect_ident_uses(e: &Expr, try_stack: &[usize], cx: &m
             }
             _ => {}
         }
-        for c in expr_children(cur).into_iter().rev() {
-            stack.push(c);
-        }
+        push_expr_children_rev(cur, &mut stack);
     }
 }
 

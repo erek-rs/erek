@@ -1582,8 +1582,7 @@ impl<'m> Recover<'m> {
                     Some(explicit) => self.legal.mint(&explicit),
                     None => {
                         let fallback = format!("p{i}");
-                        self.legal
-                            .mint_avoiding(&fallback, &self.referenced_bare_names)
+                        self.mint_fallback_ident(&fallback)
                     }
                 };
                 self.param_names.push(name);
@@ -1607,8 +1606,7 @@ impl<'m> Recover<'m> {
                     Some(explicit) => self.legal.mint(&explicit),
                     None => {
                         let fallback = format!("p{i}");
-                        self.legal
-                            .mint_avoiding(&fallback, &self.referenced_bare_names)
+                        self.mint_fallback_ident(&fallback)
                     }
                 };
                 self.param_names.push(name);
@@ -1652,12 +1650,21 @@ impl<'m> Recover<'m> {
                 });
             let name = match hint {
                 Some(explicit) => self.legal.mint(&explicit),
-                None => self.legal.mint_avoiding("e", &self.referenced_bare_names),
+                None => self.mint_fallback_ident("e"),
             };
             handler_names.insert(handler, name.clone());
             self.catch_names.insert(exc, name.clone());
             self.handler_binds.entry(handler).or_default().push(name);
         }
+    }
+
+    pub(super) fn mint_fallback_ident(&mut self, raw: &str) -> String {
+        let index = self.index;
+        let func = self.func;
+        let bare = &self.referenced_bare_names;
+        self.legal.mint_avoiding_pred(raw, |cand| {
+            bare.contains(cand) || index.is_some_and(|ix| ix.has_descendant_bare_global(func, cand))
+        })
     }
 
     /// G2: resolve module-var slot names once and reserve them BEFORE
@@ -1852,11 +1859,7 @@ impl<'m> Recover<'m> {
                 }
             }
         }
-        if let Some(idx) = self.index {
-            if let Some(desc) = idx.descendant_bare_globals(self.func) {
-                self.referenced_bare_names.extend(desc.iter().cloned());
-            }
-        } else {
+        if self.index.is_none() {
             self.owned_descendant_globals =
                 collect_descendant_bare_globals_unindexed(self.module, self.func);
             self.referenced_bare_names
@@ -2064,10 +2067,9 @@ impl<'m> Recover<'m> {
             }
         }
         if let Some(idx) = self.index {
-            if let Some(desc) = idx.descendant_bare_globals(self.func) {
-                for n in desc {
-                    self.legal.reserve(n);
-                }
+            if let Some((dag, trie)) = idx.descendant_bare_globals_trie(self.func) {
+                self.legal
+                    .reserve_ident_trie(std::sync::Arc::clone(dag), trie);
             }
         } else {
             for n in &self.owned_descendant_globals {
@@ -2871,7 +2873,7 @@ pub(crate) fn insert_referenced_static_type_idents(formatted_ty: &str, out: &mut
     }
 }
 
-/// Unindexed fallback for [`DecompileIndex::descendant_bare_globals`]:
+/// Unindexed fallback for [`DecompileIndex::has_descendant_bare_global`]:
 /// iteratively collects sanitized bare global names referenced by any
 /// transitively defined child function of `root_func` using an explicit
 /// `Vec<FuncId>` workstack and `HashSet<FuncId>` cycle guard.

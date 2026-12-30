@@ -16,8 +16,8 @@ use crate::names::{
 };
 use crate::oracle::Oracle;
 use crate::reactive::{
-    CONTEXT_ANY_SYM, ChannelDomain, channel_any_sym, channel_domain_of_sym, is_context_sym,
-    is_scoped_param_sym,
+    CONTEXT_ANY_SYM, ChannelDomain, SATURATED_HANDLE_HEAP_SYM, SATURATED_HANDLE_READ_SYM,
+    channel_any_sym, channel_domain_of_sym, is_context_sym, is_exact_channel_sym,
 };
 use crate::summary::Endpoint;
 
@@ -125,6 +125,7 @@ struct CorridorIterCtx<'a, 'm> {
     t_harness_alloc_sites: HashSet<InstId>,
     t_has_imprecise_lex: bool,
     t_has_unk_deref: bool,
+    t_chan_groups: erek_ir::collections::BitSet,
     site_memo: Vec<u8>,
 }
 
@@ -146,6 +147,7 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
             t_harness_alloc_sites: HashSet::new(),
             t_has_imprecise_lex: false,
             t_has_unk_deref: false,
+            t_chan_groups: erek_ir::collections::BitSet::new(0),
             site_memo: vec![0u8; problem.module.insts.len()],
         }
     }
@@ -154,6 +156,11 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
         let p = self.problem;
         let n_funcs = p.module.functions.len();
         self.t_cone = next_t_cone.clone();
+        if let Some(idx) = p.heap_site_index.borrow().as_ref() {
+            idx.compute_cone_chan_groups(&self.t_cone, &mut self.t_chan_groups);
+        } else {
+            self.t_chan_groups = erek_ir::collections::BitSet::new(0);
+        }
         self.site_memo.fill(0);
 
         for fi in 0..n_funcs {
@@ -350,7 +357,7 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
 
     #[inline]
     fn global_sym_read_by_t(&self, sym: Sym) -> bool {
-        if is_scoped_param_sym(sym) {
+        if is_exact_channel_sym(sym) {
             self.t_globals.contains(&sym)
         } else if is_context_sym(sym) {
             self.t_globals.contains(&sym)
@@ -399,9 +406,11 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
         let esc_opt = esc_borrow.as_ref();
 
         let site_in_t_by_site = idx_opt.is_some_and(|idx| {
-            idx.by_site
-                .get(&s)
-                .is_some_and(|fs| fs.iter().any(|f| self.t_cone.get(f.index())))
+            idx.site_chan_groups_intersect(s, &self.t_chan_groups)
+                || idx
+                    .by_site
+                    .get(&s)
+                    .is_some_and(|fs| fs.iter().any(|f| self.t_cone.get(f.index())))
         });
 
         let crosses = if p.harness.alloc_sites.contains(&s) {
@@ -446,6 +455,7 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                 None => true,
                 Some(idx) => {
                     site_in_t_by_site
+                        || idx.site_sink_or_sum_chan_groups_intersect(s, &self.t_chan_groups)
                         || idx
                             .sink_or_sum_by_site
                             .get(&s)
@@ -507,15 +517,36 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                     return true;
                 }
                 if let Some(h_sites) = p.reactive.handle_get_sites_at(load_iid) {
-                    let hs_vec: Vec<InstId> = h_sites.to_vec();
-                    for hs in hs_vec {
-                        if self.site_reaches_t(hs) {
+                    let (bounded_hs, overflowed) =
+                        p.reactive.collect_bounded_handle_set_sites(h_sites);
+                    if overflowed && self.global_sym_read_by_t(SATURATED_HANDLE_HEAP_SYM) {
+                        return true;
+                    }
+                    if p.reactive.has_any_saturated_handle_read()
+                        && self.global_sym_read_by_t(SATURATED_HANDLE_READ_SYM)
+                    {
+                        return true;
+                    }
+                    if h_sites.contains(&crate::reactive::SATURATED_CHANNEL_HANDLE) {
+                        if p.reactive
+                            .saturated_two_way_channel_syms()
+                            .iter()
+                            .any(|&csym| self.global_sym_read_by_t(csym))
+                        {
                             return true;
                         }
-                        if let Some(info) = p.reactive.channel_handle_info(hs)
-                            && info.is_two_way
-                            && self.global_sym_read_by_t(info.channel_sym)
-                        {
+                    } else {
+                        for &hs in h_sites {
+                            if let Some(info) = p.reactive.channel_handle_info(hs)
+                                && info.is_two_way
+                                && self.global_sym_read_by_t(info.channel_sym)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    for hs in bounded_hs.iter() {
+                        if self.site_reaches_t(hs) {
                             return true;
                         }
                     }
@@ -784,15 +815,36 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                     return true;
                 }
                 if let Some((h_sites, _)) = p.reactive.handle_set_call(iid) {
-                    let hs_vec: Vec<InstId> = h_sites.to_vec();
-                    for hs in hs_vec {
-                        if self.site_reaches_t(hs) {
+                    let (bounded_hs, overflowed) =
+                        p.reactive.collect_bounded_handle_set_sites(h_sites);
+                    if overflowed && self.global_sym_read_by_t(SATURATED_HANDLE_HEAP_SYM) {
+                        return true;
+                    }
+                    if p.reactive.has_any_saturated_handle_read()
+                        && self.global_sym_read_by_t(SATURATED_HANDLE_READ_SYM)
+                    {
+                        return true;
+                    }
+                    if h_sites.contains(&crate::reactive::SATURATED_CHANNEL_HANDLE) {
+                        if p.reactive
+                            .saturated_two_way_channel_syms()
+                            .iter()
+                            .any(|&csym| self.global_sym_read_by_t(csym))
+                        {
                             return true;
                         }
-                        if let Some(info) = p.reactive.channel_handle_info(hs)
-                            && info.is_two_way
-                            && self.global_sym_read_by_t(info.channel_sym)
-                        {
+                    } else {
+                        for &hs in h_sites {
+                            if let Some(info) = p.reactive.channel_handle_info(hs)
+                                && info.is_two_way
+                                && self.global_sym_read_by_t(info.channel_sym)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    for hs in bounded_hs.iter() {
+                        if self.site_reaches_t(hs) {
                             return true;
                         }
                     }
@@ -858,12 +910,19 @@ impl<'a, 'm> CorridorIterCtx<'a, 'm> {
                     }
                 }
                 if let Some(ps) = p.reactive.param_sync_call(iid) {
-                    return self.dst_reaches_t(fid, ps.recv_this, iid);
+                    if self.dst_reaches_t(fid, ps.recv_this, iid) {
+                        return true;
+                    }
+                    if !p.reactive.is_uncertain_reactive_call(iid) {
+                        return false;
+                    }
                 }
                 if p.reactive.is_non_storing_view_call(iid)
                     || p.reactive.is_specialized_thin_channel_call(iid)
                     || ((p.reactive.is_modeled_reactive_call(iid)
                         || p.reactive.is_scoped_handle_new_call(iid))
+                        && !p.reactive.is_uncertain_reactive_call(iid)
+                        && !p.reactive.is_uncertain_handle_call(iid)
                         && !p.call_has_body_callee(iid))
                 {
                     return false;

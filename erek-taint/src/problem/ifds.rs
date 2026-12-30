@@ -88,6 +88,7 @@ impl IfdsProblem for TaintProblem<'_> {
             {
                 let mut cur = TaintFact::local(result);
                 out.emit(Fact::of(cur.clone()));
+                // Exact finite source-fact wildcard prefix seeding (`0..=wild_depth`, `#166`).
                 for _ in 0..wild_depth {
                     cur = cur.pushed(FieldKey::AnyDynamic, self.cap());
                     out.emit(Fact::of(cur.clone()));
@@ -2230,7 +2231,8 @@ impl IfdsProblem for TaintProblem<'_> {
                                 }
                             }
                             if let Some(cb_gap) = &summary.callback
-                                && !self.reactive.has_custom_call_flow(call)
+                                && (!self.reactive.has_custom_call_flow(call)
+                                    || self.reactive.is_uncertain_reactive_call(call))
                                 && self
                                     .match_endpoint(&Endpoint::Base, fact, args, base)
                                     .is_some()
@@ -2293,6 +2295,7 @@ impl IfdsProblem for TaintProblem<'_> {
                     // returning callee, and every resolved callee can touch and write `prop`.
                     let defer_to_callee = if !is_handler_site
                         && !self.reactive.has_custom_call_flow(call)
+                        && !self.reactive.is_uncertain_reactive_call(call)
                         && !self.reactive.is_specialized_thin_channel_call(call)
                         && on_operand
                         && let Some(v) = fact.local_base()

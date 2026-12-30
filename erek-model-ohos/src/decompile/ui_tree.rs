@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use erek_decompile::sugar::{
     CatchClause, Emitter, Expr, Leaf, Lit, LogicalOp, ObjEntry, SNode, Stmt, is_legal_ident,
-    render_string, sanitize,
+    leaf_exprs, push_expr_children, render_string, sanitize_cow,
 };
 use erek_ir::FuncId;
 use erek_ir::op::CallKind;
@@ -297,37 +297,43 @@ pub(super) fn body_has_observe_creation(nodes: &[SNode]) -> bool {
     body_has_observe_creation_with_env(nodes, &BTreeMap::new())
 }
 
-pub(super) fn body_has_observe_creation_with_env(
-    nodes: &[SNode],
+pub(super) fn body_has_observe_creation_with_env<'a>(
+    nodes: &'a [SNode],
     outer_env: &BTreeMap<String, Expr>,
 ) -> bool {
-    let mut env = outer_env.clone();
-    env.extend(collect_const_bindings(nodes));
-
-    let expr_has_ui = |root: &Expr| -> bool {
-        let mut estack = vec![root];
+    fn expr_has_ui<'a>(
+        root: &'a Expr,
+        estack: &mut Vec<&'a Expr>,
+        env: &BTreeMap<String, Expr>,
+    ) -> bool {
+        estack.clear();
+        estack.push(root);
         while let Some(cur) = estack.pop() {
             if let Expr::Call { callee, .. } = cur
-                && (is_method_named(callee, "observeComponentCreation2", &env)
-                    || is_method_named(callee, "observeComponentCreation", &env)
-                    || is_method_named(callee, "observeRecycleComponentCreation", &env)
-                    || is_method_named(callee, "Repeat", &env))
+                && (is_method_named(callee, "observeComponentCreation2", env)
+                    || is_method_named(callee, "observeComponentCreation", env)
+                    || is_method_named(callee, "observeRecycleComponentCreation", env)
+                    || is_method_named(callee, "Repeat", env))
             {
                 return true;
             }
-            estack.extend(erek_decompile::sugar::expr_children(cur));
+            push_expr_children(cur, estack);
         }
         false
-    };
+    }
 
-    let mut nstack: Vec<&[SNode]> = vec![nodes];
+    let mut env = outer_env.clone();
+    env.extend(collect_const_bindings(nodes));
+
+    let mut estack: Vec<&'a Expr> = Vec::new();
+    let mut nstack: Vec<&'a [SNode]> = vec![nodes];
     while let Some(seq) = nstack.pop() {
         for n in seq {
             match n {
                 SNode::Stmts(leaves) => {
                     for l in leaves {
-                        for e in erek_decompile::sugar::leaf_exprs(l) {
-                            if expr_has_ui(e) {
+                        for e in leaf_exprs(l) {
+                            if expr_has_ui(e, &mut estack, &env) {
                                 return true;
                             }
                         }
@@ -339,7 +345,7 @@ pub(super) fn body_has_observe_creation_with_env(
                     then,
                     otherwise,
                 } => {
-                    if expr_has_ui(cond) {
+                    if expr_has_ui(cond, &mut estack, &env) {
                         return true;
                     }
                     nstack.push(otherwise);
@@ -360,36 +366,39 @@ pub(super) fn body_has_observe_creation_with_env(
                     nstack.push(body);
                 }
                 SNode::While { cond, body, .. } => {
-                    if cond.as_ref().is_some_and(expr_has_ui) {
+                    if cond
+                        .as_ref()
+                        .is_some_and(|c| expr_has_ui(c, &mut estack, &env))
+                    {
                         return true;
                     }
                     nstack.push(body);
                 }
                 SNode::DoWhile { body, cond, .. } => {
-                    if expr_has_ui(cond) {
+                    if expr_has_ui(cond, &mut estack, &env) {
                         return true;
                     }
                     nstack.push(body);
                 }
                 SNode::ForOf { iter, body, .. } => {
-                    if expr_has_ui(iter) {
+                    if expr_has_ui(iter, &mut estack, &env) {
                         return true;
                     }
                     nstack.push(body);
                 }
                 SNode::ForIn { obj, body, .. } => {
-                    if expr_has_ui(obj) {
+                    if expr_has_ui(obj, &mut estack, &env) {
                         return true;
                     }
                     nstack.push(body);
                 }
                 SNode::Switch { disc, cases } => {
-                    if expr_has_ui(disc) {
+                    if expr_has_ui(disc, &mut estack, &env) {
                         return true;
                     }
                     for c in cases {
                         for t in &c.tests {
-                            if expr_has_ui(t) {
+                            if expr_has_ui(t, &mut estack, &env) {
                                 return true;
                             }
                         }
@@ -554,25 +563,30 @@ fn close_open_comps(
 
 fn note_leaf_binding(
     name: String,
-    mutable: bool,
+    _mutable: bool,
     value: Expr,
     env: &mut BTreeMap<String, Expr>,
     this_aliases: &mut BTreeSet<String>,
 ) {
     if is_this_alias_expr(&value, env, this_aliases) {
-        let san = sanitize(&name);
+        let san = sanitize_cow(&name);
+        if san.as_ref() != name {
+            this_aliases.insert(san.into_owned());
+        }
         this_aliases.insert(name.clone());
-        this_aliases.insert(san);
     }
     if matches!(value, Expr::Lit(Lit::Undefined)) {
         return;
     }
-    let san = sanitize(&name);
+    let san_opt = {
+        let san = sanitize_cow(&name);
+        (!san.is_empty() && san.as_ref() != name).then(|| san.into_owned())
+    };
     let resolved_val = if expr_reaches_ident_in_env(&value, &name, env) {
         let Some(sub) = resolve_self_referential_binding(&name, &value, env) else {
             env.remove(&name);
-            if !san.is_empty() {
-                env.remove(&san);
+            if let Some(san) = &san_opt {
+                env.remove(san);
             }
             return;
         };
@@ -580,17 +594,10 @@ fn note_leaf_binding(
     } else {
         value
     };
-    if mutable {
-        env.insert(name, resolved_val.clone());
-        if !san.is_empty() {
-            env.insert(san, resolved_val);
-        }
-    } else {
-        if san != name {
-            env.insert(san, resolved_val.clone());
-        }
-        env.insert(name, resolved_val);
+    if let Some(san) = san_opt {
+        env.insert(san, resolved_val.clone());
     }
+    env.insert(name, resolved_val);
 }
 
 pub(super) fn reconstruct_ui_body(

@@ -1464,8 +1464,9 @@ impl<'m> TaintProblem<'m> {
                 .is_some_and(|s| s.flows.is_empty() && s.callback.is_none())
         };
 
-        if self.reactive.is_bookkeeping_noop_call(call_iid)
-            || self.reactive.is_view_create_call(call_iid)
+        if !self.reactive.is_uncertain_reactive_call(call_iid)
+            && (self.reactive.is_bookkeeping_noop_call(call_iid)
+                || self.reactive.is_view_create_call(call_iid))
         {
             return true;
         }

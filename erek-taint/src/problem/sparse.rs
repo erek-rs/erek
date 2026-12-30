@@ -18,7 +18,8 @@ use crate::names::{
     resolve_namespace_classes_cached, resolve_static_field_sym,
 };
 use crate::reactive::{
-    ChannelDomain, LAZY_BRIDGE_VAL_TAG, ScopedPropKey, channel_domain_of_sym, is_context_sym,
+    ChannelDomain, LAZY_BRIDGE_VAL_TAG, SATURATED_HANDLE_HEAP_SYM, SATURATED_HANDLE_READ_SYM,
+    ScopedPropKey, channel_domain_of_sym, is_context_sym, is_exact_channel_sym,
     is_scoped_param_sym, matches_channel_sym,
 };
 
@@ -218,7 +219,7 @@ impl FuncSparseIndex {
 
     #[inline]
     fn has_channel_domain_inst(&self, sym: Sym) -> bool {
-        if is_scoped_param_sym(sym) {
+        if is_exact_channel_sym(sym) {
             self.has_scoped_param_channel_inst
         } else if is_context_sym(sym) {
             self.has_context_channel_inst
@@ -663,11 +664,18 @@ impl<'m> TaintProblem<'m> {
                                 reactive_channel_insts.push((iid, rsym));
                             }
                             if let Some(h_sites) = self.reactive.handle_get_sites_at(iid) {
-                                for &hs in h_sites {
-                                    if let Some(info) = self.reactive.channel_handle_info(hs) {
-                                        reactive_channel_insts.push((iid, info.channel_sym));
-                                    }
+                                if self.reactive.has_any_saturated_handle_write() {
+                                    reactive_channel_insts.push((iid, SATURATED_HANDLE_HEAP_SYM));
                                 }
+                                if crate::reactive::ReactiveTaintIndex::handle_sites_overflow_heap_cap(h_sites) {
+                                    reactive_channel_insts.push((iid, SATURATED_HANDLE_READ_SYM));
+                                }
+                                self.reactive.for_each_expanded_handle_channel_sym(
+                                    h_sites,
+                                    |csym| {
+                                        reactive_channel_insts.push((iid, csym));
+                                    },
+                                );
                             }
                             if let Some(&recv_w) = self.reactive.wrapper_get_calls.get(&iid) {
                                 if let Some(syms) = self.reactive.readable_wrapper_vals.get(&recv_w)
@@ -1011,7 +1019,7 @@ impl<'m> TaintProblem<'m> {
         let mut has_context_channel_inst = false;
         let mut has_domain_channel_inst = [false; ChannelDomain::COUNT];
         for &(_, s) in &reactive_channel_insts {
-            if is_scoped_param_sym(s) {
+            if is_exact_channel_sym(s) {
                 has_scoped_param_channel_inst = true;
             } else if is_context_sym(s) {
                 has_context_channel_inst = true;
@@ -1816,22 +1824,16 @@ impl<'m> TaintProblem<'m> {
     }
 
     fn compute_reactive_call_mask(&self, call: InstId) -> u16 {
+        let mut mask = 0u16;
         if self.reactive.declare_watch_at(call).is_some() {
-            return REACTIVE_DECLARE_WATCH;
-        }
-        if self.reactive.render_closure_at(call).is_some()
-            || self.reactive.is_animate_to_call(call)
-            || self.reactive.lazy_pop_at(call).is_some()
-        {
-            return 0;
+            mask |= REACTIVE_DECLARE_WATCH;
         }
         if self.reactive.foreach_update_at(call).is_some() {
-            return REACTIVE_FOREACH_UPDATE;
+            mask |= REACTIVE_FOREACH_UPDATE;
         }
         if self.reactive.lazy_create_at(call).is_some() {
-            return REACTIVE_LAZY_CREATE;
+            mask |= REACTIVE_LAZY_CREATE;
         }
-        let mut mask = 0u16;
         if self.reactive.sdk_super_ctor_this(call).is_some() {
             mask |= REACTIVE_SDK_SUPER_CTOR;
         }
@@ -2130,13 +2132,11 @@ impl<'m> TaintProblem<'m> {
         if (reactive_mask & REACTIVE_HANDLE_GET) != 0
             && result.is_some()
             && let Some(h_sites) = self.reactive.handle_get_sites_at(call)
-            && h_sites.iter().any(|&hs| {
-                sites.contains(hs)
-                    || self
-                        .reactive
-                        .channel_handle_info(hs)
-                        .is_some_and(|i| self.channel_fact_matches(i.channel_sym, tf))
-            })
+            && self.reactive.handle_get_matches(
+                h_sites,
+                |hs| sites.contains(hs),
+                |csym| self.channel_fact_matches(csym, tf),
+            )
         {
             return true;
         }

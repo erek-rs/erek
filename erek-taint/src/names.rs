@@ -43,22 +43,31 @@ use crate::platform::{CallbackPayloadSlot, PlatformNameRules};
 
 /// Per-root safety step cap on `resolve_iterative` and `resolve_namespace_classes`
 /// so cyclic cross-module `StoreModuleVar` / `Phi` webs where `had_cycle`
-/// suppresses memoization always terminate in bounded `O(1)` work (`#78`, `#84`).
+/// suppresses memoization always terminate in bounded `O(1)` work (`#78`, `#84`, `#166`).
+/// Soundness: hitting `MAX_RESOLVE_STEPS` marks `had_cycle = true` (and `hit_step_cap = true`
+/// on namespace queries), avoiding poisoned memo entries and letting unresolved callees fall
+/// through the classification ladder to conservative `NamedNativeKeep` / `UnknownKeep`.
 const MAX_RESOLVE_STEPS: usize = 8_192;
 
-/// Bounded step cap when resolving `DefineClass` `extends` / `new` constructor def chains (`#70`).
+/// Bounded step cap when resolving `DefineClass` `extends` / `new` constructor def chains (`#70`, `#166`).
+/// Soundness: must-complete resolvers return `SiteResolution::Incomplete` on cap, falling back
+/// to whole-record `ClassPropStores`.
 const MAX_CLASS_HERITAGE_STEPS: usize = 64;
 
-/// Bounded step cap when peeling an object value to a `CallKind::New | CallKind::NewSpread` site (`#70`).
+/// Bounded step cap when peeling an object value to a `CallKind::New | CallKind::NewSpread` site (`#70`, `#166`).
+/// Soundness: returns `SiteResolution::Incomplete` on cap, falling back to whole-record `ClassPropStores`.
 const MAX_NEW_RECEIVER_STEPS: usize = 64;
 
-/// Bounded `LoadProp(recv, f)` field-chain depth when resolving `new` instance receivers (`#70`).
+/// Bounded `LoadProp(recv, f)` field-chain depth when resolving `new` instance receivers (`#70`, `#166`).
+/// Soundness: returns `PropStepAction::Fail` -> `SiteResolution::Incomplete` on cap.
 const MAX_NEW_PROP_CHAIN_DEPTH: usize = 4;
 
-/// Maximum per-property store fan-out chased during `LoadProp` receiver resolution (`#70`).
+/// Maximum per-property store fan-out chased during `LoadProp` receiver resolution (`#70`, `#166`).
+/// Soundness: returns `SiteResolution::Incomplete` when exceeded, falling back to whole-record stores.
 const MAX_PROP_CHAIN_STORES: usize = 32;
 
-/// Bounded step cap when checking strict `this` / `super()` / lexical-`this` receivers (`#70`).
+/// Bounded step cap when checking strict `this` / `super()` / lexical-`this` receivers (`#70`, `#166`).
+/// Soundness: returns `false` on cap, refusing single-class narrowing in favor of record-wide stores.
 const MAX_STRICT_SELF_STEPS: usize = 64;
 
 type CalleeMemoMap = HashMap<(FuncId, ValueId), Rc<[String]>>;
@@ -92,6 +101,11 @@ impl Default for LexStoreIndex {
     }
 }
 
+struct LexStoreLookup {
+    stores: Vec<(FuncId, ValueId)>,
+    truncated: bool,
+}
+
 impl LexStoreIndex {
     #[inline]
     fn env_pushes(&self, fid: FuncId, kind: LexEnvKind) -> (u8, bool) {
@@ -117,9 +131,12 @@ impl LexStoreIndex {
         level: u32,
         slot: u16,
         kind: LexEnvKind,
-    ) -> Vec<(FuncId, ValueId)> {
+    ) -> LexStoreLookup {
         if self.by_func_slot.is_empty() {
-            return Vec::new();
+            return LexStoreLookup {
+                stores: Vec::new(),
+                truncated: false,
+            };
         }
         let mut out = Vec::new();
         let mut out_seen: HashSet<(FuncId, ValueId)> = HashSet::new();
@@ -131,7 +148,10 @@ impl LexStoreIndex {
                     }
                 }
             }
-            return out;
+            return LexStoreLookup {
+                stores: out,
+                truncated: false,
+            };
         }
         let env_ids = self.static_lex_env.env_ids_at(get_iid);
         for &eid in env_ids {
@@ -142,15 +162,26 @@ impl LexStoreIndex {
             }
         }
         if !out.is_empty() || (!env_ids.is_empty() && !self.has_unindexed_put) {
-            return out;
+            return LexStoreLookup {
+                stores: out,
+                truncated: false,
+            };
         }
+        // Soundness of bounded 32-step / 4-push unindexed lexical-parent walk (#166):
+        // sets `truncated = true` whenever a bound is hit so must-complete class/self
+        // receiver resolvers fall back conservatively to `SiteResolution::Incomplete` / `false`.
+        let mut truncated = false;
         let mut visited: HashSet<(FuncId, u32)> = HashSet::new();
         let mut queue: VecDeque<(FuncId, u32)> = VecDeque::new();
         queue.push_back((func, level));
         let mut steps = 0usize;
         while let Some((cur_fid, rem_level)) = queue.pop_front() {
+            if !visited.insert((cur_fid, rem_level)) {
+                continue;
+            }
             steps += 1;
-            if steps > 32 || !visited.insert((cur_fid, rem_level)) {
+            if steps > 32 {
+                truncated = true;
                 continue;
             }
             if let Some(entries) = self.by_func_slot.get(&(cur_fid, slot, kind)) {
@@ -161,6 +192,9 @@ impl LexStoreIndex {
                 }
             }
             let (max_pushes, entry_pushes) = self.env_pushes(cur_fid, kind);
+            if max_pushes > 4 {
+                truncated = true;
+            }
             let min_c = u32::from(entry_pushes);
             let max_c = u32::from(max_pushes.min(4));
             if let Some(parents) = self.enclosing_parents.get(cur_fid.index()) {
@@ -173,7 +207,10 @@ impl LexStoreIndex {
                 }
             }
         }
-        out
+        LexStoreLookup {
+            stores: out,
+            truncated,
+        }
     }
 }
 
@@ -240,10 +277,12 @@ pub struct ClassPropStores {
     is_direct_class_member: Vec<bool>,
     compatible_sites: HashMap<InstId, Vec<InstId>>,
     func_store_sites: Vec<Vec<InstId>>,
-    func_new_sites: Vec<Vec<InstId>>,
     lex_stores: LexStoreIndex,
     callee_memo: RefCell<CalleeMemoMap>,
+    callee_memo_by_func: RefCell<HashMap<FuncId, Vec<ValueId>>>,
     callee_memo_rules_id: Cell<Option<RulesCacheKey>>,
+    initializing_param_sdk: Cell<bool>,
+    init_param_sdk_scratch: RefCell<HashMap<(FuncId, ValueId), Vec<String>>>,
     param_sdk_receivers: RefCell<Option<CalleeMemoMap>>,
     ns_memo: RefCell<NsMemoMap>,
     empty_strings: Rc<[String]>,
@@ -262,10 +301,12 @@ impl Default for ClassPropStores {
             is_direct_class_member: Vec::new(),
             compatible_sites: HashMap::new(),
             func_store_sites: Vec::new(),
-            func_new_sites: Vec::new(),
             lex_stores: LexStoreIndex::default(),
             callee_memo: RefCell::new(HashMap::new()),
+            callee_memo_by_func: RefCell::new(HashMap::new()),
             callee_memo_rules_id: Cell::new(None),
+            initializing_param_sdk: Cell::new(false),
+            init_param_sdk_scratch: RefCell::new(HashMap::new()),
             param_sdk_receivers: RefCell::new(None),
             ns_memo: RefCell::new(HashMap::new()),
             empty_strings: Rc::from(&[][..]),
@@ -286,10 +327,12 @@ impl Clone for ClassPropStores {
             is_direct_class_member: self.is_direct_class_member.clone(),
             compatible_sites: self.compatible_sites.clone(),
             func_store_sites: self.func_store_sites.clone(),
-            func_new_sites: self.func_new_sites.clone(),
             lex_stores: self.lex_stores.clone(),
             callee_memo: RefCell::new(self.callee_memo.borrow().clone()),
+            callee_memo_by_func: RefCell::new(self.callee_memo_by_func.borrow().clone()),
             callee_memo_rules_id: Cell::new(self.callee_memo_rules_id.get()),
+            initializing_param_sdk: Cell::new(self.initializing_param_sdk.get()),
+            init_param_sdk_scratch: RefCell::new(self.init_param_sdk_scratch.borrow().clone()),
             param_sdk_receivers: RefCell::new(self.param_sdk_receivers.borrow().clone()),
             ns_memo: RefCell::new(self.ns_memo.borrow().clone()),
             empty_strings: Rc::clone(&self.empty_strings),
@@ -844,8 +887,6 @@ impl ClassPropStores {
                 seen_func_store_site.insert((fid, s));
             }
         }
-        let mut func_new_sites: Vec<Vec<InstId>> = vec![Vec::new(); n_funcs];
-        let mut seen_func_new_site: HashSet<(FuncId, InstId)> = HashSet::new();
         let mut visited_funcs = vec![false; n_funcs];
 
         let mut index_func_stores = |mfid: FuncId, cid: ClassId| {
@@ -862,125 +903,99 @@ impl ClassPropStores {
                     let Some(inst) = module.inst(iid) else {
                         continue;
                     };
-                    match &inst.op {
-                        Op::Call {
-                            callee,
-                            kind: CallKind::New | CallKind::NewSpread,
-                            ..
-                        } => {
-                            let nsites = resolve_value_to_class_sites(
+                    if let Op::StoreProp {
+                        object,
+                        name,
+                        value,
+                    }
+                    | Op::StoreOwnPropName {
+                        object,
+                        name,
+                        value,
+                        ..
+                    } = &inst.op
+                    {
+                        stored_prop_syms.insert(*name);
+                        if seen_class_prop.insert((cid, *name, mfid, *value)) {
+                            by_class_prop
+                                .entry((cid, *name))
+                                .or_default()
+                                .push((mfid, *value));
+                        }
+                        if let SiteResolution::Complete(sites) = resolve_new_instance_sites_complete(
+                            module,
+                            Some(links),
+                            &lex_stores,
+                            None,
+                            mfid,
+                            *object,
+                        ) && !sites.is_empty()
+                        {
+                            for s in sites {
+                                if seen_site_prop.insert((s, *name, mfid, *value)) {
+                                    by_site_prop
+                                        .entry((s, *name))
+                                        .or_default()
+                                        .push((mfid, *value));
+                                }
+                                if seen_func_store_site.insert((mfid, s))
+                                    && let Some(ss) = func_store_sites.get_mut(mfid.index())
+                                {
+                                    ss.push(s);
+                                }
+                            }
+                        } else if let SiteResolution::Complete(sites) =
+                            resolve_class_or_proto_sites_complete(
                                 module,
                                 Some(links),
                                 &lex_stores,
                                 None,
                                 mfid,
-                                *callee,
-                                MAX_CLASS_HERITAGE_STEPS,
-                            );
-                            if let Some(dst) = func_new_sites.get_mut(mfid.index()) {
-                                for s in nsites {
-                                    if seen_func_new_site.insert((mfid, s)) {
-                                        dst.push(s);
-                                    }
+                                *object,
+                                true,
+                            )
+                            && !sites.is_empty()
+                        {
+                            for s in sites {
+                                if seen_site_prop.insert((s, *name, mfid, *value)) {
+                                    by_site_prop
+                                        .entry((s, *name))
+                                        .or_default()
+                                        .push((mfid, *value));
+                                }
+                                if seen_func_store_site.insert((mfid, s))
+                                    && let Some(ss) = func_store_sites.get_mut(mfid.index())
+                                {
+                                    ss.push(s);
                                 }
                             }
-                        }
-                        Op::StoreProp {
-                            object,
-                            name,
-                            value,
-                        }
-                        | Op::StoreOwnPropName {
-                            object,
-                            name,
-                            value,
-                            ..
-                        } => {
-                            stored_prop_syms.insert(*name);
-                            if seen_class_prop.insert((cid, *name, mfid, *value)) {
-                                by_class_prop
-                                    .entry((cid, *name))
-                                    .or_default()
-                                    .push((mfid, *value));
+                        } else if !enclosing_sites.is_empty()
+                            && is_strict_class_self_receiver(
+                                module,
+                                &lex_stores,
+                                &is_direct_class_member,
+                                &func_class_sites,
+                                enclosing_sites,
+                                mfid,
+                                *object,
+                            )
+                        {
+                            for &s in enclosing_sites {
+                                if seen_site_prop.insert((s, *name, mfid, *value)) {
+                                    by_site_prop
+                                        .entry((s, *name))
+                                        .or_default()
+                                        .push((mfid, *value));
+                                }
                             }
-                            if let SiteResolution::Complete(sites) =
-                                resolve_new_instance_sites_complete(
-                                    module,
-                                    Some(links),
-                                    &lex_stores,
-                                    None,
-                                    mfid,
-                                    *object,
-                                )
-                                && !sites.is_empty()
-                            {
-                                for s in sites {
-                                    if seen_site_prop.insert((s, *name, mfid, *value)) {
-                                        by_site_prop
-                                            .entry((s, *name))
-                                            .or_default()
-                                            .push((mfid, *value));
-                                    }
-                                    if seen_func_store_site.insert((mfid, s))
-                                        && let Some(ss) = func_store_sites.get_mut(mfid.index())
-                                    {
-                                        ss.push(s);
-                                    }
-                                }
-                            } else if let SiteResolution::Complete(sites) =
-                                resolve_class_or_proto_sites_complete(
-                                    module,
-                                    Some(links),
-                                    &lex_stores,
-                                    None,
-                                    mfid,
-                                    *object,
-                                    true,
-                                )
-                                && !sites.is_empty()
-                            {
-                                for s in sites {
-                                    if seen_site_prop.insert((s, *name, mfid, *value)) {
-                                        by_site_prop
-                                            .entry((s, *name))
-                                            .or_default()
-                                            .push((mfid, *value));
-                                    }
-                                    if seen_func_store_site.insert((mfid, s))
-                                        && let Some(ss) = func_store_sites.get_mut(mfid.index())
-                                    {
-                                        ss.push(s);
-                                    }
-                                }
-                            } else if !enclosing_sites.is_empty()
-                                && is_strict_class_self_receiver(
-                                    module,
-                                    &lex_stores,
-                                    &is_direct_class_member,
-                                    &func_class_sites,
-                                    enclosing_sites,
-                                    mfid,
-                                    *object,
-                                )
-                            {
-                                for &s in enclosing_sites {
-                                    if seen_site_prop.insert((s, *name, mfid, *value)) {
-                                        by_site_prop
-                                            .entry((s, *name))
-                                            .or_default()
-                                            .push((mfid, *value));
-                                    }
-                                }
-                            } else if !is_fresh_plain_object(module, *object)
-                                && seen_external_prop.insert((cid, *name, mfid, *value))
-                            {
-                                by_external_prop
-                                    .entry((cid, *name))
-                                    .or_default()
-                                    .push((mfid, *value));
-                            }
+                        } else if !is_fresh_plain_object(module, *object)
+                            && seen_external_prop.insert((cid, *name, mfid, *value))
+                        {
+                            by_external_prop
+                                .entry((cid, *name))
+                                .or_default()
+                                .push((mfid, *value));
                         }
-                        _ => {}
                     }
                 }
             }
@@ -1014,7 +1029,6 @@ impl ClassPropStores {
             is_direct_class_member,
             compatible_sites,
             func_store_sites,
-            func_new_sites,
             lex_stores,
             ..Self::default()
         }
@@ -1286,19 +1300,22 @@ impl ClassPropStores {
     }
 
     #[inline]
-    fn func_new_sites_of(&self, fid: FuncId) -> &[InstId] {
-        self.func_new_sites
-            .get(fid.index())
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-    }
-
-    #[inline]
     fn sync_rules_memo(&self, rules_id: RulesCacheKey) {
         if self.callee_memo_rules_id.get() != Some(rules_id) {
             self.callee_memo.borrow_mut().clear();
+            self.callee_memo_by_func.borrow_mut().clear();
+            self.init_param_sdk_scratch.borrow_mut().clear();
             *self.param_sdk_receivers.borrow_mut() = None;
             self.callee_memo_rules_id.set(Some(rules_id));
+        }
+    }
+
+    fn invalidate_func_callee_memo(&self, fid: FuncId) {
+        if let Some(vals) = self.callee_memo_by_func.borrow_mut().remove(&fid) {
+            let mut memo = self.callee_memo.borrow_mut();
+            for v in vals {
+                memo.remove(&(fid, v));
+            }
         }
     }
 }
@@ -1462,7 +1479,9 @@ fn resolve_value_to_class_sites(
             Op::GetLexVar {
                 level, slot, kind, ..
             } => {
-                let stores = lex_stores.lookup_stores(func, iid, u32::from(*level), *slot, *kind);
+                let stores = lex_stores
+                    .lookup_stores(func, iid, u32::from(*level), *slot, *kind)
+                    .stores;
                 for (def_fn, def_val) in stores.into_iter().rev() {
                     stack.push((def_fn, def_val));
                 }
@@ -1691,11 +1710,11 @@ fn resolve_class_or_proto_sites_complete(
             Op::GetLexVar {
                 level, slot, kind, ..
             } => {
-                let stores = lex_stores.lookup_stores(func, iid, u32::from(*level), *slot, *kind);
-                if stores.is_empty() {
+                let lookup = lex_stores.lookup_stores(func, iid, u32::from(*level), *slot, *kind);
+                if lookup.truncated || lookup.stores.is_empty() {
                     return SiteResolution::Incomplete;
                 }
-                for (df, dv) in stores.into_iter().rev() {
+                for (df, dv) in lookup.stores.into_iter().rev() {
                     stack.push((df, dv, can_proto));
                 }
             }
@@ -1997,12 +2016,12 @@ fn resolve_new_instance_sites_complete(
                 Some(Op::GetLexVar {
                     level, slot, kind, ..
                 }) => {
-                    let stores =
+                    let lookup =
                         lex_stores.lookup_stores(func, iid, u32::from(*level), *slot, *kind);
-                    if stores.is_empty() {
+                    if lookup.truncated || lookup.stores.is_empty() {
                         failed = true;
                     } else if let Some(top) = frames.last_mut() {
-                        for (df, dv) in stores.into_iter().rev() {
+                        for (df, dv) in lookup.stores.into_iter().rev() {
                             top.work.push((df, dv, prop_depth));
                         }
                     }
@@ -2148,16 +2167,19 @@ fn is_strict_class_self_receiver(
                 Some(Op::GetLexVar {
                     level, slot, kind, ..
                 }) => {
-                    let stores =
+                    let lookup =
                         lex_stores.lookup_stores(cur_fid, iid, u32::from(*level), *slot, *kind);
-                    if stores.is_empty() {
+                    if lookup.truncated {
+                        return false;
+                    }
+                    if lookup.stores.is_empty() {
                         if in_target_scope(cur_fid) && !is_member_of_target(cur_fid) {
                             saw_this = true;
                             continue;
                         }
                         return false;
                     }
-                    for (df, dv) in stores.into_iter().rev() {
+                    for (df, dv) in lookup.stores.into_iter().rev() {
                         stack.push((df, dv));
                     }
                 }
@@ -2385,6 +2407,54 @@ enum ResolveStep {
     },
 }
 
+#[derive(Default)]
+struct CandBuf {
+    items: Vec<String>,
+    seen: Option<HashSet<String>>,
+}
+
+impl CandBuf {
+    #[inline]
+    fn push_unique(&mut self, s: String) {
+        if s.is_empty() {
+            return;
+        }
+        if let Some(set) = self.seen.as_mut() {
+            if set.insert(s.clone()) {
+                self.items.push(s);
+            }
+            return;
+        }
+        if self.items.contains(&s) {
+            return;
+        }
+        if self.items.len() >= 16 {
+            let mut set: HashSet<String> = HashSet::with_capacity(self.items.len() * 2 + 2);
+            for existing in &self.items {
+                set.insert(existing.clone());
+            }
+            set.insert(s.clone());
+            self.seen = Some(set);
+        }
+        self.items.push(s);
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[String] {
+        self.items.as_slice()
+    }
+
+    #[inline]
+    fn into_vec(self) -> Vec<String> {
+        self.items
+    }
+}
+
 /// Iterative def-chain name resolver (zero call-stack recursion), separating
 /// active-path cycle detection (`visiting`) from shared DAG memoization
 /// (`ClassPropStores::callee_memo` / `local_memo`) so diamond `Phi`/`LoadProp`
@@ -2410,10 +2480,13 @@ fn resolve_iterative(
         }
     }
 
+    let track_param_dep = prop_stores.is_some_and(|ps| ps.initializing_param_sdk.get());
     let mut visiting: HashSet<(FuncId, ValueId)> = HashSet::new();
     let mut local_memo: CalleeMemoMap = HashMap::new();
-    let mut bufs: Vec<Vec<String>> = vec![Vec::new()];
+    let mut local_param_dep: HashSet<(FuncId, ValueId)> = HashSet::new();
+    let mut bufs: Vec<CandBuf> = vec![CandBuf::default()];
     let mut had_cycle: Vec<bool> = vec![false];
+    let mut param_dep: Vec<bool> = vec![false];
     let mut needs_param_init = false;
     let mut steps = 0usize;
     let mut stack: Vec<ResolveStep> = vec![ResolveStep::Enter {
@@ -2431,18 +2504,22 @@ fn resolve_iterative(
                 {
                     if let Some(out) = bufs.last_mut() {
                         for cand in cached.iter() {
-                            push_unique(out, cand.clone());
+                            out.push_unique(cand.clone());
                         }
                     }
                     continue;
                 }
-                if (!share_memo || prop_stores.is_none())
-                    && let Some(cached) = local_memo.get(&(func, value))
-                {
+                if let Some(cached) = local_memo.get(&(func, value)) {
                     if let Some(out) = bufs.last_mut() {
                         for cand in cached.iter() {
-                            push_unique(out, cand.clone());
+                            out.push_unique(cand.clone());
                         }
+                    }
+                    if track_param_dep
+                        && local_param_dep.contains(&(func, value))
+                        && let Some(pd) = param_dep.last_mut()
+                    {
+                        *pd = true;
                     }
                     continue;
                 }
@@ -2452,8 +2529,9 @@ fn resolve_iterative(
                     }
                     continue;
                 }
-                bufs.push(Vec::new());
+                bufs.push(CandBuf::default());
                 had_cycle.push(false);
+                param_dep.push(false);
                 stack.push(ResolveStep::Leave { func, value });
 
                 let Some(v) = module.value(value) else {
@@ -2467,26 +2545,40 @@ fn resolve_iterative(
                                 && let Some(s) = module.sym.resolve(fd.name)
                                 && let Some(out) = bufs.last_mut()
                             {
-                                push_unique(out, s.to_owned());
+                                out.push_unique(s.to_owned());
                             }
                         }
                         ValueDef::Param(_) => {
+                            if track_param_dep && let Some(pd) = param_dep.last_mut() {
+                                *pd = true;
+                            }
                             if let (Some(ps), Some(_)) = (prop_stores, name_rules) {
-                                let guard = ps.param_sdk_receivers.borrow();
-                                match guard.as_ref() {
-                                    Some(map) => {
-                                        if let Some(rc) = map.get(&(func, value))
-                                            && let Some(out) = bufs.last_mut()
-                                        {
-                                            for cand in rc.iter() {
-                                                push_unique(out, cand.clone());
-                                            }
+                                if ps.initializing_param_sdk.get() {
+                                    let scratch = ps.init_param_sdk_scratch.borrow();
+                                    if let Some(vec) = scratch.get(&(func, value))
+                                        && let Some(out) = bufs.last_mut()
+                                    {
+                                        for cand in vec {
+                                            out.push_unique(cand.clone());
                                         }
                                     }
-                                    None => {
-                                        needs_param_init = true;
-                                        if let Some(hc) = had_cycle.last_mut() {
-                                            *hc = true;
+                                } else {
+                                    let guard = ps.param_sdk_receivers.borrow();
+                                    match guard.as_ref() {
+                                        Some(map) => {
+                                            if let Some(rc) = map.get(&(func, value))
+                                                && let Some(out) = bufs.last_mut()
+                                            {
+                                                for cand in rc.iter() {
+                                                    out.push_unique(cand.clone());
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            needs_param_init = true;
+                                            if let Some(hc) = had_cycle.last_mut() {
+                                                *hc = true;
+                                            }
                                         }
                                     }
                                 }
@@ -2530,9 +2622,9 @@ fn resolve_iterative(
                             && let Some(out) = bufs.last_mut()
                         {
                             if let Some(alias) = name_rules.and_then(|r| r.global_alias_cow(s)) {
-                                push_unique(out, alias.into_owned());
+                                out.push_unique(alias.into_owned());
                             } else {
-                                push_unique(out, s.to_owned());
+                                out.push_unique(s.to_owned());
                             }
                         }
                     }
@@ -2584,7 +2676,7 @@ fn resolve_iterative(
                         {
                             let raw_spec = module.sym.resolve(ext_sym).unwrap_or("");
                             let norm = normalize_specifier_with_rules(raw_spec, name_rules);
-                            push_unique(out, norm.into_owned());
+                            out.push_unique(norm.into_owned());
                         }
                     }
                     Some(Op::RequireModule { specifier }) => {
@@ -2595,7 +2687,7 @@ fn resolve_iterative(
                         {
                             let raw_spec = module.sym.resolve(sym).unwrap_or("");
                             let norm = normalize_specifier_with_rules(raw_spec, name_rules);
-                            push_unique(out, norm.into_owned());
+                            out.push_unique(norm.into_owned());
                         }
                     }
                     Some(Op::LoadProp { object, name }) => {
@@ -2604,7 +2696,7 @@ fn resolve_iterative(
                                 name_rules.and_then(|r| r.intrinsic_method_prefix(leaf))
                                 && let Some(out) = bufs.last_mut()
                             {
-                                push_unique(out, format!("{prefix}.{leaf}"));
+                                out.push_unique(format!("{prefix}.{leaf}"));
                             }
                             stack.push(ResolveStep::StartObjectPrefix {
                                 func,
@@ -2651,8 +2743,9 @@ fn resolve_iterative(
                                 *hc = true;
                             }
                         } else {
-                            bufs.push(Vec::new());
+                            bufs.push(CandBuf::default());
                             had_cycle.push(false);
+                            param_dep.push(false);
                             stack.push(ResolveStep::FinishCall { kind: *kind });
                             stack.push(ResolveStep::Enter {
                                 func,
@@ -2666,7 +2759,7 @@ fn resolve_iterative(
                             && let Some(s) = module.sym.resolve(fd.name)
                             && let Some(out) = bufs.last_mut()
                         {
-                            push_unique(out, s.to_owned());
+                            out.push_unique(s.to_owned());
                         }
                     }
                     Some(Op::DefineFunc { body, .. }) => {
@@ -2674,7 +2767,7 @@ fn resolve_iterative(
                             && let Some(s) = module.sym.resolve(fd.name)
                             && let Some(out) = bufs.last_mut()
                         {
-                            push_unique(out, s.to_owned());
+                            out.push_unique(s.to_owned());
                         }
                     }
                     Some(Op::AllocClosure { func: inner })
@@ -2691,29 +2784,52 @@ fn resolve_iterative(
             }
             ResolveStep::Leave { func, value } => {
                 visiting.remove(&(func, value));
-                let node_cands = bufs.pop().unwrap_or_default();
+                let node_cands = bufs.pop().unwrap_or_default().into_vec();
                 let node_cycled = had_cycle.pop().unwrap_or(false);
+                let node_param_dep = param_dep.pop().unwrap_or(false);
                 if let Some(parent_hc) = had_cycle.last_mut()
                     && node_cycled
                 {
                     *parent_hc = true;
                 }
+                if let Some(parent_pd) = param_dep.last_mut()
+                    && node_param_dep
+                {
+                    *parent_pd = true;
+                }
                 if !node_cycled {
-                    if share_memo && let Some(ps) = prop_stores {
+                    if share_memo
+                        && !node_param_dep
+                        && let Some(ps) = prop_stores
+                    {
                         let rc = if node_cands.is_empty() {
                             Rc::clone(&ps.empty_strings)
                         } else {
                             Rc::<[String]>::from(node_cands.as_slice())
                         };
-                        ps.callee_memo.borrow_mut().insert((func, value), rc);
+                        if ps
+                            .callee_memo
+                            .borrow_mut()
+                            .insert((func, value), rc)
+                            .is_none()
+                        {
+                            ps.callee_memo_by_func
+                                .borrow_mut()
+                                .entry(func)
+                                .or_default()
+                                .push(value);
+                        }
                     } else {
                         let rc = Rc::<[String]>::from(node_cands.as_slice());
                         local_memo.insert((func, value), rc);
+                        if node_param_dep {
+                            local_param_dep.insert((func, value));
+                        }
                     }
                 }
                 if let Some(out) = bufs.last_mut() {
                     for cand in node_cands {
-                        push_unique(out, cand);
+                        out.push_unique(cand);
                     }
                 }
             }
@@ -2724,8 +2840,9 @@ fn resolve_iterative(
                     }
                     continue;
                 }
-                bufs.push(Vec::new());
+                bufs.push(CandBuf::default());
                 had_cycle.push(false);
+                param_dep.push(false);
                 stack.push(ResolveStep::FinishObjectPrefix { func, object, name });
                 stack.push(ResolveStep::Enter {
                     func,
@@ -2735,10 +2852,16 @@ fn resolve_iterative(
             ResolveStep::FinishObjectPrefix { func, object, name } => {
                 let prefix = bufs.pop().unwrap_or_default();
                 let sub_cycled = had_cycle.pop().unwrap_or(false);
+                let sub_param_dep = param_dep.pop().unwrap_or(false);
                 if let Some(parent_hc) = had_cycle.last_mut()
                     && sub_cycled
                 {
                     *parent_hc = true;
+                }
+                if let Some(parent_pd) = param_dep.last_mut()
+                    && sub_param_dep
+                {
+                    *parent_pd = true;
                 }
                 let Some(leaf) = module.sym.resolve(name) else {
                     continue;
@@ -2755,9 +2878,9 @@ fn resolve_iterative(
                     if is_glob_obj {
                         if let Some(out) = bufs.last_mut() {
                             if let Some(alias) = name_rules.and_then(|r| r.global_alias_cow(leaf)) {
-                                push_unique(out, alias.into_owned());
+                                out.push_unique(alias.into_owned());
                             } else {
-                                push_unique(out, leaf.to_owned());
+                                out.push_unique(leaf.to_owned());
                             }
                         }
                     } else if let Some(alias) =
@@ -2765,11 +2888,11 @@ fn resolve_iterative(
                         && is_this_or_lex_receiver(module, object)
                     {
                         if let Some(out) = bufs.last_mut() {
-                            push_unique(out, alias.to_owned());
+                            out.push_unique(alias.to_owned());
                             if let Some(prop_ty) =
                                 name_rules.and_then(|r| r.property_return_type(alias))
                             {
-                                push_unique(out, prop_ty.to_owned());
+                                out.push_unique(prop_ty.to_owned());
                             }
                         }
                     } else if name_rules.is_some() {
@@ -2789,17 +2912,17 @@ fn resolve_iterative(
                         }
                     }
                 } else if let Some(out) = bufs.last_mut() {
-                    for base in &prefix {
+                    for base in prefix.as_slice() {
                         if let Some(canon) =
                             name_rules.and_then(|r| r.canonical_import_alias(base, leaf))
                         {
-                            push_unique(out, canon.to_owned());
+                            out.push_unique(canon.to_owned());
                         }
                         let joined = format!("{base}.{leaf}");
                         let prop_ty = name_rules.and_then(|r| r.property_return_type(&joined));
-                        push_unique(out, joined);
+                        out.push_unique(joined);
                         if let Some(prop_ty) = prop_ty {
-                            push_unique(out, prop_ty.to_owned());
+                            out.push_unique(prop_ty.to_owned());
                         }
                     }
                 }
@@ -2811,47 +2934,60 @@ fn resolve_iterative(
                     }
                     continue;
                 }
-                bufs.push(Vec::new());
+                bufs.push(CandBuf::default());
                 had_cycle.push(false);
+                param_dep.push(false);
                 stack.push(ResolveStep::FinishSdkStore);
                 stack.push(ResolveStep::Enter { func, value });
             }
             ResolveStep::FinishSdkStore => {
-                let sub = bufs.pop().unwrap_or_default();
+                let sub = bufs.pop().unwrap_or_default().into_vec();
                 let sub_cycled = had_cycle.pop().unwrap_or(false);
+                let sub_param_dep = param_dep.pop().unwrap_or(false);
                 if let Some(parent_hc) = had_cycle.last_mut()
                     && sub_cycled
                 {
                     *parent_hc = true;
                 }
+                if let Some(parent_pd) = param_dep.last_mut()
+                    && sub_param_dep
+                {
+                    *parent_pd = true;
+                }
                 if let Some(out) = bufs.last_mut() {
                     for cand in sub {
                         if name_rules.is_some_and(|r| r.is_sdk_receiver_candidate(&cand)) {
-                            push_unique(out, cand);
+                            out.push_unique(cand);
                         }
                     }
                 }
             }
             ResolveStep::FinishCall { kind } => {
-                let callee_names = bufs.pop().unwrap_or_default();
+                let callee_names = bufs.pop().unwrap_or_default().into_vec();
                 let sub_cycled = had_cycle.pop().unwrap_or(false);
+                let sub_param_dep = param_dep.pop().unwrap_or(false);
                 if let Some(parent_hc) = had_cycle.last_mut()
                     && sub_cycled
                 {
                     *parent_hc = true;
                 }
+                if let Some(parent_pd) = param_dep.last_mut()
+                    && sub_param_dep
+                {
+                    *parent_pd = true;
+                }
                 if let Some(out) = bufs.last_mut() {
                     if matches!(kind, CallKind::New | CallKind::NewSpread) {
                         for cn in callee_names {
                             if name_rules.is_some_and(|r| r.is_sdk_receiver_candidate(&cn)) {
-                                push_unique(out, cn);
+                                out.push_unique(cn);
                             }
                         }
                     } else {
                         for cn in &callee_names {
                             if let Some(ret_ty) = name_rules.and_then(|r| r.factory_return_type(cn))
                             {
-                                push_unique(out, ret_ty.to_owned());
+                                out.push_unique(ret_ty.to_owned());
                             }
                         }
                     }
@@ -2860,9 +2996,12 @@ fn resolve_iterative(
         }
     }
 
-    (bufs.pop().unwrap_or_default(), needs_param_init)
+    (bufs.pop().unwrap_or_default().into_vec(), needs_param_init)
 }
 
+// Soundness of bounded 256-step local callback peel (#166): peels intraprocedural
+// `Mov` / `Phi` / closure wrappers when seeding SDK callback receiver hints; unresolved
+// call sites inside callbacks fall through to conservative `NamedNativeKeep` / `UnknownKeep`.
 const MAX_CB_PEEL_STEPS: usize = 256;
 
 fn collect_local_callback_funcs(module: &Module, arg_val: ValueId) -> Vec<FuncId> {
@@ -2931,10 +3070,9 @@ fn init_param_sdk_receivers(
     ps: &ClassPropStores,
     rules: &dyn PlatformNameRules,
 ) {
-    if ps.param_sdk_receivers.borrow().is_some() {
+    if ps.param_sdk_receivers.borrow().is_some() || ps.initializing_param_sdk.get() {
         return;
     }
-    *ps.param_sdk_receivers.borrow_mut() = Some(HashMap::new());
 
     let mut sites: Vec<ParamFactorySite> = Vec::new();
     for (fi, fd) in module.functions.iter().enumerate() {
@@ -2995,7 +3133,44 @@ fn init_param_sdk_receivers(
         }
     }
     if sites.is_empty() {
+        *ps.param_sdk_receivers.borrow_mut() = Some(HashMap::new());
         return;
+    }
+
+    #[derive(Default)]
+    struct ParamCandEntry {
+        seen: HashSet<String>,
+        then_count: usize,
+    }
+
+    impl ParamCandEntry {
+        #[inline]
+        fn insert_factory(&mut self, dst: &mut Vec<String>, cand: String) -> bool {
+            if self.seen.insert(cand.clone()) {
+                dst.push(cand);
+                true
+            } else {
+                false
+            }
+        }
+
+        #[inline]
+        fn insert_then_capped(&mut self, dst: &mut Vec<String>, cand: String, cap: usize) -> bool {
+            if self.then_count >= cap || !self.seen.insert(cand.clone()) {
+                false
+            } else {
+                self.then_count += 1;
+                dst.push(cand);
+                true
+            }
+        }
+    }
+
+    #[inline]
+    fn push_last_dedup<T: Copy + PartialEq>(list: &mut Vec<T>, item: T) {
+        if list.last() != Some(&item) {
+            list.push(item);
+        }
     }
 
     let func_cid = |fid: FuncId| -> Option<ClassId> {
@@ -3005,51 +3180,151 @@ fn init_param_sdk_receivers(
             .filter(|&cid| cid != ClassId::new(u32::MAX))
     };
 
-    let mut raw_map: HashMap<(FuncId, ValueId), Vec<String>> = HashMap::new();
-    let mut dirty_funcs: HashSet<FuncId> = HashSet::new();
-    let mut dirty_classes: HashSet<ClassId> = HashSet::new();
-    let mut dirty_class_sites: HashSet<InstId> = HashSet::new();
-    let mark_cb_dirty = |cb_fid: FuncId,
-                         next_funcs: &mut HashSet<FuncId>,
-                         next_classes: &mut HashSet<ClassId>,
-                         next_sites: &mut HashSet<InstId>| {
-        next_funcs.insert(cb_fid);
-        if let Some(cid) = func_cid(cb_fid) {
-            next_classes.insert(cid);
-        }
-        for &cs in ps
-            .func_store_sites_of(cb_fid)
-            .iter()
-            .chain(ps.func_class_sites_of(cb_fid).iter())
-        {
-            for &compat in ps.compatible_sites_of(cs) {
-                next_sites.insert(compat);
+    let n_funcs = module.functions.len();
+    let n_sites = sites.len().min((u32::MAX - 1) as usize);
+    let mut sites_by_caller: HashMap<FuncId, Vec<u32>> = HashMap::new();
+    let mut worklist = erek_ir::collections::Worklist::<u32>::with_domain(n_sites);
+
+    for (idx, site) in sites.iter().take(n_sites).enumerate() {
+        let sid = idx as u32;
+        push_last_dedup(sites_by_caller.entry(site.caller).or_default(), sid);
+        worklist.push(sid);
+    }
+
+    // Pre-index outgoing cross-function carrier writes (`StoreModuleVar`, `StoreProp` /
+    // `StoreOwnPropName`) and incoming cross-function carrier readers (`LoadModuleVar`,
+    // namespace `LoadProp`, and stored-property `LoadProp`) once so callbacks with zero
+    // outgoing carrier writes wake zero external sites (`O(|active_edges|)`; `#166`).
+    let mut ns_exports_by_name: HashMap<Sym, Vec<(ClassId, u32)>> = HashMap::new();
+    if let Some(l) = links {
+        for ci in 0..module.classes.len() {
+            let ns_cid = ClassId::new(ci as u32);
+            if let Some(ns_map) = l.namespace_exports(ns_cid) {
+                for (&ename, slots) in ns_map {
+                    let dst = ns_exports_by_name.entry(ename).or_default();
+                    for sr in slots {
+                        dst.push((sr.class_id, sr.slot));
+                    }
+                }
             }
         }
-    };
-    let max_rounds = 8usize;
-    for round in 0..max_rounds {
-        let mut next_dirty_funcs: HashSet<FuncId> = HashSet::new();
-        let mut next_dirty_classes: HashSet<ClassId> = HashSet::new();
-        let mut next_dirty_class_sites: HashSet<InstId> = HashSet::new();
-        for site in &sites {
-            if round > 0
-                && !dirty_funcs.contains(&site.caller)
-                && !func_cid(site.caller).is_some_and(|cid| dirty_classes.contains(&cid))
-                && !ps
-                    .func_class_sites_of(site.caller)
-                    .iter()
-                    .any(|s| dirty_class_sites.contains(s))
-                && !ps.func_new_sites_of(site.caller).iter().any(|s| {
-                    dirty_class_sites.contains(s)
-                        || ps
-                            .site_owner_cid
-                            .get(s)
-                            .is_some_and(|scid| dirty_classes.contains(scid))
-                })
-            {
+        for dst in ns_exports_by_name.values_mut() {
+            if dst.len() > 1 {
+                dst.sort_unstable();
+                dst.dedup();
+            }
+        }
+    }
+
+    let mut func_mod_writes: Vec<Vec<(ClassId, u32)>> = vec![Vec::new(); n_funcs];
+    let mut func_prop_writes: Vec<Vec<Sym>> = vec![Vec::new(); n_funcs];
+    let mut mod_readers_by_slot: HashMap<(ClassId, u32), Vec<FuncId>> = HashMap::new();
+    let mut prop_readers_by_cid_sym: HashMap<(ClassId, Sym), Vec<FuncId>> = HashMap::new();
+    let mut prop_readers_by_sym: HashMap<Sym, Vec<FuncId>> = HashMap::new();
+
+    for (fi, fd) in module.functions.iter().enumerate() {
+        if fd.is_external || fd.blocks.is_empty() {
+            continue;
+        }
+        let fid = FuncId::new(fi as u32);
+        let fcid_opt = func_cid(fid);
+        for &bid in &fd.blocks {
+            let Some(bb) = module.block(bid) else {
                 continue;
+            };
+            for &iid in &bb.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::StoreModuleVar { index, .. } => {
+                        if let Some(cid) = fcid_opt {
+                            func_mod_writes[fi].push((cid, *index));
+                        }
+                    }
+                    Op::StoreProp { name, .. } | Op::StoreOwnPropName { name, .. } => {
+                        func_prop_writes[fi].push(*name);
+                    }
+                    Op::LoadModuleVar { index, kind } => {
+                        if let (Some(l), Some(cid)) = (links, fcid_opt) {
+                            if kind.is_local() {
+                                if l.has_multi_record_esm() {
+                                    push_last_dedup(
+                                        mod_readers_by_slot.entry((cid, *index)).or_default(),
+                                        fid,
+                                    );
+                                }
+                            } else if let Some(ext) = l.external_load(cid, *index) {
+                                for sr in &ext.slots {
+                                    push_last_dedup(
+                                        mod_readers_by_slot
+                                            .entry((sr.class_id, sr.slot))
+                                            .or_default(),
+                                        fid,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Op::LoadProp { name, .. } => {
+                        if let Some(slots) = ns_exports_by_name.get(name) {
+                            for &slot_key in slots {
+                                push_last_dedup(
+                                    mod_readers_by_slot.entry(slot_key).or_default(),
+                                    fid,
+                                );
+                            }
+                        }
+                        if ps.stored_prop_syms.contains(name) {
+                            if let Some(cid) = fcid_opt {
+                                push_last_dedup(
+                                    prop_readers_by_cid_sym.entry((cid, *name)).or_default(),
+                                    fid,
+                                );
+                            }
+                            if !ps.compatible_sites.is_empty() {
+                                push_last_dedup(prop_readers_by_sym.entry(*name).or_default(), fid);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
+        }
+        if func_mod_writes[fi].len() > 1 {
+            func_mod_writes[fi].sort_unstable();
+            func_mod_writes[fi].dedup();
+        }
+        if func_prop_writes[fi].len() > 1 {
+            func_prop_writes[fi].sort_unstable();
+            func_prop_writes[fi].dedup();
+        }
+    }
+
+    // Finite SDK factory return types (`rules.factory_return_type(cn)`) are never capped;
+    // `.then` receiver propagation (`rules.is_sdk_receiver_candidate(&cand)`) enforces an
+    // independent 256-candidate `.then` safety cap (`ParamCandEntry::then_count`) so direct
+    // factory candidates never starve `.then` candidates (`#166`).
+    const MAX_THEN_PARAM_SDK_CANDS: usize = 256;
+
+    let mut raw_meta: HashMap<(FuncId, ValueId), ParamCandEntry> = HashMap::new();
+    let mut changed_funcs: Vec<FuncId> = Vec::new();
+    let mut dirty_queue: VecDeque<FuncId> = VecDeque::new();
+    let mut dirty_stamp: Vec<u32> = vec![0; n_funcs];
+    let mut cur_stamp: u32 = 0;
+    let mut visited_mod_slots: HashSet<(ClassId, u32)> = HashSet::new();
+    let mut visited_cross_props: HashSet<Sym> = HashSet::new();
+    let mut visited_cid_props: HashSet<(ClassId, Sym)> = HashSet::new();
+
+    ps.init_param_sdk_scratch.borrow_mut().clear();
+    ps.initializing_param_sdk.set(true);
+
+    while !worklist.is_empty() {
+        changed_funcs.clear();
+
+        while let Some(sid) = worklist.pop() {
+            let site = &sites[sid as usize];
+
             if !site.trailing_cbs.is_empty() {
                 let callee_cands = resolve_iterative(
                     module,
@@ -3060,89 +3335,174 @@ fn init_param_sdk_receivers(
                     site.callee,
                 )
                 .0;
-                for cn in &callee_cands {
-                    let Some(ret_ty) = rules.factory_return_type(cn) else {
-                        continue;
-                    };
-                    for &cb_fid in &site.trailing_cbs {
-                        let Some(cb_fd) = module.func(cb_fid) else {
+                if !callee_cands.is_empty() {
+                    let mut scratch = ps.init_param_sdk_scratch.borrow_mut();
+                    for cn in &callee_cands {
+                        let Some(ret_ty) = rules.factory_return_type(cn) else {
                             continue;
                         };
-                        let implicit = cb_fd.frame_abi.slots.implicit_count();
-                        let visible = cb_fd.params.len().saturating_sub(implicit);
-                        let formal_idx = match rules.factory_callback_payload_formal(cn, visible) {
-                            CallbackPayloadSlot::Formal(idx) => idx,
-                            CallbackPayloadSlot::None => continue,
-                            CallbackPayloadSlot::Unknown => {
-                                if visible >= 2 {
-                                    1
-                                } else {
-                                    0
+                        for &cb_fid in &site.trailing_cbs {
+                            let Some(cb_fd) = module.func(cb_fid) else {
+                                continue;
+                            };
+                            let implicit = cb_fd.frame_abi.slots.implicit_count();
+                            let visible = cb_fd.params.len().saturating_sub(implicit);
+                            let formal_idx =
+                                match rules.factory_callback_payload_formal(cn, visible) {
+                                    CallbackPayloadSlot::Formal(idx) => idx,
+                                    CallbackPayloadSlot::None => continue,
+                                    CallbackPayloadSlot::Unknown => {
+                                        if visible >= 2 {
+                                            1
+                                        } else {
+                                            0
+                                        }
+                                    }
+                                };
+                            if formal_idx < visible
+                                && let Some(&p_vid) = cb_fd.params.get(implicit + formal_idx)
+                            {
+                                let key = (cb_fid, p_vid);
+                                let dst = scratch.entry(key).or_default();
+                                if raw_meta
+                                    .entry(key)
+                                    .or_default()
+                                    .insert_factory(dst, ret_ty.to_owned())
+                                {
+                                    changed_funcs.push(cb_fid);
                                 }
-                            }
-                        };
-                        if formal_idx < visible
-                            && let Some(&p_vid) = cb_fd.params.get(implicit + formal_idx)
-                        {
-                            let vec = raw_map.entry((cb_fid, p_vid)).or_default();
-                            let prev_len = vec.len();
-                            push_unique(vec, ret_ty.to_owned());
-                            if vec.len() != prev_len {
-                                mark_cb_dirty(
-                                    cb_fid,
-                                    &mut next_dirty_funcs,
-                                    &mut next_dirty_classes,
-                                    &mut next_dirty_class_sites,
-                                );
                             }
                         }
                     }
                 }
             }
+
             if let Some((prom_val, ref then_cbs)) = site.then_target {
                 let prom_cands =
                     resolve_iterative(module, links, Some(ps), Some(rules), site.caller, prom_val)
                         .0;
-                for cand in prom_cands {
-                    if !rules.is_sdk_receiver_candidate(&cand) {
-                        continue;
-                    }
-                    for &cb_fid in then_cbs {
-                        let Some(cb_fd) = module.func(cb_fid) else {
+                if !prom_cands.is_empty() {
+                    let mut scratch = ps.init_param_sdk_scratch.borrow_mut();
+                    for cand in prom_cands {
+                        if !rules.is_sdk_receiver_candidate(&cand) {
                             continue;
-                        };
-                        let implicit = cb_fd.frame_abi.slots.implicit_count();
-                        if let Some(&p_vid) = cb_fd.params.get(implicit) {
-                            let vec = raw_map.entry((cb_fid, p_vid)).or_default();
-                            let prev_len = vec.len();
-                            push_unique(vec, cand.clone());
-                            if vec.len() != prev_len {
-                                mark_cb_dirty(
-                                    cb_fid,
-                                    &mut next_dirty_funcs,
-                                    &mut next_dirty_classes,
-                                    &mut next_dirty_class_sites,
-                                );
+                        }
+                        for &cb_fid in then_cbs {
+                            let Some(cb_fd) = module.func(cb_fid) else {
+                                continue;
+                            };
+                            let implicit = cb_fd.frame_abi.slots.implicit_count();
+                            if let Some(&p_vid) = cb_fd.params.get(implicit) {
+                                let key = (cb_fid, p_vid);
+                                let dst = scratch.entry(key).or_default();
+                                if raw_meta.entry(key).or_default().insert_then_capped(
+                                    dst,
+                                    cand.clone(),
+                                    MAX_THEN_PARAM_SDK_CANDS,
+                                ) {
+                                    changed_funcs.push(cb_fid);
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        if next_dirty_funcs.is_empty() {
+
+        if changed_funcs.is_empty() {
             break;
         }
-        let built_map: CalleeMemoMap = raw_map
-            .iter()
-            .filter(|(_, v)| !v.is_empty())
-            .map(|(&k, v)| (k, Rc::<[String]>::from(v.as_slice())))
-            .collect();
-        *ps.param_sdk_receivers.borrow_mut() = Some(built_map);
-        ps.callee_memo.borrow_mut().clear();
-        dirty_funcs = next_dirty_funcs;
-        dirty_classes = next_dirty_classes;
-        dirty_class_sites = next_dirty_class_sites;
+        if changed_funcs.len() > 1 {
+            changed_funcs.sort_unstable();
+            changed_funcs.dedup();
+        }
+        dirty_queue.clear();
+        visited_mod_slots.clear();
+        visited_cross_props.clear();
+        visited_cid_props.clear();
+        cur_stamp = cur_stamp.wrapping_add(1);
+        if cur_stamp == 0 {
+            dirty_stamp.fill(0);
+            cur_stamp = 1;
+        }
+        for &cb_fid in &changed_funcs {
+            if let Some(slot) = dirty_stamp.get_mut(cb_fid.index())
+                && *slot != cur_stamp
+            {
+                *slot = cur_stamp;
+                dirty_queue.push_back(cb_fid);
+            }
+        }
+        while let Some(wf) = dirty_queue.pop_front() {
+            ps.invalidate_func_callee_memo(wf);
+            if let Some(sids) = sites_by_caller.get(&wf) {
+                for &dep_sid in sids {
+                    worklist.push(dep_sid);
+                }
+            }
+            for &slot_key in &func_mod_writes[wf.index()] {
+                if visited_mod_slots.insert(slot_key)
+                    && let Some(rfs) = mod_readers_by_slot.get(&slot_key)
+                {
+                    for &rf in rfs {
+                        if let Some(slot) = dirty_stamp.get_mut(rf.index())
+                            && *slot != cur_stamp
+                        {
+                            *slot = cur_stamp;
+                            dirty_queue.push_back(rf);
+                        }
+                    }
+                }
+            }
+            let pwrites = &func_prop_writes[wf.index()];
+            if !pwrites.is_empty() {
+                let w_cid_opt = func_cid(wf);
+                let has_cross_site = !ps.compatible_sites.is_empty()
+                    && (!ps.func_store_sites_of(wf).is_empty()
+                        || !ps.func_class_sites_of(wf).is_empty()
+                        || w_cid_opt.is_some_and(|c| {
+                            pwrites
+                                .iter()
+                                .any(|&p| ps.by_external_prop.contains_key(&(c, p)))
+                        }));
+                for &prop_sym in pwrites {
+                    if has_cross_site
+                        && visited_cross_props.insert(prop_sym)
+                        && let Some(rfs) = prop_readers_by_sym.get(&prop_sym)
+                    {
+                        for &rf in rfs {
+                            if let Some(slot) = dirty_stamp.get_mut(rf.index())
+                                && *slot != cur_stamp
+                            {
+                                *slot = cur_stamp;
+                                dirty_queue.push_back(rf);
+                            }
+                        }
+                    }
+                    if let Some(w_cid) = w_cid_opt
+                        && visited_cid_props.insert((w_cid, prop_sym))
+                        && let Some(rfs) = prop_readers_by_cid_sym.get(&(w_cid, prop_sym))
+                    {
+                        for &rf in rfs {
+                            if let Some(slot) = dirty_stamp.get_mut(rf.index())
+                                && *slot != cur_stamp
+                            {
+                                *slot = cur_stamp;
+                                dirty_queue.push_back(rf);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
+
+    ps.initializing_param_sdk.set(false);
+    let finalized: CalleeMemoMap = std::mem::take(&mut *ps.init_param_sdk_scratch.borrow_mut())
+        .into_iter()
+        .map(|(k, v)| (k, Rc::<[String]>::from(v)))
+        .collect();
+    *ps.param_sdk_receivers.borrow_mut() = Some(finalized);
 }
 
 fn owner_func_of_value(module: &Module, links: &ModuleLinkTable, val: ValueId) -> Option<FuncId> {
@@ -3606,7 +3966,7 @@ fn emit_namespace_external_reexports(
     ns_cid: ClassId,
     prop_sym: Sym,
     prop_str: &str,
-    out: &mut Vec<String>,
+    out: &mut CandBuf,
 ) {
     let is_ext_sdk = |raw_spec: &str| -> bool {
         (links.policy().is_external_sdk)(raw_spec)
@@ -3677,19 +4037,19 @@ fn emit_external_import_names(
     raw_spec: &str,
     imp: &str,
     name_rules: Option<&dyn PlatformNameRules>,
-    out: &mut Vec<String>,
+    out: &mut CandBuf,
 ) {
     if raw_spec.is_empty() {
         return;
     }
     let spec = normalize_specifier_with_rules(raw_spec, name_rules);
     if imp.is_empty() || imp == "default" || imp == "*" {
-        push_unique(out, spec.into_owned());
+        out.push_unique(spec.into_owned());
     } else {
         if let Some(canon) = name_rules.and_then(|r| r.canonical_import_alias(&spec, imp)) {
-            push_unique(out, canon.to_owned());
+            out.push_unique(canon.to_owned());
         }
-        push_unique(out, format!("{spec}.{imp}"));
+        out.push_unique(format!("{spec}.{imp}"));
     }
 }
 
@@ -8320,6 +8680,981 @@ mod tests {
             named_cands.contains(&"sinkNamed".to_owned())
                 && named_cands.contains(&"platform.native.sinkNamed".to_owned()),
             "EtsCallByName must observe InterfaceB's overriding NATIVE default method (#146): {named_cands:?}"
+        );
+    }
+
+    #[test]
+    fn param_sdk_receivers_converge_beyond_eight_callback_hops_and_cap_cyclic_then() {
+        #[derive(Debug)]
+        struct DeepSdkRules;
+
+        impl PlatformNameRules for DeepSdkRules {
+            fn factory_return_type(&self, callee_cand: &str) -> Option<&'static str> {
+                match callee_cand {
+                    "SdkRoot.step0" => Some("SdkH1"),
+                    "SdkH1.next" => Some("SdkH2"),
+                    "SdkH2.next" => Some("SdkH3"),
+                    "SdkH3.next" => Some("SdkH4"),
+                    "SdkH4.next" => Some("SdkH5"),
+                    "SdkH5.next" => Some("SdkH6"),
+                    "SdkH6.next" => Some("SdkH7"),
+                    "SdkH7.next" => Some("SdkH8"),
+                    "SdkH8.next" => Some("SdkH9"),
+                    "SdkH9.next" => Some("SdkH10"),
+                    "SdkH10.next" => Some("SdkH11"),
+                    _ => None,
+                }
+            }
+
+            fn factory_callback_payload_formal(
+                &self,
+                _callee_cand: &str,
+                _declared_visible_formals: usize,
+            ) -> CallbackPayloadSlot {
+                CallbackPayloadSlot::Formal(0)
+            }
+
+            fn is_sdk_receiver_candidate(&self, cand: &str) -> bool {
+                cand.starts_with("Sdk")
+            }
+        }
+
+        let mut m = Module::new();
+        let d_rec = m.sym.intern("LDeepSdkCallbacks;");
+        let cid = ClassId::new(0);
+        m.classes.push(ClassData::new(d_rec, d_rec));
+
+        let mk_fn = |m: &mut Module, name: &str, visible_params: u16| -> (FuncId, BlockId) {
+            let sym = m.sym.intern(name);
+            let fid = FuncId::new(m.functions.len() as u32);
+            let mut fd = FunctionData::new(cid, sym, FunctionKind::Function);
+            for i in 0..(3 + visible_params) {
+                let pv = ValueId::new(m.values.len() as u32);
+                m.values.push(Value {
+                    def: ValueDef::Param(i),
+                    ty: Ty::Any,
+                });
+                fd.params.push(pv);
+            }
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            fd.blocks.push(bid);
+            m.functions.push(fd);
+            m.classes[0].methods.push(fid);
+            (fid, bid)
+        };
+        let emit_v = |m: &mut Module, b: BlockId, op: Op| -> ValueId {
+            let iid = InstId::new(m.insts.len() as u32);
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Inst(iid),
+                ty: Ty::Any,
+            });
+            m.insts.push(Inst {
+                op,
+                result: Some(vid),
+                block: b,
+                loc: None,
+            });
+            m.blocks[b.index()].insts.push(iid);
+            vid
+        };
+        let emit_none = |m: &mut Module, b: BlockId, op: Op| {
+            let iid = InstId::new(m.insts.len() as u32);
+            m.insts.push(Inst {
+                op,
+                result: None,
+                block: b,
+                loc: None,
+            });
+            m.blocks[b.index()].insts.push(iid);
+        };
+
+        let s_root = m.sym.intern("SdkRoot");
+        let s_step0 = m.sym.intern("step0");
+        let s_next = m.sym.intern("next");
+        let s_finish = m.sym.intern("finishSink");
+        let s_sub = m.sym.intern("sub");
+        let s_then = m.sym.intern("then");
+
+        let (_f_entry, b_entry) = mk_fn(&mut m, "entry", 0);
+        let mut cbs = Vec::new();
+        for idx in 1..=11usize {
+            cbs.push(mk_fn(&mut m, &format!("cb{idx}"), 1));
+        }
+        let (f_cyc, b_cyc) = mk_fn(&mut m, "cyclicThenCb", 1);
+
+        // `entry`: `SdkRoot.step0(cb1)` and `SdkH1_prom.then(cyclicThenCb)`.
+        let v_root = emit_v(
+            &mut m,
+            b_entry,
+            Op::TryGetGlobal {
+                name: s_root,
+                default: None,
+            },
+        );
+        let v_step0 = emit_v(
+            &mut m,
+            b_entry,
+            Op::LoadProp {
+                object: v_root,
+                name: s_step0,
+            },
+        );
+        let v_cb1 = emit_v(
+            &mut m,
+            b_entry,
+            Op::DefineFunc {
+                body: cbs[0].0,
+                env: erek_ir::op::EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+        );
+        let v_prom = emit_v(
+            &mut m,
+            b_entry,
+            Op::Call {
+                callee: v_step0,
+                this: Some(v_root),
+                args: vec![v_cb1],
+                kind: CallKind::Dynamic,
+            },
+        );
+        let v_prom_then = emit_v(
+            &mut m,
+            b_entry,
+            Op::LoadProp {
+                object: v_prom,
+                name: s_then,
+            },
+        );
+        let v_cyc_fn = emit_v(
+            &mut m,
+            b_entry,
+            Op::DefineFunc {
+                body: f_cyc,
+                env: erek_ir::op::EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+        );
+        emit_none(
+            &mut m,
+            b_entry,
+            Op::Call {
+                callee: v_prom_then,
+                this: Some(v_prom),
+                args: vec![v_cyc_fn],
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_none(&mut m, b_entry, Op::Return { value: None });
+
+        // Self-cyclic `.then`: `cyclicThenCb(p) { p.sub.then(cyclicThenCb); }`
+        let p_cyc = m.functions[f_cyc.index()].params[3];
+        let v_psub = emit_v(
+            &mut m,
+            b_cyc,
+            Op::LoadProp {
+                object: p_cyc,
+                name: s_sub,
+            },
+        );
+        let v_psub_then = emit_v(
+            &mut m,
+            b_cyc,
+            Op::LoadProp {
+                object: v_psub,
+                name: s_then,
+            },
+        );
+        let v_self_fn = emit_v(
+            &mut m,
+            b_cyc,
+            Op::DefineFunc {
+                body: f_cyc,
+                env: erek_ir::op::EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+        );
+        emit_none(
+            &mut m,
+            b_cyc,
+            Op::Call {
+                callee: v_psub_then,
+                this: Some(v_psub),
+                args: vec![v_self_fn],
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_none(&mut m, b_cyc, Op::Return { value: None });
+
+        // 11-hop callback chain (`cb1 -> cb2 -> ... -> cb11`), exceeding the old 8-round limit.
+        for step in 0..10usize {
+            let (cb_fid, cb_bid) = cbs[step];
+            let next_cb_fid = cbs[step + 1].0;
+            let p_h = m.functions[cb_fid.index()].params[3];
+            let v_next_m = emit_v(
+                &mut m,
+                cb_bid,
+                Op::LoadProp {
+                    object: p_h,
+                    name: s_next,
+                },
+            );
+            let v_next_cb = emit_v(
+                &mut m,
+                cb_bid,
+                Op::DefineFunc {
+                    body: next_cb_fid,
+                    env: erek_ir::op::EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 1,
+                },
+            );
+            emit_none(
+                &mut m,
+                cb_bid,
+                Op::Call {
+                    callee: v_next_m,
+                    this: Some(p_h),
+                    args: vec![v_next_cb],
+                    kind: CallKind::Dynamic,
+                },
+            );
+            emit_none(&mut m, cb_bid, Op::Return { value: None });
+        }
+
+        let (f_cb11, b_cb11) = cbs[10];
+        let p_h11 = m.functions[f_cb11.index()].params[3];
+        let v_leaf_callee = emit_v(
+            &mut m,
+            b_cb11,
+            Op::LoadProp {
+                object: p_h11,
+                name: s_finish,
+            },
+        );
+        emit_none(&mut m, b_cb11, Op::Return { value: None });
+
+        let links = ModuleLinkTable::build(&m);
+        let ps = ClassPropStores::build_with_links(&m, &links);
+        let rules = DeepSdkRules;
+
+        let leaf_cands = callee_name_candidates_indexed_with_rules(
+            &m,
+            &links,
+            Some(&ps),
+            Some(&rules),
+            f_cb11,
+            v_leaf_callee,
+        );
+        assert_eq!(
+            leaf_cands,
+            vec!["SdkH11.finishSink".to_owned()],
+            "11-hop SDK callback formal receiver chain must converge beyond 8 rounds"
+        );
+    }
+
+    #[test]
+    fn thirty_five_sdk_factories_sharing_one_callback_and_forty_level_chain_converge() {
+        #[derive(Debug)]
+        struct LargeCatalogSdkRules {
+            factory_map: HashMap<String, &'static str>,
+            chain_map: HashMap<String, &'static str>,
+        }
+
+        impl LargeCatalogSdkRules {
+            fn build_catalog() -> Self {
+                let mut factory_map = HashMap::new();
+                for i in 1..=35usize {
+                    let ret: &'static str = Box::leak(format!("Sdk{i}").into_boxed_str());
+                    factory_map.insert(format!("SdkCatalog.open{i}"), ret);
+                }
+                let mut chain_map = HashMap::new();
+                for step in 0..40usize {
+                    let ret: &'static str =
+                        Box::leak(format!("SdkChain{}", step + 1).into_boxed_str());
+                    let key = if step == 0 {
+                        "SdkChain0.start".to_owned()
+                    } else {
+                        format!("SdkChain{step}.next")
+                    };
+                    chain_map.insert(key, ret);
+                }
+                Self {
+                    factory_map,
+                    chain_map,
+                }
+            }
+        }
+
+        impl PlatformNameRules for LargeCatalogSdkRules {
+            fn factory_return_type(&self, callee_cand: &str) -> Option<&'static str> {
+                self.factory_map
+                    .get(callee_cand)
+                    .or_else(|| self.chain_map.get(callee_cand))
+                    .copied()
+            }
+
+            fn factory_callback_payload_formal(
+                &self,
+                _callee_cand: &str,
+                _declared_visible_formals: usize,
+            ) -> CallbackPayloadSlot {
+                CallbackPayloadSlot::Formal(0)
+            }
+
+            fn is_sdk_receiver_candidate(&self, cand: &str) -> bool {
+                cand.starts_with("Sdk")
+            }
+        }
+
+        let mut m = Module::new();
+        let d_rec = m.sym.intern("LLargeSdkCatalog;");
+        let cid = ClassId::new(0);
+        m.classes.push(ClassData::new(d_rec, d_rec));
+
+        let mk_fn = |m: &mut Module, name: &str, visible_params: u16| -> (FuncId, BlockId) {
+            let sym = m.sym.intern(name);
+            let fid = FuncId::new(m.functions.len() as u32);
+            let mut fd = FunctionData::new(cid, sym, FunctionKind::Function);
+            for i in 0..(3 + visible_params) {
+                let pv = ValueId::new(m.values.len() as u32);
+                m.values.push(Value {
+                    def: ValueDef::Param(i),
+                    ty: Ty::Any,
+                });
+                fd.params.push(pv);
+            }
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            fd.blocks.push(bid);
+            m.functions.push(fd);
+            m.classes[0].methods.push(fid);
+            (fid, bid)
+        };
+        let emit_v = |m: &mut Module, b: BlockId, op: Op| -> ValueId {
+            let iid = InstId::new(m.insts.len() as u32);
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Inst(iid),
+                ty: Ty::Any,
+            });
+            m.insts.push(Inst {
+                op,
+                result: Some(vid),
+                block: b,
+                loc: None,
+            });
+            m.blocks[b.index()].insts.push(iid);
+            vid
+        };
+        let emit_none = |m: &mut Module, b: BlockId, op: Op| {
+            let iid = InstId::new(m.insts.len() as u32);
+            m.insts.push(Inst {
+                op,
+                result: None,
+                block: b,
+                loc: None,
+            });
+            m.blocks[b.index()].insts.push(iid);
+        };
+
+        let s_read = m.sym.intern("read");
+        let s_next = m.sym.intern("next");
+        let s_start = m.sym.intern("start");
+        let s_cat = m.sym.intern("SdkCatalog");
+        let s_chain0 = m.sym.intern("SdkChain0");
+
+        // Shared callback `sharedCb(p) { p.read(); }` passed to 35 distinct SDK factories.
+        let (f_shared_cb, b_shared_cb) = mk_fn(&mut m, "sharedCb", 1);
+        let p_shared = m.functions[f_shared_cb.index()].params[3];
+        let v_shared_read = emit_v(
+            &mut m,
+            b_shared_cb,
+            Op::LoadProp {
+                object: p_shared,
+                name: s_read,
+            },
+        );
+        emit_none(&mut m, b_shared_cb, Op::Return { value: None });
+
+        // Declare the 40 nested chain callbacks in REVERSE order (`chainCb40` .. `chainCb1`)
+        // before `entry` so initial worklist order visits children before parents.
+        let mut chain_cbs: Vec<(FuncId, BlockId)> =
+            (0..40).map(|_| (FuncId::new(0), BlockId::new(0))).collect();
+        for idx in (1..=40usize).rev() {
+            chain_cbs[idx - 1] = mk_fn(&mut m, &format!("chainCb{idx}"), 1);
+        }
+        let (f_cb40, b_cb40) = chain_cbs[39];
+        let p_cb40 = m.functions[f_cb40.index()].params[3];
+        let v_cb40_read = emit_v(
+            &mut m,
+            b_cb40,
+            Op::LoadProp {
+                object: p_cb40,
+                name: s_read,
+            },
+        );
+        emit_none(&mut m, b_cb40, Op::Return { value: None });
+
+        for step in (0..39usize).rev() {
+            let (cb_fid, cb_bid) = chain_cbs[step];
+            let next_fid = chain_cbs[step + 1].0;
+            let p_h = m.functions[cb_fid.index()].params[3];
+            let v_next = emit_v(
+                &mut m,
+                cb_bid,
+                Op::LoadProp {
+                    object: p_h,
+                    name: s_next,
+                },
+            );
+            let v_next_cb = emit_v(
+                &mut m,
+                cb_bid,
+                Op::DefineFunc {
+                    body: next_fid,
+                    env: erek_ir::op::EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 1,
+                },
+            );
+            emit_none(
+                &mut m,
+                cb_bid,
+                Op::Call {
+                    callee: v_next,
+                    this: Some(p_h),
+                    args: vec![v_next_cb],
+                    kind: CallKind::Dynamic,
+                },
+            );
+            emit_none(&mut m, cb_bid, Op::Return { value: None });
+        }
+
+        let (_f_entry, b_entry) = mk_fn(&mut m, "entry", 0);
+        let v_cat = emit_v(
+            &mut m,
+            b_entry,
+            Op::TryGetGlobal {
+                name: s_cat,
+                default: None,
+            },
+        );
+        let v_shared_fn = emit_v(
+            &mut m,
+            b_entry,
+            Op::DefineFunc {
+                body: f_shared_cb,
+                env: erek_ir::op::EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+        );
+        for i in 1..=35usize {
+            let s_open = m.sym.intern(&format!("open{i}"));
+            let v_open = emit_v(
+                &mut m,
+                b_entry,
+                Op::LoadProp {
+                    object: v_cat,
+                    name: s_open,
+                },
+            );
+            emit_none(
+                &mut m,
+                b_entry,
+                Op::Call {
+                    callee: v_open,
+                    this: Some(v_cat),
+                    args: vec![v_shared_fn],
+                    kind: CallKind::Dynamic,
+                },
+            );
+        }
+
+        let v_chain0 = emit_v(
+            &mut m,
+            b_entry,
+            Op::TryGetGlobal {
+                name: s_chain0,
+                default: None,
+            },
+        );
+        let v_start = emit_v(
+            &mut m,
+            b_entry,
+            Op::LoadProp {
+                object: v_chain0,
+                name: s_start,
+            },
+        );
+        let v_cb1_fn = emit_v(
+            &mut m,
+            b_entry,
+            Op::DefineFunc {
+                body: chain_cbs[0].0,
+                env: erek_ir::op::EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+        );
+        emit_none(
+            &mut m,
+            b_entry,
+            Op::Call {
+                callee: v_start,
+                this: Some(v_chain0),
+                args: vec![v_cb1_fn],
+                kind: CallKind::Dynamic,
+            },
+        );
+        emit_none(&mut m, b_entry, Op::Return { value: None });
+
+        let links = ModuleLinkTable::build(&m);
+        let ps = ClassPropStores::build_with_links(&m, &links);
+        let rules = LargeCatalogSdkRules::build_catalog();
+
+        let shared_cands = callee_name_candidates_indexed_with_rules(
+            &m,
+            &links,
+            Some(&ps),
+            Some(&rules),
+            f_shared_cb,
+            v_shared_read,
+        );
+        assert_eq!(shared_cands.len(), 35);
+        for i in 1..=35usize {
+            let expected = format!("Sdk{i}.read");
+            assert!(
+                shared_cands.contains(&expected),
+                "missing factory candidate {expected} in {shared_cands:?}"
+            );
+        }
+
+        let chain40_cands = callee_name_candidates_indexed_with_rules(
+            &m,
+            &links,
+            Some(&ps),
+            Some(&rules),
+            f_cb40,
+            v_cb40_read,
+        );
+        assert_eq!(chain40_cands, vec!["SdkChain40.read".to_owned()]);
+    }
+
+    #[test]
+    fn two_hundred_sixty_sdk_factories_plus_then_preserve_sdk_secret_in_both_orders_linearly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::platform::{CallbackPayloadSlot, PlatformNameRules};
+        use erek_ir::ValueDef;
+        use erek_ir::function::{Block, FunctionData, Inst, Value};
+        use erek_ir::id::BlockId;
+        use erek_ir::module::{ClassData, FunctionKind};
+        use erek_ir::ty::Ty;
+
+        #[derive(Debug)]
+        struct TwoSixtyPlusThenRules {
+            factories: HashMap<String, &'static str>,
+            factory_queries: AtomicUsize,
+        }
+
+        impl TwoSixtyPlusThenRules {
+            fn build_catalog() -> Self {
+                let mut factories = HashMap::new();
+                for i in 1..=260usize {
+                    let ret: &'static str = Box::leak(format!("Sdk{i}").into_boxed_str());
+                    factories.insert(format!("SdkCatalog.open{i}"), ret);
+                }
+                Self {
+                    factories,
+                    factory_queries: AtomicUsize::new(0),
+                }
+            }
+        }
+
+        impl PlatformNameRules for TwoSixtyPlusThenRules {
+            fn factory_return_type(&self, callee_cand: &str) -> Option<&'static str> {
+                self.factory_queries.fetch_add(1, Ordering::Relaxed);
+                self.factories.get(callee_cand).copied()
+            }
+
+            fn factory_callback_payload_formal(
+                &self,
+                _callee_cand: &str,
+                _declared_visible_formals: usize,
+            ) -> CallbackPayloadSlot {
+                CallbackPayloadSlot::Formal(0)
+            }
+
+            fn is_sdk_receiver_candidate(&self, cand: &str) -> bool {
+                cand.starts_with("Sdk")
+            }
+        }
+
+        for then_first in [false, true] {
+            let mut m = Module::new();
+            let d_rec = m.sym.intern("LTwoSixtyPlusThen;");
+            let cid = ClassId::new(0);
+            m.classes.push(ClassData::new(d_rec, d_rec));
+
+            let mk_fn = |m: &mut Module, name: &str, visible_params: u16| -> (FuncId, BlockId) {
+                let sym = m.sym.intern(name);
+                let fid = FuncId::new(m.functions.len() as u32);
+                let mut fd = FunctionData::new(cid, sym, FunctionKind::Function);
+                for i in 0..(3 + visible_params) {
+                    let pv = ValueId::new(m.values.len() as u32);
+                    m.values.push(Value {
+                        def: ValueDef::Param(i),
+                        ty: Ty::Any,
+                    });
+                    fd.params.push(pv);
+                }
+                let bid = BlockId::new(m.blocks.len() as u32);
+                m.blocks.push(Block::default());
+                fd.blocks.push(bid);
+                m.functions.push(fd);
+                m.classes[0].methods.push(fid);
+                (fid, bid)
+            };
+            let emit_v = |m: &mut Module, b: BlockId, op: Op| -> ValueId {
+                let iid = InstId::new(m.insts.len() as u32);
+                let vid = ValueId::new(m.values.len() as u32);
+                m.values.push(Value {
+                    def: ValueDef::Inst(iid),
+                    ty: Ty::Any,
+                });
+                m.insts.push(Inst {
+                    op,
+                    result: Some(vid),
+                    block: b,
+                    loc: None,
+                });
+                m.blocks[b.index()].insts.push(iid);
+                vid
+            };
+            let emit_none = |m: &mut Module, b: BlockId, op: Op| {
+                let iid = InstId::new(m.insts.len() as u32);
+                m.insts.push(Inst {
+                    op,
+                    result: None,
+                    block: b,
+                    loc: None,
+                });
+                m.blocks[b.index()].insts.push(iid);
+            };
+
+            let s_read = m.sym.intern("read");
+            let s_then = m.sym.intern("then");
+            let s_cat = m.sym.intern("SdkCatalog");
+            let s_secret = m.sym.intern("SdkSecret");
+
+            let (f_cb, b_cb) = mk_fn(&mut m, "sharedCb260", 1);
+            let p0 = m.functions[f_cb.index()].params[3];
+            let v_read = emit_v(
+                &mut m,
+                b_cb,
+                Op::LoadProp {
+                    object: p0,
+                    name: s_read,
+                },
+            );
+            emit_none(&mut m, b_cb, Op::Return { value: None });
+
+            let (_f_entry, b_entry) = mk_fn(&mut m, "entry260", 0);
+            let v_cat = emit_v(
+                &mut m,
+                b_entry,
+                Op::TryGetGlobal {
+                    name: s_cat,
+                    default: None,
+                },
+            );
+            let v_secret = emit_v(
+                &mut m,
+                b_entry,
+                Op::TryGetGlobal {
+                    name: s_secret,
+                    default: None,
+                },
+            );
+            let v_cb = emit_v(
+                &mut m,
+                b_entry,
+                Op::DefineFunc {
+                    body: f_cb,
+                    env: erek_ir::op::EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 1,
+                },
+            );
+
+            let emit_then = |m: &mut Module| {
+                let v_then = emit_v(
+                    m,
+                    b_entry,
+                    Op::LoadProp {
+                        object: v_secret,
+                        name: s_then,
+                    },
+                );
+                emit_none(
+                    m,
+                    b_entry,
+                    Op::Call {
+                        callee: v_then,
+                        this: Some(v_secret),
+                        args: vec![v_cb],
+                        kind: CallKind::Dynamic,
+                    },
+                );
+            };
+            let emit_factories = |m: &mut Module| {
+                for i in 1..=260usize {
+                    let s_open = m.sym.intern(&format!("open{i}"));
+                    let v_open = emit_v(
+                        m,
+                        b_entry,
+                        Op::LoadProp {
+                            object: v_cat,
+                            name: s_open,
+                        },
+                    );
+                    emit_none(
+                        m,
+                        b_entry,
+                        Op::Call {
+                            callee: v_open,
+                            this: Some(v_cat),
+                            args: vec![v_cb],
+                            kind: CallKind::Dynamic,
+                        },
+                    );
+                }
+            };
+
+            if then_first {
+                emit_then(&mut m);
+                emit_factories(&mut m);
+            } else {
+                emit_factories(&mut m);
+                emit_then(&mut m);
+            }
+            emit_none(&mut m, b_entry, Op::Return { value: None });
+
+            let links = ModuleLinkTable::build(&m);
+            let ps = ClassPropStores::build_with_links(&m, &links);
+            let rules = TwoSixtyPlusThenRules::build_catalog();
+
+            let cands = callee_name_candidates_indexed_with_rules(
+                &m,
+                &links,
+                Some(&ps),
+                Some(&rules),
+                f_cb,
+                v_read,
+            );
+            assert_eq!(
+                cands.len(),
+                261,
+                "then_first={then_first}: expected all 260 factory candidates + SdkSecret"
+            );
+            assert!(
+                cands.contains(&"SdkSecret.read".to_owned()),
+                "then_first={then_first}: SdkSecret.read must not be dropped by direct factories"
+            );
+            assert!(cands.contains(&"Sdk260.read".to_owned()));
+            // Each of the 261 call sites (260 `open_i(cb)` + 1 `SdkSecret.then(cb)`) must be
+            // evaluated exactly once (`261` total queries, zero O(N^2) sibling wakeups).
+            let queries = rules.factory_queries.load(Ordering::Relaxed);
+            assert_eq!(
+                queries, 261,
+                "then_first={then_first}: pure callback must wake 0 external sites (got {queries} factory queries)"
+            );
+        }
+    }
+
+    #[test]
+    fn five_hundred_callbacks_and_one_thousand_this_data_methods_converge_linearly() {
+        use crate::platform::{CallbackPayloadSlot, PlatformNameRules};
+        use erek_ir::op::EnvBase;
+
+        #[derive(Debug)]
+        struct WaveBatchRules;
+        impl PlatformNameRules for WaveBatchRules {
+            fn factory_return_type(&self, callee_cand: &str) -> Option<&'static str> {
+                callee_cand
+                    .starts_with("SdkFactory.open")
+                    .then_some("SdkPayload")
+            }
+
+            fn factory_callback_payload_formal(
+                &self,
+                _callee_cand: &str,
+                _declared_visible_formals: usize,
+            ) -> CallbackPayloadSlot {
+                CallbackPayloadSlot::Formal(0)
+            }
+
+            fn is_sdk_receiver_candidate(&self, cand: &str) -> bool {
+                cand.starts_with("Sdk")
+            }
+        }
+
+        const N_CBS: usize = 500;
+        const N_METHODS: usize = 1_000;
+
+        let mut m = t70_mod();
+        let s_fac = m.sym.intern("SdkFactory");
+
+        let (f_ctor, b_ctor) = t70_fn(&mut m, "HubCtor", 0);
+        emit_void(&mut m, b_ctor, Op::Return { value: None });
+
+        let (f_final_cb, b_final_cb) = t70_fn(&mut m, "finalThenCb", 1);
+        let p_final = m.functions[f_final_cb.index()].params[3];
+        let v_final_read = t70_load(&mut m, b_final_cb, p_final, "read");
+        emit_void(&mut m, b_final_cb, Op::Return { value: None });
+
+        let c_null = m.consts.intern(Const::Null);
+        let mut method_fids = Vec::with_capacity(N_METHODS);
+        for k in 0..N_METHODS {
+            let (mfid, mb) = t70_fn(&mut m, &format!("touchData_{k}"), 0);
+            let m_this = m.functions[mfid.index()].params[2];
+            let v_cur = t70_load(&mut m, mb, m_this, "data");
+            let v_null = emit_val(&mut m, mb, Op::LoadConst(c_null));
+            t70_store(&mut m, mb, m_this, "data", v_null);
+            if k + 1 == N_METHODS {
+                let v_then = t70_load(&mut m, mb, v_cur, "then");
+                let v_fcb = emit_val(
+                    &mut m,
+                    mb,
+                    Op::DefineFunc {
+                        body: f_final_cb,
+                        env: EnvBase::Current,
+                        captures: Vec::new(),
+                        length: 1,
+                    },
+                );
+                emit_void(
+                    &mut m,
+                    mb,
+                    Op::Call {
+                        callee: v_then,
+                        this: Some(v_cur),
+                        args: vec![v_fcb],
+                        kind: CallKind::Dynamic,
+                    },
+                );
+            }
+            emit_void(&mut m, mb, Op::Return { value: None });
+            method_fids.push(mfid);
+        }
+
+        let mut cb_fids = Vec::with_capacity(N_CBS);
+        for i in 0..N_CBS {
+            let (cbf, cbb) = t70_fn(&mut m, &format!("sdkCb_{i}"), 1);
+            let p_payload = m.functions[cbf.index()].params[3];
+            let v_inst = emit_val(
+                &mut m,
+                cbb,
+                Op::GetLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            t70_store(&mut m, cbb, v_inst, "data", p_payload);
+            emit_void(&mut m, cbb, Op::Return { value: None });
+            cb_fids.push(cbf);
+        }
+
+        let (f_main, b_main) = t70_fn(&mut m, "func_main_0", 0);
+        m.functions[f_main.index()].role = FuncRole::ModuleInit;
+        m.module_records[0].entry_func = Some(f_main);
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::NewLexEnv {
+                num_vars: 1,
+                parent: EnvBase::Current,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let v_cls = t70_cls(&mut m, b_main, f_ctor, &method_fids);
+        let v_hub_inst = emit_val(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: v_cls,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::New,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_main,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: v_hub_inst,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let v_fac = emit_val(
+            &mut m,
+            b_main,
+            Op::TryGetGlobal {
+                name: s_fac,
+                default: None,
+            },
+        );
+        for (i, &cbf) in cb_fids.iter().enumerate() {
+            let v_open = t70_load(&mut m, b_main, v_fac, &format!("open{i}"));
+            let v_cb = emit_val(
+                &mut m,
+                b_main,
+                Op::DefineFunc {
+                    body: cbf,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 1,
+                },
+            );
+            emit_void(
+                &mut m,
+                b_main,
+                Op::Call {
+                    callee: v_open,
+                    this: Some(v_fac),
+                    args: vec![v_cb],
+                    kind: CallKind::Dynamic,
+                },
+            );
+        }
+        emit_void(&mut m, b_main, Op::Return { value: None });
+
+        let links = ModuleLinkTable::build(&m);
+        let ps = ClassPropStores::build_with_links(&m, &links);
+        let rules = WaveBatchRules;
+        let cands = callee_name_candidates_indexed_with_rules(
+            &m,
+            &links,
+            Some(&ps),
+            Some(&rules),
+            f_final_cb,
+            v_final_read,
+        );
+        assert!(
+            cands.contains(&"SdkPayload.read".to_owned()),
+            "expected wave-batched `this.data` propagation to resolve `SdkPayload.read`, got {cands:?}"
         );
     }
 }

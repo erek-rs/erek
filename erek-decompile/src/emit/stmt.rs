@@ -255,13 +255,12 @@ impl<'b> TsDecoratorScope<'b> {
 fn collect_used_names_in_expr(root: &Expr, out: &mut HashSet<String>) {
     let mut stack: Vec<&Expr> = vec![root];
     while let Some(cur) = stack.pop() {
-        match cur {
-            Expr::Ident(n) | Expr::Temp { name: n, .. } => {
-                out.insert(n.clone());
-            }
-            _ => {}
+        if let Expr::Ident(n) | Expr::Temp { name: n, .. } = cur
+            && !out.contains(n)
+        {
+            out.insert(n.clone());
         }
-        stack.extend(crate::folds::expr_children(cur));
+        crate::folds::push_expr_children(cur, &mut stack);
     }
 }
 
@@ -578,15 +577,29 @@ fn scan_expr_inline_funcs(
             }
             _ => {}
         }
-        stack.extend(crate::folds::expr_children(cur));
+        crate::folds::push_expr_children(cur, &mut stack);
     }
 }
 
 fn scan_stmt_inline_funcs(
     method_refs: &crate::consts::ConstMethodRefCache,
     stmt: &Stmt,
+    has_sugar: &dyn Fn(FuncId, &str) -> bool,
     out: &mut Vec<FuncId>,
 ) {
+    if let Stmt::Declare {
+        name,
+        value: Expr::Class {
+            ctor,
+            sendable: false,
+            ..
+        },
+        ..
+    } = stmt
+        && has_sugar(*ctor, name)
+    {
+        return;
+    }
     for e in stmt_exprs(stmt) {
         scan_expr_inline_funcs(method_refs, e, out);
     }
@@ -595,10 +608,11 @@ fn scan_stmt_inline_funcs(
 fn scan_leaf_inline_funcs(
     method_refs: &crate::consts::ConstMethodRefCache,
     leaf: &Leaf,
+    has_sugar: &dyn Fn(FuncId, &str) -> bool,
     out: &mut Vec<FuncId>,
 ) {
     match leaf {
-        Leaf::Raw(s) => scan_stmt_inline_funcs(method_refs, s, out),
+        Leaf::Raw(s) => scan_stmt_inline_funcs(method_refs, s, has_sugar, out),
         Leaf::Destructure { obj, .. } | Leaf::ObjDestructure { obj, .. } => {
             scan_expr_inline_funcs(method_refs, obj, out);
         }
@@ -614,13 +628,22 @@ pub(in crate::emit) fn scan_nodes_inline_funcs(
     nodes: &[SNode],
     out: &mut Vec<FuncId>,
 ) {
+    scan_nodes_inline_funcs_with_sugar(method_refs, nodes, &|_, _| false, out);
+}
+
+fn scan_nodes_inline_funcs_with_sugar(
+    method_refs: &crate::consts::ConstMethodRefCache,
+    nodes: &[SNode],
+    has_sugar: &dyn Fn(FuncId, &str) -> bool,
+    out: &mut Vec<FuncId>,
+) {
     let mut stack: Vec<&[SNode]> = vec![nodes];
     while let Some(seq) = stack.pop() {
         for n in seq {
             match n {
                 SNode::Stmts(leaves) => {
                     for l in leaves {
-                        scan_leaf_inline_funcs(method_refs, l, out);
+                        scan_leaf_inline_funcs(method_refs, l, has_sugar, out);
                     }
                 }
                 SNode::If {
@@ -782,9 +805,7 @@ fn enqueue_static_closures_in_expr(
                 ancestors: ancestors.to_vec(),
             });
         }
-        let mark = stack.len();
-        stack.extend(crate::folds::expr_children(cur));
-        stack[mark..].reverse();
+        crate::folds::push_expr_children_rev(cur, &mut stack);
     }
 }
 
@@ -964,6 +985,9 @@ impl<'m> Emitter<'m> {
             .extension
             .as_deref()
             .is_some_and(DecompileExtension::retain_inline_prepared)
+            || self
+                .index
+                .is_some_and(|idx| idx.desugar_summary.is_in_multi_ref_inline_subtree(func))
         {
             return self.peek_prepared(func, false).into_owned();
         }
@@ -1006,14 +1030,30 @@ impl<'m> Emitter<'m> {
                 &owned_cache
             }
         };
+        let check_sugar = self.opts.has_sugar_extension() && !self.sugar_components.is_empty();
+        let sugar_map = &self.sugar_components;
+        let has_sugar = |ctor: FuncId, var_name: &str| -> bool {
+            check_sugar && sugar_map.contains_key(&(ctor, var_name.to_string()))
+        };
         let mut queue: Vec<FuncId> = Vec::new();
         match &root {
-            PrintRoot::Nodes(s, _) => scan_nodes_inline_funcs(method_refs, s, &mut queue),
-            PrintRoot::Node(n, _) => {
-                scan_nodes_inline_funcs(method_refs, std::slice::from_ref(*n), &mut queue);
+            PrintRoot::Nodes(s, _) => {
+                scan_nodes_inline_funcs_with_sugar(method_refs, s, &has_sugar, &mut queue);
             }
-            PrintRoot::Leaf(l, _) => scan_leaf_inline_funcs(method_refs, l, &mut queue),
-            PrintRoot::Stmt(s, _) => scan_stmt_inline_funcs(method_refs, s, &mut queue),
+            PrintRoot::Node(n, _) => {
+                scan_nodes_inline_funcs_with_sugar(
+                    method_refs,
+                    std::slice::from_ref(*n),
+                    &has_sugar,
+                    &mut queue,
+                );
+            }
+            PrintRoot::Leaf(l, _) => {
+                scan_leaf_inline_funcs(method_refs, l, &has_sugar, &mut queue);
+            }
+            PrintRoot::Stmt(s, _) => {
+                scan_stmt_inline_funcs(method_refs, s, &has_sugar, &mut queue);
+            }
             PrintRoot::Expr(e, _) => scan_expr_inline_funcs(method_refs, e, &mut queue),
             PrintRoot::ClassMethod { func, .. } => queue.push(*func),
         }
@@ -3460,9 +3500,11 @@ pub fn lex_decls(nodes: &[SNode], params: &[String]) -> Vec<String> {
                                 name,
                                 ..
                             }) if (*level as usize) < own => {
-                                let name = sanitize(name);
-                                if seen.insert(name.clone()) {
-                                    out.push(name);
+                                let clean = crate::legalize::sanitize_cow(name);
+                                if !seen.contains(clean.as_ref()) {
+                                    let owned = clean.into_owned();
+                                    seen.insert(owned.clone());
+                                    out.push(owned);
                                 }
                             }
                             _ => {}
@@ -3563,42 +3605,70 @@ pub fn stmt_exprs(s: &Stmt) -> Vec<&Expr> {
 /// path hid destructuring's `next` escape — "next is not defined";
 /// and an earlier leaf-level model broke do-while's in-scope cond.)
 pub fn escaped_temps(nodes: &[SNode]) -> BTreeSet<String> {
-    /// A position: scope path + node index within it + leaf index.
-    type Pos = (Vec<usize>, usize, usize);
+    /// A position: `ScopePathTree` node id + node index within it + leaf index.
+    type Pos = (u32, usize, usize);
     enum EscapeFrame<'a> {
-        EnterNodes { nodes: &'a [SNode], idx: usize },
+        EnterNodes {
+            nodes: &'a [SNode],
+            idx: usize,
+        },
         PushPath(usize),
+        PushCatchPath {
+            step: usize,
+            binding: Option<&'a str>,
+            extra_binding: Option<&'a str>,
+        },
         PopPath,
     }
-    fn collect_uses(root: &Expr, pos: &Pos, uses: &mut Vec<(String, Pos, bool)>) {
+    fn collect_uses(root: &Expr, pos: Pos, uses: &mut Vec<(String, Pos, bool)>) {
         let mut stack: Vec<&Expr> = vec![root];
         while let Some(e) = stack.pop() {
             match e {
-                Expr::Temp { name, .. } => uses.push((name.clone(), pos.clone(), true)),
-                Expr::Ident(name) => uses.push((name.clone(), pos.clone(), false)),
+                Expr::Temp { name, .. } => uses.push((name.clone(), pos, true)),
+                Expr::Ident(name) => uses.push((name.clone(), pos, false)),
                 _ => {}
             }
-            for c in crate::folds::expr_children(e).into_iter().rev() {
-                stack.push(c);
-            }
+            crate::folds::push_expr_children_rev(e, &mut stack);
         }
     }
     fn walk(
         root_nodes: &[SNode],
-        path: &mut Vec<usize>,
+        tree: &mut crate::folds::ScopePathTree,
         decls: &mut BTreeMap<String, Vec<Pos>>,
-        catch_scopes: &mut BTreeMap<String, Vec<Vec<usize>>>,
+        catch_scopes: &mut BTreeMap<String, Vec<u32>>,
         uses: &mut Vec<(String, Pos, bool)>,
     ) {
+        let mut cur_scope: u32 = 0;
         let mut frames: Vec<EscapeFrame<'_>> = vec![EscapeFrame::EnterNodes {
             nodes: root_nodes,
             idx: 0,
         }];
         while let Some(frame) = frames.pop() {
             match frame {
-                EscapeFrame::PushPath(p) => path.push(p),
+                EscapeFrame::PushPath(p) => {
+                    cur_scope = tree.push_child(cur_scope, p);
+                }
+                EscapeFrame::PushCatchPath {
+                    step,
+                    binding,
+                    extra_binding,
+                } => {
+                    cur_scope = tree.push_child(cur_scope, step);
+                    if let Some(b) = binding {
+                        catch_scopes
+                            .entry(b.to_string())
+                            .or_default()
+                            .push(cur_scope);
+                    }
+                    if let Some(eb) = extra_binding {
+                        catch_scopes
+                            .entry(eb.to_string())
+                            .or_default()
+                            .push(cur_scope);
+                    }
+                }
                 EscapeFrame::PopPath => {
-                    path.pop();
+                    cur_scope = tree.finish_child(cur_scope);
                 }
                 EscapeFrame::EnterNodes { nodes, idx } => {
                     if idx >= nodes.len() {
@@ -3610,13 +3680,14 @@ pub fn escaped_temps(nodes: &[SNode]) -> BTreeSet<String> {
                         nodes,
                         idx: idx + 1,
                     });
+                    let hdr_pos: Pos = (cur_scope, i, usize::MAX);
                     match n {
                         SNode::Stmts(leaves) => {
                             for (li, l) in leaves.iter().enumerate() {
-                                let pos: Pos = (path.clone(), i, li);
+                                let pos: Pos = (cur_scope, i, li);
                                 match l {
                                     Leaf::Raw(Stmt::Declare { name, value, .. }) => {
-                                        collect_uses(value, &pos, uses);
+                                        collect_uses(value, pos, uses);
                                         // A name can be declared in several
                                         // disjoint blocks (the cross-arm fold
                                         // duplicates tails) — a use escapes only
@@ -3625,15 +3696,15 @@ pub fn escaped_temps(nodes: &[SNode]) -> BTreeSet<String> {
                                     }
                                     Leaf::Raw(s) => {
                                         for e in stmt_exprs(s) {
-                                            collect_uses(e, &pos, uses);
+                                            collect_uses(e, pos, uses);
                                         }
                                     }
                                     Leaf::Destructure { obj, .. }
                                     | Leaf::ObjDestructure { obj, .. } => {
-                                        collect_uses(obj, &pos, uses);
+                                        collect_uses(obj, pos, uses);
                                     }
                                     Leaf::Decl { value: Some(v), .. }
-                                    | Leaf::Assign { value: v, .. } => collect_uses(v, &pos, uses),
+                                    | Leaf::Assign { value: v, .. } => collect_uses(v, pos, uses),
                                     _ => {}
                                 }
                             }
@@ -3643,7 +3714,7 @@ pub fn escaped_temps(nodes: &[SNode]) -> BTreeSet<String> {
                             then,
                             otherwise,
                         } => {
-                            collect_uses(cond, &(path.clone(), i, usize::MAX), uses);
+                            collect_uses(cond, hdr_pos, uses);
                             frames.push(EscapeFrame::PopPath);
                             frames.push(EscapeFrame::PopPath);
                             frames.push(EscapeFrame::EnterNodes {
@@ -3661,7 +3732,7 @@ pub fn escaped_temps(nodes: &[SNode]) -> BTreeSet<String> {
                         }
                         SNode::While { cond, body, .. } => {
                             if let Some(c) = cond {
-                                collect_uses(c, &(path.clone(), i, usize::MAX), uses);
+                                collect_uses(c, hdr_pos, uses);
                             }
                             frames.push(EscapeFrame::PopPath);
                             frames.push(EscapeFrame::PopPath);
@@ -3677,7 +3748,7 @@ pub fn escaped_temps(nodes: &[SNode]) -> BTreeSet<String> {
                             // executes in the ENCLOSING scope outside the `{ … }`
                             // body block, so any `const`/`let` declared inside `body`
                             // and referenced in `cond` escapes `body` and hoists to `var`.
-                            collect_uses(cond, &(path.clone(), i, usize::MAX), uses);
+                            collect_uses(cond, hdr_pos, uses);
                             frames.push(EscapeFrame::PopPath);
                             frames.push(EscapeFrame::PopPath);
                             frames.push(EscapeFrame::EnterNodes {
@@ -3694,7 +3765,7 @@ pub fn escaped_temps(nodes: &[SNode]) -> BTreeSet<String> {
                             if let SNode::ForOf { iter: head, .. }
                             | SNode::ForIn { obj: head, .. } = n
                             {
-                                collect_uses(head, &(path.clone(), i, usize::MAX), uses);
+                                collect_uses(head, hdr_pos, uses);
                             }
                             frames.push(EscapeFrame::PopPath);
                             frames.push(EscapeFrame::EnterNodes {
@@ -3709,24 +3780,9 @@ pub fn escaped_temps(nodes: &[SNode]) -> BTreeSet<String> {
                             finally,
                             ..
                         } => {
-                            for (k, c) in catches.iter().enumerate() {
-                                if let Some(b) = &c.binding {
-                                    let mut cpath = path.clone();
-                                    cpath.push(i);
-                                    cpath.push(1 + k);
-                                    catch_scopes.entry(b.clone()).or_default().push(cpath);
-                                }
-                            }
-                            if catches.len() > 1
-                                && let Some(b0) = &catches[0].binding
-                            {
-                                for k in 1..catches.len() {
-                                    let mut cpath = path.clone();
-                                    cpath.push(i);
-                                    cpath.push(1 + k);
-                                    catch_scopes.entry(b0.clone()).or_default().push(cpath);
-                                }
-                            }
+                            let b0 = (catches.len() > 1)
+                                .then(|| catches[0].binding.as_deref())
+                                .flatten();
                             frames.push(EscapeFrame::PopPath);
                             if let Some(fin) = finally {
                                 frames.push(EscapeFrame::PopPath);
@@ -3739,7 +3795,11 @@ pub fn escaped_temps(nodes: &[SNode]) -> BTreeSet<String> {
                                     nodes: &c.body,
                                     idx: 0,
                                 });
-                                frames.push(EscapeFrame::PushPath(1 + k));
+                                frames.push(EscapeFrame::PushCatchPath {
+                                    step: 1 + k,
+                                    binding: c.binding.as_deref(),
+                                    extra_binding: (k >= 1).then_some(b0).flatten(),
+                                });
                             }
                             frames.push(EscapeFrame::PopPath);
                             frames.push(EscapeFrame::EnterNodes {
@@ -3750,9 +3810,9 @@ pub fn escaped_temps(nodes: &[SNode]) -> BTreeSet<String> {
                             frames.push(EscapeFrame::PushPath(i));
                         }
                         SNode::Switch { disc, cases } => {
-                            collect_uses(disc, &(path.clone(), i, usize::MAX), uses);
+                            collect_uses(disc, hdr_pos, uses);
                             for t in cases.iter().flat_map(|c| c.tests.iter()) {
-                                collect_uses(t, &(path.clone(), i, usize::MAX), uses);
+                                collect_uses(t, hdr_pos, uses);
                             }
                             frames.push(EscapeFrame::PopPath);
                             for (k, c) in cases.iter().enumerate().rev() {
@@ -3771,26 +3831,21 @@ pub fn escaped_temps(nodes: &[SNode]) -> BTreeSet<String> {
             }
         }
     }
+    let mut tree = crate::folds::ScopePathTree::with_root();
     let mut decls: BTreeMap<String, Vec<Pos>> = BTreeMap::new();
-    let mut catch_scopes: BTreeMap<String, Vec<Vec<usize>>> = BTreeMap::new();
+    let mut catch_scopes: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     let mut uses: Vec<(String, Pos, bool)> = Vec::new();
-    walk(
-        nodes,
-        &mut Vec::new(),
-        &mut decls,
-        &mut catch_scopes,
-        &mut uses,
-    );
+    walk(nodes, &mut tree, &mut decls, &mut catch_scopes, &mut uses);
     let mut out = BTreeSet::new();
     for (name, u, is_temp) in uses {
         // Visible: same block list at a later position, or nested
         // under a LATER sibling of the declaration's list.
-        let visible = |(ds, dn, dl): &Pos| {
-            let (us, un, ul) = &u;
+        let visible = |&(ds, dn, dl): &Pos| {
+            let (us, un, ul) = u;
             if us == ds {
                 return (un, ul) > (dn, dl);
             }
-            us.len() > ds.len() && us[..ds.len()] == ds[..] && us[ds.len()] > *dn
+            tree.is_prefix(ds, us) && tree.child_step_under(ds, us) > dn
         };
         if is_temp
             && let Some(dpaths) = decls.get(&name)
@@ -3799,7 +3854,7 @@ pub fn escaped_temps(nodes: &[SNode]) -> BTreeSet<String> {
             out.insert(name);
         } else if !decls.contains_key(&name)
             && let Some(cpaths) = catch_scopes.get(&name)
-            && !cpaths.iter().any(|cp| u.0.starts_with(cp))
+            && !cpaths.iter().any(|&cp| tree.is_prefix(cp, u.0))
         {
             out.insert(name);
         }

@@ -200,9 +200,6 @@ pub(super) fn resolve_lazy_datasource_get_data(
                     }
                 }
                 while let Some(ciid) = cls_queue.pop_front() {
-                    if seen_cls.len() > 16 {
-                        break;
-                    }
                     let Some(Op::DefineClass(cls) | Op::DefineSendableClass(cls)) =
                         module.inst(ciid).map(|i| &i.op)
                     else {

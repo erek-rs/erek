@@ -8,19 +8,22 @@ use erek_analysis::callgraph::reactive::{
     AttachedClassAccessor, ContextProvideSite, DYNAMIC_CONTEXT_CHANNEL_SYM, DataSourceIterCall,
     ReactiveWrapperKind, ViewRenderCall, WrapperCallSite, WrapperMethodOp, WrapperMethodSite,
 };
-use erek_analysis::dataflow::const_strings::is_nullish_val;
 use erek_analysis::dataflow::{
-    FieldKey, classify_dyn_prop_key, const_string_sym, definitely_not_callable, peel_movs,
+    FieldKey, classify_dyn_prop_key, const_string_sym, definitely_not_callable,
 };
 use erek_analysis::module_link::ModuleLinkTable;
+use erek_ir::collections::DetHashMap;
 use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy};
 use erek_ir::{CallKind, FuncId, InstId, Module, Op, Sym, ValueDef, ValueId};
 
-use super::accessors::CollectedAccessors;
+use super::accessors::{
+    CollectedAccessors, PeeledVals, record_accessor_half_invalidation_seq,
+    record_data_invalidation_seq,
+};
 use super::sdk_member_prop_bit;
 use super::view_methods::{
     classify_confirmed_storage_recv, classify_wrapper_ctor_name, is_global_obj_val,
-    is_view_prototype_val, resolve_clean_sdk_ident,
+    is_view_prototype_val, resolve_clean_sdk_ident_peeled,
 };
 use super::{
     OhosChannelDomains, SDK_PROP_ANIMATE_TO, SDK_PROP_ANIMATE_TO_IMM, SDK_PROP_CREATE, SDK_PROP_GET,
@@ -48,24 +51,66 @@ pub(super) struct ScannedWrappersAndUi {
     reason = "internal reactive wrapper and UI call scanner over module/link/accessor state"
 )]
 pub(super) fn scan_wrappers_and_ui_calls(
+    peeled: &PeeledVals,
     module: &Module,
     links: &ModuleLinkTable,
     global_written_syms: &HashSet<Sym>,
     explicit_global_written_syms: &HashSet<Sym>,
     val_cls: &HashMap<ValueId, Vec<InstId>>,
+    may_unknown_cls: &HashSet<ValueId>,
     _view_class_sites: &HashSet<InstId>,
     channels: OhosChannelDomains,
+    v2_decorator_bookkeeping_calls: &HashSet<InstId>,
+    v2_define_property_inst_data_props: &[super::arkui_v2::DefinePropInstOverride],
+    v2_define_property_static_overrides: &[(InstId, Sym)],
+    v2_object_builtin_unmutated: bool,
+    v2_object_proto_clean: bool,
+    v2_objs_with_own_accessors: &erek_ir::collections::DetHashSet<ValueId>,
     acc_state: &mut CollectedAccessors,
 ) -> ScannedWrappersAndUi {
-    let proto_to_cls = &acc_state.proto_to_cls;
-    let view_related_funcs = &acc_state.view_related_funcs;
-    let class_accessors = &mut acc_state.class_accessors;
-    let sealed_accessor_attach_insts = &mut acc_state.sealed_accessor_attach_insts;
-    let opaque_inst_member_classes = &mut acc_state.opaque_inst_member_classes;
-    let mut pending_preloaded_attach_insts: HashSet<InstId> = class_accessors
-        .iter()
-        .filter_map(|acc| acc.attach_inst)
-        .collect();
+    let CollectedAccessors {
+        ref proto_to_cls,
+        ref view_related_funcs,
+        ref class_accessor_funcs,
+        ref mut class_accessors,
+        ref mut attach_birth_seq,
+        ref mut sealed_accessor_attach_insts,
+        ref mut definite_accessor_attach_insts,
+        ref mut opaque_inst_member_classes,
+        ref mut named_invalidated_seq_by_cls,
+        ref mut data_invalidated_seq_by_cls,
+        ref mut unsealed_named_by_cls,
+        ref mut unsealed_dyn_by_cls,
+        ..
+    } = *acc_state;
+    for &(cs, prop) in v2_define_property_static_overrides {
+        unsealed_named_by_cls.insert((cs, true, prop));
+    }
+    let mut pending_preloaded_attach_insts: HashSet<InstId> = HashSet::new();
+    let mut preloaded_inst_accessors: DetHashMap<InstId, Vec<(InstId, Sym, bool, bool)>> =
+        DetHashMap::default();
+    for acc in class_accessors.iter() {
+        if let Some(att_iid) = acc.attach_inst {
+            pending_preloaded_attach_insts.insert(att_iid);
+            if !acc.is_static {
+                preloaded_inst_accessors.entry(att_iid).or_default().push((
+                    acc.class_site,
+                    acc.prop,
+                    acc.getter.is_some(),
+                    acc.setter.is_some(),
+                ));
+            }
+        }
+    }
+    let mut preloaded_inst_data_props: DetHashMap<InstId, Vec<(InstId, Sym, bool)>> =
+        DetHashMap::default();
+    for ov in v2_define_property_inst_data_props {
+        preloaded_inst_data_props
+            .entry(ov.call_iid)
+            .or_default()
+            .push((ov.class_site, ov.prop, ov.is_definite_data));
+    }
+    let mut next_seq: u32 = 1;
     let mut wrapper_calls: BTreeMap<InstId, WrapperCallSite> = BTreeMap::new();
     let mut provide_calls_by_inst: BTreeMap<InstId, ContextProvideSite> = BTreeMap::new();
     let mut providers_by_alias: BTreeMap<Sym, Vec<ContextProvideSite>> = BTreeMap::new();
@@ -86,9 +131,10 @@ pub(super) fn scan_wrappers_and_ui_calls(
     // `LazyForEach.create = evil` or `Context.animateTo = evil` stays conservative
     // while user `MyClass.create = fn` / `{ create: fn }` does not disable SDK modeling.
     let is_known_user_or_fresh_obj = |v: ValueId| -> bool {
-        let pv = peel_movs(module, v);
-        val_cls.contains_key(&v)
-            || val_cls.contains_key(&pv)
+        let pv = peeled.mov(v);
+        ((val_cls.contains_key(&v) || val_cls.contains_key(&pv))
+            && !may_unknown_cls.contains(&v)
+            && !may_unknown_cls.contains(&pv))
             || proto_to_cls.contains_key(&v)
             || proto_to_cls.contains_key(&pv)
             || matches!(
@@ -107,26 +153,28 @@ pub(super) fn scan_wrappers_and_ui_calls(
             )
     };
     let mut shadowed_sdk_props = 0u8;
-    let mark_sdk_root_dyn = |fid: FuncId, v: ValueId, mask: &mut u8| match resolve_clean_sdk_ident(
-        module,
-        links,
-        global_written_syms,
-        explicit_global_written_syms,
-        fid,
-        v,
-    )
-    .as_deref()
-    {
-        Some("Context") => *mask |= SDK_PROP_ANIMATE_TO | SDK_PROP_ANIMATE_TO_IMM,
-        Some("LazyForEach") => {
-            *mask |= SDK_PROP_CREATE;
-        }
-        Some(s) if crate::generated::arkui_tables::classify_arkui_view_base(s).is_some() => {
-            *mask |= SDK_PROP_CREATE;
-        }
-        Some("SubscriberManager") => *mask |= SDK_PROP_GET,
-        _ => {}
-    };
+    let mark_sdk_root_dyn =
+        |fid: FuncId, v: ValueId, mask: &mut u8| match resolve_clean_sdk_ident_peeled(
+            peeled,
+            module,
+            links,
+            global_written_syms,
+            explicit_global_written_syms,
+            fid,
+            v,
+        )
+        .as_deref()
+        {
+            Some("Context") => *mask |= SDK_PROP_ANIMATE_TO | SDK_PROP_ANIMATE_TO_IMM,
+            Some("LazyForEach") => {
+                *mask |= SDK_PROP_CREATE;
+            }
+            Some(s) if crate::generated::arkui_tables::classify_arkui_view_base(s).is_some() => {
+                *mask |= SDK_PROP_CREATE;
+            }
+            Some("SubscriberManager") => *mask |= SDK_PROP_GET,
+            _ => {}
+        };
     for (fi, fd) in module.functions.iter().enumerate() {
         if fd.blocks.is_empty() {
             continue;
@@ -150,9 +198,10 @@ pub(super) fn scan_wrappers_and_ui_calls(
                         value,
                         ..
                     } => {
-                        if !is_global_obj_val(module, *object)
+                        let po = peeled.mov(*object);
+                        if !is_global_obj_val(module, po)
                             && !is_known_user_or_fresh_obj(*object)
-                            && !definitely_not_callable(module, *value)
+                            && !definitely_not_callable(module, peeled.mov(*value))
                             && let Some(bit) =
                                 module.sym.resolve(*name).and_then(sdk_member_prop_bit)
                         {
@@ -160,7 +209,7 @@ pub(super) fn scan_wrappers_and_ui_calls(
                         }
                     }
                     Op::DefineMethod { object, name, .. } => {
-                        if !is_global_obj_val(module, *object)
+                        if !is_global_obj_val(module, peeled.mov(*object))
                             && !is_known_user_or_fresh_obj(*object)
                             && let Some(bit) =
                                 module.sym.resolve(*name).and_then(sdk_member_prop_bit)
@@ -172,11 +221,11 @@ pub(super) fn scan_wrappers_and_ui_calls(
                     | Op::StoreOwnPropDyn {
                         object, key, value, ..
                     } => {
-                        if !is_global_obj_val(module, *object)
+                        if !is_global_obj_val(module, peeled.mov(*object))
                             && !is_known_user_or_fresh_obj(*object)
                         {
-                            if let Some(ksym) = const_string_sym(module, *key) {
-                                if !definitely_not_callable(module, *value)
+                            if let Some(ksym) = const_string_sym(module, peeled.mov(*key)) {
+                                if !definitely_not_callable(module, peeled.mov(*value))
                                     && let Some(bit) =
                                         module.sym.resolve(ksym).and_then(sdk_member_prop_bit)
                                 {
@@ -189,8 +238,10 @@ pub(super) fn scan_wrappers_and_ui_calls(
                     }
                     Op::DefineGetterSetterByValue { obj, key, .. }
                     | Op::DeleteProp { object: obj, key } => {
-                        if !is_global_obj_val(module, *obj) && !is_known_user_or_fresh_obj(*obj) {
-                            if let Some(ksym) = const_string_sym(module, *key) {
+                        if !is_global_obj_val(module, peeled.mov(*obj))
+                            && !is_known_user_or_fresh_obj(*obj)
+                        {
+                            if let Some(ksym) = const_string_sym(module, peeled.mov(*key)) {
                                 if let Some(bit) =
                                     module.sym.resolve(ksym).and_then(sdk_member_prop_bit)
                                 {
@@ -205,18 +256,19 @@ pub(super) fn scan_wrappers_and_ui_calls(
                         mark_sdk_root_dyn(fid, *obj, &mut shadowed_sdk_props);
                     }
                     Op::Call { callee, args, .. } if !args.is_empty() => {
-                        let pcal = peel_movs(module, *callee);
+                        let pcal = peeled.mov(*callee);
                         if let Some(ValueDef::Inst(ci)) = module.value(pcal).map(|v| v.def)
                             && let Some(Op::LoadProp { name, .. }) = module.inst(ci).map(|i| &i.op)
                         {
                             match module.sym.resolve(*name) {
                                 Some("defineProperty" | "set") => {
                                     let target = args[0];
-                                    if !is_global_obj_val(module, target)
+                                    if !is_global_obj_val(module, peeled.mov(target))
                                         && !is_known_user_or_fresh_obj(target)
                                     {
                                         if let Some(&k) = args.get(1)
-                                            && let Some(ksym) = const_string_sym(module, k)
+                                            && let Some(ksym) =
+                                                const_string_sym(module, peeled.mov(k))
                                         {
                                             if let Some(bit) = module
                                                 .sym
@@ -243,55 +295,174 @@ pub(super) fn scan_wrappers_and_ui_calls(
         }
     }
 
+    let mut uninterrupted_same_block_classes: HashSet<InstId> = HashSet::new();
     for (fi, fd) in module.functions.iter().enumerate() {
         if fd.blocks.is_empty() {
             continue;
         }
         let fid = FuncId::new(fi as u32);
         for &b in &fd.blocks {
+            uninterrupted_same_block_classes.clear();
             let Some(bb) = module.block(b) else { continue };
             for &iid in &bb.insts {
-                pending_preloaded_attach_insts.remove(&iid);
                 let Some(inst) = module.inst(iid) else {
                     continue;
                 };
+                if matches!(inst.op, Op::DefineClass(_) | Op::DefineSendableClass(_)) {
+                    uninterrupted_same_block_classes.insert(iid);
+                    continue;
+                }
+                if !v2_decorator_bookkeeping_calls.contains(&iid)
+                    && super::accessors::inst_may_interrupt_class_init_dominance(
+                        module,
+                        peeled,
+                        inst,
+                        v2_object_builtin_unmutated,
+                        v2_object_proto_clean,
+                        v2_objs_with_own_accessors,
+                    )
+                {
+                    uninterrupted_same_block_classes.clear();
+                }
+                let was_preloaded_attach = pending_preloaded_attach_insts.remove(&iid);
+                if was_preloaded_attach {
+                    if definite_accessor_attach_insts.contains(&iid)
+                        && let Some(entries) = preloaded_inst_accessors.get(&iid)
+                    {
+                        let inv_seq = next_seq;
+                        next_seq = next_seq.saturating_add(1);
+                        for &(cs, prop, has_g, has_s) in entries {
+                            if uninterrupted_same_block_classes.contains(&cs) {
+                                record_accessor_half_invalidation_seq(
+                                    named_invalidated_seq_by_cls,
+                                    (cs, prop),
+                                    inv_seq,
+                                    has_g,
+                                    has_s,
+                                );
+                            }
+                        }
+                    }
+                    attach_birth_seq.insert(iid, next_seq);
+                    next_seq = next_seq.saturating_add(1);
+                }
+                if let Some(data_entries) = preloaded_inst_data_props.remove(&iid) {
+                    let seq = next_seq;
+                    next_seq = next_seq.saturating_add(1);
+                    for (cs, prop, is_definite_data) in data_entries {
+                        if is_definite_data && uninterrupted_same_block_classes.contains(&cs) {
+                            record_data_invalidation_seq(
+                                named_invalidated_seq_by_cls,
+                                data_invalidated_seq_by_cls,
+                                (cs, prop),
+                                seq,
+                            );
+                        }
+                        unsealed_named_by_cls.insert((cs, false, prop));
+                    }
+                    if !was_preloaded_attach {
+                        continue;
+                    }
+                }
                 match &inst.op {
-                    Op::StorePropDyn { object, .. }
-                    | Op::StoreOwnPropDyn { object, .. }
-                    | Op::StorePropIdx { object, .. }
-                    | Op::StoreOwnPropIdx { object, .. }
-                    | Op::CopyDataProps { dst: object, .. }
-                    | Op::StoreElem { arr: object, .. } => {
-                        let pobj = peel_movs(module, *object);
+                    Op::DefineMethod {
+                        object, name, func, ..
+                    } => {
+                        let pobj = peeled.mov(*object);
                         if let Some(&cls_site) =
                             proto_to_cls.get(object).or_else(|| proto_to_cls.get(&pobj))
                         {
-                            class_accessors.retain(|a| {
-                                let remove = a.class_site == cls_site
-                                    && !a.is_static
-                                    && a.attach_inst.is_none_or(|att| {
-                                        !pending_preloaded_attach_insts.contains(&att)
-                                    });
-                                if remove && let Some(att_iid) = a.attach_inst {
-                                    sealed_accessor_attach_insts.remove(&att_iid);
+                            let is_accessor_closure = peel_closure_func_with_policy(
+                                module,
+                                peeled.get(*func),
+                                CarrierPolicy::CALLABLE_NO_GENERATORS,
+                            )
+                            .is_some_and(|mfid| class_accessor_funcs.contains(&(cls_site, mfid)));
+                            if !is_accessor_closure {
+                                if uninterrupted_same_block_classes.contains(&cls_site) {
+                                    let seq = next_seq;
+                                    next_seq = next_seq.saturating_add(1);
+                                    record_data_invalidation_seq(
+                                        named_invalidated_seq_by_cls,
+                                        data_invalidated_seq_by_cls,
+                                        (cls_site, *name),
+                                        seq,
+                                    );
                                 }
-                                !remove
-                            });
+                                unsealed_named_by_cls.insert((cls_site, false, *name));
+                            }
+                        }
+                    }
+                    Op::StoreOwnPropName { object, name, .. } => {
+                        let pobj = peeled.mov(*object);
+                        if let Some(&cls_site) =
+                            proto_to_cls.get(object).or_else(|| proto_to_cls.get(&pobj))
+                        {
+                            if uninterrupted_same_block_classes.contains(&cls_site) {
+                                let seq = next_seq;
+                                next_seq = next_seq.saturating_add(1);
+                                record_data_invalidation_seq(
+                                    named_invalidated_seq_by_cls,
+                                    data_invalidated_seq_by_cls,
+                                    (cls_site, *name),
+                                    seq,
+                                );
+                            }
+                            unsealed_named_by_cls.insert((cls_site, false, *name));
+                        }
+                    }
+                    Op::StorePropDyn { object, key, .. }
+                    | Op::StoreOwnPropDyn { object, key, .. } => {
+                        let pobj = peeled.mov(*object);
+                        let named_key_opt = match classify_dyn_prop_key(module, peeled.mov(*key)) {
+                            FieldKey::Named(ksym) => Some(ksym),
+                            _ => None,
+                        };
+                        if let Some(&cls_site) =
+                            proto_to_cls.get(object).or_else(|| proto_to_cls.get(&pobj))
+                        {
+                            match named_key_opt {
+                                Some(ksym) => {
+                                    unsealed_named_by_cls.insert((cls_site, false, ksym));
+                                    if module.sym.resolve(ksym) == Some("__proto__") {
+                                        unsealed_dyn_by_cls.insert((cls_site, false));
+                                        opaque_inst_member_classes.insert(cls_site);
+                                    }
+                                }
+                                None => {
+                                    unsealed_dyn_by_cls.insert((cls_site, false));
+                                    opaque_inst_member_classes.insert(cls_site);
+                                }
+                            }
+                        } else if let Some(cs) = val_cls.get(object).or_else(|| val_cls.get(&pobj))
+                        {
+                            for &cls_site in cs {
+                                match named_key_opt {
+                                    Some(ksym) => {
+                                        unsealed_named_by_cls.insert((cls_site, true, ksym));
+                                    }
+                                    None => {
+                                        unsealed_dyn_by_cls.insert((cls_site, true));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Op::StorePropIdx { object, .. }
+                    | Op::StoreOwnPropIdx { object, .. }
+                    | Op::CopyDataProps { dst: object, .. }
+                    | Op::StoreElem { arr: object, .. } => {
+                        let pobj = peeled.mov(*object);
+                        if let Some(&cls_site) =
+                            proto_to_cls.get(object).or_else(|| proto_to_cls.get(&pobj))
+                        {
+                            unsealed_dyn_by_cls.insert((cls_site, false));
                             opaque_inst_member_classes.insert(cls_site);
                         } else if let Some(cs) = val_cls.get(object).or_else(|| val_cls.get(&pobj))
-                            && let [cls_site] = cs.as_slice()
                         {
-                            class_accessors.retain(|a| {
-                                let remove = a.class_site == *cls_site
-                                    && a.is_static
-                                    && a.attach_inst.is_none_or(|att| {
-                                        !pending_preloaded_attach_insts.contains(&att)
-                                    });
-                                if remove && let Some(att_iid) = a.attach_inst {
-                                    sealed_accessor_attach_insts.remove(&att_iid);
-                                }
-                                !remove
-                            });
+                            for &cls_site in cs {
+                                unsealed_dyn_by_cls.insert((cls_site, true));
+                            }
                         }
                     }
                     Op::DefineGetterSetterByValue {
@@ -301,12 +472,14 @@ pub(super) fn scan_wrappers_and_ui_calls(
                         setter,
                         ..
                     } => {
-                        let pobj = peel_movs(module, *obj);
+                        let pobj = peeled.mov(*obj);
                         let target = if let Some(&cls_site) =
                             proto_to_cls.get(obj).or_else(|| proto_to_cls.get(&pobj))
                         {
                             Some((cls_site, false))
-                        } else if let Some(cs) = val_cls.get(obj).or_else(|| val_cls.get(&pobj))
+                        } else if !may_unknown_cls.contains(obj)
+                            && !may_unknown_cls.contains(&pobj)
+                            && let Some(cs) = val_cls.get(obj).or_else(|| val_cls.get(&pobj))
                             && let [cls_site] = cs.as_slice()
                         {
                             Some((*cls_site, true))
@@ -316,18 +489,9 @@ pub(super) fn scan_wrappers_and_ui_calls(
                         let Some((cls_site, is_static)) = target else {
                             continue;
                         };
-                        let FieldKey::Named(prop) = classify_dyn_prop_key(module, *key) else {
-                            class_accessors.retain(|a| {
-                                let remove = a.class_site == cls_site
-                                    && a.is_static == is_static
-                                    && a.attach_inst.is_none_or(|att| {
-                                        !pending_preloaded_attach_insts.contains(&att)
-                                    });
-                                if remove && let Some(att_iid) = a.attach_inst {
-                                    sealed_accessor_attach_insts.remove(&att_iid);
-                                }
-                                !remove
-                            });
+                        let FieldKey::Named(prop) = classify_dyn_prop_key(module, peeled.mov(*key))
+                        else {
+                            unsealed_dyn_by_cls.insert((cls_site, is_static));
                             if !is_static {
                                 opaque_inst_member_classes.insert(cls_site);
                             }
@@ -338,28 +502,49 @@ pub(super) fn scan_wrappers_and_ui_calls(
                         {
                             continue;
                         }
-                        let g_opt = if is_nullish_val(module, *getter) {
+                        let g_opt = if peeled.is_nullish(module, *getter) {
                             Some(None)
                         } else {
                             peel_closure_func_with_policy(
                                 module,
-                                *getter,
+                                peeled.get(*getter),
                                 CarrierPolicy::CALLABLE_NO_GENERATORS,
                             )
                             .map(Some)
                         };
-                        let s_opt = if is_nullish_val(module, *setter) {
+                        let s_opt = if peeled.is_nullish(module, *setter) {
                             Some(None)
                         } else {
                             peel_closure_func_with_policy(
                                 module,
-                                *setter,
+                                peeled.get(*setter),
                                 CarrierPolicy::CALLABLE_NO_GENERATORS,
                             )
                             .map(Some)
                         };
                         if let (Some(gf), Some(sf)) = (g_opt, s_opt) {
-                            sealed_accessor_attach_insts.insert(iid);
+                            let is_dom =
+                                is_static || uninterrupted_same_block_classes.contains(&cls_site);
+                            if !is_static && is_dom {
+                                let inv_seq = next_seq;
+                                next_seq = next_seq.saturating_add(1);
+                                record_accessor_half_invalidation_seq(
+                                    named_invalidated_seq_by_cls,
+                                    (cls_site, prop),
+                                    inv_seq,
+                                    !peeled.is_nullish(module, *getter),
+                                    !peeled.is_nullish(module, *setter),
+                                );
+                                definite_accessor_attach_insts.insert(iid);
+                            }
+                            let seq = next_seq;
+                            next_seq = next_seq.saturating_add(1);
+                            attach_birth_seq.insert(iid, seq);
+                            if is_dom {
+                                sealed_accessor_attach_insts.insert(iid);
+                            } else {
+                                unsealed_named_by_cls.insert((cls_site, is_static, prop));
+                            }
                             class_accessors.push(AttachedClassAccessor {
                                 attach_inst: Some(iid),
                                 class_site: cls_site,
@@ -376,7 +561,8 @@ pub(super) fn scan_wrappers_and_ui_calls(
                         args,
                         kind: CallKind::New,
                     } => {
-                        if let Some(ident) = resolve_clean_sdk_ident(
+                        if let Some(ident) = resolve_clean_sdk_ident_peeled(
+                            peeled,
                             module,
                             links,
                             global_written_syms,
@@ -406,7 +592,8 @@ pub(super) fn scan_wrappers_and_ui_calls(
                         kind: CallKind::Direct | CallKind::Dynamic,
                     } => {
                         // 1. Root page registrations: `loadDocument(...)`, `registerNamedRoute(...)`.
-                        if let Some(ident) = resolve_clean_sdk_ident(
+                        if let Some(ident) = resolve_clean_sdk_ident_peeled(
+                            peeled,
                             module,
                             links,
                             global_written_syms,
@@ -423,7 +610,7 @@ pub(super) fn scan_wrappers_and_ui_calls(
                                 if let Some(&cb_val) = args.first()
                                     && let Some(rfid) = peel_closure_func_with_policy(
                                         module,
-                                        cb_val,
+                                        peeled.get(cb_val),
                                         CarrierPolicy::CALLABLE_NO_GENERATORS,
                                     )
                                 {
@@ -434,7 +621,7 @@ pub(super) fn scan_wrappers_and_ui_calls(
                         }
 
                         // 2. Member calls (`LoadProp { object, name }`).
-                        let pcal = peel_movs(module, *callee);
+                        let pcal = peeled.mov(*callee);
                         let Some(ValueDef::Inst(load_iid)) = module.value(pcal).map(|v| v.def)
                         else {
                             continue;
@@ -452,7 +639,8 @@ pub(super) fn scan_wrappers_and_ui_calls(
                         // `BaseCustomDialog.create(dlg)` (and member `loadDocument(page)`).
                         if (mname == "loadDocument"
                             || (mname == "create" && (shadowed_sdk_props & SDK_PROP_CREATE) == 0))
-                            && resolve_clean_sdk_ident(
+                            && resolve_clean_sdk_ident_peeled(
+                                peeled,
                                 module,
                                 links,
                                 global_written_syms,
@@ -477,7 +665,8 @@ pub(super) fn scan_wrappers_and_ui_calls(
                             "observeComponentCreation"
                                 | "observeComponentCreation2"
                                 | "observeRecycleComponentCreation"
-                        ) && resolve_clean_sdk_ident(
+                        ) && resolve_clean_sdk_ident_peeled(
+                            peeled,
                             module,
                             links,
                             global_written_syms,
@@ -516,7 +705,8 @@ pub(super) fn scan_wrappers_and_ui_calls(
                             && args.len() >= 2
                             && sdk_member_prop_bit(mname)
                                 .is_some_and(|bit| (shadowed_sdk_props & bit) == 0)
-                            && resolve_clean_sdk_ident(
+                            && resolve_clean_sdk_ident_peeled(
+                                peeled,
                                 module,
                                 links,
                                 global_written_syms,
@@ -535,7 +725,8 @@ pub(super) fn scan_wrappers_and_ui_calls(
                         if mname == "create"
                             && args.len() >= 4
                             && (shadowed_sdk_props & SDK_PROP_CREATE) == 0
-                            && resolve_clean_sdk_ident(
+                            && resolve_clean_sdk_ident_peeled(
+                                peeled,
                                 module,
                                 links,
                                 global_written_syms,
@@ -561,7 +752,8 @@ pub(super) fn scan_wrappers_and_ui_calls(
                         if args.len() == 1
                             && matches!(
                                 (
-                                    resolve_clean_sdk_ident(
+                                    resolve_clean_sdk_ident_peeled(
+                                        peeled,
                                         module,
                                         links,
                                         global_written_syms,
@@ -587,7 +779,8 @@ pub(super) fn scan_wrappers_and_ui_calls(
                         if mname == "Get"
                             && args.is_empty()
                             && (shadowed_sdk_props & SDK_PROP_GET) == 0
-                            && resolve_clean_sdk_ident(
+                            && resolve_clean_sdk_ident_peeled(
+                                peeled,
                                 module,
                                 links,
                                 global_written_syms,
@@ -605,7 +798,8 @@ pub(super) fn scan_wrappers_and_ui_calls(
                         // `Reflect.set(ViewPU.prototype, "finalizeConstruction", ...)` polyfill
                         if mname == "set"
                             && args.len() >= 2
-                            && resolve_clean_sdk_ident(
+                            && resolve_clean_sdk_ident_peeled(
+                                peeled,
                                 module,
                                 links,
                                 global_written_syms,
@@ -616,6 +810,7 @@ pub(super) fn scan_wrappers_and_ui_calls(
                             .as_deref()
                                 == Some("Reflect")
                             && is_view_prototype_val(
+                                peeled,
                                 module,
                                 links,
                                 global_written_syms,
@@ -623,7 +818,8 @@ pub(super) fn scan_wrappers_and_ui_calls(
                                 fid,
                                 args[0],
                             )
-                            && const_string_sym(module, args[1]).and_then(|s| module.sym.resolve(s))
+                            && const_string_sym(module, peeled.mov(args[1]))
+                                .and_then(|s| module.sym.resolve(s))
                                 == Some("finalizeConstruction")
                         {
                             polyfill_reflect_set_calls.insert(iid);
@@ -634,13 +830,13 @@ pub(super) fn scan_wrappers_and_ui_calls(
                         if mname == "initializeConsume"
                             && !args.is_empty()
                             && view_related_funcs.contains(&fid)
-                            && this
-                                .is_none_or(|t| peel_movs(module, t) == peel_movs(module, *object))
+                            && this.is_none_or(|t| peeled.mov(t) == peeled.mov(*object))
                         {
-                            let alias_opt = if is_nullish_val(module, args[0]) {
-                                args.get(1).and_then(|&v| const_string_sym(module, v))
+                            let alias_opt = if peeled.is_nullish(module, args[0]) {
+                                args.get(1)
+                                    .and_then(|&v| const_string_sym(module, peeled.mov(v)))
                             } else {
-                                const_string_sym(module, args[0])
+                                const_string_sym(module, peeled.mov(args[0]))
                             };
                             if let Some(alias) = alias_opt {
                                 wrapper_calls.insert(
@@ -676,10 +872,9 @@ pub(super) fn scan_wrappers_and_ui_calls(
                         if mname == "addProvidedVar"
                             && args.len() >= 2
                             && view_related_funcs.contains(&fid)
-                            && this
-                                .is_none_or(|t| peel_movs(module, t) == peel_movs(module, *object))
+                            && this.is_none_or(|t| peeled.mov(t) == peeled.mov(*object))
                         {
-                            let alias = match const_string_sym(module, args[0]) {
+                            let alias = match const_string_sym(module, peeled.mov(args[0])) {
                                 Some(sym) => sym,
                                 None => {
                                     has_dynamic_provide_alias = true;
@@ -707,6 +902,7 @@ pub(super) fn scan_wrappers_and_ui_calls(
                                 | "createStorageLink"
                                 | "createStorageProp"
                         ) && let Some(ch) = classify_confirmed_storage_recv(
+                            peeled,
                             module,
                             links,
                             global_written_syms,
@@ -729,7 +925,7 @@ pub(super) fn scan_wrappers_and_ui_calls(
                                     channel_key_val: args.first().copied(),
                                     channel_key: args
                                         .first()
-                                        .and_then(|&k| const_string_sym(module, k)),
+                                        .and_then(|&k| const_string_sym(module, peeled.mov(k))),
                                     channel_two_way: two_way,
                                 },
                             );
@@ -737,8 +933,8 @@ pub(super) fn scan_wrappers_and_ui_calls(
                         }
 
                         // Wrapper `.get()` / `.getUnmonitored()` / `.set(v)` / `.reset(v)` / `.aboutToBeDeleted()`
-                        let recv_matches =
-                            this.is_none_or(|t| peel_movs(module, t) == peel_movs(module, *object));
+                        let recv = peeled.mov(*object);
+                        let recv_matches = this.is_none_or(|t| peeled.mov(t) == recv);
                         if recv_matches {
                             let wop = match (mname, args.as_slice()) {
                                 ("get" | "getUnmonitored", []) => Some(WrapperMethodOp::Get),
@@ -757,7 +953,6 @@ pub(super) fn scan_wrappers_and_ui_calls(
                                 _ => None,
                             };
                             if let Some(op) = wop {
-                                let recv = peel_movs(module, *object);
                                 wrapper_method_calls.insert(
                                     iid,
                                     WrapperMethodSite {

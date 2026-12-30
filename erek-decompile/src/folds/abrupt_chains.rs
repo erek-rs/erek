@@ -14,7 +14,7 @@
 use std::collections::BTreeSet;
 
 use crate::expr::Expr;
-use crate::folds::expr_children;
+use crate::folds::push_expr_children_rev;
 use crate::folds::scope::stmt_exprs_of;
 use crate::recover::Stmt;
 use crate::structure::{Leaf, SNode};
@@ -429,9 +429,7 @@ fn collect_expr_names<'a>(
             }
             _ => {}
         }
-        for c in expr_children(e).into_iter().rev() {
-            estack.push(c);
-        }
+        push_expr_children_rev(e, estack);
     }
 }
 

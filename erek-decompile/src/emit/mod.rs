@@ -56,8 +56,8 @@ use crate::consts::{
 use crate::expr::{ArrayElem, Expr, IterOp, Lit, NodeStatus, ObjEntry};
 use crate::folds;
 pub use crate::folds::FoldStats;
-use crate::legalize::{Legalizer, is_legal_ident, sanitize};
-use crate::names::DecompileIndex;
+use crate::legalize::{Legalizer, is_legal_ident, sanitize, sanitize_cow};
+use crate::names::{DecompileIndex, peel_closure_def_val};
 use crate::recover::{
     RecoveredFunc, Stmt, recover_func_ex_with_static_names, recover_func_with_index,
 };
@@ -78,7 +78,8 @@ use expr::fmt_loc;
 pub(crate) use expr::peel_truthiness;
 
 pub(crate) use orphans::{
-    OrphanScopeTable, collect_module_orphans_with_inits, collect_root_init_decls,
+    OrphanScopeTable, collect_orphans_in_prepared_batch_with_roots,
+    collect_remaining_module_orphans, collect_root_init_decls, func_can_yield_unowned_orphan,
 };
 pub use prepared::PreparedDecompile;
 pub(in crate::emit) use stmt::{InlineHeaderStyle, PrintRoot, PrintTask};
@@ -148,6 +149,66 @@ pub trait DecompileExtension: std::fmt::Debug + Send + Sync {
     /// reserving `<Name>` in the scope legalizer.
     fn main_suppressed_let_names(&self, _pre: &PreparedFunc) -> BTreeSet<String> {
         BTreeSet::new()
+    }
+
+    /// Perform an optional once-per-module read-only pre-scan over `module` and
+    /// `overlay`, returning shared extension metadata accessible via
+    /// [`Emitter::extension_module_scan`] and passed into [`Self::analyze_func`]
+    /// and [`Self::plan_func`].
+    fn scan_module(
+        &self,
+        _module: &erek_ir::Module,
+        _overlay: Option<&erek_ir::SymbolOverlay>,
+    ) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        None
+    }
+
+    /// Estimate the heap memory footprint (in bytes) of a module scan payload
+    /// returned by [`Self::scan_module`], included in
+    /// [`PreparedDecompile::approx_heap_bytes`].
+    fn scan_approx_heap_bytes(&self, _scan: &(dyn std::any::Any + Send + Sync)) -> u64 {
+        0
+    }
+
+    /// Compute an optional single-byte classification memo tag for `func` in
+    /// parallel across each prepared function batch (`0` = unrecorded),
+    /// automatically recorded into [`Emitter::ext_func_memo`].
+    fn analyze_func(
+        &self,
+        _module: &erek_ir::Module,
+        _scan: Option<&(dyn std::any::Any + Send + Sync)>,
+        _func: FuncId,
+        _pre: &PreparedFunc,
+    ) -> u8 {
+        0
+    }
+
+    /// Precompute an optional per-function emission plan for `func` in parallel
+    /// across each prepared function batch (with read-only access to sibling
+    /// [`PreparedFunc`]s in the batch via `lookup_prepared`), retrievable during
+    /// Stage-C emission via [`Emitter::peek_ext_plan`] or
+    /// [`Emitter::take_ext_plan`].
+    fn plan_func<'a>(
+        &self,
+        _module: &'a erek_ir::Module,
+        _scan: Option<&'a (dyn std::any::Any + Send + Sync)>,
+        _func: FuncId,
+        _pre: &'a PreparedFunc,
+        _lookup_prepared: &dyn Fn(FuncId) -> Option<&'a PreparedFunc>,
+    ) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        None
+    }
+
+    /// Extract top-level declaration names emitted directly by
+    /// [`Self::try_emit_module_init`] from a precomputed `plan` produced by
+    /// [`Self::plan_func`] for `pre`, avoiding re-parsing `pre` during
+    /// module-slot `let` predeclaration suppression.
+    fn planned_suppressed_let_names(
+        &self,
+        _plan: &(dyn std::any::Any + Send + Sync),
+        pre: &PreparedFunc,
+    ) -> BTreeSet<String> {
+        self.main_suppressed_let_names(pre)
     }
 
     /// Precompute any nested component/class syntax-sugar renderings reachable
@@ -271,6 +332,58 @@ impl DecompileExtension for ForensicExtensionWrapper {
         self.inner
             .as_deref()
             .map(|e| e.main_suppressed_let_names(pre))
+            .unwrap_or_default()
+    }
+
+    fn scan_module(
+        &self,
+        module: &erek_ir::Module,
+        overlay: Option<&erek_ir::SymbolOverlay>,
+    ) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        self.inner
+            .as_deref()
+            .and_then(|e| e.scan_module(module, overlay))
+    }
+
+    fn scan_approx_heap_bytes(&self, scan: &(dyn std::any::Any + Send + Sync)) -> u64 {
+        self.inner
+            .as_deref()
+            .map_or(0, |e| e.scan_approx_heap_bytes(scan))
+    }
+
+    fn analyze_func(
+        &self,
+        module: &erek_ir::Module,
+        scan: Option<&(dyn std::any::Any + Send + Sync)>,
+        func: FuncId,
+        pre: &PreparedFunc,
+    ) -> u8 {
+        self.inner
+            .as_deref()
+            .map_or(0, |e| e.analyze_func(module, scan, func, pre))
+    }
+
+    fn plan_func<'a>(
+        &self,
+        module: &'a erek_ir::Module,
+        scan: Option<&'a (dyn std::any::Any + Send + Sync)>,
+        func: FuncId,
+        pre: &'a PreparedFunc,
+        lookup_prepared: &dyn Fn(FuncId) -> Option<&'a PreparedFunc>,
+    ) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        self.inner
+            .as_deref()
+            .and_then(|e| e.plan_func(module, scan, func, pre, lookup_prepared))
+    }
+
+    fn planned_suppressed_let_names(
+        &self,
+        plan: &(dyn std::any::Any + Send + Sync),
+        pre: &PreparedFunc,
+    ) -> BTreeSet<String> {
+        self.inner
+            .as_deref()
+            .map(|e| e.planned_suppressed_let_names(plan, pre))
             .unwrap_or_default()
     }
 
@@ -421,6 +534,16 @@ impl EmitOptions {
             .is_some_and(DecompileExtension::is_sugar_extension)
     }
 
+    pub(crate) fn unwrapped_sugar_extension(
+        &self,
+    ) -> Option<std::sync::Arc<dyn DecompileExtension>> {
+        let mut cur = self.extension.clone()?;
+        while let Some(inner_opt) = cur.unwrap_forensic_inner() {
+            cur = inner_opt?;
+        }
+        cur.is_sugar_extension().then_some(cur)
+    }
+
     #[inline]
     pub(crate) fn active_overlay(&self) -> Option<&erek_ir::SymbolOverlay> {
         crate::names::active_symbol_overlay(self.symbol_overlay.as_deref())
@@ -492,6 +615,16 @@ pub(crate) struct BatchLimits {
     pub(crate) max_funcs: usize,
 }
 
+impl BatchLimits {
+    #[cfg(test)]
+    pub(crate) const fn unbounded() -> Self {
+        Self {
+            max_insts: usize::MAX,
+            max_funcs: usize::MAX,
+        }
+    }
+}
+
 impl Default for BatchLimits {
     fn default() -> Self {
         Self {
@@ -551,12 +684,728 @@ pub fn try_decompile_module(
     try_decompile_module_with_prebuilt(module, options, None, BatchLimits::default())
 }
 
-pub(crate) type PrebuiltModuleTables<'a> = (
-    &'a DecompileIndex,
-    &'a BTreeSet<FuncId>,
-    &'a [u32],
-    Option<&'a std::sync::Arc<crate::static_folds::StaticNameTable>>,
-);
+pub(crate) struct PrebuiltModuleTables<'a> {
+    pub(crate) index: &'a DecompileIndex,
+    pub(crate) consumed: &'a BTreeSet<FuncId>,
+    pub(crate) inst_weights: &'a [u32],
+    pub(crate) static_names: Option<&'a std::sync::Arc<crate::static_folds::StaticNameTable>>,
+    pub(crate) ext_scan: Option<&'a std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+pub(crate) fn compute_extension_module_scan(
+    module: &Module,
+    opts: &EmitOptions,
+) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+    if !opts.has_sugar_extension() {
+        return None;
+    }
+    opts.extension
+        .as_deref()
+        .and_then(|ext| ext.scan_module(module, opts.active_overlay()))
+}
+
+pub(crate) fn run_batch_extension_hooks(
+    module: &Module,
+    opts: &EmitOptions,
+    ext_scan: Option<&(dyn std::any::Any + Send + Sync)>,
+    batch: &BTreeMap<FuncId, PreparedFunc>,
+    memo: &mut ExtFuncMemo,
+    plans: &mut BTreeMap<FuncId, Box<dyn std::any::Any + Send + Sync>>,
+) {
+    run_batch_extension_hooks_with_cache(module, opts, ext_scan, batch, None, memo, plans);
+}
+
+pub(crate) fn run_batch_extension_hooks_with_cache(
+    module: &Module,
+    opts: &EmitOptions,
+    ext_scan: Option<&(dyn std::any::Any + Send + Sync)>,
+    batch: &BTreeMap<FuncId, PreparedFunc>,
+    shared_cache: Option<&folds::SharedMultiRefCache>,
+    memo: &mut ExtFuncMemo,
+    plans: &mut BTreeMap<FuncId, Box<dyn std::any::Any + Send + Sync>>,
+) {
+    if batch.is_empty() || !opts.has_sugar_extension() {
+        return;
+    }
+    let Some(ext) = opts.extension.as_deref() else {
+        return;
+    };
+    let n_funcs = module.functions.len();
+    let lookup = |fid: FuncId| -> Option<&PreparedFunc> {
+        batch
+            .get(&fid)
+            .or_else(|| shared_cache.and_then(|sc| sc.get_prepared(fid)))
+    };
+    if batch.len() == 1 {
+        if let Some((&fid, pre)) = batch.iter().next() {
+            let tag = ext.analyze_func(module, ext_scan, fid, pre);
+            if tag != 0 {
+                memo.set(fid, tag, n_funcs);
+            }
+            if let Some(plan) = ext.plan_func(module, ext_scan, fid, pre, &lookup) {
+                plans.insert(fid, plan);
+            }
+        }
+        return;
+    }
+    struct BatchExtHookOut {
+        fid: FuncId,
+        tag: u8,
+        plan: Option<Box<dyn std::any::Any + Send + Sync>>,
+    }
+
+    let items: Vec<(FuncId, &PreparedFunc)> = batch.iter().map(|(&fid, pre)| (fid, pre)).collect();
+    let results: Vec<BatchExtHookOut> = items
+        .par_iter()
+        .map(|&(fid, pre)| BatchExtHookOut {
+            fid,
+            tag: ext.analyze_func(module, ext_scan, fid, pre),
+            plan: ext.plan_func(module, ext_scan, fid, pre, &lookup),
+        })
+        .collect();
+    for BatchExtHookOut { fid, tag, plan } in results {
+        if tag != 0 {
+            memo.set(fid, tag, n_funcs);
+        }
+        if let Some(plan) = plan {
+            plans.insert(fid, plan);
+        }
+    }
+}
+
+struct InitComponent {
+    funcs: Vec<FuncId>,
+    init_funcs: Vec<FuncId>,
+    inst_weight: usize,
+}
+
+struct InitComponentTable {
+    comps: Vec<InitComponent>,
+    comp_of_func: Vec<u32>,
+    visited_in_init_tree: Vec<bool>,
+    oob_comp_of_func: BTreeMap<FuncId, u32>,
+}
+
+impl InitComponentTable {
+    fn uf_find(parent: &mut [u32], mut x: u32) -> u32 {
+        let mut root = x;
+        while parent[root as usize] != root {
+            root = parent[root as usize];
+        }
+        while parent[x as usize] != root {
+            let next = parent[x as usize];
+            parent[x as usize] = root;
+            x = next;
+        }
+        root
+    }
+
+    fn uf_union(parent: &mut [u32], a: u32, b: u32) {
+        let ra = Self::uf_find(parent, a);
+        let rb = Self::uf_find(parent, b);
+        if ra != rb {
+            let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+            parent[hi as usize] = lo;
+        }
+    }
+
+    fn build(
+        module: &Module,
+        method_refs: &ConstMethodRefCache,
+        inst_weights: &[u32],
+        init_funcs: &[FuncId],
+    ) -> Self {
+        let n = module.functions.len();
+        let k = init_funcs.len();
+        let mut uf_parent: Vec<u32> = (0..k as u32).collect();
+        let mut first_owner: Vec<u32> = vec![u32::MAX; n];
+        let mut oob_first_owner: BTreeMap<FuncId, u32> = BTreeMap::new();
+        let mut stack: Vec<FuncId> = Vec::new();
+
+        let visit_target = |target: FuncId,
+                            cur_init_idx: u32,
+                            first_owner: &mut [u32],
+                            oob_first_owner: &mut BTreeMap<FuncId, u32>,
+                            uf_parent: &mut [u32],
+                            stack: &mut Vec<FuncId>| {
+            let ti = target.index();
+            if ti < first_owner.len() {
+                let prev = first_owner[ti];
+                if prev == u32::MAX {
+                    first_owner[ti] = cur_init_idx;
+                    stack.push(target);
+                } else if prev != cur_init_idx {
+                    Self::uf_union(uf_parent, cur_init_idx, prev);
+                }
+            } else {
+                match oob_first_owner.get(&target).copied() {
+                    None => {
+                        oob_first_owner.insert(target, cur_init_idx);
+                        stack.push(target);
+                    }
+                    Some(prev) if prev != cur_init_idx => {
+                        Self::uf_union(uf_parent, cur_init_idx, prev);
+                    }
+                    Some(_) => {}
+                }
+            }
+        };
+
+        for (idx, &init_f) in init_funcs.iter().enumerate() {
+            let cur_idx = idx as u32;
+            visit_target(
+                init_f,
+                cur_idx,
+                &mut first_owner,
+                &mut oob_first_owner,
+                &mut uf_parent,
+                &mut stack,
+            );
+            while let Some(fid) = stack.pop() {
+                let Some(fd) = module.func(fid) else {
+                    continue;
+                };
+                for &bid in &fd.blocks {
+                    let Some(block) = module.block(bid) else {
+                        continue;
+                    };
+                    for &iid in &block.insts {
+                        let Some(inst) = module.inst(iid) else {
+                            continue;
+                        };
+                        match &inst.op {
+                            Op::DefineFunc { body, .. } => {
+                                visit_target(
+                                    *body,
+                                    cur_idx,
+                                    &mut first_owner,
+                                    &mut oob_first_owner,
+                                    &mut uf_parent,
+                                    &mut stack,
+                                );
+                            }
+                            Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                                visit_target(
+                                    cls.ctor,
+                                    cur_idx,
+                                    &mut first_owner,
+                                    &mut oob_first_owner,
+                                    &mut uf_parent,
+                                    &mut stack,
+                                );
+                                for &m in method_refs.get(cls.members) {
+                                    visit_target(
+                                        m,
+                                        cur_idx,
+                                        &mut first_owner,
+                                        &mut oob_first_owner,
+                                        &mut uf_parent,
+                                        &mut stack,
+                                    );
+                                }
+                            }
+                            Op::AllocObject { shape } => {
+                                for &m in method_refs.get(*shape) {
+                                    visit_target(
+                                        m,
+                                        cur_idx,
+                                        &mut first_owner,
+                                        &mut oob_first_owner,
+                                        &mut uf_parent,
+                                        &mut stack,
+                                    );
+                                }
+                            }
+                            Op::CreatePrivateNames { names, .. } => {
+                                crate::names::for_each_private_method_in_const(
+                                    module,
+                                    *names,
+                                    |m| {
+                                        visit_target(
+                                            m,
+                                            cur_idx,
+                                            &mut first_owner,
+                                            &mut oob_first_owner,
+                                            &mut uf_parent,
+                                            &mut stack,
+                                        );
+                                    },
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut rep_to_comp: Vec<u32> = vec![u32::MAX; k];
+        let mut comps: Vec<InitComponent> = Vec::new();
+        for (idx, &init_f) in init_funcs.iter().enumerate() {
+            let rep = Self::uf_find(&mut uf_parent, idx as u32) as usize;
+            let cid = if rep_to_comp[rep] == u32::MAX {
+                let c = comps.len() as u32;
+                rep_to_comp[rep] = c;
+                comps.push(InitComponent {
+                    funcs: Vec::new(),
+                    init_funcs: Vec::new(),
+                    inst_weight: 0,
+                });
+                c
+            } else {
+                rep_to_comp[rep]
+            };
+            comps[cid as usize].init_funcs.push(init_f);
+        }
+
+        let mut comp_of_func = vec![u32::MAX; n];
+        let mut visited_in_init_tree = vec![false; n];
+        for fi in 0..n {
+            let owner = first_owner[fi];
+            if owner != u32::MAX {
+                let rep = Self::uf_find(&mut uf_parent, owner) as usize;
+                let cid = rep_to_comp[rep];
+                comp_of_func[fi] = cid;
+                visited_in_init_tree[fi] = true;
+                let fid = FuncId::new(fi as u32);
+                let comp = &mut comps[cid as usize];
+                comp.funcs.push(fid);
+                comp.inst_weight = comp
+                    .inst_weight
+                    .saturating_add(cached_inst_weight(inst_weights, fid));
+            }
+        }
+        let mut oob_comp_of_func = BTreeMap::new();
+        for (fid, owner) in oob_first_owner {
+            let rep = Self::uf_find(&mut uf_parent, owner) as usize;
+            let cid = rep_to_comp[rep];
+            oob_comp_of_func.insert(fid, cid);
+            let comp = &mut comps[cid as usize];
+            comp.funcs.push(fid);
+            comp.inst_weight = comp
+                .inst_weight
+                .saturating_add(cached_inst_weight(inst_weights, fid));
+        }
+
+        Self {
+            comps,
+            comp_of_func,
+            visited_in_init_tree,
+            oob_comp_of_func,
+        }
+    }
+
+    #[inline]
+    fn comp_of(&self, fid: FuncId) -> Option<usize> {
+        let fi = fid.index();
+        if fi < self.comp_of_func.len() {
+            let raw = self.comp_of_func[fi];
+            (raw != u32::MAX).then_some(raw as usize)
+        } else {
+            self.oob_comp_of_func.get(&fid).map(|&c| c as usize)
+        }
+    }
+}
+
+fn func_has_any_inline_child(
+    module: &Module,
+    method_refs: &ConstMethodRefCache,
+    fid: FuncId,
+) -> bool {
+    let Some(fd) = module.func(fid) else {
+        return false;
+    };
+    for &bid in &fd.blocks {
+        let Some(block) = module.block(bid) else {
+            continue;
+        };
+        for &iid in &block.insts {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            match &inst.op {
+                Op::DefineFunc { .. } | Op::DefineClass(_) | Op::DefineSendableClass(_) => {
+                    return true;
+                }
+                Op::AllocObject { shape }
+                | Op::AllocArray { shape: Some(shape) }
+                | Op::LoadConst(shape)
+                | Op::CreatePrivateNames { names: shape, .. }
+                    if !method_refs.get(*shape).is_empty() =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Collect `ValueId`s of `Op::DefineFunc` results inside `init_fd` that can
+/// possibly reach the `callee` position of an `Op::Call` inside `init_fd`
+/// (directly across `Mov`/`AllocClosure` chains or via a local module slot,
+/// lexical slot, or global symbol read by an `Op::Call` callee in `init_fd`).
+fn collect_init_called_closure_defs(
+    module: &Module,
+    init_fd: &erek_ir::FunctionData,
+) -> HashSet<erek_ir::ValueId> {
+    let mut called_vals = HashSet::new();
+    let mut called_local_mod_slots = HashSet::new();
+    let mut called_lex_slots = HashSet::new();
+    let mut called_global_syms = HashSet::new();
+
+    for &bid in &init_fd.blocks {
+        let Some(block) = module.block(bid) else {
+            continue;
+        };
+        for &iid in &block.insts {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            if let Op::Call { callee, .. } = &inst.op {
+                let root = peel_closure_def_val(module, *callee);
+                called_vals.insert(root);
+                if let Some(ValueDef::Inst(ciid)) = module.value(root).map(|vd| vd.def)
+                    && let Some(cinst) = module.inst(ciid)
+                {
+                    match &cinst.op {
+                        Op::LoadModuleVar {
+                            index: sidx,
+                            kind:
+                                erek_ir::ModuleVarKind::Local | erek_ir::ModuleVarKind::SendableLocal,
+                        } => {
+                            called_local_mod_slots.insert(*sidx);
+                        }
+                        Op::GetLexVar { slot, .. } => {
+                            called_lex_slots.insert(*slot);
+                        }
+                        Op::TryGetGlobal { name, .. } => {
+                            called_global_syms.insert(*name);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    if !called_local_mod_slots.is_empty()
+        || !called_lex_slots.is_empty()
+        || !called_global_syms.is_empty()
+    {
+        for &bid in &init_fd.blocks {
+            let Some(block) = module.block(bid) else {
+                continue;
+            };
+            for &iid in &block.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::StoreModuleVar { index: sidx, value }
+                        if called_local_mod_slots.contains(sidx) =>
+                    {
+                        called_vals.insert(peel_closure_def_val(module, *value));
+                    }
+                    Op::PutLexVar { slot, value, .. } if called_lex_slots.contains(slot) => {
+                        called_vals.insert(peel_closure_def_val(module, *value));
+                    }
+                    Op::StoreGlobal { name, value }
+                    | Op::TryStoreGlobal { name, value }
+                    | Op::StoreGlobalRecord { name, value, .. }
+                        if called_global_syms.contains(name) =>
+                    {
+                        called_vals.insert(peel_closure_def_val(module, *value));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    called_vals
+}
+
+/// Build the Stage-1A Slim Set `(sorted_slim_fids, inst_weight)` for `comp`,
+/// or return `None` when `comp` requires immediate Full Pass-1 preparation.
+fn try_build_slim_init_set(
+    module: &Module,
+    index: &DecompileIndex,
+    inst_weights: &[u32],
+    comp: &InitComponent,
+) -> Option<(Vec<FuncId>, usize)> {
+    if comp.init_funcs.len() != 1 {
+        return None;
+    }
+    let init_fid = comp.init_funcs[0];
+    let Some(init_fd) = module.func(init_fid) else {
+        return Some((Vec::new(), 0));
+    };
+    if module.func_dialect(init_fd) == erek_ir::Dialect::StaticArkTS {
+        return None;
+    }
+
+    let is_static_method = init_fd.modifiers.contains(erek_ir::Modifiers::STATIC);
+    let new_target_vid = if init_fd.frame_abi.explicit
+        || (is_static_method && init_fd.params.len() >= init_fd.frame_abi.slots.implicit_count())
+    {
+        let slots = erek_ir::frame::FrameSlots::of(module, init_fd);
+        if slots.new_target && init_fd.params.len() >= slots.implicit_count() {
+            init_fd.params.get(usize::from(slots.func)).copied()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let called_closure_defs = collect_init_called_closure_defs(module, init_fd);
+    let mut slim_fids = vec![init_fid];
+    for &bid in &init_fd.blocks {
+        let Some(block) = module.block(bid) else {
+            continue;
+        };
+        for &iid in &block.insts {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            if let Some(nt_v) = new_target_vid {
+                let mut uses_nt = false;
+                inst.op.for_each_operand(|op_v| {
+                    if op_v == nt_v {
+                        uses_nt = true;
+                    }
+                });
+                if uses_nt {
+                    return None;
+                }
+            }
+            match &inst.op {
+                Op::LoadNewTarget
+                | Op::ThrowIfSuperNotCalled { .. }
+                | Op::Call {
+                    kind: CallKind::Super | CallKind::SuperSpread | CallKind::SuperForwardAllArgs,
+                    ..
+                } => {
+                    return None;
+                }
+                Op::PutLexVar { value, .. } => {
+                    let root_v = crate::recover::chase_mov(module, *value);
+                    if module
+                        .value(root_v)
+                        .is_some_and(|vd| matches!(vd.def, ValueDef::Param(_)))
+                    {
+                        return None;
+                    }
+                }
+                Op::DefineFunc {
+                    body: child_fid, ..
+                } => {
+                    let is_called_in_init = inst
+                        .result
+                        .is_some_and(|res_v| called_closure_defs.contains(&res_v));
+                    if !is_called_in_init {
+                        continue;
+                    }
+                    if *child_fid == init_fid
+                        || index.desugar_summary.total_inline_refs(*child_fid) > 1
+                        || func_has_any_inline_child(module, &index.const_method_refs, *child_fid)
+                        || module.func(*child_fid).is_some_and(|cfd| {
+                            module.func_dialect(cfd) == erek_ir::Dialect::StaticArkTS
+                        })
+                    {
+                        return None;
+                    }
+                    slim_fids.push(*child_fid);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    slim_fids.sort_unstable();
+    slim_fids.dedup();
+    let weight = slim_fids.iter().fold(0usize, |acc, &f| {
+        acc.saturating_add(cached_inst_weight(inst_weights, f))
+    });
+    Some((slim_fids, weight))
+}
+
+enum Pass1StageCUnit {
+    FullComp {
+        ci: usize,
+    },
+    Subtree {
+        ci: usize,
+        fids: Vec<FuncId>,
+        inst_weight: usize,
+    },
+}
+
+/// For a Slim component `ci` with Stage-1B candidates `failed_fids`, resolve
+/// each candidate's highest non-`init_fid` ancestor `sub_root` and collect its
+/// self-contained inline subtree `(sorted_fids, inst_weight)`. Returns `None`
+/// if any subtree shares inline references outside itself, escalating `ci` to
+/// Full Pass 1 instead.
+fn try_collect_isolated_pass1_subtrees(
+    module: &Module,
+    index: &DecompileIndex,
+    table: &InitComponentTable,
+    inst_weights: &[u32],
+    ci: usize,
+    slim_set: &[FuncId],
+    failed_fids: &[FuncId],
+) -> Option<Vec<(Vec<FuncId>, usize)>> {
+    let comp = &table.comps[ci];
+    if comp.init_funcs.len() != 1 {
+        return None;
+    }
+    let init_fid = comp.init_funcs[0];
+    let summary = &index.desugar_summary;
+    let max_hops = comp.funcs.len().saturating_add(1);
+    let mut sub_roots = BTreeSet::new();
+
+    for &fid in failed_fids {
+        let mut cur = fid;
+        let mut hops = 0usize;
+        loop {
+            if hops > max_hops
+                || cur == init_fid
+                || table.comp_of(cur) != Some(ci)
+                || summary.total_inline_refs(cur) != 1
+            {
+                return None;
+            }
+            let parent = index.parent_of(cur)?;
+            if parent == init_fid {
+                sub_roots.insert(cur);
+                break;
+            }
+            cur = parent;
+            hops += 1;
+        }
+    }
+
+    let method_refs = &index.const_method_refs;
+    let mut subtrees: Vec<(Vec<FuncId>, usize)> = Vec::with_capacity(sub_roots.len());
+    let mut union_subtree_fids = HashSet::new();
+
+    for sub_root in sub_roots {
+        let mut visited = BTreeSet::new();
+        visited.insert(sub_root);
+        let mut stack = vec![sub_root];
+        let mut sub_weight = 0usize;
+
+        while let Some(cur) = stack.pop() {
+            if cur == init_fid
+                || table.comp_of(cur) != Some(ci)
+                || summary.total_inline_refs(cur) != 1
+                || slim_set.binary_search(&cur).is_ok()
+                || !union_subtree_fids.insert(cur)
+            {
+                return None;
+            }
+            let Some(fd) = module.func(cur) else {
+                continue;
+            };
+            if module.func_dialect(fd) == erek_ir::Dialect::StaticArkTS {
+                return None;
+            }
+            sub_weight = sub_weight.saturating_add(cached_inst_weight(inst_weights, cur));
+            for &bid in &fd.blocks {
+                let Some(block) = module.block(bid) else {
+                    continue;
+                };
+                for &iid in &block.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::DefineFunc { body, .. } => {
+                            if visited.insert(*body) {
+                                stack.push(*body);
+                            }
+                        }
+                        Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                            if visited.insert(cls.ctor) {
+                                stack.push(cls.ctor);
+                            }
+                            for &m in method_refs.get(cls.members) {
+                                if visited.insert(m) {
+                                    stack.push(m);
+                                }
+                            }
+                        }
+                        Op::AllocObject { shape }
+                        | Op::AllocArray { shape: Some(shape) }
+                        | Op::LoadConst(shape)
+                        | Op::CreatePrivateNames { names: shape, .. } => {
+                            for &m in method_refs.get(*shape) {
+                                if visited.insert(m) {
+                                    stack.push(m);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        subtrees.push((visited.into_iter().collect(), sub_weight));
+    }
+
+    Some(subtrees)
+}
+
+fn prepare_func_batch_map(
+    module: &Module,
+    index: &DecompileIndex,
+    consumed: &BTreeSet<FuncId>,
+    opts: &EmitOptions,
+    static_names: Option<&crate::static_folds::StaticNameTable>,
+    fids: Vec<FuncId>,
+) -> BTreeMap<FuncId, PreparedFunc> {
+    if fids.is_empty() {
+        return BTreeMap::new();
+    }
+    if fids.len() == 1 {
+        let f = fids[0];
+        let mut out = BTreeMap::new();
+        out.insert(
+            f,
+            prepare_func_ex_with_static_names(
+                module,
+                Some(index),
+                f,
+                !consumed.contains(&f),
+                opts,
+                static_names,
+                Some(false),
+            ),
+        );
+        return out;
+    }
+    let items: Vec<(FuncId, PreparedFunc)> = fids
+        .into_par_iter()
+        .map(|fid| {
+            let top_level = !consumed.contains(&fid);
+            (
+                fid,
+                prepare_func_ex_with_static_names(
+                    module,
+                    Some(index),
+                    fid,
+                    top_level,
+                    opts,
+                    static_names,
+                    Some(false),
+                ),
+            )
+        })
+        .collect();
+    items.into_iter().collect()
+}
 
 pub(crate) fn try_decompile_module_with_prebuilt(
     module: &Module,
@@ -595,6 +1444,93 @@ pub(crate) fn decompile_module_with_limits(
         no_anchors.capture_anchors = false;
         decompile_module_infallible(module, &no_anchors, limits)
     })
+}
+
+/// High-water `SharedMultiRefCache` diagnostics recorded across a multi-batch
+/// module decompilation run (test scaling assertions).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SharedCacheAuditStats {
+    pub(crate) peak_resident_ast_stmts: usize,
+    pub(crate) peak_usage_dag_nodes: usize,
+    pub(crate) peak_all_resident_fifo_len: usize,
+    pub(crate) peak_prepared_funcs_len: usize,
+}
+
+/// Test-only helper exposing [`decompile_module`] with custom [`BatchLimits`]
+/// and returning [`SharedCacheAuditStats`] across all batches.
+#[cfg(test)]
+pub(crate) fn decompile_module_with_limits_and_cache_audit(
+    module: &Module,
+    opts: &EmitOptions,
+    limits: BatchLimits,
+) -> (DecompiledModule, SharedCacheAuditStats) {
+    let mut buf = Vec::new();
+    let mut raw_audit = [0usize; 4];
+    let (stats, raw_anchors, overflow) = decompile_module_to_writer_capturing_inner(
+        module,
+        opts,
+        None,
+        limits,
+        false,
+        Some(&mut raw_audit),
+        &mut buf,
+    )
+    .unwrap_or_default();
+    let text = String::from_utf8(buf)
+        .unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned());
+    let anchors =
+        crate::anchor::finalize_anchors(text.len(), opts.capture_anchors, overflow, raw_anchors)
+            .unwrap_or_default();
+    (
+        DecompiledModule {
+            text,
+            stats,
+            anchors,
+        },
+        SharedCacheAuditStats {
+            peak_resident_ast_stmts: raw_audit[0],
+            peak_usage_dag_nodes: raw_audit[1],
+            peak_all_resident_fifo_len: raw_audit[2],
+            peak_prepared_funcs_len: raw_audit[3],
+        },
+    )
+}
+
+/// Test-only helper exposing [`decompile_module`] with custom [`BatchLimits`]
+/// and returning the high-water `SharedMultiRefCache` resident AST statement weight.
+#[cfg(test)]
+pub(crate) fn decompile_module_with_limits_and_cache_peak(
+    module: &Module,
+    opts: &EmitOptions,
+    limits: BatchLimits,
+) -> (DecompiledModule, usize) {
+    let (out, audit) = decompile_module_with_limits_and_cache_audit(module, opts, limits);
+    (out, audit.peak_resident_ast_stmts)
+}
+
+/// Test-only differential oracle running unpruned Full Pass 1 across all
+/// connected init components (bypassing Stage 1A/1B Pass-1 pruning).
+#[cfg(test)]
+pub(crate) fn decompile_module_unpruned_pass1_with_limits(
+    module: &Module,
+    opts: &EmitOptions,
+    limits: BatchLimits,
+) -> DecompiledModule {
+    let mut buf = Vec::new();
+    let (stats, raw_anchors, overflow) =
+        decompile_module_to_writer_capturing_with_mode(module, opts, None, limits, true, &mut buf)
+            .unwrap_or_default();
+    let text = String::from_utf8(buf)
+        .unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned());
+    let anchors =
+        crate::anchor::finalize_anchors(text.len(), opts.capture_anchors, overflow, raw_anchors)
+            .unwrap_or_default();
+    DecompiledModule {
+        text,
+        stats,
+        anchors,
+    }
 }
 
 pub(in crate::emit) struct CountingWriter<'a, W: ?Sized> {
@@ -651,12 +1587,52 @@ pub(crate) fn decompile_module_to_writer_capturing<W: Write>(
     Vec<crate::anchor::SourceAnchor>,
     Option<usize>,
 )> {
+    decompile_module_to_writer_capturing_with_mode(module, opts, prebuilt, limits, false, raw_out)
+}
+
+fn decompile_module_to_writer_capturing_with_mode<W: Write>(
+    module: &Module,
+    opts: &EmitOptions,
+    prebuilt: Option<PrebuiltModuleTables<'_>>,
+    limits: BatchLimits,
+    force_unpruned_pass1: bool,
+    raw_out: &mut W,
+) -> std::io::Result<(
+    DecompileStats,
+    Vec<crate::anchor::SourceAnchor>,
+    Option<usize>,
+)> {
+    decompile_module_to_writer_capturing_inner(
+        module,
+        opts,
+        prebuilt,
+        limits,
+        force_unpruned_pass1,
+        None,
+        raw_out,
+    )
+}
+
+fn decompile_module_to_writer_capturing_inner<W: Write>(
+    module: &Module,
+    opts: &EmitOptions,
+    prebuilt: Option<PrebuiltModuleTables<'_>>,
+    limits: BatchLimits,
+    force_unpruned_pass1: bool,
+    cache_audit_out: Option<&mut [usize; 4]>,
+    raw_out: &mut W,
+) -> std::io::Result<(
+    DecompileStats,
+    Vec<crate::anchor::SourceAnchor>,
+    Option<usize>,
+)> {
     if module.dialect == erek_ir::Dialect::StaticArkTS {
         return static_arkts::decompile_static_module_to_writer_capturing_with_names(
             module,
             opts,
-            prebuilt.map(|(idx, _, _, _)| idx),
-            prebuilt.and_then(|(_, _, _, sn)| sn),
+            prebuilt.as_ref().map(|p| p.index),
+            prebuilt.as_ref().and_then(|p| p.static_names),
+            prebuilt.as_ref().and_then(|p| p.ext_scan),
             limits,
             raw_out,
         );
@@ -672,8 +1648,14 @@ pub(crate) fn decompile_module_to_writer_capturing<W: Write>(
     let owned_index;
     let owned_consumed;
     let owned_weights;
-    let (index, consumed, inst_weights, prebuilt_static_names) = match prebuilt {
-        Some(quad) => quad,
+    let (index, consumed, inst_weights, prebuilt_static_names, prebuilt_ext_scan) = match prebuilt {
+        Some(p) => (
+            p.index,
+            p.consumed,
+            p.inst_weights,
+            p.static_names,
+            p.ext_scan,
+        ),
         None => {
             owned_index = DecompileIndex::build(module);
             owned_consumed = consumed_functions_cached(module, &owned_index.const_method_refs);
@@ -682,6 +1664,7 @@ pub(crate) fn decompile_module_to_writer_capturing<W: Write>(
                 &owned_index,
                 &owned_consumed,
                 owned_weights.as_slice(),
+                None,
                 None,
             )
         }
@@ -703,9 +1686,15 @@ pub(crate) fn decompile_module_to_writer_capturing<W: Write>(
             }
             None => None,
         };
+    let ext_module_scan: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> =
+        match prebuilt_ext_scan {
+            Some(scan) => Some(std::sync::Arc::clone(scan)),
+            None => compute_extension_module_scan(module, opts),
+        };
 
     let mut em = Emitter::new_internal(module, Some(index), opts, module.dialect);
     em.static_names = mixed_static_names.clone();
+    em.ext_module_scan = ext_module_scan;
     out.write_all("// Decompiled by erek-decompile (erek) — Stage B + emission v1.\n".as_bytes())?;
     out.write_all(
         "// Fallback honesty: `/* fallback Op … */` marks unrecoverable ops; `/* elided … */` marks deliberately dropped compiler guards.\n"
@@ -861,11 +1850,12 @@ pub(crate) fn decompile_module_to_writer_capturing<W: Write>(
 
     let mut suppressed_lets = BTreeSet::new();
     let mut unwrapped_inits = BTreeSet::new();
-    let mut pre_prepared_inits: BTreeMap<FuncId, PreparedFunc> = BTreeMap::new();
+    let mut pass1_orphans = BTreeSet::new();
+    let mut visited_in_init_tree: Vec<bool> = Vec::new();
     let enum_enabled = opts.ts || opts.has_sugar_extension();
     let ext_unwraps_init = !opts.call_entry && opts.has_sugar_extension();
-    if ext_unwraps_init || (enum_enabled && !local_slots.is_empty()) {
-        let init_funcs: Vec<FuncId> = top_funcs
+    let init_funcs: Vec<FuncId> = if ext_unwraps_init || (enum_enabled && !local_slots.is_empty()) {
+        top_funcs
             .iter()
             .copied()
             .filter(|&f| {
@@ -873,92 +1863,386 @@ pub(crate) fn decompile_module_to_writer_capturing<W: Write>(
                     fd.role.is_module_init() || sym_str(module, fd.name) == "func_main_0"
                 })
             })
-            .collect();
-        if !init_funcs.is_empty() {
-            if ext_unwraps_init {
-                unwrapped_inits.extend(init_funcs.iter().copied());
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !init_funcs.is_empty() && ext_unwraps_init {
+        unwrapped_inits.extend(init_funcs.iter().copied());
+    }
+    let scope_table = OrphanScopeTable::build(module, index, consumed, &unwrapped_inits);
+
+    // Pass 1: Exact sound Two-Stage (`1A` Slim Set + `1B` `NameScopes` /
+    // `OrphanScopeTable` prefilter escalation) bounded streaming pre-scan.
+    // Pass 1's sole outputs are `suppressed_lets` and `pass1_orphans`.
+    if !init_funcs.is_empty() {
+        let table =
+            InitComponentTable::build(module, &index.const_method_refs, inst_weights, &init_funcs);
+        let num_comps = table.comps.len();
+        let force_all_full = force_unpruned_pass1
+            || is_hermes_abi
+            || !index.hbc_create_gen_helpers.is_empty()
+            || !index.hbc_spawn_async_helpers.is_empty();
+
+        let mut immediate_full = vec![false; num_comps];
+        let mut slim_sets: Vec<Vec<FuncId>> = vec![Vec::new(); num_comps];
+        let mut slim_weights: Vec<usize> = vec![0usize; num_comps];
+        let mut slim_comp_indices: Vec<usize> = Vec::new();
+        for (ci, comp) in table.comps.iter().enumerate() {
+            if force_all_full {
+                immediate_full[ci] = true;
+                continue;
             }
-            let mut init_tree = BTreeSet::new();
-            let mut w = 0usize;
-            let _ = try_extend_batch_funcs_cached(
+            match try_build_slim_init_set(module, index, inst_weights, comp) {
+                Some((s_fids, s_weight)) => {
+                    slim_sets[ci] = s_fids;
+                    slim_weights[ci] = s_weight;
+                    slim_comp_indices.push(ci);
+                }
+                None => {
+                    immediate_full[ci] = true;
+                }
+            }
+        }
+
+        // Stage 1A: Bounded parallel streaming over Slim Sets (`init_fid` +
+        // direct single-ref leaf `DefineFunc` children) to extract
+        // `suppressed_lets`, `comp_root_decls`, and Slim-Set orphans.
+        let mut comp_root_decls: Vec<HashSet<String>> = vec![HashSet::new(); num_comps];
+        let mut slim_orphans_by_comp: Vec<BTreeSet<String>> = vec![BTreeSet::new(); num_comps];
+        let empty_root_decls: HashSet<String> = HashSet::new();
+        let mut slim_cursor = 0usize;
+        while slim_cursor < slim_comp_indices.len() {
+            let batch_start = slim_cursor;
+            let mut batch_funcs_count = 0usize;
+            let mut batch_inst_weight = 0usize;
+            while slim_cursor < slim_comp_indices.len() {
+                let ci = slim_comp_indices[slim_cursor];
+                let c_len = slim_sets[ci].len();
+                let c_weight = slim_weights[ci];
+                if slim_cursor > batch_start
+                    && (batch_funcs_count.saturating_add(c_len) > limits.max_funcs
+                        || batch_inst_weight.saturating_add(c_weight) > limits.max_insts)
+                {
+                    break;
+                }
+                batch_funcs_count = batch_funcs_count.saturating_add(c_len);
+                batch_inst_weight = batch_inst_weight.saturating_add(c_weight);
+                slim_cursor += 1;
+                if batch_funcs_count >= limits.max_funcs || batch_inst_weight >= limits.max_insts {
+                    break;
+                }
+            }
+
+            let mut batch_fids = Vec::with_capacity(batch_funcs_count);
+            for &ci in &slim_comp_indices[batch_start..slim_cursor] {
+                batch_fids.extend_from_slice(&slim_sets[ci]);
+            }
+            let mut slim_batch = prepare_func_batch_map(
                 module,
-                &index.const_method_refs,
-                inst_weights,
-                &init_funcs,
-                &mut init_tree,
-                &mut w,
-                None,
+                index,
+                consumed,
+                opts,
+                mixed_static_names.as_deref(),
+                batch_fids,
             );
-            let tree_vec: Vec<FuncId> = init_tree.into_iter().collect();
-            let prepared_tree: Vec<(FuncId, PreparedFunc)> = if tree_vec.len() == 1 {
-                let f = tree_vec[0];
-                vec![(
-                    f,
-                    prepare_func_ex_with_static_names(
-                        module,
-                        Some(index),
-                        f,
-                        !consumed.contains(&f),
-                        opts,
-                        mixed_static_names.as_deref(),
-                        Some(false),
-                    ),
-                )]
-            } else {
-                let sn_ref = mixed_static_names.as_deref();
-                tree_vec
-                    .into_par_iter()
-                    .map(|fid| {
-                        let top_level = !consumed.contains(&fid);
-                        (
-                            fid,
-                            prepare_func_ex_with_static_names(
-                                module,
-                                Some(index),
-                                fid,
-                                top_level,
-                                opts,
-                                sn_ref,
-                                Some(false),
-                            ),
-                        )
-                    })
-                    .collect()
-            };
-            pre_prepared_inits.extend(prepared_tree);
-            folds::desugar_hbc_v1_coroutines(module, Some(index), &mut pre_prepared_inits);
-            folds::desugar_lexical_this_and_new_target(
-                module,
-                &index.const_method_refs,
-                &mut pre_prepared_inits,
-            );
-            let init_enums = crate::ts_enum::desugar_ts_enums_in_batch(
-                module,
-                &index.const_method_refs,
-                &mut pre_prepared_inits,
-            );
-            if !local_slots.is_empty() {
-                for &f in &init_funcs {
-                    if let Some(pre) = pre_prepared_inits.get(&f) {
-                        if ext_unwraps_init && let Some(ext) = opts.extension.as_deref() {
-                            suppressed_lets.extend(ext.main_suppressed_let_names(pre));
-                            suppressed_lets.extend(crate::ts_enum::collect_emitted_enum_names(
-                                &pre.body,
-                                &init_enums,
-                            ));
-                        } else {
-                            suppressed_lets.extend(
-                                crate::ts_enum::collect_root_module_stored_enum_names(
-                                    &pre.body,
-                                    &init_enums,
-                                ),
-                            );
+
+            for &ci in &slim_comp_indices[batch_start..slim_cursor] {
+                let init_fid = table.comps[ci].init_funcs[0];
+                if slim_sets[ci].len() <= 1 {
+                    if let Some(pre) = slim_batch.remove(&init_fid) {
+                        if !local_slots.is_empty()
+                            && ext_unwraps_init
+                            && let Some(ext) = opts.extension.as_deref()
+                        {
+                            suppressed_lets.extend(ext.main_suppressed_let_names(&pre));
                         }
+                        if unwrapped_inits.contains(&init_fid) {
+                            comp_root_decls[ci] = collect_root_init_decls(&pre);
+                        }
+                        let rdecls_for_init = &comp_root_decls[ci];
+                        let anc = scope_table.top_emitted_ancestor(module, index, init_fid);
+                        let eff_rdecls = if anc == init_fid {
+                            rdecls_for_init
+                        } else {
+                            &empty_root_decls
+                        };
+                        slim_orphans_by_comp[ci].extend(
+                            scope_table.orphans_in_prepared_func(module, index, &pre, eff_rdecls),
+                        );
+                    }
+                    continue;
+                }
+
+                let mut unit_map = BTreeMap::new();
+                for &fid in &slim_sets[ci] {
+                    if let Some(prep) = slim_batch.remove(&fid) {
+                        unit_map.insert(fid, prep);
+                    }
+                }
+                folds::desugar_hbc_v1_coroutines(module, Some(index), &mut unit_map);
+                folds::desugar_lexical_this_and_new_target(
+                    module,
+                    Some(index),
+                    &index.const_method_refs,
+                    &mut unit_map,
+                );
+                let slim_enums = crate::ts_enum::desugar_ts_enums_in_batch(
+                    module,
+                    Some(&index.desugar_summary),
+                    &index.const_method_refs,
+                    &mut unit_map,
+                );
+
+                if !local_slots.is_empty()
+                    && let Some(pre) = unit_map.get(&init_fid)
+                {
+                    if ext_unwraps_init && let Some(ext) = opts.extension.as_deref() {
+                        suppressed_lets.extend(ext.main_suppressed_let_names(pre));
+                        suppressed_lets.extend(crate::ts_enum::collect_emitted_enum_names(
+                            &pre.body,
+                            &slim_enums,
+                        ));
+                    } else {
+                        suppressed_lets.extend(
+                            crate::ts_enum::collect_root_module_stored_enum_names(
+                                &pre.body,
+                                &slim_enums,
+                            ),
+                        );
+                    }
+                }
+                if unwrapped_inits.contains(&init_fid)
+                    && let Some(pre) = unit_map.get(&init_fid)
+                {
+                    comp_root_decls[ci] = collect_root_init_decls(pre);
+                }
+                let rdecls_for_init = &comp_root_decls[ci];
+                for (&fid, prep) in &unit_map {
+                    let anc = scope_table.top_emitted_ancestor(module, index, fid);
+                    let eff_rdecls = if anc == init_fid {
+                        rdecls_for_init
+                    } else {
+                        &empty_root_decls
+                    };
+                    slim_orphans_by_comp[ci].extend(
+                        scope_table.orphans_in_prepared_func(module, index, prep, eff_rdecls),
+                    );
+                }
+            }
+            // `slim_batch` drops immediately here before the next Slim batch!
+        }
+
+        // Stage 1B: Exact sound `NameScopes` + `OrphanScopeTable` parallel
+        // prefilter over remaining component functions (`comp.funcs \ slim_set`),
+        // escalating ONLY isolated ancestor/descendant subtrees when self-contained
+        // (or the whole component when cross-referenced).
+        let mut escalated_full = vec![false; num_comps];
+        let mut escalated_subtrees_by_comp: Vec<Vec<(Vec<FuncId>, usize)>> =
+            vec![Vec::new(); num_comps];
+        if !slim_comp_indices.is_empty() {
+            let has_fallback_slot = index_has_fallback_module_slot(index);
+            let active_overlay = opts.active_overlay();
+            let mut rem_tasks: Vec<(u32, FuncId)> = Vec::new();
+            for &ci in &slim_comp_indices {
+                let sset = &slim_sets[ci];
+                for &fid in &table.comps[ci].funcs {
+                    if sset.binary_search(&fid).is_err() {
+                        rem_tasks.push((ci as u32, fid));
                     }
                 }
             }
-            em.ts_enums.extend(init_enums);
+            let mut failed_by_comp: Vec<Vec<FuncId>> = vec![Vec::new(); num_comps];
+            if !rem_tasks.is_empty() {
+                let failed_pairs: Vec<(usize, FuncId)> = rem_tasks
+                    .par_iter()
+                    .filter_map(|&(ci_u32, fid)| {
+                        let ci = ci_u32 as usize;
+                        let init_fid = table.comps[ci].init_funcs[0];
+                        let eff_root_decls = if !comp_root_decls[ci].is_empty()
+                            && scope_table.top_emitted_ancestor(module, index, fid) == init_fid
+                        {
+                            &comp_root_decls[ci]
+                        } else {
+                            &empty_root_decls
+                        };
+                        func_can_yield_unowned_orphan(
+                            module,
+                            fid,
+                            index,
+                            active_overlay,
+                            &scope_table,
+                            eff_root_decls,
+                            has_fallback_slot,
+                        )
+                        .then_some((ci, fid))
+                    })
+                    .collect();
+                for (ci, fid) in failed_pairs {
+                    failed_by_comp[ci].push(fid);
+                }
+            }
+            for &ci in &slim_comp_indices {
+                if failed_by_comp[ci].is_empty() {
+                    pass1_orphans.extend(std::mem::take(&mut slim_orphans_by_comp[ci]));
+                    continue;
+                }
+                match try_collect_isolated_pass1_subtrees(
+                    module,
+                    index,
+                    &table,
+                    inst_weights,
+                    ci,
+                    &slim_sets[ci],
+                    &failed_by_comp[ci],
+                ) {
+                    Some(subtrees) => {
+                        pass1_orphans.extend(std::mem::take(&mut slim_orphans_by_comp[ci]));
+                        escalated_subtrees_by_comp[ci] = subtrees;
+                    }
+                    None => {
+                        escalated_full[ci] = true;
+                    }
+                }
+            }
         }
+
+        // Stage 1C: Bounded parallel streaming ONLY for escalated subtrees and
+        // full-fallback components (`immediate_full[ci] || escalated_full[ci]`).
+        let mut stage1c_units: Vec<Pass1StageCUnit> = Vec::new();
+        for ci in 0..num_comps {
+            if immediate_full[ci] || escalated_full[ci] {
+                stage1c_units.push(Pass1StageCUnit::FullComp { ci });
+            } else {
+                for (sub_fids, sub_w) in std::mem::take(&mut escalated_subtrees_by_comp[ci]) {
+                    stage1c_units.push(Pass1StageCUnit::Subtree {
+                        ci,
+                        fids: sub_fids,
+                        inst_weight: sub_w,
+                    });
+                }
+            }
+        }
+
+        let mut precomputed_init_roots: HashMap<FuncId, HashSet<String>> = HashMap::new();
+        for &ci in &slim_comp_indices {
+            if !escalated_full[ci] && !comp_root_decls[ci].is_empty() {
+                let init_fid = table.comps[ci].init_funcs[0];
+                precomputed_init_roots.insert(init_fid, std::mem::take(&mut comp_root_decls[ci]));
+            }
+        }
+
+        let mut unit_cursor = 0usize;
+        while unit_cursor < stage1c_units.len() {
+            let batch_start = unit_cursor;
+            let mut batch_funcs_count = 0usize;
+            let mut batch_inst_weight = 0usize;
+            while unit_cursor < stage1c_units.len() {
+                let (u_len, u_weight) = match &stage1c_units[unit_cursor] {
+                    Pass1StageCUnit::FullComp { ci } => {
+                        let c = &table.comps[*ci];
+                        (c.funcs.len(), c.inst_weight)
+                    }
+                    Pass1StageCUnit::Subtree {
+                        fids, inst_weight, ..
+                    } => (fids.len(), *inst_weight),
+                };
+                if unit_cursor > batch_start
+                    && (batch_funcs_count.saturating_add(u_len) > limits.max_funcs
+                        || batch_inst_weight.saturating_add(u_weight) > limits.max_insts)
+                {
+                    break;
+                }
+                batch_funcs_count = batch_funcs_count.saturating_add(u_len);
+                batch_inst_weight = batch_inst_weight.saturating_add(u_weight);
+                unit_cursor += 1;
+                if batch_funcs_count >= limits.max_funcs || batch_inst_weight >= limits.max_insts {
+                    break;
+                }
+            }
+
+            let mut batch_fids = Vec::with_capacity(batch_funcs_count);
+            for unit in &stage1c_units[batch_start..unit_cursor] {
+                match unit {
+                    Pass1StageCUnit::FullComp { ci } => {
+                        batch_fids.extend_from_slice(&table.comps[*ci].funcs);
+                    }
+                    Pass1StageCUnit::Subtree { fids, .. } => {
+                        batch_fids.extend_from_slice(fids);
+                    }
+                }
+            }
+            let mut pass1_batch = prepare_func_batch_map(
+                module,
+                index,
+                consumed,
+                opts,
+                mixed_static_names.as_deref(),
+                batch_fids,
+            );
+
+            for unit in &stage1c_units[batch_start..unit_cursor] {
+                let (ci, unit_fids): (usize, &[FuncId]) = match unit {
+                    Pass1StageCUnit::FullComp { ci } => (*ci, &table.comps[*ci].funcs),
+                    Pass1StageCUnit::Subtree { ci, fids, .. } => (*ci, fids),
+                };
+                let mut unit_map = BTreeMap::new();
+                for &fid in unit_fids {
+                    if let Some(prep) = pass1_batch.remove(&fid) {
+                        unit_map.insert(fid, prep);
+                    }
+                }
+                folds::desugar_hbc_v1_coroutines(module, Some(index), &mut unit_map);
+                folds::desugar_lexical_this_and_new_target(
+                    module,
+                    Some(index),
+                    &index.const_method_refs,
+                    &mut unit_map,
+                );
+                let init_enums = crate::ts_enum::desugar_ts_enums_in_batch(
+                    module,
+                    Some(&index.desugar_summary),
+                    &index.const_method_refs,
+                    &mut unit_map,
+                );
+
+                if matches!(unit, Pass1StageCUnit::FullComp { .. })
+                    && immediate_full[ci]
+                    && !local_slots.is_empty()
+                {
+                    for &f in &table.comps[ci].init_funcs {
+                        if let Some(pre) = unit_map.get(&f) {
+                            if ext_unwraps_init && let Some(ext) = opts.extension.as_deref() {
+                                suppressed_lets.extend(ext.main_suppressed_let_names(pre));
+                                suppressed_lets.extend(crate::ts_enum::collect_emitted_enum_names(
+                                    &pre.body,
+                                    &init_enums,
+                                ));
+                            } else {
+                                suppressed_lets.extend(
+                                    crate::ts_enum::collect_root_module_stored_enum_names(
+                                        &pre.body,
+                                        &init_enums,
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+
+                collect_orphans_in_prepared_batch_with_roots(
+                    module,
+                    index,
+                    &scope_table,
+                    &unwrapped_inits,
+                    &precomputed_init_roots,
+                    &unit_map,
+                    &mut pass1_orphans,
+                );
+            }
+            // `pass1_batch` drops immediately here before the next Stage-1C batch!
+        }
+        visited_in_init_tree = table.visited_in_init_tree;
     }
     for sname in &suppressed_lets {
         em.fn_names.reserve(sname);
@@ -986,14 +2270,17 @@ pub(crate) fn decompile_module_to_writer_capturing<W: Write>(
         }
     }
 
-    // Orphan lexical-slot predeclarations (G1; see `orphans.rs`).
-    let orphan_names = collect_module_orphans_with_inits(
+    // Orphan lexical-slot predeclarations (G1; see `orphans.rs`), scanning only
+    // functions not already covered by `init_tree` in Pass 1.
+    let mut orphan_names = pass1_orphans;
+    collect_remaining_module_orphans(
         module,
         index,
-        consumed,
-        &unwrapped_inits,
-        &pre_prepared_inits,
+        &scope_table,
+        &visited_in_init_tree,
+        &mut orphan_names,
     );
+    drop(visited_in_init_tree);
     for name in orphan_names {
         em.fn_names.reserve(&name);
         if !declared_module_locals.contains(&name)
@@ -1005,70 +2292,72 @@ pub(crate) fn decompile_module_to_writer_capturing<W: Write>(
         }
     }
 
-    // Emit top-level functions in bounded parallel batches.
+    // Pass 2: Emit top-level functions in bounded parallel batches with zero
+    // cross-batch AST retention (`ModuleDesugarSummary` makes every batch 100%
+    // invariant across `BatchLimits`).
+    let can_cache_multi_ref = top_funcs.len() > 1
+        && index.desugar_summary.has_any_multi_ref_inline_subtree()
+        && index.hbc_create_gen_helpers.is_empty();
+    let evict_at_top_ord: Vec<Vec<FuncId>> = if can_cache_multi_ref {
+        compute_multi_ref_eviction_schedule(module, index, consumed, &top_funcs)
+    } else {
+        Vec::new()
+    };
+
     let mut entry_call: Option<String> = None;
     let mut fn_buf = String::new();
     let mut cursor = 0usize;
     while cursor < top_funcs.len() {
-        let (take, batch_fids) = next_bounded_top_batch_cached(
+        let prev_cursor = cursor;
+        let (take, batch_fids) = next_bounded_top_batch_with_cache(
             module,
             &index.const_method_refs,
             inst_weights,
             &top_funcs[cursor..],
             limits,
+            can_cache_multi_ref.then_some(&em.shared_inline_cache),
         );
         let chunk = &top_funcs[cursor..cursor + take];
         cursor += take;
-        let mut reused_batch: BTreeMap<FuncId, PreparedFunc> = BTreeMap::new();
-        let mut to_prepare: Vec<FuncId> = Vec::with_capacity(batch_fids.len());
-        for fid in batch_fids {
-            let top_level = !consumed.contains(&fid);
-            if let Some(pre) = pre_prepared_inits.remove(&fid) {
-                if pre.top_level == top_level {
-                    reused_batch.insert(fid, pre);
-                    continue;
-                }
-                pre_prepared_inits.insert(fid, pre);
-            }
-            to_prepare.push(fid);
-        }
-        if !to_prepare.is_empty() {
-            let sn_ref = mixed_static_names.as_deref();
-            let prepared_batch: Vec<(FuncId, PreparedFunc)> = to_prepare
-                .into_par_iter()
-                .map(|fid| {
-                    let top_level = !consumed.contains(&fid);
-                    (
-                        fid,
-                        prepare_func_ex_with_static_names(
-                            module,
-                            Some(index),
-                            fid,
-                            top_level,
-                            opts,
-                            sn_ref,
-                            Some(false),
-                        ),
-                    )
-                })
-                .collect();
-            reused_batch.extend(prepared_batch);
-        }
-        folds::desugar_hbc_v1_coroutines(module, Some(index), &mut reused_batch);
-        folds::desugar_lexical_this_and_new_target(
+
+        let mut pass2_batch = prepare_func_batch_map(
             module,
+            index,
+            consumed,
+            opts,
+            mixed_static_names.as_deref(),
+            batch_fids,
+        );
+        folds::desugar_hbc_v1_coroutines(module, Some(index), &mut pass2_batch);
+        let use_cache_this_batch =
+            can_cache_multi_ref && (!em.shared_inline_cache.is_empty() || cursor < top_funcs.len());
+        folds::desugar_lexical_this_and_new_target_with_cache(
+            module,
+            Some(index),
             &index.const_method_refs,
-            &mut reused_batch,
+            &mut pass2_batch,
+            use_cache_this_batch.then_some(&mut em.shared_inline_cache),
         );
         if opts.ts || opts.has_sugar_extension() {
             em.ts_enums
                 .extend(crate::ts_enum::desugar_ts_enums_in_batch(
                     module,
+                    Some(&index.desugar_summary),
                     &index.const_method_refs,
-                    &mut reused_batch,
+                    &mut pass2_batch,
                 ));
         }
-        em.prepared = reused_batch;
+
+        em.prepared = pass2_batch;
+        run_batch_extension_hooks_with_cache(
+            module,
+            opts,
+            em.ext_module_scan.as_deref(),
+            &em.prepared,
+            can_cache_multi_ref.then_some(&em.shared_inline_cache),
+            &mut em.ext_func_memo,
+            &mut em.ext_plans,
+        );
 
         for &f in chunk {
             fn_buf.clear();
@@ -1101,9 +2390,55 @@ pub(crate) fn decompile_module_to_writer_capturing<W: Write>(
                 fn_buf = String::new();
             }
         }
-        // Drop any remaining ASTs in this batch (e.g. skipped synthetic extension methods)
-        // before starting the next batch.
-        em.prepared.clear();
+        if use_cache_this_batch {
+            let mut dead_in_batch: HashSet<FuncId> = HashSet::new();
+            for ord in prev_cursor..cursor {
+                if let Some(evict_list) = evict_at_top_ord.get(ord) {
+                    for &dead_fid in evict_list {
+                        dead_in_batch.insert(dead_fid);
+                        em.shared_inline_cache.evict(dead_fid, index);
+                    }
+                }
+            }
+            let finished_batch = std::mem::take(&mut em.prepared);
+            if cursor >= top_funcs.len() {
+                drop(finished_batch);
+                em.shared_inline_cache.clear();
+                em.ts_enums.clear();
+                em.ext_plans.clear();
+            } else {
+                let mut candidates: BTreeMap<FuncId, PreparedFunc> = BTreeMap::new();
+                for (fid, pre) in finished_batch {
+                    if !pre.top_level
+                        && !dead_in_batch.contains(&fid)
+                        && !em.shared_inline_cache.has_prepared_ast(fid)
+                        && index.desugar_summary.is_in_multi_ref_inline_subtree(fid)
+                    {
+                        candidates.insert(fid, pre);
+                    }
+                }
+                if !candidates.is_empty() {
+                    em.shared_inline_cache.store_prepared_batch(
+                        module,
+                        index,
+                        candidates,
+                        limits.max_insts,
+                    );
+                }
+                em.ts_enums.retain(|efid, _| {
+                    em.shared_inline_cache.has_prepared_ast(*efid)
+                        && index
+                            .parent_of(*efid)
+                            .is_some_and(|p| em.shared_inline_cache.has_prepared_ast(p))
+                });
+                em.ext_plans
+                    .retain(|pfid, _| em.shared_inline_cache.has_prepared_ast(*pfid));
+            }
+        } else {
+            em.prepared.clear();
+            em.ts_enums.clear();
+            em.ext_plans.clear();
+        }
         em.sugar_components.clear();
     }
 
@@ -1158,6 +2493,21 @@ pub(crate) fn decompile_module_to_writer_capturing<W: Write>(
     out.flush()?;
     if opts.capture_anchors && u32::try_from(out.bytes_written).is_err() {
         em.anchor_overflow = Some(out.bytes_written);
+    }
+    if let Some(slot) = cache_audit_out {
+        #[cfg(test)]
+        {
+            *slot = [
+                em.shared_inline_cache.peak_resident_ast_stmts(),
+                em.shared_inline_cache.peak_usage_dag_nodes(),
+                em.shared_inline_cache.peak_all_resident_fifo_len(),
+                em.shared_inline_cache.peak_prepared_funcs_len(),
+            ];
+        }
+        #[cfg(not(test))]
+        {
+            let _ = slot;
+        }
     }
     Ok((em.stats, em.anchors, em.anchor_overflow))
 }
@@ -1357,17 +2707,54 @@ pub fn consumed_functions(module: &Module) -> std::collections::BTreeSet<FuncId>
     consumed_functions_cached(module, &method_refs)
 }
 
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ConsumedGraphStats {
+    pub(crate) consumed: BTreeSet<FuncId>,
+    pub(crate) total_vertices: usize,
+    pub(crate) total_edges: usize,
+}
+
 pub(crate) fn consumed_functions_cached(
     module: &Module,
     method_refs: &ConstMethodRefCache,
 ) -> std::collections::BTreeSet<FuncId> {
+    consumed_functions_bipartite_inner(module, method_refs).0
+}
+
+#[cfg(test)]
+pub(crate) fn consumed_functions_with_graph_stats(
+    module: &Module,
+    method_refs: &ConstMethodRefCache,
+) -> ConsumedGraphStats {
+    let (consumed, total_vertices, total_edges) =
+        consumed_functions_bipartite_inner(module, method_refs);
+    ConsumedGraphStats {
+        consumed,
+        total_vertices,
+        total_edges,
+    }
+}
+
+fn consumed_functions_bipartite_inner(
+    module: &Module,
+    method_refs: &ConstMethodRefCache,
+) -> (BTreeSet<FuncId>, usize, usize) {
     let n = module.functions.len();
-    let mut edges: Vec<BTreeSet<FuncId>> = vec![BTreeSet::new(); n];
-    let mut record_target = |own: FuncId, target: FuncId| {
-        if target != own && target.index() < n {
-            edges[own.index()].insert(target);
-        }
-    };
+    if n == 0 {
+        return (BTreeSet::new(), 0, 0);
+    }
+
+    let n_consts = module.consts.len();
+    let mut const_slot: Vec<u32> = vec![u32::MAX; n_consts];
+    let mut oob_const_slot: BTreeMap<erek_ir::ConstId, usize> = BTreeMap::new();
+    let mut active_consts: Vec<(erek_ir::ConstId, Vec<FuncId>)> = Vec::new();
+
+    let mut priv_slot: Vec<u32> = Vec::new();
+    let mut oob_priv_slot: BTreeMap<erek_ir::ConstId, usize> = BTreeMap::new();
+    let mut active_priv_consts: Vec<(Vec<FuncId>, Vec<FuncId>)> = Vec::new();
+
+    let mut direct_edges: Vec<(u32, u32)> = Vec::new();
 
     for (fi, fd) in module.functions.iter().enumerate() {
         let own = FuncId::new(fi as u32);
@@ -1381,23 +2768,112 @@ pub(crate) fn consumed_functions_cached(
                 };
                 match &inst.op {
                     Op::DefineFunc { body, .. } => {
-                        record_target(own, *body);
+                        if *body != own && body.index() < n {
+                            direct_edges.push((own.raw(), body.raw()));
+                        }
                     }
                     Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
-                        record_target(own, cls.ctor);
-                        for &target in method_refs.get(cls.members) {
-                            record_target(own, target);
+                        if cls.ctor != own && cls.ctor.index() < n {
+                            direct_edges.push((own.raw(), cls.ctor.raw()));
+                        }
+                        let cid = cls.members;
+                        if !method_refs.get(cid).is_empty() {
+                            let aidx = if let Some(slot) = const_slot.get_mut(cid.index()) {
+                                if *slot == u32::MAX {
+                                    let next = active_consts.len();
+                                    *slot = next as u32;
+                                    active_consts.push((cid, Vec::new()));
+                                    next
+                                } else {
+                                    *slot as usize
+                                }
+                            } else {
+                                *oob_const_slot.entry(cid).or_insert_with(|| {
+                                    let next = active_consts.len();
+                                    active_consts.push((cid, Vec::new()));
+                                    next
+                                })
+                            };
+                            let owners = &mut active_consts[aidx].1;
+                            if owners.last() != Some(&own) {
+                                owners.push(own);
+                            }
                         }
                     }
                     Op::AllocObject { shape } => {
-                        for &target in method_refs.get(*shape) {
-                            record_target(own, target);
+                        let cid = *shape;
+                        if !method_refs.get(cid).is_empty() {
+                            let aidx = if let Some(slot) = const_slot.get_mut(cid.index()) {
+                                if *slot == u32::MAX {
+                                    let next = active_consts.len();
+                                    *slot = next as u32;
+                                    active_consts.push((cid, Vec::new()));
+                                    next
+                                } else {
+                                    *slot as usize
+                                }
+                            } else {
+                                *oob_const_slot.entry(cid).or_insert_with(|| {
+                                    let next = active_consts.len();
+                                    active_consts.push((cid, Vec::new()));
+                                    next
+                                })
+                            };
+                            let owners = &mut active_consts[aidx].1;
+                            if owners.last() != Some(&own) {
+                                owners.push(own);
+                            }
                         }
                     }
                     Op::CreatePrivateNames { names, .. } => {
-                        crate::names::for_each_private_method_in_const(module, *names, |target| {
-                            record_target(own, target);
-                        });
+                        let cid = *names;
+                        if priv_slot.is_empty() && n_consts > 0 {
+                            priv_slot.resize(n_consts, u32::MAX);
+                        }
+                        let aidx = if let Some(slot) = priv_slot.get_mut(cid.index()) {
+                            if *slot == u32::MAX {
+                                let mut targets = Vec::new();
+                                crate::names::for_each_private_method_in_const(
+                                    module,
+                                    cid,
+                                    |target| {
+                                        if target.index() < n {
+                                            targets.push(target);
+                                        }
+                                    },
+                                );
+                                targets.sort_unstable();
+                                targets.dedup();
+                                let next = active_priv_consts.len();
+                                *slot = next as u32;
+                                active_priv_consts.push((targets, Vec::new()));
+                                next
+                            } else {
+                                *slot as usize
+                            }
+                        } else {
+                            *oob_priv_slot.entry(cid).or_insert_with(|| {
+                                let mut targets = Vec::new();
+                                crate::names::for_each_private_method_in_const(
+                                    module,
+                                    cid,
+                                    |target| {
+                                        if target.index() < n {
+                                            targets.push(target);
+                                        }
+                                    },
+                                );
+                                targets.sort_unstable();
+                                targets.dedup();
+                                let next = active_priv_consts.len();
+                                active_priv_consts.push((targets, Vec::new()));
+                                next
+                            })
+                        };
+                        let (targets, owners) = &mut active_priv_consts[aidx];
+                        if !targets.is_empty() && owners.last() != Some(&own) {
+                            owners.push(own);
+                        }
                     }
                     _ => {}
                 }
@@ -1405,55 +2881,258 @@ pub(crate) fn consumed_functions_cached(
         }
     }
 
-    let mut in_degree = vec![0usize; n];
-    for children in &edges {
-        for &c in children {
-            in_degree[c.index()] += 1;
+    let mut n_hubs = 0usize;
+    for (cid, owners) in &active_consts {
+        if owners.len() >= 2 && method_refs.get(*cid).iter().any(|t| t.index() < n) {
+            n_hubs += 1;
+        }
+    }
+    for (targets, owners) in &active_priv_consts {
+        if owners.len() >= 2 && !targets.is_empty() {
+            n_hubs += 1;
         }
     }
 
-    let mut consumed: BTreeSet<FuncId> = BTreeSet::new();
-    let mut visited = vec![false; n];
-    let mut stack: Vec<FuncId> = Vec::new();
-
-    for (fi, &deg) in in_degree.iter().enumerate() {
-        if deg == 0 {
-            visited[fi] = true;
-            stack.push(FuncId::new(fi as u32));
-        }
+    let total_v = n + n_hubs;
+    let mut deg = vec![0usize; total_v];
+    for &(u, _) in &direct_edges {
+        deg[u as usize] += 1;
     }
-
-    let drain_stack =
-        |stack: &mut Vec<FuncId>, visited: &mut [bool], consumed: &mut BTreeSet<FuncId>| {
-            while let Some(cur) = stack.pop() {
-                let Some(children) = edges.get(cur.index()) else {
-                    continue;
-                };
-                for &child in children {
-                    let ci = child.index();
-                    if ci < n && !visited[ci] {
-                        visited[ci] = true;
-                        consumed.insert(child);
-                        stack.push(child);
-                    }
+    let mut hub_cursor = n;
+    for (cid, owners) in &active_consts {
+        let targets = method_refs.get(*cid);
+        if owners.len() == 1 {
+            let only_own = owners[0];
+            let oi = only_own.index();
+            for &t in targets {
+                if t != only_own && t.index() < n {
+                    deg[oi] += 1;
                 }
             }
-        };
-
-    drain_stack(&mut stack, &mut visited, &mut consumed);
-
-    // Any remaining unvisited functions belong to pure inline cycles with no
-    // external non-cycle parent: keep the smallest `FuncId` of each component
-    // top-level (`!consumed`) and mark the rest `consumed`.
-    for fi in 0..n {
-        if !visited[fi] {
-            visited[fi] = true;
-            stack.push(FuncId::new(fi as u32));
-            drain_stack(&mut stack, &mut visited, &mut consumed);
+        } else if owners.len() >= 2 {
+            let valid_targets = targets.iter().filter(|t| t.index() < n).count();
+            if valid_targets > 0 {
+                let v_hub = hub_cursor;
+                hub_cursor += 1;
+                for &own in owners {
+                    deg[own.index()] += 1;
+                }
+                deg[v_hub] += valid_targets;
+            }
+        }
+    }
+    for (targets, owners) in &active_priv_consts {
+        if targets.is_empty() {
+            continue;
+        }
+        if owners.len() == 1 {
+            let only_own = owners[0];
+            let oi = only_own.index();
+            for &t in targets {
+                if t != only_own {
+                    deg[oi] += 1;
+                }
+            }
+        } else if owners.len() >= 2 {
+            let v_hub = hub_cursor;
+            hub_cursor += 1;
+            for &own in owners {
+                deg[own.index()] += 1;
+            }
+            deg[v_hub] += targets.len();
         }
     }
 
-    consumed
+    let mut offsets = Vec::with_capacity(total_v + 1);
+    let mut running = 0usize;
+    for &d in &deg {
+        offsets.push(running);
+        running += d;
+    }
+    offsets.push(running);
+
+    let mut flat_targets = vec![0u32; running];
+    let mut write_pos = offsets[..total_v].to_vec();
+
+    for &(u, v) in &direct_edges {
+        let pos = &mut write_pos[u as usize];
+        flat_targets[*pos] = v;
+        *pos += 1;
+    }
+    hub_cursor = n;
+    for (cid, owners) in &active_consts {
+        let targets = method_refs.get(*cid);
+        if owners.len() == 1 {
+            let only_own = owners[0];
+            let oi = only_own.index();
+            for &t in targets {
+                if t != only_own && t.index() < n {
+                    let pos = &mut write_pos[oi];
+                    flat_targets[*pos] = t.raw();
+                    *pos += 1;
+                }
+            }
+        } else if owners.len() >= 2 && targets.iter().any(|t| t.index() < n) {
+            let v_hub = hub_cursor;
+            hub_cursor += 1;
+            let v_hub_raw = v_hub as u32;
+            for &own in owners {
+                let pos = &mut write_pos[own.index()];
+                flat_targets[*pos] = v_hub_raw;
+                *pos += 1;
+            }
+            let hpos_base = &mut write_pos[v_hub];
+            for &t in targets {
+                if t.index() < n {
+                    flat_targets[*hpos_base] = t.raw();
+                    *hpos_base += 1;
+                }
+            }
+        }
+    }
+    for (targets, owners) in &active_priv_consts {
+        if targets.is_empty() {
+            continue;
+        }
+        if owners.len() == 1 {
+            let only_own = owners[0];
+            let oi = only_own.index();
+            for &t in targets {
+                if t != only_own {
+                    let pos = &mut write_pos[oi];
+                    flat_targets[*pos] = t.raw();
+                    *pos += 1;
+                }
+            }
+        } else if owners.len() >= 2 {
+            let v_hub = hub_cursor;
+            hub_cursor += 1;
+            let v_hub_raw = v_hub as u32;
+            for &own in owners {
+                let pos = &mut write_pos[own.index()];
+                flat_targets[*pos] = v_hub_raw;
+                *pos += 1;
+            }
+            let hpos_base = &mut write_pos[v_hub];
+            for &t in targets {
+                flat_targets[*hpos_base] = t.raw();
+                *hpos_base += 1;
+            }
+        }
+    }
+
+    // Deduplicate outgoing CSR rows in-place in strict O(|V| + |E|) using a stamp array.
+    let mut seen_stamp = vec![u32::MAX; total_v];
+    let mut compact_write = 0usize;
+    let mut compact_offsets = Vec::with_capacity(total_v + 1);
+    for u in 0..total_v {
+        compact_offsets.push(compact_write);
+        let u_tag = u as u32;
+        for idx in offsets[u]..offsets[u + 1] {
+            let w = flat_targets[idx];
+            let slot = &mut seen_stamp[w as usize];
+            if *slot != u_tag {
+                *slot = u_tag;
+                flat_targets[compact_write] = w;
+                compact_write += 1;
+            }
+        }
+    }
+    compact_offsets.push(compact_write);
+    flat_targets.truncate(compact_write);
+
+    // Iterative Tarjan SCC over `0..(n + n_hubs)`: every source SCC (`0` incoming
+    // edges from outside the SCC) keeps its minimum `FuncId` (`< n`) top-level
+    // (`!consumed`) while marking all remaining SCC members and all reachable
+    // downstream functions `consumed` (`#87.5`).
+    let mut disc = vec![0u32; total_v];
+    let mut low = vec![0u32; total_v];
+    let mut on_stack = vec![false; total_v];
+    let mut scc_id = vec![u32::MAX; total_v];
+    let mut tarjan_stack: Vec<u32> = Vec::with_capacity(total_v);
+    let mut dfs_stack: Vec<(u32, usize)> = Vec::new();
+    let mut timer: u32 = 0;
+    let mut scc_min_func: Vec<u32> = Vec::new();
+
+    for start in 0..total_v {
+        if disc[start] != 0 {
+            continue;
+        }
+        timer += 1;
+        disc[start] = timer;
+        low[start] = timer;
+        on_stack[start] = true;
+        tarjan_stack.push(start as u32);
+        dfs_stack.push((start as u32, compact_offsets[start]));
+
+        while let Some((u, edge_idx)) = dfs_stack.last_mut() {
+            let u_idx = *u as usize;
+            let end_idx = compact_offsets[u_idx + 1];
+            if *edge_idx < end_idx {
+                let w = flat_targets[*edge_idx];
+                *edge_idx += 1;
+                let w_idx = w as usize;
+                if disc[w_idx] == 0 {
+                    timer += 1;
+                    disc[w_idx] = timer;
+                    low[w_idx] = timer;
+                    on_stack[w_idx] = true;
+                    tarjan_stack.push(w);
+                    dfs_stack.push((w, compact_offsets[w_idx]));
+                } else if on_stack[w_idx] && disc[w_idx] < low[u_idx] {
+                    low[u_idx] = disc[w_idx];
+                }
+            } else {
+                let finished = *u;
+                dfs_stack.pop();
+                if let Some(&(parent, _)) = dfs_stack.last() {
+                    let p_idx = parent as usize;
+                    if low[u_idx] < low[p_idx] {
+                        low[p_idx] = low[u_idx];
+                    }
+                }
+                if low[u_idx] == disc[u_idx] {
+                    let sid = scc_min_func.len() as u32;
+                    let mut min_fn = u32::MAX;
+                    while let Some(member) = tarjan_stack.pop() {
+                        let m_idx = member as usize;
+                        on_stack[m_idx] = false;
+                        scc_id[m_idx] = sid;
+                        if m_idx < n && member < min_fn {
+                            min_fn = member;
+                        }
+                        if member == finished {
+                            break;
+                        }
+                    }
+                    scc_min_func.push(min_fn);
+                }
+            }
+        }
+    }
+
+    let num_sccs = scc_min_func.len();
+    let mut scc_has_in_edge = vec![false; num_sccs];
+    for u in 0..total_v {
+        let su = scc_id[u];
+        for &w in &flat_targets[compact_offsets[u]..compact_offsets[u + 1]] {
+            let sw = scc_id[w as usize];
+            if su != sw {
+                scc_has_in_edge[sw as usize] = true;
+            }
+        }
+    }
+
+    let mut consumed = BTreeSet::new();
+    for (fi, &su) in scc_id.iter().enumerate().take(n) {
+        let sid = su as usize;
+        let fid_raw = fi as u32;
+        if scc_has_in_edge[sid] || scc_min_func[sid] != fid_raw {
+            consumed.insert(FuncId::new(fid_raw));
+        }
+    }
+
+    (consumed, total_v, compact_write)
 }
 
 /// Test-only helper delegating single-root `MethodRef` extraction to
@@ -1546,6 +3225,34 @@ pub(crate) fn try_extend_batch_funcs_split_cached(
     abort_over: Option<BatchLimits>,
     stop_at: &BTreeSet<FuncId>,
 ) -> bool {
+    try_extend_batch_funcs_split_with_cache(
+        module,
+        method_refs,
+        inst_weights,
+        roots,
+        visited,
+        batch_inst_weight,
+        abort_over,
+        stop_at,
+        None,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "split batch extender threads module, cached method refs, instruction weights, roots, visited set, budget, foreign record-entry barrier set, and cross-batch multi-ref cache"
+)]
+fn try_extend_batch_funcs_split_with_cache(
+    module: &Module,
+    method_refs: &ConstMethodRefCache,
+    inst_weights: &[u32],
+    roots: &[FuncId],
+    visited: &mut BTreeSet<FuncId>,
+    batch_inst_weight: &mut usize,
+    abort_over: Option<BatchLimits>,
+    stop_at: &BTreeSet<FuncId>,
+    shared_cache: Option<&folds::SharedMultiRefCache>,
+) -> bool {
     let orig_weight = *batch_inst_weight;
     let mut added_weight = 0usize;
     let mut added: Vec<FuncId> = Vec::new();
@@ -1591,6 +3298,9 @@ pub(crate) fn try_extend_batch_funcs_split_cached(
                         {
                             continue;
                         }
+                        if shared_cache.is_some_and(|sc| sc.has_prepared_ast(*body)) {
+                            continue;
+                        }
                         if visited.insert(*body) {
                             added.push(*body);
                             stack.push(*body);
@@ -1599,34 +3309,46 @@ pub(crate) fn try_extend_batch_funcs_split_cached(
                         }
                     }
                     Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
-                        if visited.insert(cls.ctor) {
+                        if !shared_cache.is_some_and(|sc| sc.has_prepared_ast(cls.ctor))
+                            && visited.insert(cls.ctor)
+                        {
                             added.push(cls.ctor);
                             stack.push(cls.ctor);
                             added_weight = added_weight
                                 .saturating_add(cached_inst_weight(inst_weights, cls.ctor));
                         }
-                        for &m in method_refs.get(cls.members) {
-                            if visited.insert(m) {
-                                added.push(m);
-                                stack.push(m);
-                                added_weight = added_weight
-                                    .saturating_add(cached_inst_weight(inst_weights, m));
+                        if !shared_cache.is_some_and(|sc| sc.has_prepared_const(cls.members)) {
+                            for &m in method_refs.get(cls.members) {
+                                if !shared_cache.is_some_and(|sc| sc.has_prepared_ast(m))
+                                    && visited.insert(m)
+                                {
+                                    added.push(m);
+                                    stack.push(m);
+                                    added_weight = added_weight
+                                        .saturating_add(cached_inst_weight(inst_weights, m));
+                                }
                             }
                         }
                     }
                     Op::AllocObject { shape } => {
-                        for &m in method_refs.get(*shape) {
-                            if visited.insert(m) {
-                                added.push(m);
-                                stack.push(m);
-                                added_weight = added_weight
-                                    .saturating_add(cached_inst_weight(inst_weights, m));
+                        if !shared_cache.is_some_and(|sc| sc.has_prepared_const(*shape)) {
+                            for &m in method_refs.get(*shape) {
+                                if !shared_cache.is_some_and(|sc| sc.has_prepared_ast(m))
+                                    && visited.insert(m)
+                                {
+                                    added.push(m);
+                                    stack.push(m);
+                                    added_weight = added_weight
+                                        .saturating_add(cached_inst_weight(inst_weights, m));
+                                }
                             }
                         }
                     }
                     Op::CreatePrivateNames { names, .. } => {
                         crate::names::for_each_private_method_in_const(module, *names, |m| {
-                            if visited.insert(m) {
+                            if !shared_cache.is_some_and(|sc| sc.has_prepared_ast(m))
+                                && visited.insert(m)
+                            {
                                 added.push(m);
                                 stack.push(m);
                                 added_weight = added_weight
@@ -1697,6 +3419,7 @@ pub(crate) fn collect_batch_funcs(module: &Module, roots: &[FuncId]) -> Vec<Func
 /// within `limits` (`max_insts` and `max_funcs`), always taking at least
 /// `top_funcs[0]` even if that single root + its transitive inline closures
 /// exceed `limits`, returning `(take, batch_fids)`.
+#[cfg(test)]
 pub(crate) fn next_bounded_top_batch_cached(
     module: &Module,
     method_refs: &ConstMethodRefCache,
@@ -1758,6 +3481,164 @@ pub(crate) fn next_bounded_top_batch_split_cached(
         }
     }
     (take, visited.into_iter().collect())
+}
+
+fn next_bounded_top_batch_with_cache(
+    module: &Module,
+    method_refs: &ConstMethodRefCache,
+    inst_weights: &[u32],
+    top_funcs: &[FuncId],
+    limits: BatchLimits,
+    shared_cache: Option<&folds::SharedMultiRefCache>,
+) -> (usize, Vec<FuncId>) {
+    let empty_stop = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut batch_inst_weight = 0usize;
+    let mut take = 0usize;
+    for (idx, &root) in top_funcs.iter().enumerate() {
+        let cap = (idx > 0).then_some(limits);
+        let ok = try_extend_batch_funcs_split_with_cache(
+            module,
+            method_refs,
+            inst_weights,
+            &[root],
+            &mut visited,
+            &mut batch_inst_weight,
+            cap,
+            &empty_stop,
+            shared_cache,
+        );
+        if !ok {
+            break;
+        }
+        take = idx + 1;
+        if visited.len() >= limits.max_funcs || batch_inst_weight >= limits.max_insts {
+            break;
+        }
+    }
+    (take, visited.into_iter().collect())
+}
+
+/// Compute exact last-use top-level index (`0..top_funcs.len()`) for every
+/// inline function in `is_in_multi_ref_inline_subtree` in a single reverse
+/// `O(|Module|)` bipartite `(FuncId ⊎ ConstId)` traversal.
+fn compute_multi_ref_eviction_schedule(
+    module: &Module,
+    index: &DecompileIndex,
+    consumed: &BTreeSet<FuncId>,
+    top_funcs: &[FuncId],
+) -> Vec<Vec<FuncId>> {
+    let n_funcs = module.functions.len();
+    let mut visited_dense = vec![false; n_funcs];
+    let mut visited_oob: HashSet<FuncId> = HashSet::new();
+    let mut visited_const: HashSet<erek_ir::ConstId> = HashSet::new();
+    let mut schedule: Vec<Vec<FuncId>> = vec![Vec::new(); top_funcs.len()];
+    let mut stack: Vec<FuncId> = Vec::new();
+
+    let mark_func = |fid: FuncId,
+                     dense: &mut [bool],
+                     oob: &mut HashSet<FuncId>,
+                     st: &mut Vec<FuncId>|
+     -> bool {
+        if let Some(slot) = dense.get_mut(fid.index()) {
+            if !*slot {
+                *slot = true;
+                st.push(fid);
+                return true;
+            }
+            false
+        } else if oob.insert(fid) {
+            st.push(fid);
+            true
+        } else {
+            false
+        }
+    };
+
+    for (ord, &root) in top_funcs.iter().enumerate().rev() {
+        let _ = mark_func(root, &mut visited_dense, &mut visited_oob, &mut stack);
+        while let Some(fid) = stack.pop() {
+            if fid != root
+                && consumed.contains(&fid)
+                && index.desugar_summary.is_in_multi_ref_inline_subtree(fid)
+            {
+                schedule[ord].push(fid);
+            }
+            let Some(fd) = module.func(fid) else {
+                continue;
+            };
+            for &bid in &fd.blocks {
+                let Some(blk) = module.block(bid) else {
+                    continue;
+                };
+                for &iid in &blk.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::DefineFunc { body, .. } => {
+                            let _ =
+                                mark_func(*body, &mut visited_dense, &mut visited_oob, &mut stack);
+                        }
+                        Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                            let _ = mark_func(
+                                cls.ctor,
+                                &mut visited_dense,
+                                &mut visited_oob,
+                                &mut stack,
+                            );
+                            if !index.const_method_refs.get(cls.members).is_empty()
+                                && visited_const.insert(cls.members)
+                            {
+                                for &m in index.const_method_refs.get(cls.members) {
+                                    let _ = mark_func(
+                                        m,
+                                        &mut visited_dense,
+                                        &mut visited_oob,
+                                        &mut stack,
+                                    );
+                                }
+                            }
+                        }
+                        Op::AllocObject { shape }
+                        | Op::AllocArray { shape: Some(shape) }
+                        | Op::LoadConst(shape) => {
+                            if !index.const_method_refs.get(*shape).is_empty()
+                                && visited_const.insert(*shape)
+                            {
+                                for &m in index.const_method_refs.get(*shape) {
+                                    let _ = mark_func(
+                                        m,
+                                        &mut visited_dense,
+                                        &mut visited_oob,
+                                        &mut stack,
+                                    );
+                                }
+                            }
+                        }
+                        Op::CreatePrivateNames { names, .. } => {
+                            if visited_const.insert(*names) {
+                                crate::names::for_each_private_method_in_const(
+                                    module,
+                                    *names,
+                                    |m| {
+                                        let _ = mark_func(
+                                            m,
+                                            &mut visited_dense,
+                                            &mut visited_oob,
+                                            &mut stack,
+                                        );
+                                    },
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    schedule
 }
 
 #[cfg(test)]
@@ -1888,6 +3769,8 @@ pub struct Emitter<'m> {
     /// dropped immediately after each function finishes emitting; the `< 0.1%`
     /// tail-duplicated inline closures re-run `prepare_func_ex` on demand.
     pub(crate) prepared: BTreeMap<FuncId, PreparedFunc>,
+    /// Bounded cross-batch cache of shared multi-ref inline subtree functions.
+    pub(crate) shared_inline_cache: folds::SharedMultiRefCache,
     /// Explicit split-mode flag propagated when preparing inline functions on demand.
     pub(crate) split_mode_override: Option<bool>,
     /// Active function emission stack to break cyclic `DefineFunc` / `MethodRef`
@@ -1937,6 +3820,12 @@ pub struct Emitter<'m> {
     /// Adaptive sparse-to-dense engine-neutral per-function single-byte extension
     /// memo table (`0` = unrecorded).
     pub(crate) ext_func_memo: ExtFuncMemo,
+    /// Optional once-per-module extension scan payload returned by
+    /// [`DecompileExtension::scan_module`].
+    pub(crate) ext_module_scan: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    /// Per-batch precomputed function extension plans returned by
+    /// [`DecompileExtension::plan_func`].
+    pub(crate) ext_plans: BTreeMap<FuncId, Box<dyn std::any::Any + Send + Sync>>,
 }
 
 /// Precomputed per-function Stage A → Stage B → desugar-folds bundle.
@@ -2030,12 +3919,12 @@ pub(crate) fn func_may_have_orphan_lexenv(
     };
     if let Some(dbg) = &fd.debug {
         for &psym in &dbg.param_names {
-            if is_fallback_lexenv_name(&sanitize(&sym_str(module, psym))) {
+            if is_fallback_lexenv_name(&sanitize_cow(&sym_str(module, psym))) {
                 return true;
             }
         }
         for ln in &dbg.local_names {
-            if is_fallback_lexenv_name(&sanitize(&sym_str(module, ln.name))) {
+            if is_fallback_lexenv_name(&sanitize_cow(&sym_str(module, ln.name))) {
                 return true;
             }
         }
@@ -2052,7 +3941,7 @@ pub(crate) fn func_may_have_orphan_lexenv(
             match &inst.op {
                 Op::GetLexVar { .. } | Op::PutLexVar { .. } => has_lexvar = true,
                 Op::TryGetGlobal { name, .. }
-                    if is_fallback_lexenv_name(&sanitize(&sym_str(module, *name))) =>
+                    if is_fallback_lexenv_name(&sanitize_cow(&sym_str(module, *name))) =>
                 {
                     return true;
                 }
@@ -2127,7 +4016,10 @@ pub(crate) fn collect_module_orphan_lexenv_names(
     index: &DecompileIndex,
 ) -> BTreeSet<String> {
     let consumed = consumed_functions_cached(module, &index.const_method_refs);
-    collect_module_orphans_with_inits(module, index, &consumed, &BTreeSet::new(), &BTreeMap::new())
+    let scope_table = OrphanScopeTable::build(module, index, &consumed, &BTreeSet::new());
+    let mut out = BTreeSet::new();
+    collect_remaining_module_orphans(module, index, &scope_table, &[], &mut out);
+    out
 }
 
 /// Orphan lexical bindings (IR gap G1): unnamed lexenv slots get
@@ -2147,9 +4039,7 @@ pub(crate) fn orphan_lexenv_names_in_func(rf: &RecoveredFunc) -> BTreeSet<String
             {
                 out.insert(name.clone());
             }
-            for c in crate::folds::expr_children(e).into_iter().rev() {
-                stack.push(c);
-            }
+            crate::folds::push_expr_children_rev(e, &mut stack);
         }
     }
     let mut out = BTreeSet::new();
@@ -2365,6 +4255,7 @@ impl<'m> Emitter<'m> {
             hoisted: BTreeSet::new(),
             module_predecls: BTreeSet::new(),
             prepared: BTreeMap::new(),
+            shared_inline_cache: folds::SharedMultiRefCache::default(),
             split_mode_override: None,
             emitting_funcs: HashSet::new(),
             sugar_components: HashMap::new(),
@@ -2383,6 +4274,8 @@ impl<'m> Emitter<'m> {
             pending_inline_header_starts: Vec::new(),
             static_names: None,
             ext_func_memo: ExtFuncMemo::default(),
+            ext_module_scan: None,
+            ext_plans: BTreeMap::new(),
         }
     }
 
@@ -2604,6 +4497,30 @@ impl<'m> Emitter<'m> {
             .set(func, tag, self.module.functions.len());
     }
 
+    /// Borrow the module-wide extension scan payload produced by
+    /// [`DecompileExtension::scan_module`], if any.
+    #[inline]
+    #[must_use]
+    pub fn extension_module_scan(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        self.ext_module_scan.as_deref()
+    }
+
+    /// Borrow the precomputed per-function extension plan produced by
+    /// [`DecompileExtension::plan_func`] for `func` without removing it from the
+    /// active batch cache.
+    #[inline]
+    #[must_use]
+    pub fn peek_ext_plan(&self, func: FuncId) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        self.ext_plans.get(&func).map(Box::as_ref)
+    }
+
+    /// Remove and return the precomputed per-function extension plan produced by
+    /// [`DecompileExtension::plan_func`] for `func` from the active batch cache.
+    #[inline]
+    pub fn take_ext_plan(&mut self, func: FuncId) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        self.ext_plans.remove(&func)
+    }
+
     /// Active [`EmitOptions`] governing this emission pass.
     #[inline]
     #[must_use]
@@ -2724,6 +4641,19 @@ impl<'m> Emitter<'m> {
 
     /// Inspect (or prepare on-demand) `func` without consuming its batch slot.
     pub fn peek_prepared(&mut self, func: FuncId, top_level: bool) -> Cow<'_, PreparedFunc> {
+        if !top_level
+            && !self.prepared.contains_key(&func)
+            && let Some(p) = self.shared_inline_cache.get_prepared(func)
+        {
+            if let Some(ctx) = &self.split_rewrite
+                && crate::split_records::nodes_have_require_call(&p.body)
+            {
+                let mut owned = p.clone();
+                crate::split_records::rewrite_split_prepared_func(ctx, &mut owned);
+                return Cow::Owned(owned);
+            }
+            return Cow::Borrowed(p);
+        }
         if !self.prepared.contains_key(&func) {
             let pre = prepare_func_ex_with_static_names(
                 self.module,
@@ -2763,9 +4693,11 @@ impl<'m> Emitter<'m> {
         Cow::Owned(owned)
     }
 
-    /// Consume the precomputed Stage A → Stage B → folds output (removing it
-    /// from `self.prepared` so its AST is freed immediately after emission), or
-    /// recompute on demand for the `< 0.1%` tail-duplicated inline closures.
+    /// Consume the precomputed Stage A → Stage B → folds output (retaining
+    /// `!top_level` inline entries across repeated lookups when
+    /// [`DecompileExtension::retain_inline_prepared`] or cross-batch multi-ref
+    /// sharing applies, and otherwise removing single-use entries from
+    /// `self.prepared` so their ASTs are freed immediately after emission).
     pub fn func_nodes(&mut self, func: FuncId, top_level: bool) -> (RecoveredFunc, Vec<SNode>) {
         let (rf, body, cursor) = self.take_func_nodes_and_cursor(func, top_level);
         self.pending_ext_cursor = cursor;
@@ -2782,31 +4714,51 @@ impl<'m> Emitter<'m> {
         Option<crate::anchor::FuncAnchorCursor>,
     ) {
         self.stats.function_bodies += 1;
-        let mut p = match self.prepared.remove(&func) {
-            Some(pre) if pre.top_level == top_level => pre,
-            Some(other) => {
-                self.prepared.insert(func, other);
-                prepare_func_ex_with_static_names(
-                    self.module,
-                    self.index,
-                    func,
-                    top_level,
-                    self.opts,
-                    self.static_names.as_deref(),
-                    self.split_mode_override,
-                )
+        let retain_inline = !top_level
+            && (self
+                .opts
+                .extension
+                .as_deref()
+                .is_some_and(DecompileExtension::retain_inline_prepared)
+                || self
+                    .index
+                    .is_some_and(|idx| idx.desugar_summary.is_in_multi_ref_inline_subtree(func)));
+        let mut p = if retain_inline {
+            self.peek_prepared(func, false).into_owned()
+        } else {
+            match self.prepared.remove(&func) {
+                Some(pre) if pre.top_level == top_level => pre,
+                Some(other) => {
+                    self.prepared.insert(func, other);
+                    prepare_func_ex_with_static_names(
+                        self.module,
+                        self.index,
+                        func,
+                        top_level,
+                        self.opts,
+                        self.static_names.as_deref(),
+                        self.split_mode_override,
+                    )
+                }
+                None => {
+                    if !top_level && let Some(cached) = self.shared_inline_cache.get_prepared(func)
+                    {
+                        cached.clone()
+                    } else {
+                        prepare_func_ex_with_static_names(
+                            self.module,
+                            self.index,
+                            func,
+                            top_level,
+                            self.opts,
+                            self.static_names.as_deref(),
+                            self.split_mode_override,
+                        )
+                    }
+                }
             }
-            None => prepare_func_ex_with_static_names(
-                self.module,
-                self.index,
-                func,
-                top_level,
-                self.opts,
-                self.static_names.as_deref(),
-                self.split_mode_override,
-            ),
         };
-        if let Some(ctx) = &self.split_rewrite {
+        if !retain_inline && let Some(ctx) = &self.split_rewrite {
             crate::split_records::rewrite_split_prepared_func(ctx, &mut p);
         }
         self.stats.structure =

@@ -8,6 +8,7 @@ mod ns_imports;
 
 use std::collections::{HashMap, HashSet};
 
+use erek_ir::collections::{DetHashMap, DetHashSet, Worklist};
 use erek_ir::query::resolve_const_prop_key;
 use erek_ir::{
     BlockId, CallKind, ClassId, ConstId, ConstView, FuncId, InstId, LexEnvKind, Module, Op, Sym,
@@ -26,6 +27,51 @@ use self::init_cfg::{
 use self::ns_imports::NsImportIndex;
 
 pub(super) const MAX_MAY_CARRIER_SITES: usize = 4;
+
+/// Default maximum worklist pops per monotone phase in [`ConstStringAnalysis`],
+/// generous enough for multi-million-instruction bundles while guaranteeing
+/// bounded termination before engaging the conservative `!converged` floor.
+const DEFAULT_MAX_CONST_STR_STEPS: usize = 16_000_000;
+
+/// Linear-scan reader adjacency collector (`O(1)` consecutive-dedup `push`
+/// followed by a single `finalize` pass sorting & deduplicating buckets with
+/// `len > 1` in `O(N log d)` worst-case / `O(N)` ascending time).
+struct SlotReaders<K> {
+    map: DetHashMap<K, Vec<u32>>,
+}
+
+impl<K> Default for SlotReaders<K> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            map: DetHashMap::default(),
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash> SlotReaders<K> {
+    #[inline]
+    fn push(&mut self, key: K, reader: u32) {
+        let list = self.map.entry(key).or_default();
+        if list.last() != Some(&reader) {
+            list.push(reader);
+        }
+    }
+
+    fn finalize(&mut self) {
+        for list in self.map.values_mut() {
+            if list.len() > 1 {
+                list.sort_unstable();
+                list.dedup();
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &K) -> Option<&[u32]> {
+        self.map.get(key).map(Vec::as_slice)
+    }
+}
 
 /// Class-member placement (`Instance` prototype vs. `Static` constructor) for [`AccessorKey`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -117,17 +163,156 @@ pub fn peel_movs_and_hole_checks(module: &Module, cur: ValueId) -> ValueId {
     )
 }
 
+/// Factored unknown-constructor prototype override sets across escaped class sites
+/// (`O(|C| + |W|)` storage instead of `O(|C| × |W|)` `(class_site, prop)` pairs).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EscapedUnknownProtoOverrides {
+    pub(crate) escaped_cls_sites: HashSet<InstId>,
+    pub(crate) escaped_unknown_proto_syms: HashSet<Sym>,
+    pub(crate) escaped_unknown_proto_opaque: bool,
+}
+
+impl EscapedUnknownProtoOverrides {
+    pub(crate) fn approx_heap_bytes(&self) -> u64 {
+        let cls_slot = (std::mem::size_of::<InstId>() + 1) as u64;
+        let sym_slot = (std::mem::size_of::<Sym>() + 1) as u64;
+        (std::mem::size_of::<Self>() as u64)
+            .saturating_add((self.escaped_cls_sites.capacity() as u64).saturating_mul(cls_slot))
+            .saturating_add(
+                (self.escaped_unknown_proto_syms.capacity() as u64).saturating_mul(sym_slot),
+            )
+    }
+}
+
+const SMALL_FUNC_SPILL_HASH_THRESHOLD: usize = 16;
+
+/// Compact stack-inline deduplicated [`FuncId`] list storing up to `2` functions
+/// inline (`0` heap allocations for `0`–`2` entries), spilling to a `Vec` at `3`
+/// entries, and lazily indexing a [`DetHashSet`] at `16` entries so large
+/// same-key multi-accessor lists deduplicate in `O(1)` amortized time per insert.
+#[derive(Clone, Debug)]
+pub(crate) struct SmallFuncVec {
+    inline: [FuncId; 2],
+    len: u8,
+    spilled: Vec<FuncId>,
+    seen: Option<Box<DetHashSet<FuncId>>>,
+}
+
+impl Default for SmallFuncVec {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            inline: [FuncId::new(0); 2],
+            len: 0,
+            spilled: Vec::new(),
+            seen: None,
+        }
+    }
+}
+
+impl PartialEq for SmallFuncVec {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for SmallFuncVec {}
+
+impl SmallFuncVec {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[FuncId] {
+        if self.len == u8::MAX {
+            self.spilled.as_slice()
+        } else {
+            &self.inline[..usize::from(self.len)]
+        }
+    }
+
+    pub(crate) fn push_unique(&mut self, func: FuncId) {
+        match self.len {
+            0 => {
+                self.inline[0] = func;
+                self.len = 1;
+            }
+            1 => {
+                if self.inline[0] != func {
+                    self.inline[1] = func;
+                    self.len = 2;
+                }
+            }
+            2 => {
+                if self.inline[0] != func && self.inline[1] != func {
+                    self.spilled = vec![self.inline[0], self.inline[1], func];
+                    self.len = u8::MAX;
+                }
+            }
+            _ => {
+                if let Some(set) = &mut self.seen {
+                    if set.insert(func) {
+                        self.spilled.push(func);
+                    }
+                    return;
+                }
+                if self.spilled.contains(&func) {
+                    return;
+                }
+                if self.spilled.len() >= SMALL_FUNC_SPILL_HASH_THRESHOLD {
+                    let mut set = DetHashSet::default();
+                    set.reserve(self.spilled.len() + 1);
+                    for &prev in &self.spilled {
+                        set.insert(prev);
+                    }
+                    set.insert(func);
+                    self.seen = Some(Box::new(set));
+                }
+                self.spilled.push(func);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn spilled_heap_bytes(&self) -> u64 {
+        let vec_bytes =
+            (self.spilled.capacity() as u64).saturating_mul(std::mem::size_of::<FuncId>() as u64);
+        let set_bytes = match &self.seen {
+            Some(set) => (std::mem::size_of::<DetHashSet<FuncId>>() as u64).saturating_add(
+                (set.capacity() as u64).saturating_mul((std::mem::size_of::<FuncId>() + 1) as u64),
+            ),
+            None => 0,
+        };
+        vec_bytes.saturating_add(set_bytes)
+    }
+}
+
+/// Deduplicated non-bridge getter and setter lists for a single [`AccessorKey`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MultiAccessorPair {
+    pub(crate) getters: SmallFuncVec,
+    pub(crate) setters: SmallFuncVec,
+}
+
 /// Whole-module constant-string carrier resolution table (`ValueId -> Sym`).
 #[derive(Clone, Debug, Default)]
 pub struct ConstStringAnalysis {
     const_str_vals: HashMap<ValueId, Sym>,
+    pub(crate) escaped_proto_overrides: Option<Box<EscapedUnknownProtoOverrides>>,
+    pub(crate) may_own_non_bridge_inst_members: HashSet<(InstId, Sym)>,
+    pub(crate) uncertain_view_sdk_calls: HashSet<InstId>,
+    pub(crate) multi_accessor_lookup: DetHashMap<AccessorKey, MultiAccessorPair>,
 }
 
 impl ConstStringAnalysis {
     /// Wrap a precomputed `ValueId -> Sym` constant-string map.
     #[must_use]
     pub fn from_map(const_str_vals: HashMap<ValueId, Sym>) -> Self {
-        Self { const_str_vals }
+        Self {
+            const_str_vals,
+            escaped_proto_overrides: None,
+            may_own_non_bridge_inst_members: HashSet::new(),
+            uncertain_view_sdk_calls: HashSet::new(),
+            multi_accessor_lookup: DetHashMap::default(),
+        }
     }
 
     /// Borrow the underlying `ValueId -> Sym` map of proven constant-string values.
@@ -141,6 +326,35 @@ impl ConstStringAnalysis {
     pub(crate) fn extend_from(&mut self, other: Self) {
         for (k, v) in other.const_str_vals {
             self.const_str_vals.entry(k).or_insert(v);
+        }
+        self.may_own_non_bridge_inst_members
+            .extend(other.may_own_non_bridge_inst_members);
+        self.uncertain_view_sdk_calls
+            .extend(other.uncertain_view_sdk_calls);
+        for (k, pair) in other.multi_accessor_lookup {
+            let dst = self.multi_accessor_lookup.entry(k).or_default();
+            for &g in pair.getters.as_slice() {
+                dst.getters.push_unique(g);
+            }
+            for &s in pair.setters.as_slice() {
+                dst.setters.push_unique(s);
+            }
+        }
+        if let Some(other_ov) = other.escaped_proto_overrides
+            && !other_ov.escaped_cls_sites.is_empty()
+        {
+            match &mut self.escaped_proto_overrides {
+                Some(cur_ov) if !cur_ov.escaped_cls_sites.is_empty() => {
+                    cur_ov.escaped_cls_sites.extend(other_ov.escaped_cls_sites);
+                    cur_ov
+                        .escaped_unknown_proto_syms
+                        .extend(other_ov.escaped_unknown_proto_syms);
+                    cur_ov.escaped_unknown_proto_opaque |= other_ov.escaped_unknown_proto_opaque;
+                }
+                slot => {
+                    *slot = Some(other_ov);
+                }
+            }
         }
     }
 
@@ -180,6 +394,7 @@ impl ConstStringAnalysis {
             class_super_site,
             accessor_lookup,
             decorator_passthrough_calls,
+            DEFAULT_MAX_CONST_STR_STEPS,
         )
     }
 
@@ -205,7 +420,30 @@ impl ConstStringAnalysis {
     #[must_use]
     pub fn approx_heap_bytes(&self) -> u64 {
         let slot = (std::mem::size_of::<(ValueId, Sym)>() + 1) as u64;
-        (self.const_str_vals.capacity() as u64).saturating_mul(slot)
+        let may_own_slot = (std::mem::size_of::<(InstId, Sym)>() + 1) as u64;
+        let unc_call_slot = (std::mem::size_of::<InstId>() + 1) as u64;
+        let multi_acc_slot = (std::mem::size_of::<(AccessorKey, MultiAccessorPair)>() + 1) as u64;
+        let mut base = (self.const_str_vals.capacity() as u64)
+            .saturating_mul(slot)
+            .saturating_add(
+                (self.may_own_non_bridge_inst_members.capacity() as u64)
+                    .saturating_mul(may_own_slot),
+            )
+            .saturating_add(
+                (self.uncertain_view_sdk_calls.capacity() as u64).saturating_mul(unc_call_slot),
+            )
+            .saturating_add(
+                (self.multi_accessor_lookup.capacity() as u64).saturating_mul(multi_acc_slot),
+            );
+        for pair in self.multi_accessor_lookup.values() {
+            base = base
+                .saturating_add(pair.getters.spilled_heap_bytes())
+                .saturating_add(pair.setters.spilled_heap_bytes());
+        }
+        match &self.escaped_proto_overrides {
+            Some(ov) => base.saturating_add(ov.approx_heap_bytes()),
+            None => base,
+        }
     }
 }
 
@@ -396,6 +634,7 @@ fn build_const_string_carriers(
     class_super_site: &HashMap<InstId, InstId>,
     accessor_lookup: &HashMap<AccessorKey, AccessorPair>,
     decorator_passthrough_calls: &HashSet<InstId>,
+    max_worklist_steps: usize,
 ) -> ConstStringAnalysis {
     let uses = erek_ir::usedef::ModuleUses::build(module);
     let has_named_main = module
@@ -594,7 +833,7 @@ fn build_const_string_carriers(
                         let eids = lex_env.env_ids_at(iid);
                         for &eid in eids {
                             let readers = lex_readers_by_slot.entry((eid, *slot)).or_default();
-                            if !readers.contains(&fid) {
+                            if readers.last() != Some(&fid) {
                                 readers.push(fid);
                             }
                         }
@@ -667,6 +906,12 @@ fn build_const_string_carriers(
             }
         }
     }
+    for readers in lex_readers_by_slot.values_mut() {
+        if readers.len() > 1 {
+            readers.sort_unstable();
+            readers.dedup();
+        }
+    }
 
     let ns_imports = NsImportIndex::build(module, &uses, links);
     let poisoned_mod_classes = &ns_imports.poisoned_mod_classes;
@@ -705,7 +950,6 @@ fn build_const_string_carriers(
     //    `ReferenceError` in ECMAScript/ArkTS (`RequireObjectCoercible`), nullish constants
     //    have zero normal-execution object-carrier contribution (`ValLat::Unvisited`).
     let mut val_carriers: HashMap<ValueId, Vec<InstId>> = HashMap::new();
-    let mut overflow_vals: HashSet<ValueId> = HashSet::new();
     let mut disqualified_carriers: HashSet<InstId> = HashSet::new();
     let mut must_carrier: Vec<ValLat<InstId>> = vec![ValLat::Poisoned; module.values.len()];
 
@@ -825,33 +1069,144 @@ fn build_const_string_carriers(
             }
         }
 
-        let push_may =
-            |dst: &mut Vec<InstId>, cs: InstId, disq: &mut HashSet<InstId>, changed: &mut bool| {
-                if dst.contains(&cs) {
-                    return;
+        let push_may = |dst: &mut Vec<InstId>, cs: InstId, disq: &mut HashSet<InstId>| -> bool {
+            if dst.contains(&cs) {
+                return false;
+            }
+            if dst.len() >= MAX_MAY_CARRIER_SITES {
+                disq.insert(cs);
+                for &existing in dst.iter() {
+                    disq.insert(existing);
                 }
-                if dst.len() >= MAX_MAY_CARRIER_SITES {
-                    disq.insert(cs);
-                    for &existing in dst.iter() {
-                        disq.insert(existing);
-                    }
-                    return;
-                }
-                dst.push(cs);
-                *changed = true;
+                return false;
+            }
+            dst.push(cs);
+            true
+        };
+
+        let resolve_mod_load_slots = |class_id: ClassId,
+                                      index: u32,
+                                      kind: erek_ir::op::ModuleVarKind|
+         -> Vec<ModuleSlotRef> {
+            if kind.is_local() {
+                vec![ModuleSlotRef {
+                    class_id,
+                    slot: index,
+                }]
+            } else if let Some(t) = links.external_load(class_id, index)
+                && !t.unresolved_external
+                && t.namespace_classes.is_empty()
+            {
+                t.slots.clone()
+            } else {
+                Vec::new()
+            }
+        };
+
+        let n_cinsts = carrier_flow_insts.len();
+        let n_ciifes = sorted_iifes.len();
+        let total_cnodes = n_cinsts + n_ciifes;
+
+        let mut inst_to_cnode: DetHashMap<InstId, u32> = DetHashMap::default();
+        let mut lex_readers_cnode: SlotReaders<(u32, u16)> = SlotReaders::default();
+        let mut mod_readers_cnode: SlotReaders<ModuleSlotRef> = SlotReaders::default();
+        let mut val_to_iife_cnodes: SlotReaders<ValueId> = SlotReaders::default();
+
+        for (idx, &(class_id, iid)) in carrier_flow_insts.iter().enumerate() {
+            let cn = idx as u32;
+            inst_to_cnode.insert(iid, cn);
+            let Some(inst) = module.inst(iid) else {
+                continue;
             };
+            match &inst.op {
+                Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
+                    for &eid in lex_env.env_ids_at(iid) {
+                        lex_readers_cnode.push((eid, *slot), cn);
+                    }
+                }
+                Op::LoadModuleVar { index, kind } => {
+                    for sr in resolve_mod_load_slots(class_id, *index, *kind) {
+                        mod_readers_cnode.push(sr, cn);
+                    }
+                }
+                Op::LoadProp { object, name } => {
+                    if let Some(cids) = ns_imports.ns_val_to_cids.get(object) {
+                        for &tcid in cids {
+                            if let Some(slots) =
+                                links.namespace_exports(tcid).and_then(|m| m.get(name))
+                            {
+                                for &sr in slots {
+                                    mod_readers_cnode.push(sr, cn);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (iife_idx, &(iife_fid, ref call_iids)) in sorted_iifes.iter().enumerate() {
+            let cn = (n_cinsts + iife_idx) as u32;
+            for &ciid in call_iids {
+                if let Some(Op::Call { this, args, .. }) = module.inst(ciid).map(|i| &i.op) {
+                    if let Some(tv) = *this {
+                        val_to_iife_cnodes.push(tv, cn);
+                    }
+                    for &av in args {
+                        val_to_iife_cnodes.push(av, cn);
+                    }
+                }
+            }
+            if let Some(ifd) = module.func(iife_fid) {
+                for &b in &ifd.blocks {
+                    let Some(bb) = module.block(b) else { continue };
+                    for &riid in &bb.insts {
+                        if let Some(Op::Return { value: Some(rv) }) =
+                            module.inst(riid).map(|i| &i.op)
+                        {
+                            val_to_iife_cnodes.push(*rv, cn);
+                        }
+                    }
+                }
+            }
+        }
+        lex_readers_cnode.finalize();
+        mod_readers_cnode.finalize();
+        val_to_iife_cnodes.finalize();
+
+        let wake_carrier_val = |v: ValueId, wl: &mut Worklist<u32>| {
+            for &ui in uses.all_user_insts(v) {
+                if let Some(&cn) = inst_to_cnode.get(&ui) {
+                    wl.push(cn);
+                }
+            }
+            if let Some(icns) = val_to_iife_cnodes.get(&v) {
+                for &cn in icns {
+                    wl.push(cn);
+                }
+            }
+        };
 
         let mut lex_may: HashMap<(u32, u16), Vec<InstId>> = HashMap::new();
         let mut mod_may: HashMap<ModuleSlotRef, Vec<InstId>> = HashMap::new();
         let mut lex_must: HashMap<(u32, u16), ValLat<InstId>> = HashMap::new();
         let mut mod_must: HashMap<ModuleSlotRef, ValLat<InstId>> = HashMap::new();
 
-        let mut changed = true;
-        let mut iter = 0usize;
-        while changed && iter < 20 {
-            changed = false;
-            iter += 1;
-            for &(class_id, iid) in &carrier_flow_insts {
+        let mut carrier_wl: Worklist<u32> = Worklist::with_domain(total_cnodes);
+        for cn in 0..total_cnodes {
+            carrier_wl.push(cn as u32);
+        }
+
+        let mut carrier_steps = 0usize;
+        while carrier_steps < max_worklist_steps {
+            let Some(cn) = carrier_wl.pop() else {
+                break;
+            };
+            carrier_steps += 1;
+            let cn_idx = cn as usize;
+            if cn_idx < n_cinsts {
+                let (class_id, iid) = carrier_flow_insts[cn_idx];
                 let Some(inst) = module.inst(iid) else {
                     continue;
                 };
@@ -860,50 +1215,60 @@ fn build_const_string_carriers(
                     | Op::ThrowUndefinedIfHole { value: src, .. }
                     | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
                         if let Some(r) = inst.result {
-                            if overflow_vals.contains(src) && overflow_vals.insert(r) {
-                                changed = true;
-                            }
+                            let mut r_changed = false;
                             if let Some(src_cs) = val_carriers.get(src).cloned() {
                                 let dst = val_carriers.entry(r).or_default();
                                 for cs in src_cs {
-                                    push_may(dst, cs, &mut disqualified_carriers, &mut changed);
+                                    r_changed |= push_may(dst, cs, &mut disqualified_carriers);
                                 }
                             }
                             let inc = must_carrier[src.index()];
-                            changed |= must_carrier[r.index()].join(inc);
+                            r_changed |= must_carrier[r.index()].join(inc);
+                            if r_changed {
+                                wake_carrier_val(r, &mut carrier_wl);
+                            }
                         }
                     }
                     Op::Phi { entries } => {
                         if let Some(r) = inst.result {
+                            let mut r_changed = false;
                             if entries.is_empty() {
-                                changed |= must_carrier[r.index()].join(ValLat::Poisoned);
-                                continue;
-                            }
-                            for entry in entries {
-                                if let Some(src_cs) = val_carriers.get(&entry.value).cloned() {
-                                    let dst = val_carriers.entry(r).or_default();
-                                    for cs in src_cs {
-                                        push_may(dst, cs, &mut disqualified_carriers, &mut changed);
+                                r_changed |= must_carrier[r.index()].join(ValLat::Poisoned);
+                            } else {
+                                for entry in entries {
+                                    if let Some(src_cs) = val_carriers.get(&entry.value).cloned() {
+                                        let dst = val_carriers.entry(r).or_default();
+                                        for cs in src_cs {
+                                            r_changed |=
+                                                push_may(dst, cs, &mut disqualified_carriers);
+                                        }
                                     }
+                                    let inc = must_carrier[entry.value.index()];
+                                    r_changed |= must_carrier[r.index()].join(inc);
                                 }
-                                let inc = must_carrier[entry.value.index()];
-                                changed |= must_carrier[r.index()].join(inc);
+                            }
+                            if r_changed {
+                                wake_carrier_val(r, &mut carrier_wl);
                             }
                         }
                     }
                     Op::Call { args, .. } if decorator_passthrough_calls.contains(&iid) => {
                         if let Some(r) = inst.result {
+                            let mut r_changed = false;
                             if let [arg0] = args.as_slice() {
                                 if let Some(src_cs) = val_carriers.get(arg0).cloned() {
                                     let dst = val_carriers.entry(r).or_default();
                                     for cs in src_cs {
-                                        push_may(dst, cs, &mut disqualified_carriers, &mut changed);
+                                        r_changed |= push_may(dst, cs, &mut disqualified_carriers);
                                     }
                                 }
                                 let inc = must_carrier[arg0.index()];
-                                changed |= must_carrier[r.index()].join(inc);
+                                r_changed |= must_carrier[r.index()].join(inc);
                             } else {
-                                changed |= must_carrier[r.index()].join(ValLat::Poisoned);
+                                r_changed |= must_carrier[r.index()].join(ValLat::Poisoned);
+                            }
+                            if r_changed {
+                                wake_carrier_val(r, &mut carrier_wl);
                             }
                         }
                     }
@@ -917,21 +1282,30 @@ fn build_const_string_carriers(
                         let src_cs = val_carriers.get(value).cloned();
                         let v_lat = must_carrier[value.index()];
                         for &eid in eids {
+                            let mut slot_changed = false;
                             if let Some(cs_list) = &src_cs {
                                 let dst = lex_may.entry((eid, *slot)).or_default();
                                 for &cs in cs_list {
-                                    push_may(dst, cs, &mut disqualified_carriers, &mut changed);
+                                    slot_changed |= push_may(dst, cs, &mut disqualified_carriers);
                                 }
                             }
-                            changed |= lex_must
+                            slot_changed |= lex_must
                                 .entry((eid, *slot))
                                 .or_insert(ValLat::Unvisited)
                                 .join(v_lat);
+                            if slot_changed
+                                && let Some(readers) = lex_readers_cnode.get(&(eid, *slot))
+                            {
+                                for &rcn in readers {
+                                    carrier_wl.push(rcn);
+                                }
+                            }
                         }
                     }
                     Op::GetLexVar { slot, kind, .. } => {
                         if let Some(r) = inst.result {
                             let eids = lex_env.env_ids_at(iid);
+                            let mut r_changed = false;
                             if *kind == LexEnvKind::Patch
                                 || unmapped_lex_puts.contains(&(
                                     class_id,
@@ -941,21 +1315,25 @@ fn build_const_string_carriers(
                                 || eids.is_empty()
                                 || eids.iter().any(|&eid| !has_lex_put.contains(&(eid, *slot)))
                             {
-                                changed |= must_carrier[r.index()].join(ValLat::Poisoned);
-                                continue;
-                            }
-                            for &eid in eids {
-                                if let Some(cs_list) = lex_may.get(&(eid, *slot)).cloned() {
-                                    let dst = val_carriers.entry(r).or_default();
-                                    for cs in cs_list {
-                                        push_may(dst, cs, &mut disqualified_carriers, &mut changed);
+                                r_changed |= must_carrier[r.index()].join(ValLat::Poisoned);
+                            } else {
+                                for &eid in eids {
+                                    if let Some(cs_list) = lex_may.get(&(eid, *slot)).cloned() {
+                                        let dst = val_carriers.entry(r).or_default();
+                                        for cs in cs_list {
+                                            r_changed |=
+                                                push_may(dst, cs, &mut disqualified_carriers);
+                                        }
                                     }
+                                    let inc = lex_must
+                                        .get(&(eid, *slot))
+                                        .copied()
+                                        .unwrap_or(ValLat::Unvisited);
+                                    r_changed |= must_carrier[r.index()].join(inc);
                                 }
-                                let inc = lex_must
-                                    .get(&(eid, *slot))
-                                    .copied()
-                                    .unwrap_or(ValLat::Unvisited);
-                                changed |= must_carrier[r.index()].join(inc);
+                            }
+                            if r_changed {
+                                wake_carrier_val(r, &mut carrier_wl);
                             }
                         }
                     }
@@ -967,35 +1345,30 @@ fn build_const_string_carriers(
                             class_id,
                             slot: *index,
                         };
+                        let mut slot_changed = false;
                         if let Some(cs_list) = val_carriers.get(value).cloned() {
                             let dst = mod_may.entry(sr).or_default();
                             for cs in cs_list {
-                                push_may(dst, cs, &mut disqualified_carriers, &mut changed);
+                                slot_changed |= push_may(dst, cs, &mut disqualified_carriers);
                             }
                         }
                         let v_lat = must_carrier[value.index()];
-                        changed |= mod_must.entry(sr).or_insert(ValLat::Unvisited).join(v_lat);
+                        slot_changed |= mod_must.entry(sr).or_insert(ValLat::Unvisited).join(v_lat);
+                        if slot_changed && let Some(readers) = mod_readers_cnode.get(&sr) {
+                            for &rcn in readers {
+                                carrier_wl.push(rcn);
+                            }
+                        }
                     }
                     Op::LoadModuleVar { index, kind } => {
                         if let Some(r) = inst.result {
-                            let slots: Vec<ModuleSlotRef> = if kind.is_local() {
-                                vec![ModuleSlotRef {
-                                    class_id,
-                                    slot: *index,
-                                }]
-                            } else if let Some(t) = links.external_load(class_id, *index)
-                                && !t.unresolved_external
-                                && t.namespace_classes.is_empty()
-                            {
-                                t.slots.clone()
-                            } else {
-                                Vec::new()
-                            };
+                            let slots = resolve_mod_load_slots(class_id, *index, *kind);
+                            let mut r_changed = false;
                             for &sr in &slots {
                                 if let Some(cs_list) = mod_may.get(&sr).cloned() {
                                     let dst = val_carriers.entry(r).or_default();
                                     for cs in cs_list {
-                                        push_may(dst, cs, &mut disqualified_carriers, &mut changed);
+                                        r_changed |= push_may(dst, cs, &mut disqualified_carriers);
                                     }
                                 }
                             }
@@ -1005,19 +1378,22 @@ fn build_const_string_carriers(
                                         || poisoned_mod_classes.contains(&sr.class_id)
                                 })
                             {
-                                changed |= must_carrier[r.index()].join(ValLat::Poisoned);
+                                r_changed |= must_carrier[r.index()].join(ValLat::Poisoned);
                             } else {
                                 for sr in slots {
                                     let inc =
                                         mod_must.get(&sr).copied().unwrap_or(ValLat::Unvisited);
-                                    changed |= must_carrier[r.index()].join(inc);
+                                    r_changed |= must_carrier[r.index()].join(inc);
                                 }
+                            }
+                            if r_changed {
+                                wake_carrier_val(r, &mut carrier_wl);
                             }
                         }
                     }
                     Op::LoadProp { object, name } => {
-                        if let Some(r) = inst.result {
-                            changed |= ns_imports.eval_ns_carrier_load(
+                        if let Some(r) = inst.result
+                            && ns_imports.eval_ns_carrier_load(
                                 module,
                                 links,
                                 &has_mod_store,
@@ -1029,15 +1405,15 @@ fn build_const_string_carriers(
                                 *object,
                                 *name,
                                 r,
-                            );
+                            )
+                        {
+                            wake_carrier_val(r, &mut carrier_wl);
                         }
                     }
                     _ => {}
                 }
-            }
-
-            // Propagate carriers into closed IIFE parameters and out of closed IIFE returns.
-            for &(iife_fid, ref call_iids) in &sorted_iifes {
+            } else {
+                let (iife_fid, ref call_iids) = sorted_iifes[cn_idx - n_cinsts];
                 let Some(ifd) = module.func(iife_fid) else {
                     continue;
                 };
@@ -1057,27 +1433,35 @@ fn build_const_string_carriers(
                     if let (Some(tp), Some(tv)) = (this_param, *this)
                         && !is_nullish_val(module, tv)
                     {
+                        let mut tp_changed = false;
                         if let Some(src_cs) = val_carriers.get(&tv).cloned() {
                             let dst = val_carriers.entry(tp).or_default();
                             for cs in src_cs {
-                                push_may(dst, cs, &mut disqualified_carriers, &mut changed);
+                                tp_changed |= push_may(dst, cs, &mut disqualified_carriers);
                             }
                         }
                         let inc = must_carrier[tv.index()];
-                        changed |= must_carrier[tp.index()].join(inc);
+                        tp_changed |= must_carrier[tp.index()].join(inc);
+                        if tp_changed {
+                            wake_carrier_val(tp, &mut carrier_wl);
+                        }
                     }
                     for (k, &pv) in formals.iter().enumerate() {
                         if let Some(&av) = args.get(k)
                             && !is_nullish_val(module, av)
                         {
+                            let mut pv_changed = false;
                             if let Some(src_cs) = val_carriers.get(&av).cloned() {
                                 let dst = val_carriers.entry(pv).or_default();
                                 for cs in src_cs {
-                                    push_may(dst, cs, &mut disqualified_carriers, &mut changed);
+                                    pv_changed |= push_may(dst, cs, &mut disqualified_carriers);
                                 }
                             }
                             let inc = must_carrier[av.index()];
-                            changed |= must_carrier[pv.index()].join(inc);
+                            pv_changed |= must_carrier[pv.index()].join(inc);
+                            if pv_changed {
+                                wake_carrier_val(pv, &mut carrier_wl);
+                            }
                         }
                     }
                 }
@@ -1097,11 +1481,8 @@ fn build_const_string_carriers(
                             {
                                 if let Some(src_cs) = val_carriers.get(rv) {
                                     for &cs in src_cs {
-                                        if !ret_may.contains(&cs)
-                                            && ret_may.len() <= MAX_MAY_CARRIER_SITES
-                                        {
-                                            ret_may.push(cs);
-                                        }
+                                        let _ =
+                                            push_may(&mut ret_may, cs, &mut disqualified_carriers);
                                     }
                                 }
                                 let _ = ret_lat.join(must_carrier[rv.index()]);
@@ -1110,19 +1491,27 @@ fn build_const_string_carriers(
                     }
                     for &ciid in call_iids {
                         if let Some(cr) = module.inst(ciid).and_then(|i| i.result) {
+                            let mut cr_changed = false;
                             if !ret_may.is_empty() {
                                 let dst = val_carriers.entry(cr).or_default();
                                 for &cs in &ret_may {
-                                    push_may(dst, cs, &mut disqualified_carriers, &mut changed);
+                                    cr_changed |= push_may(dst, cs, &mut disqualified_carriers);
                                 }
                             }
-                            changed |= must_carrier[cr.index()].join(ret_lat);
+                            cr_changed |= must_carrier[cr.index()].join(ret_lat);
+                            if cr_changed {
+                                wake_carrier_val(cr, &mut carrier_wl);
+                            }
                         }
                     }
                 }
             }
         }
-        if changed {
+
+        // Conservative `!converged` soundness floor: if the carrier worklist hit
+        // `max_worklist_steps` before draining, disqualify all carriers and poison
+        // every optimistic `must_carrier` fact so no unpropagated mutation can escape.
+        if !carrier_wl.is_empty() {
             disqualified_carriers.extend(carrier_sites.iter().copied());
             for cs_list in val_carriers.values() {
                 disqualified_carriers.extend(cs_list.iter().copied());
@@ -1342,7 +1731,7 @@ fn build_const_string_carriers(
                                             .is_some_and(|(cf, ..)| cf == fid)
                                         {
                                             let list = cs_call_uses.entry(cs).or_default();
-                                            if !list.contains(&(b, ord_u32)) {
+                                            if list.last() != Some(&(b, ord_u32)) {
                                                 list.push((b, ord_u32));
                                             }
                                         }
@@ -1353,6 +1742,12 @@ fn build_const_string_carriers(
                         _ => {}
                     }
                 }
+            }
+        }
+        for list in cs_call_uses.values_mut() {
+            if list.len() > 1 {
+                list.sort_unstable_by_key(|&(b, o)| (b.raw(), o));
+                list.dedup();
             }
         }
     }
@@ -1928,27 +2323,160 @@ fn build_const_string_carriers(
         prop_str.insert(key, ValLat::Poisoned);
     }
 
+    for &(cs, prop, _) in &valid_carrier_stores {
+        if !disqualified_carriers.contains(&cs) && !poisoned_carrier_props.contains(&(cs, prop)) {
+            prop_str.entry((cs, prop)).or_insert(ValLat::Unvisited);
+        }
+    }
+
     let mut lex_str: HashMap<(u32, u16), ValLat<Sym>> = HashMap::new();
     let mut mod_str: HashMap<ModuleSlotRef, ValLat<Sym>> = HashMap::new();
 
-    let mut changed = true;
-    let mut iter = 0usize;
-    while changed && iter < 20 {
-        changed = false;
-        iter += 1;
+    let n_stores = valid_carrier_stores.len();
+    let n_siifes = sorted_str_iifes.len();
+    let n_sinsts = str_insts.len();
+    let total_snodes = n_stores + n_siifes + n_sinsts;
 
-        for &(cs, prop, val_id) in &valid_carrier_stores {
+    let mut inst_to_snode: DetHashMap<InstId, u32> = DetHashMap::default();
+    let mut val_to_extra_snodes: SlotReaders<ValueId> = SlotReaders::default();
+    let mut prop_readers_snode: SlotReaders<(InstId, Sym)> = SlotReaders::default();
+    let mut str_lex_readers_snode: SlotReaders<(u32, u16)> = SlotReaders::default();
+    let mut str_mod_readers_snode: SlotReaders<ModuleSlotRef> = SlotReaders::default();
+
+    for (st_idx, &(cs, prop, val_id)) in valid_carrier_stores.iter().enumerate() {
+        if !disqualified_carriers.contains(&cs) && !poisoned_carrier_props.contains(&(cs, prop)) {
+            val_to_extra_snodes.push(val_id, st_idx as u32);
+        }
+    }
+    for (iife_idx, &(iife_fid, ref call_iids)) in sorted_str_iifes.iter().enumerate() {
+        let sn = (n_stores + iife_idx) as u32;
+        for &ciid in call_iids {
+            if let Some(Op::Call { args, .. }) = module.inst(ciid).map(|i| &i.op) {
+                for &av in args {
+                    val_to_extra_snodes.push(av, sn);
+                }
+            }
+        }
+        if let Some(ifd) = module.func(iife_fid) {
+            for &b in &ifd.blocks {
+                let Some(bb) = module.block(b) else { continue };
+                for &riid in &bb.insts {
+                    if let Some(Op::Return { value: Some(rv) }) = module.inst(riid).map(|i| &i.op) {
+                        val_to_extra_snodes.push(*rv, sn);
+                    }
+                }
+            }
+        }
+    }
+    for (idx, &(class_id, iid)) in str_insts.iter().enumerate() {
+        let sn = (n_stores + n_siifes + idx) as u32;
+        inst_to_snode.insert(iid, sn);
+        let Some(inst) = module.inst(iid) else {
+            continue;
+        };
+        match &inst.op {
+            Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
+                for &eid in lex_env.env_ids_at(iid) {
+                    str_lex_readers_snode.push((eid, *slot), sn);
+                }
+            }
+            Op::LoadModuleVar { index, kind } => {
+                if kind.is_local() {
+                    str_mod_readers_snode.push(
+                        ModuleSlotRef {
+                            class_id,
+                            slot: *index,
+                        },
+                        sn,
+                    );
+                } else if let Some(t) = links.external_load(class_id, *index)
+                    && !t.unresolved_external
+                    && t.namespace_classes.is_empty()
+                {
+                    for &sr in &t.slots {
+                        str_mod_readers_snode.push(sr, sn);
+                    }
+                }
+            }
+            Op::LoadProp { object, name } => {
+                if let Some(cids) = ns_imports.ns_val_to_cids.get(object) {
+                    for &tcid in cids {
+                        if let Some(slots) = links.namespace_exports(tcid).and_then(|m| m.get(name))
+                        {
+                            for &sr in slots {
+                                str_mod_readers_snode.push(sr, sn);
+                            }
+                        }
+                    }
+                } else if let ValLat::Const(cs) = must_carrier
+                    .get(object.index())
+                    .copied()
+                    .unwrap_or(ValLat::Poisoned)
+                {
+                    prop_readers_snode.push((cs, *name), sn);
+                }
+            }
+            Op::LoadPropDyn { object, key } => {
+                if let Some(ksym) = const_string_sym(module, *key)
+                    && let ValLat::Const(cs) = must_carrier
+                        .get(object.index())
+                        .copied()
+                        .unwrap_or(ValLat::Poisoned)
+                {
+                    prop_readers_snode.push((cs, ksym), sn);
+                }
+            }
+            _ => {}
+        }
+    }
+    val_to_extra_snodes.finalize();
+    prop_readers_snode.finalize();
+    str_lex_readers_snode.finalize();
+    str_mod_readers_snode.finalize();
+
+    let wake_str_val = |v: ValueId, wl: &mut Worklist<u32>| {
+        for &ui in uses.all_user_insts(v) {
+            if let Some(&sn) = inst_to_snode.get(&ui) {
+                wl.push(sn);
+            }
+        }
+        if let Some(extra) = val_to_extra_snodes.get(&v) {
+            for &sn in extra {
+                wl.push(sn);
+            }
+        }
+    };
+
+    let mut str_wl: Worklist<u32> = Worklist::with_domain(total_snodes);
+    for sn in 0..total_snodes {
+        str_wl.push(sn as u32);
+    }
+
+    let mut str_steps = 0usize;
+    while str_steps < max_worklist_steps {
+        let Some(sn) = str_wl.pop() else {
+            break;
+        };
+        str_steps += 1;
+        let sn_idx = sn as usize;
+        if sn_idx < n_stores {
+            let (cs, prop, val_id) = valid_carrier_stores[sn_idx];
             if disqualified_carriers.contains(&cs) || poisoned_carrier_props.contains(&(cs, prop)) {
                 continue;
             }
             let inc = str_state[val_id.index()];
-            changed |= prop_str
+            if prop_str
                 .entry((cs, prop))
                 .or_insert(ValLat::Unvisited)
-                .join(inc);
-        }
-
-        for &(iife_fid, ref call_iids) in &sorted_str_iifes {
+                .join(inc)
+                && let Some(readers) = prop_readers_snode.get(&(cs, prop))
+            {
+                for &rsn in readers {
+                    str_wl.push(rsn);
+                }
+            }
+        } else if sn_idx < n_stores + n_siifes {
+            let (iife_fid, ref call_iids) = sorted_str_iifes[sn_idx - n_stores];
             let Some(ifd) = module.func(iife_fid) else {
                 continue;
             };
@@ -1957,6 +2485,7 @@ fn build_const_string_carriers(
             };
             let formal_base = slots.implicit_count();
             for (k, &pv) in ifd.params.iter().skip(formal_base).enumerate() {
+                let mut pv_changed = false;
                 for &ciid in call_iids {
                     let inc = match module.inst(ciid).map(|i| &i.op) {
                         Some(Op::Call { args, .. }) => args
@@ -1964,7 +2493,10 @@ fn build_const_string_carriers(
                             .map_or(ValLat::Poisoned, |&av| str_state[av.index()]),
                         _ => ValLat::Poisoned,
                     };
-                    changed |= str_state[pv.index()].join(inc);
+                    pv_changed |= str_state[pv.index()].join(inc);
+                }
+                if pv_changed {
+                    wake_str_val(pv, &mut str_wl);
                 }
             }
             let has_res = call_iids
@@ -1987,14 +2519,15 @@ fn build_const_string_carriers(
                     ret_lat = ValLat::Poisoned;
                 }
                 for &ciid in call_iids {
-                    if let Some(cr) = module.inst(ciid).and_then(|i| i.result) {
-                        changed |= str_state[cr.index()].join(ret_lat);
+                    if let Some(cr) = module.inst(ciid).and_then(|i| i.result)
+                        && str_state[cr.index()].join(ret_lat)
+                    {
+                        wake_str_val(cr, &mut str_wl);
                     }
                 }
             }
-        }
-
-        for &(class_id, iid) in &str_insts {
+        } else {
+            let (class_id, iid) = str_insts[sn_idx - n_stores - n_siifes];
             let Some(inst) = module.inst(iid) else {
                 continue;
             };
@@ -2005,18 +2538,24 @@ fn build_const_string_carriers(
                 | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
                     if let Some(r) = inst.result {
                         let inc = str_state[src.index()];
-                        changed |= str_state[r.index()].join(inc);
+                        if str_state[r.index()].join(inc) {
+                            wake_str_val(r, &mut str_wl);
+                        }
                     }
                 }
                 Op::Phi { entries } => {
                     if let Some(r) = inst.result {
+                        let mut r_changed = false;
                         if entries.is_empty() {
-                            changed |= str_state[r.index()].join(ValLat::Poisoned);
+                            r_changed |= str_state[r.index()].join(ValLat::Poisoned);
                         } else {
                             for entry in entries {
                                 let inc = str_state[entry.value.index()];
-                                changed |= str_state[r.index()].join(inc);
+                                r_changed |= str_state[r.index()].join(inc);
                             }
+                        }
+                        if r_changed {
+                            wake_str_val(r, &mut str_wl);
                         }
                     }
                 }
@@ -2025,10 +2564,16 @@ fn build_const_string_carriers(
                 } if *kind != LexEnvKind::Patch => {
                     let inc = str_state[value.index()];
                     for &eid in lex_env.env_ids_at(iid) {
-                        changed |= lex_str
+                        if lex_str
                             .entry((eid, *slot))
                             .or_insert(ValLat::Unvisited)
-                            .join(inc);
+                            .join(inc)
+                            && let Some(readers) = str_lex_readers_snode.get(&(eid, *slot))
+                        {
+                            for &rsn in readers {
+                                str_wl.push(rsn);
+                            }
+                        }
                     }
                 }
                 Op::GetLexVar { slot, kind, .. } => {
@@ -2039,21 +2584,25 @@ fn build_const_string_carriers(
                             || eids
                                 .iter()
                                 .all(|&eid| init_lex_slots.contains(&(eid, *slot)));
+                        let mut r_changed = false;
                         if *kind == LexEnvKind::Patch
                             || unmapped_lex_puts.contains(&(class_id, lex_kind_tag(*kind), *slot))
                             || eids.is_empty()
                             || !init_ok
                             || eids.iter().any(|&eid| !has_lex_put.contains(&(eid, *slot)))
                         {
-                            changed |= str_state[r.index()].join(ValLat::Poisoned);
+                            r_changed |= str_state[r.index()].join(ValLat::Poisoned);
                         } else {
                             for &eid in eids {
                                 let inc = lex_str
                                     .get(&(eid, *slot))
                                     .copied()
                                     .unwrap_or(ValLat::Unvisited);
-                                changed |= str_state[r.index()].join(inc);
+                                r_changed |= str_state[r.index()].join(inc);
                             }
+                        }
+                        if r_changed {
+                            wake_str_val(r, &mut str_wl);
                         }
                     }
                 }
@@ -2063,7 +2612,13 @@ fn build_const_string_carriers(
                         slot: *index,
                     };
                     let inc = str_state[value.index()];
-                    changed |= mod_str.entry(sr).or_insert(ValLat::Unvisited).join(inc);
+                    if mod_str.entry(sr).or_insert(ValLat::Unvisited).join(inc)
+                        && let Some(readers) = str_mod_readers_snode.get(&sr)
+                    {
+                        for &rsn in readers {
+                            str_wl.push(rsn);
+                        }
+                    }
                 }
                 Op::LoadModuleVar { index, kind } => {
                     if let Some(r) = inst.result {
@@ -2084,6 +2639,7 @@ fn build_const_string_carriers(
                             || (slots.iter().all(|sr| init_mod_slots.contains(sr))
                                 && (!kind.is_local()
                                     || slots.iter().all(|&sr| local_mod_load_dominated(sr, iid))));
+                        let mut r_changed = false;
                         if slots.is_empty()
                             || !init_ok
                             || slots.iter().any(|sr| {
@@ -2091,12 +2647,15 @@ fn build_const_string_carriers(
                                     || poisoned_mod_classes.contains(&sr.class_id)
                             })
                         {
-                            changed |= str_state[r.index()].join(ValLat::Poisoned);
+                            r_changed |= str_state[r.index()].join(ValLat::Poisoned);
                         } else {
                             for sr in slots {
                                 let inc = mod_str.get(&sr).copied().unwrap_or(ValLat::Unvisited);
-                                changed |= str_state[r.index()].join(inc);
+                                r_changed |= str_state[r.index()].join(inc);
                             }
+                        }
+                        if r_changed {
+                            wake_str_val(r, &mut str_wl);
                         }
                     }
                 }
@@ -2134,7 +2693,9 @@ fn build_const_string_carriers(
                                 iid,
                             )
                         };
-                        changed |= str_state[r.index()].join(inc);
+                        if str_state[r.index()].join(inc) {
+                            wake_str_val(r, &mut str_wl);
+                        }
                     }
                 }
                 Op::LoadPropDyn { object, key } => {
@@ -2157,7 +2718,9 @@ fn build_const_string_carriers(
                             ),
                             None => ValLat::Poisoned,
                         };
-                        changed |= str_state[r.index()].join(inc);
+                        if str_state[r.index()].join(inc) {
+                            wake_str_val(r, &mut str_wl);
+                        }
                     }
                 }
                 _ => {}
@@ -2165,14 +2728,19 @@ fn build_const_string_carriers(
         }
     }
 
+    let str_converged = str_wl.is_empty();
     let mut const_str_vals = HashMap::new();
-    if !changed {
+    if str_converged {
         for (vi, lat) in str_state.into_iter().enumerate() {
             if let ValLat::Const(sym) = lat {
                 const_str_vals.insert(ValueId::new(vi as u32), sym);
             }
         }
     } else {
+        // Conservative `!converged` soundness floor: discard all non-trivial
+        // derived string facts and retain strictly direct `Const::String` /
+        // `Op::LoadConst(String)` seeds so an early `Const("alpha")` wave can
+        // never survive ahead of an unpropagated `Poisoned` wave.
         for (vi, val) in module.values.iter().enumerate() {
             if let ValueDef::Const(cid) = val.def
                 && let Some(ConstView::String(sym)) = module.consts.get(cid)
@@ -2199,7 +2767,7 @@ fn build_const_string_carriers(
         }
     }
 
-    ConstStringAnalysis { const_str_vals }
+    ConstStringAnalysis::from_map(const_str_vals)
 }
 
 fn is_valid_same_block_carrier_init(
@@ -2709,5 +3277,424 @@ mod tests {
             None,
             "dynamic LoadPropDyn on 16-hop Mov alias of DefineMethod carrier must disqualify IIFE folding"
         );
+    }
+
+    #[test]
+    fn deep_28_hop_carrier_and_lex_string_chains_never_return_unsound_alpha_even_under_budget_cut()
+    {
+        // Build a 28-hop lexical-slot chain (> legacy 20-round cap!) in reverse
+        // function order (`hop_27 .. hop_0`) so each naive forward sweep would only
+        // advance 1 hop, where hop 0 seeds `"alpha"` + carrier `{ key: "alpha" }`,
+        // and hop 27 writes `"beta"` to the shared lexical slot AND mutates the
+        // 28-hop carrier alias (`carrier_27.key = "beta"`).
+        let build_28_hop_module = |conflict_at_leaf: bool| -> (Module, ValueId, ValueId) {
+            let mut m = mk_module();
+            let hops = 28usize;
+
+            let mut hop_fns = Vec::with_capacity(hops);
+            for h in (0..hops).rev() {
+                let fid = add_func_named(&mut m, &format!("hop_fn_{h}"));
+                m.func_mut(fid).unwrap().modifiers =
+                    erek_ir::Modifiers::PUBLIC.union(erek_ir::Modifiers::STATIC);
+                for p in 0..3 {
+                    let _ = add_param(&mut m, fid, p);
+                }
+                hop_fns.push(fid);
+            }
+            hop_fns.reverse(); // `hop_fns[0]` is last in arena; `hop_fns[27]` is first!
+
+            let root_fid = add_func_named(&mut m, "func_main_0");
+            m.func_mut(root_fid).unwrap().modifiers =
+                erek_ir::Modifiers::PUBLIC.union(erek_ir::Modifiers::STATIC);
+            m.func_mut(root_fid).unwrap().role = erek_ir::module::FuncRole::ModuleInit;
+            let mut root_params = Vec::new();
+            for p in 0..4 {
+                root_params.push(add_param(&mut m, root_fid, p));
+            }
+            let b_root = entry_of(&m, root_fid);
+            let _root_env = emit(
+                &mut m,
+                b_root,
+                Op::NewLexEnv {
+                    parent: erek_ir::EnvBase::Current,
+                    num_vars: (hops * 2 + 2) as u16,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+
+            let key_sym = m.sym.intern("key");
+            let alpha_sym = m.sym.intern("alpha");
+            let k_cid = m.consts.push(Const::String(key_sym));
+            let a_cid = m.consts.push(Const::String(alpha_sym));
+            let shape = m
+                .consts
+                .push_object([erek_ir::consts::ObjectEntry::new(k_cid, a_cid)]);
+            let carrier0 = emit(&mut m, b_root, Op::AllocObject { shape });
+            let alpha_val = emit(&mut m, b_root, Op::LoadConst(a_cid));
+
+            // Slot 0..hops: string relay; Slot hops..2*hops: carrier relay;
+            // Slot 2*hops: final shared string sink!
+            let final_str_slot = (hops * 2) as u16;
+            emit_void(
+                &mut m,
+                b_root,
+                Op::PutLexVar {
+                    env: erek_ir::EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    value: alpha_val,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            emit_void(
+                &mut m,
+                b_root,
+                Op::PutLexVar {
+                    env: erek_ir::EnvBase::Current,
+                    level: 0,
+                    slot: hops as u16,
+                    value: carrier0,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            emit_void(
+                &mut m,
+                b_root,
+                Op::PutLexVar {
+                    env: erek_ir::EnvBase::Current,
+                    level: 0,
+                    slot: final_str_slot,
+                    value: alpha_val,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+
+            for &hf in &hop_fns {
+                let df = emit(
+                    &mut m,
+                    b_root,
+                    Op::DefineFunc {
+                        body: hf,
+                        env: erek_ir::EnvBase::Current,
+                        captures: Vec::new(),
+                        length: 0,
+                    },
+                );
+                let _ = emit(
+                    &mut m,
+                    b_root,
+                    Op::Call {
+                        callee: df,
+                        this: None,
+                        args: Vec::new(),
+                        kind: CallKind::Direct,
+                    },
+                );
+            }
+
+            for (h, &hop_fn) in hop_fns.iter().enumerate() {
+                let bh = entry_of(&m, hop_fn);
+                let s_in = emit(
+                    &mut m,
+                    bh,
+                    Op::GetLexVar {
+                        env: erek_ir::EnvBase::Current,
+                        level: 0,
+                        slot: h as u16,
+                        kind: LexEnvKind::Plain,
+                    },
+                );
+                emit_void(
+                    &mut m,
+                    bh,
+                    Op::ThrowUndefinedIfHoleWithName {
+                        name: key_sym,
+                        value: s_in,
+                    },
+                );
+                let s_guarded = emit(&mut m, bh, Op::Mov { src: s_in });
+                let c_in = emit(
+                    &mut m,
+                    bh,
+                    Op::GetLexVar {
+                        env: erek_ir::EnvBase::Current,
+                        level: 0,
+                        slot: (hops + h) as u16,
+                        kind: LexEnvKind::Plain,
+                    },
+                );
+                emit_void(
+                    &mut m,
+                    bh,
+                    Op::ThrowUndefinedIfHoleWithName {
+                        name: key_sym,
+                        value: c_in,
+                    },
+                );
+                let c_guarded = emit(&mut m, bh, Op::Mov { src: c_in });
+                if h + 1 < hops {
+                    emit_void(
+                        &mut m,
+                        bh,
+                        Op::PutLexVar {
+                            env: erek_ir::EnvBase::Current,
+                            level: 0,
+                            slot: (h + 1) as u16,
+                            value: s_guarded,
+                            kind: LexEnvKind::Plain,
+                        },
+                    );
+                    emit_void(
+                        &mut m,
+                        bh,
+                        Op::PutLexVar {
+                            env: erek_ir::EnvBase::Current,
+                            level: 0,
+                            slot: (hops + h + 1) as u16,
+                            value: c_guarded,
+                            kind: LexEnvKind::Plain,
+                        },
+                    );
+                } else if conflict_at_leaf {
+                    let beta_val = load_string(&mut m, bh, "beta");
+                    // Hop 27 overwrites `final_str_slot` with `"beta"` and mutates
+                    // the 28-hop carrier alias `c_guarded.key = "beta"`.
+                    emit_void(
+                        &mut m,
+                        bh,
+                        Op::PutLexVar {
+                            env: erek_ir::EnvBase::Current,
+                            level: 0,
+                            slot: final_str_slot,
+                            value: beta_val,
+                            kind: LexEnvKind::Plain,
+                        },
+                    );
+                    emit_void(
+                        &mut m,
+                        bh,
+                        Op::StoreProp {
+                            object: c_guarded,
+                            name: key_sym,
+                            value: beta_val,
+                        },
+                    );
+                } else {
+                    emit_void(
+                        &mut m,
+                        bh,
+                        Op::PutLexVar {
+                            env: erek_ir::EnvBase::Current,
+                            level: 0,
+                            slot: final_str_slot,
+                            value: s_guarded,
+                            kind: LexEnvKind::Plain,
+                        },
+                    );
+                }
+                emit_void(&mut m, bh, Op::Return { value: None });
+            }
+
+            let read_str_raw = emit(
+                &mut m,
+                b_root,
+                Op::GetLexVar {
+                    env: erek_ir::EnvBase::Current,
+                    level: 0,
+                    slot: final_str_slot,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            emit_void(
+                &mut m,
+                b_root,
+                Op::ThrowUndefinedIfHoleWithName {
+                    name: key_sym,
+                    value: read_str_raw,
+                },
+            );
+            let read_str = emit(&mut m, b_root, Op::Mov { src: read_str_raw });
+            let read_carrier_prop = emit(
+                &mut m,
+                b_root,
+                Op::LoadProp {
+                    object: carrier0,
+                    name: key_sym,
+                },
+            );
+            emit_void(
+                &mut m,
+                b_root,
+                Op::Return {
+                    value: Some(read_carrier_prop),
+                },
+            );
+            assert!(verify_module(&m).is_ok());
+            (m, read_str, read_carrier_prop)
+        };
+
+        // 1. Conflicting 28-hop chain (`"alpha"` at hop 0, `"beta"` at hop 27):
+        //    MUST return `None` both at full convergence AND when forced to hit
+        //    `!converged` via a tiny step budget (`max_worklist_steps = 12`).
+        let (m_conflict, str_conflict, prop_conflict) = build_28_hop_module(true);
+        let links_conflict = ModuleLinkTable::build(&m_conflict);
+        let cs_full = ConstStringAnalysis::build(&m_conflict, &links_conflict);
+        assert_eq!(
+            cs_full.const_string_sym(&m_conflict, str_conflict),
+            None,
+            "28-hop conflicting lexical string write must never fold to alpha"
+        );
+        assert_eq!(
+            cs_full.const_string_sym(&m_conflict, prop_conflict),
+            None,
+            "28-hop carrier property mutation must disqualify carrier folding"
+        );
+
+        let lex_conflict = StaticLexEnvIndex::build(&m_conflict, &links_conflict);
+        let cs_capped = build_const_string_carriers(
+            &m_conflict,
+            &links_conflict,
+            &lex_conflict,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            12,
+        );
+        assert_eq!(
+            cs_capped.const_string_sym(&m_conflict, str_conflict),
+            None,
+            "conservative !converged floor must discard early optimistic Const(\"alpha\")"
+        );
+        assert_eq!(
+            cs_capped.const_string_sym(&m_conflict, prop_conflict),
+            None,
+            "conservative !converged floor must disqualify unconverged carriers"
+        );
+
+        // 2. Clean 28-hop chain (no conflict): worklist converges cleanly past 20 hops!
+        let (m_clean, str_clean, prop_clean) = build_28_hop_module(false);
+        let links_clean = ModuleLinkTable::build(&m_clean);
+        let cs_clean = ConstStringAnalysis::build(&m_clean, &links_clean);
+        assert_eq!(
+            cs_clean
+                .const_string_sym(&m_clean, str_clean)
+                .and_then(|s| m_clean.sym.resolve(s)),
+            Some("alpha")
+        );
+        assert_eq!(
+            cs_clean
+                .const_string_sym(&m_clean, prop_clean)
+                .and_then(|s| m_clean.sym.resolve(s)),
+            Some("alpha")
+        );
+    }
+
+    #[test]
+    fn slot_readers_finalize_sorts_dedups_and_handles_high_fanout_shared_slot_loads() {
+        let mut readers: SlotReaders<u32> = SlotReaders::default();
+        for id in [9, 9, 3, 7, 3, 1, 1, 5, 9, 0] {
+            readers.push(42, id);
+        }
+        readers.push(7, 11);
+        readers.push(7, 11);
+        readers.finalize();
+        assert_eq!(readers.get(&42), Some(&[0, 1, 3, 5, 7, 9][..]));
+        assert_eq!(readers.get(&7), Some(&[11][..]));
+        assert_eq!(readers.get(&99), None);
+
+        // End-to-end 512-reader fanout on a single shared lexical carrier + property slot.
+        let mut m = mk_module();
+        let root_fid = add_func_named(&mut m, "func_main_0");
+        m.func_mut(root_fid).unwrap().modifiers =
+            erek_ir::Modifiers::PUBLIC.union(erek_ir::Modifiers::STATIC);
+        m.func_mut(root_fid).unwrap().role = erek_ir::module::FuncRole::ModuleInit;
+        for p in 0..3 {
+            let _ = add_param(&mut m, root_fid, p);
+        }
+        let b_root = entry_of(&m, root_fid);
+        let _ = emit(
+            &mut m,
+            b_root,
+            Op::NewLexEnv {
+                parent: erek_ir::EnvBase::Current,
+                num_vars: 2,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let key_sym = m.sym.intern("shared_token");
+        let val_sym = m.sym.intern("fanout_const_512");
+        let k_cid = m.consts.push(Const::String(key_sym));
+        let v_cid = m.consts.push(Const::String(val_sym));
+        let shape = m
+            .consts
+            .push_object([erek_ir::consts::ObjectEntry::new(k_cid, v_cid)]);
+        let carrier = emit(&mut m, b_root, Op::AllocObject { shape });
+        let str_seed = emit(&mut m, b_root, Op::LoadConst(v_cid));
+        emit_void(
+            &mut m,
+            b_root,
+            Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: carrier,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_root,
+            Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 1,
+                value: str_seed,
+                kind: LexEnvKind::Plain,
+            },
+        );
+
+        let mut prop_reads = Vec::with_capacity(512);
+        let mut lex_reads = Vec::with_capacity(512);
+        for _ in 0..512 {
+            let c_ld = emit(
+                &mut m,
+                b_root,
+                Op::GetLexVar {
+                    env: erek_ir::EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            prop_reads.push(emit(
+                &mut m,
+                b_root,
+                Op::LoadProp {
+                    object: c_ld,
+                    name: key_sym,
+                },
+            ));
+            lex_reads.push(emit(
+                &mut m,
+                b_root,
+                Op::GetLexVar {
+                    env: erek_ir::EnvBase::Current,
+                    level: 0,
+                    slot: 1,
+                    kind: LexEnvKind::Plain,
+                },
+            ));
+        }
+        emit_void(&mut m, b_root, Op::Return { value: None });
+        assert!(verify_module(&m).is_ok());
+
+        let links = ModuleLinkTable::build(&m);
+        let cs = ConstStringAnalysis::build(&m, &links);
+        for &pr in &prop_reads {
+            assert_eq!(cs.const_string_sym(&m, pr), Some(val_sym));
+        }
+        for &lr in &lex_reads {
+            assert_eq!(cs.const_string_sym(&m, lr), Some(val_sym));
+        }
     }
 }

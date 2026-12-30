@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use erek_decompile::sugar::{
     ArrayElem, ClassDecorators, Emitter, Expr, Leaf, Lit, LogicalOp, ObjEntry, SNode, Stmt,
-    is_legal_ident, render_string, sanitize,
+    is_legal_ident, leaf_exprs, push_expr_children, render_string, sanitize, sanitize_cow,
 };
 use erek_ir::op::{CallKind, CmpOp, UnOp};
 
@@ -132,9 +132,9 @@ pub(super) fn clean_component_name(raw: &str) -> String {
         && pos + 1 < raw.len()
     {
         let tail = raw[pos + 1..].trim_start_matches('=');
-        let cand = sanitize(tail);
-        if is_legal_ident(&cand) {
-            return cand;
+        let cand = sanitize_cow(tail);
+        if is_legal_ident(cand.as_ref()) {
+            return cand.into_owned();
         }
     }
     let mut s = raw;
@@ -151,25 +151,25 @@ pub(super) fn clean_component_name(raw: &str) -> String {
 }
 
 pub(super) fn expr_mentions_ident(root: &Expr, target: &str) -> bool {
-    let san = sanitize(target);
+    let san = sanitize_cow(target);
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {
         if let Expr::Ident(s) | Expr::Temp { name: s, .. } = cur
-            && (s == target || (!san.is_empty() && s == &san))
+            && (s == target || (!san.is_empty() && s == san.as_ref()))
         {
             return true;
         }
-        stack.extend(erek_decompile::sugar::expr_children(cur));
+        push_expr_children(cur, &mut stack);
     }
     false
 }
 
 pub(super) fn substitute_ident_in_expr(root: &mut Expr, target: &str, replacement: &Expr) {
-    let san = sanitize(target);
+    let san = sanitize_cow(target);
     let mut stack: Vec<&mut Expr> = vec![root];
     while let Some(cur) = stack.pop() {
         if let Expr::Ident(s) | Expr::Temp { name: s, .. } = cur
-            && (s == target || (!san.is_empty() && s == &san))
+            && (s == target || (!san.is_empty() && s == san.as_ref()))
         {
             *cur = replacement.clone();
             continue;
@@ -183,26 +183,27 @@ pub(super) fn expr_reaches_ident_in_env(
     target: &str,
     env: &BTreeMap<String, Expr>,
 ) -> bool {
-    let san = sanitize(target);
+    let san = sanitize_cow(target);
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut stack: Vec<&Expr> = vec![root];
     while let Some(cur) = stack.pop() {
         if let Expr::Ident(s) | Expr::Temp { name: s, .. } = cur {
-            if s == target || (!san.is_empty() && s == &san) {
+            if s == target || (!san.is_empty() && s == san.as_ref()) {
                 return true;
             }
             if visited.len() < 16 && visited.insert(s.clone()) {
-                let s_san = sanitize(s);
-                if let Some(next) = env
-                    .get(s.as_str())
-                    .or_else(|| (!s_san.is_empty()).then(|| env.get(&s_san)).flatten())
-                    && !matches!(next, Expr::Class { .. })
+                let s_san = sanitize_cow(s);
+                if let Some(next) = env.get(s.as_str()).or_else(|| {
+                    (!s_san.is_empty())
+                        .then(|| env.get(s_san.as_ref()))
+                        .flatten()
+                }) && !matches!(next, Expr::Class { .. })
                 {
                     stack.push(next);
                 }
             }
         }
-        stack.extend(erek_decompile::sugar::expr_children(cur));
+        push_expr_children(cur, &mut stack);
     }
     false
 }
@@ -218,13 +219,13 @@ pub(super) fn resolve_self_referential_binding(
     if !expr_reaches_ident_in_env(v, name, env) {
         return Some(v.clone());
     }
-    let san = sanitize(name);
+    let san = sanitize_cow(name);
     let mut cur = v.clone();
     for _ in 0..8 {
         if expr_mentions_ident(&cur, name) {
             let prev = env
                 .get(name)
-                .or_else(|| (!san.is_empty()).then(|| env.get(&san)).flatten())?;
+                .or_else(|| (!san.is_empty()).then(|| env.get(san.as_ref())).flatten())?;
             if matches!(prev, Expr::Class { .. }) || expr_reaches_ident_in_env(prev, name, env) {
                 return None;
             }
@@ -236,24 +237,25 @@ pub(super) fn resolve_self_referential_binding(
         // Inline one hop of any intermediate alias in `cur` that reaches `name`.
         let mut to_inline: Vec<(String, Expr)> = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut stack = vec![&cur];
+        let mut stack: Vec<&Expr> = vec![&cur];
         while let Some(node) = stack.pop() {
             if let Expr::Ident(s) | Expr::Temp { name: s, .. } = node
                 && s != name
-                && (san.is_empty() || s != &san)
+                && (san.is_empty() || s != san.as_ref())
                 && seen.insert(s.clone())
             {
-                let s_san = sanitize(s);
-                if let Some(next) = env
-                    .get(s.as_str())
-                    .or_else(|| (!s_san.is_empty()).then(|| env.get(&s_san)).flatten())
-                    && !matches!(next, Expr::Class { .. })
+                let s_san = sanitize_cow(s);
+                if let Some(next) = env.get(s.as_str()).or_else(|| {
+                    (!s_san.is_empty())
+                        .then(|| env.get(s_san.as_ref()))
+                        .flatten()
+                }) && !matches!(next, Expr::Class { .. })
                     && expr_reaches_ident_in_env(next, name, env)
                 {
                     to_inline.push((s.clone(), next.clone()));
                 }
             }
-            stack.extend(erek_decompile::sugar::expr_children(node));
+            push_expr_children(node, &mut stack);
         }
         if to_inline.is_empty() {
             return None;
@@ -265,13 +267,18 @@ pub(super) fn resolve_self_referential_binding(
     (!expr_reaches_ident_in_env(&cur, name, env)).then_some(cur)
 }
 
-fn bind_in_const_map(name: &str, mutable: bool, v: &Expr, map: &mut BTreeMap<String, Expr>) {
-    let san = sanitize(name);
+pub(super) fn bind_in_const_map(
+    name: &str,
+    mutable: bool,
+    v: &Expr,
+    map: &mut BTreeMap<String, Expr>,
+) {
+    let san = sanitize_cow(name);
     if expr_reaches_ident_in_env(v, name, map) {
         if let Some(sub) = resolve_self_referential_binding(name, v, map) {
             map.insert(name.to_string(), sub.clone());
-            if !san.is_empty() && san != name {
-                map.insert(san, sub);
+            if !san.is_empty() && san.as_ref() != name {
+                map.insert(san.into_owned(), sub);
             }
         }
         return;
@@ -281,8 +288,8 @@ fn bind_in_const_map(name: &str, mutable: bool, v: &Expr, map: &mut BTreeMap<Str
     } else {
         map.insert(name.to_string(), v.clone());
     }
-    if !san.is_empty() && san != name {
-        map.entry(san).or_insert_with(|| v.clone());
+    if !san.is_empty() && san.as_ref() != name {
+        map.entry(san.into_owned()).or_insert_with(|| v.clone());
     }
 }
 
@@ -569,7 +576,7 @@ fn scan_ctor_locals_and_props(
             return;
         }
         let delta = if force_multi { 2 } else { 1 };
-        let san = sanitize(raw_name);
+        let san = sanitize_cow(raw_name);
         let mut record_key = |key: String| {
             scan.local_decl_names.insert(key.clone());
             let count = scan.local_write_counts.entry(key.clone()).or_insert(0);
@@ -583,8 +590,8 @@ fn scan_ctor_locals_and_props(
             }
         };
         record_key(raw_name.to_string());
-        if !san.is_empty() && san != raw_name {
-            record_key(san);
+        if !san.is_empty() && san.as_ref() != raw_name {
+            record_key(san.into_owned());
         }
     };
 
@@ -811,7 +818,7 @@ pub(super) fn collect_this_aliases(nodes: &[SNode], aliases: &mut BTreeSet<Strin
             if let Some((name, value)) = binding {
                 let is_alias = match value {
                     Expr::Ident(src) | Expr::Temp { name: src, .. } => {
-                        aliases.contains(src) || aliases.contains(&sanitize(src))
+                        aliases.contains(src) || aliases.contains(sanitize_cow(src).as_ref())
                     }
                     other => is_super_call_expr(other),
                 };
@@ -819,8 +826,8 @@ pub(super) fn collect_this_aliases(nodes: &[SNode], aliases: &mut BTreeSet<Strin
                     if aliases.insert(name.to_string()) {
                         grew = true;
                     }
-                    let san = sanitize(name);
-                    if aliases.insert(san) {
+                    let san = sanitize_cow(name);
+                    if san.as_ref() != name && aliases.insert(san.into_owned()) {
                         grew = true;
                     }
                 }
@@ -1064,7 +1071,10 @@ fn collect_phi_and_branch_assigns(nodes: &[SNode]) -> BTreeMap<String, Vec<Expr>
                             }
                             Leaf::Raw(Stmt::LexStore { name, value, .. }) if in_if => {
                                 map.entry(name.clone()).or_default().push(value.clone());
-                                map.entry(sanitize(name)).or_default().push(value.clone());
+                                let san = sanitize_cow(name);
+                                if san.as_ref() != name {
+                                    map.entry(san.into_owned()).or_default().push(value.clone());
+                                }
                             }
                             _ => {}
                         }
@@ -1616,8 +1626,10 @@ fn is_ctor_param_or_local(
     if ctor_param_names.contains(name) || local_decl_names.contains(name) {
         return true;
     }
-    let san = sanitize(name);
-    !san.is_empty() && (ctor_param_names.contains(&san) || local_decl_names.contains(&san))
+    let san = sanitize_cow(name);
+    !san.is_empty()
+        && san.as_ref() != name
+        && (ctor_param_names.contains(san.as_ref()) || local_decl_names.contains(san.as_ref()))
 }
 
 fn collect_closure_shadowed_names(
@@ -1630,9 +1642,9 @@ fn collect_closure_shadowed_names(
         let stripped = raw.trim_start_matches("...").trim();
         if !stripped.is_empty() {
             set.insert(stripped.to_string());
-            let san = sanitize(stripped);
-            if !san.is_empty() {
-                set.insert(san);
+            let san = sanitize_cow(stripped);
+            if !san.is_empty() && san.as_ref() != stripped {
+                set.insert(san.into_owned());
             }
         }
     };
@@ -1731,6 +1743,7 @@ fn expr_depends_on_ctor_param(
     }
     let empty_locals = BTreeSet::new();
     let mut stack: Vec<(&Expr, bool)> = vec![(root, false)];
+    let mut child_buf: Vec<&Expr> = Vec::new();
     let mut visited_idents: BTreeSet<String> = BTreeSet::new();
     let mut closure_work: Vec<(erek_ir::FuncId, bool, BTreeSet<String>)> = Vec::new();
     let mut visited_closures: BTreeSet<erek_ir::FuncId> = BTreeSet::new();
@@ -1822,7 +1835,9 @@ fn expr_depends_on_ctor_param(
             }
             _ => {}
         }
-        for child in erek_decompile::sugar::expr_children(cur) {
+        child_buf.clear();
+        push_expr_children(cur, &mut child_buf);
+        for &child in &child_buf {
             stack.push((child, under_call));
         }
     }
@@ -1831,12 +1846,10 @@ fn expr_depends_on_ctor_param(
         if em.module().func(child_fid).is_none() {
             continue;
         }
-        let body = {
-            let pre = em.peek_prepared(child_fid, false);
-            let rf = pre.rf();
-            collect_closure_shadowed_names(&rf.params, rf.hidden_params, pre.body(), &mut shadowed);
-            pre.body().to_vec()
-        };
+        let pre = em.peek_prepared(child_fid, false);
+        let rf = pre.rf();
+        collect_closure_shadowed_names(&rf.params, rf.hidden_params, pre.body(), &mut shadowed);
+        let body = pre.body();
         let is_closure_this = |e: &Expr, shad: &BTreeSet<String>| -> bool {
             matches!(
                 e,
@@ -1844,14 +1857,14 @@ fn expr_depends_on_ctor_param(
                     if s == "this"
                         || (!shad.contains(s)
                             && {
-                                let san = sanitize(s);
-                                san.is_empty() || !shad.contains(&san)
+                                let san = sanitize_cow(s);
+                                san.is_empty() || !shad.contains(san.as_ref())
                             }
                             && this_aliases.contains(s))
             )
         };
         let mut exprs: Vec<&Expr> = Vec::new();
-        let mut nstack: Vec<&[SNode]> = vec![body.as_slice()];
+        let mut nstack: Vec<&[SNode]> = vec![body];
         while let Some(seq) = nstack.pop() {
             for n in seq {
                 match n {
@@ -1863,9 +1876,9 @@ fn expr_depends_on_ctor_param(
                                     Stmt::LexStore { name: target, .. }
                                     | Stmt::PhiAssign { target, .. },
                                 ) => {
-                                    let san = sanitize(target);
+                                    let san = sanitize_cow(target);
                                     if !shadowed.contains(target)
-                                        && (san.is_empty() || !shadowed.contains(&san))
+                                        && (san.is_empty() || !shadowed.contains(san.as_ref()))
                                         && is_ctor_param_or_local(
                                             target,
                                             ctor_param_names,
@@ -1877,7 +1890,7 @@ fn expr_depends_on_ctor_param(
                                 }
                                 _ => {}
                             }
-                            exprs.extend(erek_decompile::sugar::leaf_exprs(l));
+                            exprs.extend(leaf_exprs(l));
                         }
                     }
                     SNode::Block(b) | SNode::Labeled { body: b, .. } => nstack.push(b),
@@ -1982,10 +1995,10 @@ fn expr_depends_on_ctor_param(
                     if is_sync && !unhoisted_props.is_empty() && is_closure_this(cur, &shadowed) {
                         return true;
                     }
-                    let san = sanitize(s);
+                    let san = sanitize_cow(s);
                     if s != "this"
                         && !shadowed.contains(s)
-                        && (san.is_empty() || !shadowed.contains(&san))
+                        && (san.is_empty() || !shadowed.contains(san.as_ref()))
                         && is_ctor_param_or_local(s, ctor_param_names, &empty_locals)
                     {
                         return true;
@@ -1999,7 +2012,7 @@ fn expr_depends_on_ctor_param(
                 }
                 _ => {}
             }
-            exprs.extend(erek_decompile::sugar::expr_children(cur));
+            push_expr_children(cur, &mut exprs);
         }
     }
     false
@@ -2074,6 +2087,7 @@ fn observed_expr_cannot_hoist(
     let mut visited_temps: BTreeSet<String> = BTreeSet::new();
     let mut closure_work: Vec<(erek_ir::FuncId, bool, BTreeSet<String>)> = Vec::new();
     let mut visited_closures: BTreeSet<erek_ir::FuncId> = BTreeSet::new();
+    let mut child_buf: Vec<&Expr> = Vec::new();
 
     while let Some((cur, under_call)) = sync_exprs.pop() {
         if is_this_alias_expr(cur, &scan.safe_local_env, this_aliases) {
@@ -2173,7 +2187,9 @@ fn observed_expr_cannot_hoist(
             }
             _ => {}
         }
-        for child in erek_decompile::sugar::expr_children(cur) {
+        child_buf.clear();
+        push_expr_children(cur, &mut child_buf);
+        for &child in &child_buf {
             sync_exprs.push((child, under_call));
         }
     }
@@ -2182,12 +2198,10 @@ fn observed_expr_cannot_hoist(
         if em.module().func(child_fid).is_none() {
             continue;
         }
-        let body = {
-            let pre = em.peek_prepared(child_fid, false);
-            let rf = pre.rf();
-            collect_closure_shadowed_names(&rf.params, rf.hidden_params, pre.body(), &mut shadowed);
-            pre.body().to_vec()
-        };
+        let pre = em.peek_prepared(child_fid, false);
+        let rf = pre.rf();
+        collect_closure_shadowed_names(&rf.params, rf.hidden_params, pre.body(), &mut shadowed);
+        let body = pre.body();
         let is_closure_this = |e: &Expr, shad: &BTreeSet<String>| -> bool {
             matches!(
                 e,
@@ -2195,14 +2209,14 @@ fn observed_expr_cannot_hoist(
                     if s == "this"
                         || (!shad.contains(s)
                             && {
-                                let san = sanitize(s);
-                                san.is_empty() || !shad.contains(&san)
+                                let san = sanitize_cow(s);
+                                san.is_empty() || !shad.contains(san.as_ref())
                             }
                             && this_aliases.contains(s))
             )
         };
         let mut exprs: Vec<&Expr> = Vec::new();
-        let mut nstack: Vec<&[SNode]> = vec![body.as_slice()];
+        let mut nstack: Vec<&[SNode]> = vec![body];
         while let Some(seq) = nstack.pop() {
             for n in seq {
                 match n {
@@ -2214,10 +2228,10 @@ fn observed_expr_cannot_hoist(
                                     Stmt::LexStore { name: target, .. }
                                     | Stmt::PhiAssign { target, .. },
                                 ) => {
-                                    let san = sanitize(target);
+                                    let san = sanitize_cow(target);
                                     if target != "this"
                                         && !shadowed.contains(target)
-                                        && (san.is_empty() || !shadowed.contains(&san))
+                                        && (san.is_empty() || !shadowed.contains(san.as_ref()))
                                         && is_ctor_param_or_local(
                                             target,
                                             ctor_param_names,
@@ -2229,7 +2243,7 @@ fn observed_expr_cannot_hoist(
                                 }
                                 _ => {}
                             }
-                            exprs.extend(erek_decompile::sugar::leaf_exprs(l));
+                            exprs.extend(leaf_exprs(l));
                         }
                     }
                     SNode::Block(b) | SNode::Labeled { body: b, .. } => nstack.push(b),
@@ -2344,10 +2358,10 @@ fn observed_expr_cannot_hoist(
                     if is_sync && !unhoisted_props.is_empty() && is_closure_this(cur, &shadowed) {
                         return true;
                     }
-                    let san = sanitize(s);
+                    let san = sanitize_cow(s);
                     if s != "this"
                         && !shadowed.contains(s)
-                        && (san.is_empty() || !shadowed.contains(&san))
+                        && (san.is_empty() || !shadowed.contains(san.as_ref()))
                         && is_ctor_param_or_local(s, ctor_param_names, &scan.local_decl_names)
                     {
                         return true;
@@ -2361,7 +2375,7 @@ fn observed_expr_cannot_hoist(
                 }
                 _ => {}
             }
-            exprs.extend(erek_decompile::sugar::expr_children(cur));
+            push_expr_children(cur, &mut exprs);
         }
     }
 

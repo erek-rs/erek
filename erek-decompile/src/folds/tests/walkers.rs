@@ -480,10 +480,31 @@ fn all_exprs() -> Vec<(Expr, usize)> {
 
 #[test]
 fn expr_children_tables_cover_every_expr_kind() {
-    for (e, want) in all_exprs() {
-        assert_eq!(expr_children(&e).len(), want, "{e:?}");
+    let specimens = all_exprs();
+    let mut prealloc_fwd: Vec<&Expr> = Vec::with_capacity(16);
+    let mut prealloc_rev: Vec<&Expr> = Vec::with_capacity(16);
+    let fwd_cap = prealloc_fwd.capacity();
+    let rev_cap = prealloc_rev.capacity();
+    for (e, want) in &specimens {
+        let expected = expr_children(e);
+        assert_eq!(expected.len(), *want, "{e:?}");
+        prealloc_fwd.clear();
+        push_expr_children(e, &mut prealloc_fwd);
+        assert_eq!(prealloc_fwd.capacity(), fwd_cap);
+        assert_eq!(prealloc_fwd.len(), expected.len());
+        for (a, b) in prealloc_fwd.iter().zip(expected.iter()) {
+            assert!(std::ptr::eq(*a, *b));
+        }
+
+        prealloc_rev.clear();
+        push_expr_children_rev(e, &mut prealloc_rev);
+        assert_eq!(prealloc_rev.capacity(), rev_cap);
+        assert_eq!(prealloc_rev.len(), expected.len());
+        for (a, b) in prealloc_rev.iter().zip(expected.iter().rev()) {
+            assert!(std::ptr::eq(*a, *b));
+        }
     }
-    for (mut e, want) in all_exprs() {
+    for (mut e, want) in specimens {
         {
             let kids = expr_children_mut(&mut e);
             assert_eq!(kids.len(), want, "{e:?}");

@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use erek_decompile::sugar::{Emitter, Expr, Leaf, Lit, ObjEntry, SNode, Stmt, is_legal_ident};
+use erek_decompile::sugar::{
+    Emitter, Expr, Leaf, Lit, ObjEntry, SNode, Stmt, is_legal_ident, leaf_exprs, push_expr_children,
+};
 
 use super::fields::{ArkUiExprCtx, resolve_expr};
 use super::raw_ident_of;
@@ -381,12 +383,14 @@ fn rewrite_arkui_expr(
 
 /// Return `true` if `nodes` contains any `__ob_<prop>` property read or store
 /// for `prop` in `ob_names`.
-pub(super) fn nodes_mention_ob_prop(nodes: &[SNode], ob_names: &BTreeSet<String>) -> bool {
-    if ob_names.is_empty() {
-        return false;
-    }
-    let expr_mentions = |root: &Expr| -> bool {
-        let mut estack = vec![root];
+pub(super) fn nodes_mention_ob_prop<'a>(nodes: &'a [SNode], ob_names: &BTreeSet<String>) -> bool {
+    fn expr_mentions<'a>(
+        root: &'a Expr,
+        estack: &mut Vec<&'a Expr>,
+        ob_names: &BTreeSet<String>,
+    ) -> bool {
+        estack.clear();
+        estack.push(root);
         while let Some(cur) = estack.pop() {
             if let Expr::PropName { name, .. } = cur
                 && let Some(s) = name.strip_prefix("__ob_")
@@ -394,11 +398,16 @@ pub(super) fn nodes_mention_ob_prop(nodes: &[SNode], ob_names: &BTreeSet<String>
             {
                 return true;
             }
-            estack.extend(erek_decompile::sugar::expr_children(cur));
+            push_expr_children(cur, estack);
         }
         false
-    };
-    let mut nstack: Vec<&[SNode]> = vec![nodes];
+    }
+
+    if ob_names.is_empty() {
+        return false;
+    }
+    let mut estack: Vec<&'a Expr> = Vec::new();
+    let mut nstack: Vec<&'a [SNode]> = vec![nodes];
     while let Some(seq) = nstack.pop() {
         for n in seq {
             match n {
@@ -410,8 +419,8 @@ pub(super) fn nodes_mention_ob_prop(nodes: &[SNode], ob_names: &BTreeSet<String>
                         {
                             return true;
                         }
-                        for e in erek_decompile::sugar::leaf_exprs(l) {
-                            if expr_mentions(e) {
+                        for e in leaf_exprs(l) {
+                            if expr_mentions(e, &mut estack, ob_names) {
                                 return true;
                             }
                         }
@@ -422,32 +431,35 @@ pub(super) fn nodes_mention_ob_prop(nodes: &[SNode], ob_names: &BTreeSet<String>
                     then,
                     otherwise,
                 } => {
-                    if expr_mentions(cond) {
+                    if expr_mentions(cond, &mut estack, ob_names) {
                         return true;
                     }
                     nstack.push(otherwise);
                     nstack.push(then);
                 }
                 SNode::While { cond, body, .. } => {
-                    if cond.as_ref().is_some_and(expr_mentions) {
+                    if cond
+                        .as_ref()
+                        .is_some_and(|c| expr_mentions(c, &mut estack, ob_names))
+                    {
                         return true;
                     }
                     nstack.push(body);
                 }
                 SNode::DoWhile { body, cond, .. } => {
-                    if expr_mentions(cond) {
+                    if expr_mentions(cond, &mut estack, ob_names) {
                         return true;
                     }
                     nstack.push(body);
                 }
                 SNode::ForOf { iter, body, .. } => {
-                    if expr_mentions(iter) {
+                    if expr_mentions(iter, &mut estack, ob_names) {
                         return true;
                     }
                     nstack.push(body);
                 }
                 SNode::ForIn { obj, body, .. } => {
-                    if expr_mentions(obj) {
+                    if expr_mentions(obj, &mut estack, ob_names) {
                         return true;
                     }
                     nstack.push(body);
@@ -468,12 +480,12 @@ pub(super) fn nodes_mention_ob_prop(nodes: &[SNode], ob_names: &BTreeSet<String>
                     nstack.push(body);
                 }
                 SNode::Switch { disc, cases } => {
-                    if expr_mentions(disc) {
+                    if expr_mentions(disc, &mut estack, ob_names) {
                         return true;
                     }
                     for c in cases {
                         for t in &c.tests {
-                            if expr_mentions(t) {
+                            if expr_mentions(t, &mut estack, ob_names) {
                                 return true;
                             }
                         }

@@ -313,6 +313,47 @@ impl<'m> Emitter<'m> {
         }
 
         let Some(p) = inline_pool.get(&func) else {
+            *self
+                .stats
+                .fallback_comments
+                .entry("InlinePoolMiss")
+                .or_insert(0) += 1;
+            self.current_fn_has_fallback = true;
+            let owned_rf = match self.index {
+                Some(idx) => crate::recover::recover_func_with_index(self.module, func, idx),
+                None => crate::recover::recover_func(self.module, func),
+            };
+            let EmittedParamsRet {
+                params,
+                ret_annotation: mut ret,
+            } = if self.current_dialect == erek_ir::Dialect::StaticArkTS {
+                self.format_static_params_ret_ex(&owned_rf, style.arrow, false)
+            } else {
+                self.params_ret(&owned_rf)
+            };
+            if style.drop_ret_ty {
+                ret.clear();
+            }
+            if style.open_paren {
+                out.push('(');
+            }
+            out.push_str(&params);
+            out.push(')');
+            out.push_str(&ret);
+            out.push_str(if style.arrow { " => {\n" } else { " {\n" });
+            self.record_anchor_in_buf(
+                out,
+                hdr_start,
+                out.len(),
+                crate::anchor::AnchorTarget::Function(func),
+                crate::anchor::AnchorPrecision::FunctionHeader,
+                true,
+            );
+            out.push_str(&format!(
+                "{body_pad}/* fallback InlinePoolMiss: missing prepared inline function fn#{} */\n",
+                func.index()
+            ));
+            out.push_str(&style.closing);
             self.emitting_funcs.remove(&func);
             return;
         };
@@ -1543,6 +1584,12 @@ impl<'m> Emitter<'m> {
             if let Some(cprep) = pool.get(&cfid) {
                 collect_referenced_lex_names_in_nodes(&cprep.body, &mut child_refs);
                 super::stmt::scan_nodes_inline_funcs(method_refs, &cprep.body, &mut work);
+            } else if self.shared_inline_cache.has_summary(cfid) {
+                for cand in &candidates {
+                    if self.shared_inline_cache.subtree_reads_or_writes(cfid, cand) {
+                        child_refs.insert(cand.clone());
+                    }
+                }
             }
         }
 
@@ -1625,17 +1672,19 @@ fn collect_declared_names_in_nodes(nodes: &[SNode]) -> HashSet<String> {
 }
 
 fn collect_referenced_lex_names_in_nodes(nodes: &[SNode], out: &mut HashSet<String>) {
-    fn collect_expr(root: &Expr, out: &mut HashSet<String>) {
-        let mut stack = vec![root];
+    fn collect_expr<'a>(root: &'a Expr, stack: &mut Vec<&'a Expr>, out: &mut HashSet<String>) {
+        stack.push(root);
         while let Some(cur) = stack.pop() {
             if let Expr::Ident(n) = cur
                 && super::is_fallback_lexenv_name(n)
+                && !out.contains(n)
             {
                 out.insert(n.clone());
             }
-            stack.extend(crate::folds::expr_children(cur));
+            crate::folds::push_expr_children(cur, stack);
         }
     }
+    let mut estack: Vec<&Expr> = Vec::new();
     let mut stack: Vec<&[SNode]> = vec![nodes];
     while let Some(slice) = stack.pop() {
         for n in slice {
@@ -1644,21 +1693,23 @@ fn collect_referenced_lex_names_in_nodes(nodes: &[SNode], out: &mut HashSet<Stri
                     for l in leaves {
                         match l {
                             Leaf::Raw(Stmt::LexStore { name, value, .. }) => {
-                                let clean = sanitize(name);
-                                if super::is_fallback_lexenv_name(&clean) {
-                                    out.insert(clean);
+                                let clean = crate::legalize::sanitize_cow(name);
+                                if super::is_fallback_lexenv_name(&clean)
+                                    && !out.contains(clean.as_ref())
+                                {
+                                    out.insert(clean.into_owned());
                                 }
-                                collect_expr(value, out);
+                                collect_expr(value, &mut estack, out);
                             }
                             Leaf::Assign { target, value } => {
-                                if super::is_fallback_lexenv_name(target) {
+                                if super::is_fallback_lexenv_name(target) && !out.contains(target) {
                                     out.insert(target.clone());
                                 }
-                                collect_expr(value, out);
+                                collect_expr(value, &mut estack, out);
                             }
                             _ => {
                                 for e in crate::folds::leaf_exprs(l) {
-                                    collect_expr(e, out);
+                                    collect_expr(e, &mut estack, out);
                                 }
                             }
                         }
@@ -1669,26 +1720,26 @@ fn collect_referenced_lex_names_in_nodes(nodes: &[SNode], out: &mut HashSet<Stri
                     then,
                     otherwise,
                 } => {
-                    collect_expr(cond, out);
+                    collect_expr(cond, &mut estack, out);
                     stack.push(otherwise);
                     stack.push(then);
                 }
                 SNode::While { cond, body, .. } => {
                     if let Some(c) = cond {
-                        collect_expr(c, out);
+                        collect_expr(c, &mut estack, out);
                     }
                     stack.push(body);
                 }
                 SNode::DoWhile { body, cond, .. } => {
-                    collect_expr(cond, out);
+                    collect_expr(cond, &mut estack, out);
                     stack.push(body);
                 }
                 SNode::ForOf { iter, body, .. } => {
-                    collect_expr(iter, out);
+                    collect_expr(iter, &mut estack, out);
                     stack.push(body);
                 }
                 SNode::ForIn { obj, body, .. } => {
-                    collect_expr(obj, out);
+                    collect_expr(obj, &mut estack, out);
                     stack.push(body);
                 }
                 SNode::Block(b) | SNode::Labeled { body: b, .. } => stack.push(b),
@@ -1707,10 +1758,10 @@ fn collect_referenced_lex_names_in_nodes(nodes: &[SNode], out: &mut HashSet<Stri
                     stack.push(body);
                 }
                 SNode::Switch { disc, cases } => {
-                    collect_expr(disc, out);
+                    collect_expr(disc, &mut estack, out);
                     for c in cases {
                         for t in &c.tests {
-                            collect_expr(t, out);
+                            collect_expr(t, &mut estack, out);
                         }
                         stack.push(&c.body);
                     }
@@ -2428,7 +2479,7 @@ fn count_ssa_uses_in_nodes(nodes: &[SNode]) -> BTreeMap<erek_ir::ValueId, usize>
             if let Expr::Temp { value, .. } = cur {
                 *out.entry(*value).or_insert(0) += 1;
             }
-            stack.extend(crate::folds::expr_children(cur));
+            crate::folds::push_expr_children(cur, &mut stack);
         }
     }
     let mut out = BTreeMap::new();

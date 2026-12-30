@@ -2539,9 +2539,7 @@ impl<'a> Recover<'a> {
                                 let name = match self.catch_names.get(&v) {
                                     Some(n) => n.clone(),
                                     None => {
-                                        let n = self
-                                            .legal
-                                            .mint_avoiding("e", &self.referenced_bare_names);
+                                        let n = self.mint_fallback_ident("e");
                                         self.catch_names.insert(v, n.clone());
                                         n
                                     }

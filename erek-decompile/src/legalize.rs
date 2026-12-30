@@ -29,86 +29,84 @@
 //! Special forms (`this`, `super`, `new.target`, `globalThis`) never pass
 //! through here — they are not declared names.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-/// The reserved-word set: ES2022 keywords, future reserved words,
-/// strict-mode reserved words, and the shadow-hostile-but-legal trio
-/// (`undefined`, `arguments`, `eval`).
-const RESERVED: &[&str] = &[
-    // Keywords (ECMA-262 §12.7.2).
-    "await",
-    "break",
-    "case",
-    "catch",
-    "class",
-    "const",
-    "continue",
-    "debugger",
-    "default",
-    "delete",
-    "do",
-    "else",
-    "enum",
-    "export",
-    "extends",
-    "false",
-    "finally",
-    "for",
-    "function",
-    "if",
-    "import",
-    "in",
-    "instanceof",
-    "new",
-    "null",
-    "return",
-    "super",
-    "switch",
-    "this",
-    "throw",
-    "true",
-    "try",
-    "typeof",
-    "var",
-    "void",
-    "while",
-    "with",
-    "yield",
-    // Future reserved.
-    "enum",
-    // Strict-mode reserved.
-    "implements",
-    "interface",
-    "let",
-    "package",
-    "private",
-    "protected",
-    "public",
-    "static",
-    // Legal but shadow-hostile.
-    "undefined",
-    "arguments",
-    "eval",
-];
+use crate::ident_set_dag::IdentSetDag;
 
-/// Whether `s` is a reserved (or shadow-hostile) word.
+/// Whether `s` is a reserved (or shadow-hostile) word: ES2022 keywords,
+/// future reserved words, strict-mode reserved words, and the
+/// shadow-hostile-but-legal trio (`undefined`, `arguments`, `eval`).
+#[inline]
+#[must_use]
 pub fn is_reserved(s: &str) -> bool {
-    RESERVED.contains(&s)
+    matches!(
+        s,
+        // Keywords (ECMA-262 §12.7.2) & future reserved.
+        "await"
+            | "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+            | "yield"
+            // Strict-mode reserved.
+            | "implements"
+            | "interface"
+            | "let"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "static"
+            // Legal but shadow-hostile.
+            | "undefined"
+            | "arguments"
+            | "eval"
+    )
 }
 
-/// The non-writable, non-configurable VALUE properties of the global
-/// object (ECMA-262 §19.1; the complete list is `undefined`, `NaN`,
-/// `Infinity` — `undefined` is already covered by [`RESERVED`]). Every
-/// other global property (writable) can be shadowed by a local binding
-/// without es2abc miscompiling the declaration; these cannot.
-const NONWRITABLE_GLOBALS: &[&str] = &["Infinity", "NaN"];
-
-/// Whether `s` names a non-writable global value property — legal to
-/// REFERENCE (`Number.NaN`, a bare `NaN` read), never legal to DECLARE
-/// under es2abc (the binding's initializer compiles as a store to the
-/// read-only global → runtime TypeError; N74).
+/// Whether `s` names a non-writable, non-configurable global value property
+/// (ECMA-262 §19.1: `Infinity`, `NaN`; `undefined` is already in
+/// [`is_reserved`]) — legal to REFERENCE (`Number.NaN`, a bare `NaN` read),
+/// never legal to DECLARE under es2abc (the binding's initializer compiles as
+/// a store to the read-only global → runtime TypeError; N74).
+#[inline]
+#[must_use]
 pub fn is_nonwritable_global(s: &str) -> bool {
-    NONWRITABLE_GLOBALS.contains(&s)
+    matches!(s, "Infinity" | "NaN")
 }
 
 /// Whether `s` is already a valid, non-reserved JS identifier.
@@ -177,11 +175,26 @@ pub fn unmangle_es2abc_name(raw: &str) -> Option<&str> {
     }
 }
 
-/// Sanitize `raw` into a valid, non-reserved identifier shape (rule 1+2,
-/// WITHOUT collision handling): invalid characters become `_`, an empty
-/// result becomes `"_"`, a reserved word or non-writable global
-/// (`is_nonwritable_global`, rule 2b) gets a trailing `_`.
-pub fn sanitize(raw: &str) -> String {
+/// Sanitize `raw` into a valid, non-reserved identifier shape (rules 1, 2,
+/// and 2b, WITHOUT collision handling), borrowing `raw` directly with zero
+/// heap allocation whenever `raw` is already a non-empty, valid, non-reserved,
+/// writable-global JS identifier.
+#[must_use]
+pub fn sanitize_cow(raw: &str) -> Cow<'_, str> {
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else {
+        return Cow::Borrowed("_");
+    };
+    if is_ident_start(first) && chars.all(is_ident_part) {
+        if !is_reserved(raw) && !is_nonwritable_global(raw) {
+            return Cow::Borrowed(raw);
+        }
+        let mut out = String::with_capacity(raw.len() + 1);
+        out.push_str(raw);
+        out.push('_');
+        return Cow::Owned(out);
+    }
+
     let mut out = String::with_capacity(raw.len() + 1);
     for (i, c) in raw.chars().enumerate() {
         let ok = if i == 0 {
@@ -191,19 +204,23 @@ pub fn sanitize(raw: &str) -> String {
         };
         out.push(if ok { c } else { '_' });
     }
-    if out.is_empty() {
-        out.push('_');
-    }
-    // A leading digit slipped through when `raw` started with one: the
-    // first-char rule replaced it with `_` only if it wasn't a valid
-    // start — digits aren't, so this is already handled. Double-check:
     if out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         out.insert(0, '_');
     }
     if is_reserved(&out) || is_nonwritable_global(&out) {
         out.push('_');
     }
-    out
+    Cow::Owned(out)
+}
+
+/// Sanitize `raw` into a valid, non-reserved identifier shape (rule 1+2,
+/// WITHOUT collision handling): invalid characters become `_`, an empty
+/// result becomes `"_"`, a reserved word or non-writable global
+/// (`is_nonwritable_global`, rule 2b) gets a trailing `_`.
+#[inline]
+#[must_use]
+pub fn sanitize(raw: &str) -> String {
+    sanitize_cow(raw).into_owned()
 }
 
 /// A per-function legalizer: sanitizes AND disambiguates against every
@@ -212,6 +229,19 @@ pub fn sanitize(raw: &str) -> String {
 pub struct Legalizer {
     used: HashSet<String>,
     next_suffix: HashMap<String, u32>,
+    reserved_trie: Option<(Arc<IdentSetDag>, u32)>,
+}
+
+#[inline]
+fn is_name_used(
+    used: &HashSet<String>,
+    reserved_trie: &Option<(Arc<IdentSetDag>, u32)>,
+    name: &str,
+) -> bool {
+    used.contains(name)
+        || reserved_trie
+            .as_ref()
+            .is_some_and(|(dag, trie)| dag.contains_str(*trie, name))
 }
 
 impl Legalizer {
@@ -220,19 +250,77 @@ impl Legalizer {
         Self::default()
     }
 
+    #[inline]
+    fn is_used(&self, name: &str) -> bool {
+        is_name_used(&self.used, &self.reserved_trie, name)
+    }
+
     /// Mint a legal, collision-free identifier from `raw`. Deterministic:
     /// the same sequence of calls yields the same names.
     pub fn mint(&mut self, raw: &str) -> String {
-        let base = sanitize(raw);
-        if self.used.insert(base.clone()) {
-            return base;
+        let base = sanitize_cow(raw);
+        if !self.is_used(base.as_ref()) {
+            let owned = base.into_owned();
+            self.used.insert(owned.clone());
+            return owned;
         }
-        let next = self.next_suffix.entry(base.clone()).or_insert(1);
+        if let Some(next) = self.next_suffix.get_mut(base.as_ref()) {
+            loop {
+                let n = *next;
+                *next = n.saturating_add(1);
+                let candidate = format!("{base}${n}");
+                if !is_name_used(&self.used, &self.reserved_trie, &candidate) {
+                    self.used.insert(candidate.clone());
+                    return candidate;
+                }
+            }
+        }
+        let mut next_n = 1u32;
         loop {
-            let n = *next;
-            *next = n.saturating_add(1);
+            let n = next_n;
+            next_n = n.saturating_add(1);
             let candidate = format!("{base}${n}");
-            if self.used.insert(candidate.clone()) {
+            if !self.is_used(&candidate) {
+                self.next_suffix.insert(base.into_owned(), next_n);
+                self.used.insert(candidate.clone());
+                return candidate;
+            }
+        }
+    }
+
+    /// Mint a legal, collision-free identifier from `raw` that also avoids
+    /// every candidate rejected by `avoid`.
+    pub(crate) fn mint_avoiding_pred(
+        &mut self,
+        raw: &str,
+        mut avoid: impl FnMut(&str) -> bool,
+    ) -> String {
+        let base = sanitize_cow(raw);
+        if !avoid(base.as_ref()) && !self.is_used(base.as_ref()) {
+            let owned = base.into_owned();
+            self.used.insert(owned.clone());
+            return owned;
+        }
+        if let Some(next) = self.next_suffix.get_mut(base.as_ref()) {
+            loop {
+                let n = *next;
+                *next = n.saturating_add(1);
+                let candidate = format!("{base}${n}");
+                if !avoid(&candidate) && !is_name_used(&self.used, &self.reserved_trie, &candidate)
+                {
+                    self.used.insert(candidate.clone());
+                    return candidate;
+                }
+            }
+        }
+        let mut next_n = 1u32;
+        loop {
+            let n = next_n;
+            next_n = n.saturating_add(1);
+            let candidate = format!("{base}${n}");
+            if !avoid(&candidate) && !self.is_used(&candidate) {
+                self.next_suffix.insert(base.into_owned(), next_n);
+                self.used.insert(candidate.clone());
                 return candidate;
             }
         }
@@ -241,33 +329,32 @@ impl Legalizer {
     /// Mint a legal, collision-free identifier from `raw` that also avoids
     /// every name in `avoid` (used for synthetic fallback names so they
     /// never shadow referenced bare globals or outer bindings).
+    #[inline]
     pub(crate) fn mint_avoiding(&mut self, raw: &str, avoid: &HashSet<String>) -> String {
-        let base = sanitize(raw);
-        if !avoid.contains(&base) && self.used.insert(base.clone()) {
-            return base;
-        }
-        let next = self.next_suffix.entry(base.clone()).or_insert(1);
-        loop {
-            let n = *next;
-            *next = n.saturating_add(1);
-            let candidate = format!("{base}${n}");
-            if !avoid.contains(&candidate) && self.used.insert(candidate.clone()) {
-                return candidate;
-            }
-        }
+        self.mint_avoiding_pred(raw, |cand| avoid.contains(cand))
     }
 
     /// Reserve a name WITHOUT minting it (e.g. `this` must never be
     /// handed out as a temp name).
     pub fn reserve(&mut self, name: &str) {
-        self.used.insert(name.to_string());
+        if !self.is_used(name) {
+            self.used.insert(name.to_string());
+        }
+    }
+
+    /// Reserve every identifier in `trie` without copying strings (`O(1)`).
+    #[inline]
+    pub(crate) fn reserve_ident_trie(&mut self, dag: Arc<IdentSetDag>, trie: u32) {
+        if trie != 0 {
+            self.reserved_trie = Some((dag, trie));
+        }
     }
 
     /// True if `name` has already been minted or reserved in this scope.
     #[inline]
     #[must_use]
     pub(crate) fn is_taken(&self, name: &str) -> bool {
-        self.used.contains(name)
+        self.is_used(name)
     }
 }
 
@@ -293,6 +380,18 @@ mod tests {
         assert_eq!(sanitize("NaN1"), "NaN1"); // prefix, not the name
         assert_eq!(sanitize("$ok"), "$ok");
         assert_eq!(sanitize("_ok_2"), "_ok_2");
+        for ok_raw in ["foo", "$ok", "_ok_2", "NaN_", "NaN1", "αβγ"] {
+            let cow = sanitize_cow(ok_raw);
+            assert!(
+                matches!(cow, Cow::Borrowed(s) if std::ptr::eq(s, ok_raw)),
+                "expected zero-alloc Cow::Borrowed for {ok_raw:?}"
+            );
+        }
+        assert!(matches!(sanitize_cow(""), Cow::Borrowed("_")));
+        for mutated in ["class", "NaN", "Infinity", "undefined", "2fast", "a-b.c"] {
+            assert!(matches!(sanitize_cow(mutated), Cow::Owned(_)));
+            assert_eq!(sanitize_cow(mutated).as_ref(), sanitize(mutated));
+        }
     }
 
     #[test]

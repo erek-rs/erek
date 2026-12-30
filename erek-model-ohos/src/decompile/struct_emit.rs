@@ -6,12 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use erek_decompile::sugar::{
     ClassDecoratorPlan, ClassDecorators, ClassMember, ConstMethodRefCache, DecoratedMemberKey,
-    Emitter, Expr, Leaf, Lit, LogicalOp, MemberAttrs, ObjEntry, SNode, Stmt, TopLevelSugarEmit,
-    effective_kind, extract_ts_decorators, is_legal_ident, lex_decls, render_string, sanitize,
+    Emitter, Expr, Leaf, Lit, LogicalOp, MemberAttrs, ObjEntry, PreparedFunc, SNode, Stmt,
+    TopLevelSugarEmit, effective_kind, extract_ts_decorators, is_legal_ident, leaf_exprs,
+    lex_decls, push_expr_children, render_string, sanitize, sanitize_cow,
 };
 use erek_ir::consts::ConstView;
 use erek_ir::id::{ConstId, FuncId};
-use erek_ir::module::FunctionKind;
+use erek_ir::module::{Dialect, FunctionKind, Module};
 use erek_ir::op::CallKind;
 
 use crate::generated::arkui_tables::{
@@ -23,15 +24,23 @@ use super::fields::{
     ArkField, ArkUiExprCtx, FieldOwnerKind, base_ident, clean_component_name,
     collect_const_bindings, collect_this_aliases, extract_arkui_fields, extract_ctor_monitors,
     ident_of, is_arkui_field_decorator_kind, is_method_named, is_pure_hoistable_expr,
-    parse_arkui_decorator_expr, resolve_expr, string_lit, walk_ctor_stmts, walk_leaves,
+    parse_arkui_decorator_expr, resolve_expr, string_lit, walk_ctor_stmts,
 };
-use super::raw_ident_of;
+use super::scan::{
+    ArkUiModuleScan, FLAG_HAS_DEFINE_CLASS, FLAG_MAY_OBSERVE_CREATION, FLAG_MAY_PURE_STYLES,
+    FLAG_SUBTREE_HAS_DEFINE_CLASS, FLAG_TOP_ARKUI_MASK, MainBodyOverlay, arkui_scan_of,
+    collect_const_bindings_with_overlay, effective_leaf_from_parts, walk_leaves_with_overlay,
+};
 use super::ui_emit::{
     is_this_alias_expr, nodes_mention_ob_prop, render_call_args_clean, render_clean_expr,
     render_ui_nodes, rewrite_ob_props_in_nodes,
 };
 use super::ui_tree::{
     body_has_observe_creation, method_name_of, receiver_component_name, reconstruct_ui_body,
+};
+use super::{
+    inspect_arkui_main_plan_for_precompute, is_unwrappable_arkts_init_try,
+    precompute_active_arkui_seqs, raw_ident_of, seq_has_arkui_activity,
 };
 
 pub(super) const KNOWN_VOID_ARKUI_CLASS_DECORATORS: &[&str] = &[
@@ -125,21 +134,28 @@ pub(super) fn lookup_merged_class_decorators(
     if dec_plan.is_empty() {
         return None;
     }
-    let candidates = [
-        binding_name.to_string(),
-        sanitize(binding_name),
-        clean_component_name(binding_name),
-        class_expr_name.to_string(),
-        sanitize(class_expr_name),
-        clean_component_name(class_expr_name),
+    let b_san = sanitize_cow(binding_name);
+    let b_clean = clean_component_name(binding_name);
+    let c_san = sanitize_cow(class_expr_name);
+    let c_clean = clean_component_name(class_expr_name);
+    let candidates: [&str; 6] = [
+        binding_name,
+        b_san.as_ref(),
+        b_clean.as_str(),
+        class_expr_name,
+        c_san.as_ref(),
+        c_clean.as_str(),
     ];
-    let mut visited_keys = BTreeSet::new();
+    let mut visited_keys: [&str; 6] = [""; 6];
+    let mut visited_len = 0usize;
     let mut merged = ClassDecorators::default();
     for key in candidates {
-        if key.is_empty() || !visited_keys.insert(key.clone()) {
+        if key.is_empty() || visited_keys[..visited_len].contains(&key) {
             continue;
         }
-        if let Some(d) = dec_plan.get(&key) {
+        visited_keys[visited_len] = key;
+        visited_len += 1;
+        if let Some(d) = dec_plan.get(key) {
             for cd in &d.class_decorators {
                 if !merged.class_decorators.contains(cd) {
                     merged.class_decorators.push(cd.clone());
@@ -219,35 +235,43 @@ fn reclassify_arkui_field_decorators(
 
 /// Supplement [`extract_ts_decorators`] with `ets_loader`-specific chained class
 /// decorator bindings (`const c1 = __ReusableV2_Inner_Decorator__(Cls); const c2 = ComponentV2(c1);`)
-/// and 3-arg non-`undefined` member decorator calls (`Computed(proto, "prop", descObj)`).
-pub(super) fn supplement_arkui_decorators(
-    nodes: &mut Vec<SNode>,
+/// and 3-arg non-`undefined` member decorator calls (`Computed(proto, "prop", descObj)`)
+/// directly into `overlay` (`ClassDecoratorPlan::mark_consumed_leaf`) without
+/// cloning or mutating `nodes`.
+pub(super) fn supplement_arkui_decorators_with_overlay(
+    nodes: &[SNode],
     env: &BTreeMap<String, Expr>,
-    dec_plan: &mut ClassDecoratorPlan,
+    overlay: &mut MainBodyOverlay,
     class_aliases: &mut BTreeMap<String, String>,
     consumed_alias_temps: &mut BTreeSet<String>,
-) {
-    reclassify_arkui_field_decorators(dec_plan, env);
+) -> bool {
+    reclassify_arkui_field_decorators(&mut overlay.dec_plan, env);
 
     let mut proto_map: BTreeMap<String, String> = BTreeMap::new();
     let mut fac_env: BTreeMap<String, Expr> = BTreeMap::new();
 
-    // Seed `class_aliases` with every `Expr::Class` definition in `nodes`.
-    walk_leaves(nodes, &mut |leaf| {
+    // Seed `class_aliases` with every surviving `Expr::Class` definition in `nodes`.
+    walk_leaves_with_overlay(nodes, overlay, &mut |leaf| {
         if let Some((bname, Expr::Class { name: cname, .. })) = extract_leaf_class_def(leaf) {
             let root = bname.to_string();
             class_aliases.insert(bname.to_string(), root.clone());
-            class_aliases.insert(sanitize(bname), root.clone());
+            let b_san = sanitize_cow(bname);
+            if b_san.as_ref() != bname {
+                class_aliases.insert(b_san.into_owned(), root.clone());
+            }
             if !cname.is_empty() {
                 class_aliases.insert(cname.clone(), root.clone());
-                class_aliases.insert(sanitize(cname), root.clone());
+                let c_san = sanitize_cow(cname);
+                if c_san.as_ref() != cname {
+                    class_aliases.insert(c_san.into_owned(), root.clone());
+                }
                 class_aliases.insert(clean_component_name(cname), root);
             }
         }
     });
 
     if class_aliases.is_empty() {
-        return;
+        return false;
     }
 
     let resolve_cls_target = |e: &Expr,
@@ -260,18 +284,21 @@ pub(super) fn supplement_arkui_decorators(
                 let id = raw_ident_of(object)?;
                 let cls = class_aliases
                     .get(&id)
-                    .or_else(|| class_aliases.get(&sanitize(&id)))?;
+                    .or_else(|| class_aliases.get(sanitize_cow(&id).as_ref()))?;
                 Some((cls.clone(), false))
             }
             _ => {
                 if let Some(id) = raw_ident_of(e) {
-                    if let Some(cls) = proto_map.get(&id).or_else(|| proto_map.get(&sanitize(&id)))
+                    let id_san = sanitize_cow(&id);
+                    if let Some(cls) = proto_map
+                        .get(&id)
+                        .or_else(|| proto_map.get(id_san.as_ref()))
                     {
                         return Some((cls.clone(), false));
                     }
                     if let Some(cls) = class_aliases
                         .get(&id)
-                        .or_else(|| class_aliases.get(&sanitize(&id)))
+                        .or_else(|| class_aliases.get(id_san.as_ref()))
                     {
                         return Some((cls.clone(), true));
                     }
@@ -281,356 +308,484 @@ pub(super) fn supplement_arkui_decorators(
         }
     };
 
-    // Walk `SNode::Block` / `Labeled` / `Try` / `Stmts` mutably so void decorator calls
-    // are stripped in place and chained `const c1 = Dec(Cls)` temps are recorded.
-    let mut stack: Vec<&mut Vec<SNode>> = vec![nodes];
-    while let Some(seq) = stack.pop() {
-        for node in seq.iter_mut() {
-            match node {
-                SNode::Stmts(leaves) => {
-                    leaves.retain(|leaf| {
-                        // Record prototype aliases `const p = Cls.prototype` and class aliases.
-                        let decl_pair: Option<(&str, &Expr, bool)> = match leaf {
-                            Leaf::Decl {
-                                name,
-                                value: Some(v),
-                                ..
-                            } => Some((name.as_str(), v, false)),
-                            Leaf::Assign { target, value } => Some((target.as_str(), value, false)),
-                            Leaf::Raw(
-                                Stmt::Declare { name, value, .. }
-                                | Stmt::LexStore { name, value, .. }
-                                | Stmt::ModuleStore { name, value, .. }
-                                | Stmt::GlobalStore { name, value, .. },
-                            ) => Some((name.as_str(), value, false)),
-                            Leaf::Raw(Stmt::Expr(v)) => Some(("", v, true)),
-                            _ => None,
-                        };
-                        let Some((lhs, val, is_void_stmt)) = decl_pair else {
-                            return true;
-                        };
-                        if !lhs.is_empty()
-                            && let Some(rhs_id) = raw_ident_of(val)
-                            && let Some(root_cls) = class_aliases
-                                .get(&rhs_id)
-                                .or_else(|| class_aliases.get(&sanitize(&rhs_id)))
-                                .cloned()
-                        {
-                            class_aliases.insert(lhs.to_string(), root_cls.clone());
-                            class_aliases.insert(sanitize(lhs), root_cls);
-                            return true;
-                        }
-                        if !lhs.is_empty()
-                            && let Expr::PropName { object, name, .. } = val
-                            && name == "prototype"
-                            && let Some(oid) = raw_ident_of(object)
-                            && let Some(root_cls) = class_aliases
-                                .get(&oid)
-                                .or_else(|| class_aliases.get(&sanitize(&oid)))
-                                .cloned()
-                        {
-                            proto_map.insert(lhs.to_string(), root_cls.clone());
-                            proto_map.insert(sanitize(lhs), root_cls);
-                            return true;
-                        }
+    let insert_raw_and_san = |set: &mut BTreeSet<String>, raw: &str| {
+        set.insert(raw.to_string());
+        let san = sanitize_cow(raw);
+        if san.as_ref() != raw {
+            set.insert(san.into_owned());
+        }
+    };
+    let insert_map_raw_and_san = |map: &mut BTreeMap<String, String>, raw: &str, val: String| {
+        let san = sanitize_cow(raw);
+        if san.as_ref() != raw {
+            map.insert(san.into_owned(), val.clone());
+        }
+        map.insert(raw.to_string(), val);
+    };
 
-                        let Expr::Call {
-                            callee,
-                            this: None,
-                            args,
-                            kind: CallKind::Direct | CallKind::Dynamic,
-                        } = val
-                        else {
-                            return true;
-                        };
+    enum SuppStep<'a> {
+        ContinueSeq {
+            seq: &'a [SNode],
+            next_idx: usize,
+        },
+        EnterSeq {
+            seg_a: usize,
+            seg_b: Option<usize>,
+            seq: &'a [SNode],
+        },
+        PopPath(usize),
+    }
 
-                        // 0. `tslib` `__decorate([...], ...)` with SSA-temp array/target/descriptor arguments.
-                        if ident_of(callee, env).as_deref() == Some("__decorate") {
-                            let resolved_arr: Option<Vec<Expr>> = args.first().and_then(|a0| {
-                                match resolve_expr(a0, env) {
-                                    Expr::ArrayLit { elements } if !elements.is_empty() => {
-                                        Some(elements.iter().cloned().map(Expr::Lit).collect())
+    let mut marked_any_void = false;
+    let mut cur_path: Vec<usize> = Vec::new();
+    let mut stack: Vec<SuppStep<'_>> = vec![SuppStep::ContinueSeq {
+        seq: nodes,
+        next_idx: 0,
+    }];
+    while let Some(step) = stack.pop() {
+        match step {
+            SuppStep::PopPath(len) => cur_path.truncate(len),
+            SuppStep::EnterSeq {
+                seg_a,
+                seg_b,
+                seq: sub_seq,
+            } => {
+                let saved = cur_path.len();
+                cur_path.push(seg_a);
+                if let Some(b) = seg_b {
+                    cur_path.push(b);
+                }
+                stack.push(SuppStep::PopPath(saved));
+                stack.push(SuppStep::ContinueSeq {
+                    seq: sub_seq,
+                    next_idx: 0,
+                });
+            }
+            SuppStep::ContinueSeq { seq, mut next_idx } => {
+                while next_idx < seq.len() {
+                    let idx = next_idx;
+                    next_idx += 1;
+                    if overlay.dec_plan.is_consumed_node_at(&cur_path, idx) {
+                        continue;
+                    }
+                    let node = &seq[idx];
+                    match node {
+                        SNode::Stmts(leaves) => {
+                            cur_path.push(idx);
+                            let sp = &cur_path;
+                            for (li, raw_leaf) in leaves.iter().enumerate() {
+                                let Some(leaf) = effective_leaf_from_parts(
+                                    &overlay.dec_plan,
+                                    &overlay.leaf_overrides,
+                                    sp,
+                                    true,
+                                    li,
+                                    raw_leaf,
+                                ) else {
+                                    continue;
+                                };
+                                // Record prototype aliases `const p = Cls.prototype` and class aliases.
+                                let decl_pair: Option<(&str, &Expr, bool)> = match leaf {
+                                    Leaf::Decl {
+                                        name,
+                                        value: Some(v),
+                                        ..
+                                    } => Some((name.as_str(), v, false)),
+                                    Leaf::Assign { target, value } => {
+                                        Some((target.as_str(), value, false))
                                     }
-                                    Expr::ArrayBuild { elements } if !elements.is_empty() => {
-                                        let mut out_decs = Vec::with_capacity(elements.len());
-                                        for el in elements {
-                                            let erek_decompile::sugar::ArrayElem::Item(it) = el
-                                            else {
-                                                return None;
-                                            };
-                                            let resolved_it = if let Some(id) = raw_ident_of(it)
-                                                && let Some(fe) = fac_env
-                                                    .get(&id)
-                                                    .or_else(|| fac_env.get(&sanitize(&id)))
-                                            {
-                                                fe.clone()
-                                            } else {
-                                                resolve_expr(it, env).clone()
-                                            };
-                                            if let Some(id) = raw_ident_of(it) {
-                                                consumed_alias_temps.insert(id.clone());
-                                                consumed_alias_temps.insert(sanitize(&id));
-                                            }
-                                            out_decs.push(resolved_it);
-                                        }
-                                        Some(out_decs)
-                                    }
+                                    Leaf::Raw(
+                                        Stmt::Declare { name, value, .. }
+                                        | Stmt::LexStore { name, value, .. }
+                                        | Stmt::ModuleStore { name, value, .. }
+                                        | Stmt::GlobalStore { name, value, .. },
+                                    ) => Some((name.as_str(), value, false)),
+                                    Leaf::Raw(Stmt::Expr(v)) => Some(("", v, true)),
                                     _ => None,
-                                }
-                            });
-                            if let Some(decs) = resolved_arr {
-                                if args.len() == 2
-                                    && let Some(aid) = raw_ident_of(&args[1])
+                                };
+                                let Some((lhs, val, is_void_stmt)) = decl_pair else {
+                                    continue;
+                                };
+                                if !lhs.is_empty()
+                                    && let Some(rhs_id) = raw_ident_of(val)
                                     && let Some(root_cls) = class_aliases
-                                        .get(&aid)
-                                        .or_else(|| class_aliases.get(&sanitize(&aid)))
+                                        .get(&rhs_id)
+                                        .or_else(|| {
+                                            class_aliases.get(sanitize_cow(&rhs_id).as_ref())
+                                        })
                                         .cloned()
                                 {
-                                    let entry = dec_plan
+                                    insert_map_raw_and_san(class_aliases, lhs, root_cls);
+                                    continue;
+                                }
+                                if !lhs.is_empty()
+                                    && let Expr::PropName { object, name, .. } = val
+                                    && name == "prototype"
+                                    && let Some(oid) = raw_ident_of(object)
+                                    && let Some(root_cls) = class_aliases
+                                        .get(&oid)
+                                        .or_else(|| class_aliases.get(sanitize_cow(&oid).as_ref()))
+                                        .cloned()
+                                {
+                                    insert_map_raw_and_san(&mut proto_map, lhs, root_cls);
+                                    continue;
+                                }
+
+                                let Expr::Call {
+                                    callee,
+                                    this: None,
+                                    args,
+                                    kind: CallKind::Direct | CallKind::Dynamic,
+                                } = val
+                                else {
+                                    continue;
+                                };
+
+                                // 0. `tslib` `__decorate([...], ...)` with SSA-temp array/target/descriptor arguments.
+                                if ident_of(callee, env).as_deref() == Some("__decorate") {
+                                    let resolved_arr: Option<Vec<Expr>> =
+                                        args.first().and_then(|a0| match resolve_expr(a0, env) {
+                                            Expr::ArrayLit { elements } if !elements.is_empty() => {
+                                                Some(
+                                                    elements
+                                                        .iter()
+                                                        .cloned()
+                                                        .map(Expr::Lit)
+                                                        .collect(),
+                                                )
+                                            }
+                                            Expr::ArrayBuild { elements }
+                                                if !elements.is_empty() =>
+                                            {
+                                                let mut out_decs =
+                                                    Vec::with_capacity(elements.len());
+                                                for el in elements {
+                                                    let erek_decompile::sugar::ArrayElem::Item(it) =
+                                                        el
+                                                    else {
+                                                        return None;
+                                                    };
+                                                    let resolved_it = if let Some(id) =
+                                                        raw_ident_of(it)
+                                                        && let Some(fe) =
+                                                            fac_env.get(&id).or_else(|| {
+                                                                fac_env
+                                                                    .get(sanitize_cow(&id).as_ref())
+                                                            }) {
+                                                        fe.clone()
+                                                    } else {
+                                                        resolve_expr(it, env).clone()
+                                                    };
+                                                    if let Some(id) = raw_ident_of(it) {
+                                                        insert_raw_and_san(
+                                                            consumed_alias_temps,
+                                                            &id,
+                                                        );
+                                                    }
+                                                    out_decs.push(resolved_it);
+                                                }
+                                                Some(out_decs)
+                                            }
+                                            _ => None,
+                                        });
+                                    if let Some(decs) = resolved_arr {
+                                        if args.len() == 2
+                                            && let Some(aid) = raw_ident_of(&args[1])
+                                            && let Some(root_cls) = class_aliases
+                                                .get(&aid)
+                                                .or_else(|| {
+                                                    class_aliases.get(sanitize_cow(&aid).as_ref())
+                                                })
+                                                .cloned()
+                                        {
+                                            let entry = overlay
+                                                .dec_plan
+                                                .classes
+                                                .entry(sanitize(&root_cls))
+                                                .or_default();
+                                            for d in decs {
+                                                if !entry.class_decorators.contains(&d) {
+                                                    entry.class_decorators.push(d);
+                                                }
+                                            }
+                                            for op_e in [callee.as_ref(), &args[0]] {
+                                                if let Some(id) = raw_ident_of(op_e) {
+                                                    insert_raw_and_san(consumed_alias_temps, &id);
+                                                }
+                                            }
+                                            if is_void_stmt {
+                                                overlay.dec_plan.mark_consumed_leaf(sp.clone(), li);
+                                                marked_any_void = true;
+                                                continue;
+                                            }
+                                            if !lhs.is_empty() {
+                                                insert_map_raw_and_san(
+                                                    class_aliases,
+                                                    lhs,
+                                                    root_cls,
+                                                );
+                                                insert_raw_and_san(consumed_alias_temps, lhs);
+                                            }
+                                            continue;
+                                        }
+                                        if args.len() >= 3
+                                            && let Some((root_cls, is_static)) = resolve_cls_target(
+                                                &args[1],
+                                                class_aliases,
+                                                &proto_map,
+                                                env,
+                                            )
+                                            && let Some(mname) = string_lit(args.get(2), env)
+                                            && !mname.is_empty()
+                                        {
+                                            let desc_kind_is_method = match args
+                                                .get(3)
+                                                .map(|a| resolve_expr(a, env))
+                                            {
+                                                None
+                                                | Some(Expr::Lit(Lit::Undefined))
+                                                | Some(Expr::Unary {
+                                                    op: erek_ir::op::UnOp::Void,
+                                                    ..
+                                                }) => Some(false),
+                                                Some(Expr::Ident(s)) if s == "undefined" => {
+                                                    Some(false)
+                                                }
+                                                Some(Expr::Lit(Lit::Null)) => Some(true),
+                                                Some(Expr::Call { callee: dc, .. })
+                                                    if matches!(
+                                                        resolve_expr(dc, env),
+                                                        Expr::PropName { name, .. }
+                                                            if name == "getOwnPropertyDescriptor"
+                                                    ) =>
+                                                {
+                                                    Some(true)
+                                                }
+                                                _ => None,
+                                            };
+                                            let has_known_arkui_dec = decs.iter().any(|d| {
+                                                parse_arkui_decorator_expr(d, env).is_some()
+                                            });
+                                            if desc_kind_is_method.is_some() || has_known_arkui_dec
+                                            {
+                                                let default_is_method =
+                                                    desc_kind_is_method.unwrap_or(true);
+                                                let entry = overlay
+                                                    .dec_plan
+                                                    .classes
+                                                    .entry(sanitize(&root_cls))
+                                                    .or_default();
+                                                let mkey = DecoratedMemberKey {
+                                                    is_static,
+                                                    name: mname,
+                                                };
+                                                for d in decs {
+                                                    let is_method_d =
+                                                match parse_arkui_decorator_expr(&d, env) {
+                                                    Some((dk, _))
+                                                        if is_arkui_field_decorator_kind(dk) =>
+                                                    {
+                                                        false
+                                                    }
+                                                    Some((
+                                                        ArkUiDecoratorKind::Computed
+                                                        | ArkUiDecoratorKind::Monitor
+                                                        | ArkUiDecoratorKind::SyncMonitor
+                                                        | ArkUiDecoratorKind::Builder
+                                                        | ArkUiDecoratorKind::LocalBuilder,
+                                                        _,
+                                                    )) => true,
+                                                    _ => default_is_method,
+                                                };
+                                                    let dst = if is_method_d {
+                                                        entry
+                                                            .method_decorators
+                                                            .entry(mkey.clone())
+                                                            .or_default()
+                                                    } else {
+                                                        entry
+                                                            .field_decorators
+                                                            .entry(mkey.clone())
+                                                            .or_default()
+                                                    };
+                                                    if !dst.contains(&d) {
+                                                        dst.push(d);
+                                                    }
+                                                }
+                                                for op_e in [callee.as_ref(), &args[0]] {
+                                                    if let Some(id) = raw_ident_of(op_e) {
+                                                        insert_raw_and_san(
+                                                            consumed_alias_temps,
+                                                            &id,
+                                                        );
+                                                    }
+                                                }
+                                                if let Some(a3) = args.get(3)
+                                                    && let Some(id) = raw_ident_of(a3)
+                                                {
+                                                    insert_raw_and_san(consumed_alias_temps, &id);
+                                                }
+                                                if is_void_stmt {
+                                                    overlay
+                                                        .dec_plan
+                                                        .mark_consumed_leaf(sp.clone(), li);
+                                                    marked_any_void = true;
+                                                    continue;
+                                                }
+                                                if !lhs.is_empty() {
+                                                    insert_raw_and_san(consumed_alias_temps, lhs);
+                                                }
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Resolve `callee` through `fac_env` or `env`.
+                                let resolved_dec_callee: Expr = if let Some(cid) =
+                                    raw_ident_of(callee)
+                                    && let Some(fe) = fac_env
+                                        .get(&cid)
+                                        .or_else(|| fac_env.get(sanitize_cow(&cid).as_ref()))
+                                {
+                                    fe.clone()
+                                } else {
+                                    resolve_expr(callee, env).clone()
+                                };
+
+                                // 1. Class decorator call (`args.len() == 1`, `arg0` is class or alias).
+                                if args.len() == 1
+                                    && let Some((dkind, _)) =
+                                        parse_arkui_decorator_expr(&resolved_dec_callee, env)
+                                    && is_class_level_arkui_decorator(dkind)
+                                    && let Some(aid) = raw_ident_of(&args[0])
+                                    && let Some(root_cls) = class_aliases
+                                        .get(&aid)
+                                        .or_else(|| class_aliases.get(sanitize_cow(&aid).as_ref()))
+                                        .cloned()
+                                {
+                                    let entry = overlay
+                                        .dec_plan
                                         .classes
                                         .entry(sanitize(&root_cls))
                                         .or_default();
-                                    for d in decs {
-                                        if !entry.class_decorators.contains(&d) {
-                                            entry.class_decorators.push(d);
-                                        }
-                                    }
-                                    for op_e in [callee.as_ref(), &args[0]] {
-                                        if let Some(id) = raw_ident_of(op_e) {
-                                            consumed_alias_temps.insert(id.clone());
-                                            consumed_alias_temps.insert(sanitize(&id));
-                                        }
+                                    if !entry.class_decorators.contains(&resolved_dec_callee) {
+                                        entry.class_decorators.insert(0, resolved_dec_callee);
                                     }
                                     if is_void_stmt {
-                                        return false;
+                                        overlay.dec_plan.mark_consumed_leaf(sp.clone(), li);
+                                        marked_any_void = true;
+                                        continue;
                                     }
                                     if !lhs.is_empty() {
-                                        class_aliases.insert(lhs.to_string(), root_cls.clone());
-                                        class_aliases.insert(sanitize(lhs), root_cls);
-                                        consumed_alias_temps.insert(lhs.to_string());
-                                        consumed_alias_temps.insert(sanitize(lhs));
+                                        insert_map_raw_and_san(class_aliases, lhs, root_cls);
+                                        insert_raw_and_san(consumed_alias_temps, lhs);
                                     }
-                                    return true;
+                                    continue;
                                 }
-                                if args.len() >= 3
-                                    && let Some((root_cls, is_static)) = resolve_cls_target(
-                                        &args[1],
-                                        class_aliases,
-                                        &proto_map,
-                                        env,
-                                    )
-                                    && let Some(mname) = string_lit(args.get(2), env)
+
+                                // 2. Member decorator call (`Dec(proto, "member"[, desc])`).
+                                if (args.len() == 2 || args.len() == 3)
+                                    && let Some((dkind, _)) =
+                                        parse_arkui_decorator_expr(&resolved_dec_callee, env)
+                                    && !is_class_level_arkui_decorator(dkind)
+                                    && let Some((root_cls, is_static)) =
+                                        resolve_cls_target(&args[0], class_aliases, &proto_map, env)
+                                    && let Some(mname) = string_lit(args.get(1), env)
                                     && !mname.is_empty()
                                 {
-                                    let desc_kind_is_method = match args.get(3).map(|a| resolve_expr(a, env)) {
-                                        None
-                                        | Some(Expr::Lit(Lit::Undefined))
-                                        | Some(Expr::Unary {
-                                            op: erek_ir::op::UnOp::Void,
-                                            ..
-                                        }) => Some(false),
-                                        Some(Expr::Ident(s)) if s == "undefined" => Some(false),
-                                        Some(Expr::Lit(Lit::Null)) => Some(true),
-                                        Some(Expr::Call { callee: dc, .. })
-                                            if matches!(
-                                                resolve_expr(dc, env),
-                                                Expr::PropName { name, .. } if name == "getOwnPropertyDescriptor"
-                                            ) =>
-                                        {
-                                            Some(true)
-                                        }
-                                        _ => None,
+                                    let entry = overlay
+                                        .dec_plan
+                                        .classes
+                                        .entry(sanitize(&root_cls))
+                                        .or_default();
+                                    let mkey = DecoratedMemberKey {
+                                        is_static,
+                                        name: mname,
                                     };
-                                    let has_known_arkui_dec = decs
-                                        .iter()
-                                        .any(|d| parse_arkui_decorator_expr(d, env).is_some());
-                                    if desc_kind_is_method.is_some() || has_known_arkui_dec {
-                                        let default_is_method =
-                                            desc_kind_is_method.unwrap_or(true);
-                                        let entry = dec_plan
-                                            .classes
-                                            .entry(sanitize(&root_cls))
-                                            .or_default();
-                                        let mkey = DecoratedMemberKey {
-                                            is_static,
-                                            name: mname,
-                                        };
-                                        for d in decs {
-                                            let is_method_d = match parse_arkui_decorator_expr(
-                                                &d, env,
-                                            ) {
-                                                Some((dk, _)) if is_arkui_field_decorator_kind(dk) => {
-                                                    false
-                                                }
-                                                Some((
-                                                    ArkUiDecoratorKind::Computed
-                                                    | ArkUiDecoratorKind::Monitor
-                                                    | ArkUiDecoratorKind::SyncMonitor
-                                                    | ArkUiDecoratorKind::Builder
-                                                    | ArkUiDecoratorKind::LocalBuilder,
-                                                    _,
-                                                )) => true,
-                                                _ => default_is_method,
-                                            };
-                                            let dst = if is_method_d {
-                                                entry
-                                                    .method_decorators
-                                                    .entry(mkey.clone())
-                                                    .or_default()
-                                            } else {
-                                                entry
-                                                    .field_decorators
-                                                    .entry(mkey.clone())
-                                                    .or_default()
-                                            };
-                                            if !dst.contains(&d) {
-                                                dst.push(d);
-                                            }
-                                        }
-                                        for op_e in [callee.as_ref(), &args[0]] {
-                                            if let Some(id) = raw_ident_of(op_e) {
-                                                consumed_alias_temps.insert(id.clone());
-                                                consumed_alias_temps.insert(sanitize(&id));
-                                            }
-                                        }
-                                        if let Some(a3) = args.get(3)
-                                            && let Some(id) = raw_ident_of(a3)
-                                        {
-                                            consumed_alias_temps.insert(id.clone());
-                                            consumed_alias_temps.insert(sanitize(&id));
-                                        }
-                                        if is_void_stmt {
-                                            return false;
-                                        }
-                                        if !lhs.is_empty() {
-                                            consumed_alias_temps.insert(lhs.to_string());
-                                            consumed_alias_temps.insert(sanitize(lhs));
-                                        }
-                                        return true;
+                                    let is_method_dec = !is_arkui_field_decorator_kind(dkind);
+                                    let dst = if is_method_dec {
+                                        entry.method_decorators.entry(mkey).or_default()
+                                    } else {
+                                        entry.field_decorators.entry(mkey).or_default()
+                                    };
+                                    if !dst.contains(&resolved_dec_callee) {
+                                        dst.insert(0, resolved_dec_callee);
                                     }
+                                    if is_void_stmt {
+                                        overlay.dec_plan.mark_consumed_leaf(sp.clone(), li);
+                                        marked_any_void = true;
+                                        continue;
+                                    }
+                                    if !lhs.is_empty() {
+                                        insert_raw_and_san(consumed_alias_temps, lhs);
+                                    }
+                                    continue;
+                                }
+
+                                // 3. Decorator factory binding (`const fac = Provider("k");` or `const entryDec = Entry(opts);`)
+                                if !lhs.is_empty()
+                                    && let Some(cname) = ident_of(callee, env)
+                                    && classify_arkui_decorator_ident(&cname).is_some()
+                                {
+                                    let l_san = sanitize_cow(lhs);
+                                    if l_san.as_ref() != lhs {
+                                        fac_env.insert(l_san.into_owned(), val.clone());
+                                    }
+                                    fac_env.insert(lhs.to_string(), val.clone());
+                                    insert_raw_and_san(consumed_alias_temps, lhs);
                                 }
                             }
+                            cur_path.pop();
                         }
-
-                        // Resolve `callee` through `fac_env` or `env`.
-                        let resolved_dec_callee: Expr = if let Some(cid) = raw_ident_of(callee)
-                            && let Some(fe) = fac_env
-                                .get(&cid)
-                                .or_else(|| fac_env.get(&sanitize(&cid)))
-                        {
-                            fe.clone()
-                        } else {
-                            resolve_expr(callee, env).clone()
-                        };
-
-                        // 1. Class decorator call (`args.len() == 1`, `arg0` is class or alias).
-                        //    `es2abc` / `ets_loader` applies inline class decorators bottom-up,
-                        //    so `.insert(0, ...)` normalizes to canonical `[Outer, Inner]` order.
-                        if args.len() == 1
-                            && let Some((dkind, _)) =
-                                parse_arkui_decorator_expr(&resolved_dec_callee, env)
-                            && is_class_level_arkui_decorator(dkind)
-                            && let Some(aid) = raw_ident_of(&args[0])
-                            && let Some(root_cls) = class_aliases
-                                .get(&aid)
-                                .or_else(|| class_aliases.get(&sanitize(&aid)))
-                                .cloned()
-                        {
-                            let entry = dec_plan
-                                .classes
-                                .entry(sanitize(&root_cls))
-                                .or_default();
-                            if !entry.class_decorators.contains(&resolved_dec_callee) {
-                                entry.class_decorators.insert(0, resolved_dec_callee);
+                        SNode::Block(b) | SNode::Labeled { body: b, .. } => {
+                            if next_idx < seq.len() {
+                                stack.push(SuppStep::ContinueSeq { seq, next_idx });
                             }
-                            if is_void_stmt {
-                                return false;
-                            }
-                            if !lhs.is_empty() {
-                                class_aliases.insert(lhs.to_string(), root_cls.clone());
-                                class_aliases.insert(sanitize(lhs), root_cls);
-                                consumed_alias_temps.insert(lhs.to_string());
-                                consumed_alias_temps.insert(sanitize(lhs));
-                            }
-                            return true;
+                            stack.push(SuppStep::EnterSeq {
+                                seg_a: idx,
+                                seg_b: None,
+                                seq: b,
+                            });
+                            break;
                         }
-
-                        // 2. Member decorator call (`Dec(proto, "member"[, desc])`).
-                        //    `es2abc` emits stacked inline member decorators bottom-up, so
-                        //    `.insert(0, ...)` normalizes to canonical `[Outer, Inner]` order.
-                        if (args.len() == 2 || args.len() == 3)
-                            && let Some((dkind, _)) =
-                                parse_arkui_decorator_expr(&resolved_dec_callee, env)
-                            && !is_class_level_arkui_decorator(dkind)
-                            && let Some((root_cls, is_static)) = resolve_cls_target(
-                                &args[0],
-                                class_aliases,
-                                &proto_map,
-                                env,
-                            )
-                            && let Some(mname) = string_lit(args.get(1), env)
-                            && !mname.is_empty()
-                        {
-                            let entry = dec_plan
-                                .classes
-                                .entry(sanitize(&root_cls))
-                                .or_default();
-                            let mkey = DecoratedMemberKey {
-                                is_static,
-                                name: mname,
-                            };
-                            let is_method_dec = !is_arkui_field_decorator_kind(dkind);
-                            let dst = if is_method_dec {
-                                entry.method_decorators.entry(mkey).or_default()
-                            } else {
-                                entry.field_decorators.entry(mkey).or_default()
-                            };
-                            if !dst.contains(&resolved_dec_callee) {
-                                dst.insert(0, resolved_dec_callee);
+                        SNode::Try {
+                            body,
+                            catches,
+                            finally,
+                            ..
+                        } => {
+                            if next_idx < seq.len() {
+                                stack.push(SuppStep::ContinueSeq { seq, next_idx });
                             }
-                            if is_void_stmt {
-                                return false;
+                            if let Some(fin) = finally {
+                                stack.push(SuppStep::EnterSeq {
+                                    seg_a: idx,
+                                    seg_b: Some(1 + catches.len()),
+                                    seq: fin,
+                                });
                             }
-                            if !lhs.is_empty() {
-                                consumed_alias_temps.insert(lhs.to_string());
-                                consumed_alias_temps.insert(sanitize(lhs));
+                            for (ci, c) in catches.iter().enumerate().rev() {
+                                stack.push(SuppStep::EnterSeq {
+                                    seg_a: idx,
+                                    seg_b: Some(1 + ci),
+                                    seq: &c.body,
+                                });
                             }
-                            return true;
+                            stack.push(SuppStep::EnterSeq {
+                                seg_a: idx,
+                                seg_b: Some(0),
+                                seq: body,
+                            });
+                            break;
                         }
-
-                        // 3. Decorator factory binding (`const fac = Provider("k");` or `const entryDec = Entry(opts);`)
-                        if !lhs.is_empty()
-                            && let Some(cname) = ident_of(callee, env)
-                            && classify_arkui_decorator_ident(&cname).is_some()
-                        {
-                            fac_env.insert(lhs.to_string(), val.clone());
-                            fac_env.insert(sanitize(lhs), val.clone());
-                            consumed_alias_temps.insert(lhs.to_string());
-                            consumed_alias_temps.insert(sanitize(lhs));
-                        }
-
-                        true
-                    });
-                }
-                SNode::Block(b) | SNode::Labeled { body: b, .. } => stack.push(b),
-                SNode::Try {
-                    body,
-                    catches,
-                    finally,
-                    ..
-                } => {
-                    if let Some(fin) = finally {
-                        stack.push(fin);
+                        _ => {}
                     }
-                    for c in catches.iter_mut().rev() {
-                        stack.push(&mut c.body);
-                    }
-                    stack.push(body);
                 }
-                _ => {}
             }
         }
     }
+    marked_any_void
 }
 
 pub(super) fn is_object_define_property_call<'a>(
@@ -754,12 +909,25 @@ pub(super) fn is_view_heritage(heritage: Option<&Expr>, env: &BTreeMap<String, E
     classify_view_heritage(heritage, env).is_some()
 }
 
-pub(super) fn classify_arkui_class(
+pub(super) fn ctor_body_has_v2_ob_store(cbody: &[SNode]) -> bool {
+    let mut has_ob_store = false;
+    walk_ctor_stmts(cbody, &mut |s| {
+        if let Stmt::StoreProp { name, .. } = s
+            && name.starts_with("__ob_")
+            && name.len() > 5
+        {
+            has_ob_store = true;
+        }
+    });
+    has_ob_store
+}
+
+pub(super) fn classify_arkui_class_lazy(
     heritage: Option<&Expr>,
     members: &[ClassMember],
     cls_decs: Option<&ClassDecorators>,
     env: &BTreeMap<String, Expr>,
-    ctor_body: Option<&[SNode]>,
+    ctor_has_ob_store: impl FnOnce() -> bool,
 ) -> Option<ArkUiClassKind> {
     let mut has_comp_v1 = false;
     let mut has_comp_v2 = false;
@@ -874,30 +1042,51 @@ pub(super) fn classify_arkui_class(
         });
     }
 
-    if let Some(cbody) = ctor_body {
-        let mut has_ob_store = false;
-        walk_ctor_stmts(cbody, &mut |s| {
-            if let Stmt::StoreProp { name, .. } = s
-                && name.starts_with("__ob_")
-                && name.len() > 5
-            {
-                has_ob_store = true;
-            }
+    if ctor_has_ob_store() {
+        return Some(ArkUiClassKind::ObservedModel {
+            version: ArkUiViewVersion::V2,
         });
-        if has_ob_store {
-            return Some(ArkUiClassKind::ObservedModel {
-                version: ArkUiViewVersion::V2,
-            });
-        }
     }
 
     None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrecomputeWalkMode {
+    /// Mirrors `emit_arkui_main_nodes`'s `Task::Nodes`: `extract_leaf_class_def`
+    /// leaves here were already classified by `MainArkUiPlan` and any ArkUI
+    /// classes are emitted directly by `emit_arkui_main_leaf` (never via
+    /// `em.sugar_components`), so they must NOT be pre-rendered here (which
+    /// would prematurely drain their batch-desugared `PreparedFunc`s from
+    /// `em.prepared`).
+    DirectMain,
+    /// Mirrors `emit_verbatim_node_with_overlay` / `Task::EmitNodesVerbatim`
+    /// (and all non-`func_main_0` functions): emitted via `Emitter::emit_node(s)`,
+    /// which splices ArkUI classes from `em.sugar_components`.
+    Verbatim,
 }
 
 /// Precompute `ViewPU` / `View` / `ViewV2` / `BaseCustomDialog` / `@Observed*`
 /// classes reachable from `root_func` in post-order so [`Emitter::step_start_class`]
 /// can splice them without mutual call-graph cycles.
 pub(super) fn precompute_arkui_components(em: &mut Emitter<'_>, root_func: FuncId) {
+    if let Some(scan) = arkui_scan_of(em)
+        && (scan.flags_of(root_func) & FLAG_SUBTREE_HAS_DEFINE_CLASS) == 0
+    {
+        return;
+    }
+
+    let root_main_info = inspect_arkui_main_plan_for_precompute(em, root_func);
+
+    struct RawClassDef {
+        binding_name: String,
+        class_expr_name: String,
+        ctor: FuncId,
+        heritage: Option<Expr>,
+        member_buffer: ConstId,
+        members: Vec<ClassMember>,
+    }
+
     struct ClassCand {
         binding_name: String,
         expr_name: String,
@@ -908,7 +1097,7 @@ pub(super) fn precompute_arkui_components(em: &mut Emitter<'_>, root_func: FuncI
         kind: ArkUiClassKind,
         cls_decs: Option<ClassDecorators>,
         extra_members: Vec<ExtraClassMember>,
-        env: BTreeMap<String, Expr>,
+        env: std::rc::Rc<BTreeMap<String, Expr>>,
     }
 
     let mut visited_funcs: BTreeSet<FuncId> = BTreeSet::new();
@@ -927,148 +1116,556 @@ pub(super) fn precompute_arkui_components(em: &mut Emitter<'_>, root_func: FuncI
         if !visited_funcs.insert(fid) || em.module().func(fid).is_none() {
             continue;
         }
-        let mut body = em.peek_prepared(fid, is_top).body().to_vec();
-        let mut dec_plan = extract_ts_decorators(&body, KNOWN_VOID_ARKUI_CLASS_DECORATORS);
-        dec_plan.strip_consumed(&mut body);
-        let env = collect_const_bindings(&body);
-        let mut cls_aliases = BTreeMap::new();
-        let mut alias_temps = BTreeSet::new();
-        supplement_arkui_decorators(
-            &mut body,
-            &env,
-            &mut dec_plan,
-            &mut cls_aliases,
-            &mut alias_temps,
-        );
-        let env = collect_const_bindings(&body);
-
-        // Collect prototype attachments in this function body.
-        let mut known_classes = BTreeSet::new();
-        walk_leaves(&body, &mut |leaf| {
-            if let Some((bname, Expr::Class { name: cname, .. })) = extract_leaf_class_def(leaf) {
-                known_classes.insert(bname.to_string());
-                if !cname.is_empty() {
-                    known_classes.insert(cname.clone());
+        let fid_has_own_class = match arkui_scan_of(em) {
+            Some(scan) => {
+                let flags = scan.flags_of(fid);
+                if (flags & FLAG_SUBTREE_HAS_DEFINE_CLASS) == 0 {
+                    continue;
                 }
+                (flags & FLAG_HAS_DEFINE_CLASS) != 0
             }
-        });
-        let extra_map = collect_extra_members_in_nodes(&body, &env, &known_classes);
+            None => true,
+        };
 
-        let mut nstack: Vec<&[SNode]> = vec![body.as_slice()];
-        while let Some(slice) = nstack.pop() {
-            for n in slice {
-                match n {
-                    SNode::Stmts(leaves) => {
-                        for l in leaves {
-                            if let Some((
-                                bname,
-                                Expr::Class {
-                                    ctor,
-                                    name: cname,
-                                    heritage,
-                                    member_buffer,
-                                    members,
-                                    sendable: false,
-                                },
-                            )) = extract_leaf_class_def(l)
-                            {
-                                let merged_decs =
-                                    lookup_merged_class_decorators(&dec_plan, bname, cname);
-                                let ctor_body_opt = em
-                                    .module()
-                                    .func(*ctor)
-                                    .is_some()
-                                    .then(|| em.peek_prepared(*ctor, false).body().to_vec());
-                                if let Some(kind) = classify_arkui_class(
-                                    heritage.as_deref(),
-                                    members,
-                                    merged_decs.as_ref(),
-                                    &env,
-                                    ctor_body_opt.as_deref(),
-                                ) {
-                                    let mut extra =
-                                        extra_map.get(bname).cloned().unwrap_or_default();
-                                    if cname != bname
-                                        && let Some(more) = extra_map.get(cname)
-                                    {
-                                        for m in more {
-                                            if !extra.iter().any(|x| x.func == m.func) {
-                                                extra.push(m.clone());
-                                            }
+        if !fid_has_own_class {
+            let pre = em.peek_prepared(fid, is_top);
+            let mut estack: Vec<&Expr> = Vec::new();
+            collect_inline_funcs_in_nodes(method_refs, pre.body(), &mut estack, &mut fstack);
+            continue;
+        }
+
+        let reuse_root_plan = (fid == root_func)
+            .then_some(root_main_info.as_ref())
+            .flatten();
+
+        let (owned_overlay, owned_env, extra_map, raw_defs) = {
+            let pre = em.peek_prepared(fid, is_top);
+            let raw_body = pre.body();
+            let mut estack: Vec<&Expr> = Vec::new();
+
+            let mut local_overlay_opt: Option<MainBodyOverlay> = None;
+            let mut local_env_opt: Option<std::rc::Rc<BTreeMap<String, Expr>>> = None;
+            let (overlay_ref, env_ref, active_main_plan, init_mode) = match reuse_root_plan {
+                Some((plan_arc, will_emit_main)) => {
+                    if *will_emit_main {
+                        for emem in plan_arc.extra_members.values().flatten() {
+                            fstack.push((emem.func, false));
+                        }
+                        (
+                            &plan_arc.overlay,
+                            &plan_arc.env,
+                            Some(plan_arc.as_ref()),
+                            PrecomputeWalkMode::DirectMain,
+                        )
+                    } else {
+                        (
+                            &plan_arc.overlay,
+                            &plan_arc.env,
+                            None,
+                            PrecomputeWalkMode::Verbatim,
+                        )
+                    }
+                }
+                None => {
+                    let dec_plan =
+                        extract_ts_decorators(raw_body, KNOWN_VOID_ARKUI_CLASS_DECORATORS);
+                    let mut overlay = MainBodyOverlay::from_dec_plan(raw_body, dec_plan);
+                    let pre_env = collect_const_bindings_with_overlay(raw_body, &overlay);
+                    let mut cls_aliases = BTreeMap::new();
+                    let mut alias_temps = BTreeSet::new();
+                    let marked_void = supplement_arkui_decorators_with_overlay(
+                        raw_body,
+                        &pre_env,
+                        &mut overlay,
+                        &mut cls_aliases,
+                        &mut alias_temps,
+                    );
+                    let env = if marked_void {
+                        collect_const_bindings_with_overlay(raw_body, &overlay)
+                    } else {
+                        pre_env
+                    };
+                    let ov_ref = local_overlay_opt.insert(overlay);
+                    let e_ref = local_env_opt.insert(std::rc::Rc::new(env));
+                    (&*ov_ref, &**e_ref, None, PrecomputeWalkMode::Verbatim)
+                }
+            };
+
+            enum PrecStep<'a> {
+                ContinueSeq {
+                    seq: &'a [SNode],
+                    next_idx: usize,
+                    in_dec: bool,
+                    mode: PrecomputeWalkMode,
+                },
+                EnterSeq {
+                    seg_a: usize,
+                    seg_b: Option<usize>,
+                    seq: &'a [SNode],
+                    in_dec: bool,
+                    mode: PrecomputeWalkMode,
+                },
+                PopPath(usize),
+            }
+
+            let active_seqs =
+                active_main_plan.map(|p| precompute_active_arkui_seqs(raw_body, env_ref, p));
+            let mut raw_defs: Vec<RawClassDef> = Vec::new();
+            let mut cur_path: Vec<usize> = Vec::new();
+            let mut nstack: Vec<PrecStep<'_>> = vec![PrecStep::ContinueSeq {
+                seq: raw_body,
+                next_idx: 0,
+                in_dec: true,
+                mode: init_mode,
+            }];
+            while let Some(step) = nstack.pop() {
+                match step {
+                    PrecStep::PopPath(len) => cur_path.truncate(len),
+                    PrecStep::EnterSeq {
+                        seg_a,
+                        seg_b,
+                        seq: sub_seq,
+                        in_dec,
+                        mode,
+                    } => {
+                        let saved = cur_path.len();
+                        cur_path.push(seg_a);
+                        if let Some(b) = seg_b {
+                            cur_path.push(b);
+                        }
+                        nstack.push(PrecStep::PopPath(saved));
+                        nstack.push(PrecStep::ContinueSeq {
+                            seq: sub_seq,
+                            next_idx: 0,
+                            in_dec,
+                            mode,
+                        });
+                    }
+                    PrecStep::ContinueSeq {
+                        seq: slice,
+                        mut next_idx,
+                        in_dec,
+                        mode,
+                    } => {
+                        while next_idx < slice.len() {
+                            let idx = next_idx;
+                            next_idx += 1;
+                            if in_dec && overlay_ref.dec_plan.is_consumed_node_at(&cur_path, idx) {
+                                continue;
+                            }
+                            match &slice[idx] {
+                                SNode::If {
+                                    cond,
+                                    then,
+                                    otherwise,
+                                } if mode == PrecomputeWalkMode::DirectMain
+                                    && is_finalize_construction_polyfill(
+                                        cond, then, otherwise, env_ref,
+                                    ) => {}
+                                SNode::Stmts(leaves) => {
+                                    cur_path.push(idx);
+                                    for (li, raw_l) in leaves.iter().enumerate() {
+                                        let Some(l) = overlay_ref
+                                            .effective_leaf_at(&cur_path, in_dec, li, raw_l)
+                                        else {
+                                            continue;
+                                        };
+                                        if mode != PrecomputeWalkMode::DirectMain
+                                            && let Some((
+                                                bname,
+                                                Expr::Class {
+                                                    ctor,
+                                                    name: cname,
+                                                    heritage,
+                                                    member_buffer,
+                                                    members,
+                                                    sendable: false,
+                                                },
+                                            )) = extract_leaf_class_def(l)
+                                        {
+                                            raw_defs.push(RawClassDef {
+                                                binding_name: bname.to_string(),
+                                                class_expr_name: cname.clone(),
+                                                ctor: *ctor,
+                                                heritage: heritage.as_deref().cloned(),
+                                                member_buffer: *member_buffer,
+                                                members: members.clone(),
+                                            });
+                                        }
+                                        for e in leaf_exprs(l) {
+                                            collect_inline_funcs_from_expr(
+                                                method_refs,
+                                                e,
+                                                &mut estack,
+                                                &mut fstack,
+                                            );
                                         }
                                     }
-                                    candidates.push(ClassCand {
-                                        binding_name: bname.to_string(),
-                                        expr_name: sanitize(cname),
-                                        ctor: *ctor,
-                                        heritage: heritage.as_deref().cloned(),
-                                        member_buffer: *member_buffer,
-                                        members: members.clone(),
-                                        kind,
-                                        cls_decs: merged_decs,
-                                        extra_members: extra,
-                                        env: env.clone(),
+                                    cur_path.pop();
+                                }
+                                SNode::Block(b) | SNode::Labeled { body: b, .. } => {
+                                    let next_mode = if mode == PrecomputeWalkMode::DirectMain
+                                        && active_seqs.as_ref().is_some_and(|acts| {
+                                            seq_has_arkui_activity(acts, b, in_dec)
+                                        }) {
+                                        PrecomputeWalkMode::DirectMain
+                                    } else {
+                                        PrecomputeWalkMode::Verbatim
+                                    };
+                                    if next_idx < slice.len() {
+                                        nstack.push(PrecStep::ContinueSeq {
+                                            seq: slice,
+                                            next_idx,
+                                            in_dec,
+                                            mode,
+                                        });
+                                    }
+                                    nstack.push(PrecStep::EnterSeq {
+                                        seg_a: idx,
+                                        seg_b: None,
+                                        seq: b,
+                                        in_dec,
+                                        mode: next_mode,
                                     });
+                                    break;
+                                }
+                                SNode::If {
+                                    cond,
+                                    then,
+                                    otherwise,
+                                } => {
+                                    collect_inline_funcs_from_expr(
+                                        method_refs,
+                                        cond,
+                                        &mut estack,
+                                        &mut fstack,
+                                    );
+                                    if next_idx < slice.len() {
+                                        nstack.push(PrecStep::ContinueSeq {
+                                            seq: slice,
+                                            next_idx,
+                                            in_dec,
+                                            mode,
+                                        });
+                                    }
+                                    nstack.push(PrecStep::EnterSeq {
+                                        seg_a: idx,
+                                        seg_b: Some(1),
+                                        seq: otherwise,
+                                        in_dec: false,
+                                        mode: PrecomputeWalkMode::Verbatim,
+                                    });
+                                    nstack.push(PrecStep::EnterSeq {
+                                        seg_a: idx,
+                                        seg_b: Some(0),
+                                        seq: then,
+                                        in_dec: false,
+                                        mode: PrecomputeWalkMode::Verbatim,
+                                    });
+                                    break;
+                                }
+                                SNode::While { cond, body: b, .. } => {
+                                    if let Some(c) = cond {
+                                        collect_inline_funcs_from_expr(
+                                            method_refs,
+                                            c,
+                                            &mut estack,
+                                            &mut fstack,
+                                        );
+                                    }
+                                    if next_idx < slice.len() {
+                                        nstack.push(PrecStep::ContinueSeq {
+                                            seq: slice,
+                                            next_idx,
+                                            in_dec,
+                                            mode,
+                                        });
+                                    }
+                                    nstack.push(PrecStep::EnterSeq {
+                                        seg_a: idx,
+                                        seg_b: Some(0),
+                                        seq: b,
+                                        in_dec: false,
+                                        mode: PrecomputeWalkMode::Verbatim,
+                                    });
+                                    break;
+                                }
+                                SNode::DoWhile { body: b, cond, .. } => {
+                                    collect_inline_funcs_from_expr(
+                                        method_refs,
+                                        cond,
+                                        &mut estack,
+                                        &mut fstack,
+                                    );
+                                    if next_idx < slice.len() {
+                                        nstack.push(PrecStep::ContinueSeq {
+                                            seq: slice,
+                                            next_idx,
+                                            in_dec,
+                                            mode,
+                                        });
+                                    }
+                                    nstack.push(PrecStep::EnterSeq {
+                                        seg_a: idx,
+                                        seg_b: Some(0),
+                                        seq: b,
+                                        in_dec: false,
+                                        mode: PrecomputeWalkMode::Verbatim,
+                                    });
+                                    break;
+                                }
+                                SNode::ForOf { iter, body: b, .. } => {
+                                    collect_inline_funcs_from_expr(
+                                        method_refs,
+                                        iter,
+                                        &mut estack,
+                                        &mut fstack,
+                                    );
+                                    if next_idx < slice.len() {
+                                        nstack.push(PrecStep::ContinueSeq {
+                                            seq: slice,
+                                            next_idx,
+                                            in_dec,
+                                            mode,
+                                        });
+                                    }
+                                    nstack.push(PrecStep::EnterSeq {
+                                        seg_a: idx,
+                                        seg_b: Some(0),
+                                        seq: b,
+                                        in_dec: false,
+                                        mode: PrecomputeWalkMode::Verbatim,
+                                    });
+                                    break;
+                                }
+                                SNode::ForIn { obj, body: b, .. } => {
+                                    collect_inline_funcs_from_expr(
+                                        method_refs,
+                                        obj,
+                                        &mut estack,
+                                        &mut fstack,
+                                    );
+                                    if next_idx < slice.len() {
+                                        nstack.push(PrecStep::ContinueSeq {
+                                            seq: slice,
+                                            next_idx,
+                                            in_dec,
+                                            mode,
+                                        });
+                                    }
+                                    nstack.push(PrecStep::EnterSeq {
+                                        seg_a: idx,
+                                        seg_b: Some(0),
+                                        seq: b,
+                                        in_dec: false,
+                                        mode: PrecomputeWalkMode::Verbatim,
+                                    });
+                                    break;
+                                }
+                                SNode::Try {
+                                    body: b,
+                                    catches,
+                                    finally,
+                                    ..
+                                } => {
+                                    let (unwrap_try, body_mode) = if mode
+                                        == PrecomputeWalkMode::DirectMain
+                                        && let (Some(p), Some(acts)) =
+                                            (active_main_plan, active_seqs.as_ref())
+                                    {
+                                        cur_path.push(idx);
+                                        let unwrap = is_unwrappable_arkts_init_try(
+                                            b,
+                                            &cur_path,
+                                            in_dec,
+                                            catches,
+                                            finally.as_ref(),
+                                            acts,
+                                            p,
+                                        );
+                                        cur_path.pop();
+                                        let has_act =
+                                            !unwrap && seq_has_arkui_activity(acts, b, in_dec);
+                                        (
+                                            unwrap,
+                                            if unwrap || has_act {
+                                                PrecomputeWalkMode::DirectMain
+                                            } else {
+                                                PrecomputeWalkMode::Verbatim
+                                            },
+                                        )
+                                    } else {
+                                        (false, PrecomputeWalkMode::Verbatim)
+                                    };
+                                    if next_idx < slice.len() {
+                                        nstack.push(PrecStep::ContinueSeq {
+                                            seq: slice,
+                                            next_idx,
+                                            in_dec,
+                                            mode,
+                                        });
+                                    }
+                                    if !unwrap_try {
+                                        if let Some(fin) = finally {
+                                            nstack.push(PrecStep::EnterSeq {
+                                                seg_a: idx,
+                                                seg_b: Some(1 + catches.len()),
+                                                seq: fin,
+                                                in_dec,
+                                                mode: PrecomputeWalkMode::Verbatim,
+                                            });
+                                        }
+                                        for (ci, c) in catches.iter().enumerate().rev() {
+                                            nstack.push(PrecStep::EnterSeq {
+                                                seg_a: idx,
+                                                seg_b: Some(1 + ci),
+                                                seq: &c.body,
+                                                in_dec,
+                                                mode: PrecomputeWalkMode::Verbatim,
+                                            });
+                                        }
+                                    }
+                                    nstack.push(PrecStep::EnterSeq {
+                                        seg_a: idx,
+                                        seg_b: Some(0),
+                                        seq: b,
+                                        in_dec,
+                                        mode: body_mode,
+                                    });
+                                    break;
+                                }
+                                SNode::Switch { disc, cases } => {
+                                    collect_inline_funcs_from_expr(
+                                        method_refs,
+                                        disc,
+                                        &mut estack,
+                                        &mut fstack,
+                                    );
+                                    for c in cases {
+                                        for t in &c.tests {
+                                            collect_inline_funcs_from_expr(
+                                                method_refs,
+                                                t,
+                                                &mut estack,
+                                                &mut fstack,
+                                            );
+                                        }
+                                    }
+                                    if !cases.is_empty() {
+                                        if next_idx < slice.len() {
+                                            nstack.push(PrecStep::ContinueSeq {
+                                                seq: slice,
+                                                next_idx,
+                                                in_dec,
+                                                mode,
+                                            });
+                                        }
+                                        for (ci, c) in cases.iter().enumerate().rev() {
+                                            nstack.push(PrecStep::EnterSeq {
+                                                seg_a: idx,
+                                                seg_b: Some(ci),
+                                                seq: &c.body,
+                                                in_dec: false,
+                                                mode: PrecomputeWalkMode::Verbatim,
+                                            });
+                                        }
+                                        break;
+                                    }
+                                }
+                                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {
                                 }
                             }
-                            for e in erek_decompile::sugar::leaf_exprs(l) {
-                                collect_inline_funcs_from_expr(method_refs, e, &mut fstack);
-                            }
                         }
                     }
-                    SNode::Block(b) | SNode::Labeled { body: b, .. } => nstack.push(b),
-                    SNode::If {
-                        cond,
-                        then,
-                        otherwise,
-                    } => {
-                        collect_inline_funcs_from_expr(method_refs, cond, &mut fstack);
-                        nstack.push(otherwise);
-                        nstack.push(then);
-                    }
-                    SNode::While { cond, body: b, .. } => {
-                        if let Some(c) = cond {
-                            collect_inline_funcs_from_expr(method_refs, c, &mut fstack);
-                        }
-                        nstack.push(b);
-                    }
-                    SNode::DoWhile { body: b, cond, .. } => {
-                        collect_inline_funcs_from_expr(method_refs, cond, &mut fstack);
-                        nstack.push(b);
-                    }
-                    SNode::ForOf { iter, body: b, .. } => {
-                        collect_inline_funcs_from_expr(method_refs, iter, &mut fstack);
-                        nstack.push(b);
-                    }
-                    SNode::ForIn { obj, body: b, .. } => {
-                        collect_inline_funcs_from_expr(method_refs, obj, &mut fstack);
-                        nstack.push(b);
-                    }
-                    SNode::Try {
-                        body: b,
-                        catches,
-                        finally,
-                        ..
-                    } => {
-                        if let Some(fin) = finally {
-                            nstack.push(fin);
-                        }
-                        for c in catches.iter().rev() {
-                            nstack.push(&c.body);
-                        }
-                        nstack.push(b);
-                    }
-                    SNode::Switch { disc, cases } => {
-                        collect_inline_funcs_from_expr(method_refs, disc, &mut fstack);
-                        for c in cases.iter().rev() {
-                            for t in &c.tests {
-                                collect_inline_funcs_from_expr(method_refs, t, &mut fstack);
-                            }
-                            nstack.push(&c.body);
-                        }
-                    }
-                    SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
                 }
+            }
+
+            let extra_map = if raw_defs.is_empty() {
+                BTreeMap::new()
+            } else {
+                let mut known_classes = BTreeSet::new();
+                walk_leaves_with_overlay(raw_body, overlay_ref, &mut |leaf| {
+                    if let Some((bname, Expr::Class { name: cname, .. })) =
+                        extract_leaf_class_def(leaf)
+                    {
+                        known_classes.insert(bname.to_string());
+                        if !cname.is_empty() {
+                            known_classes.insert(cname.clone());
+                        }
+                    }
+                });
+                collect_extra_members_in_nodes_with_overlay(
+                    raw_body,
+                    overlay_ref,
+                    env_ref,
+                    &known_classes,
+                )
+            };
+
+            (local_overlay_opt, local_env_opt, extra_map, raw_defs)
+        };
+
+        if raw_defs.is_empty() {
+            continue;
+        }
+        let (overlay_for_defs, env_rc_for_defs): (
+            &MainBodyOverlay,
+            std::rc::Rc<BTreeMap<String, Expr>>,
+        ) = match reuse_root_plan {
+            Some((plan_arc, _)) => (&plan_arc.overlay, std::rc::Rc::new(plan_arc.env.clone())),
+            None => {
+                let Some(ref ov) = owned_overlay else {
+                    continue;
+                };
+                let Some(ev_rc) = owned_env else {
+                    continue;
+                };
+                (ov, ev_rc)
+            }
+        };
+
+        for def in raw_defs {
+            let merged_decs = lookup_merged_class_decorators(
+                &overlay_for_defs.dec_plan,
+                &def.binding_name,
+                &def.class_expr_name,
+            );
+            let ckind_opt = classify_arkui_class_lazy(
+                def.heritage.as_ref(),
+                &def.members,
+                merged_decs.as_ref(),
+                &env_rc_for_defs,
+                || {
+                    em.module().func(def.ctor).is_some()
+                        && ctor_body_has_v2_ob_store(em.peek_prepared(def.ctor, false).body())
+                },
+            );
+            if let Some(kind) = ckind_opt {
+                let mut extra = extra_map
+                    .get(&def.binding_name)
+                    .cloned()
+                    .unwrap_or_default();
+                if def.class_expr_name != def.binding_name
+                    && let Some(more) = extra_map.get(&def.class_expr_name)
+                {
+                    for m in more {
+                        if !extra.iter().any(|x| x.func == m.func) {
+                            extra.push(m.clone());
+                        }
+                    }
+                }
+                candidates.push(ClassCand {
+                    binding_name: def.binding_name,
+                    expr_name: sanitize(&def.class_expr_name),
+                    ctor: def.ctor,
+                    heritage: def.heritage,
+                    member_buffer: def.member_buffer,
+                    members: def.members,
+                    kind,
+                    cls_decs: merged_decs,
+                    extra_members: extra,
+                    env: std::rc::Rc::clone(&env_rc_for_defs),
+                });
             }
         }
     }
@@ -1123,14 +1720,15 @@ pub(super) fn precompute_arkui_components(em: &mut Emitter<'_>, root_func: FuncI
     }
 }
 
-fn collect_extra_members_in_nodes(
+fn collect_extra_members_in_nodes_with_overlay(
     nodes: &[SNode],
+    overlay: &MainBodyOverlay,
     env: &BTreeMap<String, Expr>,
     known_classes: &BTreeSet<String>,
 ) -> BTreeMap<String, Vec<ExtraClassMember>> {
     let mut proto_to_cls: BTreeMap<String, String> = BTreeMap::new();
     let mut obj_stores: BTreeMap<String, Vec<(String, Expr)>> = BTreeMap::new();
-    walk_leaves(nodes, &mut |leaf| {
+    walk_leaves_with_overlay(nodes, overlay, &mut |leaf| {
         let decl = match leaf {
             Leaf::Decl {
                 name,
@@ -1148,8 +1746,11 @@ fn collect_extra_members_in_nodes(
             && let Some(cid) = raw_ident_of(object)
             && known_classes.contains(&cid)
         {
-            proto_to_cls.insert(pname.to_string(), cid.clone());
-            proto_to_cls.insert(sanitize(pname), cid);
+            let p_san = sanitize_cow(pname);
+            if p_san.as_ref() != pname {
+                proto_to_cls.insert(p_san.into_owned(), cid.clone());
+            }
+            proto_to_cls.insert(pname.to_string(), cid);
         }
         if let Leaf::Raw(Stmt::StoreProp {
             object,
@@ -1183,7 +1784,7 @@ fn collect_extra_members_in_nodes(
     };
 
     let mut out: BTreeMap<String, Vec<ExtraClassMember>> = BTreeMap::new();
-    walk_leaves(nodes, &mut |leaf| match leaf {
+    walk_leaves_with_overlay(nodes, overlay, &mut |leaf| match leaf {
         Leaf::Raw(
             Stmt::DefineMethod {
                 object, name, func, ..
@@ -1257,12 +1858,14 @@ fn collect_extra_members_in_nodes(
     out
 }
 
-fn collect_inline_funcs_from_expr(
+fn collect_inline_funcs_from_expr<'a>(
     method_refs: &ConstMethodRefCache,
-    root: &Expr,
+    root: &'a Expr,
+    estack: &mut Vec<&'a Expr>,
     out: &mut Vec<(FuncId, bool)>,
 ) {
-    let mut estack = vec![root];
+    estack.clear();
+    estack.push(root);
     while let Some(cur) = estack.pop() {
         match cur {
             Expr::Closure { body, .. } => out.push((*body, false)),
@@ -1282,7 +1885,81 @@ fn collect_inline_funcs_from_expr(
             }
             _ => {}
         }
-        estack.extend(erek_decompile::sugar::expr_children(cur));
+        push_expr_children(cur, estack);
+    }
+}
+
+fn collect_inline_funcs_in_nodes<'a>(
+    method_refs: &ConstMethodRefCache,
+    root_nodes: &'a [SNode],
+    estack: &mut Vec<&'a Expr>,
+    out: &mut Vec<(FuncId, bool)>,
+) {
+    let mut nstack: Vec<&'a [SNode]> = vec![root_nodes];
+    while let Some(slice) = nstack.pop() {
+        for n in slice {
+            match n {
+                SNode::Stmts(leaves) => {
+                    for l in leaves {
+                        for e in leaf_exprs(l) {
+                            collect_inline_funcs_from_expr(method_refs, e, estack, out);
+                        }
+                    }
+                }
+                SNode::Block(b) | SNode::Labeled { body: b, .. } => nstack.push(b),
+                SNode::If {
+                    cond,
+                    then,
+                    otherwise,
+                } => {
+                    collect_inline_funcs_from_expr(method_refs, cond, estack, out);
+                    nstack.push(otherwise);
+                    nstack.push(then);
+                }
+                SNode::While { cond, body: b, .. } => {
+                    if let Some(c) = cond {
+                        collect_inline_funcs_from_expr(method_refs, c, estack, out);
+                    }
+                    nstack.push(b);
+                }
+                SNode::DoWhile { body: b, cond, .. } => {
+                    collect_inline_funcs_from_expr(method_refs, cond, estack, out);
+                    nstack.push(b);
+                }
+                SNode::ForOf { iter, body: b, .. } => {
+                    collect_inline_funcs_from_expr(method_refs, iter, estack, out);
+                    nstack.push(b);
+                }
+                SNode::ForIn { obj, body: b, .. } => {
+                    collect_inline_funcs_from_expr(method_refs, obj, estack, out);
+                    nstack.push(b);
+                }
+                SNode::Try {
+                    body: b,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    if let Some(fin) = finally {
+                        nstack.push(fin);
+                    }
+                    for c in catches.iter().rev() {
+                        nstack.push(&c.body);
+                    }
+                    nstack.push(b);
+                }
+                SNode::Switch { disc, cases } => {
+                    collect_inline_funcs_from_expr(method_refs, disc, estack, out);
+                    for c in cases.iter().rev() {
+                        for t in &c.tests {
+                            collect_inline_funcs_from_expr(method_refs, t, estack, out);
+                        }
+                        nstack.push(&c.body);
+                    }
+                }
+                SNode::Break { .. } | SNode::Continue { .. } | SNode::Honest(_) => {}
+            }
+        }
     }
 }
 
@@ -1916,8 +2593,7 @@ fn emit_arkui_struct(
 
         let is_builder = !is_static
             && !matches!(kind, FunctionKind::Getter | FunctionKind::Setter)
-            && em.module().func(mfid).is_some()
-            && body_has_observe_creation(em.peek_prepared(mfid, false).body());
+            && method_has_observe_creation(em, mfid);
         if is_builder {
             em.stats_mut().class_methods += 1;
             let (rf, mut mbody) = em.func_nodes(mfid, false);
@@ -2138,7 +2814,7 @@ fn emit_arkui_observed_class(
         for d in lex_decls(&ctor_body, &ctor_rf.params) {
             if !base_this_aliases.contains(&d)
                 || surviving_refs.contains(&d)
-                || surviving_refs.contains(&sanitize(&d))
+                || surviving_refs.contains(sanitize_cow(&d).as_ref())
             {
                 out.push_str(&format!("{pad}    let {d};\n"));
             }
@@ -2320,34 +2996,47 @@ fn collect_referenced_idents_in_ctor(
     em: &mut Emitter<'_>,
     ctor_body: &[SNode],
 ) -> BTreeSet<String> {
-    let mut referenced_idents = BTreeSet::new();
-    let mut closure_fids: Vec<FuncId> = Vec::new();
-    let mut visited_closures: BTreeSet<FuncId> = BTreeSet::new();
+    fn insert_ident_and_san(set: &mut BTreeSet<String>, raw: &str) {
+        if !set.contains(raw) {
+            set.insert(raw.to_string());
+        }
+        let san = sanitize_cow(raw);
+        if !san.is_empty() && san.as_ref() != raw && !set.contains(san.as_ref()) {
+            set.insert(san.into_owned());
+        }
+    }
 
-    let mut add_expr_idents = |root: &Expr, set: &mut BTreeSet<String>, cfids: &mut Vec<FuncId>| {
-        let mut estack = vec![root];
+    fn add_expr_idents<'a>(
+        root: &'a Expr,
+        estack: &mut Vec<&'a Expr>,
+        visited_closures: &mut BTreeSet<FuncId>,
+        set: &mut BTreeSet<String>,
+        cfids: &mut Vec<FuncId>,
+    ) {
+        estack.clear();
+        estack.push(root);
         while let Some(cur) = estack.pop() {
             match cur {
                 Expr::Ident(s) | Expr::Temp { name: s, .. } => {
-                    set.insert(s.clone());
-                    let san = sanitize(s);
-                    if !san.is_empty() {
-                        set.insert(san);
-                    }
+                    insert_ident_and_san(set, s);
                 }
                 Expr::Closure { body: cfid, .. } if visited_closures.insert(*cfid) => {
                     cfids.push(*cfid);
                 }
                 _ => {}
             }
-            estack.extend(erek_decompile::sugar::expr_children(cur));
+            push_expr_children(cur, estack);
         }
-    };
+    }
 
-    let mut scan_nodes = |root_nodes: &[SNode],
-                          set: &mut BTreeSet<String>,
-                          cfids: &mut Vec<FuncId>,
-                          include_alias_lex_target: bool| {
+    fn scan_nodes(
+        root_nodes: &[SNode],
+        visited_closures: &mut BTreeSet<FuncId>,
+        set: &mut BTreeSet<String>,
+        cfids: &mut Vec<FuncId>,
+        include_alias_lex_target: bool,
+    ) {
+        let mut estack: Vec<&Expr> = Vec::new();
         let mut nstack: Vec<&[SNode]> = vec![root_nodes];
         while let Some(seq) = nstack.pop() {
             for n in seq {
@@ -2357,25 +3046,17 @@ fn collect_referenced_idents_in_ctor(
                             match l {
                                 Leaf::Assign { target, .. }
                                 | Leaf::Raw(Stmt::PhiAssign { target, .. }) => {
-                                    set.insert(target.clone());
-                                    let san = sanitize(target);
-                                    if !san.is_empty() {
-                                        set.insert(san);
-                                    }
+                                    insert_ident_and_san(set, target);
                                 }
                                 Leaf::Raw(Stmt::LexStore { name: target, .. })
                                     if include_alias_lex_target =>
                                 {
-                                    set.insert(target.clone());
-                                    let san = sanitize(target);
-                                    if !san.is_empty() {
-                                        set.insert(san);
-                                    }
+                                    insert_ident_and_san(set, target);
                                 }
                                 _ => {}
                             }
-                            for e in erek_decompile::sugar::leaf_exprs(l) {
-                                add_expr_idents(e, set, cfids);
+                            for e in leaf_exprs(l) {
+                                add_expr_idents(e, &mut estack, visited_closures, set, cfids);
                             }
                         }
                     }
@@ -2385,26 +3066,26 @@ fn collect_referenced_idents_in_ctor(
                         then,
                         otherwise,
                     } => {
-                        add_expr_idents(cond, set, cfids);
+                        add_expr_idents(cond, &mut estack, visited_closures, set, cfids);
                         nstack.push(otherwise);
                         nstack.push(then);
                     }
                     SNode::While { cond, body: b, .. } => {
                         if let Some(c) = cond {
-                            add_expr_idents(c, set, cfids);
+                            add_expr_idents(c, &mut estack, visited_closures, set, cfids);
                         }
                         nstack.push(b);
                     }
                     SNode::DoWhile { body: b, cond, .. } => {
-                        add_expr_idents(cond, set, cfids);
+                        add_expr_idents(cond, &mut estack, visited_closures, set, cfids);
                         nstack.push(b);
                     }
                     SNode::ForOf { iter, body: b, .. } => {
-                        add_expr_idents(iter, set, cfids);
+                        add_expr_idents(iter, &mut estack, visited_closures, set, cfids);
                         nstack.push(b);
                     }
                     SNode::ForIn { obj, body: b, .. } => {
-                        add_expr_idents(obj, set, cfids);
+                        add_expr_idents(obj, &mut estack, visited_closures, set, cfids);
                         nstack.push(b);
                     }
                     SNode::Try {
@@ -2422,10 +3103,10 @@ fn collect_referenced_idents_in_ctor(
                         nstack.push(b);
                     }
                     SNode::Switch { disc, cases } => {
-                        add_expr_idents(disc, set, cfids);
+                        add_expr_idents(disc, &mut estack, visited_closures, set, cfids);
                         for c in cases {
                             for t in &c.tests {
-                                add_expr_idents(t, set, cfids);
+                                add_expr_idents(t, &mut estack, visited_closures, set, cfids);
                             }
                             nstack.push(&c.body);
                         }
@@ -2434,15 +3115,31 @@ fn collect_referenced_idents_in_ctor(
                 }
             }
         }
-    };
+    }
 
-    scan_nodes(ctor_body, &mut referenced_idents, &mut closure_fids, false);
+    let mut referenced_idents = BTreeSet::new();
+    let mut closure_fids: Vec<FuncId> = Vec::new();
+    let mut visited_closures: BTreeSet<FuncId> = BTreeSet::new();
+
+    scan_nodes(
+        ctor_body,
+        &mut visited_closures,
+        &mut referenced_idents,
+        &mut closure_fids,
+        false,
+    );
     while let Some(cfid) = closure_fids.pop() {
         if em.module().func(cfid).is_none() {
             continue;
         }
-        let cbody = em.peek_prepared(cfid, false).body().to_vec();
-        scan_nodes(&cbody, &mut referenced_idents, &mut closure_fids, true);
+        let pre = em.peek_prepared(cfid, false);
+        scan_nodes(
+            pre.body(),
+            &mut visited_closures,
+            &mut referenced_idents,
+            &mut closure_fids,
+            true,
+        );
     }
     referenced_idents
 }
@@ -2464,7 +3161,7 @@ fn prune_dead_observed_ctor_decls(
                         let mut next_leaves = Vec::with_capacity(leaves.len());
                         for l in std::mem::take(leaves) {
                             let is_ref = |name: &str| -> bool {
-                                refs.contains(name) || refs.contains(&sanitize(name))
+                                refs.contains(name) || refs.contains(sanitize_cow(name).as_ref())
                             };
                             match l {
                                 Leaf::Decl {
@@ -2584,10 +3281,12 @@ fn ctor_has_non_field_init_logic(
                         match l {
                             Leaf::Decl { name, .. }
                             | Leaf::Raw(Stmt::Declare { name, .. } | Stmt::PhiDecl { name, .. }) => {
-                                local_declared.insert(name.clone());
-                                let san = sanitize(name);
-                                if !san.is_empty() {
-                                    local_declared.insert(san);
+                                if !local_declared.contains(name.as_str()) {
+                                    local_declared.insert(name.clone());
+                                }
+                                let san = sanitize_cow(name);
+                                if !san.is_empty() && !local_declared.contains(san.as_ref()) {
+                                    local_declared.insert(san.into_owned());
                                 }
                             }
                             _ => {}
@@ -2623,7 +3322,7 @@ fn ctor_has_non_field_init_logic(
                         Leaf::Assign { target, value: v } => {
                             let is_local = this_aliases.contains(target)
                                 || local_declared.contains(target)
-                                || local_declared.contains(&sanitize(target));
+                                || local_declared.contains(sanitize_cow(target).as_ref());
                             if !is_local
                                 || (!is_this_alias_expr(v, env, this_aliases)
                                     && !is_pure_hoistable_expr(v))
@@ -2678,8 +3377,8 @@ pub(super) fn parse_extend_func_name(raw: &str) -> Option<(&str, &str)> {
     if !is_builtin_arkui_component(comp) || fn_name.is_empty() {
         return None;
     }
-    let clean = sanitize(fn_name);
-    if !is_legal_ident(&clean) {
+    let clean = sanitize_cow(fn_name);
+    if !is_legal_ident(clean.as_ref()) {
         return None;
     }
     Some((comp, fn_name))
@@ -2702,6 +3401,9 @@ fn param_used_as_widget_value(nodes: &[SNode], param_name: &str) -> bool {
     let env = collect_const_bindings(nodes);
     let mut used = false;
     walk_ctor_stmts(nodes, &mut |s| {
+        if used {
+            return;
+        }
         if let Stmt::Expr(call @ Expr::Call { callee, args, .. }) = s {
             if is_method_named(callee, "observeComponentCreation2", &env)
                 || is_method_named(callee, "observeComponentCreation", &env)
@@ -2712,15 +3414,21 @@ fn param_used_as_widget_value(nodes: &[SNode], param_name: &str) -> bool {
             if let Some(recv) = receiver_component_name(callee, call, &env)
                 && is_builtin_arkui_component(&recv)
             {
+                let mut estack: Vec<&Expr> = Vec::new();
                 for a in args {
-                    let mut estack = vec![a];
+                    estack.clear();
+                    estack.push(a);
                     while let Some(cur) = estack.pop() {
                         if let Expr::Ident(id) | Expr::Temp { name: id, .. } = cur
                             && id == param_name
                         {
                             used = true;
+                            break;
                         }
-                        estack.extend(erek_decompile::sugar::expr_children(cur));
+                        push_expr_children(cur, &mut estack);
+                    }
+                    if used {
+                        break;
                     }
                 }
             }
@@ -2771,7 +3479,9 @@ fn strip_synthetic_builder_parent_param(
         };
         !leaves.iter().all(|l| match l {
             Leaf::Assign { target, .. } => target == &last,
-            Leaf::Raw(Stmt::LexStore { name, .. }) => sanitize(name) == last || name == &last,
+            Leaf::Raw(Stmt::LexStore { name, .. }) => {
+                name == &last || sanitize_cow(name).as_ref() == last.as_str()
+            }
             Leaf::Raw(Stmt::Elided { .. }) => true,
             _ => false,
         })
@@ -2831,6 +3541,113 @@ fn classify_arkui_top_name(raw_name: &str, body_kind: u8) -> Option<String> {
     None
 }
 
+#[inline]
+fn method_has_observe_creation(em: &mut Emitter<'_>, mfid: FuncId) -> bool {
+    if em.module().func(mfid).is_none() {
+        return false;
+    }
+    let tag = em.ext_func_memo(mfid);
+    if tag != 0 {
+        return (tag & MEMO_BODY_MASK) == MEMO_BODY_OBSERVE_CREATION;
+    }
+    if let Some(scan) = arkui_scan_of(em)
+        && (scan.flags_of(mfid) & FLAG_MAY_OBSERVE_CREATION) == 0
+    {
+        return false;
+    }
+    body_has_observe_creation(em.peek_prepared(mfid, false).body())
+}
+
+fn compute_arkui_func_memo_tag(
+    rf_name: &str,
+    rf_params: &[String],
+    rf_hidden_params: usize,
+    body: &[SNode],
+    ir_flags: Option<u8>,
+) -> u8 {
+    let may_obs = ir_flags.is_none_or(|f| (f & FLAG_MAY_OBSERVE_CREATION) != 0);
+    let may_styles = ir_flags.is_none_or(|f| (f & FLAG_MAY_PURE_STYLES) != 0);
+    let body_kind = if may_obs && body_has_observe_creation(body) {
+        MEMO_BODY_OBSERVE_CREATION
+    } else if may_styles {
+        let visible = &rf_params[rf_hidden_params.min(rf_params.len())..];
+        if visible.is_empty() && {
+            let env = collect_const_bindings(body);
+            body_is_pure_styles_modifiers(body, &env)
+        } {
+            MEMO_BODY_PURE_STYLES
+        } else {
+            MEMO_BODY_PLAIN
+        }
+    } else {
+        MEMO_BODY_PLAIN
+    };
+    let no_hint_is_arkui = classify_arkui_top_name(rf_name, body_kind).is_some();
+    body_kind
+        | if no_hint_is_arkui {
+            MEMO_NO_HINT_IS_ARKUI
+        } else {
+            0
+        }
+}
+
+/// Parallel batch-worker single-byte ArkUI function classification hook
+/// (`DecompileExtension::analyze_func`).
+pub(super) fn analyze_arkui_func_tag(
+    module: &Module,
+    scan: Option<&ArkUiModuleScan>,
+    func: FuncId,
+    pre: &PreparedFunc,
+) -> u8 {
+    let Some(fd) = module.func(func) else {
+        return 0;
+    };
+    if fd.role.is_module_init() || module.func_dialect(fd) != Dialect::DynamicEcma {
+        return 0;
+    }
+    let rf = pre.rf();
+    compute_arkui_func_memo_tag(
+        &rf.name,
+        &rf.params,
+        rf.hidden_params,
+        pre.body(),
+        scan.map(|s| s.flags_of(func)),
+    )
+}
+
+/// Classify a `func_main_0`-bound closure `(bname, fn_id)` during parallel
+/// `DecompileExtension::plan_func` using `scan` and `lookup_prepared`.
+pub(super) fn classify_arkui_closure_with_lookup<'a>(
+    module: &'a Module,
+    scan: Option<&'a ArkUiModuleScan>,
+    fn_id: FuncId,
+    bname: &str,
+    lookup_prepared: &dyn Fn(FuncId) -> Option<&'a PreparedFunc>,
+    missed_child: &mut bool,
+) -> Option<String> {
+    let fd = module.func(fn_id)?;
+    if fd.role.is_module_init() || bname == "func_main_0" {
+        return None;
+    }
+    if let Some((_, fn_name)) = parse_extend_func_name(bname) {
+        return Some(sanitize(fn_name));
+    }
+    let ir_flags = scan.map(|s| s.flags_of(fn_id));
+    if let Some(f) = ir_flags
+        && (f & (FLAG_MAY_OBSERVE_CREATION | FLAG_MAY_PURE_STYLES)) == 0
+    {
+        return None;
+    }
+    let Some(pre) = lookup_prepared(fn_id) else {
+        *missed_child = true;
+        return None;
+    };
+    let rf = pre.rf();
+    let tag =
+        compute_arkui_func_memo_tag(&rf.name, &rf.params, rf.hidden_params, pre.body(), ir_flags);
+    classify_arkui_top_name(bname, tag & MEMO_BODY_MASK)
+}
+
 /// Check whether `func` (with optional binding `name_hint`) is a top-level
 /// ArkUI `@Extend`, `@AnimatableExtend`, `@Styles`, or standalone `@Builder`
 /// function without consuming its [`PreparedFunc`].
@@ -2856,32 +3673,34 @@ pub(super) fn classify_arkui_top_level_func(
         return classify_arkui_top_name(&pre.rf().name, body_kind);
     }
 
+    let ir_flags = arkui_scan_of(em).map(|s| s.flags_of(func));
+    if let Some(f) = ir_flags
+        && (f & FLAG_TOP_ARKUI_MASK) == 0
+    {
+        em.set_ext_func_memo(func, MEMO_BODY_PLAIN);
+        return match name_hint {
+            Some(hint) => classify_arkui_top_name(hint, MEMO_BODY_PLAIN),
+            None => None,
+        };
+    }
+
     let (memo_tag, result) = {
         let pre = em.peek_prepared(func, false);
         let rf = pre.rf();
-        let body_kind = if body_has_observe_creation(pre.body()) {
-            MEMO_BODY_OBSERVE_CREATION
-        } else {
-            let visible = &rf.params[rf.hidden_params.min(rf.params.len())..];
-            if visible.is_empty() && {
-                let env = collect_const_bindings(pre.body());
-                body_is_pure_styles_modifiers(pre.body(), &env)
-            } {
-                MEMO_BODY_PURE_STYLES
-            } else {
-                MEMO_BODY_PLAIN
-            }
-        };
-        let no_hint_res = classify_arkui_top_name(&rf.name, body_kind);
-        let new_tag = body_kind
-            | if no_hint_res.is_some() {
-                MEMO_NO_HINT_IS_ARKUI
-            } else {
-                0
-            };
+        let new_tag = compute_arkui_func_memo_tag(
+            &rf.name,
+            &rf.params,
+            rf.hidden_params,
+            pre.body(),
+            ir_flags,
+        );
+        let body_kind = new_tag & MEMO_BODY_MASK;
         let res = match name_hint {
             Some(hint) => classify_arkui_top_name(hint, body_kind),
-            None => no_hint_res,
+            None if (new_tag & MEMO_NO_HINT_IS_ARKUI) != 0 => {
+                classify_arkui_top_name(&rf.name, body_kind)
+            }
+            None => None,
         };
         (new_tag, res)
     };
@@ -3364,10 +4183,32 @@ fn class_or_ident_of(e: &Expr, env: &BTreeMap<String, Expr>) -> Option<String> {
     }
 }
 
-pub(super) fn extract_entry_registration(
+pub(super) fn extract_route_target_from_closure_body(cbody: &[SNode]) -> Option<String> {
+    let cenv = collect_const_bindings(cbody);
+    let mut target: Option<String> = None;
+    walk_ctor_stmts(cbody, &mut |s| {
+        let expr_opt = match s {
+            Stmt::Return(Some(v)) | Stmt::Expr(v) | Stmt::Declare { value: v, .. } => Some(v),
+            _ => None,
+        };
+        if let Some(v) = expr_opt
+            && let Expr::Call {
+                callee: new_c,
+                kind: CallKind::New,
+                ..
+            } = resolve_expr(v, &cenv)
+            && let Some(id) = class_or_ident_of(new_c, &cenv)
+        {
+            target = Some(id);
+        }
+    });
+    target
+}
+
+pub(super) fn extract_entry_registration_with(
     e: &Expr,
     env: &BTreeMap<String, Expr>,
-    em: Option<&mut Emitter<'_>>,
+    mut inspect_route_closure: impl FnMut(FuncId) -> Option<String>,
 ) -> Option<String> {
     let Expr::Call { callee, args, .. } = e else {
         return None;
@@ -3378,33 +4219,8 @@ pub(super) fn extract_entry_registration(
                 let r0 = resolve_expr(first, env);
                 match r0 {
                     Expr::Closure { body: fn_id, .. } => {
-                        if let Some(em_ref) = em
-                            && em_ref.module().func(*fn_id).is_some()
-                        {
-                            let cbody = em_ref.peek_prepared(*fn_id, false).body().to_vec();
-                            let cenv = collect_const_bindings(&cbody);
-                            let mut target: Option<String> = None;
-                            walk_ctor_stmts(&cbody, &mut |s| {
-                                let expr_opt = match s {
-                                    Stmt::Return(Some(v))
-                                    | Stmt::Expr(v)
-                                    | Stmt::Declare { value: v, .. } => Some(v),
-                                    _ => None,
-                                };
-                                if let Some(v) = expr_opt
-                                    && let Expr::Call {
-                                        callee: new_c,
-                                        kind: CallKind::New,
-                                        ..
-                                    } = resolve_expr(v, &cenv)
-                                    && let Some(id) = class_or_ident_of(new_c, &cenv)
-                                {
-                                    target = Some(id);
-                                }
-                            });
-                            if let Some(t) = target {
-                                return Some(t);
-                            }
+                        if let Some(t) = inspect_route_closure(*fn_id) {
+                            return Some(t);
                         }
                     }
                     Expr::Class { name, .. } if !name.is_empty() => {
@@ -3446,4 +4262,17 @@ pub(super) fn extract_entry_registration(
         return class_or_ident_of(new_callee, env);
     }
     None
+}
+
+pub(super) fn extract_entry_registration(
+    e: &Expr,
+    env: &BTreeMap<String, Expr>,
+    mut em: Option<&mut Emitter<'_>>,
+) -> Option<String> {
+    extract_entry_registration_with(e, env, |fn_id| {
+        let em_ref = em.as_deref_mut()?;
+        em_ref.module().func(fn_id)?;
+        let pre = em_ref.peek_prepared(fn_id, false);
+        extract_route_target_from_closure_body(pre.body())
+    })
 }

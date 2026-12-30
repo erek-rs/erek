@@ -23,6 +23,9 @@ use crate::reactive::RenderClosureKind;
 use super::indexes::is_global_object;
 use super::{DetHashMap, DetHashSet, ParamBinding, SiteClass, TaintProblem, param_binding};
 
+// Soundness of bounded MAX_TRACKED_WRITES cap (#166): `push_write_slot` records up to
+// `MAX_TRACKED_WRITES + 1` stores (`65`), and every reader treats `acc.len() > MAX_TRACKED_WRITES`
+// as `None` -> `all_numeric = false`, conservatively widening the dynamic key to `FieldKey::AnyDynamic`.
 const MAX_TRACKED_WRITES: usize = 64;
 
 /// Whole-module write/mutation pre-index over all non-harness functions (`#98`).
@@ -142,6 +145,10 @@ pub(super) fn is_induction_step_of(module: &Module, arm_val: ValueId, phi_val: V
         return false;
     };
     let mut cur = crate::names::peel_movs_fast(module, *operand);
+    // Soundness of bounded 4-step peel (#166): peels at most 4 nested `ToNumeric` /
+    // `ToNumber` coercions around a `Phi` loop-induction operand (`i++` / `i--`).
+    // Deeper nesting returns `false`, refusing to discharge the `Phi` back-edge as an
+    // induction step and conservatively widening the key to `FieldKey::AnyDynamic`.
     for _ in 0..4 {
         if cur == phi_val {
             return true;
@@ -1156,6 +1163,451 @@ impl<'m> TaintProblem<'m> {
         ans
     }
 
+    fn solve_ctor_this_aliases(
+        &self,
+        ctor_fd: &erek_ir::FunctionData,
+        rpo_blocks: &[BlockId],
+        initial_this: &HashSet<ValueId>,
+    ) -> (HashSet<ValueId>, HashSet<ValueId>) {
+        #[derive(Clone, Copy)]
+        enum MayUse {
+            DirectVal(u32),
+            PutUnknownSlot(u16),
+            PutEnvSlots(u32),
+        }
+
+        struct MayPut {
+            slot: u16,
+            eids: Vec<u32>,
+            fired: bool,
+        }
+
+        #[derive(Clone, Copy)]
+        enum MustUse {
+            Mov(u32),
+            Phi(u32),
+            Put(u32),
+        }
+
+        struct MustPhi {
+            res: u32,
+            rem_deps: u32,
+        }
+
+        struct MustPut {
+            slot: u16,
+            eids: Vec<u32>,
+            fired: bool,
+        }
+
+        #[derive(Default)]
+        struct MustEnvSlotState {
+            total_puts: u32,
+            rem_non_this_puts: u32,
+            get_readers: Vec<u32>,
+        }
+
+        struct MustGet {
+            res: u32,
+            rem_unready_eids: u32,
+        }
+
+        #[inline]
+        fn dedup_eids(raw: &[u32]) -> Vec<u32> {
+            let mut out = raw.to_vec();
+            out.sort_unstable();
+            out.dedup();
+            out
+        }
+
+        #[inline]
+        fn intern_local(
+            v: ValueId,
+            val_to_local: &mut DetHashMap<ValueId, u32>,
+            local_vals: &mut Vec<ValueId>,
+        ) -> u32 {
+            if let Some(&id) = val_to_local.get(&v) {
+                id
+            } else {
+                let id = local_vals.len() as u32;
+                local_vals.push(v);
+                val_to_local.insert(v, id);
+                id
+            }
+        }
+
+        let module = self.module;
+        let mut seeds_sorted: Vec<ValueId> = initial_this.iter().copied().collect();
+        seeds_sorted.sort_unstable();
+
+        let mut val_to_local: DetHashMap<ValueId, u32> = DetHashMap::default();
+        let mut local_vals: Vec<ValueId> = Vec::new();
+        let seed_locals: Vec<u32> = seeds_sorted
+            .iter()
+            .map(|&v| intern_local(v, &mut val_to_local, &mut local_vals))
+            .collect();
+
+        // 1. Pre-index `may_this_aliases` postings once across `&ctor_fd.blocks`.
+        let mut may_val_users: Vec<Vec<MayUse>> = vec![Vec::new(); local_vals.len()];
+        let mut may_puts: Vec<MayPut> = Vec::new();
+        let mut may_all_gets_by_slot: HashMap<u16, Vec<u32>> = HashMap::new();
+        let mut may_empty_eid_gets_by_slot: HashMap<u16, Vec<u32>> = HashMap::new();
+        let mut may_gets_by_env_slot: HashMap<(u32, u16), Vec<u32>> = HashMap::new();
+
+        for &b in &ctor_fd.blocks {
+            let Some(bb) = module.block(b) else { continue };
+            for &iid in &bb.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::Mov { src } => {
+                        if let Some(r) = inst.result {
+                            let l_src = intern_local(*src, &mut val_to_local, &mut local_vals);
+                            let l_r = intern_local(r, &mut val_to_local, &mut local_vals);
+                            may_val_users.resize_with(local_vals.len(), Vec::new);
+                            may_val_users[l_src as usize].push(MayUse::DirectVal(l_r));
+                        }
+                    }
+                    Op::Phi { entries } => {
+                        if let Some(r) = inst.result {
+                            let l_r = intern_local(r, &mut val_to_local, &mut local_vals);
+                            let mut seen_in: Vec<u32> = entries
+                                .iter()
+                                .map(|entry| {
+                                    intern_local(entry.value, &mut val_to_local, &mut local_vals)
+                                })
+                                .collect();
+                            seen_in.sort_unstable();
+                            seen_in.dedup();
+                            may_val_users.resize_with(local_vals.len(), Vec::new);
+                            for l_in in seen_in {
+                                may_val_users[l_in as usize].push(MayUse::DirectVal(l_r));
+                            }
+                        }
+                    }
+                    Op::PutLexVar {
+                        slot, value, kind, ..
+                    } => {
+                        let pv = crate::names::peel_movs_fast(module, *value);
+                        let l_v = intern_local(*value, &mut val_to_local, &mut local_vals);
+                        let l_pv = intern_local(pv, &mut val_to_local, &mut local_vals);
+                        may_val_users.resize_with(local_vals.len(), Vec::new);
+                        let use_item = if *kind == LexEnvKind::Patch {
+                            MayUse::PutUnknownSlot(*slot)
+                        } else {
+                            let eids = dedup_eids(self.lex_env_ids_at(iid));
+                            if eids.is_empty() {
+                                MayUse::PutUnknownSlot(*slot)
+                            } else {
+                                let pidx = may_puts.len() as u32;
+                                may_puts.push(MayPut {
+                                    slot: *slot,
+                                    eids,
+                                    fired: false,
+                                });
+                                MayUse::PutEnvSlots(pidx)
+                            }
+                        };
+                        may_val_users[l_v as usize].push(use_item);
+                        if l_pv != l_v {
+                            may_val_users[l_pv as usize].push(use_item);
+                        }
+                    }
+                    Op::GetLexVar { slot, kind, .. } => {
+                        if let Some(r) = inst.result {
+                            let l_r = intern_local(r, &mut val_to_local, &mut local_vals);
+                            may_val_users.resize_with(local_vals.len(), Vec::new);
+                            may_all_gets_by_slot.entry(*slot).or_default().push(l_r);
+                            if *kind != LexEnvKind::Patch {
+                                let eids = dedup_eids(self.lex_env_ids_at(iid));
+                                if eids.is_empty() {
+                                    may_empty_eid_gets_by_slot
+                                        .entry(*slot)
+                                        .or_default()
+                                        .push(l_r);
+                                } else {
+                                    for eid in eids {
+                                        may_gets_by_env_slot
+                                            .entry((eid, *slot))
+                                            .or_default()
+                                            .push(l_r);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 2. Pre-index `must_this_aliases` postings once across `rpo_blocks`.
+        let mut must_val_users: Vec<Vec<MustUse>> = vec![Vec::new(); local_vals.len()];
+        let mut must_phis: Vec<MustPhi> = Vec::new();
+        let mut must_puts: Vec<MustPut> = Vec::new();
+        let mut unknown_non_this_by_slot: HashMap<u16, u32> = HashMap::new();
+        let mut env_slot_state: HashMap<(u32, u16), MustEnvSlotState> = HashMap::new();
+        let mut raw_must_gets: Vec<(u32, u16, Vec<u32>)> = Vec::new();
+
+        for &b in rpo_blocks {
+            let Some(bb) = module.block(b) else { continue };
+            for &iid in &bb.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::Mov { src } => {
+                        if let Some(r) = inst.result {
+                            let l_src = intern_local(*src, &mut val_to_local, &mut local_vals);
+                            let l_r = intern_local(r, &mut val_to_local, &mut local_vals);
+                            must_val_users.resize_with(local_vals.len(), Vec::new);
+                            must_val_users[l_src as usize].push(MustUse::Mov(l_r));
+                        }
+                    }
+                    Op::Phi { entries } => {
+                        if let Some(r) = inst.result
+                            && !entries.is_empty()
+                        {
+                            let l_r = intern_local(r, &mut val_to_local, &mut local_vals);
+                            let mut deps: Vec<u32> = entries
+                                .iter()
+                                .filter(|entry| entry.value != r)
+                                .map(|entry| {
+                                    intern_local(entry.value, &mut val_to_local, &mut local_vals)
+                                })
+                                .collect();
+                            deps.sort_unstable();
+                            deps.dedup();
+                            must_val_users.resize_with(local_vals.len(), Vec::new);
+                            if !deps.is_empty() {
+                                let phi_idx = must_phis.len() as u32;
+                                must_phis.push(MustPhi {
+                                    res: l_r,
+                                    rem_deps: deps.len() as u32,
+                                });
+                                for l_in in deps {
+                                    must_val_users[l_in as usize].push(MustUse::Phi(phi_idx));
+                                }
+                            }
+                        }
+                    }
+                    Op::PutLexVar {
+                        slot, value, kind, ..
+                    } if *kind != LexEnvKind::Patch => {
+                        let pv = crate::names::peel_movs_fast(module, *value);
+                        let l_v = intern_local(*value, &mut val_to_local, &mut local_vals);
+                        let l_pv = intern_local(pv, &mut val_to_local, &mut local_vals);
+                        must_val_users.resize_with(local_vals.len(), Vec::new);
+                        let eids = dedup_eids(self.lex_env_ids_at(iid));
+                        if eids.is_empty() {
+                            *unknown_non_this_by_slot.entry(*slot).or_default() += 1;
+                        } else {
+                            for &eid in &eids {
+                                let st = env_slot_state.entry((eid, *slot)).or_default();
+                                st.total_puts += 1;
+                                st.rem_non_this_puts += 1;
+                            }
+                        }
+                        let put_idx = must_puts.len() as u32;
+                        must_puts.push(MustPut {
+                            slot: *slot,
+                            eids,
+                            fired: false,
+                        });
+                        must_val_users[l_v as usize].push(MustUse::Put(put_idx));
+                        if l_pv != l_v {
+                            must_val_users[l_pv as usize].push(MustUse::Put(put_idx));
+                        }
+                    }
+                    Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
+                        if let Some(r) = inst.result {
+                            let l_r = intern_local(r, &mut val_to_local, &mut local_vals);
+                            must_val_users.resize_with(local_vals.len(), Vec::new);
+                            let eids = dedup_eids(self.lex_env_ids_at(iid));
+                            if !eids.is_empty() {
+                                raw_must_gets.push((l_r, *slot, eids));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let n_local = local_vals.len();
+        may_val_users.resize_with(n_local, Vec::new);
+        must_val_users.resize_with(n_local, Vec::new);
+
+        let mut must_gets: Vec<MustGet> = Vec::new();
+        let mut must_gets_by_slot: HashMap<u16, Vec<u32>> = HashMap::new();
+        for (l_r, slot, eids) in raw_must_gets {
+            if eids.iter().all(|&eid| {
+                env_slot_state
+                    .get(&(eid, slot))
+                    .is_some_and(|st| st.total_puts > 0)
+            }) {
+                let get_idx = must_gets.len() as u32;
+                must_gets.push(MustGet {
+                    res: l_r,
+                    rem_unready_eids: eids.len() as u32,
+                });
+                must_gets_by_slot.entry(slot).or_default().push(get_idx);
+                for eid in eids {
+                    if let Some(st) = env_slot_state.get_mut(&(eid, slot)) {
+                        st.get_readers.push(get_idx);
+                    }
+                }
+            }
+        }
+
+        // 3. Solve `may_this_aliases` via sparse `Worklist<u32>` in `O(|ctor|)`.
+        let mut may_bits = erek_ir::collections::BitSet::new(n_local);
+        let mut may_wl = erek_ir::collections::Worklist::<u32>::with_domain(n_local);
+        let mut may_this_lex_slots: HashSet<(u32, u16)> = HashSet::new();
+        let mut may_slot_has_any_env: HashSet<u16> = HashSet::new();
+        let mut may_unknown_this_slots: HashSet<u16> = HashSet::new();
+
+        for &lv in &seed_locals {
+            if may_bits.set(lv as usize) {
+                may_wl.push(lv);
+            }
+        }
+        while let Some(lv) = may_wl.pop() {
+            for &u in &may_val_users[lv as usize] {
+                match u {
+                    MayUse::DirectVal(lr) => {
+                        if may_bits.set(lr as usize) {
+                            may_wl.push(lr);
+                        }
+                    }
+                    MayUse::PutUnknownSlot(slot) => {
+                        if may_unknown_this_slots.insert(slot)
+                            && let Some(readers) = may_all_gets_by_slot.get(&slot)
+                        {
+                            for &lr in readers {
+                                if may_bits.set(lr as usize) {
+                                    may_wl.push(lr);
+                                }
+                            }
+                        }
+                    }
+                    MayUse::PutEnvSlots(pidx) => {
+                        let put = &mut may_puts[pidx as usize];
+                        if !put.fired {
+                            put.fired = true;
+                            let slot = put.slot;
+                            if may_slot_has_any_env.insert(slot)
+                                && let Some(readers) = may_empty_eid_gets_by_slot.get(&slot)
+                            {
+                                for &lr in readers {
+                                    if may_bits.set(lr as usize) {
+                                        may_wl.push(lr);
+                                    }
+                                }
+                            }
+                            for &eid in &put.eids {
+                                if may_this_lex_slots.insert((eid, slot))
+                                    && let Some(readers) = may_gets_by_env_slot.get(&(eid, slot))
+                                {
+                                    for &lr in readers {
+                                        if may_bits.set(lr as usize) {
+                                            may_wl.push(lr);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Solve `must_this_aliases` via sparse `Worklist<u32>` in `O(|ctor|)`.
+        let mut must_bits = erek_ir::collections::BitSet::new(n_local);
+        let mut must_wl = erek_ir::collections::Worklist::<u32>::with_domain(n_local);
+        for &lv in &seed_locals {
+            if must_bits.set(lv as usize) {
+                must_wl.push(lv);
+            }
+        }
+        while let Some(lv) = must_wl.pop() {
+            for &u in &must_val_users[lv as usize] {
+                match u {
+                    MustUse::Mov(lr) => {
+                        if must_bits.set(lr as usize) {
+                            must_wl.push(lr);
+                        }
+                    }
+                    MustUse::Phi(phi_idx) => {
+                        let phi = &mut must_phis[phi_idx as usize];
+                        if phi.rem_deps > 0 {
+                            phi.rem_deps -= 1;
+                            if phi.rem_deps == 0 && must_bits.set(phi.res as usize) {
+                                must_wl.push(phi.res);
+                            }
+                        }
+                    }
+                    MustUse::Put(put_idx) => {
+                        let put = &mut must_puts[put_idx as usize];
+                        if !put.fired {
+                            put.fired = true;
+                            let slot = put.slot;
+                            if put.eids.is_empty() {
+                                let rem = unknown_non_this_by_slot
+                                    .get_mut(&slot)
+                                    .map(|cnt| {
+                                        *cnt = cnt.saturating_sub(1);
+                                        *cnt
+                                    })
+                                    .unwrap_or(0);
+                                if rem == 0
+                                    && let Some(gids) = must_gets_by_slot.get(&slot)
+                                {
+                                    for &gid in gids {
+                                        let g = &must_gets[gid as usize];
+                                        if g.rem_unready_eids == 0 && must_bits.set(g.res as usize)
+                                        {
+                                            must_wl.push(g.res);
+                                        }
+                                    }
+                                }
+                            } else {
+                                let slot_unknown_clear =
+                                    unknown_non_this_by_slot.get(&slot).copied().unwrap_or(0) == 0;
+                                for &eid in &put.eids {
+                                    if let Some(st) = env_slot_state.get_mut(&(eid, slot))
+                                        && st.rem_non_this_puts > 0
+                                    {
+                                        st.rem_non_this_puts -= 1;
+                                        if st.rem_non_this_puts == 0 {
+                                            for &gid in &st.get_readers {
+                                                let g = &mut must_gets[gid as usize];
+                                                if g.rem_unready_eids > 0 {
+                                                    g.rem_unready_eids -= 1;
+                                                    if g.rem_unready_eids == 0
+                                                        && slot_unknown_clear
+                                                        && must_bits.set(g.res as usize)
+                                                    {
+                                                        must_wl.push(g.res);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let may_out: HashSet<ValueId> = may_bits.iter_ones().map(|i| local_vals[i]).collect();
+        let must_out: HashSet<ValueId> = must_bits.iter_ones().map(|i| local_vals[i]).collect();
+        (may_out, must_out)
+    }
+
     fn ctor_unconditionally_inits_prop_uncached(&self, root_ctor: FuncId, prop: Sym) -> bool {
         let module = self.module;
         let mut work: Vec<(FuncId, u8)> = vec![(root_ctor, 0)];
@@ -1256,75 +1708,12 @@ impl<'m> TaintProblem<'m> {
                 }
             }
 
-            let mut this_lex_slots: HashSet<(u32, u16)> = HashSet::new();
-            let mut non_this_lex_slots: HashSet<(u32, u16)> = HashSet::new();
-            let mut unknown_non_this_slots: HashSet<u16> = HashSet::new();
-            for _ in 0..2 {
-                for &b in dom.rpo() {
-                    let Some(bb) = module.block(b) else { continue };
-                    for &iid in &bb.insts {
-                        let Some(inst) = module.inst(iid) else {
-                            continue;
-                        };
-                        match &inst.op {
-                            Op::Mov { src } => {
-                                if this_aliases.contains(src)
-                                    && let Some(r) = inst.result
-                                {
-                                    this_aliases.insert(r);
-                                }
-                            }
-                            Op::Phi { entries } => {
-                                if let Some(r) = inst.result
-                                    && !entries.is_empty()
-                                    && entries
-                                        .iter()
-                                        .all(|e| e.value == r || this_aliases.contains(&e.value))
-                                    && entries.iter().any(|e| e.value != r)
-                                {
-                                    this_aliases.insert(r);
-                                }
-                            }
-                            Op::PutLexVar {
-                                slot, value, kind, ..
-                            } if *kind != LexEnvKind::Patch => {
-                                let pv = crate::names::peel_movs_fast(module, *value);
-                                let is_t =
-                                    this_aliases.contains(value) || this_aliases.contains(&pv);
-                                let eids = self.lex_env_ids_at(iid);
-                                if eids.is_empty() {
-                                    if !is_t {
-                                        unknown_non_this_slots.insert(*slot);
-                                    }
-                                } else {
-                                    for &eid in eids {
-                                        if is_t {
-                                            this_lex_slots.insert((eid, *slot));
-                                        } else {
-                                            non_this_lex_slots.insert((eid, *slot));
-                                        }
-                                    }
-                                }
-                            }
-                            Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
-                                if let Some(r) = inst.result {
-                                    let eids = self.lex_env_ids_at(iid);
-                                    if !eids.is_empty()
-                                        && !unknown_non_this_slots.contains(slot)
-                                        && eids.iter().all(|&eid| {
-                                            this_lex_slots.contains(&(eid, *slot))
-                                                && !non_this_lex_slots.contains(&(eid, *slot))
-                                        })
-                                    {
-                                        this_aliases.insert(r);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
+            // Propagate both `may_this_aliases` (for conservative pre-init read/escape
+            // rejection in `ctor_pre_prefix_safe`) and `must_this_aliases` (for positive
+            // `return this` and `this.<prop> = ...` store attribution) via constructor-local
+            // postings and deterministic sparse `Worklist<u32>`s in `O(|ctor|)` (`#166`).
+            let (may_this_aliases, must_this_aliases) =
+                self.solve_ctor_this_aliases(ctor_fd, dom.rpo(), &this_aliases);
 
             // Reject constructors explicitly returning a non-`this` object (`return otherObj`).
             for &rb in &ret_blocks {
@@ -1345,7 +1734,10 @@ impl<'m> TaintProblem<'m> {
                             ),
                             _ => false,
                         };
-                        if !is_undef && !this_aliases.contains(rv) && !this_aliases.contains(&prv) {
+                        if !is_undef
+                            && !must_this_aliases.contains(rv)
+                            && !must_this_aliases.contains(&prv)
+                        {
                             return false;
                         }
                     }
@@ -1376,7 +1768,7 @@ impl<'m> TaintProblem<'m> {
                     };
                     if let Some(obj) = matched_store {
                         let root = crate::names::peel_movs_fast(module, obj);
-                        if this_aliases.contains(&obj) || this_aliases.contains(&root) {
+                        if must_this_aliases.contains(&obj) || must_this_aliases.contains(&root) {
                             init_loc = Some((b, pos));
                             break 'find_init;
                         }
@@ -1385,7 +1777,8 @@ impl<'m> TaintProblem<'m> {
             }
 
             if let Some(init_stop) = init_loc {
-                if !self.ctor_pre_prefix_safe(ctor_fid, entry_b, init_stop, &this_aliases, prop) {
+                if !self.ctor_pre_prefix_safe(ctor_fid, entry_b, init_stop, &may_this_aliases, prop)
+                {
                     return false;
                 }
                 continue;
@@ -1394,12 +1787,14 @@ impl<'m> TaintProblem<'m> {
             let Some((sup_b, sup_pos, scs)) = delegated_supers else {
                 return false;
             };
+            // Soundness of bounded 4-level super-ctor peel (#166): exceeding 4 super
+            // inheritance levels returns `false` (refusing must-init proof -> conservative `AnyDynamic`).
             if depth >= 4
                 || !self.ctor_pre_prefix_safe(
                     ctor_fid,
                     entry_b,
                     (sup_b, sup_pos),
-                    &this_aliases,
+                    &may_this_aliases,
                     prop,
                 )
             {
@@ -1468,6 +1863,9 @@ impl<'m> TaintProblem<'m> {
             if visited.contains(&v) {
                 continue;
             }
+            // Soundness of bounded 512-node expression walk (#166): hitting the visited
+            // node budget aborts must-numeric proof (`all_numeric = false`), conservatively
+            // widening the dynamic property key to `FieldKey::AnyDynamic`.
             if visited.len() >= 512 {
                 all_numeric = false;
                 break;
@@ -1916,6 +2314,9 @@ impl<'m> TaintProblem<'m> {
                     }
                 }
                 ValueDef::Param(_) => {
+                    // Soundness of bounded 6-hop caller-param peel (#166): exceeding 6
+                    // interprocedural parameter hops sets `all_numeric = false`, conservatively
+                    // widening the dynamic property key to `FieldKey::AnyDynamic`.
                     if param_depth >= 6 {
                         all_numeric = false;
                         break;
@@ -1969,57 +2370,66 @@ impl<'m> TaintProblem<'m> {
                             continue;
                         }
                         seen_callers.push(call_iid);
-                        if let Some(lf) = self.reactive.lazy_create_at(call_iid) {
-                            let is_gd_idx = lf.get_data_funcs.contains(&fid) && arg_idx == 0;
-                            let is_gen_idx = arg_idx == 1
-                                && (lf.unpaired_gen_funcs.contains(&fid)
-                                    || lf
-                                        .paired_pop
-                                        .and_then(|pi| self.reactive.lazy_pop_at(pi))
-                                        .is_some_and(|p| p.gen_funcs.contains(&fid)));
-                            if is_gd_idx || is_gen_idx {
-                                any_non_self_caller = true;
-                                continue;
-                            }
-                            all_numeric = false;
-                            break;
-                        }
-                        if let Some(lp) = self.reactive.lazy_pop_at(call_iid) {
-                            if lp.gen_funcs.contains(&fid) && arg_idx == 1 {
-                                any_non_self_caller = true;
-                                continue;
-                            }
-                            all_numeric = false;
-                            break;
-                        }
-                        if let Some(fe) = self.reactive.foreach_update_at(call_iid) {
-                            if fe.wrap_field.is_none()
-                                && fe.gen_funcs.contains(&fid)
-                                && arg_idx == 1
+                        if self.reactive.is_uncertain_reactive_call(call_iid) {
+                            if self.reactive.has_custom_call_flow(call_iid)
+                                || self.gap_edges.contains_key(&call_iid)
                             {
-                                any_non_self_caller = true;
-                                continue;
+                                all_numeric = false;
+                                break;
                             }
-                            all_numeric = false;
-                            break;
-                        }
-                        if let Some(rc) = self.reactive.render_closure_at(call_iid) {
-                            if rc.kind == RenderClosureKind::ObserveComponent
-                                && rc.cb_funcs.contains(&fid)
-                                && arg_idx == 0
+                        } else {
+                            if let Some(lf) = self.reactive.lazy_create_at(call_iid) {
+                                let is_gd_idx = lf.get_data_funcs.contains(&fid) && arg_idx == 0;
+                                let is_gen_idx = arg_idx == 1
+                                    && (lf.unpaired_gen_funcs.contains(&fid)
+                                        || lf
+                                            .paired_pop
+                                            .and_then(|pi| self.reactive.lazy_pop_at(pi))
+                                            .is_some_and(|p| p.gen_funcs.contains(&fid)));
+                                if is_gd_idx || is_gen_idx {
+                                    any_non_self_caller = true;
+                                    continue;
+                                }
+                                all_numeric = false;
+                                break;
+                            }
+                            if let Some(lp) = self.reactive.lazy_pop_at(call_iid) {
+                                if lp.gen_funcs.contains(&fid) && arg_idx == 1 {
+                                    any_non_self_caller = true;
+                                    continue;
+                                }
+                                all_numeric = false;
+                                break;
+                            }
+                            if let Some(fe) = self.reactive.foreach_update_at(call_iid) {
+                                if fe.wrap_field.is_none()
+                                    && fe.gen_funcs.contains(&fid)
+                                    && arg_idx == 1
+                                {
+                                    any_non_self_caller = true;
+                                    continue;
+                                }
+                                all_numeric = false;
+                                break;
+                            }
+                            if let Some(rc) = self.reactive.render_closure_at(call_iid) {
+                                if rc.kind == RenderClosureKind::ObserveComponent
+                                    && rc.cb_funcs.contains(&fid)
+                                    && arg_idx == 0
+                                {
+                                    any_non_self_caller = true;
+                                    continue;
+                                }
+                                all_numeric = false;
+                                break;
+                            }
+                            if self.reactive.declare_watch_at(call_iid).is_some()
+                                || self.gap_edges.contains_key(&call_iid)
+                                || self.reactive.is_animate_to_call(call_iid)
                             {
-                                any_non_self_caller = true;
-                                continue;
+                                all_numeric = false;
+                                break;
                             }
-                            all_numeric = false;
-                            break;
-                        }
-                        if self.reactive.declare_watch_at(call_iid).is_some()
-                            || self.gap_edges.contains_key(&call_iid)
-                            || self.reactive.is_animate_to_call(call_iid)
-                        {
-                            all_numeric = false;
-                            break;
                         }
                         let Some(Op::Call {
                             args,

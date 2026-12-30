@@ -24,8 +24,10 @@ pub use crate::expr::{
     ArrayElem, ClassMember, Expr, IterOp, Lit, LogicalOp, NodeStatus, ObjEntry, ObjKey,
     OptionalStep,
 };
-pub use crate::folds::{expr_children, expr_children_mut, fold, leaf_exprs};
-pub use crate::legalize::{Legalizer, is_ident_name, is_legal_ident, sanitize};
+pub use crate::folds::{
+    expr_children, expr_children_mut, fold, leaf_exprs, push_expr_children, push_expr_children_rev,
+};
+pub use crate::legalize::{Legalizer, is_ident_name, is_legal_ident, sanitize, sanitize_cow};
 pub use crate::names::{DecompileIndex, RecordModuleEnv};
 pub use crate::recover::{RecoveredFunc, Stmt, effective_kind};
 pub use crate::split::{

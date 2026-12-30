@@ -84,6 +84,7 @@ pub(crate) fn decompile_static_module_to_writer_capturing_with_names<W: Write>(
     opts: &EmitOptions,
     prebuilt_index: Option<&DecompileIndex>,
     prebuilt_static_names: Option<&Arc<StaticNameTable>>,
+    prebuilt_ext_scan: Option<&Arc<dyn std::any::Any + Send + Sync>>,
     limits: BatchLimits,
     raw_out: &mut W,
 ) -> std::io::Result<(
@@ -125,6 +126,10 @@ pub(crate) fn decompile_static_module_to_writer_capturing_with_names<W: Write>(
     )?;
 
     let mut em = new_static_emitter(module, Some(index), opts, Arc::clone(&static_names));
+    em.ext_module_scan = match prebuilt_ext_scan {
+        Some(scan) => Some(Arc::clone(scan)),
+        None => crate::emit::compute_extension_module_scan(module, opts),
+    };
     em.base_byte_offset = out.bytes_written + 1;
     let mut text = String::new();
     emit_static_compilation_unit(
@@ -345,11 +350,16 @@ pub(crate) fn build_split_static_name_table(
     ))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "static split entry renderer threads module, shared index, split plan, static name table, optional prebuilt extension scan, entry index, options, and batch limits"
+)]
 pub(crate) fn render_static_split_entry_with_names(
     module: &Module,
     index: &DecompileIndex,
     plan: &StaticSplitPlan,
     static_names: &Arc<StaticNameTable>,
+    prebuilt_ext_scan: Option<&Arc<dyn std::any::Any + Send + Sync>>,
     entry_index: usize,
     opts: &EmitOptions,
     limits: BatchLimits,
@@ -370,6 +380,10 @@ pub(crate) fn render_static_split_entry_with_names(
     }
 
     let mut em = new_static_emitter(module, Some(index), opts, Arc::clone(static_names));
+    em.ext_module_scan = match prebuilt_ext_scan {
+        Some(scan) => Some(Arc::clone(scan)),
+        None => crate::emit::compute_extension_module_scan(module, opts),
+    };
     em.base_byte_offset = full_text.len();
     let mut body_text = String::new();
     let split_ctx = StaticSplitImportCtx {
@@ -416,6 +430,7 @@ pub(crate) fn decompile_static_module_split_each_with_names<F, E>(
     prebuilt_index: Option<&DecompileIndex>,
     prebuilt_plan: Option<&StaticSplitPlan>,
     prebuilt_static_names: Option<&Arc<StaticNameTable>>,
+    prebuilt_ext_scan: Option<&Arc<dyn std::any::Any + Send + Sync>>,
     limits: BatchLimits,
     mut on_file: F,
     mut on_overflow: Option<&mut Option<AnchorOverflowError>>,
@@ -443,6 +458,10 @@ where
         Some(names) => Arc::clone(names),
         None => build_split_static_name_table(module, index, plan, opts),
     };
+    let ext_module_scan: Option<Arc<dyn std::any::Any + Send + Sync>> = match prebuilt_ext_scan {
+        Some(scan) => Some(Arc::clone(scan)),
+        None => crate::emit::compute_extension_module_scan(module, opts),
+    };
 
     let mut total_stats = DecompileStats::default();
     for unit_idx in 0..plan.units.len() {
@@ -451,6 +470,7 @@ where
             index,
             plan,
             &static_names,
+            ext_module_scan.as_ref(),
             unit_idx,
             opts,
             limits,
@@ -474,6 +494,7 @@ where
                     index,
                     plan,
                     &static_names,
+                    ext_module_scan.as_ref(),
                     unit_idx,
                     &no_anchors,
                     limits,
@@ -494,6 +515,7 @@ pub(crate) fn decompile_static_single_function_with_names(
     module: &Module,
     index: &DecompileIndex,
     prebuilt_static_names: Option<&Arc<StaticNameTable>>,
+    prebuilt_ext_scan: Option<&Arc<dyn std::any::Any + Send + Sync>>,
     func: FuncId,
     opts: &EmitOptions,
 ) -> Result<DecompiledModule, AnchorOverflowError> {
@@ -535,6 +557,10 @@ pub(crate) fn decompile_static_single_function_with_names(
         None => build_single_static_name_table(module, index, None, opts),
     };
     let mut em = new_static_emitter(module, Some(index), opts, Arc::clone(&static_names));
+    em.ext_module_scan = match prebuilt_ext_scan {
+        Some(scan) => Some(Arc::clone(scan)),
+        None => crate::emit::compute_extension_module_scan(module, opts),
+    };
     for fid in roots {
         if let Some(cfd) = module.func(fid)
             && !cfd.is_external()
@@ -554,6 +580,14 @@ pub(crate) fn decompile_static_single_function_with_names(
             );
         }
     }
+    crate::emit::run_batch_extension_hooks(
+        module,
+        opts,
+        em.ext_module_scan.as_deref(),
+        &em.prepared,
+        &mut em.ext_func_memo,
+        &mut em.ext_plans,
+    );
 
     let mut text = String::new();
     let forensic = opts.is_forensic();
@@ -666,6 +700,9 @@ pub(crate) fn decompile_static_single_function_with_names(
             );
         }
     }
+
+    em.prepared.clear();
+    em.ext_plans.clear();
 
     let anchors = crate::anchor::finalize_anchors(
         text.len(),
@@ -1072,6 +1109,14 @@ fn emit_static_compilation_unit(
     ) {
         em.prepared.extend(batch);
     }
+    crate::emit::run_batch_extension_hooks(
+        module,
+        em.opts,
+        em.ext_module_scan.as_deref(),
+        &em.prepared,
+        &mut em.ext_func_memo,
+        &mut em.ext_plans,
+    );
 
     if !import_block.is_empty() {
         out.push_str(&import_block);
@@ -1117,6 +1162,8 @@ fn emit_static_compilation_unit(
         }
     }
 
+    em.prepared.clear();
+    em.ext_plans.clear();
     em.base_byte_offset = unit_base;
     if !out.is_empty() {
         out.push('\n');

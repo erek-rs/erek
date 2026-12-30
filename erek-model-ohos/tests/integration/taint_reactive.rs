@@ -176,6 +176,8 @@ mod ability_super_and_spread;
 mod arkui_v2_reactive_and_store;
 #[path = "taint_reactive_suite/arrow_listeners.rs"]
 mod arrow_listeners;
+#[path = "taint_reactive_suite/carrier_convergence.rs"]
+mod carrier_convergence;
 #[path = "taint_reactive_suite/channels_and_harness.rs"]
 mod channels_and_harness;
 #[path = "taint_reactive_suite/constants_and_json.rs"]

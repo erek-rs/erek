@@ -18,7 +18,7 @@
 //! Everything here returns RAW names; legalization/disambiguation is the
 //! [`crate::legalize::Legalizer`]'s job at mint time.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use erek_ir::ValueDef;
@@ -29,6 +29,7 @@ use erek_ir::module::{EsModule, ExportDecl, ImportDecl, Module};
 use erek_ir::op::{EnvBase, ModuleVarKind, Op};
 
 use crate::consts::{ConstMethodRefCache, sym_str};
+use crate::ident_set_dag::IdentSetDag;
 use crate::legalize::sanitize;
 
 /// Per-record ES module slot bindings for `--split-modules` (#26 Phase 2):
@@ -95,9 +96,11 @@ pub struct DecompileIndex {
     pub lex_closure_stores: HashMap<(u16, u16), BTreeSet<FuncId>>,
     /// Memoized `ConstId` → sorted `MethodRef` [`FuncId`]s (`#103` `P3-DEC-1`).
     pub const_method_refs: ConstMethodRefCache,
-    /// `func.index()` → sanitized bare global names referenced by transitively
-    /// defined child functions of `func`.
-    descendant_bare_globals: Vec<BTreeSet<String>>,
+    /// Shared persistent Patricia bit-tree arena for descendant bare globals.
+    bare_globals_dag: Arc<IdentSetDag>,
+    /// `func.index()` → `bare_globals_dag` trie ID of sanitized bare global
+    /// names referenced by proper descendants of `func` (`0` = empty).
+    descendant_bare_globals_trie: Vec<u32>,
     /// True when any live instruction in `module` is `Op::LoadGlobalObject`.
     has_load_global_object: bool,
     /// `func.index()` → outward chain of enclosing `DefineSendableClass`
@@ -124,6 +127,1529 @@ pub struct DecompileIndex {
     /// All [`FuncId`]s named `"__erek_hbc_spawn_async"` in `module`
     /// (including duplicate helper definitions across merged bundles).
     pub(crate) hbc_spawn_async_helpers: BTreeSet<FuncId>,
+    /// Module-wide IR inline-reference and constructor-binding summary keeping
+    /// lexical-`this` and TS `enum` desugaring invariant across `BatchLimits`.
+    pub(crate) desugar_summary: ModuleDesugarSummary,
+}
+
+/// Peel `Op::Mov` and `Op::AllocClosure` passthroughs to their underlying
+/// [`ValueId`] without any fixed hop cap (cycle-safe, zero heap allocation on
+/// 0-hop values).
+pub(crate) fn peel_closure_def_val(module: &Module, mut v: ValueId) -> ValueId {
+    let mut visited: HashSet<ValueId> = HashSet::new();
+    while let Some(ValueDef::Inst(iid)) = module.value(v).map(|vd| vd.def) {
+        let Some(inst) = module.inst(iid) else {
+            break;
+        };
+        let next = match &inst.op {
+            Op::Mov { src } => *src,
+            Op::AllocClosure { func } => *func,
+            _ => break,
+        };
+        if !visited.insert(v) {
+            break;
+        }
+        v = next;
+    }
+    v
+}
+
+/// Resolve `val` (across `Op::Mov` and TDZ hole checks, supporting both direct
+/// [`ValueDef::Const`] operands and [`Op::LoadConst`] instructions) to its
+/// underlying string constant symbol when `val` is a compile-time string.
+fn resolve_const_string_sym(module: &Module, mut val: ValueId) -> Option<erek_ir::Sym> {
+    let mut visited: HashSet<ValueId> = HashSet::new();
+    while let Some(vdef) = module.value(val).map(|vd| vd.def) {
+        match vdef {
+            ValueDef::Const(cid) => {
+                return match module.consts.get(cid) {
+                    Some(ConstView::String(sym)) => Some(sym),
+                    _ => None,
+                };
+            }
+            ValueDef::Inst(iid) => {
+                let inst = module.inst(iid)?;
+                match &inst.op {
+                    Op::Mov { src }
+                    | Op::ThrowUndefinedIfHole { value: src, .. }
+                    | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                        if !visited.insert(val) {
+                            return None;
+                        }
+                        val = *src;
+                    }
+                    Op::LoadConst(cid) => {
+                        return match module.consts.get(*cid) {
+                            Some(ConstView::String(sym)) => Some(sym),
+                            _ => None,
+                        };
+                    }
+                    _ => return None,
+                }
+            }
+            ValueDef::Param(_) | ValueDef::ExceptionParam(_) => return None,
+        }
+    }
+    None
+}
+
+/// Check whether `key` resolves (across `Op::Mov` / TDZ hole checks and either
+/// [`ValueDef::Const`] or [`Op::LoadConst`]) to `"prototype"`.
+#[inline]
+fn is_const_prototype_key(module: &Module, key: ValueId) -> bool {
+    resolve_const_string_sym(module, key)
+        .is_some_and(|sym| module.sym.as_str(sym) == Some("prototype"))
+}
+
+#[inline]
+fn lex_kind_tag(kind: erek_ir::LexEnvKind) -> u8 {
+    match kind {
+        erek_ir::LexEnvKind::Plain => 0,
+        erek_ir::LexEnvKind::Sendable => 1,
+        erek_ir::LexEnvKind::Patch => 2,
+    }
+}
+
+/// Module-wide forward reachability set of SSA values carrying a module
+/// namespace or external module binding (`Op::GetModuleNamespace` or external
+/// `Op::LoadModuleVar`), propagated in `O(|Module|)` across `Mov`, TDZ hole
+/// guards, `Phi`, local `StoreModuleVar` -> `LoadModuleVar`, and record-scoped
+/// non-`Patch` `PutLexVar` -> `GetLexVar` relays.
+struct NamespaceCarriers {
+    dense: Vec<bool>,
+    oob: HashSet<ValueId>,
+}
+
+impl NamespaceCarriers {
+    fn from_module(module: &Module) -> Self {
+        let n_vals = module.values.len();
+        let mut dense = vec![false; n_vals];
+        let mut oob: HashSet<ValueId> = HashSet::new();
+        let mut work: Vec<ValueId> = Vec::new();
+        let mut val_head = vec![u32::MAX; n_vals];
+        let mut val_edges: Vec<(ValueId, u32)> = Vec::new();
+        let mut oob_val_edges: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+        let mut val_to_mod_stores: HashMap<ValueId, Vec<(ClassId, u32)>> = HashMap::new();
+        let mut mod_loads: HashMap<(ClassId, u32), Vec<ValueId>> = HashMap::new();
+        let mut val_to_lex_stores: HashMap<ValueId, Vec<(ClassId, u8, u16)>> = HashMap::new();
+        let mut lex_loads: HashMap<(ClassId, u8, u16), Vec<ValueId>> = HashMap::new();
+
+        let mark = |v: ValueId,
+                    dense: &mut [bool],
+                    oob: &mut HashSet<ValueId>,
+                    work: &mut Vec<ValueId>| {
+            if let Some(slot) = dense.get_mut(v.index()) {
+                if !*slot {
+                    *slot = true;
+                    work.push(v);
+                }
+            } else if oob.insert(v) {
+                work.push(v);
+            }
+        };
+
+        for fd in &module.functions {
+            let owner_cid = fd.class_id;
+            for &bid in &fd.blocks {
+                let Some(block) = module.block(bid) else {
+                    continue;
+                };
+                for &iid in &block.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::GetModuleNamespace { .. }
+                        | Op::LoadModuleVar {
+                            kind:
+                                ModuleVarKind::External
+                                | ModuleVarKind::SendableExternal
+                                | ModuleVarKind::Lazy
+                                | ModuleVarKind::LazySendable,
+                            ..
+                        } => {
+                            if let Some(res) = inst.result {
+                                mark(res, &mut dense, &mut oob, &mut work);
+                            }
+                        }
+                        Op::Mov { src }
+                        | Op::ThrowUndefinedIfHole { value: src, .. }
+                        | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                            if let Some(res) = inst.result {
+                                if let Some(h) = val_head.get_mut(src.index()) {
+                                    let idx = val_edges.len() as u32;
+                                    val_edges.push((res, *h));
+                                    *h = idx;
+                                } else {
+                                    oob_val_edges.entry(*src).or_default().push(res);
+                                }
+                            }
+                        }
+                        Op::Phi { entries } => {
+                            if let Some(res) = inst.result {
+                                for entry in entries {
+                                    if let Some(h) = val_head.get_mut(entry.value.index()) {
+                                        let idx = val_edges.len() as u32;
+                                        val_edges.push((res, *h));
+                                        *h = idx;
+                                    } else {
+                                        oob_val_edges.entry(entry.value).or_default().push(res);
+                                    }
+                                }
+                            }
+                        }
+                        Op::StoreModuleVar { index, value } => {
+                            val_to_mod_stores
+                                .entry(*value)
+                                .or_default()
+                                .push((owner_cid, *index));
+                        }
+                        Op::LoadModuleVar {
+                            index,
+                            kind: ModuleVarKind::Local | ModuleVarKind::SendableLocal,
+                        } => {
+                            if let Some(res) = inst.result {
+                                mod_loads.entry((owner_cid, *index)).or_default().push(res);
+                            }
+                        }
+                        Op::PutLexVar {
+                            slot, value, kind, ..
+                        } if *kind != erek_ir::LexEnvKind::Patch => {
+                            val_to_lex_stores.entry(*value).or_default().push((
+                                owner_cid,
+                                lex_kind_tag(*kind),
+                                *slot,
+                            ));
+                        }
+                        Op::GetLexVar { slot, kind, .. } if *kind != erek_ir::LexEnvKind::Patch => {
+                            if let Some(res) = inst.result {
+                                lex_loads
+                                    .entry((owner_cid, lex_kind_tag(*kind), *slot))
+                                    .or_default()
+                                    .push(res);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let mut ns_mod_slots: HashSet<(ClassId, u32)> = HashSet::new();
+        let mut ns_lex_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
+        while let Some(v) = work.pop() {
+            if let Some(&head_idx) = val_head.get(v.index()) {
+                let mut cur = head_idx;
+                while cur != u32::MAX {
+                    let (dst, next) = val_edges[cur as usize];
+                    mark(dst, &mut dense, &mut oob, &mut work);
+                    cur = next;
+                }
+            } else if let Some(dsts) = oob_val_edges.get(&v) {
+                for &dst in dsts {
+                    mark(dst, &mut dense, &mut oob, &mut work);
+                }
+            }
+            if let Some(mslots) = val_to_mod_stores.get(&v) {
+                for &mslot in mslots {
+                    if ns_mod_slots.insert(mslot)
+                        && let Some(loads) = mod_loads.get(&mslot)
+                    {
+                        for &dst in loads {
+                            mark(dst, &mut dense, &mut oob, &mut work);
+                        }
+                    }
+                }
+            }
+            if let Some(lslots) = val_to_lex_stores.get(&v) {
+                for &lslot in lslots {
+                    if ns_lex_slots.insert(lslot)
+                        && let Some(loads) = lex_loads.get(&lslot)
+                    {
+                        for &dst in loads {
+                            mark(dst, &mut dense, &mut oob, &mut work);
+                        }
+                    }
+                }
+            }
+        }
+
+        Self { dense, oob }
+    }
+
+    #[inline]
+    fn contains(&self, v: ValueId) -> bool {
+        self.dense
+            .get(v.index())
+            .copied()
+            .unwrap_or_else(|| self.oob.contains(&v))
+    }
+}
+
+/// Module-wide IR inline-reference counts and constructor/prototype/heritage
+/// binding summary cached on [`DecompileIndex`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ModuleDesugarSummary {
+    ir_closure_ref_count: Vec<u32>,
+    oob_closure_ref_count: BTreeMap<FuncId, u32>,
+    ir_shape_or_class_ref_count: Vec<u32>,
+    oob_shape_or_class_ref_count: BTreeMap<FuncId, u32>,
+    first_direct_inline_parent: Vec<u32>,
+    extra_direct_inline_parents: BTreeMap<FuncId, Vec<FuncId>>,
+    inline_parents_of_const: BTreeMap<erek_ir::ConstId, Vec<FuncId>>,
+    inline_consts_of_func: BTreeMap<FuncId, Vec<erek_ir::ConstId>>,
+    ir_multi_parent_inline: Vec<bool>,
+    oob_multi_parent_inline: BTreeSet<FuncId>,
+    in_multi_ref_inline_subtree: Vec<bool>,
+    has_any_multi_ref_inline_subtree: bool,
+    ir_accessor_or_method_def_funcs: HashSet<FuncId>,
+    pub(crate) constructed_funcs: HashSet<FuncId>,
+    pub(crate) constructed_global_names: BTreeSet<String>,
+    pub(crate) constructed_module_names_any: BTreeSet<String>,
+    pub(crate) constructed_module_names_by_class: BTreeMap<ClassId, BTreeSet<String>>,
+    constructed_lex_dag: IdentSetDag,
+    constructed_lex_trie_by_root: BTreeMap<FuncId, u32>,
+}
+
+fn single_parent_tree_root_memoized(
+    start: FuncId,
+    parents: &[Option<FuncId>],
+    ir_multi_parent_inline: &[bool],
+    oob_multi_parent_inline: &BTreeSet<FuncId>,
+    memo: &mut HashMap<FuncId, (FuncId, bool)>,
+) -> FuncId {
+    if let Some(&(r, _)) = memo.get(&start) {
+        return r;
+    }
+    let mut trail: Vec<FuncId> = Vec::new();
+    let mut visited: HashSet<FuncId> = HashSet::new();
+    let mut cur = start;
+    loop {
+        if let Some(&(cached_r, hits_cycle)) = memo.get(&cur) {
+            if !hits_cycle {
+                for &u in &trail {
+                    memo.insert(u, (cached_r, false));
+                }
+                return cached_r;
+            }
+            let mut running = cached_r;
+            for &u in trail.iter().rev() {
+                running = running.min(u);
+                memo.insert(u, (running, true));
+            }
+            return running;
+        }
+        if !visited.insert(cur) {
+            let cycle_pos = trail.iter().position(|&x| x == cur).unwrap_or(0);
+            let cycle_min = trail[cycle_pos..].iter().copied().min().unwrap_or(cur);
+            for &u in &trail[cycle_pos..] {
+                memo.insert(u, (cycle_min, true));
+            }
+            let mut running = cycle_min;
+            for &u in trail[..cycle_pos].iter().rev() {
+                running = running.min(u);
+                memo.insert(u, (running, true));
+            }
+            return running;
+        }
+        trail.push(cur);
+        let is_multi = ir_multi_parent_inline
+            .get(cur.index())
+            .copied()
+            .unwrap_or_else(|| oob_multi_parent_inline.contains(&cur));
+        let next = if is_multi {
+            None
+        } else {
+            parents.get(cur.index()).copied().flatten()
+        };
+        match next {
+            Some(p) => cur = p,
+            None => {
+                for &u in &trail {
+                    memo.insert(u, (cur, false));
+                }
+                return cur;
+            }
+        }
+    }
+}
+
+fn record_inline_parent_witness(
+    owner: FuncId,
+    target: FuncId,
+    first_seen_parent: &mut [u32],
+    oob_first_seen_parent: &mut HashMap<FuncId, FuncId>,
+    ir_multi_parent_inline: &mut [bool],
+    oob_multi_parent_inline: &mut BTreeSet<FuncId>,
+) {
+    if target == owner {
+        return;
+    }
+    let ti = target.index();
+    if ti < first_seen_parent.len() {
+        let prev = first_seen_parent[ti];
+        if prev == u32::MAX {
+            first_seen_parent[ti] = owner.raw();
+        } else if prev != owner.raw() {
+            ir_multi_parent_inline[ti] = true;
+        }
+    } else {
+        match oob_first_seen_parent.get(&target).copied() {
+            None => {
+                oob_first_seen_parent.insert(target, owner);
+            }
+            Some(prev) if prev != owner => {
+                oob_multi_parent_inline.insert(target);
+            }
+            Some(_) => {}
+        }
+    }
+}
+
+impl ModuleDesugarSummary {
+    pub(crate) fn build(
+        module: &Module,
+        method_refs: &ConstMethodRefCache,
+        parents: &[Option<FuncId>],
+        seed_chains: &[Option<Arc<[EnvFrame]>>],
+        slot_names: &BTreeMap<u32, String>,
+        per_class_env: Option<&HashMap<ClassId, RecordModuleEnv>>,
+    ) -> Self {
+        let n = module.functions.len();
+        let mut ir_closure_ref_count = vec![0u32; n];
+        let mut oob_closure_ref_count: BTreeMap<FuncId, u32> = BTreeMap::new();
+        let mut ir_shape_or_class_ref_count = vec![0u32; n];
+        let mut oob_shape_or_class_ref_count: BTreeMap<FuncId, u32> = BTreeMap::new();
+        let mut first_direct_inline_parent = vec![u32::MAX; n];
+        let mut extra_direct_inline_parents: BTreeMap<FuncId, Vec<FuncId>> = BTreeMap::new();
+        let mut referenced_inline_consts: BTreeMap<erek_ir::ConstId, (u32, Vec<FuncId>)> =
+            BTreeMap::new();
+        let mut first_seen_parent = vec![u32::MAX; n];
+        let mut oob_first_seen_parent: HashMap<FuncId, FuncId> = HashMap::new();
+        let mut ir_multi_parent_inline = vec![false; n];
+        let mut oob_multi_parent_inline: BTreeSet<FuncId> = BTreeSet::new();
+        let mut ir_accessor_or_method_def_funcs: HashSet<FuncId> = HashSet::new();
+        let mut inst_owner = vec![u32::MAX; module.insts.len()];
+        let mut ctor_target_vals: Vec<ValueId> = Vec::new();
+        let mut class_stored_local_slots: HashSet<(ClassId, u32)> = HashSet::new();
+
+        let bump_closure_by =
+            |target: FuncId, delta: u32, dense: &mut [u32], oob: &mut BTreeMap<FuncId, u32>| {
+                if let Some(slot) = dense.get_mut(target.index()) {
+                    *slot = slot.saturating_add(delta);
+                } else {
+                    let entry = oob.entry(target).or_insert(0);
+                    *entry = entry.saturating_add(delta);
+                }
+            };
+
+        for (fi, fd) in module.functions.iter().enumerate() {
+            let owner_fid = FuncId::new(fi as u32);
+            let owner_cid = fd.class_id;
+            for &bid in &fd.blocks {
+                let Some(block) = module.block(bid) else {
+                    continue;
+                };
+                for &iid in &block.insts {
+                    if let Some(slot) = inst_owner.get_mut(iid.index()) {
+                        *slot = owner_fid.raw();
+                    }
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::DefineFunc { body, .. } => {
+                            bump_closure_by(
+                                *body,
+                                1,
+                                &mut ir_closure_ref_count,
+                                &mut oob_closure_ref_count,
+                            );
+                            if *body != owner_fid {
+                                let ti = body.index();
+                                if ti < first_direct_inline_parent.len() {
+                                    let prev = first_direct_inline_parent[ti];
+                                    if prev == u32::MAX {
+                                        first_direct_inline_parent[ti] = owner_fid.raw();
+                                    } else if prev != owner_fid.raw() {
+                                        let ex =
+                                            extra_direct_inline_parents.entry(*body).or_default();
+                                        if ex.last() != Some(&owner_fid) {
+                                            ex.push(owner_fid);
+                                        }
+                                    }
+                                } else {
+                                    let ex = extra_direct_inline_parents.entry(*body).or_default();
+                                    if ex.last() != Some(&owner_fid) {
+                                        ex.push(owner_fid);
+                                    }
+                                }
+                                record_inline_parent_witness(
+                                    owner_fid,
+                                    *body,
+                                    &mut first_seen_parent,
+                                    &mut oob_first_seen_parent,
+                                    &mut ir_multi_parent_inline,
+                                    &mut oob_multi_parent_inline,
+                                );
+                            }
+                        }
+                        Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                            bump_closure_by(
+                                cls.ctor,
+                                1,
+                                &mut ir_shape_or_class_ref_count,
+                                &mut oob_shape_or_class_ref_count,
+                            );
+                            if cls.ctor != owner_fid {
+                                let ti = cls.ctor.index();
+                                if ti < first_direct_inline_parent.len() {
+                                    let prev = first_direct_inline_parent[ti];
+                                    if prev == u32::MAX {
+                                        first_direct_inline_parent[ti] = owner_fid.raw();
+                                    } else if prev != owner_fid.raw() {
+                                        let ex = extra_direct_inline_parents
+                                            .entry(cls.ctor)
+                                            .or_default();
+                                        if ex.last() != Some(&owner_fid) {
+                                            ex.push(owner_fid);
+                                        }
+                                    }
+                                } else {
+                                    let ex =
+                                        extra_direct_inline_parents.entry(cls.ctor).or_default();
+                                    if ex.last() != Some(&owner_fid) {
+                                        ex.push(owner_fid);
+                                    }
+                                }
+                                record_inline_parent_witness(
+                                    owner_fid,
+                                    cls.ctor,
+                                    &mut first_seen_parent,
+                                    &mut oob_first_seen_parent,
+                                    &mut ir_multi_parent_inline,
+                                    &mut oob_multi_parent_inline,
+                                );
+                            }
+                            if !method_refs.get(cls.members).is_empty() {
+                                let entry = referenced_inline_consts
+                                    .entry(cls.members)
+                                    .or_insert_with(|| (0u32, Vec::new()));
+                                entry.0 = entry.0.saturating_add(1);
+                                if entry.1.last() != Some(&owner_fid) {
+                                    entry.1.push(owner_fid);
+                                }
+                            }
+                            if let Some(h) = cls.heritage {
+                                ctor_target_vals.push(h);
+                            }
+                        }
+                        Op::AllocObject { shape }
+                        | Op::AllocArray { shape: Some(shape) }
+                        | Op::LoadConst(shape)
+                        | Op::CreatePrivateNames { names: shape, .. } => {
+                            if !method_refs.get(*shape).is_empty() {
+                                let entry = referenced_inline_consts
+                                    .entry(*shape)
+                                    .or_insert_with(|| (0u32, Vec::new()));
+                                entry.0 = entry.0.saturating_add(1);
+                                if entry.1.last() != Some(&owner_fid) {
+                                    entry.1.push(owner_fid);
+                                }
+                            }
+                        }
+                        Op::DefineMethod { func, .. } => {
+                            let root = peel_closure_def_val(module, *func);
+                            if let Some(ValueDef::Inst(diid)) = module.value(root).map(|v| v.def)
+                                && let Some(dinst) = module.inst(diid)
+                                && let Op::DefineFunc { body, .. } = &dinst.op
+                            {
+                                ir_accessor_or_method_def_funcs.insert(*body);
+                            } else if let Some(body) =
+                                crate::classfold::peel_closure_body(module, *func)
+                            {
+                                ir_accessor_or_method_def_funcs.insert(body);
+                            }
+                        }
+                        Op::DefineGetterSetterByValue { getter, setter, .. } => {
+                            for &acc in [getter, setter] {
+                                let root = peel_closure_def_val(module, acc);
+                                if let Some(ValueDef::Inst(diid)) =
+                                    module.value(root).map(|v| v.def)
+                                    && let Some(dinst) = module.inst(diid)
+                                    && let Op::DefineFunc { body, .. } = &dinst.op
+                                {
+                                    ir_accessor_or_method_def_funcs.insert(*body);
+                                }
+                            }
+                        }
+                        Op::StoreModuleVar { index: sidx, .. } => {
+                            class_stored_local_slots.insert((owner_cid, *sidx));
+                        }
+                        Op::Call {
+                            callee,
+                            kind: erek_ir::op::CallKind::New | erek_ir::op::CallKind::NewSpread,
+                            ..
+                        } => {
+                            ctor_target_vals.push(*callee);
+                        }
+                        Op::LoadProp { object, name }
+                        | Op::StoreProp { object, name, .. }
+                        | Op::StoreOwnPropName { object, name, .. }
+                            if module.sym.as_str(*name) == Some("prototype") =>
+                        {
+                            ctor_target_vals.push(*object);
+                        }
+                        Op::LoadPropDyn { object, key }
+                        | Op::StorePropDyn { object, key, .. }
+                        | Op::StoreOwnPropDyn { object, key, .. }
+                            if is_const_prototype_key(module, *key) =>
+                        {
+                            ctor_target_vals.push(*object);
+                        }
+                        Op::Compare {
+                            op: erek_ir::op::CmpOp::InstanceOf,
+                            rhs,
+                            ..
+                        } => {
+                            ctor_target_vals.push(*rhs);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let mut inline_parents_of_const: BTreeMap<erek_ir::ConstId, Vec<FuncId>> = BTreeMap::new();
+        let mut inline_consts_of_func: BTreeMap<FuncId, Vec<erek_ir::ConstId>> = BTreeMap::new();
+        for (cid, (site_count, cparents)) in referenced_inline_consts {
+            for &m in method_refs.get(cid) {
+                bump_closure_by(
+                    m,
+                    site_count,
+                    &mut ir_shape_or_class_ref_count,
+                    &mut oob_shape_or_class_ref_count,
+                );
+                inline_consts_of_func.entry(m).or_default().push(cid);
+                let mut fed = 0u8;
+                for &cp in &cparents {
+                    if cp != m {
+                        record_inline_parent_witness(
+                            cp,
+                            m,
+                            &mut first_seen_parent,
+                            &mut oob_first_seen_parent,
+                            &mut ir_multi_parent_inline,
+                            &mut oob_multi_parent_inline,
+                        );
+                        fed += 1;
+                        if fed == 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+            inline_parents_of_const.insert(cid, cparents);
+        }
+
+        let mut constructed_funcs: HashSet<FuncId> = HashSet::new();
+        let mut constructed_global_names: BTreeSet<String> = BTreeSet::new();
+        let mut constructed_module_names_any: BTreeSet<String> = BTreeSet::new();
+        let mut constructed_module_names_by_class: BTreeMap<ClassId, BTreeSet<String>> =
+            BTreeMap::new();
+        let mut constructed_lex_dag = IdentSetDag::new();
+        let mut constructed_lex_trie_by_root: BTreeMap<FuncId, u32> = BTreeMap::new();
+
+        if !ctor_target_vals.is_empty() {
+            let any_class_has_esm = (0..module.classes.len())
+                .any(|i| module.class_es_module(ClassId::new(i as u32)).is_some());
+
+            // Pre-index global/module stores once in O(|Module|) so cross-function
+            // and cross-initializer alias chains (`G = F; new G()`) resolve in a
+            // single linear backward carrier pass.
+            let mut stores_by_global_name: HashMap<String, Vec<ValueId>> = HashMap::new();
+            let mut stores_by_class_local_slot: HashMap<(ClassId, u32), Vec<ValueId>> =
+                HashMap::new();
+            let mut stores_by_any_local_slot: HashMap<u32, Vec<ValueId>> = HashMap::new();
+            let mut stores_by_class_slot_name: HashMap<(ClassId, String), Vec<ValueId>> =
+                HashMap::new();
+            let mut stores_by_any_slot_name: HashMap<String, Vec<ValueId>> = HashMap::new();
+
+            for fd in &module.functions {
+                let owner_cid = fd.class_id;
+                for &bid in &fd.blocks {
+                    let Some(block) = module.block(bid) else {
+                        continue;
+                    };
+                    for &iid in &block.insts {
+                        let Some(inst) = module.inst(iid) else {
+                            continue;
+                        };
+                        match &inst.op {
+                            Op::StoreGlobal { name, value }
+                            | Op::TryStoreGlobal { name, value }
+                            | Op::StoreGlobalRecord { name, value, .. } => {
+                                let clean = sanitize(&sym_str(module, *name));
+                                stores_by_global_name.entry(clean).or_default().push(*value);
+                            }
+                            Op::StoreModuleVar { index: sidx, value } => {
+                                stores_by_class_local_slot
+                                    .entry((owner_cid, *sidx))
+                                    .or_default()
+                                    .push(*value);
+                                stores_by_any_local_slot
+                                    .entry(*sidx)
+                                    .or_default()
+                                    .push(*value);
+                                if let Some(env) = per_class_env.and_then(|m| m.get(&owner_cid)) {
+                                    let lname = env.local_name(*sidx);
+                                    stores_by_class_slot_name
+                                        .entry((owner_cid, lname.clone()))
+                                        .or_default()
+                                        .push(*value);
+                                    stores_by_any_slot_name
+                                        .entry(lname)
+                                        .or_default()
+                                        .push(*value);
+                                }
+                                if let Some(sname) = slot_names.get(sidx) {
+                                    stores_by_class_slot_name
+                                        .entry((owner_cid, sname.clone()))
+                                        .or_default()
+                                        .push(*value);
+                                    stores_by_any_slot_name
+                                        .entry(sname.clone())
+                                        .or_default()
+                                        .push(*value);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            // Pre-index regular imports (dense 0-based `sidx -> import_name`) and
+            // per-class ESM local exports (`export_name -> Vec<(ClassId, slot, clean_local)>`)
+            // once in O(|Imports| + |Exports|).
+            let standalone_reg_imports: Vec<erek_ir::Sym> = module
+                .imports
+                .iter()
+                .filter_map(|imp| match imp {
+                    ImportDecl::Regular { import_name, .. } => Some(*import_name),
+                    ImportDecl::Namespace { .. } => None,
+                })
+                .collect();
+            let mut reg_imports_by_class: HashMap<ClassId, Vec<erek_ir::Sym>> = HashMap::new();
+            let mut exports_by_sym: HashMap<erek_ir::Sym, Vec<(ClassId, u32, String)>> =
+                HashMap::new();
+            let mut indirect_exports_by_sym: HashMap<erek_ir::Sym, Vec<erek_ir::Sym>> =
+                HashMap::new();
+            for exp in &module.exports {
+                if let ExportDecl::Indirect {
+                    export_name,
+                    import_name,
+                    ..
+                } = exp
+                {
+                    indirect_exports_by_sym
+                        .entry(*export_name)
+                        .or_default()
+                        .push(*import_name);
+                }
+            }
+            for ci in 0..module.classes.len() {
+                let cid = ClassId::new(ci as u32);
+                let Some(esm) = module.class_es_module(cid) else {
+                    continue;
+                };
+                let reg_imps: Vec<erek_ir::Sym> = esm
+                    .imports
+                    .iter()
+                    .filter_map(|imp| match imp {
+                        ImportDecl::Regular { import_name, .. } => Some(*import_name),
+                        ImportDecl::Namespace { .. } => None,
+                    })
+                    .collect();
+                reg_imports_by_class.insert(cid, reg_imps);
+
+                let mut seen_locals: HashMap<String, u32> = HashMap::new();
+                let mut next_slot = 0u32;
+                for exp in &esm.exports {
+                    match exp {
+                        ExportDecl::Local {
+                            local_name,
+                            export_name,
+                        } => {
+                            let raw_local = sym_str(module, *local_name);
+                            let sidx = *seen_locals.entry(raw_local.clone()).or_insert_with(|| {
+                                let s = next_slot;
+                                next_slot = next_slot.saturating_add(1);
+                                s
+                            });
+                            exports_by_sym.entry(*export_name).or_default().push((
+                                cid,
+                                sidx,
+                                sanitize(&raw_local),
+                            ));
+                        }
+                        ExportDecl::Indirect {
+                            export_name,
+                            import_name,
+                            ..
+                        } => {
+                            indirect_exports_by_sym
+                                .entry(*export_name)
+                                .or_default()
+                                .push(*import_name);
+                        }
+                        ExportDecl::Star { .. } => {}
+                    }
+                }
+            }
+
+            let mut visited_vals = vec![false; module.values.len()];
+            let mut oob_visited_vals: HashSet<ValueId> = HashSet::new();
+            let mut val_work: Vec<ValueId> = Vec::new();
+            let push_val = |v: ValueId,
+                            visited_dense: &mut [bool],
+                            visited_oob: &mut HashSet<ValueId>,
+                            work: &mut Vec<ValueId>| {
+                if let Some(slot) = visited_dense.get_mut(v.index()) {
+                    if !*slot {
+                        *slot = true;
+                        work.push(v);
+                    }
+                } else if visited_oob.insert(v) {
+                    work.push(v);
+                }
+            };
+
+            for v in ctor_target_vals {
+                push_val(v, &mut visited_vals, &mut oob_visited_vals, &mut val_work);
+            }
+
+            let mut enqueued_globals: HashSet<String> = HashSet::new();
+            let mut enqueued_class_slots: HashSet<(ClassId, u32)> = HashSet::new();
+            let mut enqueued_any_slots: HashSet<u32> = HashSet::new();
+            let mut enqueued_class_names: HashSet<(ClassId, String)> = HashSet::new();
+            let mut enqueued_any_names: HashSet<String> = HashSet::new();
+            let mut enqueued_export_syms: HashSet<erek_ir::Sym> = HashSet::new();
+            let mut export_sym_work: Vec<erek_ir::Sym> = Vec::new();
+            let mut ns_carriers: Option<NamespaceCarriers> = None;
+            let mut seen_lex_insts: HashSet<InstId> = HashSet::new();
+            let mut pending_lex_insts_by_func: BTreeMap<FuncId, BTreeSet<InstId>> = BTreeMap::new();
+            enum LexWorkNode {
+                Root(FuncId),
+                Const(erek_ir::ConstId),
+            }
+            let mut scopes_cache: HashMap<FuncId, NameScopes> = HashMap::new();
+            let mut put_lex_by_func: HashMap<FuncId, (u32, HashMap<u32, Vec<ValueId>>)> =
+                HashMap::new();
+            let mut lex_root_memo: HashMap<FuncId, (FuncId, bool)> = HashMap::new();
+            let mut const_lex_trie: BTreeMap<erek_ir::ConstId, u32> = BTreeMap::new();
+            let mut lex_work: VecDeque<LexWorkNode> = VecDeque::new();
+            let mut in_lex_root_q: HashSet<FuncId> = HashSet::new();
+            let mut in_lex_const_q: HashSet<erek_ir::ConstId> = HashSet::new();
+
+            while !val_work.is_empty()
+                || !export_sym_work.is_empty()
+                || !pending_lex_insts_by_func.is_empty()
+            {
+                let mut activate_local_slot =
+                    |cid: ClassId,
+                     slot_idx: u32,
+                     by_cls: &mut BTreeMap<ClassId, BTreeSet<String>>,
+                     visited_dense: &mut [bool],
+                     visited_oob: &mut HashSet<ValueId>,
+                     work: &mut Vec<ValueId>| {
+                        let cls_set = by_cls.entry(cid).or_default();
+                        let mut env_lname: Option<String> = None;
+                        if let Some(env) = per_class_env.and_then(|m| m.get(&cid)) {
+                            let ln = env.local_name(slot_idx);
+                            cls_set.insert(ln.clone());
+                            env_lname = Some(ln);
+                        }
+                        let fallback_or_global = slot_names
+                            .get(&slot_idx)
+                            .cloned()
+                            .unwrap_or_else(|| module_slot_fallback(slot_idx));
+                        cls_set.insert(fallback_or_global.clone());
+
+                        if enqueued_class_slots.insert((cid, slot_idx))
+                            && let Some(svs) = stores_by_class_local_slot.get(&(cid, slot_idx))
+                        {
+                            for &sv in svs {
+                                push_val(sv, visited_dense, visited_oob, work);
+                            }
+                        }
+                        if let Some(ref ln) = env_lname
+                            && enqueued_class_names.insert((cid, ln.clone()))
+                            && let Some(svs) = stores_by_class_slot_name.get(&(cid, ln.clone()))
+                        {
+                            for &sv in svs {
+                                push_val(sv, visited_dense, visited_oob, work);
+                            }
+                        }
+                        if enqueued_class_names.insert((cid, fallback_or_global.clone()))
+                            && let Some(svs) =
+                                stores_by_class_slot_name.get(&(cid, fallback_or_global.clone()))
+                        {
+                            for &sv in svs {
+                                push_val(sv, visited_dense, visited_oob, work);
+                            }
+                        }
+                        if !any_class_has_esm
+                            || !class_stored_local_slots.contains(&(cid, slot_idx))
+                        {
+                            constructed_module_names_any.insert(fallback_or_global.clone());
+                            if enqueued_any_slots.insert(slot_idx)
+                                && let Some(svs) = stores_by_any_local_slot.get(&slot_idx)
+                            {
+                                for &sv in svs {
+                                    push_val(sv, visited_dense, visited_oob, work);
+                                }
+                            }
+                            if enqueued_any_names.insert(fallback_or_global.clone())
+                                && let Some(svs) = stores_by_any_slot_name.get(&fallback_or_global)
+                            {
+                                for &sv in svs {
+                                    push_val(sv, visited_dense, visited_oob, work);
+                                }
+                            }
+                        }
+                    };
+
+                while let Some(v) = val_work.pop() {
+                    let Some(ValueDef::Inst(iid)) = module.value(v).map(|vd| vd.def) else {
+                        continue;
+                    };
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    let owner_raw = inst_owner.get(iid.index()).copied().unwrap_or(u32::MAX);
+                    let inst_fid = (owner_raw != u32::MAX).then(|| FuncId::new(owner_raw));
+                    let inst_cid = inst_fid
+                        .and_then(|fid| module.func(fid))
+                        .map_or(ClassId::new(0), |fd| fd.class_id);
+
+                    match &inst.op {
+                        Op::Mov { src }
+                        | Op::AllocClosure { func: src }
+                        | Op::DefineMethod { func: src, .. }
+                        | Op::ThrowUndefinedIfHole { value: src, .. }
+                        | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                            push_val(
+                                *src,
+                                &mut visited_vals,
+                                &mut oob_visited_vals,
+                                &mut val_work,
+                            );
+                        }
+                        Op::Phi { entries } => {
+                            for entry in entries {
+                                push_val(
+                                    entry.value,
+                                    &mut visited_vals,
+                                    &mut oob_visited_vals,
+                                    &mut val_work,
+                                );
+                            }
+                        }
+                        Op::DefineFunc { body, .. } => {
+                            constructed_funcs.insert(*body);
+                        }
+                        Op::TryGetGlobal { name, .. } => {
+                            let clean = sanitize(&sym_str(module, *name));
+                            constructed_global_names.insert(clean.clone());
+                            if enqueued_globals.insert(clean.clone())
+                                && let Some(svs) = stores_by_global_name.get(&clean)
+                            {
+                                for &sv in svs {
+                                    push_val(
+                                        sv,
+                                        &mut visited_vals,
+                                        &mut oob_visited_vals,
+                                        &mut val_work,
+                                    );
+                                }
+                            }
+                        }
+                        Op::GetLexVar { .. } => {
+                            if let Some(fid) = inst_fid
+                                && seen_lex_insts.insert(iid)
+                            {
+                                pending_lex_insts_by_func
+                                    .entry(fid)
+                                    .or_default()
+                                    .insert(iid);
+                            }
+                        }
+                        Op::LoadProp { object, name } => {
+                            let carriers = ns_carriers
+                                .get_or_insert_with(|| NamespaceCarriers::from_module(module));
+                            if carriers.contains(*object) && enqueued_export_syms.insert(*name) {
+                                export_sym_work.push(*name);
+                            }
+                        }
+                        Op::LoadPropDyn { object, key } => {
+                            if let Some(prop_sym) = resolve_const_string_sym(module, *key) {
+                                let carriers = ns_carriers
+                                    .get_or_insert_with(|| NamespaceCarriers::from_module(module));
+                                if carriers.contains(*object)
+                                    && enqueued_export_syms.insert(prop_sym)
+                                {
+                                    export_sym_work.push(prop_sym);
+                                }
+                            }
+                        }
+                        Op::LoadModuleVar { index: sidx, kind } => match kind {
+                            ModuleVarKind::Local | ModuleVarKind::SendableLocal => {
+                                activate_local_slot(
+                                    inst_cid,
+                                    *sidx,
+                                    &mut constructed_module_names_by_class,
+                                    &mut visited_vals,
+                                    &mut oob_visited_vals,
+                                    &mut val_work,
+                                );
+                            }
+                            ModuleVarKind::External
+                            | ModuleVarKind::SendableExternal
+                            | ModuleVarKind::Lazy
+                            | ModuleVarKind::LazySendable => {
+                                if let Some(env) = per_class_env.and_then(|m| m.get(&inst_cid)) {
+                                    constructed_module_names_by_class
+                                        .entry(inst_cid)
+                                        .or_default()
+                                        .insert(env.external_name(*sidx));
+                                }
+                                let reg_slice = reg_imports_by_class
+                                    .get(&inst_cid)
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&standalone_reg_imports);
+                                if let Some(&imp_sym) = reg_slice.get(*sidx as usize)
+                                    && enqueued_export_syms.insert(imp_sym)
+                                {
+                                    export_sym_work.push(imp_sym);
+                                }
+                            }
+                            ModuleVarKind::SendableClass => {}
+                        },
+                        _ => {}
+                    }
+                }
+
+                while let Some(cur_sym) = export_sym_work.pop() {
+                    if let Some(targets) = exports_by_sym.get(&cur_sym) {
+                        for &(exp_cid, exp_sidx, ref clean_local) in targets {
+                            constructed_module_names_by_class
+                                .entry(exp_cid)
+                                .or_default()
+                                .insert(clean_local.clone());
+                            activate_local_slot(
+                                exp_cid,
+                                exp_sidx,
+                                &mut constructed_module_names_by_class,
+                                &mut visited_vals,
+                                &mut oob_visited_vals,
+                                &mut val_work,
+                            );
+                        }
+                    }
+                    if let Some(upstream_syms) = indirect_exports_by_sym.get(&cur_sym) {
+                        for &up_sym in upstream_syms {
+                            if enqueued_export_syms.insert(up_sym) {
+                                export_sym_work.push(up_sym);
+                            }
+                        }
+                    }
+                }
+
+                let batch_lex = std::mem::take(&mut pending_lex_insts_by_func);
+                let mut direct_put_checks: Vec<(FuncId, u32)> = Vec::new();
+                for (fid, iids) in batch_lex {
+                    let scopes = scopes_cache.entry(fid).or_insert_with(|| {
+                        let seed = seed_chains
+                            .get(fid.index())
+                            .and_then(Option::as_deref)
+                            .unwrap_or(&[]);
+                        NameScopes::build_seeded(module, fid, seed, false)
+                    });
+                    let mut fid_trie = 0u32;
+                    for iid in iids {
+                        if let Some(raw) = scopes.name_of(iid) {
+                            let clean = sanitize(raw);
+                            let nid = constructed_lex_dag.intern(&clean);
+                            let single = constructed_lex_dag.singleton(nid);
+                            fid_trie = constructed_lex_dag.union(fid_trie, single);
+                        }
+                    }
+                    if fid_trie == 0 {
+                        continue;
+                    }
+                    let first_root = single_parent_tree_root_memoized(
+                        fid,
+                        parents,
+                        &ir_multi_parent_inline,
+                        &oob_multi_parent_inline,
+                        &mut lex_root_memo,
+                    );
+                    if fid != first_root {
+                        direct_put_checks.push((fid, fid_trie));
+                    }
+                    let slot = constructed_lex_trie_by_root.entry(first_root).or_insert(0);
+                    let next = constructed_lex_dag.union(*slot, fid_trie);
+                    if next != *slot {
+                        *slot = next;
+                        if in_lex_root_q.insert(first_root) {
+                            lex_work.push_back(LexWorkNode::Root(first_root));
+                        }
+                    }
+                }
+
+                let mut chase_put_lex_trie =
+                    |pfid: FuncId, active_trie: u32, dag: &mut IdentSetDag| {
+                        if active_trie == 0 {
+                            return;
+                        }
+                        let (unfired_trie, values_by_id) =
+                            put_lex_by_func.entry(pfid).or_insert_with(|| {
+                                let pscopes = scopes_cache.entry(pfid).or_insert_with(|| {
+                                    let pseed = seed_chains
+                                        .get(pfid.index())
+                                        .and_then(Option::as_deref)
+                                        .unwrap_or(&[]);
+                                    NameScopes::build_seeded(module, pfid, pseed, false)
+                                });
+                                let mut unfired = 0u32;
+                                let mut map: HashMap<u32, Vec<ValueId>> = HashMap::new();
+                                if let Some(pfd) = module.func(pfid) {
+                                    for &pbid in &pfd.blocks {
+                                        let Some(pblk) = module.block(pbid) else {
+                                            continue;
+                                        };
+                                        for &piid in &pblk.insts {
+                                            if let Some(pinst) = module.inst(piid)
+                                                && let Op::PutLexVar { value, .. } = &pinst.op
+                                                && let Some(praw) = pscopes.name_of(piid)
+                                            {
+                                                let clean = sanitize(praw);
+                                                let nid = dag.intern(&clean);
+                                                let s = dag.singleton(nid);
+                                                unfired = dag.union(unfired, s);
+                                                map.entry(nid).or_default().push(*value);
+                                            }
+                                        }
+                                    }
+                                }
+                                (unfired, map)
+                            });
+                        if *unfired_trie == 0 {
+                            return;
+                        }
+                        let mut matched: Vec<u32> = Vec::new();
+                        dag.for_each_intersection(active_trie, *unfired_trie, |nid| {
+                            matched.push(nid);
+                        });
+                        for nid in matched {
+                            *unfired_trie = dag.remove(*unfired_trie, nid);
+                            if let Some(svs) = values_by_id.remove(&nid) {
+                                for sv in svs {
+                                    push_val(
+                                        sv,
+                                        &mut visited_vals,
+                                        &mut oob_visited_vals,
+                                        &mut val_work,
+                                    );
+                                }
+                            }
+                        }
+                    };
+
+                for (fid, fid_trie) in direct_put_checks {
+                    chase_put_lex_trie(fid, fid_trie, &mut constructed_lex_dag);
+                }
+                while let Some(node) = lex_work.pop_front() {
+                    match node {
+                        LexWorkNode::Root(cur_root) => {
+                            in_lex_root_q.remove(&cur_root);
+                            let cur_trie = constructed_lex_trie_by_root
+                                .get(&cur_root)
+                                .copied()
+                                .unwrap_or(0);
+                            if cur_trie == 0 {
+                                continue;
+                            }
+                            chase_put_lex_trie(cur_root, cur_trie, &mut constructed_lex_dag);
+                            let is_multi = ir_multi_parent_inline
+                                .get(cur_root.index())
+                                .copied()
+                                .unwrap_or_else(|| oob_multi_parent_inline.contains(&cur_root));
+                            if !is_multi {
+                                continue;
+                            }
+                            let mut step_parent =
+                                |p: FuncId,
+                                 dag: &mut IdentSetDag,
+                                 by_root: &mut BTreeMap<FuncId, u32>,
+                                 in_q: &mut HashSet<FuncId>,
+                                 q: &mut VecDeque<LexWorkNode>| {
+                                    let pr = single_parent_tree_root_memoized(
+                                        p,
+                                        parents,
+                                        &ir_multi_parent_inline,
+                                        &oob_multi_parent_inline,
+                                        &mut lex_root_memo,
+                                    );
+                                    let slot = by_root.entry(pr).or_insert(0);
+                                    let next = dag.union(*slot, cur_trie);
+                                    if next != *slot {
+                                        *slot = next;
+                                        if in_q.insert(pr) {
+                                            q.push_back(LexWorkNode::Root(pr));
+                                        }
+                                    }
+                                };
+                            if let Some(&first_raw) =
+                                first_direct_inline_parent.get(cur_root.index())
+                                && first_raw != u32::MAX
+                            {
+                                step_parent(
+                                    FuncId::new(first_raw),
+                                    &mut constructed_lex_dag,
+                                    &mut constructed_lex_trie_by_root,
+                                    &mut in_lex_root_q,
+                                    &mut lex_work,
+                                );
+                            }
+                            if let Some(extras) = extra_direct_inline_parents.get(&cur_root) {
+                                for &ep in extras {
+                                    step_parent(
+                                        ep,
+                                        &mut constructed_lex_dag,
+                                        &mut constructed_lex_trie_by_root,
+                                        &mut in_lex_root_q,
+                                        &mut lex_work,
+                                    );
+                                }
+                            }
+                            if let Some(cids) = inline_consts_of_func.get(&cur_root) {
+                                for &cid in cids {
+                                    let cslot = const_lex_trie.entry(cid).or_insert(0);
+                                    let cnext = constructed_lex_dag.union(*cslot, cur_trie);
+                                    if cnext != *cslot {
+                                        *cslot = cnext;
+                                        if in_lex_const_q.insert(cid) {
+                                            lex_work.push_back(LexWorkNode::Const(cid));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        LexWorkNode::Const(cid) => {
+                            in_lex_const_q.remove(&cid);
+                            let ct = const_lex_trie.get(&cid).copied().unwrap_or(0);
+                            if ct == 0 {
+                                continue;
+                            }
+                            if let Some(cparents) = inline_parents_of_const.get(&cid) {
+                                for &cp in cparents {
+                                    let pr = single_parent_tree_root_memoized(
+                                        cp,
+                                        parents,
+                                        &ir_multi_parent_inline,
+                                        &oob_multi_parent_inline,
+                                        &mut lex_root_memo,
+                                    );
+                                    let slot = constructed_lex_trie_by_root.entry(pr).or_insert(0);
+                                    let next = constructed_lex_dag.union(*slot, ct);
+                                    if next != *slot {
+                                        *slot = next;
+                                        if in_lex_root_q.insert(pr) {
+                                            lex_work.push_back(LexWorkNode::Root(pr));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            constructed_lex_dag.drop_build_caches();
+        }
+
+        let mut in_multi_ref_inline_subtree = vec![false; n];
+        let mut subtree_work: Vec<FuncId> = Vec::new();
+        let mut visited_subtree_consts: HashSet<erek_ir::ConstId> = HashSet::new();
+        for i in 0..n {
+            if ir_closure_ref_count[i].saturating_add(ir_shape_or_class_ref_count[i]) > 1 {
+                in_multi_ref_inline_subtree[i] = true;
+                subtree_work.push(FuncId::new(i as u32));
+            }
+        }
+        let has_any_multi_ref_inline_subtree = !subtree_work.is_empty();
+        let push_subtree_child = |child: FuncId, marks: &mut [bool], work: &mut Vec<FuncId>| {
+            let ci = child.index();
+            if ci < marks.len() && !marks[ci] {
+                marks[ci] = true;
+                work.push(child);
+            }
+        };
+        while let Some(cur_fid) = subtree_work.pop() {
+            let Some(fd) = module.func(cur_fid) else {
+                continue;
+            };
+            for &bid in &fd.blocks {
+                let Some(block) = module.block(bid) else {
+                    continue;
+                };
+                for &iid in &block.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::DefineFunc { body, .. } => {
+                            push_subtree_child(
+                                *body,
+                                &mut in_multi_ref_inline_subtree,
+                                &mut subtree_work,
+                            );
+                        }
+                        Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                            push_subtree_child(
+                                cls.ctor,
+                                &mut in_multi_ref_inline_subtree,
+                                &mut subtree_work,
+                            );
+                            if visited_subtree_consts.insert(cls.members) {
+                                for &child in method_refs.get(cls.members) {
+                                    push_subtree_child(
+                                        child,
+                                        &mut in_multi_ref_inline_subtree,
+                                        &mut subtree_work,
+                                    );
+                                }
+                            }
+                        }
+                        Op::AllocObject { shape }
+                        | Op::AllocArray { shape: Some(shape) }
+                        | Op::LoadConst(shape)
+                        | Op::CreatePrivateNames { names: shape, .. } => {
+                            if visited_subtree_consts.insert(*shape) {
+                                for &child in method_refs.get(*shape) {
+                                    push_subtree_child(
+                                        child,
+                                        &mut in_multi_ref_inline_subtree,
+                                        &mut subtree_work,
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        Self {
+            ir_closure_ref_count,
+            oob_closure_ref_count,
+            ir_shape_or_class_ref_count,
+            oob_shape_or_class_ref_count,
+            first_direct_inline_parent,
+            extra_direct_inline_parents,
+            inline_parents_of_const,
+            inline_consts_of_func,
+            ir_multi_parent_inline,
+            oob_multi_parent_inline,
+            in_multi_ref_inline_subtree,
+            has_any_multi_ref_inline_subtree,
+            ir_accessor_or_method_def_funcs,
+            constructed_funcs,
+            constructed_global_names,
+            constructed_module_names_any,
+            constructed_module_names_by_class,
+            constructed_lex_dag,
+            constructed_lex_trie_by_root,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn closure_refs(&self, fid: FuncId) -> u32 {
+        self.ir_closure_ref_count
+            .get(fid.index())
+            .copied()
+            .or_else(|| self.oob_closure_ref_count.get(&fid).copied())
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub(crate) fn shape_or_class_refs(&self, fid: FuncId) -> u32 {
+        self.ir_shape_or_class_ref_count
+            .get(fid.index())
+            .copied()
+            .or_else(|| self.oob_shape_or_class_ref_count.get(&fid).copied())
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub(crate) fn total_inline_refs(&self, fid: FuncId) -> u32 {
+        self.closure_refs(fid)
+            .saturating_add(self.shape_or_class_refs(fid))
+    }
+
+    #[inline]
+    pub(crate) fn is_multi_parent_inline(&self, fid: FuncId) -> bool {
+        self.ir_multi_parent_inline
+            .get(fid.index())
+            .copied()
+            .unwrap_or_else(|| self.oob_multi_parent_inline.contains(&fid))
+    }
+
+    #[inline]
+    pub(crate) fn for_each_direct_inline_parent(&self, fid: FuncId, mut f: impl FnMut(FuncId)) {
+        if let Some(&first_raw) = self.first_direct_inline_parent.get(fid.index())
+            && first_raw != u32::MAX
+        {
+            f(FuncId::new(first_raw));
+        }
+        if let Some(extras) = self.extra_direct_inline_parents.get(&fid) {
+            for &ep in extras {
+                f(ep);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn inline_consts_of(&self, fid: FuncId) -> &[erek_ir::ConstId] {
+        self.inline_consts_of_func
+            .get(&fid)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub(crate) fn inline_parents_of_const(&self, cid: erek_ir::ConstId) -> &[FuncId] {
+        self.inline_parents_of_const
+            .get(&cid)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub(crate) fn is_multi_ref_inline(&self, fid: FuncId) -> bool {
+        self.total_inline_refs(fid) > 1 || self.is_multi_parent_inline(fid)
+    }
+
+    #[inline]
+    pub(crate) fn is_in_multi_ref_inline_subtree(&self, fid: FuncId) -> bool {
+        self.in_multi_ref_inline_subtree
+            .get(fid.index())
+            .copied()
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub(crate) fn has_any_multi_ref_inline_subtree(&self) -> bool {
+        self.has_any_multi_ref_inline_subtree
+    }
+
+    #[inline]
+    pub(crate) fn is_multi_or_non_closure_ref(&self, fid: FuncId) -> bool {
+        self.closure_refs(fid) > 1
+            || self.shape_or_class_refs(fid) > 0
+            || self.ir_accessor_or_method_def_funcs.contains(&fid)
+    }
+
+    #[inline]
+    pub(crate) fn is_non_arrow_func(&self, fid: FuncId) -> bool {
+        self.is_multi_ref_inline(fid)
+            || self.shape_or_class_refs(fid) > 0
+            || self.ir_accessor_or_method_def_funcs.contains(&fid)
+            || self.constructed_funcs.contains(&fid)
+    }
+
+    #[inline]
+    pub(crate) fn is_constructed_module_name(&self, cid: ClassId, clean_name: &str) -> bool {
+        self.constructed_module_names_any.contains(clean_name)
+            || self
+                .constructed_module_names_by_class
+                .get(&cid)
+                .is_some_and(|s| s.contains(clean_name))
+    }
+
+    #[inline]
+    pub(crate) fn is_constructed_global_name(&self, clean_name: &str) -> bool {
+        self.constructed_global_names.contains(clean_name)
+    }
+
+    #[inline]
+    pub(crate) fn is_constructed_lex_name(&self, tree_root: FuncId, clean_name: &str) -> bool {
+        self.constructed_lex_trie_by_root
+            .get(&tree_root)
+            .is_some_and(|&trie| self.constructed_lex_dag.contains_str(trie, clean_name))
+    }
+
+    pub(crate) fn desugar_summary_approx_heap_bytes(&self) -> u64 {
+        use crate::emit::prepared::{
+            btreemap_heap_bytes, btreeset_heap_bytes, hashset_plain_heap_bytes, string_heap_bytes,
+            vec_plain_heap_bytes,
+        };
+
+        vec_plain_heap_bytes(&self.ir_closure_ref_count)
+            .saturating_add(btreemap_heap_bytes(
+                &self.oob_closure_ref_count,
+                |_| 0,
+                |_| 0,
+            ))
+            .saturating_add(vec_plain_heap_bytes(&self.ir_shape_or_class_ref_count))
+            .saturating_add(btreemap_heap_bytes(
+                &self.oob_shape_or_class_ref_count,
+                |_| 0,
+                |_| 0,
+            ))
+            .saturating_add(vec_plain_heap_bytes(&self.first_direct_inline_parent))
+            .saturating_add(btreemap_heap_bytes(
+                &self.extra_direct_inline_parents,
+                |_| 0,
+                vec_plain_heap_bytes,
+            ))
+            .saturating_add(btreemap_heap_bytes(
+                &self.inline_parents_of_const,
+                |_| 0,
+                vec_plain_heap_bytes,
+            ))
+            .saturating_add(btreemap_heap_bytes(
+                &self.inline_consts_of_func,
+                |_| 0,
+                vec_plain_heap_bytes,
+            ))
+            .saturating_add(vec_plain_heap_bytes(&self.ir_multi_parent_inline))
+            .saturating_add(btreeset_heap_bytes(&self.oob_multi_parent_inline, |_| 0))
+            .saturating_add(vec_plain_heap_bytes(&self.in_multi_ref_inline_subtree))
+            .saturating_add(hashset_plain_heap_bytes(
+                &self.ir_accessor_or_method_def_funcs,
+            ))
+            .saturating_add(hashset_plain_heap_bytes(&self.constructed_funcs))
+            .saturating_add(btreeset_heap_bytes(
+                &self.constructed_global_names,
+                string_heap_bytes,
+            ))
+            .saturating_add(btreeset_heap_bytes(
+                &self.constructed_module_names_any,
+                string_heap_bytes,
+            ))
+            .saturating_add(btreemap_heap_bytes(
+                &self.constructed_module_names_by_class,
+                |_| 0,
+                |set| btreeset_heap_bytes(set, string_heap_bytes),
+            ))
+            .saturating_add(self.constructed_lex_dag.approx_heap_bytes())
+            .saturating_add(btreemap_heap_bytes(
+                &self.constructed_lex_trie_by_root,
+                |_| 0,
+                |_| 0,
+            ))
+    }
 }
 
 /// Visit every instruction belonging to a live function block (`fd.blocks`
@@ -152,10 +1678,13 @@ impl DecompileIndex {
         let const_method_refs = ConstMethodRefCache::build(module);
         let n_funcs = module.functions.len();
         let mut parents = vec![None; n_funcs];
-        let mut defined_parents: Vec<Vec<FuncId>> = vec![Vec::new(); n_funcs];
-        let mut own_bare_globals: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n_funcs];
+        let mut direct_defined_parents: Vec<Vec<FuncId>> = vec![Vec::new(); n_funcs];
+        let mut parents_of_defined_const: BTreeMap<erek_ir::ConstId, Vec<FuncId>> = BTreeMap::new();
+        let mut bare_globals_dag = IdentSetDag::new();
+        let mut own_bare_globals_trie: Vec<u32> = vec![0; n_funcs];
         let mut class_ctors = HashSet::new();
         let mut private_method_funcs = HashSet::new();
+        let mut seen_priv_consts: HashSet<erek_ir::ConstId> = HashSet::new();
         let mut has_load_global_object = false;
         let mut lex_closure_stores: HashMap<(u16, u16), BTreeSet<FuncId>> = HashMap::new();
         let mut class_funcs: Vec<Vec<FuncId>> = vec![Vec::new(); module.classes.len()];
@@ -188,15 +1717,21 @@ impl DecompileIndex {
                         | Op::StoreGlobal { name, .. }
                         | Op::StoreGlobalRecord { name, .. }
                         | Op::TryStoreGlobal { name, .. } => {
-                            own_bare_globals[fi].insert(sanitize(&sym_str(module, *name)));
+                            let clean = sanitize(&sym_str(module, *name));
+                            let gid = bare_globals_dag.intern(&clean);
+                            let single = bare_globals_dag.singleton(gid);
+                            own_bare_globals_trie[fi] =
+                                bare_globals_dag.union(own_bare_globals_trie[fi], single);
                         }
                         Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
                             class_ctors.insert(cls.ctor);
                         }
                         Op::CreatePrivateNames { names, .. } => {
-                            for_each_private_method_in_const(module, *names, |mf| {
-                                private_method_funcs.insert(mf);
-                            });
+                            if seen_priv_consts.insert(*names) {
+                                for_each_private_method_in_const(module, *names, |mf| {
+                                    private_method_funcs.insert(mf);
+                                });
+                            }
                         }
                         Op::LoadGlobalObject => {
                             has_load_global_object = true;
@@ -219,55 +1754,323 @@ impl DecompileIndex {
                         }
                         _ => {}
                     }
-                    for_each_defined_child(&const_method_refs, &inst.op, |child| {
+                    let mut note_direct_defined = |child: FuncId| {
                         if child != p {
                             if let Some(slot) = parents.get_mut(child.index()) {
                                 slot.get_or_insert(p);
                             }
-                            if let Some(plist) = defined_parents.get_mut(child.index())
-                                && !plist.contains(&p)
+                            if let Some(plist) = direct_defined_parents.get_mut(child.index())
+                                && plist.last() != Some(&p)
                             {
                                 plist.push(p);
                             }
                         }
-                    });
-                }
-            }
-        }
-
-        let mut descendant_bare_globals: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n_funcs];
-        let mut work: Vec<FuncId> = Vec::new();
-        let mut visited: HashSet<FuncId> = HashSet::new();
-        for (fi, own) in own_bare_globals.iter().enumerate() {
-            if own.is_empty() {
-                continue;
-            }
-            visited.clear();
-            visited.insert(FuncId::new(fi as u32));
-            work.clear();
-            for &p in &defined_parents[fi] {
-                if visited.insert(p) {
-                    work.push(p);
-                }
-            }
-            while let Some(anc) = work.pop() {
-                let ai = anc.index();
-                if let Some(set) = descendant_bare_globals.get_mut(ai) {
-                    set.extend(own.iter().cloned());
-                }
-                if let Some(anc_parents) = defined_parents.get(ai) {
-                    for &gp in anc_parents {
-                        if visited.insert(gp) {
-                            work.push(gp);
+                    };
+                    match &inst.op {
+                        Op::DefineFunc { body, .. } => note_direct_defined(*body),
+                        Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                            note_direct_defined(cls.ctor);
+                            if !const_method_refs.get(cls.members).is_empty() {
+                                let plist =
+                                    parents_of_defined_const.entry(cls.members).or_default();
+                                if plist.last() != Some(&p) {
+                                    plist.push(p);
+                                }
+                            }
                         }
+                        Op::AllocObject { shape } | Op::CreatePrivateNames { names: shape, .. }
+                            if !const_method_refs.get(*shape).is_empty() =>
+                        {
+                            let plist = parents_of_defined_const.entry(*shape).or_default();
+                            if plist.last() != Some(&p) {
+                                plist.push(p);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
         }
 
-        let seed_chains = precompute_seed_chains(module, &parents, &const_method_refs);
+        let mut defined_consts_of_func: Vec<Vec<erek_ir::ConstId>> = vec![Vec::new(); n_funcs];
+        let mut active_defined_consts: Vec<(erek_ir::ConstId, Vec<FuncId>)> =
+            Vec::with_capacity(parents_of_defined_const.len());
+        for (cid, cparents) in parents_of_defined_const {
+            let p0 = cparents[0];
+            let p1 = cparents.get(1).copied();
+            for &child in const_method_refs.get(cid) {
+                let cand = if child != p0 { Some(p0) } else { p1 };
+                if let (Some(cp), Some(slot)) = (cand, parents.get_mut(child.index())) {
+                    match slot {
+                        None => *slot = Some(cp),
+                        Some(prev) if cp < *prev => *slot = Some(cp),
+                        Some(_) => {}
+                    }
+                }
+                if let Some(clist) = defined_consts_of_func.get_mut(child.index()) {
+                    clist.push(cid);
+                }
+            }
+            active_defined_consts.push((cid, cparents));
+        }
+
+        let mut descendant_bare_globals_trie: Vec<u32> = vec![0; n_funcs];
+        if !bare_globals_dag.is_empty() {
+            enum HelperNodeKind {
+                /// Non-self `Const`: union of all valid `m.index() < n_funcs` in
+                /// `const_method_refs.get(cid)`.
+                FullConst(erek_ir::ConstId),
+                /// Single-edge prefix/suffix leaf (`pref[0]` or `suff[L - 1]`): `-> target`.
+                Pair1(u32),
+                /// Two-edge prefix/suffix step (`pref[j]` or `suff[j]`): `-> (a, b)`.
+                Pair2(u32, u32),
+            }
+
+            let mut func_out_edges: Vec<Vec<u32>> = vec![Vec::new(); n_funcs];
+            for (ui, plist) in direct_defined_parents.iter().enumerate() {
+                for &p in plist {
+                    let pi = p.index();
+                    if pi < n_funcs && pi != ui {
+                        func_out_edges[pi].push(ui as u32);
+                    }
+                }
+            }
+
+            // Build a self-loop-free strict-descendant DAG/graph (`parent -> child`):
+            // - Non-self `Const`s share a single `FullConst(cid)` helper node.
+            // - Self-referencing `Const`s (`p in cparents ∩ methods`) expand into linear
+            //   `pref[0..L]` and `suff[0..L]` helper chains (`2*L` nodes, `4*L - 2` edges)
+            //   so `p = methods[idx]` links only to `pref[idx - 1]` and `suff[idx + 1]`
+            //   with zero fake `p -> cid -> p` 2-cycles.
+            let mut helpers: Vec<HelperNodeKind> = Vec::with_capacity(active_defined_consts.len());
+            let mut valid_methods: Vec<FuncId> = Vec::new();
+            for (cid, cparents) in &active_defined_consts {
+                let raw_methods = const_method_refs.get(*cid);
+                let any_self_parent = cparents
+                    .iter()
+                    .any(|p| p.index() < n_funcs && raw_methods.binary_search(p).is_ok());
+                if !any_self_parent {
+                    let h_id = (n_funcs + helpers.len()) as u32;
+                    helpers.push(HelperNodeKind::FullConst(*cid));
+                    for &p in cparents {
+                        let pi = p.index();
+                        if pi < n_funcs {
+                            func_out_edges[pi].push(h_id);
+                        }
+                    }
+                    continue;
+                }
+
+                valid_methods.clear();
+                valid_methods.extend(raw_methods.iter().copied().filter(|m| m.index() < n_funcs));
+                let len = valid_methods.len();
+                if len == 0 {
+                    continue;
+                }
+                if len == 1 {
+                    let m0 = valid_methods[0];
+                    let m0_u32 = m0.index() as u32;
+                    for &p in cparents {
+                        let pi = p.index();
+                        if pi < n_funcs && p != m0 {
+                            func_out_edges[pi].push(m0_u32);
+                        }
+                    }
+                    continue;
+                }
+
+                let pref_base = n_funcs + helpers.len();
+                helpers.push(HelperNodeKind::Pair1(valid_methods[0].index() as u32));
+                for (j, &m) in valid_methods.iter().enumerate().skip(1) {
+                    helpers.push(HelperNodeKind::Pair2(
+                        (pref_base + j - 1) as u32,
+                        m.index() as u32,
+                    ));
+                }
+                let suff_base = n_funcs + helpers.len();
+                for (j, &m) in valid_methods[..len - 1].iter().enumerate() {
+                    helpers.push(HelperNodeKind::Pair2(
+                        (suff_base + j + 1) as u32,
+                        m.index() as u32,
+                    ));
+                }
+                helpers.push(HelperNodeKind::Pair1(valid_methods[len - 1].index() as u32));
+
+                for &p in cparents {
+                    let pi = p.index();
+                    if pi >= n_funcs {
+                        continue;
+                    }
+                    match valid_methods.binary_search(&p) {
+                        Err(_) => {
+                            func_out_edges[pi].push((pref_base + len - 1) as u32);
+                        }
+                        Ok(idx) => {
+                            if idx > 0 {
+                                func_out_edges[pi].push((pref_base + idx - 1) as u32);
+                            }
+                            if idx + 1 < len {
+                                func_out_edges[pi].push((suff_base + idx + 1) as u32);
+                            }
+                        }
+                    }
+                }
+            }
+            for edges in &mut func_out_edges {
+                edges.sort_unstable();
+                edges.dedup();
+            }
+
+            let total_nodes = n_funcs + helpers.len();
+            let func_out_ref = &func_out_edges;
+            let helpers_ref = &helpers;
+            let method_refs_ref = &const_method_refs;
+            let sccs =
+                erek_ir::scc::tarjan_scc(total_nodes, |v| {
+                    let vi = v as usize;
+                    let mut pair_buf = [0u32; 2];
+                    let mut pair_len = 0usize;
+                    let mut func_slice: &[u32] = &[];
+                    let mut method_slice: &[FuncId] = &[];
+                    if vi < n_funcs {
+                        func_slice = func_out_ref[vi].as_slice();
+                    } else {
+                        match helpers_ref[vi - n_funcs] {
+                            HelperNodeKind::FullConst(cid) => {
+                                method_slice = method_refs_ref.get(cid);
+                            }
+                            HelperNodeKind::Pair1(a) => {
+                                pair_buf[0] = a;
+                                pair_len = 1;
+                            }
+                            HelperNodeKind::Pair2(a, b) => {
+                                pair_buf[0] = a;
+                                pair_buf[1] = b;
+                                pair_len = 2;
+                            }
+                        }
+                    }
+                    func_slice
+                        .iter()
+                        .copied()
+                        .chain(pair_buf.into_iter().take(pair_len))
+                        .chain(method_slice.iter().filter_map(move |&m| {
+                            (m.index() < n_funcs).then_some(m.index() as u32)
+                        }))
+                });
+
+            // Zero-iteration bottom-up evaluation (`tarjan_scc` emits children first):
+            // every edge represents genuine strict-descendant reachability with zero
+            // self-edges, so singleton SCCs evaluate in 1 `union_many` and cyclic SCCs
+            // (`scc.len() > 1`) collapse in 1 `union_many` over own + cross-SCC tries.
+            let mut out_trie: Vec<u32> = Vec::with_capacity(total_nodes);
+            out_trie.extend_from_slice(&own_bare_globals_trie);
+            out_trie.resize(total_nodes, 0);
+            let mut scratch_tries: Vec<u32> = Vec::new();
+            let mut scc_stamp: Vec<u32> = Vec::new();
+            let mut cur_stamp: u32 = 0;
+
+            let push_out_neighbor_tries =
+                |vi: usize,
+                 skip_stamp: u32,
+                 stamps: &[u32],
+                 tries: &[u32],
+                 scratch: &mut Vec<u32>| {
+                    if vi < n_funcs {
+                        for &w in &func_out_ref[vi] {
+                            let wi = w as usize;
+                            if (skip_stamp == 0 || stamps[wi] != skip_stamp) && tries[wi] != 0 {
+                                scratch.push(tries[wi]);
+                            }
+                        }
+                    } else {
+                        match helpers_ref[vi - n_funcs] {
+                            HelperNodeKind::FullConst(cid) => {
+                                for &m in method_refs_ref.get(cid) {
+                                    let wi = m.index();
+                                    if wi < n_funcs
+                                        && (skip_stamp == 0 || stamps[wi] != skip_stamp)
+                                        && tries[wi] != 0
+                                    {
+                                        scratch.push(tries[wi]);
+                                    }
+                                }
+                            }
+                            HelperNodeKind::Pair1(a) => {
+                                let wi = a as usize;
+                                if (skip_stamp == 0 || stamps[wi] != skip_stamp) && tries[wi] != 0 {
+                                    scratch.push(tries[wi]);
+                                }
+                            }
+                            HelperNodeKind::Pair2(a, b) => {
+                                for w in [a, b] {
+                                    let wi = w as usize;
+                                    if (skip_stamp == 0 || stamps[wi] != skip_stamp)
+                                        && tries[wi] != 0
+                                    {
+                                        scratch.push(tries[wi]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+
+            for scc in sccs {
+                scratch_tries.clear();
+                if scc.len() == 1 {
+                    let vi = scc[0] as usize;
+                    push_out_neighbor_tries(vi, 0, &scc_stamp, &out_trie, &mut scratch_tries);
+                    let child_union = bare_globals_dag.union_many(&scratch_tries);
+                    if vi < n_funcs {
+                        descendant_bare_globals_trie[vi] = child_union;
+                        out_trie[vi] =
+                            bare_globals_dag.union(own_bare_globals_trie[vi], child_union);
+                    } else {
+                        out_trie[vi] = child_union;
+                    }
+                } else {
+                    if scc_stamp.is_empty() {
+                        scc_stamp.resize(total_nodes, 0);
+                    }
+                    cur_stamp = cur_stamp.wrapping_add(1);
+                    if cur_stamp == 0 {
+                        scc_stamp.fill(0);
+                        cur_stamp = 1;
+                    }
+                    for &v in &scc {
+                        scc_stamp[v as usize] = cur_stamp;
+                    }
+                    for &v in &scc {
+                        let vi = v as usize;
+                        if vi < n_funcs && own_bare_globals_trie[vi] != 0 {
+                            scratch_tries.push(own_bare_globals_trie[vi]);
+                        }
+                        push_out_neighbor_tries(
+                            vi,
+                            cur_stamp,
+                            &scc_stamp,
+                            &out_trie,
+                            &mut scratch_tries,
+                        );
+                    }
+                    let scc_trie = bare_globals_dag.union_many(&scratch_tries);
+                    for &v in &scc {
+                        let vi = v as usize;
+                        if vi < n_funcs {
+                            descendant_bare_globals_trie[vi] = scc_trie;
+                        }
+                        out_trie[vi] = scc_trie;
+                    }
+                }
+            }
+            bare_globals_dag.drop_build_caches();
+        }
+        let bare_globals_dag = Arc::new(bare_globals_dag);
+
+        let seed_chains = precompute_seed_chains(module, &parents, &defined_consts_of_func);
         let (sendable_class_chains, func_expected_lengths, concise_method_funcs) =
-            precompute_method_and_sendable_metadata(module, &defined_parents);
+            precompute_method_and_sendable_metadata(module, &parents);
 
         let has_esm = !module.imports.is_empty()
             || !module.exports.is_empty()
@@ -275,17 +2078,30 @@ impl DecompileIndex {
             || (0..module.classes.len())
                 .any(|i| module.class_es_module(ClassId::new(i as u32)).is_some());
 
+        let slot_names = module_slot_names(module);
+        let per_class_env =
+            has_esm.then(|| build_per_class_module_envs(module, &const_method_refs));
+        let desugar_summary = ModuleDesugarSummary::build(
+            module,
+            &const_method_refs,
+            &parents,
+            &seed_chains,
+            &slot_names,
+            per_class_env.as_ref(),
+        );
+
         Self {
             parents,
             seed_chains,
-            slot_names: module_slot_names(module),
-            per_class_env: has_esm.then(|| build_per_class_module_envs(module, &const_method_refs)),
+            slot_names,
+            per_class_env,
             is_single_file_build: true,
             split_record_entries: None,
             class_ctors,
             lex_closure_stores,
             const_method_refs,
-            descendant_bare_globals,
+            bare_globals_dag,
+            descendant_bare_globals_trie,
             has_load_global_object,
             sendable_class_chains,
             func_expected_lengths,
@@ -295,6 +2111,7 @@ impl DecompileIndex {
             class_funcs,
             hbc_create_gen_helpers,
             hbc_spawn_async_helpers,
+            desugar_summary,
         }
     }
 
@@ -307,6 +2124,14 @@ impl DecompileIndex {
             Some(crate::split_records::collect_module_record_entries(module));
         if base.per_class_env.is_none() {
             base.per_class_env = Some(build_per_class_module_envs(module, &base.const_method_refs));
+            base.desugar_summary = ModuleDesugarSummary::build(
+                module,
+                &base.const_method_refs,
+                &base.parents,
+                &base.seed_chains,
+                &base.slot_names,
+                base.per_class_env.as_ref(),
+            );
         }
         base
     }
@@ -320,6 +2145,14 @@ impl DecompileIndex {
             Some(crate::split_records::collect_module_record_entries(module));
         if base.per_class_env.is_none() {
             base.per_class_env = Some(build_per_class_module_envs(module, &base.const_method_refs));
+            base.desugar_summary = ModuleDesugarSummary::build(
+                module,
+                &base.const_method_refs,
+                &base.parents,
+                &base.seed_chains,
+                &base.slot_names,
+                base.per_class_env.as_ref(),
+            );
         }
         base
     }
@@ -339,11 +2172,45 @@ impl DecompileIndex {
             .unwrap_or(&[])
     }
 
-    /// Sanitized bare global names referenced by transitively defined child
-    /// functions of `func` (`O(1)` lookup).
+    /// Non-empty `(arena, trie)` handle for sanitized bare global names
+    /// referenced by proper descendants of `func` (`O(1)` lookup).
     #[inline]
-    pub(crate) fn descendant_bare_globals(&self, func: FuncId) -> Option<&BTreeSet<String>> {
-        self.descendant_bare_globals.get(func.index())
+    pub(crate) fn descendant_bare_globals_trie(
+        &self,
+        func: FuncId,
+    ) -> Option<(&Arc<IdentSetDag>, u32)> {
+        let trie = *self.descendant_bare_globals_trie.get(func.index())?;
+        (trie != 0).then_some((&self.bare_globals_dag, trie))
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn bare_globals_dag_node_count(&self) -> usize {
+        self.bare_globals_dag.node_count()
+    }
+
+    /// True when `name` is a sanitized bare global referenced by any proper
+    /// descendant of `func` (`O(log(K/64))` lookup, zero allocation).
+    #[inline]
+    pub(crate) fn has_descendant_bare_global(&self, func: FuncId, name: &str) -> bool {
+        let trie = self
+            .descendant_bare_globals_trie
+            .get(func.index())
+            .copied()
+            .unwrap_or(0);
+        self.bare_globals_dag.contains_str(trie, name)
+    }
+
+    /// Materialize the sanitized bare global set of proper descendants of `func`
+    /// for unit tests.
+    #[cfg(test)]
+    pub(crate) fn descendant_bare_globals_set(&self, func: FuncId) -> BTreeSet<String> {
+        let trie = self
+            .descendant_bare_globals_trie
+            .get(func.index())
+            .copied()
+            .unwrap_or(0);
+        self.bare_globals_dag.to_btree_set(trie)
     }
 
     /// True when any instruction in `module.insts` is `Op::LoadGlobalObject` (`O(1)` lookup).
@@ -383,8 +2250,9 @@ impl DecompileIndex {
 
     pub(crate) fn index_approx_heap_bytes(&self) -> u64 {
         use crate::emit::prepared::{
-            arc_slice_heap_bytes, btreemap_heap_bytes, btreeset_heap_bytes, hashmap_heap_bytes,
-            hashset_plain_heap_bytes, string_heap_bytes, vec_heap_bytes, vec_plain_heap_bytes,
+            arc_box_heap_bytes, arc_slice_heap_bytes, btreemap_heap_bytes, btreeset_heap_bytes,
+            hashmap_heap_bytes, hashset_plain_heap_bytes, string_heap_bytes, vec_heap_bytes,
+            vec_plain_heap_bytes,
         };
 
         let mut seed_bytes = vec_plain_heap_bytes(&self.seed_chains);
@@ -452,9 +2320,9 @@ impl DecompileIndex {
                 |set| btreeset_heap_bytes(set, |_| 0),
             ))
             .saturating_add(self.const_method_refs.const_method_refs_approx_heap_bytes())
-            .saturating_add(vec_heap_bytes(&self.descendant_bare_globals, |set| {
-                btreeset_heap_bytes(set, string_heap_bytes)
-            }))
+            .saturating_add(arc_box_heap_bytes::<IdentSetDag>())
+            .saturating_add(self.bare_globals_dag.approx_heap_bytes())
+            .saturating_add(vec_plain_heap_bytes(&self.descendant_bare_globals_trie))
             .saturating_add(vec_heap_bytes(&self.sendable_class_chains, |chain| {
                 vec_heap_bytes(chain, string_heap_bytes)
             }))
@@ -467,6 +2335,7 @@ impl DecompileIndex {
             }))
             .saturating_add(btreeset_heap_bytes(&self.hbc_create_gen_helpers, |_| 0))
             .saturating_add(btreeset_heap_bytes(&self.hbc_spawn_async_helpers, |_| 0))
+            .saturating_add(self.desugar_summary.desugar_summary_approx_heap_bytes())
     }
 }
 
@@ -518,13 +2387,15 @@ fn sendable_class_ident(module: &Module, ctor: FuncId) -> Option<String> {
 
 fn precompute_method_and_sendable_metadata(
     module: &Module,
-    defined_parents: &[Vec<FuncId>],
+    first_defined_parent: &[Option<FuncId>],
 ) -> (Vec<Vec<String>>, Vec<Option<u16>>, HashSet<FuncId>) {
     let n = module.functions.len();
     let mut direct_sendable: Vec<Option<String>> = vec![None; n];
     // `None` = unseen, `Some(Some(len))` = consistent, `Some(None)` = poisoned.
     let mut expected_raw: Vec<Option<Option<u16>>> = vec![None; n];
     let mut concise_method_funcs: HashSet<FuncId> = HashSet::new();
+    let mut scanned_shape_bufs: HashSet<erek_ir::ConstId> = HashSet::new();
+    let mut sendable_named_bufs: HashSet<erek_ir::ConstId> = HashSet::new();
 
     for (fi, fd) in module.functions.iter().enumerate() {
         let _owner = FuncId::new(fi as u32);
@@ -562,13 +2433,15 @@ fn precompute_method_and_sendable_metadata(
                     }
                     Op::DefineClass(cls) => {
                         record_expected_len(&mut expected_raw, cls.ctor, cls.count);
-                        scan_shape_buffer_affiliates(
-                            module,
-                            cls.members,
-                            &mut expected_raw,
-                            &mut concise_method_funcs,
-                            |_| {},
-                        );
+                        if scanned_shape_bufs.insert(cls.members) {
+                            scan_shape_buffer_affiliates(
+                                module,
+                                cls.members,
+                                &mut expected_raw,
+                                &mut concise_method_funcs,
+                                |_| {},
+                            );
+                        }
                     }
                     Op::DefineSendableClass(cls) => {
                         record_expected_len(&mut expected_raw, cls.ctor, cls.count);
@@ -578,28 +2451,35 @@ fn precompute_method_and_sendable_metadata(
                         {
                             slot.get_or_insert_with(|| c.clone());
                         }
-                        scan_shape_buffer_affiliates(
-                            module,
-                            cls.members,
-                            &mut expected_raw,
-                            &mut concise_method_funcs,
-                            |mfid| {
-                                if let Some(ref c) = cname
-                                    && let Some(slot) = direct_sendable.get_mut(mfid.index())
-                                {
-                                    slot.get_or_insert_with(|| c.clone());
-                                }
-                            },
-                        );
+                        let first_scan = scanned_shape_bufs.insert(cls.members);
+                        let first_sendable =
+                            cname.is_some() && sendable_named_bufs.insert(cls.members);
+                        if first_scan || first_sendable {
+                            scan_shape_buffer_affiliates(
+                                module,
+                                cls.members,
+                                &mut expected_raw,
+                                &mut concise_method_funcs,
+                                |mfid| {
+                                    if let Some(ref c) = cname
+                                        && let Some(slot) = direct_sendable.get_mut(mfid.index())
+                                    {
+                                        slot.get_or_insert_with(|| c.clone());
+                                    }
+                                },
+                            );
+                        }
                     }
                     Op::AllocObject { shape } | Op::CreatePrivateNames { names: shape, .. } => {
-                        scan_shape_buffer_affiliates(
-                            module,
-                            *shape,
-                            &mut expected_raw,
-                            &mut concise_method_funcs,
-                            |_| {},
-                        );
+                        if scanned_shape_bufs.insert(*shape) {
+                            scan_shape_buffer_affiliates(
+                                module,
+                                *shape,
+                                &mut expected_raw,
+                                &mut concise_method_funcs,
+                                |_| {},
+                            );
+                        }
                     }
                     _ => {}
                 }
@@ -619,8 +2499,8 @@ fn precompute_method_and_sendable_metadata(
                 if let Some(Some(cname)) = direct_sendable.get(cur.index()) {
                     chain.push(cname.clone());
                 }
-                match defined_parents.get(cur.index()).and_then(|ps| ps.first()) {
-                    Some(&p) => cur = p,
+                match first_defined_parent.get(cur.index()).copied().flatten() {
+                    Some(p) => cur = p,
                     None => break,
                 }
             }
@@ -641,7 +2521,8 @@ pub(crate) fn resolve_sendable_class_unindexed(
 ) -> Option<String> {
     let method_refs = ConstMethodRefCache::build(module);
     let n = module.functions.len();
-    let mut defined_parents: Vec<Vec<FuncId>> = vec![Vec::new(); n];
+    let mut first_defined_parent: Vec<Option<FuncId>> = vec![None; n];
+    let mut parents_of_defined_const: BTreeMap<erek_ir::ConstId, Vec<FuncId>> = BTreeMap::new();
     for (fi, f) in module.functions.iter().enumerate() {
         let p = FuncId::new(fi as u32);
         for &b in &f.blocks {
@@ -652,26 +2533,63 @@ pub(crate) fn resolve_sendable_class_unindexed(
                 let Some(inst) = module.inst(iid) else {
                     continue;
                 };
-                for_each_defined_child(&method_refs, &inst.op, |child| {
-                    if child != p
-                        && let Some(plist) = defined_parents.get_mut(child.index())
-                        && !plist.contains(&p)
-                    {
-                        plist.push(p);
+                match &inst.op {
+                    Op::DefineFunc { body, .. } => {
+                        if *body != p
+                            && let Some(slot) = first_defined_parent.get_mut(body.index())
+                        {
+                            slot.get_or_insert(p);
+                        }
                     }
-                });
-                if let Op::DefineMethod { func: mf, .. } = &inst.op
-                    && let Some(body) = crate::classfold::peel_closure_body(module, *mf)
-                    && body != p
-                    && let Some(plist) = defined_parents.get_mut(body.index())
-                    && !plist.contains(&p)
-                {
-                    plist.push(p);
+                    Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                        if cls.ctor != p
+                            && let Some(slot) = first_defined_parent.get_mut(cls.ctor.index())
+                        {
+                            slot.get_or_insert(p);
+                        }
+                        if !method_refs.get(cls.members).is_empty() {
+                            let plist = parents_of_defined_const.entry(cls.members).or_default();
+                            if plist.last() != Some(&p) {
+                                plist.push(p);
+                            }
+                        }
+                    }
+                    Op::AllocObject { shape } | Op::CreatePrivateNames { names: shape, .. } => {
+                        if !method_refs.get(*shape).is_empty() {
+                            let plist = parents_of_defined_const.entry(*shape).or_default();
+                            if plist.last() != Some(&p) {
+                                plist.push(p);
+                            }
+                        }
+                    }
+                    Op::DefineMethod { func: mf, .. } => {
+                        if let Some(body) = crate::classfold::peel_closure_body(module, *mf)
+                            && body != p
+                            && let Some(slot) = first_defined_parent.get_mut(body.index())
+                        {
+                            slot.get_or_insert(p);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     }
-    let (chains, _, _) = precompute_method_and_sendable_metadata(module, &defined_parents);
+    for (&cid, cparents) in &parents_of_defined_const {
+        let p0 = cparents[0];
+        let p1 = cparents.get(1).copied();
+        for &child in method_refs.get(cid) {
+            let cand = if child != p0 { Some(p0) } else { p1 };
+            if let (Some(cp), Some(slot)) = (cand, first_defined_parent.get_mut(child.index())) {
+                match slot {
+                    None => *slot = Some(cp),
+                    Some(prev) if cp < *prev => *slot = Some(cp),
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    let (chains, _, _) = precompute_method_and_sendable_metadata(module, &first_defined_parent);
     chains
         .get(func.index())
         .and_then(|c| c.get(level as usize))
@@ -685,13 +2603,15 @@ pub(crate) fn resolve_sendable_class_unindexed(
 fn precompute_seed_chains(
     module: &Module,
     parents: &[Option<FuncId>],
-    method_refs: &ConstMethodRefCache,
+    defined_consts_of_func: &[Vec<erek_ir::ConstId>],
 ) -> Vec<Option<Arc<[EnvFrame]>>> {
     let n = module.functions.len();
-    let mut is_parent = vec![false; n];
-    for p in parents.iter().flatten() {
-        if let Some(flag) = is_parent.get_mut(p.index()) {
-            *flag = true;
+    let mut children_of_parent: Vec<Vec<FuncId>> = vec![Vec::new(); n];
+    for (ci, opt_p) in parents.iter().enumerate() {
+        if let Some(p) = opt_p
+            && let Some(bucket) = children_of_parent.get_mut(p.index())
+        {
+            bucket.push(FuncId::new(ci as u32));
         }
     }
 
@@ -701,7 +2621,7 @@ fn precompute_seed_chains(
     let mut work: Vec<FuncId> = Vec::new();
 
     for start in 0..n {
-        if !is_parent[start] || state[start] != 0 {
+        if children_of_parent[start].is_empty() || state[start] != 0 {
             continue;
         }
         let mut cur = FuncId::new(start as u32);
@@ -724,10 +2644,14 @@ fn precompute_seed_chains(
                 .get(pi)
                 .and_then(Option::as_deref)
                 .unwrap_or(&[]);
-            let scopes = NameScopes::build_seeded(module, p, seed, Some(method_refs));
-            for (child, chain) in scopes.defines {
+            let scopes = NameScopes::build_seeded(module, p, seed, true);
+            for &child in &children_of_parent[pi] {
                 let ci = child.index();
-                if ci < n && parents[ci] == Some(p) && state[ci] != 2 && !chain.is_empty() {
+                if state[ci] != 2
+                    && let Some(chain) =
+                        scopes.defined_chain_via_consts(child, &defined_consts_of_func[ci])
+                    && !chain.is_empty()
+                {
                     seed_chains[ci] = Some(chain);
                 }
             }
@@ -780,11 +2704,12 @@ pub struct NameScopes {
     /// `(CreatePrivateNames inst, slot)` → `(resolved_name, level, own)` for
     /// private method closures installed into the current lexical environment.
     priv_method_slots: BTreeMap<(InstId, u16), (String, u16, bool)>,
-    /// Child function → the env chain captured at its definition site
-    /// (first site in augmented-RPO wins — deterministic). Populated only
-    /// when `record_defines` is enabled, sharing a single [`Arc`] across
-    /// sibling functions defined at the same lexical stack state.
-    defines: BTreeMap<FuncId, Arc<[EnvFrame]>>,
+    /// Direct child function (`DefineFunc` / `DefineClass.ctor`) → `(rpo_order, captured_chain)`
+    /// (first site in augmented-RPO wins — deterministic).
+    direct_defines: BTreeMap<FuncId, (u32, Arc<[EnvFrame]>)>,
+    /// Referenced shape/member-buffer [`erek_ir::ConstId`] → `(rpo_order, captured_chain)`
+    /// at its first definition site in augmented-RPO order.
+    const_defines: HashMap<erek_ir::ConstId, (u32, Arc<[EnvFrame]>)>,
 }
 
 impl NameScopes {
@@ -838,13 +2763,51 @@ impl NameScopes {
         index: Option<&DecompileIndex>,
     ) -> Self {
         match index {
-            Some(idx) => Self::build_seeded(module, func_id, idx.seed_of(func_id), None),
+            Some(idx) => Self::build_seeded(module, func_id, idx.seed_of(func_id), false),
             None => {
                 let method_refs = ConstMethodRefCache::build(module);
                 let seed = Self::inherited_chain(module, func_id, &method_refs);
-                Self::build_seeded(module, func_id, &seed, None)
+                Self::build_seeded(module, func_id, &seed, false)
             }
         }
+    }
+
+    fn defined_chain_via_consts(
+        &self,
+        child: FuncId,
+        child_consts: &[erek_ir::ConstId],
+    ) -> Option<Arc<[EnvFrame]>> {
+        let mut best: Option<(u32, &Arc<[EnvFrame]>)> = self
+            .direct_defines
+            .get(&child)
+            .map(|(ord, arc)| (*ord, arc));
+        for &cid in child_consts {
+            if let Some((ord, arc)) = self.const_defines.get(&cid)
+                && best.is_none_or(|(b_ord, _)| *ord < b_ord)
+            {
+                best = Some((*ord, arc));
+            }
+        }
+        best.map(|(_, arc)| arc.clone())
+    }
+
+    fn defined_chain_unindexed(
+        &self,
+        child: FuncId,
+        method_refs: &ConstMethodRefCache,
+    ) -> Option<Arc<[EnvFrame]>> {
+        let mut best: Option<(u32, &Arc<[EnvFrame]>)> = self
+            .direct_defines
+            .get(&child)
+            .map(|(ord, arc)| (*ord, arc));
+        for (&cid, (ord, arc)) in &self.const_defines {
+            if best.is_none_or(|(b_ord, _)| *ord < b_ord)
+                && method_refs.get(cid).binary_search(&child).is_ok()
+            {
+                best = Some((*ord, arc));
+            }
+        }
+        best.map(|(_, arc)| arc.clone())
     }
 
     /// The env chain a function INHERITS when no [`DecompileIndex`] is
@@ -869,10 +2832,9 @@ impl NameScopes {
         }
         let mut seed: Arc<[EnvFrame]> = Arc::from([]);
         for &(child, parent) in chain.iter().rev() {
-            let mut scopes = Self::build_seeded(module, parent, &seed, Some(method_refs));
+            let scopes = Self::build_seeded(module, parent, &seed, true);
             seed = scopes
-                .defines
-                .remove(&child)
+                .defined_chain_unindexed(child, method_refs)
                 .unwrap_or_else(|| Arc::from([]));
         }
         seed
@@ -884,7 +2846,7 @@ impl NameScopes {
         module: &Module,
         func_id: FuncId,
         seed: &[EnvFrame],
-        record_defines: Option<&ConstMethodRefCache>,
+        record_defines: bool,
     ) -> Self {
         let seed_len = seed.len();
         let mut scopes = NameScopes {
@@ -892,7 +2854,8 @@ impl NameScopes {
             own_lex: HashSet::new(),
             effective_levels: HashMap::new(),
             priv_method_slots: BTreeMap::new(),
-            defines: BTreeMap::new(),
+            direct_defines: BTreeMap::new(),
+            const_defines: HashMap::new(),
         };
         let Some(func) = module.func(func_id) else {
             return scopes;
@@ -916,6 +2879,7 @@ impl NameScopes {
         let mut exit_of: BTreeMap<BlockId, Vec<Arc<EnvFrame>>> = BTreeMap::new();
         let mut val_envs: HashMap<ValueId, EnvVal> = HashMap::new();
         let mut used_value_depths: HashSet<usize> = HashSet::new();
+        let mut define_ord: u32 = 0;
         for &b in &order {
             // Meet: longest common prefix of the processed preds' exits.
             // Blocks with no processed predecessor (the entry, loop
@@ -946,6 +2910,7 @@ impl NameScopes {
                         &mut used_value_depths,
                         seed_len,
                         record_defines,
+                        &mut define_ord,
                         &inst.op,
                         inst.result,
                         iid,
@@ -1128,7 +3093,8 @@ fn step_inst(
     val_envs: &mut HashMap<ValueId, EnvVal>,
     used_value_depths: &mut HashSet<usize>,
     seed_len: usize,
-    record_defines: Option<&ConstMethodRefCache>,
+    record_defines: bool,
+    define_ord: &mut u32,
     op: &Op,
     inst_result: Option<ValueId>,
     iid: InstId,
@@ -1136,50 +3102,77 @@ fn step_inst(
 ) {
     // Record the captured chain for defined children BEFORE the op's
     // own effect (define ops do not push/pop the chain).
-    if let Some(method_refs) = record_defines
-        && matches!(
-            op,
-            Op::DefineFunc { .. }
-                | Op::DefineClass(_)
-                | Op::DefineSendableClass(_)
-                | Op::AllocObject { .. }
-                | Op::CreatePrivateNames { .. }
-        )
-    {
-        if let Op::DefineFunc {
-            body,
-            env: EnvBase::Value(v),
-            ..
-        } = op
-        {
-            scopes.defines.entry(*body).or_insert_with(|| {
-                let (cap_chain, _) = val_envs
-                    .get(v)
-                    .map(EnvVal::realized_chain)
-                    .unwrap_or_else(|| (stack.clone(), seed_len.min(stack.len())));
-                if cap_chain.is_empty() {
-                    Arc::from([])
-                } else {
-                    let plain: Vec<EnvFrame> = cap_chain.iter().map(|f| (**f).clone()).collect();
-                    Arc::from(plain)
-                }
-            });
-        } else {
-            for_each_defined_child(method_refs, op, |child| {
-                scopes.defines.entry(child).or_insert_with(|| {
-                    if stack.is_empty() {
+    if record_defines {
+        let current_stack_arc = |stack: &[Arc<EnvFrame>],
+                                 cached_arc: &mut Option<Arc<[EnvFrame]>>|
+         -> Arc<[EnvFrame]> {
+            if stack.is_empty() {
+                Arc::from([])
+            } else {
+                cached_arc
+                    .get_or_insert_with(|| {
+                        let plain: Vec<EnvFrame> = stack.iter().map(|f| (**f).clone()).collect();
+                        Arc::from(plain)
+                    })
+                    .clone()
+            }
+        };
+        match op {
+            Op::DefineFunc {
+                body,
+                env: EnvBase::Value(v),
+                ..
+            } => {
+                let ord = *define_ord;
+                *define_ord = define_ord.saturating_add(1);
+                scopes.direct_defines.entry(*body).or_insert_with(|| {
+                    let (cap_chain, _) = val_envs
+                        .get(v)
+                        .map(EnvVal::realized_chain)
+                        .unwrap_or_else(|| (stack.clone(), seed_len.min(stack.len())));
+                    let arc = if cap_chain.is_empty() {
                         Arc::from([])
                     } else {
-                        cached_arc
-                            .get_or_insert_with(|| {
-                                let plain: Vec<EnvFrame> =
-                                    stack.iter().map(|f| (**f).clone()).collect();
-                                Arc::from(plain)
-                            })
-                            .clone()
-                    }
+                        let plain: Vec<EnvFrame> =
+                            cap_chain.iter().map(|f| (**f).clone()).collect();
+                        Arc::from(plain)
+                    };
+                    (ord, arc)
                 });
-            });
+            }
+            Op::DefineFunc {
+                body,
+                env: EnvBase::Current,
+                ..
+            } => {
+                let ord = *define_ord;
+                *define_ord = define_ord.saturating_add(1);
+                scopes
+                    .direct_defines
+                    .entry(*body)
+                    .or_insert_with(|| (ord, current_stack_arc(stack, cached_arc)));
+            }
+            Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                let ord = *define_ord;
+                *define_ord = define_ord.saturating_add(1);
+                scopes
+                    .direct_defines
+                    .entry(cls.ctor)
+                    .or_insert_with(|| (ord, current_stack_arc(stack, cached_arc)));
+                scopes
+                    .const_defines
+                    .entry(cls.members)
+                    .or_insert_with(|| (ord, current_stack_arc(stack, cached_arc)));
+            }
+            Op::AllocObject { shape } | Op::CreatePrivateNames { names: shape, .. } => {
+                let ord = *define_ord;
+                *define_ord = define_ord.saturating_add(1);
+                scopes
+                    .const_defines
+                    .entry(*shape)
+                    .or_insert_with(|| (ord, current_stack_arc(stack, cached_arc)));
+            }
+            _ => {}
         }
     }
     match op {
@@ -1999,6 +3992,7 @@ fn build_per_class_module_envs(
             cls.methods.clone()
         };
         let mut inner_defined_fns: HashSet<FuncId> = HashSet::new();
+        let mut seen_defined_consts: HashSet<erek_ir::ConstId> = HashSet::new();
         for &fid in &iter_methods {
             let Some(fd) = module.func(fid) else {
                 continue;
@@ -2012,9 +4006,24 @@ fn build_per_class_module_envs(
                     let Some(inst) = module.inst(iid) else {
                         continue;
                     };
-                    for_each_defined_child(method_refs, &inst.op, |child| {
-                        inner_defined_fns.insert(child);
-                    });
+                    match &inst.op {
+                        Op::DefineFunc { body, .. } => {
+                            inner_defined_fns.insert(*body);
+                        }
+                        Op::DefineClass(c) | Op::DefineSendableClass(c) => {
+                            inner_defined_fns.insert(c.ctor);
+                            if seen_defined_consts.insert(c.members) {
+                                inner_defined_fns
+                                    .extend(method_refs.get(c.members).iter().copied());
+                            }
+                        }
+                        Op::AllocObject { shape } | Op::CreatePrivateNames { names: shape, .. } => {
+                            if seen_defined_consts.insert(*shape) {
+                                inner_defined_fns.extend(method_refs.get(*shape).iter().copied());
+                            }
+                        }
+                        _ => {}
+                    }
                     inspect_op(&inst.op, is_main_fn);
                 }
             }
@@ -2696,5 +4705,218 @@ mod tests {
         assert_eq!(empty_idx.class_funcs(ClassId::new(0)), &[]);
         assert!(empty_idx.hbc_create_gen_helpers.is_empty());
         assert!(empty_idx.hbc_spawn_async_helpers.is_empty());
+    }
+
+    #[test]
+    fn shared_512_method_object_literal_across_512_parents_uses_linear_bipartite_hub() {
+        let mut m = mk_module();
+        let count = 512usize;
+
+        let mut parents = Vec::with_capacity(count);
+        let mut local_closures = Vec::with_capacity(count);
+        let mut ctor_closures = Vec::with_capacity(count);
+        for i in 0..count {
+            let p = add_fn(&mut m, &format!("parent_{i}"));
+            m.classes[0].methods.push(p);
+            parents.push(p);
+        }
+        for i in 0..count {
+            let c = add_fn(&mut m, &format!("local_cb_{i}"));
+            let cb = entry_of(&m, c);
+            push_inst(&mut m, cb, Op::Return { value: None });
+            local_closures.push(c);
+
+            let ctor_fn = add_fn(&mut m, &format!("ctor_closure_{i}"));
+            let ctb = entry_of(&m, ctor_fn);
+            push_inst(&mut m, ctb, Op::Return { value: None });
+            ctor_closures.push(ctor_fn);
+        }
+
+        let mut methods = Vec::with_capacity(count);
+        let mut m0_get_lex = InstId::new(0);
+        for j in 0..count {
+            let mf = add_fn(&mut m, &format!("method_{j}"));
+            let mb = entry_of(&m, mf);
+            if j == 0 {
+                let gv = emit_val(
+                    &mut m,
+                    mb,
+                    Op::GetLexVar {
+                        env: EnvBase::Current,
+                        level: 0,
+                        slot: 0,
+                        kind: erek_ir::LexEnvKind::Plain,
+                    },
+                );
+                let ValueDef::Inst(giid) = m.value(gv).unwrap().def else {
+                    unreachable!()
+                };
+                m0_get_lex = giid;
+            }
+            let g_sym = m.sym.intern(&format!("g_{j}"));
+            let _ = emit_val(
+                &mut m,
+                mb,
+                Op::TryGetGlobal {
+                    name: g_sym,
+                    default: None,
+                },
+            );
+            let s_ctor_j = m.sym.intern(&format!("Ctor_{j}"));
+            let c_ctor_j = m.consts.intern(Const::String(s_ctor_j));
+            let m_scope = m.consts.push_array(vec![c_ctor_j]);
+            let _ = emit_val(
+                &mut m,
+                mb,
+                Op::NewLexEnvWithName {
+                    parent: EnvBase::Current,
+                    num_vars: 1,
+                    scope_names: m_scope,
+                },
+            );
+            let ctor_v = emit_val(
+                &mut m,
+                mb,
+                Op::GetLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    kind: erek_ir::LexEnvKind::Plain,
+                },
+            );
+            let _ = emit_val(
+                &mut m,
+                mb,
+                Op::Call {
+                    callee: ctor_v,
+                    this: None,
+                    args: Vec::new(),
+                    kind: erek_ir::op::CallKind::New,
+                },
+            );
+            push_inst(&mut m, mb, Op::Return { value: None });
+            methods.push(mf);
+        }
+
+        let mut obj_entries = Vec::with_capacity(count);
+        for (j, &mf) in methods.iter().enumerate() {
+            let ksym = m.sym.intern(&format!("m{j}"));
+            let kcid = m.consts.intern(Const::String(ksym));
+            let mcid = m.consts.intern(Const::method_ref(mf));
+            obj_entries.push(erek_ir::ObjectEntry::new(kcid, mcid));
+        }
+        let shared_obj_cid = m.consts.push_object(obj_entries);
+
+        let s_shared = m.sym.intern("sharedCaptured");
+        let c_shared = m.consts.intern(Const::String(s_shared));
+
+        for (i, &p) in parents.iter().enumerate() {
+            let pb = entry_of(&m, p);
+            let s_ctor_i = m.sym.intern(&format!("Ctor_{i}"));
+            let c_ctor_i = m.consts.intern(Const::String(s_ctor_i));
+            let scope_pair = m.consts.push_array(vec![c_shared, c_ctor_i]);
+            let _ = emit_val(
+                &mut m,
+                pb,
+                Op::NewLexEnvWithName {
+                    parent: EnvBase::Current,
+                    num_vars: 2,
+                    scope_names: scope_pair,
+                },
+            );
+            let def_ctor = emit_val(
+                &mut m,
+                pb,
+                Op::DefineFunc {
+                    body: ctor_closures[i],
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+            );
+            push_inst(
+                &mut m,
+                pb,
+                Op::PutLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 1,
+                    value: def_ctor,
+                    kind: erek_ir::LexEnvKind::Plain,
+                },
+            );
+            let _ = emit_val(
+                &mut m,
+                pb,
+                Op::DefineFunc {
+                    body: local_closures[i],
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+            );
+            let obj = emit_val(
+                &mut m,
+                pb,
+                Op::AllocObject {
+                    shape: shared_obj_cid,
+                },
+            );
+            push_inst(&mut m, pb, Op::Return { value: Some(obj) });
+        }
+
+        let idx = DecompileIndex::build_unified(&m);
+        for &mf in &methods {
+            assert_eq!(idx.parent_of(mf), Some(parents[0]));
+            assert_eq!(idx.desugar_summary.shape_or_class_refs(mf), count as u32);
+            assert!(idx.desugar_summary.is_multi_parent_inline(mf));
+            assert!(idx.desugar_summary.is_in_multi_ref_inline_subtree(mf));
+            assert_eq!(idx.desugar_summary.inline_consts_of(mf), &[shared_obj_cid]);
+        }
+        assert_eq!(
+            idx.desugar_summary.inline_parents_of_const(shared_obj_cid),
+            parents.as_slice()
+        );
+        // Hash-consed Patricia trie sharing keeps both summary and full index O(N).
+        assert!(
+            idx.desugar_summary.desugar_summary_approx_heap_bytes() < 512 * 1024,
+            "unexpectedly large summary heap: {} bytes",
+            idx.desugar_summary.desugar_summary_approx_heap_bytes()
+        );
+        assert!(
+            idx.index_approx_heap_bytes() < 4 * 1024 * 1024,
+            "unexpectedly large DecompileIndex heap: {} bytes",
+            idx.index_approx_heap_bytes()
+        );
+
+        let scopes_indexed = NameScopes::build_with_index(&m, methods[0], Some(&idx));
+        let scopes_unindexed = NameScopes::build(&m, methods[0]);
+        assert_eq!(scopes_indexed.name_of(m0_get_lex), Some("sharedCaptured"));
+        assert_eq!(scopes_unindexed.name_of(m0_get_lex), Some("sharedCaptured"));
+
+        assert!(idx.has_descendant_bare_global(parents[0], "g_511"));
+        for &pi in &[0usize, count / 2, count - 1] {
+            for j in 0..count {
+                assert!(idx.has_descendant_bare_global(parents[pi], &format!("g_{j}")));
+                assert!(
+                    idx.desugar_summary
+                        .is_constructed_lex_name(parents[pi], &format!("Ctor_{j}"))
+                );
+            }
+        }
+        assert!(!idx.has_descendant_bare_global(methods[0], "g_0"));
+        assert!(!idx.has_descendant_bare_global(methods[count - 1], "g_511"));
+        for i in 0..count {
+            assert!(
+                idx.desugar_summary
+                    .constructed_funcs
+                    .contains(&ctor_closures[i])
+            );
+            assert!(
+                !idx.desugar_summary
+                    .constructed_funcs
+                    .contains(&local_closures[i])
+            );
+        }
     }
 }

@@ -2432,3 +2432,282 @@ fn session_legacy_prepare_only_model_reentrant_cacheability_and_warm_to_cold_fal
         .expect("close race_snap");
     assert_eq!(race_sess.status().memory.reserved_bytes, 0);
 }
+
+fn build_abc_arkui_styles_record() -> Vec<u8> {
+    // Record `L&com.example.app/entry/ets/a/b&;` with:
+    //   `g1()`:
+    //     __Common__.create();
+    //     __Common__.width(120);
+    //     __Common__.pop();
+    //   `func_main_0()`:
+    //     g1();
+    let mut b = AbcBuilder::new();
+    b.set_api(12, "");
+    let rec = b.add_class("L&com.example.app/entry/ets/a/b&;");
+    b.class_set_source_lang(rec, SourceLang::EcmaScript);
+    let proto = b.create_proto(Type::Void, &[]);
+    let ph = EntityId(u16::MAX as u32);
+
+    let EncodedCode {
+        code: style_code,
+        inst_offsets: style_off,
+    } = erek::abc_isa::encode(&[
+        Bytecode::Tryldglobalbyname(Imm(0), ph),
+        Bytecode::Sta(AbcReg(0)),
+        Bytecode::Ldobjbyname(Imm(1), ph),
+        Bytecode::Callthis0(Imm(2), AbcReg(0)),
+        Bytecode::Lda(AbcReg(0)),
+        Bytecode::Ldobjbyname(Imm(3), ph),
+        Bytecode::Sta(AbcReg(1)),
+        Bytecode::Ldai(Imm(120)),
+        Bytecode::Sta(AbcReg(2)),
+        Bytecode::Lda(AbcReg(1)),
+        Bytecode::Callthis1(Imm(4), AbcReg(0), AbcReg(2)),
+        Bytecode::Lda(AbcReg(0)),
+        Bytecode::Ldobjbyname(Imm(5), ph),
+        Bytecode::Callthis0(Imm(6), AbcReg(0)),
+        Bytecode::Returnundefined,
+    ])
+    .expect("encode style_code");
+    let style_mh = b.class_add_method(rec, "g1", proto, AccessFlags::STATIC, &style_code, 6, 3);
+    let s_common = b.add_string("__Common__");
+    let s_create = b.add_string("create");
+    let s_width = b.add_string("width");
+    let s_pop = b.add_string("pop");
+    b.relocate_code_id(
+        style_mh,
+        style_off[0],
+        0,
+        erek::abc::builder::CodeEntity::String(s_common),
+    )
+    .unwrap();
+    b.relocate_code_id(
+        style_mh,
+        style_off[2],
+        0,
+        erek::abc::builder::CodeEntity::String(s_create),
+    )
+    .unwrap();
+    b.relocate_code_id(
+        style_mh,
+        style_off[5],
+        0,
+        erek::abc::builder::CodeEntity::String(s_width),
+    )
+    .unwrap();
+    b.relocate_code_id(
+        style_mh,
+        style_off[12],
+        0,
+        erek::abc::builder::CodeEntity::String(s_pop),
+    )
+    .unwrap();
+
+    let main_code = erek::abc_isa::encode(&[Bytecode::Returnundefined])
+        .expect("encode main_code")
+        .code;
+    b.class_add_method(
+        rec,
+        "func_main_0",
+        proto,
+        AccessFlags::STATIC,
+        &main_code,
+        2,
+        3,
+    );
+    b.deduplicate();
+    b.finalize().expect("finalize arkui styles abc")
+}
+
+#[test]
+fn session_prewarms_arkui_extension_scan_across_base_overlay_and_derived_snapshots() {
+    let abc = build_abc_arkui_styles_record();
+    let hbc = build_hbc_sink_prop_a();
+
+    let nc = Arc::new(
+        NameCache::from_json_str(
+            r##"{
+                "entryPackageInfo": "entry|1.0.0",
+                "PropertyCache": {},
+                "entry/src/main/ets/pages/CardPage.ets": {
+                    "obfName": "entry/src/main/ets/a/b.ets",
+                    "IdentifierCache": {
+                        "#cardBox:4:1": "g1"
+                    },
+                    "MemberMethodCache": {}
+                }
+            }"##,
+        )
+        .expect("parse ArkUI NameCache"),
+    );
+
+    let session =
+        Session::with_config(SessionConfig::new().with_pool(PoolConfig::new().with_jobs(Some(2))));
+    let base = session
+        .open_bytes(&abc, "arkui_styles.abc", OpenOptions::new())
+        .expect("open arkui_styles.abc");
+    let mod0 = ModuleIndex::new(0);
+
+    // Prewarming `ArkUiModuleScan` via `with_extension_scan` must preserve `.js`
+    // planned split extensions on `module_trees` while serving cache-backed
+    // `arkui: true` renders for `decompile_function` and `decompile_document`.
+    let trees_base = session
+        .module_trees(base.snapshot, Some(mod0))
+        .expect("trees_base");
+    assert_eq!(trees_base[0].split_files.len(), 1);
+    assert!(
+        trees_base[0].split_files[0].rel_path.ends_with("a/b.js"),
+        "expected default .js split path, got {}",
+        trees_base[0].split_files[0].rel_path
+    );
+    let split_doc = trees_base[0].split_files[0].document;
+    let single_doc = trees_base[0].single_document;
+    let style_fn = trees_base[0]
+        .classes
+        .iter()
+        .flat_map(|c| c.functions.iter())
+        .find(|f| f.raw_name == "g1")
+        .expect("find g1 FunctionSummary")
+        .func;
+
+    let arkui_opts = SessionDecompileOptions {
+        arkui: true,
+        ..SessionDecompileOptions::default()
+    };
+    let fn_base = session
+        .decompile_function(style_fn, &arkui_opts)
+        .expect("decompile_function arkui base");
+    assert!(
+        fn_base.text.contains("@Styles") && fn_base.text.contains("function g1("),
+        "expected @Styles function g1(), got:\n{}",
+        fn_base.text
+    );
+    let single_base = session
+        .decompile_document(single_doc, &arkui_opts)
+        .expect("decompile_document single arkui base");
+    assert!(
+        single_base.text.contains("@Styles") && single_base.text.contains("function g1("),
+        "expected single-module @Styles function g1(), got:\n{}",
+        single_base.text
+    );
+    let split_base = session
+        .decompile_document(split_doc, &arkui_opts)
+        .expect("decompile_document split arkui base");
+    assert!(
+        split_base
+            .rel_path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("a/b.ets")),
+        "expected arkui split entry path to end with a/b.ets, got {:?}",
+        split_base.rel_path
+    );
+    assert!(
+        split_base.text.contains("@Styles") && split_base.text.contains("function g1("),
+        "expected split @Styles function g1(), got:\n{}",
+        split_base.text
+    );
+
+    // Attach display overlay: `module_trees` keeps `.js` extension (`pages/CardPage.js`),
+    // while `arkui: true` renders use the overlay-prewarmed `ArkUiModuleScan` (`cardBox`)
+    // and `use_display_overlay: false` continues using the base scan (`g1`).
+    let ov = session
+        .set_display_name_cache(base.snapshot, Some(Arc::clone(&nc)))
+        .expect("attach display overlay");
+    assert_eq!(ov.display_overlay_epoch, 1);
+    let trees_ov = session
+        .module_trees(base.snapshot, Some(mod0))
+        .expect("trees_ov");
+    assert!(
+        trees_ov[0].split_files[0]
+            .rel_path
+            .ends_with("pages/CardPage.js"),
+        "expected restored .js split path, got {}",
+        trees_ov[0].split_files[0].rel_path
+    );
+
+    let fn_ov = session
+        .decompile_function(style_fn, &arkui_opts)
+        .expect("decompile_function arkui overlay");
+    assert_eq!(fn_ov.overlay_epoch, 1);
+    assert!(
+        fn_ov.text.contains("@Styles") && fn_ov.text.contains("function cardBox("),
+        "expected overlay @Styles function cardBox(), got:\n{}",
+        fn_ov.text
+    );
+
+    let split_ov = session
+        .decompile_document(split_doc, &arkui_opts)
+        .expect("decompile_document split arkui overlay");
+    assert_eq!(split_ov.overlay_epoch, 1);
+    assert!(
+        split_ov
+            .rel_path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("pages/CardPage.ets")),
+        "expected restored .ets split entry path, got {:?}",
+        split_ov.rel_path
+    );
+    assert!(
+        split_ov.text.contains("@Styles") && split_ov.text.contains("function cardBox("),
+        "expected split overlay @Styles function cardBox(), got:\n{}",
+        split_ov.text
+    );
+
+    let fn_raw = session
+        .decompile_function(
+            style_fn,
+            &SessionDecompileOptions {
+                arkui: true,
+                use_display_overlay: false,
+                ..SessionDecompileOptions::default()
+            },
+        )
+        .expect("decompile_function arkui raw");
+    assert_eq!(fn_raw.overlay_epoch, 0);
+    assert!(
+        fn_raw.text.contains("@Styles") && fn_raw.text.contains("function g1("),
+        "expected raw @Styles function g1(), got:\n{}",
+        fn_raw.text
+    );
+
+    // Derived semantically restored snapshot also prewarms `ArkUiModuleScan`.
+    let derived = session
+        .derive_restored_snapshot(base.snapshot, &nc)
+        .expect("derive_restored_snapshot");
+    let derived_fn = FuncRef {
+        snapshot: derived.snapshot,
+        module: mod0,
+        index: style_fn.index,
+    };
+    let fn_derived = session
+        .decompile_function(derived_fn, &arkui_opts)
+        .expect("decompile_function arkui derived");
+    assert!(
+        fn_derived.text.contains("@Styles") && fn_derived.text.contains("function cardBox("),
+        "expected derived @Styles function cardBox(), got:\n{}",
+        fn_derived.text
+    );
+
+    // `.hbc` continues rejecting `arkui: true` with `InvalidArgument`.
+    let hbc_snap = session
+        .open_bytes(&hbc, "guest.hbc", OpenOptions::new())
+        .expect("open guest.hbc");
+    let hbc_doc = DocumentRef {
+        snapshot: hbc_snap.snapshot,
+        module: mod0,
+        kind: DocumentKind::SingleModule,
+    };
+    let hbc_err = session
+        .decompile_document(hbc_doc, &arkui_opts)
+        .unwrap_err();
+    assert_eq!(hbc_err.code(), ErrorCode::InvalidArgument);
+
+    session
+        .close_snapshot(hbc_snap.snapshot)
+        .expect("close hbc_snap");
+    session
+        .close_snapshot(derived.snapshot)
+        .expect("close derived");
+    session.close_snapshot(base.snapshot).expect("close base");
+    assert_eq!(session.status().memory.reserved_bytes, 0);
+}

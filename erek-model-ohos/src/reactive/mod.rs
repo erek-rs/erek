@@ -18,21 +18,48 @@ use erek_analysis::callgraph::reactive::{
     ChannelCanaryPolicy, ChannelDomain, ChannelRegistry, DataSourceMethodKind, ReactiveModelIndex,
     ViewLifecycleEntry,
 };
-use erek_analysis::dataflow::const_strings::{is_nullish_val, peel_movs_and_hole_checks};
-use erek_analysis::dataflow::{StaticLexEnvIndex, const_string_sym, peel_movs};
+use erek_analysis::dataflow::{StaticLexEnvIndex, const_string_sym};
 use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
+use erek_ir::collections::{DetHashMap, Worklist};
 use erek_ir::{CallKind, ClassId, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef, ValueId};
 
+use self::accessors::{
+    CallReturnClassHub, CallableCarrierIndex, CollectedAccessors, EscapedClsInputs,
+    NamespaceCarrierIndex, NonViewOwnerInputs, build_proto_maps as build_reactive_proto_maps,
+    collect_prototypes_and_accessors,
+    compute_escaped_cls_sites as compute_reactive_escaped_cls_sites,
+    compute_non_self_return_class_sites as compute_reactive_non_self_return_class_sites,
+    compute_non_view_owned_funcs as compute_reactive_non_view_owned_funcs,
+};
 #[cfg(feature = "taint")]
-pub(crate) use self::accessors::resolve_class_member_key;
-use self::accessors::{CollectedAccessors, collect_prototypes_and_accessors};
+pub(crate) use self::accessors::{
+    CallReturnClassHub as TaintCallReturnClassHub,
+    CallableCarrierIndex as TaintCallableCarrierIndex, EscapedClsInputs as TaintEscapedClsInputs,
+    NamespaceCarrierIndex as TaintNamespaceCarrierIndex,
+    NonViewOwnerInputs as TaintNonViewOwnerInputs, ProtoMaps, ProtoMayFact, build_proto_maps,
+    coalesce_intervals, compute_escaped_cls_sites, compute_non_self_return_class_sites,
+    compute_non_view_owned_funcs, inst_may_interrupt_class_init_dominance,
+    is_confirmed_non_class_ctor, resolve_class_member_key,
+};
+pub(crate) use self::accessors::{EscapedClasses, PeeledVals};
 use self::observed::{FinalizedBridgesAndViews, finalize_bridges_and_escaped_views};
 use self::sdk::{build_sdk_ident_carriers, resolve_ohos_lifecycle_base_with_carriers};
 use self::view_methods::{
-    is_arkui_view_setter_free_backing_name, is_global_obj_val, is_view_bookkeeping_method_name,
-    resolve_clean_sdk_ident,
+    build_class_sub_sites, is_arkui_view_setter_free_backing_name, is_global_obj_val,
+    is_view_bookkeeping_method_name, resolve_clean_sdk_ident,
 };
 use self::wrappers::{ScannedWrappersAndUi, scan_wrappers_and_ui_calls};
+
+/// Map [`LexEnvKind`] to a dense 2-bit tag (`Plain = 0`, `Sendable = 1`, `Patch = 2`).
+#[must_use]
+#[inline]
+pub(crate) const fn lex_kind_tag(kind: LexEnvKind) -> u8 {
+    match kind {
+        LexEnvKind::Plain => 0,
+        LexEnvKind::Sendable => 1,
+        LexEnvKind::Patch => 2,
+    }
+}
 
 /// OpenHarmony storage channel names and Rung-2 PTA canary thresholds (`#148`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -300,6 +327,7 @@ fn build_ohos_reactive_index_inner(
     v2_dom: ChannelDomain,
     bridge_host: bool,
 ) -> ReactiveModelIndex {
+    let peeled = PeeledVals::build(module);
     let mut global_written_syms: HashSet<Sym> = HashSet::new();
     let mut has_dyn_global_store = false;
     for fd in &module.functions {
@@ -318,7 +346,7 @@ fn build_ohos_reactive_index_inner(
                     Op::StoreProp { object, name, .. }
                     | Op::StoreOwnPropName { object, name, .. }
                     | Op::DefineMethod { object, name, .. } => {
-                        if is_global_obj_val(module, *object) {
+                        if is_global_obj_val(module, peeled.mov(*object)) {
                             global_written_syms.insert(*name);
                         }
                     }
@@ -328,8 +356,8 @@ fn build_ohos_reactive_index_inner(
                         obj: object, key, ..
                     }
                     | Op::DeleteProp { object, key } => {
-                        if is_global_obj_val(module, *object) {
-                            if let Some(ksym) = const_string_sym(module, *key) {
+                        if is_global_obj_val(module, peeled.mov(*object)) {
+                            if let Some(ksym) = const_string_sym(module, peeled.mov(*key)) {
                                 global_written_syms.insert(ksym);
                             } else {
                                 has_dyn_global_store = true;
@@ -338,7 +366,7 @@ fn build_ohos_reactive_index_inner(
                     }
                     Op::CopyDataProps { dst: object, .. }
                     | Op::SetObjectWithProto { obj: object, .. }
-                        if is_global_obj_val(module, *object) =>
+                        if is_global_obj_val(module, peeled.mov(*object)) =>
                     {
                         has_dyn_global_store = true;
                     }
@@ -397,9 +425,18 @@ fn build_ohos_reactive_index_inner(
     let mut class_sites_ordered: Vec<(InstId, FuncId, FuncId, Option<ValueId>)> = Vec::new();
     let mut ctor_to_class_site: HashMap<FuncId, InstId> = HashMap::new();
     let mut val_cls: HashMap<ValueId, Vec<InstId>> = HashMap::new();
+    let mut class_seeds: HashSet<ValueId> = HashSet::new();
+    let mut saturated_val_cls: HashSet<ValueId> = HashSet::new();
+    let mut may_unknown_cls: HashSet<ValueId> = HashSet::new();
     let mut lex_cls: HashMap<(u32, u16), Vec<InstId>> = HashMap::new();
+    let mut saturated_lex_cls: HashSet<(u32, u16)> = HashSet::new();
+    let mut lex_may_unknown_cls: HashSet<(u32, u16)> = HashSet::new();
     let mut mod_cls: HashMap<ModuleSlotRef, Vec<InstId>> = HashMap::new();
-    let mut observed_decorator_calls: HashSet<InstId> = HashSet::new();
+    let mut saturated_mod_cls: HashSet<ModuleSlotRef> = HashSet::new();
+    let mut mod_may_unknown_cls: HashSet<ModuleSlotRef> = HashSet::new();
+    let ns_carriers = NamespaceCarrierIndex::build(&peeled, module, links, lex_env, None, false);
+
+    let mut observed_decorator_calls: HashSet<InstId> = v2_scan.class_decorator_1arg_calls.clone();
     let mut carrier_insts: Vec<(ClassId, InstId)> = Vec::new();
 
     for (fi, fd) in module.functions.iter().enumerate() {
@@ -407,6 +444,7 @@ fn build_ohos_reactive_index_inner(
             continue;
         }
         let fid = FuncId::new(fi as u32);
+        let f_cid = links.func_class(fid).unwrap_or(fd.class_id);
         for &b in &fd.blocks {
             let Some(bb) = module.block(b) else { continue };
             for &iid in &bb.insts {
@@ -418,6 +456,7 @@ fn build_ohos_reactive_index_inner(
                         class_sites_ordered.push((iid, fid, cls.ctor, cls.heritage));
                         ctor_to_class_site.insert(cls.ctor, iid);
                         if let Some(r) = inst.result {
+                            class_seeds.insert(r);
                             val_cls.entry(r).or_default().push(iid);
                         }
                     }
@@ -427,40 +466,56 @@ fn build_ohos_reactive_index_inner(
                     | Op::Phi { .. }
                     | Op::LoadModuleVar { .. } => {
                         if inst.result.is_some() {
-                            carrier_insts.push((fd.class_id, iid));
+                            carrier_insts.push((f_cid, iid));
+                        }
+                    }
+                    Op::LoadProp { .. } | Op::LoadPropDyn { .. } => {
+                        if inst.result.is_some()
+                            && ns_carriers
+                                .resolve_export_lookup(&peeled, module, links, &inst.op)
+                                .is_some()
+                        {
+                            carrier_insts.push((f_cid, iid));
                         }
                     }
                     Op::PutLexVar { kind, .. } if *kind != LexEnvKind::Patch => {
-                        carrier_insts.push((fd.class_id, iid));
+                        carrier_insts.push((f_cid, iid));
                     }
                     Op::GetLexVar { kind, .. } if *kind != LexEnvKind::Patch => {
                         if inst.result.is_some() {
-                            carrier_insts.push((fd.class_id, iid));
+                            carrier_insts.push((f_cid, iid));
                         }
                     }
                     Op::StoreModuleVar { .. } => {
-                        carrier_insts.push((fd.class_id, iid));
+                        carrier_insts.push((f_cid, iid));
                     }
                     Op::Call {
                         callee,
                         this,
                         args,
                         kind: CallKind::Direct | CallKind::Dynamic,
-                    } if args.len() == 1
-                        && this.is_none_or(|t| is_nullish_val(module, t))
-                        && resolve_clean_sdk_ident(
-                            module,
-                            links,
-                            &global_written_syms,
-                            &explicit_global_written_syms,
-                            fid,
-                            *callee,
-                        )
-                        .is_some_and(|s| matches!(s.as_str(), "Observed" | "ObservedV2")) =>
-                    {
-                        observed_decorator_calls.insert(iid);
-                        if inst.result.is_some() {
-                            carrier_insts.push((fd.class_id, iid));
+                    } => {
+                        let is_obs_1arg = observed_decorator_calls.contains(&iid)
+                            || (args.len() == 1
+                                && this.is_none_or(|t| peeled.is_nullish(module, t))
+                                && resolve_clean_sdk_ident(
+                                    module,
+                                    links,
+                                    &global_written_syms,
+                                    &explicit_global_written_syms,
+                                    fid,
+                                    peeled.get(*callee),
+                                )
+                                .is_some_and(|s| matches!(s.as_str(), "Observed" | "ObservedV2")));
+                        if is_obs_1arg {
+                            observed_decorator_calls.insert(iid);
+                            if inst.result.is_some() {
+                                carrier_insts.push((f_cid, iid));
+                            }
+                        } else if v2_scan.tslib_class_decorate_2arg_calls.contains_key(&iid)
+                            && inst.result.is_some()
+                        {
+                            carrier_insts.push((f_cid, iid));
                         }
                     }
                     _ => {}
@@ -469,137 +524,999 @@ fn build_ohos_reactive_index_inner(
         }
     }
 
-    let push_site = |dst: &mut Vec<InstId>, s: InstId| {
-        if !dst.contains(&s) && dst.len() < 32 {
-            dst.push(s);
+    const MAX_REACTIVE_CARRIER_SITES: usize = 32;
+
+    fn merge_reactive_class_sites<K: Copy + Eq + std::hash::Hash>(
+        map: &mut HashMap<K, Vec<InstId>>,
+        saturated: &mut HashSet<K>,
+        key: K,
+        src_sites: &[InstId],
+        src_sat: bool,
+    ) -> bool {
+        if src_sites.is_empty() && !src_sat {
+            return false;
         }
-    };
-    if !val_cls.is_empty() {
-        for _pass in 0..3 {
-            for &(class_id, iid) in &carrier_insts {
-                let Some(inst) = module.inst(iid) else {
-                    continue;
-                };
-                match &inst.op {
-                    Op::Mov { src }
-                    | Op::ThrowUndefinedIfHole { value: src, .. }
-                    | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+        let dst = map.entry(key).or_default();
+        let mut is_sat = saturated.contains(&key);
+        let mut changed = false;
+        for &s in src_sites {
+            if dst.contains(&s) {
+                continue;
+            }
+            if dst.len() < MAX_REACTIVE_CARRIER_SITES {
+                dst.push(s);
+                changed = true;
+            } else if !is_sat {
+                is_sat = true;
+                saturated.insert(key);
+                changed = true;
+            }
+        }
+        if src_sat && !is_sat {
+            saturated.insert(key);
+            changed = true;
+        }
+        changed
+    }
+
+    let callable_carriers_opt = (!val_cls.is_empty() || !v2_scan.val_cls.is_empty()).then(|| {
+        CallableCarrierIndex::build(&peeled, module, links, lex_env, &ns_carriers, None, false)
+    });
+
+    if let Some(ref callable_carriers) = callable_carriers_opt {
+        let mut sorted_v2_vals: Vec<ValueId> = v2_scan.val_cls.keys().copied().collect();
+        sorted_v2_vals.sort_unstable_by_key(|v| v.raw());
+        let mut clean_v2_non_carrier_vals: HashSet<ValueId> = HashSet::new();
+        for v in sorted_v2_vals {
+            if let Some(sites) = v2_scan.val_cls.get(&v) {
+                let v2_sat = v2_scan.saturated_val_cls.contains(&v);
+                let _ = merge_reactive_class_sites(
+                    &mut val_cls,
+                    &mut saturated_val_cls,
+                    v,
+                    sites,
+                    v2_sat,
+                );
+                if !v2_scan.may_unknown_cls.contains(&v) {
+                    clean_v2_non_carrier_vals.insert(v);
+                }
+            }
+        }
+        for &v in &v2_scan.saturated_val_cls {
+            saturated_val_cls.insert(v);
+        }
+        for &v in &v2_scan.may_unknown_cls {
+            may_unknown_cls.insert(v);
+        }
+
+        let mut unknown_put_lex_cls: HashMap<(ClassId, u8, u16), Vec<InstId>> = HashMap::new();
+        let mut saturated_unknown_put_lex_cls: HashSet<(ClassId, u8, u16)> = HashSet::new();
+        let mut unknown_put_may_unknown_cls: HashSet<(ClassId, u8, u16)> = HashSet::new();
+        let mut rec_slot_lex_cls: HashMap<(ClassId, u8, u16), Vec<InstId>> = HashMap::new();
+        let mut saturated_rec_slot_lex_cls: HashSet<(ClassId, u8, u16)> = HashSet::new();
+        let mut rec_slot_may_unknown_cls: HashSet<(ClassId, u8, u16)> = HashSet::new();
+
+        let mut stored_lex_slots: HashSet<(u32, u16)> = HashSet::new();
+        let mut stored_rec_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
+        let mut unknown_put_rec_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
+        let mut stored_mod_slots: HashSet<ModuleSlotRef> = HashSet::new();
+        let mut derived_cls_vals: HashSet<ValueId> = HashSet::new();
+
+        for &(class_id, iid) in &carrier_insts {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            match &inst.op {
+                Op::PutLexVar {
+                    slot, value, kind, ..
+                } if *kind != LexEnvKind::Patch => {
+                    if !peeled.is_nullish(module, *value) {
+                        let slot_key = (class_id, lex_kind_tag(*kind), *slot);
+                        stored_rec_slots.insert(slot_key);
+                        let eids = lex_env.env_ids_at(iid);
+                        if eids.is_empty() {
+                            unknown_put_rec_slots.insert(slot_key);
+                        } else {
+                            for &eid in eids {
+                                stored_lex_slots.insert((eid, *slot));
+                            }
+                        }
+                    }
+                }
+                Op::StoreModuleVar { index, value } if !peeled.is_nullish(module, *value) => {
+                    stored_mod_slots.insert(ModuleSlotRef {
+                        class_id,
+                        slot: *index,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let mut val_readers: DetHashMap<ValueId, Vec<u32>> = DetHashMap::default();
+        let mut lex_readers: DetHashMap<(u32, u16), Vec<u32>> = DetHashMap::default();
+        let mut empty_eids_get_readers: DetHashMap<(ClassId, u8, u16), Vec<u32>> =
+            DetHashMap::default();
+        let mut known_eids_get_readers: DetHashMap<(ClassId, u8, u16), Vec<u32>> =
+            DetHashMap::default();
+        let mut mod_readers: DetHashMap<ModuleSlotRef, Vec<u32>> = DetHashMap::default();
+
+        let push_reader = |list: &mut Vec<u32>, ci: u32| {
+            if list.last() != Some(&ci) {
+                list.push(ci);
+            }
+        };
+        let add_val_reader =
+            |val_readers: &mut DetHashMap<ValueId, Vec<u32>>, v: ValueId, ci: u32| {
+                push_reader(val_readers.entry(v).or_default(), ci);
+                let pv = peeled.get(v);
+                if pv != v {
+                    push_reader(val_readers.entry(pv).or_default(), ci);
+                }
+            };
+
+        for (idx_u, &(class_id, iid)) in carrier_insts.iter().enumerate() {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            let Ok(ci) = u32::try_from(idx_u) else {
+                continue;
+            };
+            match &inst.op {
+                Op::Mov { src }
+                | Op::ThrowUndefinedIfHole { value: src, .. }
+                | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                    add_val_reader(&mut val_readers, *src, ci);
+                    if let Some(r) = inst.result
+                        && !class_seeds.contains(&r)
+                    {
+                        clean_v2_non_carrier_vals.remove(&r);
+                        derived_cls_vals.insert(r);
+                    }
+                }
+                Op::Phi { entries } => {
+                    if let Some(r) = inst.result {
+                        for entry in entries {
+                            if entry.value != r {
+                                add_val_reader(&mut val_readers, entry.value, ci);
+                            }
+                        }
+                        if !class_seeds.contains(&r) {
+                            clean_v2_non_carrier_vals.remove(&r);
+                            if entries.is_empty() {
+                                may_unknown_cls.insert(r);
+                            } else {
+                                derived_cls_vals.insert(r);
+                            }
+                        }
+                    }
+                }
+                Op::PutLexVar { value, kind, .. } if *kind != LexEnvKind::Patch => {
+                    add_val_reader(&mut val_readers, *value, ci);
+                }
+                Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
+                    let eids = lex_env.env_ids_at(iid);
+                    let slot_key = (class_id, lex_kind_tag(*kind), *slot);
+                    if eids.is_empty() {
+                        push_reader(empty_eids_get_readers.entry(slot_key).or_default(), ci);
                         if let Some(r) = inst.result
-                            && let Some(cs) = val_cls.get(src).cloned()
+                            && !class_seeds.contains(&r)
                         {
-                            let dst = val_cls.entry(r).or_default();
-                            for c in cs {
-                                push_site(dst, c);
+                            clean_v2_non_carrier_vals.remove(&r);
+                            derived_cls_vals.insert(r);
+                            if !stored_rec_slots.contains(&slot_key) {
+                                may_unknown_cls.insert(r);
+                            }
+                        }
+                    } else {
+                        for &eid in eids {
+                            push_reader(lex_readers.entry((eid, *slot)).or_default(), ci);
+                        }
+                        push_reader(known_eids_get_readers.entry(slot_key).or_default(), ci);
+                        if let Some(r) = inst.result
+                            && !class_seeds.contains(&r)
+                        {
+                            clean_v2_non_carrier_vals.remove(&r);
+                            derived_cls_vals.insert(r);
+                            if eids
+                                .iter()
+                                .any(|&eid| !stored_lex_slots.contains(&(eid, *slot)))
+                                && !unknown_put_rec_slots.contains(&slot_key)
+                            {
+                                may_unknown_cls.insert(r);
                             }
                         }
                     }
-                    Op::Phi { entries } => {
-                        if let Some(r) = inst.result {
-                            let mut acc = Vec::new();
-                            for entry in entries {
-                                if let Some(cs) = val_cls.get(&entry.value) {
-                                    for &c in cs {
-                                        push_site(&mut acc, c);
+                }
+                Op::StoreModuleVar { value, .. } => {
+                    add_val_reader(&mut val_readers, *value, ci);
+                }
+                Op::LoadModuleVar { index, kind } => {
+                    if kind.is_local() {
+                        let sr = ModuleSlotRef {
+                            class_id,
+                            slot: *index,
+                        };
+                        push_reader(mod_readers.entry(sr).or_default(), ci);
+                        if let Some(r) = inst.result
+                            && !class_seeds.contains(&r)
+                        {
+                            clean_v2_non_carrier_vals.remove(&r);
+                            derived_cls_vals.insert(r);
+                            if !stored_mod_slots.contains(&sr) {
+                                may_unknown_cls.insert(r);
+                            }
+                        }
+                    } else if let Some(t) = links.external_load(class_id, *index) {
+                        for &sr in &t.slots {
+                            push_reader(mod_readers.entry(sr).or_default(), ci);
+                        }
+                        if let Some(r) = inst.result
+                            && !class_seeds.contains(&r)
+                        {
+                            clean_v2_non_carrier_vals.remove(&r);
+                            if t.unresolved_external
+                                || !t.external_imports.is_empty()
+                                || !t.namespace_classes.is_empty()
+                                || t.slots.is_empty()
+                                || t.slots.iter().any(|sr| !stored_mod_slots.contains(sr))
+                            {
+                                may_unknown_cls.insert(r);
+                            }
+                            derived_cls_vals.insert(r);
+                        }
+                    } else if let Some(r) = inst.result
+                        && !class_seeds.contains(&r)
+                    {
+                        clean_v2_non_carrier_vals.remove(&r);
+                        may_unknown_cls.insert(r);
+                    }
+                }
+                Op::LoadProp { .. } | Op::LoadPropDyn { .. } => {
+                    if let Some(r) = inst.result {
+                        if let Some(lu) =
+                            ns_carriers.resolve_export_lookup(&peeled, module, links, &inst.op)
+                        {
+                            for &sr in lu.slots.as_slice() {
+                                push_reader(mod_readers.entry(sr).or_default(), ci);
+                            }
+                            if !class_seeds.contains(&r) {
+                                clean_v2_non_carrier_vals.remove(&r);
+                                derived_cls_vals.insert(r);
+                                if lu.ext_unresolved
+                                    || lu.slots.iter().any(|sr| !stored_mod_slots.contains(sr))
+                                {
+                                    may_unknown_cls.insert(r);
+                                }
+                            }
+                        } else if !class_seeds.contains(&r) {
+                            clean_v2_non_carrier_vals.remove(&r);
+                            may_unknown_cls.insert(r);
+                        }
+                    }
+                }
+                Op::Call { args, .. } if observed_decorator_calls.contains(&iid) => {
+                    if let [arg0] = args.as_slice() {
+                        add_val_reader(&mut val_readers, *arg0, ci);
+                    }
+                    if let Some(r) = inst.result
+                        && !class_seeds.contains(&r)
+                    {
+                        clean_v2_non_carrier_vals.remove(&r);
+                        derived_cls_vals.insert(r);
+                    }
+                }
+                Op::Call { .. } => {
+                    if let Some(&cls_arg) = v2_scan.tslib_class_decorate_2arg_calls.get(&iid) {
+                        add_val_reader(&mut val_readers, cls_arg, ci);
+                        if let Some(r) = inst.result
+                            && !class_seeds.contains(&r)
+                        {
+                            clean_v2_non_carrier_vals.remove(&r);
+                            derived_cls_vals.insert(r);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut ret_hub = CallReturnClassHub::build(
+            &peeled,
+            module,
+            callable_carriers,
+            &|iid| {
+                observed_decorator_calls.contains(&iid)
+                    || v2_scan.tslib_class_decorate_2arg_calls.contains_key(&iid)
+            },
+            None,
+            false,
+        );
+        ret_hub.register_derived_calls(
+            &class_seeds,
+            &mut derived_cls_vals,
+            Some(&mut clean_v2_non_carrier_vals),
+            &mut may_unknown_cls,
+        );
+        let mut call_wl = Worklist::<u32>::with_domain(ret_hub.call_nodes.len());
+
+        let val_is_may_unknown_cls = |may_unk: &HashSet<ValueId>, v: ValueId| -> bool {
+            if peeled.is_nullish(module, v)
+                || class_seeds.contains(&v)
+                || clean_v2_non_carrier_vals.contains(&v)
+            {
+                return false;
+            }
+            let pv = peeled.get(v);
+            if peeled.is_nullish(module, pv)
+                || class_seeds.contains(&pv)
+                || clean_v2_non_carrier_vals.contains(&pv)
+            {
+                return false;
+            }
+            if may_unk.contains(&v) || may_unk.contains(&pv) {
+                return true;
+            }
+            !derived_cls_vals.contains(&v) && !derived_cls_vals.contains(&pv)
+        };
+
+        if !ret_hub.is_empty() {
+            ret_hub.seed_initial_returns(
+                &peeled,
+                module,
+                &val_cls,
+                &saturated_val_cls,
+                &|v| val_is_may_unknown_cls(&may_unknown_cls, v),
+                &mut call_wl,
+            );
+        }
+
+        let mut worklist = Worklist::<u32>::with_domain(carrier_insts.len());
+        for idx_u in 0..carrier_insts.len() {
+            if let Ok(ci) = u32::try_from(idx_u) {
+                worklist.push(ci);
+            }
+        }
+
+        let notify_val_changed =
+            |v: ValueId,
+             val_readers: &DetHashMap<ValueId, Vec<u32>>,
+             wl: &mut Worklist<u32>,
+             ret_hub: &mut CallReturnClassHub,
+             call_wl: &mut Worklist<u32>,
+             val_cls: &HashMap<ValueId, Vec<InstId>>,
+             saturated_val_cls: &HashSet<ValueId>,
+             may_unknown_cls: &HashSet<ValueId>| {
+                if let Some(readers) = val_readers.get(&v) {
+                    wl.extend(readers.iter().copied());
+                }
+                if !ret_hub.is_empty() {
+                    ret_hub.on_val_changed(
+                        &peeled,
+                        module,
+                        v,
+                        val_cls,
+                        saturated_val_cls,
+                        &|u| val_is_may_unknown_cls(may_unknown_cls, u),
+                        call_wl,
+                    );
+                }
+            };
+
+        for pass in 0..2u8 {
+            if pass == 1 {
+                let mut ungrounded: Vec<ValueId> = derived_cls_vals
+                    .iter()
+                    .copied()
+                    .filter(|v| {
+                        !val_cls.contains_key(v)
+                            && !saturated_val_cls.contains(v)
+                            && !may_unknown_cls.contains(v)
+                    })
+                    .collect();
+                if ungrounded.is_empty() {
+                    break;
+                }
+                ungrounded.sort_unstable_by_key(|v| v.raw());
+                for v in ungrounded {
+                    may_unknown_cls.insert(v);
+                    notify_val_changed(
+                        v,
+                        &val_readers,
+                        &mut worklist,
+                        &mut ret_hub,
+                        &mut call_wl,
+                        &val_cls,
+                        &saturated_val_cls,
+                        &may_unknown_cls,
+                    );
+                }
+                if worklist.is_empty() && call_wl.is_empty() {
+                    break;
+                }
+            }
+            loop {
+                while let Some(ci) = worklist.pop() {
+                    let Some(&(class_id, iid)) = carrier_insts.get(ci as usize) else {
+                        continue;
+                    };
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::Mov { src }
+                        | Op::ThrowUndefinedIfHole { value: src, .. }
+                        | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                            if let Some(r) = inst.result {
+                                let s_sat = saturated_val_cls.contains(src);
+                                let mut changed = if let Some(cs) = val_cls.get(src).cloned() {
+                                    merge_reactive_class_sites(
+                                        &mut val_cls,
+                                        &mut saturated_val_cls,
+                                        r,
+                                        &cs,
+                                        s_sat,
+                                    )
+                                } else if s_sat {
+                                    merge_reactive_class_sites(
+                                        &mut val_cls,
+                                        &mut saturated_val_cls,
+                                        r,
+                                        &[],
+                                        true,
+                                    )
+                                } else {
+                                    false
+                                };
+                                if !class_seeds.contains(&r)
+                                    && val_is_may_unknown_cls(&may_unknown_cls, *src)
+                                {
+                                    changed |= may_unknown_cls.insert(r);
+                                }
+                                if changed {
+                                    notify_val_changed(
+                                        r,
+                                        &val_readers,
+                                        &mut worklist,
+                                        &mut ret_hub,
+                                        &mut call_wl,
+                                        &val_cls,
+                                        &saturated_val_cls,
+                                        &may_unknown_cls,
+                                    );
+                                }
+                            }
+                        }
+                        Op::Phi { entries } => {
+                            if let Some(r) = inst.result {
+                                let mut acc = Vec::new();
+                                let mut acc_sat = false;
+                                let mut acc_unk = entries.is_empty();
+                                for entry in entries {
+                                    if entry.value == r {
+                                        continue;
+                                    }
+                                    acc_sat |= saturated_val_cls.contains(&entry.value);
+                                    acc_unk |=
+                                        val_is_may_unknown_cls(&may_unknown_cls, entry.value);
+                                    if let Some(cs) = val_cls.get(&entry.value) {
+                                        for &c in cs {
+                                            if acc.contains(&c) {
+                                                continue;
+                                            }
+                                            if acc.len() < MAX_REACTIVE_CARRIER_SITES {
+                                                acc.push(c);
+                                            } else {
+                                                acc_sat = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                let mut changed = false;
+                                if !acc.is_empty() || acc_sat {
+                                    changed |= merge_reactive_class_sites(
+                                        &mut val_cls,
+                                        &mut saturated_val_cls,
+                                        r,
+                                        &acc,
+                                        acc_sat,
+                                    );
+                                }
+                                if !class_seeds.contains(&r) && acc_unk {
+                                    changed |= may_unknown_cls.insert(r);
+                                }
+                                if changed {
+                                    notify_val_changed(
+                                        r,
+                                        &val_readers,
+                                        &mut worklist,
+                                        &mut ret_hub,
+                                        &mut call_wl,
+                                        &val_cls,
+                                        &saturated_val_cls,
+                                        &may_unknown_cls,
+                                    );
+                                }
+                            }
+                        }
+                        Op::PutLexVar {
+                            slot, value, kind, ..
+                        } if *kind != LexEnvKind::Patch => {
+                            if peeled.is_nullish(module, *value) {
+                                continue;
+                            }
+                            let pv = peeled.get(*value);
+                            let v_sat = saturated_val_cls.contains(value)
+                                || saturated_val_cls.contains(&pv);
+                            let v_unk = val_is_may_unknown_cls(&may_unknown_cls, *value);
+                            let cs_opt = val_cls.get(value).or_else(|| val_cls.get(&pv)).cloned();
+                            let eids = lex_env.env_ids_at(iid);
+                            let slot_key = (class_id, lex_kind_tag(*kind), *slot);
+
+                            let mut rec_changed = false;
+                            if cs_opt.is_some() || v_sat {
+                                rec_changed |= merge_reactive_class_sites(
+                                    &mut rec_slot_lex_cls,
+                                    &mut saturated_rec_slot_lex_cls,
+                                    slot_key,
+                                    cs_opt.as_deref().unwrap_or(&[]),
+                                    v_sat,
+                                );
+                            }
+                            if v_unk {
+                                rec_changed |= rec_slot_may_unknown_cls.insert(slot_key);
+                            }
+                            if rec_changed
+                                && let Some(readers) = empty_eids_get_readers.get(&slot_key)
+                            {
+                                worklist.extend(readers.iter().copied());
+                            }
+
+                            if eids.is_empty() {
+                                let mut u_changed = false;
+                                if cs_opt.is_some() || v_sat {
+                                    u_changed |= merge_reactive_class_sites(
+                                        &mut unknown_put_lex_cls,
+                                        &mut saturated_unknown_put_lex_cls,
+                                        slot_key,
+                                        cs_opt.as_deref().unwrap_or(&[]),
+                                        v_sat,
+                                    );
+                                }
+                                if v_unk {
+                                    u_changed |= unknown_put_may_unknown_cls.insert(slot_key);
+                                }
+                                if u_changed
+                                    && let Some(readers) = known_eids_get_readers.get(&slot_key)
+                                {
+                                    worklist.extend(readers.iter().copied());
+                                }
+                            } else {
+                                for &eid in eids {
+                                    let key = (eid, *slot);
+                                    let mut s_changed = false;
+                                    if cs_opt.is_some() || v_sat {
+                                        s_changed |= merge_reactive_class_sites(
+                                            &mut lex_cls,
+                                            &mut saturated_lex_cls,
+                                            key,
+                                            cs_opt.as_deref().unwrap_or(&[]),
+                                            v_sat,
+                                        );
+                                    }
+                                    if v_unk {
+                                        s_changed |= lex_may_unknown_cls.insert(key);
+                                    }
+                                    if s_changed && let Some(readers) = lex_readers.get(&key) {
+                                        worklist.extend(readers.iter().copied());
                                     }
                                 }
                             }
-                            if !acc.is_empty() {
-                                let dst = val_cls.entry(r).or_default();
-                                for c in acc {
-                                    push_site(dst, c);
-                                }
-                            }
                         }
-                    }
-                    Op::PutLexVar {
-                        slot, value, kind, ..
-                    } if *kind != LexEnvKind::Patch => {
-                        if let Some(cs) = val_cls.get(value).cloned() {
-                            for &eid in lex_env.env_ids_at(iid) {
-                                let dst = lex_cls.entry((eid, *slot)).or_default();
-                                for c in &cs {
-                                    push_site(dst, *c);
-                                }
-                            }
-                        }
-                    }
-                    Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
-                        if let Some(r) = inst.result {
-                            for &eid in lex_env.env_ids_at(iid) {
-                                if let Some(cs) = lex_cls.get(&(eid, *slot)).cloned() {
-                                    let dst = val_cls.entry(r).or_default();
-                                    for c in cs {
-                                        push_site(dst, c);
+                        Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
+                            if let Some(r) = inst.result {
+                                let eids = lex_env.env_ids_at(iid);
+                                let slot_key = (class_id, lex_kind_tag(*kind), *slot);
+                                let mut changed = false;
+                                if eids.is_empty() {
+                                    let a_sat = saturated_rec_slot_lex_cls.contains(&slot_key);
+                                    if let Some(cs) = rec_slot_lex_cls.get(&slot_key).cloned() {
+                                        changed |= merge_reactive_class_sites(
+                                            &mut val_cls,
+                                            &mut saturated_val_cls,
+                                            r,
+                                            &cs,
+                                            a_sat,
+                                        );
+                                    } else if a_sat {
+                                        changed |= merge_reactive_class_sites(
+                                            &mut val_cls,
+                                            &mut saturated_val_cls,
+                                            r,
+                                            &[],
+                                            true,
+                                        );
+                                    }
+                                    if !class_seeds.contains(&r)
+                                        && (rec_slot_may_unknown_cls.contains(&slot_key)
+                                            || !stored_rec_slots.contains(&slot_key))
+                                    {
+                                        changed |= may_unknown_cls.insert(r);
+                                    }
+                                } else {
+                                    for &eid in eids {
+                                        let key = (eid, *slot);
+                                        let l_sat = saturated_lex_cls.contains(&key);
+                                        if let Some(cs) = lex_cls.get(&key).cloned() {
+                                            changed |= merge_reactive_class_sites(
+                                                &mut val_cls,
+                                                &mut saturated_val_cls,
+                                                r,
+                                                &cs,
+                                                l_sat,
+                                            );
+                                        } else if l_sat {
+                                            changed |= merge_reactive_class_sites(
+                                                &mut val_cls,
+                                                &mut saturated_val_cls,
+                                                r,
+                                                &[],
+                                                true,
+                                            );
+                                        }
+                                    }
+                                    let u_sat = saturated_unknown_put_lex_cls.contains(&slot_key);
+                                    if let Some(cs) = unknown_put_lex_cls.get(&slot_key).cloned() {
+                                        changed |= merge_reactive_class_sites(
+                                            &mut val_cls,
+                                            &mut saturated_val_cls,
+                                            r,
+                                            &cs,
+                                            u_sat,
+                                        );
+                                    } else if u_sat {
+                                        changed |= merge_reactive_class_sites(
+                                            &mut val_cls,
+                                            &mut saturated_val_cls,
+                                            r,
+                                            &[],
+                                            true,
+                                        );
+                                    }
+                                    let unk_has_put = unknown_put_rec_slots.contains(&slot_key);
+                                    if !class_seeds.contains(&r)
+                                        && (unknown_put_may_unknown_cls.contains(&slot_key)
+                                            || eids.iter().any(|&eid| {
+                                                lex_may_unknown_cls.contains(&(eid, *slot))
+                                                    || (!stored_lex_slots.contains(&(eid, *slot))
+                                                        && !unk_has_put)
+                                            }))
+                                    {
+                                        changed |= may_unknown_cls.insert(r);
                                     }
                                 }
+                                if changed {
+                                    notify_val_changed(
+                                        r,
+                                        &val_readers,
+                                        &mut worklist,
+                                        &mut ret_hub,
+                                        &mut call_wl,
+                                        &val_cls,
+                                        &saturated_val_cls,
+                                        &may_unknown_cls,
+                                    );
+                                }
                             }
                         }
-                    }
-                    Op::StoreModuleVar { index, value } => {
-                        if let Some(cs) = val_cls.get(value).cloned() {
+                        Op::StoreModuleVar { index, value } => {
+                            if peeled.is_nullish(module, *value) {
+                                continue;
+                            }
+                            let pv = peeled.get(*value);
+                            let v_sat = saturated_val_cls.contains(value)
+                                || saturated_val_cls.contains(&pv);
+                            let v_unk = val_is_may_unknown_cls(&may_unknown_cls, *value);
                             let sr = ModuleSlotRef {
                                 class_id,
                                 slot: *index,
                             };
-                            let dst = mod_cls.entry(sr).or_default();
-                            for c in cs {
-                                push_site(dst, c);
+                            let mut changed = if let Some(cs) =
+                                val_cls.get(value).or_else(|| val_cls.get(&pv)).cloned()
+                            {
+                                merge_reactive_class_sites(
+                                    &mut mod_cls,
+                                    &mut saturated_mod_cls,
+                                    sr,
+                                    &cs,
+                                    v_sat,
+                                )
+                            } else if v_sat {
+                                merge_reactive_class_sites(
+                                    &mut mod_cls,
+                                    &mut saturated_mod_cls,
+                                    sr,
+                                    &[],
+                                    true,
+                                )
+                            } else {
+                                false
+                            };
+                            if v_unk {
+                                changed |= mod_may_unknown_cls.insert(sr);
+                            }
+                            if changed && let Some(readers) = mod_readers.get(&sr) {
+                                worklist.extend(readers.iter().copied());
                             }
                         }
-                    }
-                    Op::LoadModuleVar { index, kind } => {
-                        if let Some(r) = inst.result {
-                            if kind.is_local() {
-                                let sr = ModuleSlotRef {
-                                    class_id,
-                                    slot: *index,
-                                };
-                                if let Some(cs) = mod_cls.get(&sr).cloned() {
-                                    let dst = val_cls.entry(r).or_default();
-                                    for c in cs {
-                                        push_site(dst, c);
+                        Op::LoadModuleVar { index, kind } => {
+                            if let Some(r) = inst.result {
+                                let mut changed = false;
+                                if kind.is_local() {
+                                    let sr = ModuleSlotRef {
+                                        class_id,
+                                        slot: *index,
+                                    };
+                                    let m_sat = saturated_mod_cls.contains(&sr);
+                                    if let Some(cs) = mod_cls.get(&sr).cloned() {
+                                        changed |= merge_reactive_class_sites(
+                                            &mut val_cls,
+                                            &mut saturated_val_cls,
+                                            r,
+                                            &cs,
+                                            m_sat,
+                                        );
+                                    } else if m_sat {
+                                        changed |= merge_reactive_class_sites(
+                                            &mut val_cls,
+                                            &mut saturated_val_cls,
+                                            r,
+                                            &[],
+                                            true,
+                                        );
                                     }
-                                }
-                            } else if let Some(t) = links.external_load(class_id, *index) {
-                                for sr in &t.slots {
-                                    if let Some(cs) = mod_cls.get(sr).cloned() {
-                                        let dst = val_cls.entry(r).or_default();
-                                        for c in cs {
-                                            push_site(dst, c);
+                                    if !class_seeds.contains(&r)
+                                        && (mod_may_unknown_cls.contains(&sr)
+                                            || !stored_mod_slots.contains(&sr))
+                                    {
+                                        changed |= may_unknown_cls.insert(r);
+                                    }
+                                } else if let Some(t) = links.external_load(class_id, *index) {
+                                    for sr in &t.slots {
+                                        let m_sat = saturated_mod_cls.contains(sr);
+                                        if let Some(cs) = mod_cls.get(sr).cloned() {
+                                            changed |= merge_reactive_class_sites(
+                                                &mut val_cls,
+                                                &mut saturated_val_cls,
+                                                r,
+                                                &cs,
+                                                m_sat,
+                                            );
+                                        } else if m_sat {
+                                            changed |= merge_reactive_class_sites(
+                                                &mut val_cls,
+                                                &mut saturated_val_cls,
+                                                r,
+                                                &[],
+                                                true,
+                                            );
                                         }
                                     }
+                                    if !class_seeds.contains(&r)
+                                        && (t.unresolved_external
+                                            || !t.external_imports.is_empty()
+                                            || !t.namespace_classes.is_empty()
+                                            || t.slots.is_empty()
+                                            || t.slots.iter().any(|sr| {
+                                                mod_may_unknown_cls.contains(sr)
+                                                    || !stored_mod_slots.contains(sr)
+                                            }))
+                                    {
+                                        changed |= may_unknown_cls.insert(r);
+                                    }
+                                } else if !class_seeds.contains(&r) {
+                                    changed |= may_unknown_cls.insert(r);
+                                }
+                                if changed {
+                                    notify_val_changed(
+                                        r,
+                                        &val_readers,
+                                        &mut worklist,
+                                        &mut ret_hub,
+                                        &mut call_wl,
+                                        &val_cls,
+                                        &saturated_val_cls,
+                                        &may_unknown_cls,
+                                    );
                                 }
                             }
                         }
-                    }
-                    Op::Call { args, .. } if observed_decorator_calls.contains(&iid) => {
-                        if let Some(r) = inst.result
-                            && let [arg0] = args.as_slice()
-                            && let Some(cs) = val_cls.get(arg0).cloned()
-                        {
-                            let dst = val_cls.entry(r).or_default();
-                            for c in cs {
-                                push_site(dst, c);
+                        Op::LoadProp { .. } | Op::LoadPropDyn { .. } => {
+                            if let Some(r) = inst.result {
+                                let mut changed = false;
+                                if let Some(lu) = ns_carriers
+                                    .resolve_export_lookup(&peeled, module, links, &inst.op)
+                                {
+                                    for sr in lu.slots.as_slice() {
+                                        let m_sat = saturated_mod_cls.contains(sr);
+                                        if let Some(cs) = mod_cls.get(sr).cloned() {
+                                            changed |= merge_reactive_class_sites(
+                                                &mut val_cls,
+                                                &mut saturated_val_cls,
+                                                r,
+                                                &cs,
+                                                m_sat,
+                                            );
+                                        } else if m_sat {
+                                            changed |= merge_reactive_class_sites(
+                                                &mut val_cls,
+                                                &mut saturated_val_cls,
+                                                r,
+                                                &[],
+                                                true,
+                                            );
+                                        }
+                                    }
+                                    if !class_seeds.contains(&r)
+                                        && (lu.ext_unresolved
+                                            || lu.slots.iter().any(|sr| {
+                                                mod_may_unknown_cls.contains(sr)
+                                                    || !stored_mod_slots.contains(sr)
+                                            }))
+                                    {
+                                        changed |= may_unknown_cls.insert(r);
+                                    }
+                                } else if !class_seeds.contains(&r) {
+                                    changed |= may_unknown_cls.insert(r);
+                                }
+                                if changed {
+                                    notify_val_changed(
+                                        r,
+                                        &val_readers,
+                                        &mut worklist,
+                                        &mut ret_hub,
+                                        &mut call_wl,
+                                        &val_cls,
+                                        &saturated_val_cls,
+                                        &may_unknown_cls,
+                                    );
+                                }
                             }
                         }
+                        Op::Call { args, .. } if observed_decorator_calls.contains(&iid) => {
+                            if let Some(r) = inst.result
+                                && let [arg0] = args.as_slice()
+                            {
+                                let pa0 = peeled.get(*arg0);
+                                let a_sat = saturated_val_cls.contains(arg0)
+                                    || saturated_val_cls.contains(&pa0);
+                                let mut changed = if let Some(cs) =
+                                    val_cls.get(arg0).or_else(|| val_cls.get(&pa0)).cloned()
+                                {
+                                    merge_reactive_class_sites(
+                                        &mut val_cls,
+                                        &mut saturated_val_cls,
+                                        r,
+                                        &cs,
+                                        a_sat,
+                                    )
+                                } else if a_sat {
+                                    merge_reactive_class_sites(
+                                        &mut val_cls,
+                                        &mut saturated_val_cls,
+                                        r,
+                                        &[],
+                                        true,
+                                    )
+                                } else {
+                                    false
+                                };
+                                if !class_seeds.contains(&r)
+                                    && val_is_may_unknown_cls(&may_unknown_cls, *arg0)
+                                {
+                                    changed |= may_unknown_cls.insert(r);
+                                }
+                                if changed {
+                                    notify_val_changed(
+                                        r,
+                                        &val_readers,
+                                        &mut worklist,
+                                        &mut ret_hub,
+                                        &mut call_wl,
+                                        &val_cls,
+                                        &saturated_val_cls,
+                                        &may_unknown_cls,
+                                    );
+                                }
+                            }
+                        }
+                        Op::Call { .. } => {
+                            if let Some(&cls_arg) =
+                                v2_scan.tslib_class_decorate_2arg_calls.get(&iid)
+                                && let Some(r) = inst.result
+                            {
+                                let pca = peeled.get(cls_arg);
+                                let a_sat = saturated_val_cls.contains(&cls_arg)
+                                    || saturated_val_cls.contains(&pca);
+                                let mut changed = if let Some(cs) =
+                                    val_cls.get(&cls_arg).or_else(|| val_cls.get(&pca)).cloned()
+                                {
+                                    merge_reactive_class_sites(
+                                        &mut val_cls,
+                                        &mut saturated_val_cls,
+                                        r,
+                                        &cs,
+                                        a_sat,
+                                    )
+                                } else if a_sat {
+                                    merge_reactive_class_sites(
+                                        &mut val_cls,
+                                        &mut saturated_val_cls,
+                                        r,
+                                        &[],
+                                        true,
+                                    )
+                                } else {
+                                    false
+                                };
+                                if !class_seeds.contains(&r)
+                                    && val_is_may_unknown_cls(&may_unknown_cls, cls_arg)
+                                {
+                                    changed |= may_unknown_cls.insert(r);
+                                }
+                                if changed {
+                                    notify_val_changed(
+                                        r,
+                                        &val_readers,
+                                        &mut worklist,
+                                        &mut ret_hub,
+                                        &mut call_wl,
+                                        &val_cls,
+                                        &saturated_val_cls,
+                                        &may_unknown_cls,
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                }
+                let Some(call_idx) = call_wl.pop() else {
+                    break;
+                };
+                if let Some(call_res) = ret_hub.eval_call(
+                    call_idx,
+                    &class_seeds,
+                    &mut val_cls,
+                    &mut saturated_val_cls,
+                    &mut may_unknown_cls,
+                ) {
+                    notify_val_changed(
+                        call_res,
+                        &val_readers,
+                        &mut worklist,
+                        &mut ret_hub,
+                        &mut call_wl,
+                        &val_cls,
+                        &saturated_val_cls,
+                        &may_unknown_cls,
+                    );
                 }
             }
         }
     }
 
-    for &iid in &v2_scan.class_decorator_1arg_calls {
-        observed_decorator_calls.insert(iid);
-    }
-    for (v, sites) in &v2_scan.val_cls {
-        let dst = val_cls.entry(*v).or_default();
-        for &s in sites {
-            push_site(dst, s);
-        }
-    }
+    let is_reactive_cls_saturated = |v: ValueId, pv: ValueId| -> bool {
+        saturated_val_cls.contains(&v) || saturated_val_cls.contains(&pv)
+    };
+    let is_reactive_cls_uncertain = |v: ValueId, pv: ValueId| -> bool {
+        is_reactive_cls_saturated(v, pv)
+            || may_unknown_cls.contains(&v)
+            || may_unknown_cls.contains(&pv)
+    };
 
     let sdk_ident_carriers = build_sdk_ident_carriers(
+        &peeled,
         module,
         links,
         lex_env,
@@ -613,15 +1530,24 @@ fn build_ohos_reactive_index_inner(
     let mut view_class_sites: HashSet<InstId> =
         v2_scan.view_decorated_classes.iter().copied().collect();
     let mut sdk_lifecycle_class_sites: HashSet<InstId> = HashSet::new();
+    let mut ambiguous_super_classes: HashSet<InstId> = HashSet::new();
     let mut class_super_site: HashMap<InstId, InstId> = HashMap::new();
     for &(cls_site, enc_fid, _ctor, heritage) in &class_sites_ordered {
         let Some(hv) = heritage else { continue };
-        let phv = peel_movs_and_hole_checks(module, hv);
-        if let Some(cs) = val_cls.get(&hv).or_else(|| val_cls.get(&phv))
-            && let [sup_site] = cs.as_slice()
-            && *sup_site != cls_site
-        {
-            class_super_site.insert(cls_site, *sup_site);
+        let phv = peeled.get(hv);
+        let hv_sat = is_reactive_cls_saturated(hv, phv);
+        let hv_uncertain = is_reactive_cls_uncertain(hv, phv);
+        let cls_cands = val_cls.get(&hv).or_else(|| val_cls.get(&phv));
+        if cls_cands.is_some_and(|cs| !cs.is_empty()) || hv_sat {
+            if !hv_uncertain
+                && let Some(cs) = cls_cands
+                && let [sup_site] = cs.as_slice()
+                && *sup_site != cls_site
+            {
+                class_super_site.insert(cls_site, *sup_site);
+            } else {
+                ambiguous_super_classes.insert(cls_site);
+            }
         } else if sdk_ident_carriers
             .get(&hv)
             .or_else(|| sdk_ident_carriers.get(&phv))
@@ -633,13 +1559,14 @@ fn build_ohos_reactive_index_inner(
                     &global_written_syms,
                     &explicit_global_written_syms,
                     enc_fid,
-                    hv,
+                    phv,
                 )
             })
             .is_some_and(|s| crate::generated::arkui_tables::classify_arkui_view_base(&s).is_some())
         {
             view_class_sites.insert(cls_site);
         } else if resolve_ohos_lifecycle_base_with_carriers(
+            &peeled,
             module,
             links,
             &explicit_global_written_syms,
@@ -650,53 +1577,183 @@ fn build_ohos_reactive_index_inner(
             sdk_lifecycle_class_sites.insert(cls_site);
         }
     }
-    let mut grew = true;
-    while grew {
-        grew = false;
-        for &(cls_site, ..) in &class_sites_ordered {
-            if let Some(&sup) = class_super_site.get(&cls_site) {
-                if !view_class_sites.contains(&cls_site) && view_class_sites.contains(&sup) {
-                    view_class_sites.insert(cls_site);
-                    grew = true;
-                }
-                if !sdk_lifecycle_class_sites.contains(&cls_site)
-                    && sdk_lifecycle_class_sites.contains(&sup)
-                {
-                    sdk_lifecycle_class_sites.insert(cls_site);
-                    grew = true;
+    if !class_super_site.is_empty() {
+        let sub_map = build_class_sub_sites(&class_super_site);
+        let mut view_stack: Vec<InstId> = view_class_sites.iter().copied().collect();
+        view_stack.sort_unstable_by_key(|id| id.raw());
+        while let Some(cur) = view_stack.pop() {
+            if let Some(subs) = sub_map.get(&cur) {
+                for &sub in subs {
+                    if view_class_sites.insert(sub) {
+                        view_stack.push(sub);
+                    }
                 }
             }
         }
-    }
-
-    let mut acc_state = collect_prototypes_and_accessors(
-        module,
-        &class_sites_ordered,
-        &view_class_sites,
-        &class_super_site,
-        &val_cls,
-    );
-    for (&pv, &cs) in &v2_scan.proto_to_cls {
-        acc_state.proto_to_cls.entry(pv).or_insert(cs);
-    }
-    for acc in &v2_scan.define_property_accessors {
-        if let Some(att_iid) = acc.attach_inst {
-            acc_state.sealed_accessor_attach_insts.insert(att_iid);
-        }
-        acc_state.class_accessors.push(*acc);
-        if view_class_sites.contains(&acc.class_site) {
-            for fn_id in [acc.getter, acc.setter].into_iter().flatten() {
-                acc_state.view_related_funcs.insert(fn_id);
-                if !acc.is_static {
-                    let list = acc_state.view_inst_func_owners.entry(fn_id).or_default();
-                    if !list.contains(&acc.class_site) && list.len() < 16 {
-                        list.push(acc.class_site);
+        let mut sdk_stack: Vec<InstId> = sdk_lifecycle_class_sites.iter().copied().collect();
+        sdk_stack.sort_unstable_by_key(|id| id.raw());
+        while let Some(cur) = sdk_stack.pop() {
+            if let Some(subs) = sub_map.get(&cur) {
+                for &sub in subs {
+                    if sdk_lifecycle_class_sites.insert(sub) {
+                        sdk_stack.push(sub);
                     }
                 }
             }
         }
     }
-    for &view_cs in &view_class_sites {
+
+    let mut proto_maps = build_reactive_proto_maps(
+        &peeled,
+        module,
+        links,
+        lex_env,
+        &ns_carriers,
+        &val_cls,
+        &saturated_val_cls,
+        &may_unknown_cls,
+        None,
+        false,
+    );
+    for (&pv, &cs) in &v2_scan.proto_to_cls {
+        proto_maps.exact.entry(pv).or_insert(cs);
+        let _ = proto_maps
+            .may
+            .entry(pv)
+            .or_default()
+            .merge_from(&[cs], false, false);
+    }
+    let escaped_cls: EscapedClasses = match callable_carriers_opt {
+        Some(ref callable_carriers) => {
+            let mut safe_1arg = observed_decorator_calls.clone();
+            safe_1arg.extend(v2_scan.ui_utils_identity_calls.keys().copied());
+            compute_reactive_escaped_cls_sites(&EscapedClsInputs {
+                peeled: &peeled,
+                module,
+                links,
+                lex_env,
+                ns_carriers: &ns_carriers,
+                callable_carriers,
+                val_cls: &val_cls,
+                saturated_val_cls: &saturated_val_cls,
+                proto_may_cls: &proto_maps.may,
+                safe_1arg_class_calls: &safe_1arg,
+                clean_tslib_2arg_calls: &v2_scan.clean_tslib_class_decorate_calls,
+                v2_bookkeeping_calls: &v2_scan.decorator_bookkeeping_calls,
+                v2_store_connects: &v2_scan.v2_store_connects,
+                skip_func: None,
+                skip_harness: false,
+            })
+        }
+        None => EscapedClasses::default(),
+    };
+
+    let mut acc_state = collect_prototypes_and_accessors(
+        &peeled,
+        module,
+        proto_maps,
+        &escaped_cls,
+        &class_sites_ordered,
+        &view_class_sites,
+        &class_super_site,
+        &val_cls,
+        &saturated_val_cls,
+        &may_unknown_cls,
+        &v2_scan.decorator_bookkeeping_calls,
+        &v2_scan.define_property_accessors,
+        &v2_scan.define_property_inst_data_props,
+        &v2_scan.define_property_static_overrides,
+        v2_scan.object_builtin_unmutated,
+        v2_scan.object_proto_clean,
+        &v2_scan.objs_with_own_accessors,
+    );
+    acc_state.non_view_owned_funcs = compute_reactive_non_view_owned_funcs(&NonViewOwnerInputs {
+        peeled: &peeled,
+        module,
+        links,
+        lex_env,
+        ns_carriers: &ns_carriers,
+        class_sites_ordered: &class_sites_ordered,
+        view_class_sites: &view_class_sites,
+        escaped_cls: &escaped_cls,
+        proto_to_cls: &acc_state.proto_to_cls,
+        proto_may_cls: &acc_state.proto_may_cls,
+        val_cls: &val_cls,
+        v2_scan,
+        skip_func: None,
+    })
+    .0;
+    acc_state.non_self_return_class_sites = compute_reactive_non_self_return_class_sites(
+        &peeled,
+        module,
+        &class_sites_ordered,
+        &class_super_site,
+        callable_carriers_opt
+            .as_ref()
+            .map(|cc| &cc.ctor_may_ret_non_self),
+    );
+    acc_state
+        .opaque_inst_member_classes
+        .extend(ambiguous_super_classes);
+    let mut v2_added_view_funcs: Vec<FuncId> = Vec::new();
+    for acc in &v2_scan.define_property_accessors {
+        if let Some(att_iid) = acc.attach_inst {
+            if acc_state.definite_accessor_attach_insts.contains(&att_iid) {
+                acc_state.sealed_accessor_attach_insts.insert(att_iid);
+            } else {
+                acc_state
+                    .unsealed_named_by_cls
+                    .insert((acc.class_site, acc.is_static, acc.prop));
+                if !acc.is_static {
+                    acc_state
+                        .may_own_non_bridge_inst_members
+                        .insert((acc.class_site, acc.prop));
+                }
+            }
+        }
+        acc_state.class_accessors.push(*acc);
+        if view_class_sites.contains(&acc.class_site) {
+            for fn_id in [acc.getter, acc.setter].into_iter().flatten() {
+                if acc_state.view_related_funcs.insert(fn_id) {
+                    v2_added_view_funcs.push(fn_id);
+                }
+                if !acc.is_static {
+                    accessors::record_view_inst_owner(
+                        &mut acc_state.view_inst_func_owners,
+                        &mut acc_state.saturated_view_inst_funcs,
+                        fn_id,
+                        acc.class_site,
+                    );
+                }
+            }
+        }
+    }
+    for (&(cls_site, _), fids) in &v2_scan.define_property_methods {
+        if view_class_sites.contains(&cls_site) {
+            for &fn_id in fids {
+                if acc_state.view_related_funcs.insert(fn_id) {
+                    v2_added_view_funcs.push(fn_id);
+                }
+                accessors::record_view_inst_owner(
+                    &mut acc_state.view_inst_func_owners,
+                    &mut acc_state.saturated_view_inst_funcs,
+                    fn_id,
+                    cls_site,
+                );
+            }
+        }
+    }
+    if !v2_added_view_funcs.is_empty() {
+        accessors::close_view_related_funcs(
+            &peeled,
+            module,
+            &mut acc_state.view_related_funcs,
+            v2_added_view_funcs,
+        );
+    }
+    let mut sorted_view_class_sites: Vec<InstId> = view_class_sites.iter().copied().collect();
+    sorted_view_class_sites.sort_unstable_by_key(|id| id.raw());
+    for view_cs in sorted_view_class_sites {
         for (msym, mfid) in v2_scan.resolved_monitor_funcs(module, view_cs) {
             let list = acc_state.view_lifecycle_methods.entry(view_cs).or_default();
             if !list.iter().any(|e| e.prop == msym && e.func == mfid) {
@@ -709,15 +1766,24 @@ fn build_ohos_reactive_index_inner(
         }
     }
     let mut wrap_state = scan_wrappers_and_ui_calls(
+        &peeled,
         module,
         links,
         &global_written_syms,
         &explicit_global_written_syms,
         &val_cls,
+        &may_unknown_cls,
         &view_class_sites,
         channels,
+        &v2_scan.decorator_bookkeeping_calls,
+        &v2_scan.define_property_inst_data_props,
+        &v2_scan.define_property_static_overrides,
+        v2_scan.object_builtin_unmutated,
+        v2_scan.object_proto_clean,
+        &v2_scan.objs_with_own_accessors,
         &mut acc_state,
     );
+    acc_state.apply_accessor_invalidations(&escaped_cls);
     {
         let live_attach_insts: HashSet<InstId> = acc_state
             .class_accessors
@@ -737,16 +1803,21 @@ fn build_ohos_reactive_index_inner(
     let mut v2_safe_class_calls: HashSet<InstId> = v2_scan.decorator_bookkeeping_calls.clone();
     v2_safe_class_calls.extend(v2_scan.v2_store_connects.keys().copied());
     let finalized = finalize_bridges_and_escaped_views(
+        &peeled,
         module,
         links,
         lex_env,
+        &ns_carriers,
         &explicit_global_written_syms,
         &sdk_ident_carriers,
+        &escaped_cls,
         &class_sites_ordered,
         &view_class_sites,
         sdk_lifecycle_class_sites,
         &class_super_site,
         &val_cls,
+        &saturated_val_cls,
+        &may_unknown_cls,
         &observed_decorator_calls,
         &v2_safe_class_calls,
         &carrier_insts,
@@ -758,7 +1829,11 @@ fn build_ohos_reactive_index_inner(
         class_accessors,
         sealed_accessor_attach_insts,
         own_non_bridge_inst_members,
+        may_own_non_bridge_inst_members,
+        global_own_non_bridge_inst_member_syms,
         opaque_inst_member_classes,
+        global_opaque_inst_members,
+        escaped_proto,
         view_related_funcs,
         view_lifecycle_methods,
         ..
@@ -791,8 +1866,23 @@ fn build_ohos_reactive_index_inner(
     for (iid, rc) in static_view_render_calls {
         view_sdk.view_render_calls.entry(iid).or_insert(rc);
     }
+    let def_prop_acc_by_inst = v2_scan.index_define_property_accessors_by_inst();
     for &iid in &v2_scan.decorator_bookkeeping_calls {
-        view_sdk.view_this_bookkeeping_calls.insert(iid);
+        let export_bookkeeping = !v2_scan.non_generic_define_property_calls.contains(&iid)
+            || v2_scan.any_define_property_accessor_at(&def_prop_acc_by_inst, iid, |acc| {
+                !acc.is_static
+                    && sealed_accessor_attach_insts.contains(&iid)
+                    && !may_own_non_bridge_inst_members.contains(&(acc.class_site, acc.prop))
+                    && bridges_by_class_prop
+                        .get(&(acc.class_site, acc.prop))
+                        .is_some_and(|b| {
+                            acc.getter.is_none_or(|g| g == b.getter)
+                                && acc.setter.is_none_or(|s| b.setter == Some(s))
+                        })
+            });
+        if export_bookkeeping {
+            view_sdk.view_this_bookkeeping_calls.insert(iid);
+        }
     }
     let item_sym = module.sym.get("item");
     for (&iid, step) in &v2_scan.repeat_steps {
@@ -933,7 +2023,7 @@ fn build_ohos_reactive_index_inner(
                             .resolve(*name)
                             .is_some_and(is_arkui_view_setter_free_backing_name)
                     {
-                        let pval = peel_movs(module, *value);
+                        let pval = peeled.mov(*value);
                         if let Some(ValueDef::Inst(def_iid)) = module.value(pval).map(|v| v.def)
                             && wrapper_calls.contains_key(&def_iid)
                         {
@@ -997,7 +2087,9 @@ fn build_ohos_reactive_index_inner(
         bridges_by_class_prop,
         bridges_by_class,
         own_non_bridge_inst_members,
+        global_own_non_bridge_inst_member_syms,
         opaque_inst_member_classes,
+        global_opaque_inst_members,
         class_accessors,
         accessors_by_class,
         accessor_lookup,
@@ -1056,6 +2148,20 @@ fn build_ohos_reactive_index_inner(
         channel_registry,
         const_strings: sdk_and_storage.const_strings,
     };
+    model.extend_may_own_non_bridge_inst_members(may_own_non_bridge_inst_members);
+    for iid in view_sdk.uncertain_view_sdk_calls {
+        model.mark_uncertain_view_sdk_call(iid);
+    }
+    if !escaped_cls.all_escaped
+        && !escaped_cls.sites.is_empty()
+        && (!escaped_proto.syms.is_empty() || escaped_proto.opaque)
+    {
+        model.set_escaped_unknown_proto_overrides(
+            escaped_cls.sites.into_iter().collect(),
+            escaped_proto.syms.into_iter().collect(),
+            escaped_proto.opaque,
+        );
+    }
     model.rebuild_derived_tables();
     model.has_any_dyn_channel_read = has_any_dyn_channel_read;
     model.channel_write_site_count = channel_write_site_count;

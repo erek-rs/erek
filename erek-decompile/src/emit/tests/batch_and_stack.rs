@@ -2465,11 +2465,20 @@ fn single_file_extension_reuses_pre_prepared_module_initializers_once() {
         });
     assert_eq!(
         default_counts.get(&(f_main, true)),
-        Some(&1),
-        "func_main_0 must be prepared once in single-file extension mode: {default_counts:?}"
+        Some(&2),
+        "func_main_0 must be prepared once in Slim Pass 1 (immediately dropped) and once in Pass 2 emission: {default_counts:?}"
     );
     assert_eq!(default_counts.get(&(helper, true)), Some(&1));
-    assert_eq!(default_counts.get(&(meth, false)), Some(&1));
+    assert_eq!(
+        default_counts.get(&(ctor, false)),
+        Some(&1),
+        "Slim Pass 1 must skip class ctor with zero unowned orphans: {default_counts:?}"
+    );
+    assert_eq!(
+        default_counts.get(&(meth, false)),
+        Some(&1),
+        "Slim Pass 1 must skip class method with zero unowned orphans: {default_counts:?}"
+    );
     assert!(
         !baseline.text.contains("let CardWidget;"),
         "suppressed widget slot must stay suppressed:\n{}",
@@ -2495,14 +2504,14 @@ fn single_file_extension_reuses_pre_prepared_module_initializers_once() {
     assert_eq!(tight.stats, baseline.stats);
     assert_eq!(
         tight_counts.get(&(f_main, true)),
-        Some(&1),
-        "func_main_0 must still be prepared once under 1-func batch limits: {tight_counts:?}"
+        Some(&2),
+        "func_main_0 must be prepared boundedly twice (Pass 1 + Pass 2) under 1-func batch limits: {tight_counts:?}"
     );
 
     // 2. Multi-initializer module (`func_main_0` handled by extension + a second
     //    `FuncRole::ModuleInit` initializer where `try_emit_module_init` returns
     //    `false` and falls back to `emit_top_level_function`): both initializers
-    //    must be prepared exactly once.
+    //    must be prepared once in Pass 1 (dropped immediately) and once in Pass 2.
     let mut multi_mod = single_mod.clone();
     let plain_init = add_fn(&mut multi_mod, "module_boot");
     multi_mod.func_mut(plain_init).unwrap().role = FuncRole::ModuleInit;
@@ -2527,13 +2536,13 @@ fn single_file_extension_reuses_pre_prepared_module_initializers_once() {
         });
     assert_eq!(
         multi_counts.get(&(f_main, true)),
-        Some(&1),
-        "handled init must be prepared once: {multi_counts:?}"
+        Some(&2),
+        "handled init must run Two-Pass streaming (Pass 1 + Pass 2): {multi_counts:?}"
     );
     assert_eq!(
         multi_counts.get(&(plain_init, true)),
-        Some(&1),
-        "fallback ModuleInit must also reuse cached PreparedFunc once: {multi_counts:?}"
+        Some(&2),
+        "fallback ModuleInit must also run Two-Pass streaming (Pass 1 + Pass 2): {multi_counts:?}"
     );
     assert!(
         multi_default.text.contains("function module_boot("),
@@ -2554,8 +2563,8 @@ fn single_file_extension_reuses_pre_prepared_module_initializers_once() {
         });
     assert_eq!(multi_tight.text, multi_default.text);
     assert_eq!(multi_tight.stats, multi_default.stats);
-    assert_eq!(multi_tight_counts.get(&(f_main, true)), Some(&1));
-    assert_eq!(multi_tight_counts.get(&(plain_init, true)), Some(&1));
+    assert_eq!(multi_tight_counts.get(&(f_main, true)), Some(&2));
+    assert_eq!(multi_tight_counts.get(&(plain_init, true)), Some(&2));
 }
 
 #[test]
@@ -3317,4 +3326,8862 @@ fn stack_256k_1600_deep_logical_conditional_and_optional_chain_trees() {
             .join()
             .expect("1,600-deep trees must fit 256 KiB stack");
     });
+}
+
+#[test]
+fn two_pass_connected_init_streaming_parity_across_enums_shared_helpers_extensions_orphans_and_anchors()
+ {
+    use erek_ir::module::{ClassRole, FuncRole};
+    use erek_ir::op::ModuleVarKind;
+
+    let small_limits = BatchLimits {
+        max_insts: 8,
+        max_funcs: 2,
+    };
+    let unb_limits = BatchLimits {
+        max_insts: usize::MAX,
+        max_funcs: usize::MAX,
+    };
+
+    let add_cls_with_role = |m: &mut Module, desc: &str, role: ClassRole| -> ClassId {
+        let cid = ClassId::new(m.classes.len() as u32);
+        let s = m.sym.intern(desc);
+        let mut cls = ClassData::new(s, s);
+        cls.role = role;
+        m.classes.push(cls);
+        cid
+    };
+    let add_fn_on_cls = |m: &mut Module, cid: ClassId, name: &str, role: FuncRole| -> FuncId {
+        let sym = m.sym.intern(name);
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::new(cid, sym, FunctionKind::Function);
+        fd.role = role;
+        m.functions.push(fd);
+        m.classes[cid.index()].methods.push(fid);
+        let b = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        m.func_mut(fid).unwrap().blocks.push(b);
+        fid
+    };
+    let add_numeric_enum_closure =
+        |m: &mut Module, cid: ClassId, fn_name: &str, members: &[(&str, f64)]| -> FuncId {
+            let ef = add_fn_on_cls(m, cid, fn_name, FuncRole::Normal);
+            let _this = add_param(m, ef);
+            let p_enum = add_param(m, ef);
+            let b = entry_of(m, ef);
+            for &(mname, mval) in members {
+                let msym = m.sym.intern(mname);
+                let c_num = m.consts.push(Const::number(mval));
+                let v_num = emit_val(m, b, Op::LoadConst(c_num));
+                push_inst(
+                    m,
+                    b,
+                    Op::StoreProp {
+                        object: p_enum,
+                        name: msym,
+                        value: v_num,
+                    },
+                );
+                let c_str = m.consts.push(Const::String(msym));
+                let v_str = emit_val(m, b, Op::LoadConst(c_str));
+                let c_idx = m.consts.push(Const::number(mval));
+                let v_idx = emit_val(m, b, Op::LoadConst(c_idx));
+                push_inst(
+                    m,
+                    b,
+                    Op::StorePropIdx {
+                        object: p_enum,
+                        index: v_idx,
+                        value: v_str,
+                    },
+                );
+            }
+            push_inst(m, b, Op::Return { value: None });
+            ef
+        };
+    let add_string_enum_closure =
+        |m: &mut Module, cid: ClassId, fn_name: &str, members: &[(&str, &str)]| -> FuncId {
+            let ef = add_fn_on_cls(m, cid, fn_name, FuncRole::Normal);
+            let _this = add_param(m, ef);
+            let p_enum = add_param(m, ef);
+            let b = entry_of(m, ef);
+            for &(mname, sval) in members {
+                let msym = m.sym.intern(mname);
+                let vsym = m.sym.intern(sval);
+                let c_val = m.consts.push(Const::String(vsym));
+                let v_val = emit_val(m, b, Op::LoadConst(c_val));
+                push_inst(
+                    m,
+                    b,
+                    Op::StoreProp {
+                        object: p_enum,
+                        name: msym,
+                        value: v_val,
+                    },
+                );
+            }
+            push_inst(m, b, Op::Return { value: None });
+            ef
+        };
+
+    // ── Case 1: Multi-record `func_main_0` with `ts: true` `enum`s (`ModuleStore` & `LocalDecl`) ──
+    let mut m_enums = Module::new();
+    let rec_a = add_cls_with_role(&mut m_enums, "Lpkg/rec_a;", ClassRole::ModuleRecord);
+    let rec_b = add_cls_with_role(&mut m_enums, "Lpkg/rec_b;", ClassRole::ModuleRecord);
+    let empty_shape = m_enums.consts.push_object(vec![]);
+    for ename in ["StatusMode", "PriorityKind", "extraSlot"] {
+        let esym = m_enums.sym.intern(ename);
+        m_enums.exports.push(ExportDecl::Local {
+            local_name: esym,
+            export_name: esym,
+        });
+    }
+
+    let status_helper = add_numeric_enum_closure(
+        &mut m_enums,
+        rec_a,
+        "status_iife",
+        &[("Idle", 0.0), ("Busy", 1.0)],
+    );
+    let local_flag_helper = add_string_enum_closure(
+        &mut m_enums,
+        rec_a,
+        "flag_iife",
+        &[("Off", "off"), ("On", "on")],
+    );
+    let init_a = add_fn_on_cls(&mut m_enums, rec_a, "func_main_0", FuncRole::ModuleInit);
+    {
+        let _this = add_param(&mut m_enums, init_a);
+        let b = entry_of(&m_enums, init_a);
+        // `ModuleStore`-backed enum `StatusMode` on module slot 0:
+        let obj_s = emit_val(&mut m_enums, b, Op::AllocObject { shape: empty_shape });
+        push_inst(
+            &mut m_enums,
+            b,
+            Op::StoreModuleVar {
+                index: 0,
+                value: obj_s,
+            },
+        );
+        let clos_s = emit_val(
+            &mut m_enums,
+            b,
+            Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
+                body: status_helper,
+                captures: vec![],
+                length: 1,
+            },
+        );
+        let arg_s = emit_val(
+            &mut m_enums,
+            b,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: ModuleVarKind::Local,
+            },
+        );
+        let _ = emit_val(
+            &mut m_enums,
+            b,
+            Op::Call {
+                callee: clos_s,
+                this: None,
+                args: vec![arg_s],
+                kind: CallKind::Direct,
+            },
+        );
+
+        // `LocalDecl`-backed enum `LocalFlag` in own named lexical frame:
+        let sym_lf = m_enums.sym.intern("LocalFlag");
+        let c_lf = m_enums.consts.intern(Const::String(sym_lf));
+        let scope_arr = m_enums.consts.push_array(vec![c_lf]);
+        let _ = emit_val(
+            &mut m_enums,
+            b,
+            Op::NewLexEnvWithName {
+                parent: erek_ir::EnvBase::Current,
+                num_vars: 1,
+                scope_names: scope_arr,
+            },
+        );
+        let obj_lf = emit_val(&mut m_enums, b, Op::AllocObject { shape: empty_shape });
+        push_inst(
+            &mut m_enums,
+            b,
+            Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: obj_lf,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+        );
+        let clos_lf = emit_val(
+            &mut m_enums,
+            b,
+            Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
+                body: local_flag_helper,
+                captures: vec![],
+                length: 1,
+            },
+        );
+        let arg_lf = emit_val(
+            &mut m_enums,
+            b,
+            Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+        );
+        let _ = emit_val(
+            &mut m_enums,
+            b,
+            Op::Call {
+                callee: clos_lf,
+                this: None,
+                args: vec![arg_lf],
+                kind: CallKind::Direct,
+            },
+        );
+        let rd_lf = emit_val(
+            &mut m_enums,
+            b,
+            Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: erek_ir::LexEnvKind::Plain,
+            },
+        );
+        push_inst(&mut m_enums, b, Op::Return { value: Some(rd_lf) });
+    }
+
+    // Interleave non-init top-level functions between `init_a` and `init_b`.
+    for k in 0..4 {
+        let f_mid = add_fn_on_cls(
+            &mut m_enums,
+            rec_a,
+            &format!("helper_between_{k}"),
+            FuncRole::Normal,
+        );
+        let _this = add_param(&mut m_enums, f_mid);
+        let b = entry_of(&m_enums, f_mid);
+        let c = m_enums.consts.push(Const::number((k + 1) as f64));
+        let v = emit_val(&mut m_enums, b, Op::LoadConst(c));
+        push_inst(&mut m_enums, b, Op::Return { value: Some(v) });
+    }
+
+    let prio_helper = add_numeric_enum_closure(
+        &mut m_enums,
+        rec_b,
+        "prio_iife",
+        &[("Low", 10.0), ("High", 20.0)],
+    );
+    let init_b = add_fn_on_cls(&mut m_enums, rec_b, "func_main_0", FuncRole::ModuleInit);
+    {
+        let _this = add_param(&mut m_enums, init_b);
+        let b = entry_of(&m_enums, init_b);
+        let obj_p = emit_val(&mut m_enums, b, Op::AllocObject { shape: empty_shape });
+        push_inst(
+            &mut m_enums,
+            b,
+            Op::StoreModuleVar {
+                index: 1,
+                value: obj_p,
+            },
+        );
+        let clos_p = emit_val(
+            &mut m_enums,
+            b,
+            Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
+                body: prio_helper,
+                captures: vec![],
+                length: 1,
+            },
+        );
+        let arg_p = emit_val(
+            &mut m_enums,
+            b,
+            Op::LoadModuleVar {
+                index: 1,
+                kind: ModuleVarKind::Local,
+            },
+        );
+        let _ = emit_val(
+            &mut m_enums,
+            b,
+            Op::Call {
+                callee: clos_p,
+                this: None,
+                args: vec![arg_p],
+                kind: CallKind::Direct,
+            },
+        );
+        let c_extra = m_enums.consts.push(Const::number(77.0));
+        let v_extra = emit_val(&mut m_enums, b, Op::LoadConst(c_extra));
+        push_inst(
+            &mut m_enums,
+            b,
+            Op::StoreModuleVar {
+                index: 2,
+                value: v_extra,
+            },
+        );
+        let rd_p = emit_val(
+            &mut m_enums,
+            b,
+            Op::LoadModuleVar {
+                index: 1,
+                kind: ModuleVarKind::Local,
+            },
+        );
+        push_inst(&mut m_enums, b, Op::Return { value: Some(rd_p) });
+    }
+
+    let ts_anchor_opts = EmitOptions {
+        ts: true,
+        capture_anchors: true,
+        ..EmitOptions::default()
+    };
+    let enums_small = decompile_module_with_limits(&m_enums, &ts_anchor_opts, small_limits);
+    let enums_unb = decompile_module_with_limits(&m_enums, &ts_anchor_opts, unb_limits);
+    assert_eq!(enums_small.text, enums_unb.text);
+    assert_eq!(enums_small.stats, enums_unb.stats);
+    assert_eq!(enums_small.anchors, enums_unb.anchors);
+    assert!(!enums_small.anchors.is_empty());
+    assert!(
+        enums_small.text.contains("enum StatusMode {")
+            && enums_small.text.contains("enum LocalFlag {")
+            && enums_small.text.contains("enum PriorityKind {"),
+        "expected recovered ModuleStore + LocalDecl enums:\n{}",
+        enums_small.text
+    );
+    assert!(
+        !enums_small.text.contains("let StatusMode;")
+            && !enums_small.text.contains("let PriorityKind;")
+            && enums_small.text.contains("let extraSlot;"),
+        "expected ModuleStore enum predecl suppression while keeping extraSlot:\n{}",
+        enums_small.text
+    );
+
+    // ── Case 2: Two `func_main_0` initializers sharing an enum-shaped helper closure ──
+    let mut m_shared = Module::new();
+    let srec_a = add_cls_with_role(&mut m_shared, "Lpkg/shared_a;", ClassRole::ModuleRecord);
+    let srec_b = add_cls_with_role(&mut m_shared, "Lpkg/shared_b;", ClassRole::ModuleRecord);
+    let empty_obj = m_shared.consts.push_object(vec![]);
+    for sname in ["SharedOne", "SharedTwo"] {
+        let ssym = m_shared.sym.intern(sname);
+        m_shared.exports.push(ExportDecl::Local {
+            local_name: ssym,
+            export_name: ssym,
+        });
+    }
+    let shared_helper = add_numeric_enum_closure(
+        &mut m_shared,
+        srec_a,
+        "shared_enum_like",
+        &[("Alpha", 0.0), ("Beta", 1.0)],
+    );
+
+    for (idx, (rcid, slot_idx)) in [(srec_a, 0u32), (srec_b, 1u32)].into_iter().enumerate() {
+        if idx == 1 {
+            for k in 0..3 {
+                let spacer = add_fn_on_cls(
+                    &mut m_shared,
+                    srec_a,
+                    &format!("spacer_{k}"),
+                    FuncRole::Normal,
+                );
+                let _this = add_param(&mut m_shared, spacer);
+                let sb = entry_of(&m_shared, spacer);
+                let c = m_shared.consts.push(Const::number(k as f64));
+                let v = emit_val(&mut m_shared, sb, Op::LoadConst(c));
+                push_inst(&mut m_shared, sb, Op::Return { value: Some(v) });
+            }
+        }
+        let f_init = add_fn_on_cls(&mut m_shared, rcid, "func_main_0", FuncRole::ModuleInit);
+        let _this = add_param(&mut m_shared, f_init);
+        let b = entry_of(&m_shared, f_init);
+        let obj = emit_val(&mut m_shared, b, Op::AllocObject { shape: empty_obj });
+        push_inst(
+            &mut m_shared,
+            b,
+            Op::StoreModuleVar {
+                index: slot_idx,
+                value: obj,
+            },
+        );
+        let clos = emit_val(
+            &mut m_shared,
+            b,
+            Op::DefineFunc {
+                env: erek_ir::EnvBase::Current,
+                body: shared_helper,
+                captures: vec![],
+                length: 1,
+            },
+        );
+        let arg = emit_val(
+            &mut m_shared,
+            b,
+            Op::LoadModuleVar {
+                index: slot_idx,
+                kind: ModuleVarKind::Local,
+            },
+        );
+        let _ = emit_val(
+            &mut m_shared,
+            b,
+            Op::Call {
+                callee: clos,
+                this: None,
+                args: vec![arg],
+                kind: CallKind::Direct,
+            },
+        );
+        let rd = emit_val(
+            &mut m_shared,
+            b,
+            Op::LoadModuleVar {
+                index: slot_idx,
+                kind: ModuleVarKind::Local,
+            },
+        );
+        push_inst(&mut m_shared, b, Op::Return { value: Some(rd) });
+    }
+
+    let shared_small = decompile_module_with_limits(&m_shared, &ts_anchor_opts, small_limits);
+    let shared_unb = decompile_module_with_limits(&m_shared, &ts_anchor_opts, unb_limits);
+    assert_eq!(shared_small.text, shared_unb.text);
+    assert_eq!(shared_small.stats, shared_unb.stats);
+    assert_eq!(shared_small.anchors, shared_unb.anchors);
+    assert!(
+        !shared_small.text.contains("enum SharedOne")
+            && !shared_small.text.contains("enum SharedTwo"),
+        "shared helper closure must NEVER be misclassified as a single-use enum under small BatchLimits:\n{}",
+        shared_small.text
+    );
+    assert!(
+        shared_small.text.contains("let SharedOne;")
+            && shared_small.text.contains("let SharedTwo;"),
+        "non-enum module slots must remain predeclared:\n{}",
+        shared_small.text
+    );
+
+    // ── Case 3: Custom `DecompileExtension` unwrapping `func_main_0` + orphans + anchors ──
+    let mut m_ext = Module::new();
+    let erec_a = add_cls_with_role(&mut m_ext, "Lpkg/widget_a;", ClassRole::ModuleRecord);
+    let erec_b = add_cls_with_role(&mut m_ext, "Lpkg/widget_b;", ClassRole::ModuleRecord);
+    for wname in ["AlphaWidget", "BetaWidget", "extraWidgetSlot"] {
+        let wsym = m_ext.sym.intern(wname);
+        m_ext.exports.push(ExportDecl::Local {
+            local_name: wsym,
+            export_name: wsym,
+        });
+    }
+
+    for (idx, (rcid, wname, slot_idx)) in
+        [(erec_a, "AlphaWidget", 0u32), (erec_b, "BetaWidget", 1u32)]
+            .into_iter()
+            .enumerate()
+    {
+        let ctor = add_fn_on_cls(&mut m_ext, rcid, wname, FuncRole::Normal);
+        m_ext.func_mut(ctor).unwrap().kind = FunctionKind::Constructor;
+        {
+            let this = add_param(&mut m_ext, ctor);
+            let b = entry_of(&m_ext, ctor);
+            push_inst(&mut m_ext, b, Op::Return { value: Some(this) });
+        }
+        let meth = add_fn_on_cls(&mut m_ext, rcid, "renderBody", FuncRole::Normal);
+        {
+            let _this = add_param(&mut m_ext, meth);
+            let b = entry_of(&m_ext, meth);
+            let orphan_v = emit_val(
+                &mut m_ext,
+                b,
+                Op::GetLexVar {
+                    env: erek_ir::EnvBase::Current,
+                    level: 3,
+                    slot: (idx + 1) as u16,
+                    kind: erek_ir::LexEnvKind::Plain,
+                },
+            );
+            push_inst(
+                &mut m_ext,
+                b,
+                Op::Return {
+                    value: Some(orphan_v),
+                },
+            );
+        }
+        let f_main = add_fn_on_cls(&mut m_ext, rcid, "func_main_0", FuncRole::ModuleInit);
+        {
+            let _this = add_param(&mut m_ext, f_main);
+            let b = entry_of(&m_ext, f_main);
+            let bw_sym = m_ext.sym.intern("BaseWidget");
+            let bw = emit_val(
+                &mut m_ext,
+                b,
+                Op::TryGetGlobal {
+                    name: bw_sym,
+                    default: None,
+                },
+            );
+            let msym = m_ext.sym.intern("renderBody");
+            let ck = m_ext.consts.intern(Const::String(msym));
+            let cm = m_ext.consts.intern(Const::method_ref(meth));
+            let members = m_ext.consts.push_array(vec![ck, cm]);
+            let cls = emit_val(
+                &mut m_ext,
+                b,
+                Op::DefineClass(Box::new(erek_ir::DefineClassData {
+                    ctor,
+                    heritage: Some(bw),
+                    members,
+                    member_attrs: vec![],
+                    count: 1,
+                })),
+            );
+            push_inst(
+                &mut m_ext,
+                b,
+                Op::StoreModuleVar {
+                    index: slot_idx,
+                    value: cls,
+                },
+            );
+            if idx == 1 {
+                let c_ex = m_ext.consts.push(Const::number(42.0));
+                let v_ex = emit_val(&mut m_ext, b, Op::LoadConst(c_ex));
+                push_inst(
+                    &mut m_ext,
+                    b,
+                    Op::StoreModuleVar {
+                        index: 2,
+                        value: v_ex,
+                    },
+                );
+            }
+            push_inst(&mut m_ext, b, Op::Return { value: None });
+        }
+
+        let f_non_init = add_fn_on_cls(
+            &mut m_ext,
+            rcid,
+            &format!("non_init_worker_{idx}"),
+            FuncRole::Normal,
+        );
+        {
+            for _ in 0..3 {
+                add_param(&mut m_ext, f_non_init);
+            }
+            let b = entry_of(&m_ext, f_non_init);
+            let orphan_ext = emit_val(
+                &mut m_ext,
+                b,
+                Op::GetLexVar {
+                    env: erek_ir::EnvBase::Current,
+                    level: 4,
+                    slot: idx as u16,
+                    kind: erek_ir::LexEnvKind::Plain,
+                },
+            );
+            push_inst(
+                &mut m_ext,
+                b,
+                Op::Return {
+                    value: Some(orphan_ext),
+                },
+            );
+        }
+    }
+
+    let ext_anchor_opts = EmitOptions {
+        extension: Some(std::sync::Arc::new(MockWidgetExtension)),
+        capture_anchors: true,
+        ..EmitOptions::default()
+    };
+    let ext_small = decompile_module_with_limits(&m_ext, &ext_anchor_opts, small_limits);
+    let ext_unb = decompile_module_with_limits(&m_ext, &ext_anchor_opts, unb_limits);
+    assert_eq!(ext_small.text, ext_unb.text);
+    assert_eq!(ext_small.stats, ext_unb.stats);
+    assert_eq!(ext_small.anchors, ext_unb.anchors);
+    assert!(!ext_small.anchors.is_empty());
+    assert!(
+        ext_small.text.contains("@Widget\ncomponent AlphaWidget")
+            && ext_small.text.contains("@Widget\ncomponent BetaWidget")
+            && !ext_small.text.contains("let AlphaWidget;")
+            && !ext_small.text.contains("let BetaWidget;")
+            && ext_small.text.contains("let extraWidgetSlot;")
+            && ext_small.text.contains("/* orphan lexenv slot (G1) */"),
+        "unexpected extension + orphan output:\n{}",
+        ext_small.text
+    );
+}
+
+#[test]
+fn two_phase_extension_hooks_forensic_forwarding_prepared_decompile_and_decorator_skip_overlay() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use erek_ir::SymbolOverlay;
+    use erek_ir::module::{ClassRole, FuncRole};
+    use erek_ir::op::ModuleVarKind;
+    use erek_ir::symbol::SymbolOverlayParts;
+
+    // 1. Non-cloning `ClassDecoratorPlan` skip overlay queries and mutations.
+    let mut skip_plan = crate::decorators::ClassDecoratorPlan::default();
+    assert!(!skip_plan.is_consumed_node_at(&[], 2));
+    assert!(!skip_plan.is_consumed_leaf_at(&[1, 0], 3));
+    assert!(!skip_plan.is_dead_helper("__decorate"));
+
+    skip_plan.mark_consumed_node(Vec::new(), 2);
+    skip_plan.mark_consumed_node(vec![0, 0], 1);
+    skip_plan.mark_consumed_leaf(vec![0], 1);
+    skip_plan.mark_consumed_leaf(vec![1, 0], 0);
+    skip_plan.mark_dead_helper("__decorate".to_string());
+    skip_plan.mark_dead_helper("class_".to_string());
+
+    assert!(skip_plan.is_consumed_root_node(2));
+    assert!(skip_plan.is_consumed_node_at(&[], 2));
+    assert!(skip_plan.is_consumed_node_at(&[0, 0], 1));
+    assert!(!skip_plan.is_consumed_node_at(&[0, 0], 0));
+    assert!(skip_plan.is_consumed_root_leaf(0, 1));
+    assert!(skip_plan.is_consumed_leaf_at(&[0], 1));
+    assert!(skip_plan.is_consumed_leaf_at(&[1, 0], 0));
+    assert!(!skip_plan.is_consumed_leaf_at(&[1, 0], 2));
+    assert!(skip_plan.is_dead_helper("__decorate"));
+    assert!(skip_plan.is_dead_helper("class"));
+    assert!(skip_plan.is_dead_helper("class_"));
+    assert!(!skip_plan.is_dead_helper("otherHelper"));
+
+    let mut overlay_nodes = vec![
+        SNode::Stmts(vec![
+            Leaf::Decl {
+                name: "__decorate".to_string(),
+                mutable: false,
+                value: Some(num(1.0)),
+            },
+            Leaf::Raw(Stmt::Expr(id("plumbing_leaf"))),
+            Leaf::Raw(Stmt::Expr(id("keep_leaf"))),
+        ]),
+        SNode::Try {
+            body: vec![SNode::Stmts(vec![
+                Leaf::Raw(Stmt::Expr(id("try_plumbing"))),
+                Leaf::Raw(Stmt::Expr(id("try_keep"))),
+            ])],
+            catches: Vec::new(),
+            finally: None,
+            note: None,
+        },
+        SNode::If {
+            cond: id("r"),
+            then: vec![SNode::Stmts(vec![Leaf::Raw(Stmt::Expr(id("dead_if")))])],
+            otherwise: Vec::new(),
+        },
+    ];
+    skip_plan.strip_consumed(&mut overlay_nodes);
+    assert_eq!(overlay_nodes.len(), 2);
+    assert_eq!(
+        overlay_nodes[0],
+        SNode::Stmts(vec![Leaf::Raw(Stmt::Expr(id("keep_leaf")))])
+    );
+
+    // 2. Two-phase `DecompileExtension` discovery (`scan_module`), parallel batch
+    //    `analyze_func` + `plan_func`, `planned_suppressed_let_names`, and
+    //    `ForensicExtensionWrapper` forwarding.
+    #[derive(Debug)]
+    struct MockScanPayload {
+        fn_count: usize,
+        has_overlay: bool,
+    }
+
+    #[derive(Debug)]
+    struct MockInitPlan {
+        widget_names: BTreeSet<String>,
+        saw_sibling_ctor_in_batch: bool,
+        scan_fn_count: usize,
+    }
+
+    #[derive(Debug, Default)]
+    struct TwoPhaseMockExtension {
+        scan_calls: AtomicUsize,
+        analyze_calls: AtomicUsize,
+        plan_calls: AtomicUsize,
+        planned_let_calls: AtomicUsize,
+        fallback_let_calls: AtomicUsize,
+    }
+
+    impl DecompileExtension for TwoPhaseMockExtension {
+        fn scan_module(
+            &self,
+            module: &Module,
+            overlay: Option<&SymbolOverlay>,
+        ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+            self.scan_calls.fetch_add(1, Ordering::Relaxed);
+            Some(Arc::new(MockScanPayload {
+                fn_count: module.functions.len(),
+                has_overlay: overlay.is_some(),
+            }))
+        }
+
+        fn scan_approx_heap_bytes(&self, scan: &(dyn std::any::Any + Send + Sync)) -> u64 {
+            if let Some(payload) = scan.downcast_ref::<MockScanPayload>() {
+                4096 + (payload.fn_count as u64) * 64 + u64::from(payload.has_overlay) * 128
+            } else {
+                0
+            }
+        }
+
+        fn analyze_func(
+            &self,
+            module: &Module,
+            scan: Option<&(dyn std::any::Any + Send + Sync)>,
+            func: FuncId,
+            _pre: &PreparedFunc,
+        ) -> u8 {
+            self.analyze_calls.fetch_add(1, Ordering::Relaxed);
+            assert!(
+                scan.and_then(|s| s.downcast_ref::<MockScanPayload>())
+                    .is_some()
+            );
+            let is_init = module.func(func).is_some_and(|fd| {
+                fd.role.is_module_init() || sym_str(module, fd.name) == "func_main_0"
+            });
+            if is_init { 0x2A } else { 0x11 }
+        }
+
+        fn plan_func<'a>(
+            &self,
+            module: &'a Module,
+            scan: Option<&'a (dyn std::any::Any + Send + Sync)>,
+            func: FuncId,
+            pre: &'a PreparedFunc,
+            lookup_prepared: &dyn Fn(FuncId) -> Option<&'a PreparedFunc>,
+        ) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+            let is_init = module.func(func).is_some_and(|fd| {
+                fd.role.is_module_init() || sym_str(module, fd.name) == "func_main_0"
+            });
+            if !is_init {
+                return None;
+            }
+            self.plan_calls.fetch_add(1, Ordering::Relaxed);
+            let scan_fn_count = scan
+                .and_then(|s| s.downcast_ref::<MockScanPayload>())
+                .map_or(0, |p| p.fn_count);
+            let mut widget_names = BTreeSet::new();
+            let mut saw_sibling_ctor_in_batch = false;
+            for node in pre.body() {
+                if let SNode::Stmts(leaves) = node {
+                    for leaf in leaves {
+                        if let Leaf::Raw(Stmt::Declare {
+                            name,
+                            value:
+                                Expr::Class {
+                                    name: cname, ctor, ..
+                                },
+                            ..
+                        }) = leaf
+                        {
+                            let key = if cname.is_empty() { name } else { cname };
+                            widget_names.insert(key.clone());
+                            if lookup_prepared(*ctor).is_some() {
+                                saw_sibling_ctor_in_batch = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if widget_names.is_empty() {
+                return None;
+            }
+            Some(Box::new(MockInitPlan {
+                widget_names,
+                saw_sibling_ctor_in_batch,
+                scan_fn_count,
+            }))
+        }
+
+        fn main_suppressed_let_names(&self, pre: &PreparedFunc) -> BTreeSet<String> {
+            self.fallback_let_calls.fetch_add(1, Ordering::Relaxed);
+            let mut out = BTreeSet::new();
+            for node in pre.body() {
+                if let SNode::Stmts(leaves) = node {
+                    for leaf in leaves {
+                        if let Leaf::Raw(Stmt::Declare {
+                            name,
+                            value: Expr::Class { name: cname, .. },
+                            ..
+                        }) = leaf
+                        {
+                            let key = if cname.is_empty() { name } else { cname };
+                            out.insert(key.clone());
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        fn planned_suppressed_let_names(
+            &self,
+            plan: &(dyn std::any::Any + Send + Sync),
+            _pre: &PreparedFunc,
+        ) -> BTreeSet<String> {
+            self.planned_let_calls.fetch_add(1, Ordering::Relaxed);
+            plan.downcast_ref::<MockInitPlan>()
+                .map(|p| p.widget_names.clone())
+                .unwrap_or_default()
+        }
+
+        fn try_emit_module_init(
+            &self,
+            em: &mut Emitter<'_>,
+            func: FuncId,
+            out: &mut String,
+        ) -> bool {
+            assert_eq!(em.ext_func_memo(func), 0x2A);
+            let scan_fns = em
+                .extension_module_scan()
+                .and_then(|s| s.downcast_ref::<MockScanPayload>())
+                .map_or(0, |p| p.fn_count);
+            assert!(scan_fns >= 4);
+            assert!(em.peek_ext_plan(func).is_some());
+            let Some(boxed) = em.take_ext_plan(func) else {
+                return false;
+            };
+            assert!(em.peek_ext_plan(func).is_none());
+            let Some(plan) = boxed.downcast_ref::<MockInitPlan>() else {
+                return false;
+            };
+            assert!(plan.saw_sibling_ctor_in_batch);
+            assert_eq!(plan.scan_fn_count, scan_fns);
+
+            let (rf, _body) = em.func_nodes(func, true);
+            em.stats_mut().functions += 1;
+            em.set_current_fn_has_fallback(false);
+            em.set_current_kind(rf.kind);
+            for w in &plan.widget_names {
+                out.push_str(&format!("panel {w} {{}}\n"));
+            }
+            true
+        }
+    }
+
+    let mut m = Module::new();
+    for (ri, (desc, wname)) in [("Lapp/one;", "OnePanel"), ("Lapp/two;", "TwoPanel")]
+        .into_iter()
+        .enumerate()
+    {
+        let cid = ClassId::new(m.classes.len() as u32);
+        let dsym = m.sym.intern(desc);
+        let mut cls = ClassData::new(dsym, dsym);
+        cls.role = ClassRole::ModuleRecord;
+        m.classes.push(cls);
+
+        let add_f = |m: &mut Module, name: &str, kind: FunctionKind, role: FuncRole| -> FuncId {
+            let fsym = m.sym.intern(name);
+            let fid = FuncId::new(m.functions.len() as u32);
+            let mut fd = FunctionData::new(cid, fsym, kind);
+            fd.role = role;
+            m.functions.push(fd);
+            m.classes[cid.index()].methods.push(fid);
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            m.func_mut(fid).unwrap().blocks.push(bid);
+            for _ in 0..3 {
+                add_param(m, fid);
+            }
+            fid
+        };
+
+        let ctor = add_f(&mut m, wname, FunctionKind::Constructor, FuncRole::Normal);
+        {
+            let b = entry_of(&m, ctor);
+            let this_v = m.func(ctor).unwrap().params[2];
+            push_inst(
+                &mut m,
+                b,
+                Op::Return {
+                    value: Some(this_v),
+                },
+            );
+        }
+        let f_main = add_f(
+            &mut m,
+            "func_main_0",
+            FunctionKind::Function,
+            FuncRole::ModuleInit,
+        );
+        {
+            let b = entry_of(&m, f_main);
+            let empty_members = m.consts.push_array(vec![]);
+            let cls_v = emit_val(
+                &mut m,
+                b,
+                Op::DefineClass(Box::new(erek_ir::DefineClassData {
+                    ctor,
+                    heritage: None,
+                    members: empty_members,
+                    member_attrs: vec![],
+                    count: 0,
+                })),
+            );
+            push_inst(
+                &mut m,
+                b,
+                Op::StoreModuleVar {
+                    index: ri as u32,
+                    value: cls_v,
+                },
+            );
+            let rd = emit_val(
+                &mut m,
+                b,
+                Op::LoadModuleVar {
+                    index: ri as u32,
+                    kind: ModuleVarKind::Local,
+                },
+            );
+            let wsym = m.sym.intern(wname);
+            push_inst(
+                &mut m,
+                b,
+                Op::ThrowUndefinedIfHoleWithName {
+                    name: wsym,
+                    value: rd,
+                },
+            );
+            push_inst(&mut m, b, Op::Return { value: None });
+        }
+    }
+
+    let ext = Arc::new(TwoPhaseMockExtension::default());
+    let opts = EmitOptions {
+        extension: Some(ext.clone()),
+        ..EmitOptions::default()
+    };
+
+    // Single-file decompilation: `scan_module` runs ONCE; Slim Pass 1 calls
+    // `main_suppressed_let_names` on `func_main_0` without running `analyze_func` /
+    // `plan_func` twice across the module (`analyze_calls == 4`, `plan_calls == 2`).
+    let single_out = decompile_module(&m, &opts);
+    assert_eq!(ext.scan_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(ext.fallback_let_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(ext.planned_let_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(ext.analyze_calls.load(Ordering::Relaxed), 4);
+    assert_eq!(ext.plan_calls.load(Ordering::Relaxed), 2);
+    assert!(
+        single_out.text.contains("panel OnePanel {}")
+            && single_out.text.contains("panel TwoPanel {}")
+            && !single_out.text.contains("let OnePanel;")
+            && !single_out.text.contains("let TwoPanel;"),
+        "unexpected single output:\n{}",
+        single_out.text
+    );
+
+    // Multi-file `--split-modules`: `scan_module` runs ONCE across all split files
+    // and uses `planned_suppressed_let_names` (`0` calls to `main_suppressed_let_names`)!
+    ext.scan_calls.store(0, Ordering::Relaxed);
+    ext.fallback_let_calls.store(0, Ordering::Relaxed);
+    ext.planned_let_calls.store(0, Ordering::Relaxed);
+    let split_out = crate::split::decompile_module_split(&m, &opts);
+    assert_eq!(split_out.files.len(), 2);
+    assert_eq!(
+        ext.scan_calls.load(Ordering::Relaxed),
+        1,
+        "scan_module must execute once across multi-file decompile_module_split"
+    );
+    assert_eq!(ext.fallback_let_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(ext.planned_let_calls.load(Ordering::Relaxed), 2);
+    assert!(
+        split_out.files[0].text.contains("panel OnePanel {}")
+            && !split_out.files[0].text.contains("let OnePanel;")
+            && split_out.files[1].text.contains("panel TwoPanel {}")
+            && !split_out.files[1].text.contains("let TwoPanel;")
+    );
+
+    // `ForensicExtensionWrapper` (`with_forensic(true)`) forwards all 5 new hooks.
+    ext.scan_calls.store(0, Ordering::Relaxed);
+    ext.fallback_let_calls.store(0, Ordering::Relaxed);
+    ext.planned_let_calls.store(0, Ordering::Relaxed);
+    let forensic_opts = opts.clone().with_forensic(true);
+    let forensic_out = decompile_module(&m, &forensic_opts);
+    assert_eq!(ext.scan_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(ext.fallback_let_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(forensic_out.text, single_out.text);
+    ext.scan_calls.store(0, Ordering::Relaxed);
+    ext.fallback_let_calls.store(0, Ordering::Relaxed);
+    let forensic_split_out = crate::split::decompile_module_split(&m, &forensic_opts);
+    assert_eq!(ext.scan_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(ext.fallback_let_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(ext.planned_let_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(forensic_split_out.files, split_out.files);
+
+    // `PreparedDecompile` caches `scan_module`, accounts `scan_approx_heap_bytes`,
+    // shares scan across same-overlay `replan_split` and forensic toggles, and
+    // re-scans once when `SymbolOverlay` changes.
+    ext.scan_calls.store(0, Ordering::Relaxed);
+    let base_no_ext = crate::PreparedDecompile::new(&m, &EmitOptions::default());
+    let prep = crate::PreparedDecompile::new(&m, &opts);
+    assert_eq!(ext.scan_calls.load(Ordering::Relaxed), 1);
+    assert!(
+        prep.approx_heap_bytes() >= base_no_ext.approx_heap_bytes() + 4096,
+        "approx_heap_bytes must include scan_approx_heap_bytes ({} vs {})",
+        prep.approx_heap_bytes(),
+        base_no_ext.approx_heap_bytes()
+    );
+
+    // All queries against `prep` with `&opts` or `&forensic_opts` reuse cached scan (`0` new scans):
+    let fn_res = prep.decompile_function(&m, FuncId::new(1), &opts).unwrap();
+    assert!(fn_res.text.contains("panel OnePanel {}"));
+    let entry_res = prep.decompile_split_entry(&m, 0, &opts).unwrap().unwrap();
+    assert_eq!(entry_res, split_out.files[0]);
+    let mod_res = prep.try_decompile_module(&m, &forensic_opts).unwrap();
+    assert_eq!(mod_res.text, single_out.text);
+    let sp_res = prep.try_decompile_split(&m, &opts).unwrap();
+    assert_eq!(sp_res.files, split_out.files);
+    assert_eq!(
+        ext.scan_calls.load(Ordering::Relaxed),
+        1,
+        "PreparedDecompile queries must reuse cached scan_module payload"
+    );
+
+    // Same-overlay `replan_split` reuses cached scan without double-charging it
+    // in `split_plan_approx_heap_bytes()`; new-overlay `replan_split` scans once:
+    let same_replan = prep.replan_split(&m, &forensic_opts);
+    assert_eq!(ext.scan_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(same_replan.approx_heap_bytes(), prep.approx_heap_bytes());
+    assert!(
+        prep.split_plan_approx_heap_bytes() >= same_replan.split_plan_approx_heap_bytes() + 4096,
+        "replan_split reusing ext_module_scan must not double-charge shared scan bytes ({} vs {})",
+        prep.split_plan_approx_heap_bytes(),
+        same_replan.split_plan_approx_heap_bytes()
+    );
+
+    let ov = Arc::new(SymbolOverlay::from_parts(SymbolOverlayParts {
+        covered_classes: vec![true, true],
+        record_segment_fallbacks: BTreeMap::from([("one".to_owned(), "Home".to_owned())]),
+        ..SymbolOverlayParts::default()
+    }));
+    let ov_opts = EmitOptions {
+        symbol_overlay: Some(ov),
+        ..opts.clone()
+    };
+    let ov_replan = prep.replan_split(&m, &ov_opts);
+    assert_eq!(
+        ext.scan_calls.load(Ordering::Relaxed),
+        2,
+        "replan_split with distinct SymbolOverlay must re-scan once"
+    );
+    assert_eq!(
+        prep.approx_heap_bytes() - prep.split_plan_approx_heap_bytes(),
+        ov_replan.approx_heap_bytes() - ov_replan.split_plan_approx_heap_bytes(),
+        "shared DecompileIndex footprint must remain invariant across overlay replan"
+    );
+}
+
+#[test]
+fn pass1_slim_pruning_matches_unpruned_pass1_and_prepares_class_methods_once() {
+    use erek_ir::function::{Edge, EdgeKind};
+    use erek_ir::module::{ClassRole, FuncRole};
+    use erek_ir::op::{EnvBase, LexEnvKind, ModuleVarKind};
+
+    let tight_limits = BatchLimits {
+        max_insts: 1,
+        max_funcs: 1,
+    };
+    let default_limits = BatchLimits::default();
+
+    let add_record_cls = |m: &mut Module, desc: &str| -> ClassId {
+        let cid = ClassId::new(m.classes.len() as u32);
+        let s = m.sym.intern(desc);
+        let mut cls = ClassData::new(s, s);
+        cls.role = ClassRole::ModuleRecord;
+        m.classes.push(cls);
+        cid
+    };
+    let add_fn_on_cls =
+        |m: &mut Module, cid: ClassId, name: &str, kind: FunctionKind, role: FuncRole| -> FuncId {
+            let sym = m.sym.intern(name);
+            let fid = FuncId::new(m.functions.len() as u32);
+            let mut fd = FunctionData::new(cid, sym, kind);
+            fd.role = role;
+            m.functions.push(fd);
+            m.classes[cid.index()].methods.push(fid);
+            let b = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            m.func_mut(fid).unwrap().blocks.push(b);
+            fid
+        };
+    let add_block = |m: &mut Module, fid: FuncId| -> BlockId {
+        let b = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        m.func_mut(fid).unwrap().blocks.push(b);
+        b
+    };
+
+    let ext_opts = EmitOptions {
+        extension: Some(std::sync::Arc::new(MockWidgetExtension)),
+        capture_anchors: true,
+        ..EmitOptions::default()
+    };
+
+    // ── 1. Unwrapped `func_main_0` declaring root `let v0_0 = "TAG"` captured by
+    //       10 class methods, each with method-entry `let v1_0 = this` captured by
+    //       a nested arrow closure: Slim Pass 1 must skip ALL 10 methods, ALL 10
+    //       arrows, and the constructor (`prepare_count == 1`), matching unpruned! ──
+    let mut m_slim = Module::new();
+    let cid1 = add_record_cls(&mut m_slim, "Lpkg/slim_ten;");
+    for ename in ["TenWidget", "extraTenSlot"] {
+        let esym = m_slim.sym.intern(ename);
+        m_slim.exports.push(ExportDecl::Local {
+            local_name: esym,
+            export_name: esym,
+        });
+    }
+    let ctor1 = add_fn_on_cls(
+        &mut m_slim,
+        cid1,
+        "TenWidget",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+    );
+    {
+        let this_v = add_param(&mut m_slim, ctor1);
+        let b = entry_of(&m_slim, ctor1);
+        push_inst(
+            &mut m_slim,
+            b,
+            Op::Return {
+                value: Some(this_v),
+            },
+        );
+    }
+
+    let mut methods1 = Vec::with_capacity(10);
+    let mut arrows1 = Vec::with_capacity(10);
+    let mut member_cids = Vec::with_capacity(20);
+    let prop_sym = m_slim.sym.intern("label");
+    for k in 0..10 {
+        let arrow_f = add_fn_on_cls(
+            &mut m_slim,
+            cid1,
+            "",
+            FunctionKind::Function,
+            FuncRole::Normal,
+        );
+        {
+            let _this = add_param(&mut m_slim, arrow_f);
+            let ab = entry_of(&m_slim, arrow_f);
+            let lex_this = emit_val(
+                &mut m_slim,
+                ab,
+                Op::GetLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let prop_v = emit_val(
+                &mut m_slim,
+                ab,
+                Op::LoadProp {
+                    object: lex_this,
+                    name: prop_sym,
+                },
+            );
+            let root_tag = emit_val(
+                &mut m_slim,
+                ab,
+                Op::GetLexVar {
+                    env: EnvBase::Current,
+                    level: 1,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let sum = emit_val(
+                &mut m_slim,
+                ab,
+                Op::BinaryOp {
+                    op: BinOp::Add,
+                    lhs: prop_v,
+                    rhs: root_tag,
+                },
+            );
+            push_inst(&mut m_slim, ab, Op::Return { value: Some(sum) });
+        }
+        arrows1.push(arrow_f);
+
+        let mname = format!("renderPart{k}");
+        let meth_f = add_fn_on_cls(
+            &mut m_slim,
+            cid1,
+            &mname,
+            FunctionKind::Function,
+            FuncRole::Normal,
+        );
+        {
+            let this_p = add_param(&mut m_slim, meth_f);
+            let mb = entry_of(&m_slim, meth_f);
+            let _ = emit_val(
+                &mut m_slim,
+                mb,
+                Op::NewLexEnv {
+                    parent: EnvBase::Current,
+                    num_vars: 1,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            push_inst(
+                &mut m_slim,
+                mb,
+                Op::PutLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    value: this_p,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let clos = emit_val(
+                &mut m_slim,
+                mb,
+                Op::DefineFunc {
+                    env: EnvBase::Current,
+                    body: arrow_f,
+                    captures: vec![],
+                    length: 0,
+                },
+            );
+            let res = emit_val(
+                &mut m_slim,
+                mb,
+                Op::Call {
+                    callee: clos,
+                    this: None,
+                    args: vec![],
+                    kind: CallKind::Direct,
+                },
+            );
+            push_inst(&mut m_slim, mb, Op::Return { value: Some(res) });
+        }
+        methods1.push(meth_f);
+        let msym = m_slim.sym.intern(&mname);
+        member_cids.push(m_slim.consts.intern(Const::String(msym)));
+        member_cids.push(m_slim.consts.intern(Const::method_ref(meth_f)));
+    }
+
+    let f_main1 = add_fn_on_cls(
+        &mut m_slim,
+        cid1,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+    );
+    {
+        let _this = add_param(&mut m_slim, f_main1);
+        let b = entry_of(&m_slim, f_main1);
+        let _ = emit_val(
+            &mut m_slim,
+            b,
+            Op::NewLexEnv {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let tag_sym = m_slim.sym.intern("TAG");
+        let tag_c = m_slim.consts.push(Const::String(tag_sym));
+        let tag_v = emit_val(&mut m_slim, b, Op::LoadConst(tag_c));
+        push_inst(
+            &mut m_slim,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: tag_v,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let bw_sym = m_slim.sym.intern("BaseWidget");
+        let bw = emit_val(
+            &mut m_slim,
+            b,
+            Op::TryGetGlobal {
+                name: bw_sym,
+                default: None,
+            },
+        );
+        let members_arr = m_slim.consts.push_array(member_cids);
+        let cls_v = emit_val(
+            &mut m_slim,
+            b,
+            Op::DefineClass(Box::new(erek_ir::DefineClassData {
+                ctor: ctor1,
+                heritage: Some(bw),
+                members: members_arr,
+                member_attrs: vec![],
+                count: 10,
+            })),
+        );
+        push_inst(
+            &mut m_slim,
+            b,
+            Op::StoreModuleVar {
+                index: 0,
+                value: cls_v,
+            },
+        );
+        let extra_c = m_slim.consts.push(Const::number(5.0));
+        let extra_v = emit_val(&mut m_slim, b, Op::LoadConst(extra_c));
+        push_inst(
+            &mut m_slim,
+            b,
+            Op::StoreModuleVar {
+                index: 1,
+                value: extra_v,
+            },
+        );
+        push_inst(&mut m_slim, b, Op::Return { value: None });
+    }
+
+    let (pruned1, counts1) = crate::emit::prepare_count_tracker::measure(&m_slim, || {
+        decompile_module_with_limits(&m_slim, &ext_opts, default_limits)
+    });
+    let unpruned1 = crate::emit::decompile_module_unpruned_pass1_with_limits(
+        &m_slim,
+        &ext_opts,
+        default_limits,
+    );
+    let pruned1_tight = decompile_module_with_limits(&m_slim, &ext_opts, tight_limits);
+    assert_eq!(pruned1.text, unpruned1.text);
+    assert_eq!(pruned1.stats, unpruned1.stats);
+    assert_eq!(pruned1.anchors, unpruned1.anchors);
+    assert_eq!(pruned1_tight.text, unpruned1.text);
+    assert_eq!(pruned1_tight.stats, unpruned1.stats);
+    assert_eq!(pruned1_tight.anchors, unpruned1.anchors);
+    assert!(
+        !pruned1.text.contains("/* orphan lexenv slot (G1) */")
+            && !pruned1.text.contains("let TenWidget;")
+            && pruned1.text.contains("let extraTenSlot;")
+            && pruned1.text.contains("() =>"),
+        "unexpected Slim Pass-1 widget output:\n{}",
+        pruned1.text
+    );
+    assert_eq!(
+        counts1.get(&(f_main1, true)),
+        Some(&2),
+        "func_main_0 must be prepared once in Slim Pass 1 and once in Pass 2: {counts1:?}"
+    );
+    assert_eq!(
+        counts1.get(&(ctor1, false)),
+        Some(&1),
+        "class constructor must be prepared ONLY ONCE across the entire run: {counts1:?}"
+    );
+    for (k, (&mf, &af)) in methods1.iter().zip(arrows1.iter()).enumerate() {
+        assert_eq!(
+            counts1.get(&(mf, false)),
+            Some(&1),
+            "class method {k} must be skipped in Slim Pass 1 and prepared ONLY ONCE: {counts1:?}"
+        );
+        assert_eq!(
+            counts1.get(&(af, false)),
+            Some(&1),
+            "nested arrow {k} must be skipped in Slim Pass 1 and prepared ONLY ONCE: {counts1:?}"
+        );
+    }
+
+    // ── 2. Nested loop `NewLexEnv` writing `v1_2` only from an inner closure:
+    //       Stage 1B must escalate the component and emit `let v1_2; /* orphan lexenv slot (G1) */`! ──
+    let mut m_loop = Module::new();
+    let cid2 = add_record_cls(&mut m_loop, "Lpkg/loop_orphan;");
+    {
+        let esym = m_loop.sym.intern("LoopWidget");
+        m_loop.exports.push(ExportDecl::Local {
+            local_name: esym,
+            export_name: esym,
+        });
+    }
+    let ctor2 = add_fn_on_cls(
+        &mut m_loop,
+        cid2,
+        "LoopWidget",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+    );
+    {
+        let this_v = add_param(&mut m_loop, ctor2);
+        let b = entry_of(&m_loop, ctor2);
+        push_inst(
+            &mut m_loop,
+            b,
+            Op::Return {
+                value: Some(this_v),
+            },
+        );
+    }
+    let inner_writer = add_fn_on_cls(
+        &mut m_loop,
+        cid2,
+        "loop_inner_writer",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let _this = add_param(&mut m_loop, inner_writer);
+        let ib = entry_of(&m_loop, inner_writer);
+        let c42 = m_loop.consts.push(Const::number(42.0));
+        let v42 = emit_val(&mut m_loop, ib, Op::LoadConst(c42));
+        push_inst(
+            &mut m_loop,
+            ib,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 2,
+                value: v42,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let rd = emit_val(
+            &mut m_loop,
+            ib,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 2,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        push_inst(&mut m_loop, ib, Op::Return { value: Some(rd) });
+    }
+    let loop_meth = add_fn_on_cls(
+        &mut m_loop,
+        cid2,
+        "runLoop",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let _this = add_param(&mut m_loop, loop_meth);
+        let cond_p = add_param(&mut m_loop, loop_meth);
+        let b_entry = entry_of(&m_loop, loop_meth);
+        let b_loop = add_block(&mut m_loop, loop_meth);
+        let b_exit = add_block(&mut m_loop, loop_meth);
+        push_inst(&mut m_loop, b_entry, Op::Branch { dest: b_loop });
+        m_loop.block_mut(b_loop).unwrap().preds.push(Edge {
+            from: b_entry,
+            kind: EdgeKind::Normal,
+        });
+
+        let _ = emit_val(
+            &mut m_loop,
+            b_loop,
+            Op::NewLexEnv {
+                parent: EnvBase::Current,
+                num_vars: 3,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let clos = emit_val(
+            &mut m_loop,
+            b_loop,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: inner_writer,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        let _ = emit_val(
+            &mut m_loop,
+            b_loop,
+            Op::Call {
+                callee: clos,
+                this: None,
+                args: vec![],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(&mut m_loop, b_loop, Op::PopLexEnv);
+        push_inst(
+            &mut m_loop,
+            b_loop,
+            Op::CondBranch {
+                cond: cond_p,
+                true_dest: b_loop,
+                false_dest: b_exit,
+            },
+        );
+        m_loop.block_mut(b_loop).unwrap().preds.push(Edge {
+            from: b_loop,
+            kind: EdgeKind::Normal,
+        });
+        m_loop.block_mut(b_exit).unwrap().preds.push(Edge {
+            from: b_loop,
+            kind: EdgeKind::Normal,
+        });
+        push_inst(&mut m_loop, b_exit, Op::Return { value: None });
+    }
+    let f_main2 = add_fn_on_cls(
+        &mut m_loop,
+        cid2,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+    );
+    {
+        let _this = add_param(&mut m_loop, f_main2);
+        let b = entry_of(&m_loop, f_main2);
+        let _ = emit_val(
+            &mut m_loop,
+            b,
+            Op::NewLexEnv {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let c0 = m_loop.consts.push(Const::number(1.0));
+        let v0 = emit_val(&mut m_loop, b, Op::LoadConst(c0));
+        push_inst(
+            &mut m_loop,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: v0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let bw_sym = m_loop.sym.intern("BaseWidget");
+        let bw = emit_val(
+            &mut m_loop,
+            b,
+            Op::TryGetGlobal {
+                name: bw_sym,
+                default: None,
+            },
+        );
+        let msym = m_loop.sym.intern("runLoop");
+        let ck = m_loop.consts.intern(Const::String(msym));
+        let cm = m_loop.consts.intern(Const::method_ref(loop_meth));
+        let members = m_loop.consts.push_array(vec![ck, cm]);
+        let cls_v = emit_val(
+            &mut m_loop,
+            b,
+            Op::DefineClass(Box::new(erek_ir::DefineClassData {
+                ctor: ctor2,
+                heritage: Some(bw),
+                members,
+                member_attrs: vec![],
+                count: 1,
+            })),
+        );
+        push_inst(
+            &mut m_loop,
+            b,
+            Op::StoreModuleVar {
+                index: 0,
+                value: cls_v,
+            },
+        );
+        push_inst(&mut m_loop, b, Op::Return { value: None });
+    }
+
+    let (pruned2, counts2) = crate::emit::prepare_count_tracker::measure(&m_loop, || {
+        decompile_module_with_limits(&m_loop, &ext_opts, default_limits)
+    });
+    let unpruned2 = crate::emit::decompile_module_unpruned_pass1_with_limits(
+        &m_loop,
+        &ext_opts,
+        default_limits,
+    );
+    assert_eq!(pruned2.text, unpruned2.text);
+    assert_eq!(pruned2.stats, unpruned2.stats);
+    assert_eq!(pruned2.anchors, unpruned2.anchors);
+    assert!(
+        pruned2
+            .text
+            .contains("let v1_2; /* orphan lexenv slot (G1) */"),
+        "expected Stage-1B escalation to recover loop orphan v1_2:\n{}",
+        pruned2.text
+    );
+    assert_eq!(
+        counts2.get(&(inner_writer, false)),
+        Some(&2),
+        "Stage 1B must escalate loop-orphan component to Full Pass 1: {counts2:?}"
+    );
+
+    // ── 3. Inner non-entry `NewLexEnv` storing `let v1_0 = this` read by an arrow
+    //       closure: Stage 1B must escalate the component so `desugar_lexical_this_and_new_target`
+    //       eliminates `v1_0` and does NOT emit a spurious `let v1_0; /* orphan lexenv slot (G1) */`! ──
+    let mut m_inner_this = Module::new();
+    let cid3 = add_record_cls(&mut m_inner_this, "Lpkg/inner_this;");
+    {
+        let esym = m_inner_this.sym.intern("BranchWidget");
+        m_inner_this.exports.push(ExportDecl::Local {
+            local_name: esym,
+            export_name: esym,
+        });
+    }
+    let ctor3 = add_fn_on_cls(
+        &mut m_inner_this,
+        cid3,
+        "BranchWidget",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+    );
+    {
+        let this_v = add_param(&mut m_inner_this, ctor3);
+        let b = entry_of(&m_inner_this, ctor3);
+        push_inst(
+            &mut m_inner_this,
+            b,
+            Op::Return {
+                value: Some(this_v),
+            },
+        );
+    }
+    let inner_arrow = add_fn_on_cls(
+        &mut m_inner_this,
+        cid3,
+        "",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let _this = add_param(&mut m_inner_this, inner_arrow);
+        let ab = entry_of(&m_inner_this, inner_arrow);
+        let lex_this = emit_val(
+            &mut m_inner_this,
+            ab,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let val_sym = m_inner_this.sym.intern("val");
+        let prop_v = emit_val(
+            &mut m_inner_this,
+            ab,
+            Op::LoadProp {
+                object: lex_this,
+                name: val_sym,
+            },
+        );
+        push_inst(
+            &mut m_inner_this,
+            ab,
+            Op::Return {
+                value: Some(prop_v),
+            },
+        );
+    }
+    let branch_meth = add_fn_on_cls(
+        &mut m_inner_this,
+        cid3,
+        "branchRead",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let this_p = add_param(&mut m_inner_this, branch_meth);
+        let b_entry = entry_of(&m_inner_this, branch_meth);
+        let _ = emit_val(
+            &mut m_inner_this,
+            b_entry,
+            Op::NewLexEnv {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        push_inst(
+            &mut m_inner_this,
+            b_entry,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: this_p,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let clos = emit_val(
+            &mut m_inner_this,
+            b_entry,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: inner_arrow,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        let res = emit_val(
+            &mut m_inner_this,
+            b_entry,
+            Op::Call {
+                callee: clos,
+                this: None,
+                args: vec![],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(&mut m_inner_this, b_entry, Op::PopLexEnv);
+        push_inst(&mut m_inner_this, b_entry, Op::Return { value: Some(res) });
+    }
+    let f_main3 = add_fn_on_cls(
+        &mut m_inner_this,
+        cid3,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+    );
+    {
+        let _this = add_param(&mut m_inner_this, f_main3);
+        let b = entry_of(&m_inner_this, f_main3);
+        let _ = emit_val(
+            &mut m_inner_this,
+            b,
+            Op::NewLexEnv {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let c0 = m_inner_this.consts.push(Const::number(0.0));
+        let v0 = emit_val(&mut m_inner_this, b, Op::LoadConst(c0));
+        push_inst(
+            &mut m_inner_this,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: v0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let bw_sym = m_inner_this.sym.intern("BaseWidget");
+        let bw = emit_val(
+            &mut m_inner_this,
+            b,
+            Op::TryGetGlobal {
+                name: bw_sym,
+                default: None,
+            },
+        );
+        let msym = m_inner_this.sym.intern("branchRead");
+        let ck = m_inner_this.consts.intern(Const::String(msym));
+        let cm = m_inner_this.consts.intern(Const::method_ref(branch_meth));
+        let members = m_inner_this.consts.push_array(vec![ck, cm]);
+        let cls_v = emit_val(
+            &mut m_inner_this,
+            b,
+            Op::DefineClass(Box::new(erek_ir::DefineClassData {
+                ctor: ctor3,
+                heritage: Some(bw),
+                members,
+                member_attrs: vec![],
+                count: 1,
+            })),
+        );
+        push_inst(
+            &mut m_inner_this,
+            b,
+            Op::StoreModuleVar {
+                index: 0,
+                value: cls_v,
+            },
+        );
+        push_inst(&mut m_inner_this, b, Op::Return { value: None });
+    }
+
+    let (pruned3, counts3) = crate::emit::prepare_count_tracker::measure(&m_inner_this, || {
+        decompile_module_with_limits(&m_inner_this, &ext_opts, default_limits)
+    });
+    let unpruned3 = crate::emit::decompile_module_unpruned_pass1_with_limits(
+        &m_inner_this,
+        &ext_opts,
+        default_limits,
+    );
+    assert_eq!(pruned3.text, unpruned3.text);
+    assert_eq!(pruned3.stats, unpruned3.stats);
+    assert_eq!(pruned3.anchors, unpruned3.anchors);
+    assert!(
+        !pruned3.text.contains("v1_0")
+            && !pruned3.text.contains("/* orphan lexenv slot (G1) */")
+            && pruned3.text.contains("() =>")
+            && pruned3.text.contains("this.val"),
+        "escalated inner-this slot must be eliminated without spurious orphan predecl:\n{}",
+        pruned3.text
+    );
+    assert_eq!(
+        counts3.get(&(inner_arrow, false)),
+        Some(&2),
+        "Stage 1B must escalate non-entry lexical-this component to Full Pass 1: {counts3:?}"
+    );
+
+    // ── 4. Root TS `enum` inside `func_main_0` under `BatchLimits { max_funcs: 1, max_insts: 1 }`
+    //       vs default `BatchLimits` vs unpruned Full Pass 1 (while skipping sibling class methods)! ──
+    let mut m_enum_slim = Module::new();
+    let cid4 = add_record_cls(&mut m_enum_slim, "Lpkg/enum_slim;");
+    for ename in ["RenderKind", "EnumWidget", "extraMode"] {
+        let esym = m_enum_slim.sym.intern(ename);
+        m_enum_slim.exports.push(ExportDecl::Local {
+            local_name: esym,
+            export_name: esym,
+        });
+    }
+    let enum_helper = add_fn_on_cls(
+        &mut m_enum_slim,
+        cid4,
+        "render_kind_iife",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let _this = add_param(&mut m_enum_slim, enum_helper);
+        let p_enum = add_param(&mut m_enum_slim, enum_helper);
+        let eb = entry_of(&m_enum_slim, enum_helper);
+        for (mname, mval) in [("Fast", 0.0), ("Accurate", 1.0)] {
+            let msym = m_enum_slim.sym.intern(mname);
+            let c_num = m_enum_slim.consts.push(Const::number(mval));
+            let v_num = emit_val(&mut m_enum_slim, eb, Op::LoadConst(c_num));
+            push_inst(
+                &mut m_enum_slim,
+                eb,
+                Op::StoreProp {
+                    object: p_enum,
+                    name: msym,
+                    value: v_num,
+                },
+            );
+            let c_str = m_enum_slim.consts.push(Const::String(msym));
+            let v_str = emit_val(&mut m_enum_slim, eb, Op::LoadConst(c_str));
+            let c_idx = m_enum_slim.consts.push(Const::number(mval));
+            let v_idx = emit_val(&mut m_enum_slim, eb, Op::LoadConst(c_idx));
+            push_inst(
+                &mut m_enum_slim,
+                eb,
+                Op::StorePropIdx {
+                    object: p_enum,
+                    index: v_idx,
+                    value: v_str,
+                },
+            );
+        }
+        push_inst(&mut m_enum_slim, eb, Op::Return { value: None });
+    }
+    let ctor4 = add_fn_on_cls(
+        &mut m_enum_slim,
+        cid4,
+        "EnumWidget",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+    );
+    {
+        let this_v = add_param(&mut m_enum_slim, ctor4);
+        let b = entry_of(&m_enum_slim, ctor4);
+        push_inst(
+            &mut m_enum_slim,
+            b,
+            Op::Return {
+                value: Some(this_v),
+            },
+        );
+    }
+    let meth4 = add_fn_on_cls(
+        &mut m_enum_slim,
+        cid4,
+        "draw",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let _this = add_param(&mut m_enum_slim, meth4);
+        let b = entry_of(&m_enum_slim, meth4);
+        let rd = emit_val(
+            &mut m_enum_slim,
+            b,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: ModuleVarKind::Local,
+            },
+        );
+        push_inst(&mut m_enum_slim, b, Op::Return { value: Some(rd) });
+    }
+    let f_main4 = add_fn_on_cls(
+        &mut m_enum_slim,
+        cid4,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+    );
+    {
+        let _this = add_param(&mut m_enum_slim, f_main4);
+        let b = entry_of(&m_enum_slim, f_main4);
+        let empty_shape = m_enum_slim.consts.push_object(vec![]);
+        let obj_e = emit_val(&mut m_enum_slim, b, Op::AllocObject { shape: empty_shape });
+        push_inst(
+            &mut m_enum_slim,
+            b,
+            Op::StoreModuleVar {
+                index: 0,
+                value: obj_e,
+            },
+        );
+        let clos_e = emit_val(
+            &mut m_enum_slim,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: enum_helper,
+                captures: vec![],
+                length: 1,
+            },
+        );
+        let arg_e = emit_val(
+            &mut m_enum_slim,
+            b,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: ModuleVarKind::Local,
+            },
+        );
+        let _ = emit_val(
+            &mut m_enum_slim,
+            b,
+            Op::Call {
+                callee: clos_e,
+                this: None,
+                args: vec![arg_e],
+                kind: CallKind::Direct,
+            },
+        );
+
+        let bw_sym = m_enum_slim.sym.intern("BaseWidget");
+        let bw = emit_val(
+            &mut m_enum_slim,
+            b,
+            Op::TryGetGlobal {
+                name: bw_sym,
+                default: None,
+            },
+        );
+        let msym = m_enum_slim.sym.intern("draw");
+        let ck = m_enum_slim.consts.intern(Const::String(msym));
+        let cm = m_enum_slim.consts.intern(Const::method_ref(meth4));
+        let members = m_enum_slim.consts.push_array(vec![ck, cm]);
+        let cls_v = emit_val(
+            &mut m_enum_slim,
+            b,
+            Op::DefineClass(Box::new(erek_ir::DefineClassData {
+                ctor: ctor4,
+                heritage: Some(bw),
+                members,
+                member_attrs: vec![],
+                count: 1,
+            })),
+        );
+        push_inst(
+            &mut m_enum_slim,
+            b,
+            Op::StoreModuleVar {
+                index: 1,
+                value: cls_v,
+            },
+        );
+        let ex_c = m_enum_slim.consts.push(Const::number(9.0));
+        let ex_v = emit_val(&mut m_enum_slim, b, Op::LoadConst(ex_c));
+        push_inst(
+            &mut m_enum_slim,
+            b,
+            Op::StoreModuleVar {
+                index: 2,
+                value: ex_v,
+            },
+        );
+        push_inst(&mut m_enum_slim, b, Op::Return { value: None });
+    }
+
+    let ts_opts = EmitOptions {
+        ts: true,
+        capture_anchors: true,
+        ..EmitOptions::default()
+    };
+    for opts in [&ts_opts, &ext_opts] {
+        let (pruned_def, counts4) =
+            crate::emit::prepare_count_tracker::measure(&m_enum_slim, || {
+                decompile_module_with_limits(&m_enum_slim, opts, default_limits)
+            });
+        let pruned_tight = decompile_module_with_limits(&m_enum_slim, opts, tight_limits);
+        let unpruned_def = crate::emit::decompile_module_unpruned_pass1_with_limits(
+            &m_enum_slim,
+            opts,
+            default_limits,
+        );
+        assert_eq!(pruned_def.text, unpruned_def.text);
+        assert_eq!(pruned_def.stats, unpruned_def.stats);
+        assert_eq!(pruned_def.anchors, unpruned_def.anchors);
+        assert_eq!(pruned_tight.text, unpruned_def.text);
+        assert_eq!(pruned_tight.stats, unpruned_def.stats);
+        assert_eq!(pruned_tight.anchors, unpruned_def.anchors);
+        assert!(
+            pruned_def.text.contains("enum RenderKind {")
+                && !pruned_def.text.contains("let RenderKind;")
+                && pruned_def.text.contains("let extraMode;"),
+            "expected recovered RenderKind enum with suppressed duplicate let:\n{}",
+            pruned_def.text
+        );
+        assert_eq!(
+            counts4.get(&(meth4, false)),
+            Some(&1),
+            "class method in enum+class initializer must still be prepared ONLY ONCE: {counts4:?}"
+        );
+        assert_eq!(
+            counts4.get(&(ctor4, false)),
+            Some(&1),
+            "class ctor in enum+class initializer must still be prepared ONLY ONCE: {counts4:?}"
+        );
+    }
+
+    // ── 5. Non-called builder-style `DefineFunc` closure (with nested `DefineFunc` child)
+    //       + route-registration callback `registerRoute(() => new RouteWidget())` + `async`
+    //       class methods starting with `Op::AsyncFunctionEnter` + `let v1_0 = this`:
+    //       `try_build_slim_init_set` must succeed (`Some`) and ALL 10 sibling class methods,
+    //       the builder closure, its nested callback, and the route closure must have `prepare_count == 1`! ──
+    let mut m_builder_route = Module::new();
+    let cid5 = add_record_cls(&mut m_builder_route, "Lpkg/builder_route;");
+    for ename in ["RouteWidget", "myBuilder"] {
+        let esym = m_builder_route.sym.intern(ename);
+        m_builder_route.exports.push(ExportDecl::Local {
+            local_name: esym,
+            export_name: esym,
+        });
+    }
+    let builder_leaf_cb = add_fn_on_cls(
+        &mut m_builder_route,
+        cid5,
+        "",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let _this = add_param(&mut m_builder_route, builder_leaf_cb);
+        let b = entry_of(&m_builder_route, builder_leaf_cb);
+        let c1 = m_builder_route.consts.push(Const::number(11.0));
+        let v1 = emit_val(&mut m_builder_route, b, Op::LoadConst(c1));
+        push_inst(&mut m_builder_route, b, Op::Return { value: Some(v1) });
+    }
+    let builder_fn = add_fn_on_cls(
+        &mut m_builder_route,
+        cid5,
+        "myBuilder",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let this_p = add_param(&mut m_builder_route, builder_fn);
+        let b = entry_of(&m_builder_route, builder_fn);
+        let cb = emit_val(
+            &mut m_builder_route,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: builder_leaf_cb,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        let hs = m_builder_route.sym.intern("mountPart");
+        let callee = emit_val(
+            &mut m_builder_route,
+            b,
+            Op::LoadProp {
+                object: this_p,
+                name: hs,
+            },
+        );
+        let _ = emit_val(
+            &mut m_builder_route,
+            b,
+            Op::Call {
+                callee,
+                this: Some(this_p),
+                args: vec![cb],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(&mut m_builder_route, b, Op::Return { value: None });
+    }
+    let route_cb = add_fn_on_cls(
+        &mut m_builder_route,
+        cid5,
+        "",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let _this = add_param(&mut m_builder_route, route_cb);
+        let b = entry_of(&m_builder_route, route_cb);
+        let rw = emit_val(
+            &mut m_builder_route,
+            b,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: ModuleVarKind::Local,
+            },
+        );
+        let inst_v = emit_val(
+            &mut m_builder_route,
+            b,
+            Op::Call {
+                callee: rw,
+                this: None,
+                args: vec![],
+                kind: CallKind::New,
+            },
+        );
+        push_inst(
+            &mut m_builder_route,
+            b,
+            Op::Return {
+                value: Some(inst_v),
+            },
+        );
+    }
+    let ctor5 = add_fn_on_cls(
+        &mut m_builder_route,
+        cid5,
+        "RouteWidget",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+    );
+    {
+        let this_v = add_param(&mut m_builder_route, ctor5);
+        let b = entry_of(&m_builder_route, ctor5);
+        push_inst(
+            &mut m_builder_route,
+            b,
+            Op::Return {
+                value: Some(this_v),
+            },
+        );
+    }
+    let mut methods5 = Vec::with_capacity(10);
+    let mut arrows5 = Vec::with_capacity(10);
+    let mut members5 = Vec::with_capacity(20);
+    let label5_sym = m_builder_route.sym.intern("title");
+    for k in 0..10 {
+        let af = add_fn_on_cls(
+            &mut m_builder_route,
+            cid5,
+            "",
+            FunctionKind::Function,
+            FuncRole::Normal,
+        );
+        {
+            let _this = add_param(&mut m_builder_route, af);
+            let ab = entry_of(&m_builder_route, af);
+            let lex_this = emit_val(
+                &mut m_builder_route,
+                ab,
+                Op::GetLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let pv = emit_val(
+                &mut m_builder_route,
+                ab,
+                Op::LoadProp {
+                    object: lex_this,
+                    name: label5_sym,
+                },
+            );
+            push_inst(&mut m_builder_route, ab, Op::Return { value: Some(pv) });
+        }
+        arrows5.push(af);
+
+        let mname = format!("actionPart{k}");
+        let is_async = k % 2 == 0;
+        let mf = add_fn_on_cls(
+            &mut m_builder_route,
+            cid5,
+            &mname,
+            if is_async {
+                FunctionKind::Async
+            } else {
+                FunctionKind::Function
+            },
+            FuncRole::Normal,
+        );
+        {
+            let this_p = add_param(&mut m_builder_route, mf);
+            let mb = entry_of(&m_builder_route, mf);
+            if is_async {
+                let _ = emit_val(&mut m_builder_route, mb, Op::AsyncFunctionEnter);
+            }
+            let _ = emit_val(
+                &mut m_builder_route,
+                mb,
+                Op::NewLexEnv {
+                    parent: EnvBase::Current,
+                    num_vars: 1,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            push_inst(
+                &mut m_builder_route,
+                mb,
+                Op::PutLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    value: this_p,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let clos = emit_val(
+                &mut m_builder_route,
+                mb,
+                Op::DefineFunc {
+                    env: EnvBase::Current,
+                    body: af,
+                    captures: vec![],
+                    length: 0,
+                },
+            );
+            let res = emit_val(
+                &mut m_builder_route,
+                mb,
+                Op::Call {
+                    callee: clos,
+                    this: None,
+                    args: vec![],
+                    kind: CallKind::Direct,
+                },
+            );
+            push_inst(&mut m_builder_route, mb, Op::Return { value: Some(res) });
+        }
+        methods5.push(mf);
+        let msym = m_builder_route.sym.intern(&mname);
+        members5.push(m_builder_route.consts.intern(Const::String(msym)));
+        members5.push(m_builder_route.consts.intern(Const::method_ref(mf)));
+    }
+    let f_main5 = add_fn_on_cls(
+        &mut m_builder_route,
+        cid5,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+    );
+    {
+        let _this = add_param(&mut m_builder_route, f_main5);
+        let b = entry_of(&m_builder_route, f_main5);
+        let bclos = emit_val(
+            &mut m_builder_route,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: builder_fn,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        push_inst(
+            &mut m_builder_route,
+            b,
+            Op::StoreModuleVar {
+                index: 1,
+                value: bclos,
+            },
+        );
+        let bw_sym = m_builder_route.sym.intern("BaseWidget");
+        let bw = emit_val(
+            &mut m_builder_route,
+            b,
+            Op::TryGetGlobal {
+                name: bw_sym,
+                default: None,
+            },
+        );
+        let mem_arr = m_builder_route.consts.push_array(members5);
+        let cls_v = emit_val(
+            &mut m_builder_route,
+            b,
+            Op::DefineClass(Box::new(erek_ir::DefineClassData {
+                ctor: ctor5,
+                heritage: Some(bw),
+                members: mem_arr,
+                member_attrs: vec![],
+                count: 10,
+            })),
+        );
+        push_inst(
+            &mut m_builder_route,
+            b,
+            Op::StoreModuleVar {
+                index: 0,
+                value: cls_v,
+            },
+        );
+        let reg_sym = m_builder_route.sym.intern("registerRoute");
+        let reg_fn = emit_val(
+            &mut m_builder_route,
+            b,
+            Op::TryGetGlobal {
+                name: reg_sym,
+                default: None,
+            },
+        );
+        let rclos = emit_val(
+            &mut m_builder_route,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: route_cb,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        let _ = emit_val(
+            &mut m_builder_route,
+            b,
+            Op::Call {
+                callee: reg_fn,
+                this: None,
+                args: vec![rclos],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(&mut m_builder_route, b, Op::Return { value: None });
+    }
+
+    let (pruned5, counts5) = crate::emit::prepare_count_tracker::measure(&m_builder_route, || {
+        decompile_module_with_limits(&m_builder_route, &ext_opts, default_limits)
+    });
+    let unpruned5 = crate::emit::decompile_module_unpruned_pass1_with_limits(
+        &m_builder_route,
+        &ext_opts,
+        default_limits,
+    );
+    assert_eq!(pruned5.text, unpruned5.text);
+    assert_eq!(pruned5.stats, unpruned5.stats);
+    assert_eq!(pruned5.anchors, unpruned5.anchors);
+    assert_eq!(counts5.get(&(f_main5, true)), Some(&2));
+    assert_eq!(
+        counts5.get(&(builder_fn, false)),
+        Some(&1),
+        "non-called builder closure in func_main_0 must NOT trigger Full Pass 1: {counts5:?}"
+    );
+    assert_eq!(counts5.get(&(builder_leaf_cb, false)), Some(&1));
+    assert_eq!(
+        counts5.get(&(route_cb, false)),
+        Some(&1),
+        "route callback passed as Call arg must NOT trigger Full Pass 1: {counts5:?}"
+    );
+    assert_eq!(counts5.get(&(ctor5, false)), Some(&1));
+    for (k, (&mf, &af)) in methods5.iter().zip(arrows5.iter()).enumerate() {
+        assert_eq!(
+            counts5.get(&(mf, false)),
+            Some(&1),
+            "sibling method {k} (async={}) must be prepared ONLY ONCE: {counts5:?}",
+            k % 2 == 0
+        );
+        assert_eq!(counts5.get(&(af, false)), Some(&1));
+    }
+
+    // ── 6. Subtree-scoped Stage 1B fallback: 1 sibling class method has a loop
+    //       `NewLexEnv` orphan `v1_2` while 9 other sibling class methods have
+    //       normal `let v1_0 = this`: `let v1_2; /* orphan lexenv slot (G1) */`
+    //       must be emitted AND the 9 clean sibling methods must STILL have
+    //       `prepare_count == Some(&1)`! ──
+    let mut m_sub_esc = Module::new();
+    let cid6 = add_record_cls(&mut m_sub_esc, "Lpkg/subtree_esc;");
+    {
+        let esym = m_sub_esc.sym.intern("SubtreeWidget");
+        m_sub_esc.exports.push(ExportDecl::Local {
+            local_name: esym,
+            export_name: esym,
+        });
+    }
+    let ctor6 = add_fn_on_cls(
+        &mut m_sub_esc,
+        cid6,
+        "SubtreeWidget",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+    );
+    {
+        let this_v = add_param(&mut m_sub_esc, ctor6);
+        let b = entry_of(&m_sub_esc, ctor6);
+        push_inst(
+            &mut m_sub_esc,
+            b,
+            Op::Return {
+                value: Some(this_v),
+            },
+        );
+    }
+    let mut clean_methods6 = Vec::with_capacity(9);
+    let mut clean_arrows6 = Vec::with_capacity(9);
+    let mut members6 = Vec::with_capacity(20);
+    let prop6_sym = m_sub_esc.sym.intern("item");
+    for k in 0..9 {
+        let af = add_fn_on_cls(
+            &mut m_sub_esc,
+            cid6,
+            "",
+            FunctionKind::Function,
+            FuncRole::Normal,
+        );
+        {
+            let _this = add_param(&mut m_sub_esc, af);
+            let ab = entry_of(&m_sub_esc, af);
+            let lex_this = emit_val(
+                &mut m_sub_esc,
+                ab,
+                Op::GetLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let pv = emit_val(
+                &mut m_sub_esc,
+                ab,
+                Op::LoadProp {
+                    object: lex_this,
+                    name: prop6_sym,
+                },
+            );
+            let root_tag = emit_val(
+                &mut m_sub_esc,
+                ab,
+                Op::GetLexVar {
+                    env: EnvBase::Current,
+                    level: 1,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let sum = emit_val(
+                &mut m_sub_esc,
+                ab,
+                Op::BinaryOp {
+                    op: BinOp::Add,
+                    lhs: pv,
+                    rhs: root_tag,
+                },
+            );
+            push_inst(&mut m_sub_esc, ab, Op::Return { value: Some(sum) });
+        }
+        clean_arrows6.push(af);
+
+        let mname = format!("cleanStep{k}");
+        let mf = add_fn_on_cls(
+            &mut m_sub_esc,
+            cid6,
+            &mname,
+            FunctionKind::Function,
+            FuncRole::Normal,
+        );
+        {
+            let this_p = add_param(&mut m_sub_esc, mf);
+            let mb = entry_of(&m_sub_esc, mf);
+            let _ = emit_val(
+                &mut m_sub_esc,
+                mb,
+                Op::NewLexEnv {
+                    parent: EnvBase::Current,
+                    num_vars: 1,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            push_inst(
+                &mut m_sub_esc,
+                mb,
+                Op::PutLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    value: this_p,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let clos = emit_val(
+                &mut m_sub_esc,
+                mb,
+                Op::DefineFunc {
+                    env: EnvBase::Current,
+                    body: af,
+                    captures: vec![],
+                    length: 0,
+                },
+            );
+            let res = emit_val(
+                &mut m_sub_esc,
+                mb,
+                Op::Call {
+                    callee: clos,
+                    this: None,
+                    args: vec![],
+                    kind: CallKind::Direct,
+                },
+            );
+            push_inst(&mut m_sub_esc, mb, Op::Return { value: Some(res) });
+        }
+        clean_methods6.push(mf);
+        let msym = m_sub_esc.sym.intern(&mname);
+        members6.push(m_sub_esc.consts.intern(Const::String(msym)));
+        members6.push(m_sub_esc.consts.intern(Const::method_ref(mf)));
+    }
+
+    let orphan_inner6 = add_fn_on_cls(
+        &mut m_sub_esc,
+        cid6,
+        "orphan_loop_cb",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let _this = add_param(&mut m_sub_esc, orphan_inner6);
+        let ib = entry_of(&m_sub_esc, orphan_inner6);
+        let c7 = m_sub_esc.consts.push(Const::number(7.0));
+        let v7 = emit_val(&mut m_sub_esc, ib, Op::LoadConst(c7));
+        push_inst(
+            &mut m_sub_esc,
+            ib,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 2,
+                value: v7,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let root_tag = emit_val(
+            &mut m_sub_esc,
+            ib,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 1,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        push_inst(
+            &mut m_sub_esc,
+            ib,
+            Op::Return {
+                value: Some(root_tag),
+            },
+        );
+    }
+    let dirty_meth6 = add_fn_on_cls(
+        &mut m_sub_esc,
+        cid6,
+        "dirtyLoopStep",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let _this = add_param(&mut m_sub_esc, dirty_meth6);
+        let cond_p = add_param(&mut m_sub_esc, dirty_meth6);
+        let b_entry = entry_of(&m_sub_esc, dirty_meth6);
+        let b_loop = add_block(&mut m_sub_esc, dirty_meth6);
+        let b_exit = add_block(&mut m_sub_esc, dirty_meth6);
+        push_inst(&mut m_sub_esc, b_entry, Op::Branch { dest: b_loop });
+        m_sub_esc.block_mut(b_loop).unwrap().preds.push(Edge {
+            from: b_entry,
+            kind: EdgeKind::Normal,
+        });
+        let _ = emit_val(
+            &mut m_sub_esc,
+            b_loop,
+            Op::NewLexEnv {
+                parent: EnvBase::Current,
+                num_vars: 3,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let clos = emit_val(
+            &mut m_sub_esc,
+            b_loop,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: orphan_inner6,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        let _ = emit_val(
+            &mut m_sub_esc,
+            b_loop,
+            Op::Call {
+                callee: clos,
+                this: None,
+                args: vec![],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(&mut m_sub_esc, b_loop, Op::PopLexEnv);
+        push_inst(
+            &mut m_sub_esc,
+            b_loop,
+            Op::CondBranch {
+                cond: cond_p,
+                true_dest: b_loop,
+                false_dest: b_exit,
+            },
+        );
+        m_sub_esc.block_mut(b_loop).unwrap().preds.push(Edge {
+            from: b_loop,
+            kind: EdgeKind::Normal,
+        });
+        m_sub_esc.block_mut(b_exit).unwrap().preds.push(Edge {
+            from: b_loop,
+            kind: EdgeKind::Normal,
+        });
+        push_inst(&mut m_sub_esc, b_exit, Op::Return { value: None });
+    }
+    let dsym = m_sub_esc.sym.intern("dirtyLoopStep");
+    members6.push(m_sub_esc.consts.intern(Const::String(dsym)));
+    members6.push(m_sub_esc.consts.intern(Const::method_ref(dirty_meth6)));
+
+    let f_main6 = add_fn_on_cls(
+        &mut m_sub_esc,
+        cid6,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+    );
+    {
+        let _this = add_param(&mut m_sub_esc, f_main6);
+        let b = entry_of(&m_sub_esc, f_main6);
+        let _ = emit_val(
+            &mut m_sub_esc,
+            b,
+            Op::NewLexEnv {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let tsym = m_sub_esc.sym.intern("TAG6");
+        let tc = m_sub_esc.consts.push(Const::String(tsym));
+        let tv = emit_val(&mut m_sub_esc, b, Op::LoadConst(tc));
+        push_inst(
+            &mut m_sub_esc,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: tv,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let bw_sym = m_sub_esc.sym.intern("BaseWidget");
+        let bw = emit_val(
+            &mut m_sub_esc,
+            b,
+            Op::TryGetGlobal {
+                name: bw_sym,
+                default: None,
+            },
+        );
+        let mem_arr = m_sub_esc.consts.push_array(members6);
+        let cls_v = emit_val(
+            &mut m_sub_esc,
+            b,
+            Op::DefineClass(Box::new(erek_ir::DefineClassData {
+                ctor: ctor6,
+                heritage: Some(bw),
+                members: mem_arr,
+                member_attrs: vec![],
+                count: 10,
+            })),
+        );
+        push_inst(
+            &mut m_sub_esc,
+            b,
+            Op::StoreModuleVar {
+                index: 0,
+                value: cls_v,
+            },
+        );
+        push_inst(&mut m_sub_esc, b, Op::Return { value: None });
+    }
+
+    let (pruned6, counts6) = crate::emit::prepare_count_tracker::measure(&m_sub_esc, || {
+        decompile_module_with_limits(&m_sub_esc, &ext_opts, default_limits)
+    });
+    let unpruned6 = crate::emit::decompile_module_unpruned_pass1_with_limits(
+        &m_sub_esc,
+        &ext_opts,
+        default_limits,
+    );
+    assert_eq!(pruned6.text, unpruned6.text);
+    assert_eq!(pruned6.stats, unpruned6.stats);
+    assert_eq!(pruned6.anchors, unpruned6.anchors);
+    assert!(
+        pruned6
+            .text
+            .contains("let v1_2; /* orphan lexenv slot (G1) */")
+            && !pruned6
+                .text
+                .contains("let v0_0; /* orphan lexenv slot (G1) */"),
+        "expected subtree escalation to emit v1_2 without spurious v0_0 orphan:\n{}",
+        pruned6.text
+    );
+    assert_eq!(counts6.get(&(dirty_meth6, false)), Some(&2));
+    assert_eq!(counts6.get(&(orphan_inner6, false)), Some(&2));
+    assert_eq!(counts6.get(&(ctor6, false)), Some(&1));
+    for (k, (&mf, &af)) in clean_methods6.iter().zip(clean_arrows6.iter()).enumerate() {
+        assert_eq!(
+            counts6.get(&(mf, false)),
+            Some(&1),
+            "clean sibling method {k} must NOT be escalated by dirty sibling method: {counts6:?}"
+        );
+        assert_eq!(
+            counts6.get(&(af, false)),
+            Some(&1),
+            "clean sibling arrow {k} must NOT be escalated by dirty sibling method: {counts6:?}"
+        );
+    }
+}
+
+#[test]
+fn pass1_and_pass2_batch_invariance_across_65_mov_enums_nested_arrows_ctors_and_shared_helpers() {
+    use erek_ir::module::{ClassRole, FuncRole};
+    use erek_ir::op::{EnvBase, LexEnvKind, ModuleVarKind};
+
+    let tight_limits = BatchLimits {
+        max_insts: 1,
+        max_funcs: 1,
+    };
+    let default_limits = BatchLimits::default();
+    let ts_anchor_opts = EmitOptions {
+        ts: true,
+        capture_anchors: true,
+        ..EmitOptions::default()
+    };
+
+    let add_record_cls = |m: &mut Module, desc: &str| -> ClassId {
+        let cid = ClassId::new(m.classes.len() as u32);
+        let s = m.sym.intern(desc);
+        let mut cls = ClassData::new(s, s);
+        cls.role = ClassRole::ModuleRecord;
+        m.classes.push(cls);
+        cid
+    };
+    let add_fn_on_cls =
+        |m: &mut Module, cid: ClassId, name: &str, kind: FunctionKind, role: FuncRole| -> FuncId {
+            let sym = m.sym.intern(name);
+            let fid = FuncId::new(m.functions.len() as u32);
+            let mut fd = FunctionData::new(cid, sym, kind);
+            fd.role = role;
+            m.functions.push(fd);
+            m.classes[cid.index()].methods.push(fid);
+            let b = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            m.func_mut(fid).unwrap().blocks.push(b);
+            fid
+        };
+    let add_numeric_enum_closure =
+        |m: &mut Module, cid: ClassId, fn_name: &str, members: &[(&str, f64)]| -> FuncId {
+            let ef = add_fn_on_cls(m, cid, fn_name, FunctionKind::Function, FuncRole::Normal);
+            let _this = add_param(m, ef);
+            let p_enum = add_param(m, ef);
+            let b = entry_of(m, ef);
+            for &(mname, mval) in members {
+                let msym = m.sym.intern(mname);
+                let c_num = m.consts.push(Const::number(mval));
+                let v_num = emit_val(m, b, Op::LoadConst(c_num));
+                push_inst(
+                    m,
+                    b,
+                    Op::StoreProp {
+                        object: p_enum,
+                        name: msym,
+                        value: v_num,
+                    },
+                );
+                let c_str = m.consts.push(Const::String(msym));
+                let v_str = emit_val(m, b, Op::LoadConst(c_str));
+                let c_idx = m.consts.push(Const::number(mval));
+                let v_idx = emit_val(m, b, Op::LoadConst(c_idx));
+                push_inst(
+                    m,
+                    b,
+                    Op::StorePropIdx {
+                        object: p_enum,
+                        index: v_idx,
+                        value: v_str,
+                    },
+                );
+            }
+            push_inst(m, b, Op::Return { value: None });
+            ef
+        };
+
+    // ── 1. 65-hop `Op::Mov` chain between `DefineFunc(enum_helper)` and `Call` ──
+    let mut m_mov65 = Module::new();
+    let cid_mov = add_record_cls(&mut m_mov65, "Lpkg/mov65;");
+    let empty_obj_mov = m_mov65.consts.push_object(vec![]);
+    for ename in ["PriorityKind", "otherSlot"] {
+        let esym = m_mov65.sym.intern(ename);
+        m_mov65.exports.push(ExportDecl::Local {
+            local_name: esym,
+            export_name: esym,
+        });
+    }
+    let prio_helper = add_numeric_enum_closure(
+        &mut m_mov65,
+        cid_mov,
+        "prio_helper_65",
+        &[("Low", 0.0), ("High", 1.0)],
+    );
+    let init_mov = add_fn_on_cls(
+        &mut m_mov65,
+        cid_mov,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+    );
+    {
+        let _this = add_param(&mut m_mov65, init_mov);
+        let b = entry_of(&m_mov65, init_mov);
+        let obj = emit_val(
+            &mut m_mov65,
+            b,
+            Op::AllocObject {
+                shape: empty_obj_mov,
+            },
+        );
+        push_inst(
+            &mut m_mov65,
+            b,
+            Op::StoreModuleVar {
+                index: 0,
+                value: obj,
+            },
+        );
+        let mut cur_callee = emit_val(
+            &mut m_mov65,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: prio_helper,
+                captures: vec![],
+                length: 1,
+            },
+        );
+        for _ in 0..65 {
+            cur_callee = emit_val(&mut m_mov65, b, Op::Mov { src: cur_callee });
+        }
+        let arg = emit_val(
+            &mut m_mov65,
+            b,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: ModuleVarKind::Local,
+            },
+        );
+        let _ = emit_val(
+            &mut m_mov65,
+            b,
+            Op::Call {
+                callee: cur_callee,
+                this: None,
+                args: vec![arg],
+                kind: CallKind::Direct,
+            },
+        );
+        let c_other = m_mov65.consts.push(Const::number(9.0));
+        let v_other = emit_val(&mut m_mov65, b, Op::LoadConst(c_other));
+        push_inst(
+            &mut m_mov65,
+            b,
+            Op::StoreModuleVar {
+                index: 1,
+                value: v_other,
+            },
+        );
+        let rd = emit_val(
+            &mut m_mov65,
+            b,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: ModuleVarKind::Local,
+            },
+        );
+        push_inst(&mut m_mov65, b, Op::Return { value: Some(rd) });
+    }
+    let mov65_tight = decompile_module_with_limits(&m_mov65, &ts_anchor_opts, tight_limits);
+    let mov65_def = decompile_module_with_limits(&m_mov65, &ts_anchor_opts, default_limits);
+    assert_eq!(mov65_tight.text, mov65_def.text);
+    assert_eq!(mov65_tight.stats, mov65_def.stats);
+    assert_eq!(mov65_tight.anchors, mov65_def.anchors);
+    assert!(
+        mov65_def.text.contains("enum PriorityKind {")
+            && !mov65_def.text.contains("let PriorityKind;")
+            && mov65_def.text.contains("let otherSlot;"),
+        "65-Mov enum helper must suppress `let PriorityKind;` while keeping `let otherSlot;`:\n{}",
+        mov65_def.text
+    );
+
+    // ── 2. Nested re-captured `this` (`read() { const s0 = this; return () => { const s1 = s0; return () => s1.value; }; }`) ──
+    let build_nested_this_module = |with_extra_top: bool| -> Module {
+        let mut m = Module::new();
+        let cid = add_record_cls(&mut m, "Lpkg/nested_this;");
+        let esym = m.sym.intern("Boxed");
+        m.exports.push(ExportDecl::Local {
+            local_name: esym,
+            export_name: esym,
+        });
+        let ctor = add_fn_on_cls(
+            &mut m,
+            cid,
+            "Boxed",
+            FunctionKind::Constructor,
+            FuncRole::Normal,
+        );
+        {
+            let this_v = add_param(&mut m, ctor);
+            let b = entry_of(&m, ctor);
+            push_inst(
+                &mut m,
+                b,
+                Op::Return {
+                    value: Some(this_v),
+                },
+            );
+        }
+        let inner_arrow = add_fn_on_cls(&mut m, cid, "", FunctionKind::Function, FuncRole::Normal);
+        {
+            let _this = add_param(&mut m, inner_arrow);
+            let b = entry_of(&m, inner_arrow);
+            let s1 = emit_val(
+                &mut m,
+                b,
+                Op::GetLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let val_sym = m.sym.intern("value");
+            let prop = emit_val(
+                &mut m,
+                b,
+                Op::LoadProp {
+                    object: s1,
+                    name: val_sym,
+                },
+            );
+            push_inst(&mut m, b, Op::Return { value: Some(prop) });
+        }
+        let outer_arrow = add_fn_on_cls(&mut m, cid, "", FunctionKind::Function, FuncRole::Normal);
+        {
+            let _this = add_param(&mut m, outer_arrow);
+            let b = entry_of(&m, outer_arrow);
+            let s0 = emit_val(
+                &mut m,
+                b,
+                Op::GetLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let _ = emit_val(
+                &mut m,
+                b,
+                Op::NewLexEnv {
+                    parent: EnvBase::Current,
+                    num_vars: 1,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            push_inst(
+                &mut m,
+                b,
+                Op::PutLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    value: s0,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let inner_c = emit_val(
+                &mut m,
+                b,
+                Op::DefineFunc {
+                    env: EnvBase::Current,
+                    body: inner_arrow,
+                    captures: vec![],
+                    length: 0,
+                },
+            );
+            push_inst(
+                &mut m,
+                b,
+                Op::Return {
+                    value: Some(inner_c),
+                },
+            );
+        }
+        let read_meth = add_fn_on_cls(
+            &mut m,
+            cid,
+            "read",
+            FunctionKind::Function,
+            FuncRole::Normal,
+        );
+        {
+            let this_p = add_param(&mut m, read_meth);
+            let b = entry_of(&m, read_meth);
+            let _ = emit_val(
+                &mut m,
+                b,
+                Op::NewLexEnv {
+                    parent: EnvBase::Current,
+                    num_vars: 1,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            push_inst(
+                &mut m,
+                b,
+                Op::PutLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    value: this_p,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let outer_c = emit_val(
+                &mut m,
+                b,
+                Op::DefineFunc {
+                    env: EnvBase::Current,
+                    body: outer_arrow,
+                    captures: vec![],
+                    length: 0,
+                },
+            );
+            push_inst(
+                &mut m,
+                b,
+                Op::Return {
+                    value: Some(outer_c),
+                },
+            );
+        }
+        let rsym = m.sym.intern("read");
+        let mc0 = m.consts.intern(Const::String(rsym));
+        let mc1 = m.consts.intern(Const::method_ref(read_meth));
+        let mem_arr = m.consts.push_array(vec![mc0, mc1]);
+        let init_f = add_fn_on_cls(
+            &mut m,
+            cid,
+            "func_main_0",
+            FunctionKind::Function,
+            FuncRole::ModuleInit,
+        );
+        {
+            let _this = add_param(&mut m, init_f);
+            let b = entry_of(&m, init_f);
+            let cls_v = emit_val(
+                &mut m,
+                b,
+                Op::DefineClass(Box::new(erek_ir::DefineClassData {
+                    ctor,
+                    heritage: None,
+                    members: mem_arr,
+                    member_attrs: vec![],
+                    count: 1,
+                })),
+            );
+            push_inst(
+                &mut m,
+                b,
+                Op::StoreModuleVar {
+                    index: 0,
+                    value: cls_v,
+                },
+            );
+            push_inst(&mut m, b, Op::Return { value: None });
+        }
+        if with_extra_top {
+            let extra = add_fn_on_cls(
+                &mut m,
+                cid,
+                "extraTopHelper",
+                FunctionKind::Function,
+                FuncRole::Normal,
+            );
+            let _this = add_param(&mut m, extra);
+            let b = entry_of(&m, extra);
+            let c1 = m.consts.push(Const::number(1.0));
+            let v1 = emit_val(&mut m, b, Op::LoadConst(c1));
+            push_inst(&mut m, b, Op::Return { value: Some(v1) });
+        }
+        m
+    };
+
+    let m_nested_all_init = build_nested_this_module(false);
+    let m_nested_mixed = build_nested_this_module(true);
+    let nested_all_def =
+        decompile_module_with_limits(&m_nested_all_init, &ts_anchor_opts, default_limits);
+    let nested_all_tight =
+        decompile_module_with_limits(&m_nested_all_init, &ts_anchor_opts, tight_limits);
+    let nested_mix_def =
+        decompile_module_with_limits(&m_nested_mixed, &ts_anchor_opts, default_limits);
+    let nested_mix_tight =
+        decompile_module_with_limits(&m_nested_mixed, &ts_anchor_opts, tight_limits);
+    assert_eq!(nested_all_def.text, nested_all_tight.text);
+    assert_eq!(nested_mix_def.text, nested_mix_tight.text);
+    assert!(
+        nested_all_def.text.contains("this.value")
+            && !nested_all_def.text.contains("v0_0")
+            && !nested_all_def.text.contains("v1_0")
+            && nested_all_def.text.matches("=>").count() >= 2,
+        "all-init batch must fully fold nested re-captured `this` arrows:\n{}",
+        nested_all_def.text
+    );
+    let all_init_prefix = nested_all_def
+        .text
+        .strip_suffix("export { Boxed };\n")
+        .expect("expected trailing export footer");
+    assert!(
+        nested_mix_def.text.starts_with(all_init_prefix),
+        "all-init and mixed batches must emit identical nested-arrow class body:\n--- all-init ---\n{}\n--- mixed ---\n{}",
+        nested_all_def.text,
+        nested_mix_def.text
+    );
+
+    // ── 3. Cross-initializer constructed module binding `F` vs unrelated local `new tmp()` ──
+    let mut m_ctor = Module::new();
+    let c_rec_a = add_record_cls(&mut m_ctor, "Lpkg/ctor_a;");
+    let c_rec_b = add_record_cls(&mut m_ctor, "Lpkg/ctor_b;");
+    for ename in ["F", "resA", "resB"] {
+        let esym = m_ctor.sym.intern(ename);
+        m_ctor.exports.push(ExportDecl::Local {
+            local_name: esym,
+            export_name: esym,
+        });
+    }
+    let fn_f_body = add_fn_on_cls(
+        &mut m_ctor,
+        c_rec_a,
+        "",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let _this = add_param(&mut m_ctor, fn_f_body);
+        let b = entry_of(&m_ctor, fn_f_body);
+        let captured = emit_val(
+            &mut m_ctor,
+            b,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let ready_sym = m_ctor.sym.intern("ready");
+        let prop = emit_val(
+            &mut m_ctor,
+            b,
+            Op::LoadProp {
+                object: captured,
+                name: ready_sym,
+            },
+        );
+        push_inst(&mut m_ctor, b, Op::Return { value: Some(prop) });
+    }
+    let fn_local_tmp = add_fn_on_cls(
+        &mut m_ctor,
+        c_rec_a,
+        "",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let _this = add_param(&mut m_ctor, fn_local_tmp);
+        let b = entry_of(&m_ctor, fn_local_tmp);
+        let captured = emit_val(
+            &mut m_ctor,
+            b,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let lv_sym = m_ctor.sym.intern("localVal");
+        let prop = emit_val(
+            &mut m_ctor,
+            b,
+            Op::LoadProp {
+                object: captured,
+                name: lv_sym,
+            },
+        );
+        push_inst(&mut m_ctor, b, Op::Return { value: Some(prop) });
+    }
+    let ctor_init_a = add_fn_on_cls(
+        &mut m_ctor,
+        c_rec_a,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+    );
+    {
+        let this_p = add_param(&mut m_ctor, ctor_init_a);
+        let b = entry_of(&m_ctor, ctor_init_a);
+        let s_self = m_ctor.sym.intern("selfRef");
+        let s_tmp = m_ctor.sym.intern("tmp");
+        let c_self = m_ctor.consts.intern(Const::String(s_self));
+        let c_tmp = m_ctor.consts.intern(Const::String(s_tmp));
+        let scope_a = m_ctor.consts.push_array(vec![c_self, c_tmp]);
+        let _ = emit_val(
+            &mut m_ctor,
+            b,
+            Op::NewLexEnvWithName {
+                parent: EnvBase::Current,
+                num_vars: 2,
+                scope_names: scope_a,
+            },
+        );
+        push_inst(
+            &mut m_ctor,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: this_p,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let f_clos = emit_val(
+            &mut m_ctor,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: fn_f_body,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        push_inst(
+            &mut m_ctor,
+            b,
+            Op::StoreModuleVar {
+                index: 0,
+                value: f_clos,
+            },
+        );
+        let tmp_clos = emit_val(
+            &mut m_ctor,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: fn_local_tmp,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        push_inst(
+            &mut m_ctor,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                value: tmp_clos,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let rd_tmp = emit_val(
+            &mut m_ctor,
+            b,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let call_tmp = emit_val(
+            &mut m_ctor,
+            b,
+            Op::Call {
+                callee: rd_tmp,
+                this: None,
+                args: vec![],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(
+            &mut m_ctor,
+            b,
+            Op::StoreModuleVar {
+                index: 1,
+                value: call_tmp,
+            },
+        );
+        push_inst(&mut m_ctor, b, Op::Return { value: None });
+    }
+    let ctor_init_b = add_fn_on_cls(
+        &mut m_ctor,
+        c_rec_b,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+    );
+    {
+        let _this = add_param(&mut m_ctor, ctor_init_b);
+        let b = entry_of(&m_ctor, ctor_init_b);
+        let s_tmp = m_ctor.sym.intern("tmp");
+        let c_tmp = m_ctor.consts.intern(Const::String(s_tmp));
+        let scope_b = m_ctor.consts.push_array(vec![c_tmp]);
+        let _ = emit_val(
+            &mut m_ctor,
+            b,
+            Op::NewLexEnvWithName {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                scope_names: scope_b,
+            },
+        );
+        let ext_sym = m_ctor.sym.intern("ExtCtor");
+        let ext_v = emit_val(
+            &mut m_ctor,
+            b,
+            Op::TryGetGlobal {
+                name: ext_sym,
+                default: None,
+            },
+        );
+        push_inst(
+            &mut m_ctor,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: ext_v,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let rd_f = emit_val(
+            &mut m_ctor,
+            b,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: ModuleVarKind::Local,
+            },
+        );
+        let new_f = emit_val(
+            &mut m_ctor,
+            b,
+            Op::Call {
+                callee: rd_f,
+                this: None,
+                args: vec![],
+                kind: CallKind::New,
+            },
+        );
+        let rd_tmp_b = emit_val(
+            &mut m_ctor,
+            b,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let new_tmp_b = emit_val(
+            &mut m_ctor,
+            b,
+            Op::Call {
+                callee: rd_tmp_b,
+                this: None,
+                args: vec![],
+                kind: CallKind::New,
+            },
+        );
+        let sum = emit_val(
+            &mut m_ctor,
+            b,
+            Op::BinaryOp {
+                op: BinOp::Add,
+                lhs: new_f,
+                rhs: new_tmp_b,
+            },
+        );
+        push_inst(
+            &mut m_ctor,
+            b,
+            Op::StoreModuleVar {
+                index: 2,
+                value: sum,
+            },
+        );
+        push_inst(&mut m_ctor, b, Op::Return { value: None });
+    }
+    let ctor_def = decompile_module_with_limits(&m_ctor, &ts_anchor_opts, default_limits);
+    let ctor_tight = decompile_module_with_limits(&m_ctor, &ts_anchor_opts, tight_limits);
+    assert_eq!(ctor_def.text, ctor_tight.text);
+    assert_eq!(ctor_def.stats, ctor_tight.stats);
+    assert_eq!(ctor_def.anchors, ctor_tight.anchors);
+    assert!(
+        ctor_def.text.contains("_ = function ()")
+            && ctor_def.text.contains("return selfRef.ready;")
+            && ctor_def.text.contains("tmp = () =>")
+            && ctor_def.text.contains("this.localVal")
+            && ctor_def.text.contains("new _()")
+            && ctor_def.text.contains("export { _ as F };"),
+        "cross-init constructed anonymous module closure (`F`) must stay `function ()` while Init A's unrelated local `tmp` recovers to an arrow (`this.localVal`):\n{}",
+        ctor_def.text
+    );
+
+    // ── 4. Two `func_main_0` initializers sharing inline helper `h` with dead `LoadNewTarget` + internal TS `enum InnerMode` ──
+    let mut m_shared_h = Module::new();
+    let sh_rec_a = add_record_cls(&mut m_shared_h, "Lpkg/sh_a;");
+    let sh_rec_b = add_record_cls(&mut m_shared_h, "Lpkg/sh_b;");
+    let empty_sh_obj = m_shared_h.consts.push_object(vec![]);
+    for ename in ["outShA", "outShB"] {
+        let esym = m_shared_h.sym.intern(ename);
+        m_shared_h.exports.push(ExportDecl::Local {
+            local_name: esym,
+            export_name: esym,
+        });
+    }
+    let inner_enum_fn = add_numeric_enum_closure(
+        &mut m_shared_h,
+        sh_rec_a,
+        "inner_mode_iife",
+        &[("Fast", 0.0), ("Safe", 1.0)],
+    );
+    let shared_h = add_fn_on_cls(
+        &mut m_shared_h,
+        sh_rec_a,
+        "sharedHelperWithEnum",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let _this = add_param(&mut m_shared_h, shared_h);
+        let b = entry_of(&m_shared_h, shared_h);
+        // Dead `new.target` lexical store + local `InnerMode` enum slot:
+        let s_nt = m_shared_h.sym.intern("deadNt");
+        let s_im = m_shared_h.sym.intern("InnerMode");
+        let c_nt = m_shared_h.consts.intern(Const::String(s_nt));
+        let c_im = m_shared_h.consts.intern(Const::String(s_im));
+        let scope_h = m_shared_h.consts.push_array(vec![c_nt, c_im]);
+        let _ = emit_val(
+            &mut m_shared_h,
+            b,
+            Op::NewLexEnvWithName {
+                parent: EnvBase::Current,
+                num_vars: 2,
+                scope_names: scope_h,
+            },
+        );
+        let nt_v = emit_val(&mut m_shared_h, b, Op::LoadNewTarget);
+        push_inst(
+            &mut m_shared_h,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: nt_v,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let obj_im = emit_val(
+            &mut m_shared_h,
+            b,
+            Op::AllocObject {
+                shape: empty_sh_obj,
+            },
+        );
+        push_inst(
+            &mut m_shared_h,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                value: obj_im,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let clos_im = emit_val(
+            &mut m_shared_h,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: inner_enum_fn,
+                captures: vec![],
+                length: 1,
+            },
+        );
+        let arg_im = emit_val(
+            &mut m_shared_h,
+            b,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let _ = emit_val(
+            &mut m_shared_h,
+            b,
+            Op::Call {
+                callee: clos_im,
+                this: None,
+                args: vec![arg_im],
+                kind: CallKind::Direct,
+            },
+        );
+        let ret_im = emit_val(
+            &mut m_shared_h,
+            b,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        push_inst(
+            &mut m_shared_h,
+            b,
+            Op::Return {
+                value: Some(ret_im),
+            },
+        );
+    }
+    for (idx, (rcid, slot_idx)) in [(sh_rec_a, 0u32), (sh_rec_b, 1u32)].into_iter().enumerate() {
+        if idx == 1 {
+            for k in 0..3 {
+                let sp = add_fn_on_cls(
+                    &mut m_shared_h,
+                    sh_rec_a,
+                    &format!("mid_spacer_{k}"),
+                    FunctionKind::Function,
+                    FuncRole::Normal,
+                );
+                let _this = add_param(&mut m_shared_h, sp);
+                let sb = entry_of(&m_shared_h, sp);
+                let c = m_shared_h.consts.push(Const::number(k as f64));
+                let v = emit_val(&mut m_shared_h, sb, Op::LoadConst(c));
+                push_inst(&mut m_shared_h, sb, Op::Return { value: Some(v) });
+            }
+        }
+        let finit = add_fn_on_cls(
+            &mut m_shared_h,
+            rcid,
+            "func_main_0",
+            FunctionKind::Function,
+            FuncRole::ModuleInit,
+        );
+        let _this = add_param(&mut m_shared_h, finit);
+        let b = entry_of(&m_shared_h, finit);
+        let h_clos = emit_val(
+            &mut m_shared_h,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: shared_h,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        let h_res = emit_val(
+            &mut m_shared_h,
+            b,
+            Op::Call {
+                callee: h_clos,
+                this: None,
+                args: vec![],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(
+            &mut m_shared_h,
+            b,
+            Op::StoreModuleVar {
+                index: slot_idx,
+                value: h_res,
+            },
+        );
+        push_inst(&mut m_shared_h, b, Op::Return { value: None });
+    }
+    let sh_def = decompile_module_with_limits(&m_shared_h, &ts_anchor_opts, default_limits);
+    let sh_tight = decompile_module_with_limits(&m_shared_h, &ts_anchor_opts, tight_limits);
+    assert_eq!(sh_def.text, sh_tight.text);
+    assert_eq!(sh_def.stats, sh_tight.stats);
+    assert_eq!(sh_def.anchors, sh_tight.anchors);
+    assert_eq!(
+        sh_tight.text.matches("enum InnerMode {").count(),
+        2,
+        "both initializers sharing `h` must emit valid `enum InnerMode` inside `h` under tight BatchLimits:\n{}",
+        sh_tight.text
+    );
+    assert!(
+        !sh_tight.text.contains("new.target")
+            && !sh_tight.text.contains("deadNt")
+            && !sh_tight
+                .stats
+                .fallback_comments
+                .contains_key("InlinePoolMiss"),
+        "dead `new.target` slot must be pruned and zero `InlinePoolMiss` fallbacks emitted:\n{}",
+        sh_tight.text
+    );
+
+    // ── 5. Defensive counted `InlinePoolMiss` fallback when `inline_pool` lacks an inline closure ──
+    let mut m_miss = mk_module();
+    let _f_root = add_fn(&mut m_miss, "root_fn");
+    let f_missing = add_fn(&mut m_miss, "missing_child");
+    {
+        let _this = add_param(&mut m_miss, f_missing);
+        let p0 = add_param(&mut m_miss, f_missing);
+        let b = entry_of(&m_miss, f_missing);
+        push_inst(&mut m_miss, b, Op::Return { value: Some(p0) });
+    }
+    let miss_opts = EmitOptions {
+        ts: true,
+        capture_anchors: true,
+        ..EmitOptions::default()
+    };
+    let mut em = Emitter::new_internal(&m_miss, None, &miss_opts, m_miss.dialect);
+    // Registering `f_missing` in `ts_enums` makes `scan_expr_inline_funcs` omit it
+    // from `inline_pool`, exercising `step_enter_inline_func`'s defensive miss path.
+    em.ts_enums.insert(
+        f_missing,
+        crate::ts_enum::TsEnumDecl {
+            name: "GhostEnum".to_string(),
+            members: Vec::new(),
+            storage: crate::ts_enum::TsEnumStorage::LocalDecl,
+        },
+    );
+    let mut miss_buf = String::new();
+    em.expr(
+        &Expr::Closure {
+            body: f_missing,
+            name: String::new(),
+            kind: FunctionKind::Function,
+            captures: Vec::new(),
+        },
+        0,
+        &mut miss_buf,
+    );
+    assert_eq!(
+        miss_buf,
+        format!(
+            "function (p1) {{\n  /* fallback InlinePoolMiss: missing prepared inline function fn#{} */\n}}",
+            f_missing.index()
+        )
+    );
+    assert_eq!(em.stats.fallback_comments.get("InlinePoolMiss"), Some(&1));
+    assert!(!em.emitting_funcs.contains(&f_missing));
+}
+
+#[test]
+fn cross_init_ctor_alias_dyn_proto_multi_parent_shared_arrow_and_deep_this_chains() {
+    use erek_ir::module::{ClassRole, FuncRole};
+    use erek_ir::op::{EnvBase, LexEnvKind, ModuleVarKind};
+
+    let tight_limits = BatchLimits {
+        max_insts: 1,
+        max_funcs: 1,
+    };
+    let default_limits = BatchLimits::default();
+    let ts_anchor_opts = EmitOptions {
+        ts: true,
+        capture_anchors: true,
+        ..EmitOptions::default()
+    };
+
+    let add_record_cls = |m: &mut Module, desc: &str| -> ClassId {
+        let cid = ClassId::new(m.classes.len() as u32);
+        let s = m.sym.intern(desc);
+        let mut cls = ClassData::new(s, s);
+        cls.role = ClassRole::ModuleRecord;
+        m.classes.push(cls);
+        cid
+    };
+    let add_fn_on_cls =
+        |m: &mut Module, cid: ClassId, name: &str, kind: FunctionKind, role: FuncRole| -> FuncId {
+            let sym = m.sym.intern(name);
+            let fid = FuncId::new(m.functions.len() as u32);
+            let mut fd = FunctionData::new(cid, sym, kind);
+            fd.role = role;
+            m.functions.push(fd);
+            m.classes[cid.index()].methods.push(fid);
+            let b = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            m.func_mut(fid).unwrap().blocks.push(b);
+            fid
+        };
+
+    // ── 1. Cross-init alias chain (`F = anon; G = F; new G()`), dynamic
+    //       `P["prototype"].x = 1`, and multi-parent shared helper `h() { return new Foo(); }` ──
+    let mut m_alias = Module::new();
+    let rec_a = add_record_cls(&mut m_alias, "Lpkg/alias_a;");
+    let rec_b = add_record_cls(&mut m_alias, "Lpkg/alias_b;");
+    for ename in ["slotF", "slotG", "slotP", "outAliasA", "outAliasB"] {
+        let esym = m_alias.sym.intern(ename);
+        m_alias.exports.push(ExportDecl::Local {
+            local_name: esym,
+            export_name: esym,
+        });
+    }
+
+    let make_self_reader_closure = |m: &mut Module, cid: ClassId, prop_name: &str| -> FuncId {
+        let cf = add_fn_on_cls(m, cid, "", FunctionKind::Function, FuncRole::Normal);
+        let _this = add_param(m, cf);
+        let b = entry_of(m, cf);
+        let cap = emit_val(
+            m,
+            b,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let psym = m.sym.intern(prop_name);
+        let prop = emit_val(
+            m,
+            b,
+            Op::LoadProp {
+                object: cap,
+                name: psym,
+            },
+        );
+        push_inst(m, b, Op::Return { value: Some(prop) });
+        cf
+    };
+
+    let fn_f_body = make_self_reader_closure(&mut m_alias, rec_a, "ready");
+    let fn_p_body = make_self_reader_closure(&mut m_alias, rec_a, "protoTag");
+    let fn_dyn_local = make_self_reader_closure(&mut m_alias, rec_a, "dynLocalTag");
+    let fn_foo_body = make_self_reader_closure(&mut m_alias, rec_a, "fooTag");
+
+    // Multi-parent shared helper `shared_ctor_h` defined in BOTH Init A and Init B:
+    // reads captured lexical slot 1 (`Foo`) and runs `return new Foo();`.
+    let shared_ctor_h = add_fn_on_cls(
+        &mut m_alias,
+        rec_a,
+        "sharedCtorHelper",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let _this = add_param(&mut m_alias, shared_ctor_h);
+        let b = entry_of(&m_alias, shared_ctor_h);
+        let foo_v = emit_val(
+            &mut m_alias,
+            b,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let inst_v = emit_val(
+            &mut m_alias,
+            b,
+            Op::Call {
+                callee: foo_v,
+                this: None,
+                args: vec![],
+                kind: CallKind::New,
+            },
+        );
+        push_inst(
+            &mut m_alias,
+            b,
+            Op::Return {
+                value: Some(inst_v),
+            },
+        );
+    }
+
+    let alias_init_a = add_fn_on_cls(
+        &mut m_alias,
+        rec_a,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+    );
+    {
+        let this_p = add_param(&mut m_alias, alias_init_a);
+        let b = entry_of(&m_alias, alias_init_a);
+        let s_self = m_alias.sym.intern("selfRef");
+        let s_foo = m_alias.sym.intern("Foo");
+        let s_dyn = m_alias.sym.intern("DynCtor");
+        let c0 = m_alias.consts.intern(Const::String(s_self));
+        let c1 = m_alias.consts.intern(Const::String(s_foo));
+        let c2 = m_alias.consts.intern(Const::String(s_dyn));
+        let scope_arr = m_alias.consts.push_array(vec![c0, c1, c2]);
+        let _ = emit_val(
+            &mut m_alias,
+            b,
+            Op::NewLexEnvWithName {
+                parent: EnvBase::Current,
+                num_vars: 3,
+                scope_names: scope_arr,
+            },
+        );
+        push_inst(
+            &mut m_alias,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: this_p,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        // `slotF = function () { return selfRef.ready; }`
+        let f_clos = emit_val(
+            &mut m_alias,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: fn_f_body,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        push_inst(
+            &mut m_alias,
+            b,
+            Op::StoreModuleVar {
+                index: 0,
+                value: f_clos,
+            },
+        );
+        // `slotP = function () { return selfRef.protoTag; }` (mutated in Init B via `slotP["prototype"]`)
+        let p_clos = emit_val(
+            &mut m_alias,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: fn_p_body,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        push_inst(
+            &mut m_alias,
+            b,
+            Op::StoreModuleVar {
+                index: 2,
+                value: p_clos,
+            },
+        );
+        // Local `DynCtor["prototype"] = {}` via `Op::StorePropDyn`:
+        let dyn_clos = emit_val(
+            &mut m_alias,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: fn_dyn_local,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        push_inst(
+            &mut m_alias,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 2,
+                value: dyn_clos,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let rd_dyn = emit_val(
+            &mut m_alias,
+            b,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 2,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let proto_sym = m_alias.sym.intern("prototype");
+        let proto_cid = m_alias.consts.push(Const::String(proto_sym));
+        let proto_key_v = emit_val(&mut m_alias, b, Op::LoadConst(proto_cid));
+        let empty_shape = m_alias.consts.push_object(vec![]);
+        let empty_obj_v = emit_val(&mut m_alias, b, Op::AllocObject { shape: empty_shape });
+        push_inst(
+            &mut m_alias,
+            b,
+            Op::StorePropDyn {
+                object: rd_dyn,
+                key: proto_key_v,
+                value: empty_obj_v,
+            },
+        );
+        // Local `Foo = function () { return selfRef.fooTag; }` constructed inside `shared_ctor_h`:
+        let foo_clos = emit_val(
+            &mut m_alias,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: fn_foo_body,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        push_inst(
+            &mut m_alias,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                value: foo_clos,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let h_clos_a = emit_val(
+            &mut m_alias,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: shared_ctor_h,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        let h_call_a = emit_val(
+            &mut m_alias,
+            b,
+            Op::Call {
+                callee: h_clos_a,
+                this: None,
+                args: vec![],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(
+            &mut m_alias,
+            b,
+            Op::StoreModuleVar {
+                index: 3,
+                value: h_call_a,
+            },
+        );
+        push_inst(&mut m_alias, b, Op::Return { value: None });
+    }
+
+    for k in 0..2 {
+        let sp = add_fn_on_cls(
+            &mut m_alias,
+            rec_a,
+            &format!("alias_spacer_{k}"),
+            FunctionKind::Function,
+            FuncRole::Normal,
+        );
+        let _this = add_param(&mut m_alias, sp);
+        let sb = entry_of(&m_alias, sp);
+        let c = m_alias.consts.push(Const::number(k as f64));
+        let v = emit_val(&mut m_alias, sb, Op::LoadConst(c));
+        push_inst(&mut m_alias, sb, Op::Return { value: Some(v) });
+    }
+
+    let alias_init_b = add_fn_on_cls(
+        &mut m_alias,
+        rec_b,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+    );
+    {
+        let _this = add_param(&mut m_alias, alias_init_b);
+        let b = entry_of(&m_alias, alias_init_b);
+        let s_dummy = m_alias.sym.intern("dummySlot0");
+        let s_foo_b = m_alias.sym.intern("Foo");
+        let cd0 = m_alias.consts.intern(Const::String(s_dummy));
+        let cd1 = m_alias.consts.intern(Const::String(s_foo_b));
+        let scope_b = m_alias.consts.push_array(vec![cd0, cd1]);
+        let _ = emit_val(
+            &mut m_alias,
+            b,
+            Op::NewLexEnvWithName {
+                parent: EnvBase::Current,
+                num_vars: 2,
+                scope_names: scope_b,
+            },
+        );
+        let ext_foo_sym = m_alias.sym.intern("ExternalFoo");
+        let ext_foo = emit_val(
+            &mut m_alias,
+            b,
+            Op::TryGetGlobal {
+                name: ext_foo_sym,
+                default: None,
+            },
+        );
+        push_inst(
+            &mut m_alias,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                value: ext_foo,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        // `slotG = slotF; const instG = new slotG();`
+        let rd_f = emit_val(
+            &mut m_alias,
+            b,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: ModuleVarKind::Local,
+            },
+        );
+        push_inst(
+            &mut m_alias,
+            b,
+            Op::StoreModuleVar {
+                index: 1,
+                value: rd_f,
+            },
+        );
+        let rd_g = emit_val(
+            &mut m_alias,
+            b,
+            Op::LoadModuleVar {
+                index: 1,
+                kind: ModuleVarKind::Local,
+            },
+        );
+        let inst_g = emit_val(
+            &mut m_alias,
+            b,
+            Op::Call {
+                callee: rd_g,
+                this: None,
+                args: vec![],
+                kind: CallKind::New,
+            },
+        );
+        // Computed `slotP["prototype"].x = 1` via `Op::LoadPropDyn`:
+        let rd_p = emit_val(
+            &mut m_alias,
+            b,
+            Op::LoadModuleVar {
+                index: 2,
+                kind: ModuleVarKind::Local,
+            },
+        );
+        let proto_sym = m_alias.sym.intern("prototype");
+        let proto_cid = m_alias.consts.push(Const::String(proto_sym));
+        let proto_key = emit_val(&mut m_alias, b, Op::LoadConst(proto_cid));
+        let proto_obj = emit_val(
+            &mut m_alias,
+            b,
+            Op::LoadPropDyn {
+                object: rd_p,
+                key: proto_key,
+            },
+        );
+        let x_sym = m_alias.sym.intern("x");
+        let c1 = m_alias.consts.push(Const::number(1.0));
+        let v1 = emit_val(&mut m_alias, b, Op::LoadConst(c1));
+        push_inst(
+            &mut m_alias,
+            b,
+            Op::StoreProp {
+                object: proto_obj,
+                name: x_sym,
+                value: v1,
+            },
+        );
+        // Second parent reference to `shared_ctor_h`:
+        let h_clos_b = emit_val(
+            &mut m_alias,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: shared_ctor_h,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        let h_call_b = emit_val(
+            &mut m_alias,
+            b,
+            Op::Call {
+                callee: h_clos_b,
+                this: None,
+                args: vec![],
+                kind: CallKind::Direct,
+            },
+        );
+        let sum = emit_val(
+            &mut m_alias,
+            b,
+            Op::BinaryOp {
+                op: BinOp::Add,
+                lhs: inst_g,
+                rhs: h_call_b,
+            },
+        );
+        push_inst(
+            &mut m_alias,
+            b,
+            Op::StoreModuleVar {
+                index: 4,
+                value: sum,
+            },
+        );
+        push_inst(&mut m_alias, b, Op::Return { value: None });
+    }
+
+    let alias_def = decompile_module_with_limits(&m_alias, &ts_anchor_opts, default_limits);
+    let alias_tight = decompile_module_with_limits(&m_alias, &ts_anchor_opts, tight_limits);
+    assert_eq!(alias_def.text, alias_tight.text);
+    assert_eq!(alias_def.stats, alias_tight.stats);
+    assert_eq!(alias_def.anchors, alias_tight.anchors);
+    assert!(
+        !alias_def.text.contains("=>"),
+        "none of the constructed/prototype-mutated closures (`F`, `P`, `DynCtor`, `Foo`) may become an arrow:\n{}",
+        alias_def.text
+    );
+    assert!(
+        alias_def.text.contains("return selfRef.ready;")
+            && alias_def.text.contains("return selfRef.protoTag;")
+            && alias_def.text.contains("return selfRef.dynLocalTag;")
+            && alias_def.text.contains("return selfRef.fooTag;"),
+        "all 4 constructor closures must retain `function` bodies:\n{}",
+        alias_def.text
+    );
+
+    // ── 2. Shared `FunctionKind::Arrow` body captured by Init A (`self = this`)
+    //       and Init B (`self = otherReceiver`) must NEVER rewrite `self.x` to `this.x`! ──
+    let mut m_sh_arrow = Module::new();
+    let ar_rec_a = add_record_cls(&mut m_sh_arrow, "Lpkg/sh_arrow_a;");
+    let ar_rec_b = add_record_cls(&mut m_sh_arrow, "Lpkg/sh_arrow_b;");
+    for ename in ["arrowResA", "arrowResB"] {
+        let esym = m_sh_arrow.sym.intern(ename);
+        m_sh_arrow.exports.push(ExportDecl::Local {
+            local_name: esym,
+            export_name: esym,
+        });
+    }
+    let shared_arrow_body = add_fn_on_cls(
+        &mut m_sh_arrow,
+        ar_rec_a,
+        "",
+        FunctionKind::Arrow,
+        FuncRole::Normal,
+    );
+    {
+        let _this = add_param(&mut m_sh_arrow, shared_arrow_body);
+        let b = entry_of(&m_sh_arrow, shared_arrow_body);
+        let cap_self = emit_val(
+            &mut m_sh_arrow,
+            b,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let x_sym = m_sh_arrow.sym.intern("x");
+        let prop = emit_val(
+            &mut m_sh_arrow,
+            b,
+            Op::LoadProp {
+                object: cap_self,
+                name: x_sym,
+            },
+        );
+        push_inst(&mut m_sh_arrow, b, Op::Return { value: Some(prop) });
+    }
+    for (rcid, slot_idx, use_this) in [(ar_rec_a, 0u32, true), (ar_rec_b, 1u32, false)] {
+        let finit = add_fn_on_cls(
+            &mut m_sh_arrow,
+            rcid,
+            "func_main_0",
+            FunctionKind::Function,
+            FuncRole::ModuleInit,
+        );
+        let this_p = add_param(&mut m_sh_arrow, finit);
+        let b = entry_of(&m_sh_arrow, finit);
+        let s_self = m_sh_arrow.sym.intern("self");
+        let c_self = m_sh_arrow.consts.intern(Const::String(s_self));
+        let scope_arr = m_sh_arrow.consts.push_array(vec![c_self]);
+        let _ = emit_val(
+            &mut m_sh_arrow,
+            b,
+            Op::NewLexEnvWithName {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                scope_names: scope_arr,
+            },
+        );
+        let rhs = if use_this {
+            this_p
+        } else {
+            let osym = m_sh_arrow.sym.intern("otherReceiver");
+            emit_val(
+                &mut m_sh_arrow,
+                b,
+                Op::TryGetGlobal {
+                    name: osym,
+                    default: None,
+                },
+            )
+        };
+        push_inst(
+            &mut m_sh_arrow,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: rhs,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let clos = emit_val(
+            &mut m_sh_arrow,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: shared_arrow_body,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        let call_v = emit_val(
+            &mut m_sh_arrow,
+            b,
+            Op::Call {
+                callee: clos,
+                this: None,
+                args: vec![],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(
+            &mut m_sh_arrow,
+            b,
+            Op::StoreModuleVar {
+                index: slot_idx,
+                value: call_v,
+            },
+        );
+        push_inst(&mut m_sh_arrow, b, Op::Return { value: None });
+    }
+    let sh_ar_def = decompile_module_with_limits(&m_sh_arrow, &ts_anchor_opts, default_limits);
+    let sh_ar_tight = decompile_module_with_limits(&m_sh_arrow, &ts_anchor_opts, tight_limits);
+    assert_eq!(sh_ar_def.text, sh_ar_tight.text);
+    assert_eq!(sh_ar_def.stats, sh_ar_tight.stats);
+    assert_eq!(sh_ar_def.anchors, sh_ar_tight.anchors);
+    assert_eq!(
+        sh_ar_def.text.matches("return self.x;").count(),
+        2,
+        "shared Arrow body must preserve `self.x` in both Init A and Init B:\n{}",
+        sh_ar_def.text
+    );
+    assert!(
+        !sh_ar_def.text.contains("this.x"),
+        "shared Arrow body must NEVER rewrite `self.x` to `this.x`:\n{}",
+        sh_ar_def.text
+    );
+
+    // ── 3. 24-level nested `this` recapture chain (exceeding old 16-round cap) ──
+    let mut m_deep24 = Module::new();
+    let cid24 = add_record_cls(&mut m_deep24, "Lpkg/deep24;");
+    {
+        let esym = m_deep24.sym.intern("DeepHolder");
+        m_deep24.exports.push(ExportDecl::Local {
+            local_name: esym,
+            export_name: esym,
+        });
+    }
+    let ctor24 = add_fn_on_cls(
+        &mut m_deep24,
+        cid24,
+        "DeepHolder",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+    );
+    {
+        let this_v = add_param(&mut m_deep24, ctor24);
+        let b = entry_of(&m_deep24, ctor24);
+        push_inst(
+            &mut m_deep24,
+            b,
+            Op::Return {
+                value: Some(this_v),
+            },
+        );
+    }
+    let leaf24 = add_fn_on_cls(
+        &mut m_deep24,
+        cid24,
+        "",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let _this = add_param(&mut m_deep24, leaf24);
+        let b = entry_of(&m_deep24, leaf24);
+        let cap = emit_val(
+            &mut m_deep24,
+            b,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let psym = m_deep24.sym.intern("leafPayload");
+        let prop = emit_val(
+            &mut m_deep24,
+            b,
+            Op::LoadProp {
+                object: cap,
+                name: psym,
+            },
+        );
+        push_inst(&mut m_deep24, b, Op::Return { value: Some(prop) });
+    }
+    let mut next_child = leaf24;
+    for _ in 1..24 {
+        let mid_f = add_fn_on_cls(
+            &mut m_deep24,
+            cid24,
+            "",
+            FunctionKind::Function,
+            FuncRole::Normal,
+        );
+        let _this = add_param(&mut m_deep24, mid_f);
+        let b = entry_of(&m_deep24, mid_f);
+        let prev = emit_val(
+            &mut m_deep24,
+            b,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let _ = emit_val(
+            &mut m_deep24,
+            b,
+            Op::NewLexEnv {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        push_inst(
+            &mut m_deep24,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: prev,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let child_clos = emit_val(
+            &mut m_deep24,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: next_child,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        push_inst(
+            &mut m_deep24,
+            b,
+            Op::Return {
+                value: Some(child_clos),
+            },
+        );
+        next_child = mid_f;
+    }
+    let meth24 = add_fn_on_cls(
+        &mut m_deep24,
+        cid24,
+        "deepRead",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let this_p = add_param(&mut m_deep24, meth24);
+        let b = entry_of(&m_deep24, meth24);
+        let _ = emit_val(
+            &mut m_deep24,
+            b,
+            Op::NewLexEnv {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        push_inst(
+            &mut m_deep24,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: this_p,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let top_clos = emit_val(
+            &mut m_deep24,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: next_child,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        push_inst(
+            &mut m_deep24,
+            b,
+            Op::Return {
+                value: Some(top_clos),
+            },
+        );
+    }
+    let m24_sym = m_deep24.sym.intern("deepRead");
+    let mc0 = m_deep24.consts.intern(Const::String(m24_sym));
+    let mc1 = m_deep24.consts.intern(Const::method_ref(meth24));
+    let mem24 = m_deep24.consts.push_array(vec![mc0, mc1]);
+    let init24 = add_fn_on_cls(
+        &mut m_deep24,
+        cid24,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+    );
+    {
+        let _this = add_param(&mut m_deep24, init24);
+        let b = entry_of(&m_deep24, init24);
+        let cls_v = emit_val(
+            &mut m_deep24,
+            b,
+            Op::DefineClass(Box::new(erek_ir::DefineClassData {
+                ctor: ctor24,
+                heritage: None,
+                members: mem24,
+                member_attrs: vec![],
+                count: 1,
+            })),
+        );
+        push_inst(
+            &mut m_deep24,
+            b,
+            Op::StoreModuleVar {
+                index: 0,
+                value: cls_v,
+            },
+        );
+        push_inst(&mut m_deep24, b, Op::Return { value: None });
+    }
+    // Add a second top-level function so `tight_limits` exercises `single_oversized` in `--split-modules` too!
+    let extra24 = add_fn_on_cls(
+        &mut m_deep24,
+        cid24,
+        "afterDeepRead",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let _this = add_param(&mut m_deep24, extra24);
+        let b = entry_of(&m_deep24, extra24);
+        let c = m_deep24.consts.push(Const::number(24.0));
+        let v = emit_val(&mut m_deep24, b, Op::LoadConst(c));
+        push_inst(&mut m_deep24, b, Op::Return { value: Some(v) });
+    }
+
+    let deep24_def = decompile_module_with_limits(&m_deep24, &ts_anchor_opts, default_limits);
+    let deep24_tight = decompile_module_with_limits(&m_deep24, &ts_anchor_opts, tight_limits);
+    assert_eq!(deep24_def.text, deep24_tight.text);
+    assert_eq!(deep24_def.stats, deep24_tight.stats);
+    assert_eq!(deep24_def.anchors, deep24_tight.anchors);
+    assert_eq!(
+        deep24_def.text.matches("=>").count(),
+        24,
+        "all 24 nested `this` recapture levels must fold to arrows:\n{}",
+        deep24_def.text
+    );
+    assert!(
+        deep24_def.text.contains("return this.leafPayload;")
+            && !deep24_def.text.contains("v0_0")
+            && !deep24_def.text.contains("v1_0"),
+        "24-level nested `this` recapture must eliminate all intermediate lexical aliases:\n{}",
+        deep24_def.text
+    );
+
+    let mut split24_def = Vec::new();
+    let mut split24_tight = Vec::new();
+    crate::split::decompile_module_split_each_with_limits(
+        &m_deep24,
+        &ts_anchor_opts,
+        default_limits,
+        |f| {
+            split24_def.push(f);
+            Ok::<(), std::convert::Infallible>(())
+        },
+    )
+    .unwrap();
+    crate::split::decompile_module_split_each_with_limits(
+        &m_deep24,
+        &ts_anchor_opts,
+        tight_limits,
+        |f| {
+            split24_tight.push(f);
+            Ok::<(), std::convert::Infallible>(())
+        },
+    )
+    .unwrap();
+    assert_eq!(split24_def, split24_tight);
+
+    // ── 4. 300-deep capture-free inline closure chain on a 256 KiB stack ──
+    let mut m_chain300 = Module::new();
+    let cid300 = add_record_cls(&mut m_chain300, "Lpkg/chain300;");
+    let leaf300 = add_fn_on_cls(
+        &mut m_chain300,
+        cid300,
+        "",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let _this = add_param(&mut m_chain300, leaf300);
+        let b = entry_of(&m_chain300, leaf300);
+        let c = m_chain300.consts.push(Const::number(300.0));
+        let v = emit_val(&mut m_chain300, b, Op::LoadConst(c));
+        push_inst(&mut m_chain300, b, Op::Return { value: Some(v) });
+    }
+    let mut cur300 = leaf300;
+    for _ in 0..300 {
+        let wrap_f = add_fn_on_cls(
+            &mut m_chain300,
+            cid300,
+            "",
+            FunctionKind::Function,
+            FuncRole::Normal,
+        );
+        let _this = add_param(&mut m_chain300, wrap_f);
+        let b = entry_of(&m_chain300, wrap_f);
+        let clos = emit_val(
+            &mut m_chain300,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: cur300,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        let res = emit_val(
+            &mut m_chain300,
+            b,
+            Op::Call {
+                callee: clos,
+                this: None,
+                args: vec![],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(&mut m_chain300, b, Op::Return { value: Some(res) });
+        cur300 = wrap_f;
+    }
+    let root300 = add_fn_on_cls(
+        &mut m_chain300,
+        cid300,
+        "runChain300",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let _this = add_param(&mut m_chain300, root300);
+        let b = entry_of(&m_chain300, root300);
+        let clos = emit_val(
+            &mut m_chain300,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: cur300,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        let res = emit_val(
+            &mut m_chain300,
+            b,
+            Op::Call {
+                callee: clos,
+                this: None,
+                args: vec![],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(&mut m_chain300, b, Op::Return { value: Some(res) });
+    }
+
+    let handle = std::thread::Builder::new()
+        .name("chain300-256k".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let out_def =
+                decompile_module_with_limits(&m_chain300, &ts_anchor_opts, default_limits);
+            let out_tight =
+                decompile_module_with_limits(&m_chain300, &ts_anchor_opts, tight_limits);
+            assert_eq!(out_def.text, out_tight.text);
+            assert!(out_def.text.contains("return 300.0;"));
+        })
+        .expect("spawn 256k thread");
+    handle
+        .join()
+        .expect("300-deep capture-free chain on 256k stack");
+}
+
+#[test]
+fn const_val_proto_indirect_reexports_and_128_deep_this_recapture_on_256k_stack() {
+    use erek_ir::function::Value;
+    use erek_ir::id::ModuleRecordId;
+    use erek_ir::module::{
+        ClassRole, EsModule, FuncRole, ImportDecl, ModuleRecord, ModuleRecordKind, ModuleRequest,
+    };
+    use erek_ir::op::{EnvBase, LexEnvKind, ModuleVarKind};
+
+    let tight_limits = BatchLimits {
+        max_insts: 1,
+        max_funcs: 1,
+    };
+    let default_limits = BatchLimits::default();
+    let ts_anchor_opts = EmitOptions {
+        ts: true,
+        capture_anchors: true,
+        ..EmitOptions::default()
+    };
+
+    let add_record_cls = |m: &mut Module, desc: &str| -> ClassId {
+        let cid = ClassId::new(m.classes.len() as u32);
+        let s = m.sym.intern(desc);
+        let mut cls = ClassData::new(s, s);
+        cls.role = ClassRole::ModuleRecord;
+        m.classes.push(cls);
+        cid
+    };
+    let attach_esm = |m: &mut Module, cid: ClassId, name: &str, entry: FuncId, esm: EsModule| {
+        let nsym = m.sym.intern(name);
+        let mrid = ModuleRecordId::new(m.module_records.len() as u32);
+        m.module_records.push(ModuleRecord {
+            name: nsym,
+            owner_class: Some(cid),
+            entry_func: Some(entry),
+            kind: ModuleRecordKind::Esm(esm),
+        });
+        m.classes[cid.index()].module_record = Some(mrid);
+    };
+    let add_fn_on_cls =
+        |m: &mut Module, cid: ClassId, name: &str, kind: FunctionKind, role: FuncRole| -> FuncId {
+            let sym = m.sym.intern(name);
+            let fid = FuncId::new(m.functions.len() as u32);
+            let mut fd = FunctionData::new(cid, sym, kind);
+            fd.role = role;
+            m.functions.push(fd);
+            m.classes[cid.index()].methods.push(fid);
+            let b = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            m.func_mut(fid).unwrap().blocks.push(b);
+            fid
+        };
+    let push_direct_const_val = |m: &mut Module, cid: erek_ir::ConstId| -> ValueId {
+        let vid = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Const(cid),
+            ty: erek_ir::Ty::Any,
+        });
+        vid
+    };
+
+    // ── 1. Direct `ValueDef::Const` `"prototype"` keys (`LoadPropDyn` & `StorePropDyn`)
+    //       + 3-record `A (export F, NsCtor) -> B (export { F as G, NsCtor as RenamedNs })
+    //         -> C (import { G }, import * as nsB; new G(), new nsB.RenamedNs())` ──
+    let mut m_esm = Module::new();
+    let rec_a = add_record_cls(&mut m_esm, "Lpkg/rec_a;");
+    let rec_b = add_record_cls(&mut m_esm, "Lpkg/rec_b;");
+    let rec_c = add_record_cls(&mut m_esm, "Lpkg/rec_c;");
+
+    let make_capturing_closure = |m: &mut Module, cid: ClassId, prop: &str| -> FuncId {
+        let cf = add_fn_on_cls(m, cid, "", FunctionKind::Function, FuncRole::Normal);
+        let _this = add_param(m, cf);
+        let b = entry_of(m, cf);
+        let cap = emit_val(
+            m,
+            b,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let psym = m.sym.intern(prop);
+        let pv = emit_val(
+            m,
+            b,
+            Op::LoadProp {
+                object: cap,
+                name: psym,
+            },
+        );
+        push_inst(m, b, Op::Return { value: Some(pv) });
+        cf
+    };
+
+    let fn_f = make_capturing_closure(&mut m_esm, rec_a, "fromF");
+    let fn_ns_ctor = make_capturing_closure(&mut m_esm, rec_a, "fromNs");
+    let fn_const_load = make_capturing_closure(&mut m_esm, rec_a, "fromConstLoad");
+    let fn_const_store = make_capturing_closure(&mut m_esm, rec_a, "fromConstStore");
+
+    let init_a = add_fn_on_cls(
+        &mut m_esm,
+        rec_a,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+    );
+    {
+        let this_p = add_param(&mut m_esm, init_a);
+        let b = entry_of(&m_esm, init_a);
+        let s_self = m_esm.sym.intern("selfRef");
+        let c_self = m_esm.consts.intern(Const::String(s_self));
+        let scope_a = m_esm.consts.push_array(vec![c_self]);
+        let _ = emit_val(
+            &mut m_esm,
+            b,
+            Op::NewLexEnvWithName {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                scope_names: scope_a,
+            },
+        );
+        push_inst(
+            &mut m_esm,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: this_p,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        for (slot_idx, body_fid) in [
+            (0u32, fn_f),
+            (1u32, fn_ns_ctor),
+            (2u32, fn_const_load),
+            (3u32, fn_const_store),
+        ] {
+            let clos = emit_val(
+                &mut m_esm,
+                b,
+                Op::DefineFunc {
+                    env: EnvBase::Current,
+                    body: body_fid,
+                    captures: vec![],
+                    length: 0,
+                },
+            );
+            push_inst(
+                &mut m_esm,
+                b,
+                Op::StoreModuleVar {
+                    index: slot_idx,
+                    value: clos,
+                },
+            );
+        }
+        push_inst(&mut m_esm, b, Op::Return { value: None });
+    }
+    {
+        let sym_f = m_esm.sym.intern("F");
+        let sym_ns = m_esm.sym.intern("NsCtor");
+        let sym_cl = m_esm.sym.intern("ConstLoadCtor");
+        let sym_cs = m_esm.sym.intern("ConstStoreCtor");
+        attach_esm(
+            &mut m_esm,
+            rec_a,
+            "pkg/rec_a",
+            init_a,
+            EsModule {
+                imports: vec![],
+                exports: vec![
+                    ExportDecl::Local {
+                        local_name: sym_f,
+                        export_name: sym_f,
+                    },
+                    ExportDecl::Local {
+                        local_name: sym_ns,
+                        export_name: sym_ns,
+                    },
+                    ExportDecl::Local {
+                        local_name: sym_cl,
+                        export_name: sym_cl,
+                    },
+                    ExportDecl::Local {
+                        local_name: sym_cs,
+                        export_name: sym_cs,
+                    },
+                ],
+                module_requests: vec![],
+            },
+        );
+    }
+
+    let init_b = add_fn_on_cls(
+        &mut m_esm,
+        rec_b,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+    );
+    {
+        let _this = add_param(&mut m_esm, init_b);
+        let b = entry_of(&m_esm, init_b);
+        // Direct `ValueDef::Const` `"prototype"` key (WITHOUT `Op::LoadConst`)!
+        let proto_sym = m_esm.sym.intern("prototype");
+        let proto_cid = m_esm.consts.push(Const::String(proto_sym));
+        let direct_proto_key = push_direct_const_val(&mut m_esm, proto_cid);
+        let moved_proto_key = emit_val(
+            &mut m_esm,
+            b,
+            Op::Mov {
+                src: direct_proto_key,
+            },
+        );
+
+        // `ConstLoadCtor["prototype"].tag = 1` via `Op::LoadPropDyn` with direct `ValueDef::Const`:
+        let imp_cl = emit_val(
+            &mut m_esm,
+            b,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: ModuleVarKind::External,
+            },
+        );
+        let cl_proto = emit_val(
+            &mut m_esm,
+            b,
+            Op::LoadPropDyn {
+                object: imp_cl,
+                key: direct_proto_key,
+            },
+        );
+        let tag_sym = m_esm.sym.intern("tag");
+        let c1 = m_esm.consts.push(Const::number(1.0));
+        let v1 = emit_val(&mut m_esm, b, Op::LoadConst(c1));
+        push_inst(
+            &mut m_esm,
+            b,
+            Op::StoreProp {
+                object: cl_proto,
+                name: tag_sym,
+                value: v1,
+            },
+        );
+
+        // `ConstStoreCtor["prototype"] = {}` via `Op::StorePropDyn` with `Mov(ValueDef::Const)`:
+        let imp_cs = emit_val(
+            &mut m_esm,
+            b,
+            Op::LoadModuleVar {
+                index: 1,
+                kind: ModuleVarKind::External,
+            },
+        );
+        let empty_shape = m_esm.consts.push_object(vec![]);
+        let empty_obj = emit_val(&mut m_esm, b, Op::AllocObject { shape: empty_shape });
+        push_inst(
+            &mut m_esm,
+            b,
+            Op::StorePropDyn {
+                object: imp_cs,
+                key: moved_proto_key,
+                value: empty_obj,
+            },
+        );
+        push_inst(&mut m_esm, b, Op::Return { value: None });
+    }
+    {
+        let req_a = m_esm.sym.intern("./rec_a");
+        let sym_f = m_esm.sym.intern("F");
+        let sym_g = m_esm.sym.intern("G");
+        let sym_ns = m_esm.sym.intern("NsCtor");
+        let sym_rns = m_esm.sym.intern("RenamedNs");
+        let sym_cl = m_esm.sym.intern("ConstLoadCtor");
+        let sym_cs = m_esm.sym.intern("ConstStoreCtor");
+        attach_esm(
+            &mut m_esm,
+            rec_b,
+            "pkg/rec_b",
+            init_b,
+            EsModule {
+                imports: vec![
+                    ImportDecl::Regular {
+                        local_name: sym_cl,
+                        import_name: sym_cl,
+                        module_request: req_a,
+                    },
+                    ImportDecl::Regular {
+                        local_name: sym_cs,
+                        import_name: sym_cs,
+                        module_request: req_a,
+                    },
+                ],
+                exports: vec![
+                    ExportDecl::Indirect {
+                        export_name: sym_g,
+                        import_name: sym_f,
+                        module_request: req_a,
+                    },
+                    ExportDecl::Indirect {
+                        export_name: sym_rns,
+                        import_name: sym_ns,
+                        module_request: req_a,
+                    },
+                ],
+                module_requests: vec![ModuleRequest {
+                    specifier: req_a,
+                    lazy: false,
+                }],
+            },
+        );
+    }
+
+    let init_c = add_fn_on_cls(
+        &mut m_esm,
+        rec_c,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+    );
+    {
+        let _this = add_param(&mut m_esm, init_c);
+        let b = entry_of(&m_esm, init_c);
+        let imp_g = emit_val(
+            &mut m_esm,
+            b,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: ModuleVarKind::External,
+            },
+        );
+        let inst_g = emit_val(
+            &mut m_esm,
+            b,
+            Op::Call {
+                callee: imp_g,
+                this: None,
+                args: vec![],
+                kind: CallKind::New,
+            },
+        );
+        let ns_b = emit_val(&mut m_esm, b, Op::GetModuleNamespace { index: 0 });
+        let sym_rns = m_esm.sym.intern("RenamedNs");
+        let ns_ctor = emit_val(
+            &mut m_esm,
+            b,
+            Op::LoadProp {
+                object: ns_b,
+                name: sym_rns,
+            },
+        );
+        let inst_ns = emit_val(
+            &mut m_esm,
+            b,
+            Op::Call {
+                callee: ns_ctor,
+                this: None,
+                args: vec![],
+                kind: CallKind::New,
+            },
+        );
+        let sum = emit_val(
+            &mut m_esm,
+            b,
+            Op::BinaryOp {
+                op: BinOp::Add,
+                lhs: inst_g,
+                rhs: inst_ns,
+            },
+        );
+        push_inst(
+            &mut m_esm,
+            b,
+            Op::StoreModuleVar {
+                index: 0,
+                value: sum,
+            },
+        );
+        push_inst(&mut m_esm, b, Op::Return { value: None });
+    }
+    {
+        let req_b = m_esm.sym.intern("./rec_b");
+        let sym_g = m_esm.sym.intern("G");
+        let sym_ns_b = m_esm.sym.intern("nsB");
+        let sym_out_c = m_esm.sym.intern("outC");
+        attach_esm(
+            &mut m_esm,
+            rec_c,
+            "pkg/rec_c",
+            init_c,
+            EsModule {
+                imports: vec![
+                    ImportDecl::Regular {
+                        local_name: sym_g,
+                        import_name: sym_g,
+                        module_request: req_b,
+                    },
+                    ImportDecl::Namespace {
+                        local_name: sym_ns_b,
+                        module_request: req_b,
+                    },
+                ],
+                exports: vec![ExportDecl::Local {
+                    local_name: sym_out_c,
+                    export_name: sym_out_c,
+                }],
+                module_requests: vec![ModuleRequest {
+                    specifier: req_b,
+                    lazy: false,
+                }],
+            },
+        );
+    }
+
+    let esm_def = decompile_module_with_limits(&m_esm, &ts_anchor_opts, default_limits);
+    let esm_tight = decompile_module_with_limits(&m_esm, &ts_anchor_opts, tight_limits);
+    assert_eq!(esm_def.text, esm_tight.text);
+    assert_eq!(esm_def.stats, esm_tight.stats);
+    assert_eq!(esm_def.anchors, esm_tight.anchors);
+    assert!(
+        !esm_def.text.contains("=>"),
+        "indirectly re-exported and `ValueDef::Const`-prototype closures must never turn into arrows:\n{}",
+        esm_def.text
+    );
+    assert!(
+        esm_def.text.contains("return selfRef.fromF;")
+            && esm_def.text.contains("return selfRef.fromNs;")
+            && esm_def.text.contains("return selfRef.fromConstLoad;")
+            && esm_def.text.contains("return selfRef.fromConstStore;"),
+        "all 4 Record-A closures must remain `function`:\n{}",
+        esm_def.text
+    );
+
+    let mut esm_split_def = Vec::new();
+    let mut esm_split_tight = Vec::new();
+    crate::split::decompile_module_split_each_with_limits(
+        &m_esm,
+        &ts_anchor_opts,
+        default_limits,
+        |f| {
+            esm_split_def.push(f);
+            Ok::<(), std::convert::Infallible>(())
+        },
+    )
+    .unwrap();
+    crate::split::decompile_module_split_each_with_limits(
+        &m_esm,
+        &ts_anchor_opts,
+        tight_limits,
+        |f| {
+            esm_split_tight.push(f);
+            Ok::<(), std::convert::Infallible>(())
+        },
+    )
+    .unwrap();
+    assert_eq!(esm_split_def, esm_split_tight);
+    assert!(
+        esm_split_def.iter().all(|f| !f.text.contains("=>")),
+        "split-modules emission must also preserve `function` across all 3 records: {esm_split_def:#?}"
+    );
+
+    // ── 2. 128-level nested `this` recapture chain on a 256 KiB stack ──
+    let mut m_deep128 = Module::new();
+    let cid128 = add_record_cls(&mut m_deep128, "Lpkg/deep128;");
+    {
+        let esym = m_deep128.sym.intern("Deep128");
+        m_deep128.exports.push(ExportDecl::Local {
+            local_name: esym,
+            export_name: esym,
+        });
+    }
+    let ctor128 = add_fn_on_cls(
+        &mut m_deep128,
+        cid128,
+        "Deep128",
+        FunctionKind::Constructor,
+        FuncRole::Normal,
+    );
+    {
+        let this_v = add_param(&mut m_deep128, ctor128);
+        let b = entry_of(&m_deep128, ctor128);
+        push_inst(
+            &mut m_deep128,
+            b,
+            Op::Return {
+                value: Some(this_v),
+            },
+        );
+    }
+    let leaf128 = add_fn_on_cls(
+        &mut m_deep128,
+        cid128,
+        "",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let _this = add_param(&mut m_deep128, leaf128);
+        let b = entry_of(&m_deep128, leaf128);
+        let cap = emit_val(
+            &mut m_deep128,
+            b,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let psym = m_deep128.sym.intern("leaf128");
+        let prop = emit_val(
+            &mut m_deep128,
+            b,
+            Op::LoadProp {
+                object: cap,
+                name: psym,
+            },
+        );
+        push_inst(&mut m_deep128, b, Op::Return { value: Some(prop) });
+    }
+    let mut next128 = leaf128;
+    for _ in 1..128 {
+        let mid_f = add_fn_on_cls(
+            &mut m_deep128,
+            cid128,
+            "",
+            FunctionKind::Function,
+            FuncRole::Normal,
+        );
+        let _this = add_param(&mut m_deep128, mid_f);
+        let b = entry_of(&m_deep128, mid_f);
+        let prev = emit_val(
+            &mut m_deep128,
+            b,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let _ = emit_val(
+            &mut m_deep128,
+            b,
+            Op::NewLexEnv {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        push_inst(
+            &mut m_deep128,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: prev,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let clos = emit_val(
+            &mut m_deep128,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: next128,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        push_inst(&mut m_deep128, b, Op::Return { value: Some(clos) });
+        next128 = mid_f;
+    }
+    let probe128 = add_fn_on_cls(
+        &mut m_deep128,
+        cid128,
+        "probe128",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let this_p = add_param(&mut m_deep128, probe128);
+        let b = entry_of(&m_deep128, probe128);
+        let _ = emit_val(
+            &mut m_deep128,
+            b,
+            Op::NewLexEnv {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        push_inst(
+            &mut m_deep128,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: this_p,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let clos = emit_val(
+            &mut m_deep128,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: next128,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        push_inst(&mut m_deep128, b, Op::Return { value: Some(clos) });
+    }
+    let p128_sym = m_deep128.sym.intern("probe128");
+    let mc0 = m_deep128.consts.intern(Const::String(p128_sym));
+    let mc1 = m_deep128.consts.intern(Const::method_ref(probe128));
+    let mem128 = m_deep128.consts.push_array(vec![mc0, mc1]);
+    let init128 = add_fn_on_cls(
+        &mut m_deep128,
+        cid128,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+    );
+    {
+        let _this = add_param(&mut m_deep128, init128);
+        let b = entry_of(&m_deep128, init128);
+        let cls_v = emit_val(
+            &mut m_deep128,
+            b,
+            Op::DefineClass(Box::new(erek_ir::DefineClassData {
+                ctor: ctor128,
+                heritage: None,
+                members: mem128,
+                member_attrs: vec![],
+                count: 1,
+            })),
+        );
+        push_inst(
+            &mut m_deep128,
+            b,
+            Op::StoreModuleVar {
+                index: 0,
+                value: cls_v,
+            },
+        );
+        push_inst(&mut m_deep128, b, Op::Return { value: None });
+    }
+
+    let handle128 = std::thread::Builder::new()
+        .name("deep128-256k".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let out_def =
+                decompile_module_with_limits(&m_deep128, &ts_anchor_opts, default_limits);
+            let out_tight =
+                decompile_module_with_limits(&m_deep128, &ts_anchor_opts, tight_limits);
+            assert_eq!(out_def.text, out_tight.text);
+            assert_eq!(out_def.stats, out_tight.stats);
+            assert_eq!(out_def.anchors, out_tight.anchors);
+            assert_eq!(out_def.text.matches("=>").count(), 128);
+            assert!(
+                out_def.text.contains("return this.leaf128;")
+                    && !out_def.text.contains("v0_0")
+                    && !out_def.text.contains("v1_0")
+                    && !out_def.text.contains("scope-push"),
+                "128-level nested `this` recapture must fold cleanly with zero leftover aliases or dead scope markers:\n{}",
+                out_def.text
+            );
+        })
+        .expect("spawn 256k thread for 128-deep recapture");
+    handle128
+        .join()
+        .expect("128-deep `this` recapture chain on 256k stack");
+}
+
+#[test]
+fn namespace_slot_relays_preserve_indirect_reexport_constructors_across_batches() {
+    use erek_ir::id::ModuleRecordId;
+    use erek_ir::module::{
+        ClassRole, EsModule, FuncRole, ImportDecl, ModuleRecord, ModuleRecordKind, ModuleRequest,
+    };
+    use erek_ir::op::{EnvBase, LexEnvKind, ModuleVarKind};
+
+    let tight_limits = BatchLimits {
+        max_insts: 1,
+        max_funcs: 1,
+    };
+    let default_limits = BatchLimits::default();
+    let opts = EmitOptions {
+        ts: true,
+        capture_anchors: true,
+        ..EmitOptions::default()
+    };
+
+    let mut m = Module::new();
+    let mk_rec = |m: &mut Module, desc: &str| -> ClassId {
+        let cid = ClassId::new(m.classes.len() as u32);
+        let s = m.sym.intern(desc);
+        let mut cls = ClassData::new(s, s);
+        cls.role = ClassRole::ModuleRecord;
+        m.classes.push(cls);
+        cid
+    };
+    let add_rec_fn =
+        |m: &mut Module, cid: ClassId, name: &str, kind: FunctionKind, role: FuncRole| -> FuncId {
+            let sym = m.sym.intern(name);
+            let fid = FuncId::new(m.functions.len() as u32);
+            let mut fd = FunctionData::new(cid, sym, kind);
+            fd.role = role;
+            m.functions.push(fd);
+            m.classes[cid.index()].methods.push(fid);
+            let b = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            m.func_mut(fid).unwrap().blocks.push(b);
+            fid
+        };
+    let bind_esm = |m: &mut Module, cid: ClassId, name: &str, entry: FuncId, esm: EsModule| {
+        let nsym = m.sym.intern(name);
+        let mrid = ModuleRecordId::new(m.module_records.len() as u32);
+        m.module_records.push(ModuleRecord {
+            name: nsym,
+            owner_class: Some(cid),
+            entry_func: Some(entry),
+            kind: ModuleRecordKind::Esm(esm),
+        });
+        m.classes[cid.index()].module_record = Some(mrid);
+    };
+
+    let rec_a = mk_rec(&mut m, "Lpkg/ns_relay_a;");
+    let rec_b = mk_rec(&mut m, "Lpkg/ns_relay_b;");
+    let rec_c = mk_rec(&mut m, "Lpkg/ns_relay_c;");
+
+    let mk_cap_ctor = |m: &mut Module, cid: ClassId, tag: &str| -> FuncId {
+        let cf = add_rec_fn(m, cid, "", FunctionKind::Function, FuncRole::Normal);
+        let _this = add_param(m, cf);
+        let b = entry_of(m, cf);
+        let cap = emit_val(
+            m,
+            b,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let psym = m.sym.intern(tag);
+        let pv = emit_val(
+            m,
+            b,
+            Op::LoadProp {
+                object: cap,
+                name: psym,
+            },
+        );
+        push_inst(m, b, Op::Return { value: Some(pv) });
+        cf
+    };
+
+    // Record A defines two anonymous capturing constructors (`ModSlotCtor`, `LexSlotCtor`).
+    let fn_mod_ctor = mk_cap_ctor(&mut m, rec_a, "viaModSlot");
+    let fn_lex_ctor = mk_cap_ctor(&mut m, rec_a, "viaLexSlot");
+    let init_a = add_rec_fn(
+        &mut m,
+        rec_a,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+    );
+    {
+        let this_p = add_param(&mut m, init_a);
+        let b = entry_of(&m, init_a);
+        let s_self = m.sym.intern("holderA");
+        let c_self = m.consts.intern(Const::String(s_self));
+        let scope_a = m.consts.push_array(vec![c_self]);
+        let _ = emit_val(
+            &mut m,
+            b,
+            Op::NewLexEnvWithName {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                scope_names: scope_a,
+            },
+        );
+        push_inst(
+            &mut m,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: this_p,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        for (sidx, body) in [(0u32, fn_mod_ctor), (1u32, fn_lex_ctor)] {
+            let clos = emit_val(
+                &mut m,
+                b,
+                Op::DefineFunc {
+                    env: EnvBase::Current,
+                    body,
+                    captures: vec![],
+                    length: 0,
+                },
+            );
+            push_inst(
+                &mut m,
+                b,
+                Op::StoreModuleVar {
+                    index: sidx,
+                    value: clos,
+                },
+            );
+        }
+        push_inst(&mut m, b, Op::Return { value: None });
+    }
+    let s_mod_orig = m.sym.intern("ModOrig");
+    let s_lex_orig = m.sym.intern("LexOrig");
+    bind_esm(
+        &mut m,
+        rec_a,
+        "pkg/ns_relay_a",
+        init_a,
+        EsModule {
+            imports: vec![],
+            exports: vec![
+                ExportDecl::Local {
+                    local_name: s_mod_orig,
+                    export_name: s_mod_orig,
+                },
+                ExportDecl::Local {
+                    local_name: s_lex_orig,
+                    export_name: s_lex_orig,
+                },
+            ],
+            module_requests: vec![],
+        },
+    );
+
+    // Record B indirectly re-exports both as `RenamedModNs` and `RenamedLexNs`.
+    let init_b = add_rec_fn(
+        &mut m,
+        rec_b,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+    );
+    {
+        let _this = add_param(&mut m, init_b);
+        let b = entry_of(&m, init_b);
+        push_inst(&mut m, b, Op::Return { value: None });
+    }
+    let req_a = m.sym.intern("./ns_relay_a");
+    let s_ren_mod = m.sym.intern("RenamedModNs");
+    let s_ren_lex = m.sym.intern("RenamedLexNs");
+    bind_esm(
+        &mut m,
+        rec_b,
+        "pkg/ns_relay_b",
+        init_b,
+        EsModule {
+            imports: vec![],
+            exports: vec![
+                ExportDecl::Indirect {
+                    export_name: s_ren_mod,
+                    import_name: s_mod_orig,
+                    module_request: req_a,
+                },
+                ExportDecl::Indirect {
+                    export_name: s_ren_lex,
+                    import_name: s_lex_orig,
+                    module_request: req_a,
+                },
+            ],
+            module_requests: vec![ModuleRequest {
+                specifier: req_a,
+                lazy: false,
+            }],
+        },
+    );
+
+    // Record C stores `GetModuleNamespace(0)` into BOTH a local module slot
+    // (`StoreModuleVar -> LoadModuleVar(Local)`) AND a lexical slot
+    // (`PutLexVar -> GetLexVar` read inside `helper_c` at `level: 1`), then
+    // constructs `new modAlias.RenamedModNs()` and `new lexAlias["RenamedLexNs"]()`.
+    let helper_c = add_rec_fn(
+        &mut m,
+        rec_c,
+        "makeFromRelays",
+        FunctionKind::Function,
+        FuncRole::Normal,
+    );
+    {
+        let _this = add_param(&mut m, helper_c);
+        let b = entry_of(&m, helper_c);
+        let _ = emit_val(
+            &mut m,
+            b,
+            Op::NewLexEnv {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let mod_alias = emit_val(
+            &mut m,
+            b,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: ModuleVarKind::Local,
+            },
+        );
+        let ctor_m = emit_val(
+            &mut m,
+            b,
+            Op::LoadProp {
+                object: mod_alias,
+                name: s_ren_mod,
+            },
+        );
+        let inst_m = emit_val(
+            &mut m,
+            b,
+            Op::Call {
+                callee: ctor_m,
+                this: None,
+                args: vec![],
+                kind: CallKind::New,
+            },
+        );
+        let lex_alias = emit_val(
+            &mut m,
+            b,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 1,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let k_cid = m.consts.intern(Const::String(s_ren_lex));
+        let k_val = emit_val(&mut m, b, Op::LoadConst(k_cid));
+        let ctor_l = emit_val(
+            &mut m,
+            b,
+            Op::LoadPropDyn {
+                object: lex_alias,
+                key: k_val,
+            },
+        );
+        let inst_l = emit_val(
+            &mut m,
+            b,
+            Op::Call {
+                callee: ctor_l,
+                this: None,
+                args: vec![],
+                kind: CallKind::New,
+            },
+        );
+        let sum = emit_val(
+            &mut m,
+            b,
+            Op::BinaryOp {
+                op: BinOp::Add,
+                lhs: inst_m,
+                rhs: inst_l,
+            },
+        );
+        push_inst(&mut m, b, Op::Return { value: Some(sum) });
+    }
+    let init_c = add_rec_fn(
+        &mut m,
+        rec_c,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+    );
+    {
+        let _this = add_param(&mut m, init_c);
+        let b = entry_of(&m, init_c);
+        let s_lex_ns = m.sym.intern("lexAlias");
+        let c_lex_ns = m.consts.intern(Const::String(s_lex_ns));
+        let scope_c = m.consts.push_array(vec![c_lex_ns]);
+        let _ = emit_val(
+            &mut m,
+            b,
+            Op::NewLexEnvWithName {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                scope_names: scope_c,
+            },
+        );
+        let ns_b = emit_val(&mut m, b, Op::GetModuleNamespace { index: 0 });
+        push_inst(
+            &mut m,
+            b,
+            Op::StoreModuleVar {
+                index: 0,
+                value: ns_b,
+            },
+        );
+        push_inst(
+            &mut m,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: ns_b,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let h_clos = emit_val(
+            &mut m,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: helper_c,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        let res = emit_val(
+            &mut m,
+            b,
+            Op::Call {
+                callee: h_clos,
+                this: None,
+                args: vec![],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(
+            &mut m,
+            b,
+            Op::StoreModuleVar {
+                index: 1,
+                value: res,
+            },
+        );
+        push_inst(&mut m, b, Op::Return { value: None });
+    }
+    let req_b = m.sym.intern("./ns_relay_b");
+    let s_ns_b = m.sym.intern("nsB");
+    let s_mod_alias = m.sym.intern("modAlias");
+    let s_out_c = m.sym.intern("outRelay");
+    bind_esm(
+        &mut m,
+        rec_c,
+        "pkg/ns_relay_c",
+        init_c,
+        EsModule {
+            imports: vec![ImportDecl::Namespace {
+                local_name: s_ns_b,
+                module_request: req_b,
+            }],
+            exports: vec![
+                ExportDecl::Local {
+                    local_name: s_mod_alias,
+                    export_name: s_mod_alias,
+                },
+                ExportDecl::Local {
+                    local_name: s_out_c,
+                    export_name: s_out_c,
+                },
+            ],
+            module_requests: vec![ModuleRequest {
+                specifier: req_b,
+                lazy: false,
+            }],
+        },
+    );
+
+    let out_def = decompile_module_with_limits(&m, &opts, default_limits);
+    let out_tight = decompile_module_with_limits(&m, &opts, tight_limits);
+    assert_eq!(out_def.text, out_tight.text);
+    assert_eq!(out_def.stats, out_tight.stats);
+    assert!(
+        !out_def.text.contains("=>")
+            && out_def.text.contains("return holderA.viaModSlot;")
+            && out_def.text.contains("return holderA.viaLexSlot;"),
+        "relayed namespace constructors must remain constructible `function`, never `=>`:\n{}",
+        out_def.text
+    );
+}
+
+#[test]
+fn deep_256_closure_binding_chain_and_512_parent_shared_closure_scale_linearly() {
+    use erek_ir::op::{EnvBase, LexEnvKind};
+
+    // 1. 256-deep closure chain with one retained closure binding + `new` call per level.
+    let mut m_chain = mk_module();
+    let depth = 256usize;
+    let mut chain_fids = Vec::with_capacity(depth + 1);
+    let mut ctor_fids = Vec::with_capacity(depth);
+    for k in 0..=depth {
+        let fid = add_fn(&mut m_chain, if k == 0 { "func_main_0" } else { "" });
+        chain_fids.push(fid);
+    }
+    for k in 0..depth {
+        let cfid = add_fn(&mut m_chain, "");
+        let _this = add_param(&mut m_chain, cfid);
+        let b = entry_of(&m_chain, cfid);
+        let cap = emit_val(
+            &mut m_chain,
+            b,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let c = m_chain.consts.push(Const::number(k as f64));
+        let cv = emit_val(&mut m_chain, b, Op::LoadConst(c));
+        let sum = emit_val(
+            &mut m_chain,
+            b,
+            Op::BinaryOp {
+                op: BinOp::Add,
+                lhs: cap,
+                rhs: cv,
+            },
+        );
+        push_inst(&mut m_chain, b, Op::Return { value: Some(sum) });
+        ctor_fids.push(cfid);
+    }
+    for k in 0..depth {
+        let fid = chain_fids[k];
+        let this_p = add_param(&mut m_chain, fid);
+        let b = entry_of(&m_chain, fid);
+        let s_self = m_chain.sym.intern(&format!("self_{k}"));
+        let s_ctor = m_chain.sym.intern(&format!("Ctor_{k}"));
+        let c0 = m_chain.consts.intern(Const::String(s_self));
+        let c1 = m_chain.consts.intern(Const::String(s_ctor));
+        let sarr = m_chain.consts.push_array(vec![c0, c1]);
+        let _ = emit_val(
+            &mut m_chain,
+            b,
+            Op::NewLexEnvWithName {
+                parent: EnvBase::Current,
+                num_vars: 2,
+                scope_names: sarr,
+            },
+        );
+        push_inst(
+            &mut m_chain,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: this_p,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let ctor_clos = emit_val(
+            &mut m_chain,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: ctor_fids[k],
+                captures: vec![],
+                length: 0,
+            },
+        );
+        push_inst(
+            &mut m_chain,
+            b,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                value: ctor_clos,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let rd_ctor = emit_val(
+            &mut m_chain,
+            b,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let inst = emit_val(
+            &mut m_chain,
+            b,
+            Op::Call {
+                callee: rd_ctor,
+                this: None,
+                args: vec![],
+                kind: CallKind::New,
+            },
+        );
+        let next_clos = emit_val(
+            &mut m_chain,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: chain_fids[k + 1],
+                captures: vec![],
+                length: 0,
+            },
+        );
+        let comb = emit_val(
+            &mut m_chain,
+            b,
+            Op::BinaryOp {
+                op: BinOp::Add,
+                lhs: inst,
+                rhs: next_clos,
+            },
+        );
+        push_inst(&mut m_chain, b, Op::Return { value: Some(comb) });
+    }
+    {
+        let leaf = chain_fids[depth];
+        let _this = add_param(&mut m_chain, leaf);
+        let b = entry_of(&m_chain, leaf);
+        let c = m_chain.consts.push(Const::number(1.0));
+        let v = emit_val(&mut m_chain, b, Op::LoadConst(c));
+        push_inst(&mut m_chain, b, Op::Return { value: Some(v) });
+    }
+
+    // 2. 512-parent shared closure body.
+    let mut m_shared = mk_module();
+    let shared_body = add_fn(&mut m_shared, "sharedLeaf");
+    {
+        let _this = add_param(&mut m_shared, shared_body);
+        let b = entry_of(&m_shared, shared_body);
+        let c = m_shared.consts.push(Const::number(7.0));
+        let v = emit_val(&mut m_shared, b, Op::LoadConst(c));
+        push_inst(&mut m_shared, b, Op::Return { value: Some(v) });
+    }
+    for p in 0..512usize {
+        let pfid = add_fn(&mut m_shared, &format!("holder_{p}"));
+        m_shared.classes[0].methods.push(pfid);
+        let _this = add_param(&mut m_shared, pfid);
+        let b = entry_of(&m_shared, pfid);
+        let clos = emit_val(
+            &mut m_shared,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: shared_body,
+                captures: vec![],
+                length: 0,
+            },
+        );
+        push_inst(&mut m_shared, b, Op::Return { value: Some(clos) });
+    }
+
+    std::thread::Builder::new()
+        .name("closure-chain-256k".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let idx_chain = DecompileIndex::build(&m_chain);
+            let consumed = consumed_functions_cached(&m_chain, &idx_chain.const_method_refs);
+            let mut batch_some: BTreeMap<FuncId, PreparedFunc> = (0..m_chain.functions.len())
+                .map(|i| {
+                    let fid = FuncId::new(i as u32);
+                    (
+                        fid,
+                        prepare_func_only(
+                            &m_chain,
+                            Some(&idx_chain),
+                            fid,
+                            !consumed.contains(&fid),
+                        ),
+                    )
+                })
+                .collect();
+            let mut batch_none = batch_some.clone();
+            folds::desugar_lexical_this_and_new_target(
+                &m_chain,
+                Some(&idx_chain),
+                &idx_chain.const_method_refs,
+                &mut batch_some,
+            );
+            folds::desugar_lexical_this_and_new_target(
+                &m_chain,
+                None,
+                &idx_chain.const_method_refs,
+                &mut batch_none,
+            );
+            for &cfid in &ctor_fids {
+                assert_eq!(batch_some[&cfid].rf.kind, FunctionKind::Function);
+                assert_eq!(batch_none[&cfid].rf.kind, FunctionKind::Function);
+            }
+
+            let idx_shared = DecompileIndex::build(&m_shared);
+            assert!(
+                idx_shared
+                    .desugar_summary
+                    .is_multi_parent_inline(shared_body)
+            );
+            let dec_shared = decompile_module(&m_shared, &EmitOptions::default());
+            assert_eq!(dec_shared.stats.functions, 512);
+            assert_eq!(dec_shared.stats.closures, 512);
+            assert!(!dec_shared.text.contains("=>"));
+        })
+        .expect("spawn 256k thread")
+        .join()
+        .expect("256-deep closure chain & 512-parent shared closure on 256k stack");
+}
+
+#[test]
+fn deep_512_nested_if_conditions_scope_fold_and_escaped_temps_on_256k_stack() {
+    use crate::structure::CatchClause;
+
+    std::thread::Builder::new()
+        .name("nested-if-scope-256k".to_string())
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let depth = 512usize;
+            // Innermost `then` declares `esc_inner` (read outside) and a `DoWhile`
+            // body temp `dw_escape` read in `DoWhile.cond`, plus a `Try` catch param.
+            let mut cur: Vec<SNode> = vec![
+                SNode::Stmts(vec![Leaf::Raw(Stmt::Declare {
+                    name: "esc_inner".to_string(),
+                    mutable: false,
+                    value: num(1.0),
+                    value_id: ValueId::new(1),
+                })]),
+                SNode::DoWhile {
+                    label: None,
+                    body: vec![SNode::Stmts(vec![Leaf::Raw(Stmt::Declare {
+                        name: "dw_escape".to_string(),
+                        mutable: false,
+                        value: id("vis_root"),
+                        value_id: ValueId::new(2),
+                    })])],
+                    cond: Expr::Binary {
+                        op: BinOp::Add,
+                        left: bx(Expr::Temp {
+                            value: ValueId::new(2),
+                            name: "dw_escape".to_string(),
+                        }),
+                        right: bx(id("lex_scoped")),
+                    },
+                },
+                SNode::Try {
+                    body: vec![SNode::Stmts(vec![Leaf::Raw(Stmt::Return(None))])],
+                    catches: vec![CatchClause {
+                        binding: Some("caught_e".to_string()),
+                        type_classes: Vec::new(),
+                        body: vec![SNode::Stmts(vec![Leaf::Raw(Stmt::Expr(id("caught_e")))])],
+                    }],
+                    finally: None,
+                    note: None,
+                },
+            ];
+            for k in (0..depth).rev() {
+                let cond = Expr::Binary {
+                    op: BinOp::Add,
+                    left: bx(Expr::Temp {
+                        value: ValueId::new(100),
+                        name: "vis_root".to_string(),
+                    }),
+                    right: bx(Expr::Binary {
+                        op: BinOp::Add,
+                        left: bx(id("lex_scoped")),
+                        right: bx(num(k as f64)),
+                    }),
+                };
+                let otherwise = if k == depth - 1 {
+                    vec![SNode::Stmts(vec![Leaf::Raw(Stmt::Expr(Expr::Temp {
+                        value: ValueId::new(1),
+                        name: "esc_inner".to_string(),
+                    }))])]
+                } else {
+                    Vec::new()
+                };
+                cur = vec![SNode::If {
+                    cond,
+                    then: cur,
+                    otherwise,
+                }];
+            }
+
+            let mut nodes = vec![
+                SNode::Stmts(vec![
+                    Leaf::Raw(Stmt::Declare {
+                        name: "vis_root".to_string(),
+                        mutable: false,
+                        value: num(0.0),
+                        value_id: ValueId::new(100),
+                    }),
+                    Leaf::Raw(Stmt::ScopePush {
+                        names: vec![Some("lex_scoped".to_string())],
+                    }),
+                    Leaf::Raw(Stmt::LexStore {
+                        level: 0,
+                        slot: 0,
+                        name: "lex_scoped".to_string(),
+                        value: num(42.0),
+                        own: true,
+                    }),
+                ]),
+                cur.pop().unwrap(),
+            ];
+
+            let mut stats = FoldStats::default();
+            folds::scope_fold(&mut nodes, &[], &mut stats);
+            assert_eq!(stats.scope_fold, 1);
+
+            let esc = escaped_temps(&nodes);
+            assert!(!esc.contains("vis_root"));
+            assert!(!esc.contains("caught_e"));
+            assert!(esc.contains("esc_inner"));
+            assert!(esc.contains("dw_escape"));
+        })
+        .expect("spawn 256k thread")
+        .join()
+        .expect("512-deep nested If scope_fold + escaped_temps on 256k stack");
+}
+
+#[test]
+fn multi_parent_256_ladder_with_ctor_closure_in_leaf_scales_linearly() {
+    use erek_ir::op::{EnvBase, LexEnvKind};
+
+    let mut m = mk_module();
+    let depth = 256usize;
+    let root = add_fn(&mut m, "func_main_0");
+    m.classes[0].methods.push(root);
+
+    let mut ladder = Vec::with_capacity(depth);
+    for i in 0..depth {
+        ladder.push(add_fn(&mut m, &format!("step_{}", i + 1)));
+    }
+
+    // Three single-parent closures in `root` capturing `self_root = this`:
+    // - `ir_ctor_fn`: `new`-constructed via IR `GetLexVar` inside `F_256`
+    // - `ast_ctor_fn`: `new`-constructed via AST binding `AstOnlyCtor` inside `F_256`
+    // - `arrow_ok_fn`: never `new`-constructed (must still promote to `FunctionKind::Arrow`)
+    let mut make_this_reader = |name: &str| -> FuncId {
+        let cfid = add_fn(&mut m, name);
+        let _this = add_param(&mut m, cfid);
+        let b = entry_of(&m, cfid);
+        let cap = emit_val(
+            &mut m,
+            b,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        push_inst(&mut m, b, Op::Return { value: Some(cap) });
+        cfid
+    };
+    let ir_ctor_fn = make_this_reader("");
+    let ast_ctor_fn = make_this_reader("");
+    let arrow_ok_fn = make_this_reader("");
+
+    {
+        let this_p = add_param(&mut m, root);
+        let rb = entry_of(&m, root);
+        let s0 = m.sym.intern("self_root");
+        let s1 = m.sym.intern("IrCtorInRoot");
+        let s2 = m.sym.intern("AstOnlyCtor");
+        let s3 = m.sym.intern("ArrowInRoot");
+        let c0 = m.consts.intern(Const::String(s0));
+        let c1 = m.consts.intern(Const::String(s1));
+        let c2 = m.consts.intern(Const::String(s2));
+        let c3 = m.consts.intern(Const::String(s3));
+        let sarr = m.consts.push_array(vec![c0, c1, c2, c3]);
+        let _ = emit_val(
+            &mut m,
+            rb,
+            Op::NewLexEnvWithName {
+                parent: EnvBase::Current,
+                num_vars: 4,
+                scope_names: sarr,
+            },
+        );
+        push_inst(
+            &mut m,
+            rb,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: this_p,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        for (slot, target_fn) in [(1u16, ir_ctor_fn), (2u16, ast_ctor_fn), (3u16, arrow_ok_fn)] {
+            let clos = emit_val(
+                &mut m,
+                rb,
+                Op::DefineFunc {
+                    env: EnvBase::Current,
+                    body: target_fn,
+                    captures: vec![],
+                    length: 0,
+                },
+            );
+            push_inst(
+                &mut m,
+                rb,
+                Op::PutLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot,
+                    value: clos,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+        }
+        // `root` defines every `F_1 .. F_256` directly.
+        for &f_step in &ladder {
+            let _ = emit_val(
+                &mut m,
+                rb,
+                Op::DefineFunc {
+                    env: EnvBase::Current,
+                    body: f_step,
+                    captures: vec![],
+                    length: 0,
+                },
+            );
+        }
+        push_inst(&mut m, rb, Op::Return { value: None });
+    }
+
+    // Each `F_i` (`i < 255`) also defines `F_{i+1}`, giving `F_2 .. F_256` two parents (`root` and `F_{i-1}`).
+    for i in 0..(depth - 1) {
+        let fid = ladder[i];
+        let _this = add_param(&mut m, fid);
+        let b = entry_of(&m, fid);
+        let next_clos = emit_val(
+            &mut m,
+            b,
+            Op::DefineFunc {
+                env: EnvBase::Current,
+                body: ladder[i + 1],
+                captures: vec![],
+                length: 0,
+            },
+        );
+        push_inst(
+            &mut m,
+            b,
+            Op::Return {
+                value: Some(next_clos),
+            },
+        );
+    }
+
+    let leaf_fn = ladder[depth - 1];
+    {
+        let _this = add_param(&mut m, leaf_fn);
+        let lb = entry_of(&m, leaf_fn);
+        let rd_ir_ctor = emit_val(
+            &mut m,
+            lb,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let constructed = emit_val(
+            &mut m,
+            lb,
+            Op::Call {
+                callee: rd_ir_ctor,
+                this: None,
+                args: vec![],
+                kind: CallKind::New,
+            },
+        );
+        let unrelated_sym = m.sym.intern("UnrelatedGlobalCtor");
+        let unrelated_g = emit_val(
+            &mut m,
+            lb,
+            Op::TryGetGlobal {
+                name: unrelated_sym,
+                default: None,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            lb,
+            Op::Call {
+                callee: unrelated_g,
+                this: None,
+                args: vec![],
+                kind: CallKind::New,
+            },
+        );
+        push_inst(
+            &mut m,
+            lb,
+            Op::Return {
+                value: Some(constructed),
+            },
+        );
+    }
+
+    std::thread::Builder::new()
+        .name("multi-parent-ladder-256k".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let idx = DecompileIndex::build(&m);
+            for &f_multi in &ladder[1..] {
+                assert!(idx.desugar_summary.is_multi_parent_inline(f_multi));
+            }
+            let consumed = consumed_functions_cached(&m, &idx.const_method_refs);
+            let mut batch_some: BTreeMap<FuncId, PreparedFunc> = (0..m.functions.len())
+                .map(|i| {
+                    let fid = FuncId::new(i as u32);
+                    (
+                        fid,
+                        prepare_func_only(&m, Some(&idx), fid, !consumed.contains(&fid)),
+                    )
+                })
+                .collect();
+            // Inject an AST-level `new AstOnlyCtor()` in `F_256` so 1-hop `ctor_var_work`
+            // propagation across `F_256 -> ... -> root` is exercised even when `Some(&idx)`
+            // did not pre-mark `AstOnlyCtor` in `ModuleDesugarSummary`.
+            batch_some.get_mut(&leaf_fn).unwrap().body.insert(
+                0,
+                SNode::Stmts(vec![Leaf::Raw(Stmt::Expr(Expr::Call {
+                    callee: bx(id("AstOnlyCtor")),
+                    this: None,
+                    args: vec![],
+                    kind: CallKind::New,
+                }))]),
+            );
+            let mut batch_none = batch_some.clone();
+
+            folds::desugar_lexical_this_and_new_target(
+                &m,
+                Some(&idx),
+                &idx.const_method_refs,
+                &mut batch_some,
+            );
+            folds::desugar_lexical_this_and_new_target(
+                &m,
+                None,
+                &idx.const_method_refs,
+                &mut batch_none,
+            );
+
+            for batch in [&batch_some, &batch_none] {
+                assert_eq!(batch[&ir_ctor_fn].rf.kind, FunctionKind::Function);
+                assert_eq!(batch[&ast_ctor_fn].rf.kind, FunctionKind::Function);
+                assert_eq!(batch[&arrow_ok_fn].rf.kind, FunctionKind::Arrow);
+            }
+        })
+        .expect("spawn 256k thread")
+        .join()
+        .expect("256-node multi-parent ladder on 256k stack");
+}
+
+#[test]
+fn deep_512_nested_blocks_non_decorator_stmts_extract_ts_decorators_on_256k_stack() {
+    std::thread::Builder::new()
+        .name("nested-block-decorators-256k".to_string())
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let depth = 512usize;
+            let mk_plain_stmts = |k: usize| -> SNode {
+                SNode::Stmts(vec![
+                    Leaf::Decl {
+                        name: format!("local_{k}"),
+                        mutable: false,
+                        value: Some(num(k as f64)),
+                    },
+                    Leaf::Raw(Stmt::Expr(Expr::Call {
+                        callee: bx(id("ordinaryHelper")),
+                        this: None,
+                        args: vec![id(&format!("local_{k}"))],
+                        kind: CallKind::Direct,
+                    })),
+                ])
+            };
+
+            let mut cur_plain: Vec<SNode> = vec![mk_plain_stmts(depth)];
+            for k in (0..depth).rev() {
+                cur_plain = vec![mk_plain_stmts(k), SNode::Block(cur_plain)];
+            }
+            let empty_plan = crate::decorators::extract_ts_decorators(&cur_plain, &[]);
+            assert!(empty_plan.is_empty());
+
+            // Also verify lazy `mk_stmts_path` records the exact deep path when a real
+            // decorator sits below 512 nested non-decorator `Block` + `Stmts` levels.
+            let mut cur_dec: Vec<SNode> = vec![SNode::Stmts(vec![
+                Leaf::Decl {
+                    name: "DeepWidget".to_string(),
+                    mutable: true,
+                    value: Some(Expr::Class {
+                        name: "DeepWidget".to_string(),
+                        ctor: FuncId::new(0),
+                        heritage: None,
+                        member_buffer: erek_ir::ConstId::new(0),
+                        members: Vec::new(),
+                        sendable: false,
+                    }),
+                },
+                Leaf::Assign {
+                    target: "DeepWidget".to_string(),
+                    value: Expr::Logical {
+                        op: crate::expr::LogicalOp::Or,
+                        left: bx(Expr::Call {
+                            callee: bx(id("ComponentDec")),
+                            this: None,
+                            args: vec![id("DeepWidget")],
+                            kind: CallKind::Direct,
+                        }),
+                        right: bx(id("DeepWidget")),
+                    },
+                },
+            ])];
+            for k in (0..depth).rev() {
+                cur_dec = vec![mk_plain_stmts(k), SNode::Block(cur_dec)];
+            }
+            let mut expected_path = vec![1usize; depth];
+            expected_path.push(0);
+
+            let deep_plan = crate::decorators::extract_ts_decorators(&cur_dec, &[]);
+            assert_eq!(
+                deep_plan
+                    .get("DeepWidget")
+                    .map(|d| d.class_decorators.as_slice()),
+                Some([id("ComponentDec")].as_slice())
+            );
+            assert!(deep_plan.is_consumed_leaf_at(&expected_path, 1));
+            assert!(!deep_plan.is_consumed_leaf_at(&expected_path, 0));
+        })
+        .expect("spawn 256k thread")
+        .join()
+        .expect("512-deep nested non-decorator Stmts decorator scan on 256k stack");
+}
+
+#[test]
+fn shared_512x512_distinct_bare_globals_and_ctors_decompile_in_linear_memory() {
+    use erek_ir::op::{EnvBase, LexEnvKind};
+
+    let mut m = mk_module();
+    let count = 512usize;
+
+    let mut parents = Vec::with_capacity(count);
+    let mut ctor_closures = Vec::with_capacity(count);
+    let mut methods = Vec::with_capacity(count);
+    for i in 0..count {
+        let p = add_fn(&mut m, &format!("parent_{i}"));
+        m.classes[0].methods.push(p);
+        parents.push(p);
+    }
+    let arrow_closure = add_fn(&mut m, "");
+    {
+        let _this = add_param(&mut m, arrow_closure);
+        let ab = entry_of(&m, arrow_closure);
+        let cap = emit_val(
+            &mut m,
+            ab,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        push_inst(&mut m, ab, Op::Return { value: Some(cap) });
+    }
+    for i in 0..count {
+        let cf = add_fn(&mut m, "");
+        let _this = add_param(&mut m, cf);
+        let cb = entry_of(&m, cf);
+        if i + 1 < count {
+            let cap = emit_val(
+                &mut m,
+                cb,
+                Op::GetLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            push_inst(&mut m, cb, Op::Return { value: Some(cap) });
+        } else {
+            push_inst(&mut m, cb, Op::Return { value: None });
+        }
+        ctor_closures.push(cf);
+    }
+    for j in 0..count {
+        let mf = add_fn(&mut m, &format!("method_{j}"));
+        let _this = add_param(&mut m, mf);
+        let mb = entry_of(&m, mf);
+        let g_sym = m.sym.intern(&format!("g_{j}"));
+        let gv = emit_val(
+            &mut m,
+            mb,
+            Op::TryGetGlobal {
+                name: g_sym,
+                default: None,
+            },
+        );
+        let s_ctor_j = m.sym.intern(&format!("Ctor_{j}"));
+        let c_ctor_j = m.consts.intern(Const::String(s_ctor_j));
+        let m_scope = m.consts.push_array(vec![c_ctor_j]);
+        let _ = emit_val(
+            &mut m,
+            mb,
+            Op::NewLexEnvWithName {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                scope_names: m_scope,
+            },
+        );
+        let ctor_v = emit_val(
+            &mut m,
+            mb,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            mb,
+            Op::Call {
+                callee: ctor_v,
+                this: None,
+                args: vec![gv],
+                kind: CallKind::New,
+            },
+        );
+        push_inst(&mut m, mb, Op::Return { value: None });
+        methods.push(mf);
+    }
+
+    let mut obj_entries = Vec::with_capacity(count);
+    for (j, &mf) in methods.iter().enumerate() {
+        let ksym = m.sym.intern(&format!("m{j}"));
+        let kcid = m.consts.intern(Const::String(ksym));
+        let mcid = m.consts.intern(Const::method_ref(mf));
+        obj_entries.push(erek_ir::ObjectEntry::new(kcid, mcid));
+    }
+    let shared_obj_cid = m.consts.push_object(obj_entries);
+
+    let g511_prop_sym = m.sym.intern("g_511");
+    let self_p_sym = m.sym.intern("self_p");
+    let c_self_p = m.consts.intern(Const::String(self_p_sym));
+    let arrow_slot_sym = m.sym.intern("arrowSlot");
+    let c_arrow_slot = m.consts.intern(Const::String(arrow_slot_sym));
+
+    for (i, &p) in parents.iter().enumerate() {
+        let this_p = add_param(&mut m, p);
+        let arg = add_param(&mut m, p);
+        let pb = entry_of(&m, p);
+        let s_ctor_i = m.sym.intern(&format!("Ctor_{i}"));
+        let c_ctor_i = m.consts.intern(Const::String(s_ctor_i));
+        let scope_names = if i + 1 == count {
+            m.consts.push_array(vec![c_self_p, c_ctor_i, c_arrow_slot])
+        } else {
+            m.consts.push_array(vec![c_self_p, c_ctor_i])
+        };
+        let _ = emit_val(
+            &mut m,
+            pb,
+            Op::NewLexEnvWithName {
+                parent: EnvBase::Current,
+                num_vars: if i + 1 == count { 3 } else { 2 },
+                scope_names,
+            },
+        );
+        push_inst(
+            &mut m,
+            pb,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: this_p,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let def_ctor = emit_val(
+            &mut m,
+            pb,
+            Op::DefineFunc {
+                body: ctor_closures[i],
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        push_inst(
+            &mut m,
+            pb,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                value: def_ctor,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        if i == 0 {
+            // Multi-use `LoadProp` with hint `"g_511"` must disambiguate to `g_511$1`
+            // via `Legalizer::reserve_ident_trie` without copying 512 strings per parent.
+            let prop_v = emit_val(
+                &mut m,
+                pb,
+                Op::LoadProp {
+                    object: arg,
+                    name: g511_prop_sym,
+                },
+            );
+            let _ = emit_val(
+                &mut m,
+                pb,
+                Op::BinaryOp {
+                    op: erek_ir::BinOp::Add,
+                    lhs: prop_v,
+                    rhs: prop_v,
+                },
+            );
+        } else if i + 1 == count {
+            let def_arrow = emit_val(
+                &mut m,
+                pb,
+                Op::DefineFunc {
+                    body: arrow_closure,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+            );
+            push_inst(
+                &mut m,
+                pb,
+                Op::PutLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 2,
+                    value: def_arrow,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+        }
+        let obj = emit_val(
+            &mut m,
+            pb,
+            Op::AllocObject {
+                shape: shared_obj_cid,
+            },
+        );
+        push_inst(&mut m, pb, Op::Return { value: Some(obj) });
+    }
+
+    let prep = crate::PreparedDecompile::new(&m, &EmitOptions::default());
+    assert!(
+        prep.approx_heap_bytes() < 4 * 1024 * 1024,
+        "PreparedDecompile heap must stay O(N) (< 4 MiB), got {} bytes",
+        prep.approx_heap_bytes()
+    );
+    let t0 = std::time::Instant::now();
+    let out = decompile_module(&m, &EmitOptions::default());
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed.as_secs_f64() < 1.0,
+        "512x512 shared-constant decompile_module took {elapsed:?} (>= 1s)"
+    );
+    assert!(
+        out.text.contains("const g_511$1 = p1.g_511;"),
+        "parent_0 temp must avoid descendant bare global g_511:\n{}",
+        &out.text[..out.text.len().min(600)]
+    );
+    assert!(
+        out.text.contains("Ctor_0 = function ()")
+            && out.text.contains("Ctor_511 = function ()")
+            && out.text.contains("arrowSlot = () =>"),
+        "constructed Ctor_i must stay non-arrow `function` while arrowSlot becomes `() =>`"
+    );
+}
+
+#[test]
+fn shared_single_method_literal_with_extra_closure_preserves_new_target_across_batches() {
+    use erek_ir::op::{EnvBase, LexEnvKind};
+
+    let build_probe_module = |share_nt_closure: bool| -> Module {
+        let mut m = mk_module();
+        let p1 = add_fn(&mut m, "batchParent1");
+        let p2 = add_fn(&mut m, "batchParent2");
+        m.classes[0].methods.push(p1);
+        m.classes[0].methods.push(p2);
+
+        // Shared 1-method literal `{ m: M }`.
+        let lit_method = add_fn(&mut m, "sharedLitMethod");
+        {
+            let _this = add_param(&mut m, lit_method);
+            let mb = entry_of(&m, lit_method);
+            let c1 = m.consts.push(Const::number(42.0));
+            let v1 = emit_val(&mut m, mb, Op::LoadConst(c1));
+            push_inst(&mut m, mb, Op::Return { value: Some(v1) });
+        }
+        let k_sym = m.sym.intern("m");
+        let k_cid = m.consts.intern(Const::String(k_sym));
+        let m_cid = m.consts.intern(Const::method_ref(lit_method));
+        let shared_lit_cid = m
+            .consts
+            .push_object(vec![erek_ir::ObjectEntry::new(k_cid, m_cid)]);
+
+        let make_nt_reader = |m: &mut Module, fn_name: &str| -> FuncId {
+            let f = add_fn(m, fn_name);
+            let _this = add_param(m, f);
+            let fb = entry_of(m, f);
+            let nt_read = emit_val(
+                m,
+                fb,
+                Op::GetLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            push_inst(
+                m,
+                fb,
+                Op::Return {
+                    value: Some(nt_read),
+                },
+            );
+            f
+        };
+
+        let clos_1 = make_nt_reader(&mut m, "readNtClosure1");
+        let clos_2 = if share_nt_closure {
+            clos_1
+        } else {
+            make_nt_reader(&mut m, "readNtClosure2")
+        };
+
+        let nt_sym = m.sym.intern("nt");
+        let nt_cid = m.consts.intern(Const::String(nt_sym));
+        let scope_names = m.consts.push_array(vec![nt_cid]);
+        let sink_sym = m.sym.intern("publishPair");
+
+        for (p, clos) in [(p1, clos_1), (p2, clos_2)] {
+            let _this = add_param(&mut m, p);
+            let pb = entry_of(&m, p);
+            let _ = emit_val(
+                &mut m,
+                pb,
+                Op::NewLexEnvWithName {
+                    parent: EnvBase::Current,
+                    num_vars: 1,
+                    scope_names,
+                },
+            );
+            let nt_val = emit_val(&mut m, pb, Op::LoadNewTarget);
+            push_inst(
+                &mut m,
+                pb,
+                Op::PutLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    value: nt_val,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let obj = emit_val(
+                &mut m,
+                pb,
+                Op::AllocObject {
+                    shape: shared_lit_cid,
+                },
+            );
+            let fn_v = emit_val(
+                &mut m,
+                pb,
+                Op::DefineFunc {
+                    body: clos,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+            );
+            let sink = emit_val(
+                &mut m,
+                pb,
+                Op::TryGetGlobal {
+                    name: sink_sym,
+                    default: None,
+                },
+            );
+            let res = emit_val(
+                &mut m,
+                pb,
+                Op::Call {
+                    callee: sink,
+                    this: None,
+                    args: vec![obj, fn_v],
+                    kind: CallKind::Direct,
+                },
+            );
+            push_inst(&mut m, pb, Op::Return { value: Some(res) });
+        }
+
+        m
+    };
+
+    let opts = EmitOptions {
+        ts: true,
+        capture_anchors: true,
+        ..EmitOptions::default()
+    };
+
+    for share_nt_closure in [true, false] {
+        let m = build_probe_module(share_nt_closure);
+        let unb = decompile_module_with_limits(&m, &opts, BatchLimits::unbounded());
+        // `max_funcs: 1, max_insts: 1024` keeps both `{ m: M }` and `clos_1` resident in
+        // `SharedMultiRefCache` during Batch 2 (`covered_consts.len() == 1` and
+        // `ext_ch.len() == 1 == method_refs.get(covered_consts[0]).len()`), directly
+        // exercising the single-const / single-external-child cardinality case!
+        let one_fn_cached = decompile_module_with_limits(
+            &m,
+            &opts,
+            BatchLimits {
+                max_funcs: 1,
+                max_insts: 1024,
+            },
+        );
+        let one_fn_tiny = decompile_module_with_limits(
+            &m,
+            &opts,
+            BatchLimits {
+                max_funcs: 1,
+                max_insts: 1,
+            },
+        );
+
+        assert_eq!(
+            unb.text.matches("new.target").count(),
+            2,
+            "both batchParent1 and batchParent2 must preserve live `new.target` (share={share_nt_closure}):\n{}",
+            unb.text
+        );
+        assert_eq!(one_fn_cached.text, unb.text);
+        assert_eq!(one_fn_cached.stats, unb.stats);
+        assert_eq!(one_fn_cached.anchors, unb.anchors);
+        assert_eq!(one_fn_tiny.text, unb.text);
+        assert_eq!(one_fn_tiny.stats, unb.stats);
+        assert_eq!(one_fn_tiny.anchors, unb.anchors);
+    }
+}
+
+#[test]
+fn shared_cache_bounds_resident_prepared_asts_within_batch_limits_with_unbounded_parity() {
+    use erek_ir::op::{EnvBase, LexEnvKind};
+
+    let mut m = mk_module();
+    let pairs = 64usize;
+
+    let mut roots_a = Vec::with_capacity(pairs);
+    let mut roots_b = Vec::with_capacity(pairs);
+    // Order top-level roots strictly `A_0..A_63, B_0..B_63` so every `F_i`'s last
+    // use is `B_i` across the midpoint (`A_63 -> B_0`).
+    for i in 0..pairs {
+        let a = add_fn(&mut m, &format!("rootA_{i}"));
+        m.classes[0].methods.push(a);
+        roots_a.push(a);
+    }
+    for i in 0..pairs {
+        let b = add_fn(&mut m, &format!("rootB_{i}"));
+        m.classes[0].methods.push(b);
+        roots_b.push(b);
+    }
+
+    let nt_sym = m.sym.intern("ntSlot");
+    let nt_cid = m.consts.intern(Const::String(nt_sym));
+    let parent_scope = m.consts.push_array(vec![nt_cid]);
+
+    let self_sym = m.sym.intern("selfSlot");
+    let self_cid = m.consts.intern(Const::String(self_sym));
+    let child_scope = m.consts.push_array(vec![self_cid]);
+    let step_sym = m.sym.intern("observeStep");
+    let tag_sym = m.sym.intern("tag");
+
+    for i in 0..pairs {
+        // Single-parent inner arrow candidate inside `F_i` reading `F_i`'s lexical `this`.
+        let inner_arrow = add_fn(&mut m, "");
+        {
+            let _this = add_param(&mut m, inner_arrow);
+            let ab = entry_of(&m, inner_arrow);
+            let captured_this = emit_val(
+                &mut m,
+                ab,
+                Op::GetLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let prop = emit_val(
+                &mut m,
+                ab,
+                Op::LoadProp {
+                    object: captured_this,
+                    name: tag_sym,
+                },
+            );
+            push_inst(&mut m, ab, Op::Return { value: Some(prop) });
+        }
+
+        // Large multi-statement shared child `F_i` (~20 statements > 128 / 8, so 64
+        // copies would exceed 1,280 AST statements if retained without eviction).
+        let shared_f = add_fn(&mut m, &format!("sharedHeavy_{i}"));
+        {
+            let f_this = add_param(&mut m, shared_f);
+            let f_arg = add_param(&mut m, shared_f);
+            let fb = entry_of(&m, shared_f);
+            let _ = emit_val(
+                &mut m,
+                fb,
+                Op::NewLexEnvWithName {
+                    parent: EnvBase::Current,
+                    num_vars: 1,
+                    scope_names: child_scope,
+                },
+            );
+            push_inst(
+                &mut m,
+                fb,
+                Op::PutLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    value: f_this,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let outer_nt = emit_val(
+                &mut m,
+                fb,
+                Op::GetLexVar {
+                    env: EnvBase::Current,
+                    level: 1,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let mut acc = f_arg;
+            for step in 0..16 {
+                let step_fn = emit_val(
+                    &mut m,
+                    fb,
+                    Op::TryGetGlobal {
+                        name: step_sym,
+                        default: None,
+                    },
+                );
+                let k_cid = m.consts.push(Const::number((i * 16 + step) as f64));
+                let k_val = emit_val(&mut m, fb, Op::LoadConst(k_cid));
+                acc = emit_val(
+                    &mut m,
+                    fb,
+                    Op::Call {
+                        callee: step_fn,
+                        this: None,
+                        args: vec![acc, k_val, outer_nt],
+                        kind: CallKind::Direct,
+                    },
+                );
+            }
+            let arrow_v = emit_val(
+                &mut m,
+                fb,
+                Op::DefineFunc {
+                    body: inner_arrow,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+            );
+            let step_fn = emit_val(
+                &mut m,
+                fb,
+                Op::TryGetGlobal {
+                    name: step_sym,
+                    default: None,
+                },
+            );
+            let tail = emit_val(
+                &mut m,
+                fb,
+                Op::Call {
+                    callee: step_fn,
+                    this: None,
+                    args: vec![acc, arrow_v],
+                    kind: CallKind::Direct,
+                },
+            );
+            push_inst(&mut m, fb, Op::Return { value: Some(tail) });
+        }
+
+        for root in [roots_a[i], roots_b[i]] {
+            let _this = add_param(&mut m, root);
+            let rb = entry_of(&m, root);
+            let _ = emit_val(
+                &mut m,
+                rb,
+                Op::NewLexEnvWithName {
+                    parent: EnvBase::Current,
+                    num_vars: 1,
+                    scope_names: parent_scope,
+                },
+            );
+            let nt_val = emit_val(&mut m, rb, Op::LoadNewTarget);
+            push_inst(
+                &mut m,
+                rb,
+                Op::PutLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    value: nt_val,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let clos = emit_val(
+                &mut m,
+                rb,
+                Op::DefineFunc {
+                    body: shared_f,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 1,
+                },
+            );
+            push_inst(&mut m, rb, Op::Return { value: Some(clos) });
+        }
+    }
+
+    let opts = EmitOptions {
+        ts: true,
+        capture_anchors: true,
+        ..EmitOptions::default()
+    };
+    let bounded_limits = BatchLimits {
+        max_funcs: 2,
+        max_insts: 128,
+    };
+
+    let (out_bounded, peak_ast_stmts) =
+        crate::emit::decompile_module_with_limits_and_cache_peak(&m, &opts, bounded_limits);
+    let out_unbounded = decompile_module_with_limits(&m, &opts, BatchLimits::unbounded());
+
+    assert!(
+        peak_ast_stmts > 0 && peak_ast_stmts <= 128,
+        "peak cached AST statement weight must stay within max_insts=128 (got {peak_ast_stmts})"
+    );
+    assert_eq!(
+        out_unbounded.text.matches("new.target").count(),
+        pairs * 2,
+        "every A_i and B_i must preserve `new.target` read by sharedHeavy_i"
+    );
+    assert_eq!(
+        out_unbounded.text.matches("() =>").count(),
+        pairs * 2,
+        "every inline emission of sharedHeavy_i (cached or re-prepared) must fold its inner arrow"
+    );
+    assert_eq!(out_bounded.text, out_unbounded.text);
+    assert_eq!(out_bounded.stats, out_unbounded.stats);
+    assert_eq!(out_bounded.anchors, out_unbounded.anchors);
+}
+
+fn reference_expanded_consumed_functions(module: &Module) -> BTreeSet<FuncId> {
+    let method_refs = ConstMethodRefCache::build(module);
+    let n = module.functions.len();
+    if n == 0 {
+        return BTreeSet::new();
+    }
+    let mut edges: Vec<BTreeSet<FuncId>> = vec![BTreeSet::new(); n];
+    for (fi, fd) in module.functions.iter().enumerate() {
+        let own = FuncId::new(fi as u32);
+        for &bid in &fd.blocks {
+            let Some(blk) = module.block(bid) else {
+                continue;
+            };
+            for &iid in &blk.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::DefineFunc { body, .. } => {
+                        if *body != own && body.index() < n {
+                            edges[own.index()].insert(*body);
+                        }
+                    }
+                    Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
+                        if cls.ctor != own && cls.ctor.index() < n {
+                            edges[own.index()].insert(cls.ctor);
+                        }
+                        for &target in method_refs.get(cls.members) {
+                            if target != own && target.index() < n {
+                                edges[own.index()].insert(target);
+                            }
+                        }
+                    }
+                    Op::AllocObject { shape } => {
+                        for &target in method_refs.get(*shape) {
+                            if target != own && target.index() < n {
+                                edges[own.index()].insert(target);
+                            }
+                        }
+                    }
+                    Op::CreatePrivateNames { names, .. } => {
+                        crate::names::for_each_private_method_in_const(module, *names, |target| {
+                            if target != own && target.index() < n {
+                                edges[own.index()].insert(target);
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut in_degree = vec![0usize; n];
+    for children in &edges {
+        for &c in children {
+            in_degree[c.index()] += 1;
+        }
+    }
+    let mut consumed = BTreeSet::new();
+    let mut visited = vec![false; n];
+    let mut stack: Vec<FuncId> = Vec::new();
+    for (fi, &deg) in in_degree.iter().enumerate() {
+        if deg == 0 {
+            visited[fi] = true;
+            stack.push(FuncId::new(fi as u32));
+        }
+    }
+    while let Some(cur) = stack.pop() {
+        for &child in &edges[cur.index()] {
+            if !visited[child.index()] {
+                visited[child.index()] = true;
+                consumed.insert(child);
+                stack.push(child);
+            }
+        }
+    }
+    for fi in 0..n {
+        if !visited[fi] {
+            visited[fi] = true;
+            stack.push(FuncId::new(fi as u32));
+            while let Some(cur) = stack.pop() {
+                for &child in &edges[cur.index()] {
+                    if !visited[child.index()] {
+                        visited[child.index()] = true;
+                        consumed.insert(child);
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+    }
+    consumed
+}
+
+#[test]
+fn consumed_functions_bipartite_tarjan_matches_expanded_reference_and_scales_linearly() {
+    let mk_obj_const = |m: &mut Module, targets: &[FuncId]| -> erek_ir::ConstId {
+        let mut entries = Vec::with_capacity(targets.len());
+        for (idx, &t) in targets.iter().enumerate() {
+            let ksym = m.sym.intern(&format!("k_{idx}"));
+            let kcid = m.consts.intern(Const::String(ksym));
+            let mcid = m.consts.intern(Const::method_ref(t));
+            entries.push(erek_ir::ObjectEntry::new(kcid, mcid));
+        }
+        m.consts.push_object(entries)
+    };
+
+    // 1. Self-loop (`f` referencing a const containing `[f]`, and `g` with `DefineFunc(g)`),
+    //    2-function unreachable mutual cycle (`u0` and `u1` both referencing a const
+    //    containing `[u0, u1]`), and reachable mutual cycle (`main -> r0`, where `r0` and
+    //    `r1` both reference a const containing `[r0, r1]`).
+    {
+        let mut m = mk_module();
+        let self_const_fn = add_fn(&mut m, "selfConstFn");
+        let self_def_fn = add_fn(&mut m, "selfDefFn");
+        let unreach_a = add_fn(&mut m, "unreachCycleA");
+        let unreach_b = add_fn(&mut m, "unreachCycleB");
+        let reach_root = add_fn(&mut m, "reachRoot");
+        let reach_a = add_fn(&mut m, "reachCycleA");
+        let reach_b = add_fn(&mut m, "reachCycleB");
+
+        let cid_self = mk_obj_const(&mut m, &[self_const_fn]);
+        {
+            let b = entry_of(&m, self_const_fn);
+            let obj = emit_val(&mut m, b, Op::AllocObject { shape: cid_self });
+            push_inst(&mut m, b, Op::Return { value: Some(obj) });
+        }
+        {
+            let b = entry_of(&m, self_def_fn);
+            let clos = emit_val(
+                &mut m,
+                b,
+                Op::DefineFunc {
+                    body: self_def_fn,
+                    env: erek_ir::EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+            );
+            push_inst(&mut m, b, Op::Return { value: Some(clos) });
+        }
+
+        let cid_unreach = mk_obj_const(&mut m, &[unreach_a, unreach_b]);
+        for f in [unreach_a, unreach_b] {
+            let b = entry_of(&m, f);
+            let obj = emit_val(&mut m, b, Op::AllocObject { shape: cid_unreach });
+            push_inst(&mut m, b, Op::Return { value: Some(obj) });
+        }
+
+        let cid_reach = mk_obj_const(&mut m, &[reach_a, reach_b]);
+        {
+            let b = entry_of(&m, reach_root);
+            let clos = emit_val(
+                &mut m,
+                b,
+                Op::DefineFunc {
+                    body: reach_a,
+                    env: erek_ir::EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+            );
+            push_inst(&mut m, b, Op::Return { value: Some(clos) });
+        }
+        for f in [reach_a, reach_b] {
+            let b = entry_of(&m, f);
+            let obj = emit_val(&mut m, b, Op::AllocObject { shape: cid_reach });
+            push_inst(&mut m, b, Op::Return { value: Some(obj) });
+        }
+
+        let expected = reference_expanded_consumed_functions(&m);
+        let actual = consumed_functions(&m);
+        assert_eq!(actual, expected);
+        assert!(!actual.contains(&self_const_fn));
+        assert!(!actual.contains(&self_def_fn));
+        assert!(!actual.contains(&unreach_a));
+        assert!(actual.contains(&unreach_b));
+        assert!(!actual.contains(&reach_root));
+        assert!(actual.contains(&reach_a));
+        assert!(actual.contains(&reach_b));
+    }
+
+    // 2. Scaling & linear bipartite edge count gate: 512 parents sharing one
+    //    512-method `Const::ObjectLiteral` (~1,024 edges instead of 262,144, < 10ms).
+    {
+        let mut m = mk_module();
+        let count = 512usize;
+        let mut parents = Vec::with_capacity(count);
+        let mut methods = Vec::with_capacity(count);
+        for i in 0..count {
+            parents.push(add_ret_fn(&mut m, &format!("p_{i}")));
+        }
+        for j in 0..count {
+            methods.push(add_ret_fn(&mut m, &format!("m_{j}")));
+        }
+        let shared_cid = mk_obj_const(&mut m, &methods);
+        for &p in &parents {
+            let b = entry_of(&m, p);
+            m.func_mut(p).unwrap().blocks[0] = b;
+            m.block_mut(b).unwrap().insts.clear();
+            let obj = emit_val(&mut m, b, Op::AllocObject { shape: shared_cid });
+            push_inst(&mut m, b, Op::Return { value: Some(obj) });
+        }
+
+        let method_refs = ConstMethodRefCache::build(&m);
+        let t0 = std::time::Instant::now();
+        let stats = crate::emit::consumed_functions_with_graph_stats(&m, &method_refs);
+        let elapsed = t0.elapsed();
+
+        assert_eq!(stats.total_vertices, count * 2 + 1);
+        assert_eq!(
+            stats.total_edges,
+            count * 2,
+            "bipartite hub graph must have exact 2*N = 1,024 edges instead of N^2 = 262,144"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(10),
+            "512x512 bipartite consumed_functions_cached took {elapsed:?} (>= 10ms)"
+        );
+        let expected = reference_expanded_consumed_functions(&m);
+        assert_eq!(stats.consumed, expected);
+        assert_eq!(stats.consumed.len(), count);
+    }
+}
+
+#[test]
+fn shared_cache_bottom_up_tarjan_chain_bounds_patricia_nodes_and_matches_unbounded() {
+    use erek_ir::op::{EnvBase, LexEnvKind};
+
+    let mut m = mk_module();
+    let depth = 512usize;
+
+    let root_a = add_fn(&mut m, "topRootA");
+    let root_b = add_fn(&mut m, "topRootB");
+    m.classes[0].methods.push(root_a);
+    m.classes[0].methods.push(root_b);
+
+    let chain_fns: Vec<FuncId> = (0..depth)
+        .map(|i| add_fn(&mut m, &format!("chainFn_{i}")))
+        .collect();
+
+    let live_nt_sym = m.sym.intern("liveNt");
+    let dead_nt_sym = m.sym.intern("deadNt");
+    let slot_prop_sym = m.sym.intern("seen");
+    let live_nt_cid = m.consts.intern(Const::String(live_nt_sym));
+    let dead_nt_cid = m.consts.intern(Const::String(dead_nt_sym));
+    let root_scope = m.consts.push_array(vec![live_nt_cid, dead_nt_cid]);
+
+    for i in 0..depth {
+        let f = chain_fns[i];
+        let this_p = add_param(&mut m, f);
+        let fb = entry_of(&m, f);
+        let id_sym = m.sym.intern(&format!("id_{i}"));
+        let id_val = emit_val(
+            &mut m,
+            fb,
+            Op::TryGetGlobal {
+                name: id_sym,
+                default: None,
+            },
+        );
+        push_inst(
+            &mut m,
+            fb,
+            Op::StoreProp {
+                object: this_p,
+                name: slot_prop_sym,
+                value: id_val,
+            },
+        );
+        let ret_val = if i + 1 < depth {
+            emit_val(
+                &mut m,
+                fb,
+                Op::DefineFunc {
+                    body: chain_fns[i + 1],
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+            )
+        } else {
+            emit_val(
+                &mut m,
+                fb,
+                Op::GetLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+            )
+        };
+        push_inst(
+            &mut m,
+            fb,
+            Op::Return {
+                value: Some(ret_val),
+            },
+        );
+    }
+
+    for root in [root_a, root_b] {
+        let _this = add_param(&mut m, root);
+        let rb = entry_of(&m, root);
+        let _ = emit_val(
+            &mut m,
+            rb,
+            Op::NewLexEnvWithName {
+                parent: EnvBase::Current,
+                num_vars: 2,
+                scope_names: root_scope,
+            },
+        );
+        let nt_live = emit_val(&mut m, rb, Op::LoadNewTarget);
+        push_inst(
+            &mut m,
+            rb,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: nt_live,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let nt_dead = emit_val(&mut m, rb, Op::LoadNewTarget);
+        push_inst(
+            &mut m,
+            rb,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                value: nt_dead,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let head_clos = emit_val(
+            &mut m,
+            rb,
+            Op::DefineFunc {
+                body: chain_fns[0],
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        push_inst(
+            &mut m,
+            rb,
+            Op::Return {
+                value: Some(head_clos),
+            },
+        );
+    }
+
+    let opts = EmitOptions {
+        ts: true,
+        capture_anchors: true,
+        ..EmitOptions::default()
+    };
+
+    let index_audit = DecompileIndex::build(&m);
+    let bare_nodes = index_audit.bare_globals_dag_node_count();
+    assert!(
+        bare_nodes > 0 && bare_nodes < 4_096,
+        "512-deep parent-first chain bare_globals_dag must stay linear (< 4,096 Patricia nodes), got {bare_nodes}"
+    );
+    assert!(index_audit.has_descendant_bare_global(root_a, "id_0"));
+    assert!(index_audit.has_descendant_bare_global(root_a, "id_511"));
+    assert!(index_audit.has_descendant_bare_global(chain_fns[0], "id_511"));
+    assert!(!index_audit.has_descendant_bare_global(chain_fns[0], "id_0"));
+    assert!(!index_audit.has_descendant_bare_global(chain_fns[depth - 1], "id_511"));
+
+    // Verify cyclic function SCCs and self-referential `Const` method-exclusion rules
+    // under condensed SCC evaluation.
+    {
+        let mut m_cyc = mk_module();
+        let cyc_a = add_fn(&mut m_cyc, "cycA");
+        let cyc_b = add_fn(&mut m_cyc, "cycB");
+        let self_const_owner = add_fn(&mut m_cyc, "selfConstOwner");
+        let sibling_meth = add_fn(&mut m_cyc, "siblingMeth");
+        for (fid, gname) in [
+            (cyc_a, "gCycA"),
+            (cyc_b, "gCycB"),
+            (self_const_owner, "gSelfOwn"),
+            (sibling_meth, "gSibling"),
+        ] {
+            let _this = add_param(&mut m_cyc, fid);
+            let b = entry_of(&m_cyc, fid);
+            let gsym = m_cyc.sym.intern(gname);
+            let _ = emit_val(
+                &mut m_cyc,
+                b,
+                Op::TryGetGlobal {
+                    name: gsym,
+                    default: None,
+                },
+            );
+        }
+        {
+            let ba = entry_of(&m_cyc, cyc_a);
+            let cb = emit_val(
+                &mut m_cyc,
+                ba,
+                Op::DefineFunc {
+                    body: cyc_b,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+            );
+            push_inst(&mut m_cyc, ba, Op::Return { value: Some(cb) });
+
+            let bb = entry_of(&m_cyc, cyc_b);
+            let ca = emit_val(
+                &mut m_cyc,
+                bb,
+                Op::DefineFunc {
+                    body: cyc_a,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+            );
+            push_inst(&mut m_cyc, bb, Op::Return { value: Some(ca) });
+        }
+        {
+            let k1 = m_cyc.sym.intern("selfRef");
+            let k2 = m_cyc.sym.intern("sibRef");
+            let ck1 = m_cyc.consts.intern(Const::String(k1));
+            let cm1 = m_cyc.consts.intern(Const::method_ref(self_const_owner));
+            let ck2 = m_cyc.consts.intern(Const::String(k2));
+            let cm2 = m_cyc.consts.intern(Const::method_ref(sibling_meth));
+            let self_shape = m_cyc.consts.push_array(vec![ck1, cm1, ck2, cm2]);
+
+            let bo = entry_of(&m_cyc, self_const_owner);
+            let obj = emit_val(&mut m_cyc, bo, Op::AllocObject { shape: self_shape });
+            push_inst(&mut m_cyc, bo, Op::Return { value: Some(obj) });
+
+            let bs = entry_of(&m_cyc, sibling_meth);
+            push_inst(&mut m_cyc, bs, Op::Return { value: None });
+        }
+        let idx_cyc = DecompileIndex::build(&m_cyc);
+        assert!(idx_cyc.has_descendant_bare_global(cyc_a, "gCycA"));
+        assert!(idx_cyc.has_descendant_bare_global(cyc_a, "gCycB"));
+        assert!(idx_cyc.has_descendant_bare_global(cyc_b, "gCycA"));
+        assert!(idx_cyc.has_descendant_bare_global(cyc_b, "gCycB"));
+        assert!(idx_cyc.has_descendant_bare_global(self_const_owner, "gSibling"));
+        assert!(
+            !idx_cyc.has_descendant_bare_global(self_const_owner, "gSelfOwn"),
+            "self-referential Const must exclude owner's own bare global unless reached via another child"
+        );
+    }
+
+    let (out_cached, audit_cached) = crate::emit::decompile_module_with_limits_and_cache_audit(
+        &m,
+        &opts,
+        BatchLimits {
+            max_funcs: 1,
+            max_insts: 8_192,
+        },
+    );
+    let (out_evicted, audit_evicted) = crate::emit::decompile_module_with_limits_and_cache_audit(
+        &m,
+        &opts,
+        BatchLimits {
+            max_funcs: 1,
+            max_insts: 1,
+        },
+    );
+    let out_unbounded = decompile_module_with_limits(&m, &opts, BatchLimits::unbounded());
+
+    assert!(
+        audit_cached.peak_usage_dag_nodes >= depth && audit_cached.peak_usage_dag_nodes < 4_096,
+        "512-deep bottom-up Tarjan chain must stay O(N log N) (< 4,096 Patricia nodes), got {}",
+        audit_cached.peak_usage_dag_nodes
+    );
+    assert!(
+        audit_evicted.peak_usage_dag_nodes >= depth && audit_evicted.peak_usage_dag_nodes < 4_096,
+        "evicted-AST mode must also stay < 4,096 Patricia nodes, got {}",
+        audit_evicted.peak_usage_dag_nodes
+    );
+    assert_eq!(
+        out_unbounded.text.matches("new.target").count(),
+        2,
+        "liveNt read 512 levels deep must survive in both roots while deadNt is pruned"
+    );
+    assert!(!out_unbounded.text.contains("deadNt"));
+    for probe in ["id_0", "id_255", "id_511"] {
+        assert_eq!(
+            out_unbounded.text.matches(probe).count(),
+            2,
+            "identifier {probe} must appear in both top-level roots"
+        );
+    }
+    assert_eq!(out_cached.text, out_unbounded.text);
+    assert_eq!(out_cached.stats, out_unbounded.stats);
+    assert_eq!(out_cached.anchors, out_unbounded.anchors);
+    assert_eq!(out_evicted.text, out_unbounded.text);
+    assert_eq!(out_evicted.stats, out_unbounded.stats);
+    assert_eq!(out_evicted.anchors, out_unbounded.anchors);
+}
+
+#[test]
+fn shared_cache_pinned_leaf_victim_queues_stay_tombstone_free_with_unbounded_parity() {
+    use erek_ir::op::{EnvBase, LexEnvKind};
+
+    let mut m = mk_module();
+    let count = 512usize;
+
+    let mut parents = Vec::with_capacity(count);
+    for i in 0..count {
+        let p = add_fn(&mut m, &format!("topParent_{i}"));
+        m.classes[0].methods.push(p);
+        parents.push(p);
+    }
+    let final_parent = add_fn(&mut m, "topParentFinal");
+    m.classes[0].methods.push(final_parent);
+
+    let leaf_fn = add_fn(&mut m, "sharedLeaf");
+    {
+        let _this = add_param(&mut m, leaf_fn);
+        let lb = entry_of(&m, leaf_fn);
+        let live_nt = emit_val(
+            &mut m,
+            lb,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let one_cid = m.consts.push(Const::number(1.0));
+        let one_val = emit_val(&mut m, lb, Op::LoadConst(one_cid));
+        let res = emit_val(
+            &mut m,
+            lb,
+            Op::BinaryOp {
+                op: BinOp::Add,
+                lhs: live_nt,
+                rhs: one_val,
+            },
+        );
+        push_inst(&mut m, lb, Op::Return { value: Some(res) });
+    }
+
+    let mut wrappers = Vec::with_capacity(count);
+    for i in 0..count {
+        let wrap_fn = add_fn(&mut m, &format!("sharedWrap_{i}"));
+        let _this = add_param(&mut m, wrap_fn);
+        let wb = entry_of(&m, wrap_fn);
+        let k_cid = m.consts.push(Const::number((i + 1) as f64));
+        let k_val = emit_val(&mut m, wb, Op::LoadConst(k_cid));
+        let leaf_clos = emit_val(
+            &mut m,
+            wb,
+            Op::DefineFunc {
+                body: leaf_fn,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let sum = emit_val(
+            &mut m,
+            wb,
+            Op::BinaryOp {
+                op: BinOp::Add,
+                lhs: k_val,
+                rhs: leaf_clos,
+            },
+        );
+        push_inst(&mut m, wb, Op::Return { value: Some(sum) });
+        wrappers.push(wrap_fn);
+    }
+
+    let live_nt_sym = m.sym.intern("liveNt");
+    let dead_nt_sym = m.sym.intern("deadNt");
+    let live_nt_cid = m.consts.intern(Const::String(live_nt_sym));
+    let dead_nt_cid = m.consts.intern(Const::String(dead_nt_sym));
+    let parent_scope = m.consts.push_array(vec![live_nt_cid, dead_nt_cid]);
+
+    for (i, &p) in parents.iter().enumerate() {
+        let _this = add_param(&mut m, p);
+        let pb = entry_of(&m, p);
+        let _ = emit_val(
+            &mut m,
+            pb,
+            Op::NewLexEnvWithName {
+                parent: EnvBase::Current,
+                num_vars: 2,
+                scope_names: parent_scope,
+            },
+        );
+        let nt_live = emit_val(&mut m, pb, Op::LoadNewTarget);
+        push_inst(
+            &mut m,
+            pb,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: nt_live,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let nt_dead = emit_val(&mut m, pb, Op::LoadNewTarget);
+        push_inst(
+            &mut m,
+            pb,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                value: nt_dead,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let wrap_clos = emit_val(
+            &mut m,
+            pb,
+            Op::DefineFunc {
+                body: wrappers[i],
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        push_inst(
+            &mut m,
+            pb,
+            Op::Return {
+                value: Some(wrap_clos),
+            },
+        );
+    }
+
+    let publish_sym = m.sym.intern("publishChunk");
+    {
+        let _this = add_param(&mut m, final_parent);
+        let fb = entry_of(&m, final_parent);
+        let _ = emit_val(
+            &mut m,
+            fb,
+            Op::NewLexEnvWithName {
+                parent: EnvBase::Current,
+                num_vars: 2,
+                scope_names: parent_scope,
+            },
+        );
+        let nt_live = emit_val(&mut m, fb, Op::LoadNewTarget);
+        push_inst(
+            &mut m,
+            fb,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: nt_live,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let nt_dead = emit_val(&mut m, fb, Op::LoadNewTarget);
+        push_inst(
+            &mut m,
+            fb,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                value: nt_dead,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        for chunk in wrappers.chunks(16) {
+            let mut args = Vec::with_capacity(chunk.len());
+            for &wrap_fn in chunk {
+                args.push(emit_val(
+                    &mut m,
+                    fb,
+                    Op::DefineFunc {
+                        body: wrap_fn,
+                        env: EnvBase::Current,
+                        captures: Vec::new(),
+                        length: 0,
+                    },
+                ));
+            }
+            let callee = emit_val(
+                &mut m,
+                fb,
+                Op::TryGetGlobal {
+                    name: publish_sym,
+                    default: None,
+                },
+            );
+            let _ = emit_val(
+                &mut m,
+                fb,
+                Op::Call {
+                    callee,
+                    this: None,
+                    args,
+                    kind: CallKind::Direct,
+                },
+            );
+        }
+        let leaf_clos = emit_val(
+            &mut m,
+            fb,
+            Op::DefineFunc {
+                body: leaf_fn,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        push_inst(
+            &mut m,
+            fb,
+            Op::Return {
+                value: Some(leaf_clos),
+            },
+        );
+    }
+
+    let opts = EmitOptions {
+        ts: true,
+        capture_anchors: true,
+        ..EmitOptions::default()
+    };
+
+    // Measure exact AST statement weights `weight(L) + weight(W_i)` so `SharedMultiRefCache`
+    // holds `L` plus at most one `W_i` at a time across all 512 batches.
+    let index = DecompileIndex::build(&m);
+    let consumed = consumed_functions_cached(&m, &index.const_method_refs);
+    let mut sample_batch = prepare_func_batch_map(
+        &m,
+        &index,
+        &consumed,
+        &opts,
+        None,
+        vec![parents[0], wrappers[0], leaf_fn],
+    );
+    folds::desugar_lexical_this_and_new_target(
+        &m,
+        Some(&index),
+        &index.const_method_refs,
+        &mut sample_batch,
+    );
+    let weight_leaf = crate::folds::prepared_ast_stmt_weight_for_test(&sample_batch[&leaf_fn]);
+    let weight_wrap = crate::folds::prepared_ast_stmt_weight_for_test(&sample_batch[&wrappers[0]]);
+    let exact_cap = weight_leaf + weight_wrap;
+
+    let (out_bounded, audit) = crate::emit::decompile_module_with_limits_and_cache_audit(
+        &m,
+        &opts,
+        BatchLimits {
+            max_funcs: 1,
+            max_insts: exact_cap,
+        },
+    );
+    let out_unbounded = decompile_module_with_limits(&m, &opts, BatchLimits::unbounded());
+
+    assert_eq!(
+        audit.peak_resident_ast_stmts, exact_cap,
+        "resident AST weight must saturate exact capacity weight(L) + weight(W_i)"
+    );
+    assert_eq!(
+        audit.peak_prepared_funcs_len, 2,
+        "at most L and one W_i may reside simultaneously under weight(L) + weight(W_i)"
+    );
+    assert_eq!(
+        audit.peak_all_resident_fifo_len, audit.peak_prepared_funcs_len,
+        "victim queue must never accumulate evicted tombstones behind pinned leaf L"
+    );
+    assert_eq!(
+        out_unbounded.text.matches("new.target").count(),
+        count + 1,
+        "all 513 parents must preserve liveNt via transitive external leaf L while dropping deadNt"
+    );
+    assert!(!out_unbounded.text.contains("deadNt"));
+    assert_eq!(out_bounded.text, out_unbounded.text);
+    assert_eq!(out_bounded.stats, out_unbounded.stats);
+    assert_eq!(out_bounded.anchors, out_unbounded.anchors);
+}
+
+#[test]
+fn extension_retain_inline_prepared_preserves_desugared_this_across_repeated_func_nodes() {
+    use erek_ir::op::{EnvBase, LexEnvKind};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug)]
+    struct RepeatedClosureLookupExtension {
+        single_closure: FuncId,
+        shared_outer: FuncId,
+        shared_inner_closure: FuncId,
+        observed_calls: Arc<Mutex<Vec<(FuncId, String, String)>>>,
+    }
+
+    impl DecompileExtension for RepeatedClosureLookupExtension {
+        fn retain_inline_prepared(&self) -> bool {
+            true
+        }
+
+        fn try_emit_top_level_func(
+            &self,
+            em: &mut Emitter<'_>,
+            func: FuncId,
+            out: &mut String,
+        ) -> Option<TopLevelSugarEmit> {
+            let fn_name = em
+                .module()
+                .func(func)
+                .map(|fd| sym_str(em.module(), fd.name))
+                .unwrap_or_default();
+            let (outer_target, target_closure) = match fn_name.as_str() {
+                "renderPrimary" => (func, self.single_closure),
+                "renderSharedA" | "renderSharedB" => (self.shared_outer, self.shared_inner_closure),
+                _ => return None,
+            };
+
+            let (rf, top_body) = em.func_nodes(func, true);
+            em.stats_mut().functions += 1;
+            em.set_current_fn_has_fallback(false);
+            em.set_current_kind(rf.kind);
+
+            let mut outer_rendered = String::new();
+            if outer_target == func {
+                for n in &top_body {
+                    em.emit_node(n, 2, &mut outer_rendered);
+                }
+            } else {
+                let (_orf, obody) = em.func_nodes(outer_target, false);
+                for n in &obody {
+                    em.emit_node(n, 2, &mut outer_rendered);
+                }
+            }
+
+            let (_crf1, cbody1) = em.func_nodes(target_closure, false);
+            let mut first_rendered = String::new();
+            for n in &cbody1 {
+                em.emit_node(n, 2, &mut first_rendered);
+            }
+
+            let (_crf2, cbody2) = em.func_nodes(target_closure, false);
+            let mut second_rendered = String::new();
+            for n in &cbody2 {
+                em.emit_node(n, 2, &mut second_rendered);
+            }
+
+            self.observed_calls.lock().unwrap().push((
+                func,
+                first_rendered.clone(),
+                second_rendered.clone(),
+            ));
+
+            out.push_str(&format!(
+                "function {fn_name}() {{\n{outer_rendered}  /* arm1 */\n{first_rendered}  /* arm2 */\n{second_rendered}}}\n"
+            ));
+            if em.current_fn_has_fallback() {
+                em.stats_mut().functions_with_fallbacks += 1;
+            }
+            Some(TopLevelSugarEmit {
+                emitted_name: fn_name.clone(),
+                raw_name: fn_name,
+            })
+        }
+    }
+
+    let mut m = mk_module();
+    let sym_w = m.sym.intern("w");
+    let sym_pair = m.sym.intern("pair");
+
+    let render_primary = add_fn(&mut m, "renderPrimary");
+    m.classes[0].methods.push(render_primary);
+    let render_shared_a = add_fn(&mut m, "renderSharedA");
+    m.classes[0].methods.push(render_shared_a);
+    let render_shared_b = add_fn(&mut m, "renderSharedB");
+    m.classes[0].methods.push(render_shared_b);
+
+    // Compiler-anonymous single-ref closure `#~@0>@1*#` reading captured `this` from
+    // unnamed depth-0 slot 1 (`v0_1` before lexical-`this` desugaring).
+    let single_closure = add_fn(&mut m, "#~@0>@1*#");
+    m.classes[0].methods.push(single_closure);
+    {
+        let _c_this = add_param(&mut m, single_closure);
+        let cb = entry_of(&m, single_closure);
+        let captured_this = emit_val(
+            &mut m,
+            cb,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let prop_w = emit_val(
+            &mut m,
+            cb,
+            Op::LoadProp {
+                object: captured_this,
+                name: sym_w,
+            },
+        );
+        push_inst(
+            &mut m,
+            cb,
+            Op::Return {
+                value: Some(prop_w),
+            },
+        );
+    }
+
+    // Multi-ref inline parent `sharedOuter` owning its single-parent inner
+    // compiler-anonymous closure `#~@0>@2*#` so cross-batch `shared_inline_cache`
+    // retention of extension-visited inline closures is exercised too.
+    let shared_inner_closure = add_fn(&mut m, "#~@0>@2*#");
+    m.classes[0].methods.push(shared_inner_closure);
+    {
+        let _c_this = add_param(&mut m, shared_inner_closure);
+        let cb = entry_of(&m, shared_inner_closure);
+        let captured_this = emit_val(
+            &mut m,
+            cb,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let prop_w = emit_val(
+            &mut m,
+            cb,
+            Op::LoadProp {
+                object: captured_this,
+                name: sym_w,
+            },
+        );
+        push_inst(
+            &mut m,
+            cb,
+            Op::Return {
+                value: Some(prop_w),
+            },
+        );
+    }
+
+    let shared_outer = add_fn(&mut m, "sharedOuter");
+    m.classes[0].methods.push(shared_outer);
+
+    for (outer_fn, clos_fn) in [
+        (render_primary, single_closure),
+        (shared_outer, shared_inner_closure),
+    ] {
+        let raw_this = add_param(&mut m, outer_fn);
+        let ob = entry_of(&m, outer_fn);
+        let _env = emit_val(
+            &mut m,
+            ob,
+            Op::NewLexEnv {
+                parent: EnvBase::Current,
+                num_vars: 2,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        push_inst(
+            &mut m,
+            ob,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                value: raw_this,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let fn_a = emit_val(
+            &mut m,
+            ob,
+            Op::DefineFunc {
+                body: clos_fn,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let pair_callee = emit_val(
+            &mut m,
+            ob,
+            Op::TryGetGlobal {
+                name: sym_pair,
+                default: None,
+            },
+        );
+        let res = emit_val(
+            &mut m,
+            ob,
+            Op::Call {
+                callee: pair_callee,
+                this: None,
+                args: vec![fn_a],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(&mut m, ob, Op::Return { value: Some(res) });
+    }
+
+    for holder in [render_shared_a, render_shared_b] {
+        let _this = add_param(&mut m, holder);
+        let hb = entry_of(&m, holder);
+        let outer_ref = emit_val(
+            &mut m,
+            hb,
+            Op::DefineFunc {
+                body: shared_outer,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        push_inst(
+            &mut m,
+            hb,
+            Op::Return {
+                value: Some(outer_ref),
+            },
+        );
+    }
+
+    for limits in [
+        BatchLimits::unbounded(),
+        BatchLimits {
+            max_funcs: 1,
+            max_insts: 1024,
+        },
+    ] {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let ext = RepeatedClosureLookupExtension {
+            single_closure,
+            shared_outer,
+            shared_inner_closure,
+            observed_calls: Arc::clone(&observed),
+        };
+        let opts = EmitOptions {
+            ts: true,
+            capture_anchors: true,
+            extension: Some(Arc::new(ext)),
+            ..EmitOptions::default()
+        };
+
+        let out = decompile_module_with_limits(&m, &opts, limits);
+        let calls = observed.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3);
+        for (fid, first_arm, second_arm) in &calls {
+            assert_eq!(
+                first_arm, second_arm,
+                "second func_nodes({fid:?}, false) lookup must match first desugared AST"
+            );
+            assert!(
+                first_arm.contains("this.w"),
+                "desugared closure body must emit `this.w`, got:\n{first_arm}"
+            );
+            assert!(
+                !first_arm.contains("v0_1"),
+                "closure body must never regress to raw `v0_1.w`, got:\n{first_arm}"
+            );
+        }
+        assert!(
+            !out.text.contains("v0_1"),
+            "outer `let v0_1 = this;` declaration and raw `v0_1` references must be eliminated:\n{}",
+            out.text
+        );
+        assert!(
+            !out.text.contains("= this;"),
+            "outer lexical-`this` capture declaration must be eliminated:\n{}",
+            out.text
+        );
+    }
+}
+
+#[test]
+fn shared_cache_skips_incomplete_array_and_const_method_ref_summaries_across_batches() {
+    use erek_ir::consts::LitMethodKind;
+    use erek_ir::op::{EnvBase, LexEnvKind};
+
+    for use_load_const in [false, true] {
+        let mut m = mk_module();
+        let sink_sym = m.sym.intern("sink");
+
+        // Top-level order: `[parent_early, arr_method, parent_late]`.
+        // Under `max_funcs: 1`, Batch 1 prepares `parent_early + shared_mid` BEFORE
+        // `arr_method` is summarized in Batch 2, and Batch 3 prepares `parent_late`.
+        let parent_early = add_fn(&mut m, "parentEarly");
+        m.classes[0].methods.push(parent_early);
+        let arr_method = add_fn(&mut m, "arrReader");
+        m.classes[0].methods.push(arr_method);
+        let parent_late = add_fn(&mut m, "parentLate");
+        m.classes[0].methods.push(parent_late);
+
+        {
+            let _this = add_param(&mut m, arr_method);
+            let ab = entry_of(&m, arr_method);
+            let nt_read = emit_val(
+                &mut m,
+                ab,
+                Op::GetLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            push_inst(
+                &mut m,
+                ab,
+                Op::Return {
+                    value: Some(nt_read),
+                },
+            );
+        }
+
+        let mref_cid = m.consts.push(Const::MethodRef {
+            func: arr_method,
+            kind: LitMethodKind::Method,
+        });
+        let arr_lit_cid = m.consts.push_array(vec![mref_cid]);
+
+        let shared_mid = add_fn(&mut m, "sharedMid");
+        m.classes[0].methods.push(shared_mid);
+        {
+            let _this = add_param(&mut m, shared_mid);
+            let sb = entry_of(&m, shared_mid);
+            let arr_val = if use_load_const {
+                emit_val(&mut m, sb, Op::LoadConst(arr_lit_cid))
+            } else {
+                emit_val(
+                    &mut m,
+                    sb,
+                    Op::AllocArray {
+                        shape: Some(arr_lit_cid),
+                    },
+                )
+            };
+            push_inst(
+                &mut m,
+                sb,
+                Op::Return {
+                    value: Some(arr_val),
+                },
+            );
+        }
+
+        for parent in [parent_early, parent_late] {
+            let _this = add_param(&mut m, parent);
+            let pb = entry_of(&m, parent);
+            let _env = emit_val(
+                &mut m,
+                pb,
+                Op::NewLexEnv {
+                    parent: EnvBase::Current,
+                    num_vars: 1,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let nt_val = emit_val(&mut m, pb, Op::LoadNewTarget);
+            push_inst(
+                &mut m,
+                pb,
+                Op::PutLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    value: nt_val,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let clos = emit_val(
+                &mut m,
+                pb,
+                Op::DefineFunc {
+                    body: shared_mid,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+            );
+            let sink = emit_val(
+                &mut m,
+                pb,
+                Op::TryGetGlobal {
+                    name: sink_sym,
+                    default: None,
+                },
+            );
+            let res = emit_val(
+                &mut m,
+                pb,
+                Op::Call {
+                    callee: sink,
+                    this: None,
+                    args: vec![clos],
+                    kind: CallKind::Direct,
+                },
+            );
+            push_inst(&mut m, pb, Op::Return { value: Some(res) });
+        }
+
+        let opts = EmitOptions {
+            ts: true,
+            capture_anchors: true,
+            ..EmitOptions::default()
+        };
+
+        let unb = decompile_module_with_limits(&m, &opts, BatchLimits::unbounded());
+        let cached_one = decompile_module_with_limits(
+            &m,
+            &opts,
+            BatchLimits {
+                max_funcs: 1,
+                max_insts: 1024,
+            },
+        );
+        let tiny_one = decompile_module_with_limits(
+            &m,
+            &opts,
+            BatchLimits {
+                max_funcs: 1,
+                max_insts: 1,
+            },
+        );
+
+        assert_eq!(
+            unb.text.matches("new.target").count(),
+            2,
+            "both parentEarly and parentLate must preserve live `new.target` (load_const={use_load_const}):\n{}",
+            unb.text
+        );
+        assert_eq!(cached_one.text, unb.text);
+        assert_eq!(cached_one.stats, unb.stats);
+        assert_eq!(cached_one.anchors, unb.anchors);
+        assert_eq!(tiny_one.text, unb.text);
+        assert_eq!(tiny_one.stats, unb.stats);
+        assert_eq!(tiny_one.anchors, unb.anchors);
+    }
+}
+
+#[test]
+fn shared_cache_skips_partial_atomic_closure_and_enum_groups_when_parent_lacks_summary() {
+    use erek_ir::consts::LitMethodKind;
+    use erek_ir::op::{EnvBase, LexEnvKind};
+
+    let mut m = mk_module();
+    let sym_w = m.sym.intern("w");
+    let sym_x = m.sym.intern("x");
+    let sym_a = m.sym.intern("A");
+    let sym_sink = m.sym.intern("sink");
+    let empty_obj_cid = m.consts.push_object(Vec::new());
+
+    // Top-level order: `[renderSharedA, privGetter, renderSharedB]`.
+    // `privGetter` (`get #x()`) is referenced via `CreatePrivateNames` `LitMethodKind::Getter`
+    // inside `sharedOuter`, so in Batch 1 (`max_funcs: 1`), `sharedOuter` lacks a cached
+    // summary while its single-ref inner arrow candidate and TS enum IIFE closure ARE
+    // summarized. `store_prepared_batch` must skip the entire atomic group in Batch 1.
+    let render_shared_a = add_fn(&mut m, "renderSharedA");
+    m.classes[0].methods.push(render_shared_a);
+
+    let priv_getter = add_fn(&mut m, "getX");
+    m.func_mut(priv_getter).unwrap().kind = FunctionKind::Getter;
+    m.classes[0].methods.push(priv_getter);
+    {
+        let _this = add_param(&mut m, priv_getter);
+        let gb = entry_of(&m, priv_getter);
+        let c42 = m.consts.push(Const::number(42.0));
+        let v42 = emit_val(&mut m, gb, Op::LoadConst(c42));
+        push_inst(&mut m, gb, Op::Return { value: Some(v42) });
+    }
+
+    let render_shared_b = add_fn(&mut m, "renderSharedB");
+    m.classes[0].methods.push(render_shared_b);
+
+    // Class constructor for the inner class owning private getter `#x`.
+    let inner_cls_ctor = add_fn(&mut m, "BoxWithPriv");
+    m.func_mut(inner_cls_ctor).unwrap().kind = FunctionKind::Constructor;
+    m.classes[0].methods.push(inner_cls_ctor);
+    {
+        let this_v = add_param(&mut m, inner_cls_ctor);
+        let cb = entry_of(&m, inner_cls_ctor);
+        let c_undef = m.consts.intern(Const::Undefined);
+        let v_undef = emit_val(&mut m, cb, Op::LoadConst(c_undef));
+        push_inst(
+            &mut m,
+            cb,
+            Op::DefinePrivate {
+                level: 0,
+                slot: 0,
+                obj: this_v,
+                value: v_undef,
+            },
+        );
+        push_inst(
+            &mut m,
+            cb,
+            Op::Return {
+                value: Some(this_v),
+            },
+        );
+    }
+
+    // (a) Plain-`Function` compiler-anonymous closure `#~@0>@2*#` capturing
+    //     `let selfSlot = this; return selfSlot.w;`.
+    let inner_this_closure = add_fn(&mut m, "#~@0>@2*#");
+    m.classes[0].methods.push(inner_this_closure);
+    {
+        let _this = add_param(&mut m, inner_this_closure);
+        let cb = entry_of(&m, inner_this_closure);
+        let cap_this = emit_val(
+            &mut m,
+            cb,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let prop_w = emit_val(
+            &mut m,
+            cb,
+            Op::LoadProp {
+                object: cap_this,
+                name: sym_w,
+            },
+        );
+        push_inst(
+            &mut m,
+            cb,
+            Op::Return {
+                value: Some(prop_w),
+            },
+        );
+    }
+
+    // (b) Single-ref TS enum IIFE closure `(function (E) { E[E["A"] = 0] = "A"; })(E)`.
+    let enum_iife = add_fn(&mut m, "enum_e_iife");
+    m.classes[0].methods.push(enum_iife);
+    {
+        let _this = add_param(&mut m, enum_iife);
+        let p_enum = add_param(&mut m, enum_iife);
+        let eb = entry_of(&m, enum_iife);
+        let c_zero_a = m.consts.push(Const::number(0.0));
+        let v_zero_a = emit_val(&mut m, eb, Op::LoadConst(c_zero_a));
+        push_inst(
+            &mut m,
+            eb,
+            Op::StoreProp {
+                object: p_enum,
+                name: sym_a,
+                value: v_zero_a,
+            },
+        );
+        let c_str_a = m.consts.push(Const::String(sym_a));
+        let v_str_a = emit_val(&mut m, eb, Op::LoadConst(c_str_a));
+        let c_zero_b = m.consts.push(Const::number(0.0));
+        let v_zero_b = emit_val(&mut m, eb, Op::LoadConst(c_zero_b));
+        push_inst(
+            &mut m,
+            eb,
+            Op::StorePropIdx {
+                object: p_enum,
+                index: v_zero_b,
+                value: v_str_a,
+            },
+        );
+        push_inst(&mut m, eb, Op::Return { value: None });
+    }
+
+    let cs_self = {
+        let s = m.sym.intern("selfSlot");
+        m.consts.intern(Const::String(s))
+    };
+    let cs_e = {
+        let s = m.sym.intern("E");
+        m.consts.intern(Const::String(s))
+    };
+    let outer_scope = m.consts.push_array(vec![cs_self, cs_e]);
+
+    let cs_x = m.consts.intern(Const::String(sym_x));
+    let mref_priv_get = m.consts.push(Const::MethodRef {
+        func: priv_getter,
+        kind: LitMethodKind::Getter,
+    });
+    let priv_names_cid = m.consts.push_array(vec![cs_x, mref_priv_get]);
+    let empty_members_cid = m.consts.push_array(Vec::new());
+
+    let shared_outer = add_fn(&mut m, "sharedOuter");
+    m.classes[0].methods.push(shared_outer);
+    {
+        let raw_this = add_param(&mut m, shared_outer);
+        let sb = entry_of(&m, shared_outer);
+        let _env = emit_val(
+            &mut m,
+            sb,
+            Op::NewLexEnvWithName {
+                parent: EnvBase::Current,
+                num_vars: 2,
+                scope_names: outer_scope,
+            },
+        );
+        push_inst(
+            &mut m,
+            sb,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: raw_this,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let obj_e = emit_val(
+            &mut m,
+            sb,
+            Op::AllocObject {
+                shape: empty_obj_cid,
+            },
+        );
+        push_inst(
+            &mut m,
+            sb,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                value: obj_e,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let clos_e = emit_val(
+            &mut m,
+            sb,
+            Op::DefineFunc {
+                body: enum_iife,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+        );
+        let arg_e = emit_val(
+            &mut m,
+            sb,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            sb,
+            Op::Call {
+                callee: clos_e,
+                this: None,
+                args: vec![arg_e],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(
+            &mut m,
+            sb,
+            Op::CreatePrivateNames {
+                count: 1,
+                names: priv_names_cid,
+            },
+        );
+        let cls_v = emit_val(
+            &mut m,
+            sb,
+            Op::DefineClass(Box::new(erek_ir::DefineClassData {
+                ctor: inner_cls_ctor,
+                heritage: None,
+                members: empty_members_cid,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        let arrow_v = emit_val(
+            &mut m,
+            sb,
+            Op::DefineFunc {
+                body: inner_this_closure,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let e_final = emit_val(
+            &mut m,
+            sb,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let sink_v = emit_val(
+            &mut m,
+            sb,
+            Op::TryGetGlobal {
+                name: sym_sink,
+                default: None,
+            },
+        );
+        let ret_v = emit_val(
+            &mut m,
+            sb,
+            Op::Call {
+                callee: sink_v,
+                this: None,
+                args: vec![cls_v, arrow_v, e_final],
+                kind: CallKind::Direct,
+            },
+        );
+        push_inst(&mut m, sb, Op::Return { value: Some(ret_v) });
+    }
+
+    for holder in [render_shared_a, render_shared_b] {
+        let _this = add_param(&mut m, holder);
+        let hb = entry_of(&m, holder);
+        let outer_v = emit_val(
+            &mut m,
+            hb,
+            Op::DefineFunc {
+                body: shared_outer,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        push_inst(
+            &mut m,
+            hb,
+            Op::Return {
+                value: Some(outer_v),
+            },
+        );
+    }
+
+    let opts = EmitOptions {
+        ts: true,
+        capture_anchors: true,
+        ..EmitOptions::default()
+    };
+
+    let unb = decompile_module_with_limits(&m, &opts, BatchLimits::unbounded());
+    let cached_one = decompile_module_with_limits(
+        &m,
+        &opts,
+        BatchLimits {
+            max_funcs: 1,
+            max_insts: 4_096,
+        },
+    );
+    let tiny_one = decompile_module_with_limits(
+        &m,
+        &opts,
+        BatchLimits {
+            max_funcs: 1,
+            max_insts: 1,
+        },
+    );
+
+    assert!(
+        !unb.text.contains("function ___"),
+        "compiler-anonymous closure must upgrade to arrow `() => this.w`:\n{}",
+        unb.text
+    );
+    assert!(
+        !unb.text.contains("selfSlot"),
+        "`let selfSlot = this;` capture must be eliminated:\n{}",
+        unb.text
+    );
+    assert!(
+        !unb.text.contains("InlinePoolMiss") && unb.stats.fallback_comments.is_empty(),
+        "must emit zero fallback/InlinePoolMiss comments:\n{}",
+        unb.text
+    );
+    assert_eq!(
+        unb.text.matches("enum E {").count(),
+        2,
+        "both renderSharedA and renderSharedB must emit recovered `enum E`:\n{}",
+        unb.text
+    );
+    assert_eq!(
+        unb.text.matches("this.w").count(),
+        2,
+        "both renderSharedA and renderSharedB must emit `this.w`:\n{}",
+        unb.text
+    );
+    assert_eq!(cached_one.text, unb.text);
+    assert_eq!(cached_one.stats, unb.stats);
+    assert_eq!(cached_one.anchors, unb.anchors);
+    assert_eq!(tiny_one.text, unb.text);
+    assert_eq!(tiny_one.stats, unb.stats);
+    assert_eq!(tiny_one.anchors, unb.anchors);
+}
+
+#[test]
+fn bare_globals_dag_512_ring_with_self_referencing_const_stays_linear_zero_rounds() {
+    use erek_ir::op::EnvBase;
+
+    let mut m = mk_module();
+    let ring_len = 512usize;
+    let sym_pair = m.sym.intern("pairRing");
+
+    let ring: Vec<FuncId> = (0..ring_len)
+        .map(|i| {
+            let f = add_fn(&mut m, &format!("ringFn_{i}"));
+            m.classes[0].methods.push(f);
+            f
+        })
+        .collect();
+
+    // Isolated acyclic self-referential `AllocObject` probe (`soloOwner` in `[soloOwner, leafA, leafB]`)
+    // verifying prefix + suffix exclusion (`idx == 0`, middle `idx == 1`, tail `idx == 2`) alongside the
+    // 512-function cyclic ring!
+    let leaf_a = add_fn(&mut m, "soloLeafA");
+    let leaf_b = add_fn(&mut m, "soloLeafB");
+    let solo_mid = add_fn(&mut m, "soloMidOwner");
+    for (fid, gname) in [
+        (leaf_a, "gLeafA"),
+        (leaf_b, "gLeafB"),
+        (solo_mid, "gSoloMid"),
+    ] {
+        m.classes[0].methods.push(fid);
+        let _this = add_param(&mut m, fid);
+        let b = entry_of(&m, fid);
+        let gs = m.sym.intern(gname);
+        let gv = emit_val(
+            &mut m,
+            b,
+            Op::TryGetGlobal {
+                name: gs,
+                default: None,
+            },
+        );
+        if fid != solo_mid {
+            push_inst(&mut m, b, Op::Return { value: Some(gv) });
+        }
+    }
+    {
+        let ka = m.sym.intern("a");
+        let km = m.sym.intern("mid");
+        let kb = m.sym.intern("b");
+        let cka = m.consts.intern(Const::String(ka));
+        let cma = m.consts.intern(Const::method_ref(leaf_a));
+        let ckm = m.consts.intern(Const::String(km));
+        let cmm = m.consts.intern(Const::method_ref(solo_mid));
+        let ckb = m.consts.intern(Const::String(kb));
+        let cmb = m.consts.intern(Const::method_ref(leaf_b));
+        let solo_shape = m.consts.push_array(vec![cka, cma, ckm, cmm, ckb, cmb]);
+        let b_mid = entry_of(&m, solo_mid);
+        let obj = emit_val(&mut m, b_mid, Op::AllocObject { shape: solo_shape });
+        push_inst(&mut m, b_mid, Op::Return { value: Some(obj) });
+    }
+
+    // Self-referencing `AllocObject` constant in `F_0` referencing `{ self0: F_0, next1: F_1 }`.
+    let k_self = m.sym.intern("self0");
+    let k_next = m.sym.intern("next1");
+    let ck_self = m.consts.intern(Const::String(k_self));
+    let cm_f0 = m.consts.intern(Const::method_ref(ring[0]));
+    let ck_next = m.consts.intern(Const::String(k_next));
+    let cm_f1 = m.consts.intern(Const::method_ref(ring[1]));
+    let f0_self_shape = m.consts.push_array(vec![ck_self, cm_f0, ck_next, cm_f1]);
+
+    for i in 0..ring_len {
+        let f = ring[i];
+        let next = ring[(i + 1) % ring_len];
+        let _this = add_param(&mut m, f);
+        let fb = entry_of(&m, f);
+        let gsym = m.sym.intern(&format!("g_{i}"));
+        let gval = emit_val(
+            &mut m,
+            fb,
+            Op::TryGetGlobal {
+                name: gsym,
+                default: None,
+            },
+        );
+        let next_clos = emit_val(
+            &mut m,
+            fb,
+            Op::DefineFunc {
+                body: next,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let ret_val = if i == 0 {
+            let self_obj = emit_val(
+                &mut m,
+                fb,
+                Op::AllocObject {
+                    shape: f0_self_shape,
+                },
+            );
+            let callee = emit_val(
+                &mut m,
+                fb,
+                Op::TryGetGlobal {
+                    name: sym_pair,
+                    default: None,
+                },
+            );
+            emit_val(
+                &mut m,
+                fb,
+                Op::Call {
+                    callee,
+                    this: None,
+                    args: vec![gval, next_clos, self_obj],
+                    kind: CallKind::Direct,
+                },
+            )
+        } else {
+            let callee = emit_val(
+                &mut m,
+                fb,
+                Op::TryGetGlobal {
+                    name: sym_pair,
+                    default: None,
+                },
+            );
+            emit_val(
+                &mut m,
+                fb,
+                Op::Call {
+                    callee,
+                    this: None,
+                    args: vec![gval, next_clos],
+                    kind: CallKind::Direct,
+                },
+            )
+        };
+        push_inst(
+            &mut m,
+            fb,
+            Op::Return {
+                value: Some(ret_val),
+            },
+        );
+    }
+
+    let index = DecompileIndex::build(&m);
+    let node_count = index.bare_globals_dag_node_count();
+    assert!(
+        node_count > 0 && node_count < 4_096,
+        "512-function ring with self-referencing AllocObject must stay O(N + E) (< 4,096 Patricia nodes), got {node_count}"
+    );
+
+    // Every ring member genuinely reaches every ring member (including itself via the
+    // 512-cycle) as a strict descendant, while cannot leak `soloMidOwner`'s globals.
+    for &probe_idx in &[0usize, 1, 255, 511] {
+        let f = ring[probe_idx];
+        assert!(index.has_descendant_bare_global(f, "g_0"));
+        assert!(index.has_descendant_bare_global(f, "g_1"));
+        assert!(index.has_descendant_bare_global(f, "g_255"));
+        assert!(index.has_descendant_bare_global(f, "g_511"));
+        assert!(index.has_descendant_bare_global(f, "pairRing"));
+        assert!(!index.has_descendant_bare_global(f, "gSoloMid"));
+    }
+
+    // `soloMidOwner` is the middle `MethodRef` in `[leaf_a, solo_mid, leaf_b]`: must
+    // inherit both prefix (`gLeafA`) and suffix (`gLeafB`) while excluding `gSoloMid`.
+    assert!(index.has_descendant_bare_global(solo_mid, "gLeafA"));
+    assert!(index.has_descendant_bare_global(solo_mid, "gLeafB"));
+    assert!(!index.has_descendant_bare_global(solo_mid, "gSoloMid"));
 }

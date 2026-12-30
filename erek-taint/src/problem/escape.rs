@@ -333,7 +333,9 @@ impl<'m> TaintProblem<'m> {
                                             )
                                         });
                                 let eff_callee_hit = callee_hit && !benign_reactive_callee;
-                                if !eff_callee_hit {
+                                let is_uncertain_reactive =
+                                    self.reactive.is_uncertain_reactive_call(iid);
+                                if !eff_callee_hit && !is_uncertain_reactive {
                                     if self.reactive.is_bookkeeping_noop_call(iid)
                                         || self.reactive.is_view_create_call(iid)
                                     {
@@ -396,7 +398,8 @@ impl<'m> TaintProblem<'m> {
                                         continue;
                                     }
                                 }
-                                if !stored_into_container
+                                if !is_uncertain_reactive
+                                    && !stored_into_container
                                     && !callee_hit
                                     && !this_hit
                                     && self.reactive.lazy_create_at(iid).is_some()
@@ -407,7 +410,8 @@ impl<'m> TaintProblem<'m> {
                                 {
                                     continue;
                                 }
-                                if !stored_into_container
+                                if !is_uncertain_reactive
+                                    && !stored_into_container
                                     && !callee_hit
                                     && !this_hit
                                     && self.reactive.is_animate_to_call(iid)
@@ -777,6 +781,8 @@ impl<'m> TaintProblem<'m> {
     }
 
     pub(super) fn site_escapes_upward_from_owner_uncached(&self, site: InstId) -> bool {
+        // Soundness of bounded 5-hop / 64-func upward-escape check (#166): exceeding
+        // either bound returns `true` (conservatively treating `site` as escaping).
         const MAX_CALL_DEPTH: u8 = 5;
         const MAX_VISITED_FUNCS: usize = 64;
 
@@ -1474,12 +1480,17 @@ impl<'m> TaintProblem<'m> {
                                 if callee_hit {
                                     return true;
                                 }
-                                if self.reactive.is_bookkeeping_noop_call(iid)
-                                    || self.reactive.is_view_create_call(iid)
+                                let is_uncertain_reactive =
+                                    self.reactive.is_uncertain_reactive_call(iid);
+                                if !is_uncertain_reactive
+                                    && (self.reactive.is_bookkeeping_noop_call(iid)
+                                        || self.reactive.is_view_create_call(iid))
                                 {
                                     continue;
                                 }
-                                if let Some(ps) = self.reactive.param_sync_call(iid) {
+                                if !is_uncertain_reactive
+                                    && let Some(ps) = self.reactive.param_sync_call(iid)
+                                {
                                     let val_tracked = tracked_by_func
                                         .get(&cur_fid)
                                         .is_some_and(|s| s.contains(&ps.val));
@@ -1495,7 +1506,9 @@ impl<'m> TaintProblem<'m> {
                                     }
                                     continue;
                                 }
-                                if let Some(rc) = self.reactive.render_closure_at(iid) {
+                                if !is_uncertain_reactive
+                                    && let Some(rc) = self.reactive.render_closure_at(iid)
+                                {
                                     let cb_idx = match rc.kind {
                                         RenderClosureKind::ObserveComponent => 0,
                                         RenderClosureKind::IfElseBranch => 1,
@@ -1519,7 +1532,9 @@ impl<'m> TaintProblem<'m> {
                                     }
                                     continue;
                                 }
-                                if let Some(fe) = self.reactive.foreach_update_at(iid) {
+                                if !is_uncertain_reactive
+                                    && let Some(fe) = self.reactive.foreach_update_at(iid)
+                                {
                                     let fe_arr_root =
                                         crate::names::peel_movs_fast(self.module, fe.arr);
                                     let mut gen_hit = false;
@@ -1607,7 +1622,9 @@ impl<'m> TaintProblem<'m> {
                                     }
                                     continue;
                                 }
-                                if let Some(dw) = self.reactive.declare_watch_at(iid) {
+                                if !is_uncertain_reactive
+                                    && let Some(dw) = self.reactive.declare_watch_at(iid)
+                                {
                                     let extra_hit = args.iter().enumerate().any(|(ai, av)| {
                                         ai >= 2
                                             && tracked_by_func
@@ -1707,7 +1724,9 @@ impl<'m> TaintProblem<'m> {
                                     }
                                     continue;
                                 }
-                                if let Some(lf) = self.reactive.lazy_create_at(iid) {
+                                if !is_uncertain_reactive
+                                    && let Some(lf) = self.reactive.lazy_create_at(iid)
+                                {
                                     if callee_hit || this_hit {
                                         return true;
                                     }
@@ -1770,7 +1789,7 @@ impl<'m> TaintProblem<'m> {
                                     }
                                     continue;
                                 }
-                                if self.reactive.is_animate_to_call(iid) {
+                                if !is_uncertain_reactive && self.reactive.is_animate_to_call(iid) {
                                     if !this_hit
                                         && !stored_in_container
                                         && args.len() >= 2

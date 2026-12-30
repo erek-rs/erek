@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::Slot;
 use super::graph::{DetHashMap, DetHashSet, PtrId, SettledPts};
+use super::loc_table::ObjLocTable;
 use super::this_filter::ThisFilterIndex;
 
 use erek_ir::{FuncId, InstId, Module, Op, Sym, ValueDef, ValueId};
@@ -282,8 +283,8 @@ impl<'m> Pta<'m> {
             reactive,
             global_dyn_written,
             graph: solver_graph,
+            locs: solver_locs,
             scanned,
-            tainted_locs,
             object_assign_shadowed,
             external_super_ctors,
             this_filter,
@@ -407,7 +408,7 @@ impl<'m> Pta<'m> {
                 module,
                 links,
                 &pts,
-                &tainted_locs,
+                &solver_locs,
                 &scanned,
                 &scanned_funcs,
                 &base_scanned,
@@ -431,7 +432,7 @@ impl<'m> Pta<'m> {
                 &mut const_method_refs,
             );
         drop((
-            tainted_locs,
+            solver_locs,
             tainted_calls,
             pta_partial,
             this_filter,
@@ -1136,7 +1137,7 @@ fn compute_externally_invocable(
     module: &Module,
     links: &ModuleLinkTable,
     pts: &SettledPts,
-    tainted_locs: &DetHashSet<ObjLoc>,
+    locs: &ObjLocTable,
     scanned: &BTreeSet<(FuncId, PackedCtx)>,
     scanned_funcs: &BTreeSet<FuncId>,
     base_scanned: &[bool],
@@ -1384,13 +1385,13 @@ fn compute_externally_invocable(
         }
     }
 
-    for &loc in tainted_locs {
+    locs.for_each_tainted(|loc| {
         if let Some(fptrs) = fields_by_obj.get(&loc) {
             for &fp in fptrs {
                 enqueue_ptr(fp, pts, &mut escaped_objs, &mut obj_queue);
             }
         }
-    }
+    });
 
     // Arguments / `this` escaping into incomplete / external calls.
     for &(call, caller_ctx) in tainted_calls {
@@ -1890,14 +1891,14 @@ fn compute_externally_invocable(
         }
     }
 
-    for &loc in tainted_locs {
+    locs.for_each_tainted(|loc| {
         if let ObjLoc::Site(site, _) = loc {
             let idx = site.index();
             if let Some(w) = escaped_site_bits.get_mut(idx >> 6) {
                 *w |= 1u64 << (idx & 63);
             }
         }
-    }
+    });
     for (fi, fd) in module.functions.iter().enumerate() {
         let fid = FuncId::new(fi as u32);
         if !scanned_funcs.contains(&fid) {

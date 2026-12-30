@@ -21,6 +21,7 @@ use super::channel_canary::StorageCanaryGroup;
 use super::env::EnvState;
 use super::escape::{PureBuiltinGuard, compute_seal_internal_esm_exports};
 use super::graph::{DetHashMap, DetHashSet, HybridBitSet, ObjId, PtaGraph};
+use super::loc_table::ObjLocTable;
 use super::scan::{
     ConstMethodRefMemo, SliceInit, class_named_methods, collect_active_harness_receivers_in,
     is_clean_external_heritage, is_load_const, is_numeric_prop_sym, is_static_scalar_val,
@@ -84,12 +85,8 @@ pub(super) struct Pta<'m> {
     pub(super) demand_base_ctx: bool,
     /// Whether internal multi-record ESM exports are sealed against external callers.
     pub(super) seal_internal_esm_exports: bool,
-    /// Object locations whose callables/fields must activate at `PackedCtx::NONE`.
-    pub(super) activation_escaped_locs: DetHashSet<ObjLoc>,
     /// `(class_site, class_ctx)` pairs already activated via `activate_escaped_obj_deferred`.
     pub(super) escaped_class_sites: DetHashSet<(InstId, PackedCtx)>,
-    /// Getter/setter `FuncId`s attached to `ObjLoc` for demand escape activation.
-    pub(super) loc_accessor_funcs: DetHashMap<ObjLoc, Vec<FuncId>>,
     /// Root set when running in demand-driven / root-sliced mode (`None` =
     /// whole-module mode).
     pub(super) root_keep: Option<BTreeSet<FuncId>>,
@@ -101,6 +98,9 @@ pub(super) struct Pta<'m> {
     pub(super) max_dyn_hop: u8,
     /// Dense interned pointer-flow graph, per-node delta worklist, and handler bitsets (`#98`).
     pub(super) graph: PtaGraph,
+    /// Dense `ObjLoc -> ObjLocId(u32)` arena consolidating per-location flags,
+    /// compact sorted `SlotBuckets`, dynamic loads, `FilterThis` waiters, accessors, and classes.
+    pub(super) locs: ObjLocTable,
     /// Activations requested so far.
     pub(super) activated: BTreeSet<(FuncId, PackedCtx)>,
     /// Activations requested but not yet scanned (pop min).
@@ -115,30 +115,13 @@ pub(super) struct Pta<'m> {
     pub(super) active_scan_func: Option<FuncId>,
     /// Explicit LIFO workstack for iterative handler firing and re-arm cascades.
     pub(super) fire_stack: Vec<FireStep>,
-    /// Dynamic-read / copy-src `(handler id, object)` pairs indexed by `ObjLoc`
-    /// (lookup-only map; `BTreeSet` values preserve deterministic `(id, o)` order).
-    pub(super) dyn_loads_by_obj: DetHashMap<ObjLoc, BTreeSet<(u32, Obj)>>,
-    /// Buckets known per `ObjLoc` — a NEW bucket re-arms the dynamic reads /
-    /// property copies / prototype delegations that already fired on the object.
-    pub(super) buckets: BTreeMap<ObjLoc, BTreeSet<Slot>>,
-    /// Object locations tainted via `TaintEscape` (`#98`).
-    pub(super) tainted_locs: DetHashSet<ObjLoc>,
-    /// Object locations receiving bulk property copies (`CopyDataProps` / `Object.assign`).
-    pub(super) copied_locs: DetHashSet<ObjLoc>,
     /// Excluded constant string keys per `CopyProps` / `CopyFromSrc` handler.
     pub(super) copy_excluded: Vec<BTreeSet<Sym>>,
     /// Own named methods declared directly on `(ObjLoc, Slot)` so inherited
     /// superclass prototype/static methods do not overwrite subclass overrides.
     pub(super) own_class_members: DetHashSet<(ObjLoc, Slot)>,
-    /// Own property slots written directly onto an `ObjLoc` via `Handler::Store`
-    /// (excluding prototype delegation via `CopyFromSrc { respect_own_methods: true }`).
-    pub(super) own_written_slots: DetHashMap<ObjLoc, BTreeSet<Slot>>,
-    /// One-shot `FilterThis` waiters woken only on `Slot::Dynamic` / `copied_locs` / `tainted_locs`.
-    pub(super) filter_this_wild_waiters: DetHashMap<ObjLoc, Vec<(u32, Obj)>>,
     /// One-shot `FilterThis` waiters woken only on own `Slot::Named(prop)` / `loc_accessors`.
     pub(super) filter_this_named_waiters: DetHashMap<(ObjLoc, Sym), Vec<(u32, Obj)>>,
-    /// One-shot `FilterThis` waiters for numeric `prop` woken on own `Slot::Index`.
-    pub(super) filter_this_index_waiters: DetHashMap<ObjLoc, Vec<(u32, Obj)>>,
     /// `DefineClass` / `DefineSendableClass` instruction sites.
     pub(super) class_sites: DetHashSet<InstId>,
     /// Whether `globalThis.Object` or `Object.assign` may be rebound/shadowed (`#98`).
@@ -157,8 +140,6 @@ pub(super) struct Pta<'m> {
     pub(super) has_named_main_or_harness: bool,
     /// Precomputed receiver-class `this` filter index for polymorphic instance method calls.
     pub(super) this_filter: ThisFilterIndex,
-    /// Confirmed storage-handle instance `ObjLoc`s (`SharedHandle`, `NewHandle`, `view_channel_handle_loads`).
-    pub(super) channel_handle_locs: DetHashMap<ObjLoc, ChannelDomain>,
     /// Two-way storage channel wrapper locations → `(channel, key, is_recorded)`.
     pub(super) storage_link_wrappers:
         DetHashMap<ObjLoc, BTreeSet<(ChannelDomain, Option<Sym>, bool)>>,
@@ -185,12 +166,10 @@ pub(super) struct Pta<'m> {
     pub(super) mega_storage_locs: Box<[BTreeMap<ObjLoc, Obj>]>,
     /// Per-view inverted postings: `prop -> BTreeSet<ObjLoc>` for named slots, getters, and bridges.
     pub(super) mega_view_by_named_prop: Box<[DetHashMap<Sym, BTreeSet<ObjLoc>>]>,
-    /// Per-view `ObjLoc`s owning `Slot::Dynamic` in `buckets`.
+    /// Per-view `ObjLoc`s owning `Slot::Dynamic` in `locs.buckets`.
     pub(super) mega_view_dynamic_locs: Box<[BTreeSet<ObjLoc>]>,
-    /// Per-view `ObjLoc`s owning `Slot::Index` in `buckets`.
+    /// Per-view `ObjLoc`s owning `Slot::Index` in `locs.buckets`.
     pub(super) mega_view_index_locs: Box<[BTreeSet<ObjLoc>]>,
-    /// Reverse 64-bit membership mask (`1u64 << view_idx`) for `O(1)` bucket/accessor re-arming.
-    pub(super) mega_loc_membership: DetHashMap<ObjLoc, u64>,
     /// Mega-canary `ObjLoc`s directly associated with a `DefineClass` site (`inst_classes` or `class_sites`).
     pub(super) mega_class_dep_locs: DetHashMap<InstId, BTreeSet<ObjLoc>>,
     pub(super) mega_storage_has_global_this: Box<[bool]>,
@@ -218,16 +197,16 @@ pub(super) struct Pta<'m> {
     pub(super) ctor_class_activations: DetHashMap<FuncId, BTreeSet<(InstId, PackedCtx)>>,
     /// Static `DefineClass` sites per constructor `FuncId`.
     pub(super) ctor_class_sites: DetHashMap<FuncId, Vec<InstId>>,
+    /// Sorted own non-bridge instance member `Sym`s per `DefineClass` site.
+    pub(super) own_non_bridge_inst_props_by_class: DetHashMap<InstId, Box<[Sym]>>,
+    /// Sorted may-overridden non-bridge instance member `Sym`s per `DefineClass` site.
+    pub(super) may_own_non_bridge_inst_props_by_class: DetHashMap<InstId, Box<[Sym]>>,
     /// Internal superclass `DefineClass` link (`sub_site -> super_site`).
     pub(super) class_super_sites: DetHashMap<InstId, InstId>,
     /// Reverse subclass `DefineClass` adjacency (`super_site -> Vec<sub_site>`).
     pub(super) class_sub_sites: DetHashMap<InstId, Vec<InstId>>,
-    /// Constructed instance `ObjLoc` → `DefineClass` sites (`#97`).
-    pub(super) inst_classes: DetHashMap<ObjLoc, BTreeSet<InstId>>,
     /// Attached non-bridge `(getter, setter)` pairs on `(ObjLoc, prop)` (`#97`).
     pub(super) loc_accessors: DetHashMap<(ObjLoc, Sym), (Option<FuncId>, Option<FuncId>)>,
-    /// Compact reverse index of `prop` keys attached to `ObjLoc` in `loc_accessors`.
-    pub(super) loc_accessor_props: DetHashMap<ObjLoc, Vec<Sym>>,
     /// Property names referenced by any class accessor or constant `DefineGetterSetterByValue`.
     pub(super) accessor_props: DetHashSet<Sym>,
     /// Sorted subset of `accessor_props` satisfying `is_numeric_prop_sym` (`N20`).
@@ -236,8 +215,6 @@ pub(super) struct Pta<'m> {
     pub(super) named_loads_by_loc: DetHashMap<(ObjLoc, Sym), BTreeSet<(u32, Obj)>>,
     /// Already-fired non-own `Slot::Named(prop)` stores per `(ObjLoc, prop)` for dynamic setter re-arming.
     pub(super) named_stores_by_loc: DetHashMap<(ObjLoc, Sym), BTreeSet<(u32, Obj)>>,
-    /// reactive reactive wrapper cell locations (reactive state wrapper, synced property wrapper, …).
-    pub(super) wrapper_locs: DetHashSet<ObjLoc>,
     /// `@Consume(alias)` wrapper locations → `(alias, is_recorded)` for bidirectional provider sync.
     pub(super) consume_wrapper_aliases: DetHashMap<ObjLoc, (Sym, bool)>,
     /// Already-materialized canonical `ObjLoc::ModuleNs(ClassId)` records.
@@ -280,6 +257,8 @@ pub(super) struct Pta<'m> {
     pub(super) recorded_calls_by_callee: DetHashMap<FuncId, Vec<(InstId, PackedCtx)>>,
     /// Wired internal call edges `(call, caller ctx, callee)` (lookup-only set).
     pub(super) wired: DetHashSet<(InstId, PackedCtx, FuncId)>,
+    /// Wired internal reactive callback edges `(call, caller ctx, callee)`.
+    pub(super) reactive_wired: DetHashSet<(InstId, PackedCtx, FuncId)>,
     /// Already-wired `New` / `NewSpread` `(call, caller ctx)` pairs per constructor `FuncId` (`#104`).
     pub(super) wired_news_by_ctor: DetHashMap<FuncId, Vec<(InstId, PackedCtx)>>,
     /// PTA-resolved call targets `(call, caller ctx)` → bodies.
@@ -496,14 +475,13 @@ impl<'m> Pta<'m> {
             global_dyn_written: false,
             demand_base_ctx: false,
             seal_internal_esm_exports: false,
-            activation_escaped_locs: DetHashSet::default(),
             escaped_class_sites: DetHashSet::default(),
-            loc_accessor_funcs: DetHashMap::default(),
             root_keep,
             slice_allow,
             func_hop,
             max_dyn_hop,
             graph: PtaGraph::new(),
+            locs: ObjLocTable::new(),
             activated: BTreeSet::new(),
             pending_activations: BTreeSet::new(),
             scanned: BTreeSet::new(),
@@ -511,16 +489,9 @@ impl<'m> Pta<'m> {
             handler_caller: Vec::new(),
             active_scan_func: None,
             fire_stack: Vec::new(),
-            dyn_loads_by_obj: DetHashMap::default(),
-            buckets: BTreeMap::new(),
-            tainted_locs: DetHashSet::default(),
-            copied_locs: DetHashSet::default(),
             copy_excluded: vec![BTreeSet::new()],
             own_class_members: DetHashSet::default(),
-            own_written_slots: DetHashMap::default(),
-            filter_this_wild_waiters: DetHashMap::default(),
             filter_this_named_waiters: DetHashMap::default(),
-            filter_this_index_waiters: DetHashMap::default(),
             class_sites: DetHashSet::default(),
             object_assign_shadowed: false,
             pure_builtins: PureBuiltinGuard::default(),
@@ -530,7 +501,6 @@ impl<'m> Pta<'m> {
             sdk_lifecycle_super_ctors: DetHashSet::default(),
             has_named_main_or_harness: false,
             this_filter: ThisFilterIndex::default(),
-            channel_handle_locs: DetHashMap::default(),
             storage_link_wrappers: DetHashMap::default(),
             mega_dyn_storage_channel: boxed_slice_with(ChannelDomain::COUNT, || false),
             mega_dyn_canary_seeded: boxed_slice_with(ChannelDomain::COUNT, || [false; 2]),
@@ -566,7 +536,6 @@ impl<'m> Pta<'m> {
             ),
             mega_view_dynamic_locs: boxed_slice_with(StorageCanaryGroup::VIEW_COUNT, BTreeSet::new),
             mega_view_index_locs: boxed_slice_with(StorageCanaryGroup::VIEW_COUNT, BTreeSet::new),
-            mega_loc_membership: DetHashMap::default(),
             mega_class_dep_locs: DetHashMap::default(),
             mega_storage_has_global_this: boxed_slice_with(StorageCanaryGroup::VIEW_COUNT, || {
                 false
@@ -605,16 +574,15 @@ impl<'m> Pta<'m> {
             stringify_dyn_to_json_wired: DetHashSet::default(),
             ctor_class_activations: DetHashMap::default(),
             ctor_class_sites: DetHashMap::default(),
+            own_non_bridge_inst_props_by_class: DetHashMap::default(),
+            may_own_non_bridge_inst_props_by_class: DetHashMap::default(),
             class_super_sites: DetHashMap::default(),
             class_sub_sites: DetHashMap::default(),
-            inst_classes: DetHashMap::default(),
             loc_accessors: DetHashMap::default(),
-            loc_accessor_props: DetHashMap::default(),
             accessor_props: DetHashSet::default(),
             numeric_accessor_props: Box::new([]),
             named_loads_by_loc: DetHashMap::default(),
             named_stores_by_loc: DetHashMap::default(),
-            wrapper_locs: DetHashSet::default(),
             consume_wrapper_aliases: DetHashMap::default(),
             populated_module_ns: DetHashSet::default(),
             module_ns_min_hop: DetHashMap::default(),
@@ -634,6 +602,7 @@ impl<'m> Pta<'m> {
             distinct_call_sites_by_callee: DetHashMap::default(),
             recorded_calls_by_callee: DetHashMap::default(),
             wired: DetHashSet::default(),
+            reactive_wired: DetHashSet::default(),
             wired_news_by_ctor: DetHashMap::default(),
             call_targets: BTreeMap::new(),
             call_unknown: BTreeSet::new(),
@@ -947,8 +916,15 @@ impl<'m> Pta<'m> {
         self.pure_builtins =
             PureBuiltinGuard::build(module, &written_globals, self.global_dyn_written);
         self.stringify_has_static_open_hazard = self.pure_builtins.has_proxy_mention;
+        self.own_non_bridge_inst_props_by_class =
+            self.reactive.build_own_non_bridge_inst_props_by_class();
+        self.may_own_non_bridge_inst_props_by_class =
+            self.reactive.build_may_own_non_bridge_inst_props_by_class();
         for acc in self.reactive.class_accessors() {
             self.accessor_props.insert(acc.prop);
+        }
+        for key in self.reactive.accessor_lookup.keys() {
+            self.accessor_props.insert(key.prop);
         }
         let mut numeric_accessor_syms: Vec<Sym> = self
             .accessor_props
@@ -1544,7 +1520,7 @@ impl<'m> Pta<'m> {
                                 let _ = self.fire_store_named_accessor(id, o, loc, p, value);
                             }
                         }
-                        if self.tainted_locs.contains(&loc) && !matches!(slot, Slot::Private(_)) {
+                        if self.locs.is_tainted(loc) && !matches!(slot, Slot::Private(_)) {
                             self.register_deferred(value, Handler::TaintEscape);
                         }
                         if let Slot::Named(n) = slot
@@ -1556,7 +1532,7 @@ impl<'m> Pta<'m> {
                         self.fire_stack
                             .push(FireStep::AddEdge(value, Ptr::Field(loc, slot)));
                         if !matches!(slot, Slot::Private(_) | Slot::ReactiveCellVal)
-                            && self.own_written_slots.entry(loc).or_default().insert(slot)
+                            && self.locs.insert_own_written_slot(loc, slot)
                         {
                             match slot {
                                 Slot::Named(n) => {
@@ -1578,12 +1554,7 @@ impl<'m> Pta<'m> {
                         if let Slot::Named(n) = slot
                             && is_numeric_prop_sym(self.module, n)
                         {
-                            if self
-                                .own_written_slots
-                                .entry(loc)
-                                .or_default()
-                                .insert(Slot::Index)
-                            {
+                            if self.locs.insert_own_written_slot(loc, Slot::Index) {
                                 self.drain_filter_this_index_waiters(loc);
                             }
                             self.fire_stack
@@ -1645,39 +1616,32 @@ impl<'m> Pta<'m> {
                                 self.fire_load_named_accessor(id, o, loc, p, result);
                             }
                         }
-                        let slots: Vec<Slot> = match read {
+                        match read {
                             Read::Named(n) => {
+                                self.add_edge(Ptr::Field(loc, Slot::Named(n)), result);
                                 if is_numeric_prop_sym(self.module, n) {
-                                    vec![Slot::Named(n), Slot::Index, Slot::Dynamic]
-                                } else {
-                                    vec![Slot::Named(n), Slot::Dynamic]
+                                    self.add_edge(Ptr::Field(loc, Slot::Index), result);
+                                }
+                                self.add_edge(Ptr::Field(loc, Slot::Dynamic), result);
+                            }
+                            Read::Index => {
+                                self.add_edge(Ptr::Field(loc, Slot::Index), result);
+                                self.add_edge(Ptr::Field(loc, Slot::Dynamic), result);
+                            }
+                            Read::Private(pslot) => {
+                                self.add_edge(Ptr::Field(loc, Slot::Private(pslot)), result);
+                            }
+                            Read::All => {
+                                self.locs.insert_dyn_load(loc, (id, o));
+                                let slots = self
+                                    .locs
+                                    .buckets(loc)
+                                    .map(|b| b.collect_public_with_wrapper(false))
+                                    .unwrap_or_default();
+                                for slot in slots {
+                                    self.add_edge(Ptr::Field(loc, slot), result);
                                 }
                             }
-                            Read::Index => vec![Slot::Index, Slot::Dynamic],
-                            Read::Private(pslot) => vec![Slot::Private(pslot)],
-                            Read::All => {
-                                self.dyn_loads_by_obj
-                                    .entry(loc)
-                                    .or_default()
-                                    .insert((id, o));
-                                self.buckets
-                                    .get(&loc)
-                                    .map(|b| {
-                                        b.iter()
-                                            .copied()
-                                            .filter(|s| {
-                                                !matches!(
-                                                    s,
-                                                    Slot::Private(_) | Slot::ReactiveCellVal
-                                                )
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default()
-                            }
-                        };
-                        for slot in slots {
-                            self.add_edge(Ptr::Field(loc, slot), result);
                         }
                     }
                     None => match o {
@@ -1753,12 +1717,9 @@ impl<'m> Pta<'m> {
                             if src_loc == dst_loc {
                                 continue;
                             }
-                            self.dyn_loads_by_obj
-                                .entry(src_loc)
-                                .or_default()
-                                .insert((id, o));
+                            self.locs.insert_dyn_load(src_loc, (id, o));
                             if !respect_own_methods {
-                                if self.copied_locs.insert(dst_loc) {
+                                if self.locs.mark_copied(dst_loc) {
                                     self.drain_filter_this_wild_waiters(dst_loc);
                                 }
                                 self.fire_copy_source_getters(
@@ -1771,16 +1732,9 @@ impl<'m> Pta<'m> {
                                 );
                             }
                             let src_slots: Vec<Slot> = self
-                                .buckets
-                                .get(&src_loc)
-                                .map(|b| {
-                                    b.iter()
-                                        .copied()
-                                        .filter(|s| {
-                                            !matches!(s, Slot::Private(_) | Slot::ReactiveCellVal)
-                                        })
-                                        .collect()
-                                })
+                                .locs
+                                .buckets(src_loc)
+                                .map(|b| b.collect_public_with_wrapper(false))
                                 .unwrap_or_default();
                             for slot in src_slots {
                                 if let Slot::Named(sym) = slot
@@ -1817,7 +1771,7 @@ impl<'m> Pta<'m> {
                                     self.fire_stack.push(FireStep::Fire(rid, ro));
                                 }
                             }
-                            if self.tainted_locs.contains(&src_loc) {
+                            if self.locs.is_tainted(src_loc) {
                                 self.add_fact(Ptr::Field(dst_loc, Slot::Dynamic), Obj::Unknown);
                                 let rearm = self.note_bucket_rearms(dst_loc, Slot::Dynamic);
                                 for (rid, ro) in rearm.into_iter().rev() {
@@ -1827,19 +1781,11 @@ impl<'m> Pta<'m> {
                         }
                         None => {
                             if matches!(o, Obj::GlobalThis) {
-                                self.dyn_loads_by_obj
-                                    .entry(src_loc)
-                                    .or_default()
-                                    .insert((id, o));
+                                self.locs.insert_dyn_load(src_loc, (id, o));
                                 let src_slots: Vec<Slot> = self
-                                    .buckets
-                                    .get(&src_loc)
-                                    .map(|b| {
-                                        b.iter()
-                                            .copied()
-                                            .filter(|s| !matches!(s, Slot::Private(_)))
-                                            .collect()
-                                    })
+                                    .locs
+                                    .buckets(src_loc)
+                                    .map(|b| b.collect_non_private_with_wrapper(false))
                                     .unwrap_or_default();
                                 for slot in src_slots {
                                     match slot {
@@ -1871,7 +1817,7 @@ impl<'m> Pta<'m> {
                                         Slot::Private(_) | Slot::ReactiveCellVal => {}
                                     }
                                 }
-                                if self.tainted_locs.contains(&src_loc) {
+                                if self.locs.is_tainted(src_loc) {
                                     self.add_fact(Ptr::GlobalDynamic, Obj::Unknown);
                                 }
                             } else if matches!(o, Obj::Unknown) {
@@ -2082,7 +2028,7 @@ impl<'m> Pta<'m> {
                             self.register_deferred(proto_ptr, Handler::TaintEscape);
                             continue;
                         }
-                        if self.copied_locs.insert(child_loc) {
+                        if self.locs.mark_copied(child_loc) {
                             self.drain_filter_this_wild_waiters(child_loc);
                         }
                         self.register_deferred(proto_ptr, Handler::LinkProtoFromBase { child_loc });
@@ -2268,16 +2214,16 @@ impl<'m> Pta<'m> {
     /// Record a bucket on `loc` and return any `(handler_id, obj)` dynamic
     /// reads / copies that need to re-fire (already cleared from `self.graph`).
     pub(super) fn note_bucket_rearms(&mut self, loc: ObjLoc, slot: Slot) -> Vec<(u32, Obj)> {
-        if !self.buckets.entry(loc).or_default().insert(slot) {
+        if !self.locs.insert_bucket(loc, slot) {
             return Vec::new();
         }
         if slot == Slot::Dynamic {
             self.drain_filter_this_wild_waiters(loc);
         }
-        if !self.mega_loc_membership.is_empty() {
+        if self.locs.has_any_mega_membership() {
             self.rearm_mega_storage_bucket_deferred(loc, slot);
         }
-        let Some(loads) = self.dyn_loads_by_obj.get(&loc) else {
+        let Some(loads) = self.locs.dyn_loads(loc) else {
             return Vec::new();
         };
         let rearm: Vec<(u32, Obj)> = loads.iter().copied().collect();
@@ -2390,7 +2336,7 @@ impl<'m> Pta<'m> {
                 let escapes_storage = match p {
                     Ptr::Global(_) | Ptr::GlobalDynamic | Ptr::UnknownLexVar(_, _, _) => true,
                     Ptr::Field(parent_loc, slot) => {
-                        !matches!(slot, Slot::Private(_)) && self.tainted_locs.contains(&parent_loc)
+                        !matches!(slot, Slot::Private(_)) && self.locs.is_tainted(parent_loc)
                     }
                     _ => false,
                 };
@@ -2408,7 +2354,7 @@ impl<'m> Pta<'m> {
                         }
                         Ptr::Field(parent_loc, slot) => {
                             !matches!(slot, Slot::Private(_))
-                                && self.activation_escaped_locs.contains(&parent_loc)
+                                && self.locs.is_activation_escaped(parent_loc)
                         }
                         _ => false,
                     };

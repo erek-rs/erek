@@ -16,6 +16,9 @@ use super::indexes::is_any_index_compatible_prop_str;
 use super::lex_env::is_synthetic_slot_sym;
 use super::{FuncBitSet, InteropPropAccess, ParamBinding, SiteClass, TaintProblem, param_binding};
 
+// Soundness of 15-formal `u16` bitmask window (#166): bit `0` encodes `this` and bits
+// `1..=15` encode formals `0..15`; `arg_idx >= MAX_FORMALS` conservatively treats higher
+// formals as escaping (`esc_m |= m`) and capable of touching any property (`true`).
 pub(super) const MAX_FORMALS: usize = 15;
 
 pub(super) struct PropTouchIndex {
@@ -152,6 +155,11 @@ impl<'m> TaintProblem<'m> {
                                     if this_slot.is_some() {
                                         add_m |= 1u16;
                                     }
+                                }
+                                if self.reactive.sdk_super_ctor_this(iid).is_some()
+                                    && !self.reactive.is_uncertain_reactive_call(iid)
+                                {
+                                    // Confirmed SDK `super()` call handled exclusively above.
                                 } else if self.reactive.is_specialized_thin_channel_call(iid) {
                                     if let Some(init_v) = self.reactive.wrapper_init_arg(iid) {
                                         add_m |= val_mask.get(&init_v).copied().unwrap_or(0);
@@ -191,62 +199,71 @@ impl<'m> TaintProblem<'m> {
                                             {
                                                 add_m |= all_ops_m;
                                             }
-                                        } else if self.call_has_body_callee(iid)
-                                            && !self.call_resolution_incomplete(iid)
-                                            && !self.gap_edges.contains_key(&iid)
-                                            && !self.source_cb_edges.contains_key(&iid)
-                                            && !matches!(
+                                        } else {
+                                            let is_spread = matches!(
                                                 kind,
                                                 CallKind::Apply
                                                     | CallKind::SuperSpread
                                                     | CallKind::NewSpread
-                                            )
-                                        {
-                                            for &sub_fid in self.callgraph.callees_of_call_at(iid) {
-                                                let sr = func_ret_mask
-                                                    .get(sub_fid.index())
-                                                    .copied()
-                                                    .unwrap_or(0);
-                                                if sr == 0 {
-                                                    continue;
-                                                }
-                                                if (sr & 1) != 0
-                                                    && !matches!(
-                                                        kind,
-                                                        CallKind::New | CallKind::NewSpread
-                                                    )
+                                            );
+                                            if self.call_has_body_callee(iid) && !is_spread {
+                                                for &sub_fid in
+                                                    self.callgraph.callees_of_call_at(iid)
                                                 {
-                                                    let tm = this
-                                                        .and_then(|t| val_mask.get(&t).copied())
-                                                        .unwrap_or(0)
-                                                        | base_m;
-                                                    add_m |= tm;
-                                                    if kind == CallKind::SuperForwardAllArgs {
-                                                        if this_slot.is_some() {
-                                                            add_m |= 1u16;
+                                                    let sr = func_ret_mask
+                                                        .get(sub_fid.index())
+                                                        .copied()
+                                                        .unwrap_or(0);
+                                                    if sr == 0 {
+                                                        continue;
+                                                    }
+                                                    if (sr & 1) != 0
+                                                        && !matches!(
+                                                            kind,
+                                                            CallKind::New | CallKind::NewSpread
+                                                        )
+                                                    {
+                                                        let tm = this
+                                                            .and_then(|t| val_mask.get(&t).copied())
+                                                            .unwrap_or(0)
+                                                            | base_m;
+                                                        add_m |= tm;
+                                                        if kind == CallKind::SuperForwardAllArgs {
+                                                            if this_slot.is_some() {
+                                                                add_m |= 1u16;
+                                                            }
+                                                            if let Some(&a0) = args.first() {
+                                                                add_m |= val_mask
+                                                                    .get(&a0)
+                                                                    .copied()
+                                                                    .unwrap_or(0);
+                                                            }
                                                         }
-                                                        if let Some(&a0) = args.first() {
+                                                    }
+                                                    for i in 0..MAX_FORMALS {
+                                                        if (sr & (1u16 << (1 + i))) == 0 {
+                                                            continue;
+                                                        }
+                                                        if kind == CallKind::SuperForwardAllArgs {
+                                                            add_m |= 1u16 << (1 + i);
+                                                        } else if let Some(&av) = args.get(i) {
                                                             add_m |= val_mask
-                                                                .get(&a0)
+                                                                .get(&av)
                                                                 .copied()
                                                                 .unwrap_or(0);
                                                         }
                                                     }
                                                 }
-                                                for i in 0..MAX_FORMALS {
-                                                    if (sr & (1u16 << (1 + i))) == 0 {
-                                                        continue;
-                                                    }
-                                                    if kind == CallKind::SuperForwardAllArgs {
-                                                        add_m |= 1u16 << (1 + i);
-                                                    } else if let Some(&av) = args.get(i) {
-                                                        add_m |=
-                                                            val_mask.get(&av).copied().unwrap_or(0);
-                                                    }
-                                                }
                                             }
-                                        } else if self.config.native_identity {
-                                            add_m |= all_ops_m;
+                                            if (!self.call_has_body_callee(iid)
+                                                || self.call_resolution_incomplete(iid)
+                                                || self.gap_edges.contains_key(&iid)
+                                                || self.source_cb_edges.contains_key(&iid)
+                                                || is_spread)
+                                                && self.config.native_identity
+                                            {
+                                                add_m |= all_ops_m;
+                                            }
                                         }
                                     }
                                 }
@@ -1201,7 +1218,7 @@ impl<'m> TaintProblem<'m> {
                     if vis.len() > 64
                         || hs.escaped_sites.contains(&cur)
                         || hs.unknown_shallow_srcs.contains(&cur)
-                        || hs.sink_or_sum_by_site.contains_key(&cur)
+                        || hs.has_any_sink_or_sum_reader(cur)
                         || non_plain.contains(&cur)
                     {
                         wild = true;

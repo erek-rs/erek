@@ -139,8 +139,11 @@ use loops::{fold_loops_with_meta, fold_single_pass_for_ins, sweep_dead_loop_exit
 use short_circuit::{fold_short_circuit_and_optional, fold_short_circuit_and_optional_with_prov};
 
 pub use abrupt_chains::unnest_deep_abrupt_else_chains;
+#[cfg(test)]
+pub(crate) use calls_and_this::prepared_ast_stmt_weight_for_test;
 pub(crate) use calls_and_this::{
-    desugar_lexical_this_and_new_target,
+    SharedMultiRefCache, desugar_lexical_this_and_new_target,
+    desugar_lexical_this_and_new_target_with_cache,
     fold_calls_and_leftmost_temps_with_params as reinline_temps_with_params,
 };
 pub(crate) use literals::fold_obj_destructure;
@@ -152,7 +155,7 @@ pub(crate) use machines::{
     desugar_hbc_v1_coroutines, generator_remaining_sites_fold, hbc_legacy_gen_fold_with_meta,
     yield_star_fold_with_meta,
 };
-pub(crate) use scope::disambiguate_block_decls;
+pub(crate) use scope::{ScopePathTree, disambiguate_block_decls};
 pub use scope::{late_decl_fold_with_var_global, rest_param_fold, scope_fold};
 
 /// Fold firing counters (the corpus gate prints them verbatim).
@@ -831,9 +834,7 @@ fn scan_expr_coro_preorder(
                 stack.push(value);
             }
             _ => {
-                for ch in expr_children(cur).into_iter().rev() {
-                    stack.push(ch);
-                }
+                push_expr_children_rev(cur, &mut stack);
             }
         }
     }
@@ -1688,7 +1689,7 @@ pub(in crate::folds) fn expr_uses_value(e: &Expr, vid: erek_ir::ValueId) -> bool
         if temp_value(cur) == Some(vid) {
             return true;
         }
-        stack.extend(expr_children(cur));
+        push_expr_children(cur, &mut stack);
     }
     false
 }
@@ -1767,15 +1768,15 @@ pub(in crate::folds) fn expr_uses_name(e: &Expr, name: &str) -> bool {
                 return true;
             }
             Expr::GlobalThis if name == "globalThis" => return true,
-            _ => stack.extend(expr_children(cur)),
+            _ => push_expr_children(cur, &mut stack),
         }
     }
     false
 }
 
-/// All direct child expressions (for the name walker and syntax-sugar passes).
-pub fn expr_children(e: &Expr) -> Vec<&Expr> {
-    let mut out: Vec<&Expr> = Vec::new();
+/// Push all direct child expressions of `e` onto `out` in left-to-right source
+/// order without allocating when `out` has capacity.
+pub fn push_expr_children<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
     match e {
         Expr::PropName { object, .. } => out.push(object),
         Expr::PropIndex { object, index } => {
@@ -1916,6 +1917,23 @@ pub fn expr_children(e: &Expr) -> Vec<&Expr> {
         | Expr::EtsAsync { arg: inner, .. } => out.push(inner),
         _ => {}
     }
+}
+
+/// Push all direct child expressions of `e` onto `out` in exact reverse order
+/// of [`push_expr_children`] / [`expr_children`] (without allocating when `out`
+/// has capacity), so LIFO `Vec<&Expr>` workstacks pop children in left-to-right
+/// pre-order.
+#[inline]
+pub fn push_expr_children_rev<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    let start = out.len();
+    push_expr_children(e, out);
+    out[start..].reverse();
+}
+
+/// All direct child expressions (for the name walker and syntax-sugar passes).
+pub fn expr_children(e: &Expr) -> Vec<&Expr> {
+    let mut out: Vec<&Expr> = Vec::new();
+    push_expr_children(e, &mut out);
     out
 }
 
@@ -2222,15 +2240,20 @@ pub(in crate::folds) fn nodes_use_temp(nodes: &[SNode], id: ValueId) -> bool {
 /// `ForIn.obj`, `Switch.disc`, `SwitchCase.tests`), `Try.{body, catches, finally}`,
 /// and `Leaf` expressions (`#87.1`, iterative with zero recursion).
 pub(crate) fn count_temp_uses(nodes: &[SNode], uses: &mut BTreeMap<ValueId, usize>) {
-    fn count_expr(root: &Expr, uses: &mut BTreeMap<ValueId, usize>) {
-        let mut estack = vec![root];
+    fn count_expr<'a>(
+        root: &'a Expr,
+        estack: &mut Vec<&'a Expr>,
+        uses: &mut BTreeMap<ValueId, usize>,
+    ) {
+        estack.push(root);
         while let Some(e) = estack.pop() {
             if let Expr::Temp { value, .. } = e {
                 *uses.entry(*value).or_insert(0) += 1;
             }
-            estack.extend(expr_children(e));
+            push_expr_children(e, estack);
         }
     }
+    let mut estack: Vec<&Expr> = Vec::new();
     let mut nstack: Vec<&[SNode]> = vec![nodes];
     while let Some(slice) = nstack.pop() {
         for n in slice {
@@ -2238,7 +2261,7 @@ pub(crate) fn count_temp_uses(nodes: &[SNode], uses: &mut BTreeMap<ValueId, usiz
                 SNode::Stmts(leaves) => {
                     for l in leaves {
                         for e in leaf_exprs(l) {
-                            count_expr(e, uses);
+                            count_expr(e, &mut estack, uses);
                         }
                     }
                 }
@@ -2247,26 +2270,26 @@ pub(crate) fn count_temp_uses(nodes: &[SNode], uses: &mut BTreeMap<ValueId, usiz
                     then,
                     otherwise,
                 } => {
-                    count_expr(cond, uses);
+                    count_expr(cond, &mut estack, uses);
                     nstack.push(otherwise);
                     nstack.push(then);
                 }
                 SNode::While { cond, body, .. } => {
                     if let Some(c) = cond {
-                        count_expr(c, uses);
+                        count_expr(c, &mut estack, uses);
                     }
                     nstack.push(body);
                 }
                 SNode::DoWhile { body, cond, .. } => {
-                    count_expr(cond, uses);
+                    count_expr(cond, &mut estack, uses);
                     nstack.push(body);
                 }
                 SNode::ForOf { iter, body, .. } => {
-                    count_expr(iter, uses);
+                    count_expr(iter, &mut estack, uses);
                     nstack.push(body);
                 }
                 SNode::ForIn { obj, body, .. } => {
-                    count_expr(obj, uses);
+                    count_expr(obj, &mut estack, uses);
                     nstack.push(body);
                 }
                 SNode::Labeled { body, .. } | SNode::Block(body) => nstack.push(body),
@@ -2285,10 +2308,10 @@ pub(crate) fn count_temp_uses(nodes: &[SNode], uses: &mut BTreeMap<ValueId, usiz
                     nstack.push(body);
                 }
                 SNode::Switch { disc, cases } => {
-                    count_expr(disc, uses);
+                    count_expr(disc, &mut estack, uses);
                     for c in cases {
                         for t in &c.tests {
-                            count_expr(t, uses);
+                            count_expr(t, &mut estack, uses);
                         }
                         nstack.push(&c.body);
                     }

@@ -11,7 +11,7 @@ use erek_ir::id::ValueId;
 use erek_ir::op::{CmpOp, UnOp};
 
 use crate::expr::{Expr, Lit, LogicalOp, OptionalStep};
-use crate::folds::{TryProvArena, expr_children, fold_snode_vecs_postorder, leaf_exprs};
+use crate::folds::{TryProvArena, fold_snode_vecs_postorder, leaf_exprs, push_expr_children};
 use crate::recover::Stmt;
 use crate::structure::{Leaf, SNode, negate};
 
@@ -25,7 +25,7 @@ fn count_sc_ops(root: &Expr) -> usize {
         ) {
             count += 1;
         }
-        stack.extend(expr_children(e));
+        push_expr_children(e, &mut stack);
     }
     count
 }
@@ -217,6 +217,7 @@ impl DiamondCensus {
 
     fn record_expr(&mut self, root: &Expr, in_capture: bool) {
         let mut stack: Vec<(&Expr, bool)> = vec![(root, in_capture)];
+        let mut ch_buf: Vec<&Expr> = Vec::new();
         while let Some((cur, cap)) = stack.pop() {
             match cur {
                 Expr::Ident(n) | Expr::Temp { name: n, .. } => {
@@ -247,7 +248,9 @@ impl DiamondCensus {
                     stack.push((callee, cap));
                 }
                 _ => {
-                    for c in expr_children(cur) {
+                    ch_buf.clear();
+                    push_expr_children(cur, &mut ch_buf);
+                    for &c in &ch_buf {
                         stack.push((c, cap));
                     }
                 }
@@ -296,7 +299,7 @@ fn expr_is_fold_safe(root: &Expr) -> bool {
             | Expr::AsyncGeneratorResolve { .. }
             | Expr::RestObject { .. }
             | Expr::Iter { .. } => return false,
-            _ => stack.extend(expr_children(cur)),
+            _ => push_expr_children(cur, &mut stack),
         }
     }
     true
@@ -304,9 +307,11 @@ fn expr_is_fold_safe(root: &Expr) -> bool {
 
 fn count_reads_in_arm_leaves(leaves: &[Leaf]) -> HashMap<String, usize> {
     let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut stack = Vec::new();
     for l in leaves {
         for e in leaf_exprs(l) {
-            let mut stack = vec![e];
+            stack.clear();
+            stack.push(e);
             while let Some(cur) = stack.pop() {
                 match cur {
                     Expr::Ident(n) | Expr::Temp { name: n, .. } => {
@@ -324,7 +329,7 @@ fn count_reads_in_arm_leaves(leaves: &[Leaf]) -> HashMap<String, usize> {
                     }
                     _ => {}
                 }
-                stack.extend(expr_children(cur));
+                push_expr_children(cur, &mut stack);
             }
         }
     }
@@ -497,7 +502,7 @@ fn unrecord_expr_reads(root: &Expr, read_counts: &mut HashMap<String, usize>) {
             }
             _ => {}
         }
-        stack.extend(expr_children(cur));
+        push_expr_children(cur, &mut stack);
     }
 }
 

@@ -307,6 +307,35 @@ const MAX_STORAGE_CHANNEL_SYM_RAW: u32 = 0xFFFF_FFFB;
 /// `create` `getData` returns to a paired `pop` call when `create` lacks `inst.result`.
 pub const LAZY_BRIDGE_VAL_TAG: u32 = 0x7FFF_0000;
 
+/// Conservative top-element sentinel (`InstId(u32::MAX)`) emitted by
+/// [`ReactiveTaintIndex::propagate_channel_handle_vals`] when more than `16` distinct
+/// reactive channel-handle creation sites merge into a single SSA, lexical, module, or
+/// property carrier.
+pub const SATURATED_CHANNEL_HANDLE: InstId = InstId::new(u32::MAX);
+
+/// Exact-match synthetic global channel symbol (`0x9FFF_FFFF`, inside [`SCOPED_PARAM_SYM_TAG`]
+/// above [`scoped_param_sym`]'s `0x1FFF_FFFE` clamp) summarizing writes through saturated or
+/// `> 32`-site channel handles (including one-way handles) in `O(1)`.
+pub(crate) const SATURATED_HANDLE_HEAP_SYM: Sym = Sym::new(SCOPED_PARAM_SYM_TAG | 0x1FFF_FFFF);
+
+/// Exact-match synthetic global channel symbol (`0xDF00_0001`, inside the unused
+/// `0xC001_0000..=0xDFFF_FFFE` band) summarizing concrete handle writes when at least one
+/// saturated / `> 32`-site `h.get()` reader exists in the module.
+pub(crate) const SATURATED_HANDLE_READ_SYM: Sym = Sym::new(0xDF00_0001);
+
+/// Internal `ChannelObserverIndex` two-hop posting key (`0xDF00_0002`) representing the union
+/// of all `saturated_all_channel_syms` read by a saturated `h.get()` call without `O(M * K)`
+/// per-reader expansion.
+pub(crate) const ANY_REGISTERED_HANDLE_CHANNEL_SYM: Sym = Sym::new(0xDF00_0002);
+
+/// Whether `sym` is an exact-match-only synthetic reactive channel symbol
+/// ([`is_scoped_param_sym`], [`SATURATED_HANDLE_HEAP_SYM`], or [`SATURATED_HANDLE_READ_SYM`]).
+#[must_use]
+#[inline]
+pub(crate) const fn is_exact_channel_sym(sym: Sym) -> bool {
+    is_scoped_param_sym(sym) || sym.raw() == SATURATED_HANDLE_READ_SYM.raw()
+}
+
 /// Map a sequential class-scoped component parameter channel index into the
 /// collision-free synthetic [`SCOPED_PARAM_SYM_TAG`] namespace (`0x8000_0000..=0x9FFF_FFFE`).
 #[must_use]
@@ -439,7 +468,7 @@ pub const fn is_storage_channel_sym(sym: Sym) -> bool {
 #[must_use]
 #[inline]
 pub fn matches_channel_sym(want: Sym, gsym: Sym) -> bool {
-    if is_scoped_param_sym(want) {
+    if is_exact_channel_sym(want) {
         gsym == want
     } else if want == CONTEXT_ANY_SYM {
         is_context_sym(gsym)
@@ -582,8 +611,72 @@ pub struct WrapperReadPruneCtx<'a> {
 }
 
 #[inline]
-fn is_plausible_component_this_recv(module: &Module, recv: ValueId) -> bool {
-    let pv = peel_movs(module, recv);
+fn peel_from_table(module: &Module, peeled: &[ValueId], v: ValueId) -> ValueId {
+    peeled
+        .get(v.index())
+        .copied()
+        .unwrap_or_else(|| peel_movs(module, v))
+}
+
+fn build_peeled_mov_table(module: &Module) -> Vec<ValueId> {
+    const UNCOMPUTED: ValueId = ValueId::new(u32::MAX);
+    const IN_STACK: ValueId = ValueId::new(u32::MAX - 1);
+
+    let n_vals = module.values.len().min((u32::MAX - 1) as usize);
+    let mut peeled = vec![UNCOMPUTED; n_vals];
+    let mut chain: Vec<ValueId> = Vec::new();
+    for vi in 0..n_vals {
+        if peeled[vi] != UNCOMPUTED {
+            continue;
+        }
+        let mut cur = ValueId::new(vi as u32);
+        let root = loop {
+            let ci = cur.index();
+            if ci >= n_vals {
+                break peel_movs(module, cur);
+            }
+            let st = peeled[ci];
+            if st == IN_STACK {
+                let mut min_v = cur;
+                let mut seen = false;
+                for &cv in &chain {
+                    if cv == cur {
+                        seen = true;
+                    }
+                    if seen && cv < min_v {
+                        min_v = cv;
+                    }
+                }
+                break min_v;
+            }
+            if st != UNCOMPUTED {
+                break st;
+            }
+            let next_opt = match module.value(cur).map(|val| val.def) {
+                Some(erek_ir::ValueDef::Inst(iid)) => match module.inst(iid).map(|i| &i.op) {
+                    Some(Op::Mov { src }) => Some(*src),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(next) = next_opt else {
+                peeled[ci] = cur;
+                break cur;
+            };
+            peeled[ci] = IN_STACK;
+            chain.push(cur);
+            cur = next;
+        };
+        for cv in chain.drain(..) {
+            peeled[cv.index()] = root;
+        }
+    }
+    peeled
+}
+
+#[inline]
+fn is_plausible_component_this_recv(module: &Module, peeled: &[ValueId], recv: ValueId) -> bool {
+    let pv = peel_from_table(module, peeled, recv);
     match module.value(pv).map(|v| v.def) {
         Some(erek_ir::ValueDef::Param(_)) => true,
         Some(erek_ir::ValueDef::Inst(iid)) => matches!(
@@ -613,7 +706,11 @@ pub fn prune_pure_wrapper_channel_reads(
     channel_read_calls: &mut HashMap<InstId, Sym>,
     wrapper_init_args: &mut HashMap<InstId, ValueId>,
 ) {
+    if candidates.is_empty() {
+        return;
+    }
     let module = ctx.module;
+    let peeled_vals = build_peeled_mov_table(module);
     let mut start = 0usize;
     while start < candidates.len() {
         let fid = candidates[start].func;
@@ -655,23 +752,25 @@ pub fn prune_pure_wrapper_channel_reads(
             let res_opt = cand.result;
             let mut pure = true;
             if let Some(v_wrap) = res_opt {
-                let v_root = peel_movs(module, v_wrap);
+                let v_root = peel_from_table(module, &peeled_vals, v_wrap);
                 let mut aliases: Vec<ValueId> = vec![v_wrap];
+                let mut alias_set: HashSet<ValueId> = HashSet::from([v_wrap]);
                 let mut q_idx = 0usize;
                 while q_idx < aliases.len() {
                     let cur = aliases[q_idx];
                     q_idx += 1;
                     if let Some(outs) = mov_outs.get(&cur) {
                         for &dst in outs {
-                            if !aliases.contains(&dst) {
+                            if alias_set.insert(dst) {
                                 aliases.push(dst);
                             }
                         }
                     }
                 }
 
-                let is_wrap_val =
-                    |v: ValueId| -> bool { aliases.contains(&v) || peel_movs(module, v) == v_root };
+                let is_wrap_val = |v: ValueId| -> bool {
+                    alias_set.contains(&v) || peel_from_table(module, &peeled_vals, v) == v_root
+                };
 
                 'uses: for &av in &aliases {
                     let Some(use_list) = uses_of.get(&av) else {
@@ -683,7 +782,7 @@ pub fn prune_pure_wrapper_channel_reads(
                             break 'uses;
                         };
                         let ok = match &uinst.op {
-                            Op::Mov { src } => aliases.contains(src),
+                            Op::Mov { src } => alias_set.contains(src),
                             Op::StoreProp {
                                 object,
                                 name,
@@ -697,7 +796,11 @@ pub fn prune_pure_wrapper_channel_reads(
                             } => {
                                 is_wrap_val(*value)
                                     && !is_wrap_val(*object)
-                                    && is_plausible_component_this_recv(module, *object)
+                                    && is_plausible_component_this_recv(
+                                        module,
+                                        &peeled_vals,
+                                        *object,
+                                    )
                                     && ctx
                                         .readable_channel_props
                                         .contains_key(&ScopedPropKey::new(f_cid, cls_site, *name))
@@ -864,6 +967,32 @@ pub struct ReactiveTaintIndex {
     /// Whether `rebuild_call_bits` has finalized `modeled_call_bits`, `ctr_call_bits`, and
     /// `scoped_handle_new_call_bits`.
     pub(crate) call_bits_finalized: bool,
+    /// Deterministically sorted `(handle_site, ChannelHandleInfo)` entries from `channel_handles`.
+    pub(crate) sorted_channel_handles: Box<[(InstId, ChannelHandleInfo)]>,
+    /// Precomputed two-way synthetic channel symbols emitted on [`SATURATED_CHANNEL_HANDLE`] writes.
+    pub(crate) saturated_two_way_channel_syms: Box<[Sym]>,
+    /// Precomputed synthetic channel symbols (folded above `32` handles) for [`SATURATED_CHANNEL_HANDLE`] reads.
+    pub(crate) saturated_all_channel_syms: Box<[Sym]>,
+    /// Carrier SSA values that reach at least one reactive channel handle *and* may
+    /// also alias a non-handle runtime value.
+    pub uncertain_handle_carriers: HashSet<ValueId>,
+    /// Modeled reactive call sites whose receiver is not definitely confirmed,
+    /// keeping conservative native call fallback active alongside positive channel flows.
+    uncertain_reactive_calls: HashSet<InstId>,
+    /// Whether any `handle_set_calls` or `handle_get_calls` site exceeds the 32-site `Heap` cap.
+    pub(crate) has_saturated_handle_write: bool,
+    /// Whether any `handle_get_calls` site exceeds the 32-site `Heap` cap.
+    pub(crate) has_saturated_handle_read: bool,
+    /// Precomputed up-to-32 prioritized concrete handle sites for `O(1)` saturated `.set()` lookup.
+    pub(crate) precomputed_saturated_set_sites: AllocSiteSet,
+    /// Pre-indexed exact-symbol -> sorted, deduped exact reader functions
+    /// (excluding `*_ANY_SYM` dynamic reader fallbacks, which remain in
+    /// `dynamic_domain_reader_funcs` and `dynamic_context_reader_funcs`).
+    pub(crate) readers_by_sym: erek_ir::collections::DetHashMap<Sym, Box<[FuncId]>>,
+    /// Pre-indexed per-[`ChannelDomain`] sorted, deduped union of all reader functions.
+    pub(crate) domain_all_readers: [Box<[FuncId]>; ChannelDomain::MAX_DOMAINS],
+    /// Pre-indexed sorted, deduped union of all context-channel reader functions.
+    pub(crate) context_all_readers: Box<[FuncId]>,
 }
 
 impl ReactiveTaintIndex {
@@ -958,220 +1087,930 @@ impl ReactiveTaintIndex {
     }
 
     /// Propagate reactive `channel_handles` `InstId`s across `Mov`, `Phi`, `LexVar`,
-    /// `ModuleVar`, and class properties so `.get()` / `.set(nv)` resolve cleanly.
+    /// `ModuleVar`, and class properties via an exact deterministic sparse worklist
+    /// so `.get()` / `.set(nv)` resolve cleanly across arbitrary hop depths (`N20`).
+    ///
+    /// Any carrier receiving more than `16` distinct handle sites (or an upstream
+    /// [`SATURATED_CHANNEL_HANDLE`]) transitions monotonically to the `1`-element
+    /// saturated state `vec![SATURATED_CHANNEL_HANDLE]` (`4` bytes).
     #[must_use]
     pub fn propagate_channel_handle_vals(
-        &self,
+        &mut self,
         module: &Module,
         links: &ModuleLinkTable,
         static_lex_env: &StaticLexEnvIndex,
     ) -> (HashMap<ValueId, Vec<InstId>>, Vec<HandlePropStore>) {
+        // Per-carrier handle-site cap (`#166`): carriers exceeding 16 distinct sites
+        // saturate monotonically to `vec![SATURATED_CHANNEL_HANDLE]`, bounding lattice
+        // height at 17 without dropping two-way reactive channel flows.
+        const MAX_HANDLES_PER_CARRIER: usize = 16;
+
+        #[derive(Clone, Copy)]
+        struct UserNode {
+            inst: InstId,
+            next: u32,
+        }
+
+        #[derive(Clone, Copy)]
+        enum CopiedHandles {
+            Exact([InstId; MAX_HANDLES_PER_CARRIER], usize),
+            Saturated,
+        }
+
+        #[inline]
+        fn is_saturated_handles(hs: &[InstId]) -> bool {
+            hs.first().copied() == Some(SATURATED_CHANNEL_HANDLE)
+        }
+
+        #[inline]
+        fn saturate_handles(dst: &mut Vec<InstId>) -> bool {
+            if is_saturated_handles(dst) {
+                false
+            } else {
+                *dst = vec![SATURATED_CHANNEL_HANDLE];
+                true
+            }
+        }
+
+        #[inline]
+        fn merge_handle_site(dst: &mut Vec<InstId>, s: InstId) -> bool {
+            if is_saturated_handles(dst) {
+                return false;
+            }
+            if s == SATURATED_CHANNEL_HANDLE {
+                *dst = vec![SATURATED_CHANNEL_HANDLE];
+                return true;
+            }
+            if dst.contains(&s) {
+                return false;
+            }
+            if dst.len() >= MAX_HANDLES_PER_CARRIER {
+                *dst = vec![SATURATED_CHANNEL_HANDLE];
+                return true;
+            }
+            dst.push(s);
+            true
+        }
+
+        #[inline]
+        fn apply_copied_handles(dst: &mut Vec<InstId>, copied: &CopiedHandles) -> bool {
+            match copied {
+                CopiedHandles::Saturated => saturate_handles(dst),
+                CopiedHandles::Exact(buf, n) => {
+                    let mut changed = false;
+                    for &s in &buf[..*n] {
+                        changed |= merge_handle_site(dst, s);
+                    }
+                    changed
+                }
+            }
+        }
+
+        #[inline]
+        fn copy_slice_handles(src: &[InstId]) -> CopiedHandles {
+            if is_saturated_handles(src) || src.len() > MAX_HANDLES_PER_CARRIER {
+                return CopiedHandles::Saturated;
+            }
+            let mut buf = [InstId::new(0); MAX_HANDLES_PER_CARRIER];
+            let n = src.len();
+            buf[..n].copy_from_slice(src);
+            CopiedHandles::Exact(buf, n)
+        }
+
+        #[inline]
+        fn accum_slice_into(
+            acc: &mut [InstId; MAX_HANDLES_PER_CARRIER],
+            acc_len: &mut usize,
+            acc_sat: &mut bool,
+            src: &[InstId],
+        ) {
+            if *acc_sat {
+                return;
+            }
+            if is_saturated_handles(src) {
+                *acc_sat = true;
+                return;
+            }
+            for &s in src {
+                if s == SATURATED_CHANNEL_HANDLE {
+                    *acc_sat = true;
+                    return;
+                }
+                if acc[..*acc_len].contains(&s) {
+                    continue;
+                }
+                if *acc_len >= MAX_HANDLES_PER_CARRIER {
+                    *acc_sat = true;
+                    return;
+                }
+                acc[*acc_len] = s;
+                *acc_len += 1;
+            }
+        }
+
+        #[inline]
+        fn enqueue_val_users(
+            v: ValueId,
+            val_head: &[u32],
+            val_nodes: &[UserNode],
+            worklist: &mut erek_ir::collections::Worklist<InstId>,
+        ) {
+            let Some(&first) = val_head.get(v.index()) else {
+                return;
+            };
+            let mut cur = first;
+            while cur != u32::MAX {
+                let node = val_nodes[cur as usize];
+                worklist.push(node.inst);
+                cur = node.next;
+            }
+        }
+
         let mut val_handles: HashMap<ValueId, Vec<InstId>> = HashMap::new();
         if self.channel_handles.is_empty() {
             return (val_handles, Vec::new());
         }
         let mut sorted_hs: Vec<InstId> = self.channel_handles.keys().copied().collect();
         sorted_hs.sort_unstable();
+        if sorted_hs.is_empty() {
+            return (val_handles, Vec::new());
+        }
         for hs in sorted_hs {
             if let Some(res) = module.inst(hs).and_then(|i| i.result) {
-                val_handles.entry(res).or_default().push(hs);
+                let _ = merge_handle_site(val_handles.entry(res).or_default(), hs);
             }
         }
+        if val_handles.is_empty() {
+            return (val_handles, Vec::new());
+        }
 
-        let push_uniq = |dst: &mut Vec<InstId>, s: InstId| -> bool {
-            if dst.contains(&s) || dst.len() >= 16 {
-                false
-            } else {
-                dst.push(s);
-                true
+        let n_funcs = module.functions.len();
+        let n_insts = module.insts.len();
+        let n_vals = module.values.len();
+        let peeled_vals = build_peeled_mov_table(module);
+        let peel_fast = |v: ValueId| -> ValueId { peel_from_table(module, &peeled_vals, v) };
+
+        let mut func_cids: Vec<ClassId> = Vec::with_capacity(n_funcs);
+        let mut inst_func: Vec<u32> = vec![u32::MAX; n_insts];
+        let mut val_head: Vec<u32> = vec![u32::MAX; n_vals];
+        let mut val_tail: Vec<u32> = vec![u32::MAX; n_vals];
+        let mut val_nodes: Vec<UserNode> = Vec::new();
+
+        let mut add_val_user = |v: ValueId, iid: InstId| {
+            let vi = v.index();
+            if vi < n_vals {
+                let prev = val_tail[vi];
+                if prev == u32::MAX || val_nodes[prev as usize].inst != iid {
+                    let idx = val_nodes.len() as u32;
+                    val_nodes.push(UserNode {
+                        inst: iid,
+                        next: u32::MAX,
+                    });
+                    if prev == u32::MAX {
+                        val_head[vi] = idx;
+                    } else {
+                        val_nodes[prev as usize].next = idx;
+                    }
+                    val_tail[vi] = idx;
+                }
             }
         };
 
-        let mut lex_handles: HashMap<(u32, u16), Vec<InstId>> = HashMap::new();
-        let mut mod_handles: HashMap<(ClassId, u32), Vec<InstId>> = HashMap::new();
-        let mut prop_handles: HashMap<ScopedPropKey, Vec<InstId>> = HashMap::new();
+        let mut lex_readers: HashMap<(u32, u16), Vec<InstId>> = HashMap::new();
+        type RecordLexSlotKey = (ClassId, u8, u16);
 
-        for _ in 0..4 {
-            let mut changed = false;
-            for (fi, fd) in module.functions.iter().enumerate() {
-                if fd.blocks.is_empty() {
-                    continue;
-                }
-                let fid = FuncId::new(fi as u32);
-                let f_cid = links.func_class(fid).unwrap_or(fd.class_id);
-                let cls_site = self.func_class_sites.get(fi).copied().flatten();
-                for &b in &fd.blocks {
-                    let Some(bb) = module.block(b) else { continue };
-                    for &iid in &bb.insts {
-                        let Some(inst) = module.inst(iid) else {
-                            continue;
-                        };
-                        match &inst.op {
-                            Op::Mov { src } => {
-                                if let Some(r) = inst.result
-                                    && let Some(hs) = val_handles.get(src).cloned()
-                                {
-                                    let dst = val_handles.entry(r).or_default();
-                                    for s in hs {
-                                        changed |= push_uniq(dst, s);
-                                    }
-                                }
+        #[inline]
+        const fn lex_kind_tag(kind: LexEnvKind) -> u8 {
+            match kind {
+                LexEnvKind::Plain => 0,
+                LexEnvKind::Sendable => 1,
+                LexEnvKind::Patch => 2,
+            }
+        }
+
+        let is_nullish_val = |v: ValueId| -> bool {
+            let pv = peel_fast(v);
+            let cid_opt = match module.value(pv).map(|val| val.def) {
+                Some(erek_ir::ValueDef::Const(cid)) => Some(cid),
+                Some(erek_ir::ValueDef::Inst(diid)) => match module.inst(diid).map(|i| &i.op) {
+                    Some(Op::LoadConst(cid)) => Some(*cid),
+                    _ => None,
+                },
+                _ => None,
+            };
+            matches!(
+                cid_opt.and_then(|cid| module.consts.get(cid)),
+                Some(
+                    erek_ir::ConstView::Undefined
+                        | erek_ir::ConstView::Null
+                        | erek_ir::ConstView::Hole
+                )
+            )
+        };
+
+        let mut all_lex_gets: Vec<(RecordLexSlotKey, InstId)> = Vec::new();
+        let mut lex_unknown_readers_by_record_slot: HashMap<RecordLexSlotKey, Vec<InstId>> =
+            HashMap::new();
+        let mut has_empty_eid_record_slots: HashSet<RecordLexSlotKey> = HashSet::new();
+        let mut has_empty_eid_put_record_slots: HashSet<RecordLexSlotKey> = HashSet::new();
+        let mut mod_readers: HashMap<(ClassId, u32), Vec<InstId>> = HashMap::new();
+        let mut prop_readers: HashMap<ScopedPropKey, Vec<InstId>> = HashMap::new();
+        let mut worklist = erek_ir::collections::Worklist::<InstId>::with_domain(n_insts);
+
+        // Single linear pass (executed only when `!val_handles.is_empty()`) indexing
+        // compact SSA value-consumer lists and lexical/module/property reader postings
+        // in deterministic `(FuncId, block, inst)` program order (`N20`).
+        for (fi, fd) in module.functions.iter().enumerate() {
+            let fid = FuncId::new(fi as u32);
+            let f_cid = links.func_class(fid).unwrap_or(fd.class_id);
+            func_cids.push(f_cid);
+            if fd.blocks.is_empty() {
+                continue;
+            }
+            let fi_u32 = u32::try_from(fi).unwrap_or(u32::MAX);
+            let cls_site = self.func_class_sites.get(fi).copied().flatten();
+            for &b in &fd.blocks {
+                let Some(bb) = module.block(b) else { continue };
+                for &iid in &bb.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    let ii = iid.index();
+                    if ii < n_insts && inst_func[ii] == u32::MAX {
+                        inst_func[ii] = fi_u32;
+                    }
+                    match &inst.op {
+                        Op::Mov { src } if inst.result.is_some() => {
+                            let pv = peel_fast(*src);
+                            add_val_user(*src, iid);
+                            if pv != *src {
+                                add_val_user(pv, iid);
                             }
-                            Op::Phi { entries } => {
-                                if let Some(r) = inst.result {
-                                    let mut acc = Vec::new();
-                                    for entry in entries {
-                                        if let Some(hs) = val_handles.get(&entry.value) {
-                                            for &s in hs {
-                                                let _ = push_uniq(&mut acc, s);
-                                            }
-                                        }
-                                    }
-                                    if !acc.is_empty() {
-                                        let dst = val_handles.entry(r).or_default();
-                                        for s in acc {
-                                            changed |= push_uniq(dst, s);
-                                        }
-                                    }
-                                }
+                            if val_handles.contains_key(src) || val_handles.contains_key(&pv) {
+                                worklist.push(iid);
                             }
-                            Op::PutLexVar {
-                                slot, value, kind, ..
-                            } if *kind != LexEnvKind::Patch => {
-                                let pv = peel_movs(module, *value);
-                                if let Some(hs) = val_handles
-                                    .get(value)
-                                    .or_else(|| val_handles.get(&pv))
-                                    .cloned()
-                                {
-                                    for &eid in static_lex_env.env_ids_at(iid) {
-                                        let dst = lex_handles.entry((eid, *slot)).or_default();
-                                        for s in &hs {
-                                            changed |= push_uniq(dst, *s);
-                                        }
-                                    }
-                                }
-                            }
-                            Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
-                                if let Some(r) = inst.result {
-                                    for &eid in static_lex_env.env_ids_at(iid) {
-                                        if let Some(hs) = lex_handles.get(&(eid, *slot)).cloned() {
-                                            let dst = val_handles.entry(r).or_default();
-                                            for s in hs {
-                                                changed |= push_uniq(dst, s);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Op::StoreModuleVar { index, value } => {
-                                let pv = peel_movs(module, *value);
-                                if let Some(hs) = val_handles
-                                    .get(value)
-                                    .or_else(|| val_handles.get(&pv))
-                                    .cloned()
-                                {
-                                    let dst = mod_handles.entry((f_cid, *index)).or_default();
-                                    for s in hs {
-                                        changed |= push_uniq(dst, s);
-                                    }
-                                }
-                            }
-                            Op::LoadModuleVar { index, kind } => {
-                                if let Some(r) = inst.result {
-                                    if kind.is_local() {
-                                        if let Some(hs) = mod_handles.get(&(f_cid, *index)).cloned()
-                                        {
-                                            let dst = val_handles.entry(r).or_default();
-                                            for s in hs {
-                                                changed |= push_uniq(dst, s);
-                                            }
-                                        }
-                                    } else if let Some(ext) = links.external_load(f_cid, *index) {
-                                        for sr in &ext.slots {
-                                            if let Some(hs) =
-                                                mod_handles.get(&(sr.class_id, sr.slot)).cloned()
-                                            {
-                                                let dst = val_handles.entry(r).or_default();
-                                                for s in hs {
-                                                    changed |= push_uniq(dst, s);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Op::StoreProp {
-                                object,
-                                name,
-                                value,
-                            }
-                            | Op::StoreOwnPropName {
-                                object,
-                                name,
-                                value,
-                                ..
-                            } => {
-                                let pv = peel_movs(module, *value);
-                                if let Some(hs) = val_handles
-                                    .get(value)
-                                    .or_else(|| val_handles.get(&pv))
-                                    .cloned()
-                                {
-                                    let _ = object;
-                                    let dst = prop_handles
-                                        .entry(ScopedPropKey::new(f_cid, cls_site, *name))
-                                        .or_default();
-                                    for &s in &hs {
-                                        changed |= push_uniq(dst, s);
-                                    }
-                                    if let Some(peers) = self.bridged_peers.get(name) {
-                                        for &peer in peers {
-                                            let pdst = prop_handles
-                                                .entry(ScopedPropKey::new(f_cid, cls_site, peer))
-                                                .or_default();
-                                            for &s in &hs {
-                                                changed |= push_uniq(pdst, s);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Op::LoadProp { name, .. } => {
-                                if let Some(r) = inst.result
-                                    && let Some(hs) = prop_handles
-                                        .get(&ScopedPropKey::new(f_cid, cls_site, *name))
-                                        .cloned()
-                                {
-                                    let dst = val_handles.entry(r).or_default();
-                                    for s in hs {
-                                        changed |= push_uniq(dst, s);
-                                    }
-                                }
-                            }
-                            _ => {}
                         }
+                        Op::Phi { entries } if inst.result.is_some() => {
+                            let mut seeded = false;
+                            for entry in entries {
+                                let pv = peel_fast(entry.value);
+                                add_val_user(entry.value, iid);
+                                if pv != entry.value {
+                                    add_val_user(pv, iid);
+                                }
+                                if !seeded
+                                    && (val_handles.contains_key(&entry.value)
+                                        || val_handles.contains_key(&pv))
+                                {
+                                    seeded = true;
+                                }
+                            }
+                            if seeded {
+                                worklist.push(iid);
+                            }
+                        }
+                        Op::PutLexVar {
+                            slot, value, kind, ..
+                        } if *kind != LexEnvKind::Patch => {
+                            let pv = peel_fast(*value);
+                            add_val_user(*value, iid);
+                            if pv != *value {
+                                add_val_user(pv, iid);
+                            }
+                            if static_lex_env.env_ids_at(iid).is_empty() {
+                                let rkey = (f_cid, lex_kind_tag(*kind), *slot);
+                                has_empty_eid_record_slots.insert(rkey);
+                                has_empty_eid_put_record_slots.insert(rkey);
+                            }
+                            if val_handles.contains_key(value) || val_handles.contains_key(&pv) {
+                                worklist.push(iid);
+                            }
+                        }
+                        Op::GetLexVar { slot, kind, .. }
+                            if *kind != LexEnvKind::Patch && inst.result.is_some() =>
+                        {
+                            let rkey = (f_cid, lex_kind_tag(*kind), *slot);
+                            all_lex_gets.push((rkey, iid));
+                            let eids = static_lex_env.env_ids_at(iid);
+                            if eids.is_empty() {
+                                has_empty_eid_record_slots.insert(rkey);
+                                let unk_list =
+                                    lex_unknown_readers_by_record_slot.entry(rkey).or_default();
+                                if unk_list.last() != Some(&iid) {
+                                    unk_list.push(iid);
+                                }
+                            } else {
+                                for &eid in eids {
+                                    let list = lex_readers.entry((eid, *slot)).or_default();
+                                    if list.last() != Some(&iid) {
+                                        list.push(iid);
+                                    }
+                                }
+                            }
+                        }
+                        Op::StoreModuleVar { value, .. } => {
+                            let pv = peel_fast(*value);
+                            add_val_user(*value, iid);
+                            if pv != *value {
+                                add_val_user(pv, iid);
+                            }
+                            if val_handles.contains_key(value) || val_handles.contains_key(&pv) {
+                                worklist.push(iid);
+                            }
+                        }
+                        Op::LoadModuleVar { index, kind } if inst.result.is_some() => {
+                            if kind.is_local() {
+                                let list = mod_readers.entry((f_cid, *index)).or_default();
+                                if list.last() != Some(&iid) {
+                                    list.push(iid);
+                                }
+                            } else if let Some(ext) = links.external_load(f_cid, *index) {
+                                for sr in &ext.slots {
+                                    let list =
+                                        mod_readers.entry((sr.class_id, sr.slot)).or_default();
+                                    if list.last() != Some(&iid) {
+                                        list.push(iid);
+                                    }
+                                }
+                            }
+                        }
+                        Op::StoreProp { value, .. } | Op::StoreOwnPropName { value, .. } => {
+                            let pv = peel_fast(*value);
+                            add_val_user(*value, iid);
+                            if pv != *value {
+                                add_val_user(pv, iid);
+                            }
+                            if val_handles.contains_key(value) || val_handles.contains_key(&pv) {
+                                worklist.push(iid);
+                            }
+                        }
+                        Op::LoadProp { name, .. } if inst.result.is_some() => {
+                            let list = prop_readers
+                                .entry(ScopedPropKey::new(f_cid, cls_site, *name))
+                                .or_default();
+                            if list.last() != Some(&iid) {
+                                list.push(iid);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
-            if !changed {
-                break;
+        }
+        drop(val_tail);
+
+        let mut lex_all_readers_by_record_slot: HashMap<RecordLexSlotKey, Vec<InstId>> =
+            HashMap::new();
+        if !has_empty_eid_put_record_slots.is_empty() {
+            for (rkey, iid) in all_lex_gets {
+                if has_empty_eid_put_record_slots.contains(&rkey) {
+                    lex_all_readers_by_record_slot
+                        .entry(rkey)
+                        .or_default()
+                        .push(iid);
+                }
+            }
+        } else {
+            drop(all_lex_gets);
+        }
+
+        let mut lex_handles: HashMap<(u32, u16), Vec<InstId>> = HashMap::new();
+        let mut all_handles_by_record_slot: HashMap<RecordLexSlotKey, Vec<InstId>> = HashMap::new();
+        let mut unknown_put_handles_by_record_slot: HashMap<RecordLexSlotKey, Vec<InstId>> =
+            HashMap::new();
+        let mut mod_handles: HashMap<(ClassId, u32), Vec<InstId>> = HashMap::new();
+        let mut prop_handles: HashMap<ScopedPropKey, Vec<InstId>> = HashMap::new();
+        let mut matched_store_bits = erek_ir::collections::BitSet::new(n_insts);
+        let mut touched_store_funcs = erek_ir::collections::BitSet::new(n_funcs);
+        let mut any_prop_store_matched = false;
+
+        while let Some(iid) = worklist.pop() {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            let fi = inst_func.get(iid.index()).copied().unwrap_or(u32::MAX) as usize;
+            match &inst.op {
+                Op::Mov { src } => {
+                    let Some(r) = inst.result else {
+                        continue;
+                    };
+                    let copied = match val_handles
+                        .get(src)
+                        .or_else(|| val_handles.get(&peel_fast(*src)))
+                    {
+                        Some(hs) => copy_slice_handles(hs),
+                        None => continue,
+                    };
+                    let dst = val_handles.entry(r).or_default();
+                    if apply_copied_handles(dst, &copied) {
+                        enqueue_val_users(r, &val_head, &val_nodes, &mut worklist);
+                    }
+                }
+                Op::Phi { entries } => {
+                    let Some(r) = inst.result else {
+                        continue;
+                    };
+                    let mut acc = [InstId::new(0); MAX_HANDLES_PER_CARRIER];
+                    let mut acc_len = 0usize;
+                    let mut acc_sat = false;
+                    for entry in entries {
+                        if let Some(hs) = val_handles.get(&entry.value) {
+                            accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, hs);
+                        }
+                    }
+                    if acc_sat || acc_len > 0 {
+                        let copied = if acc_sat {
+                            CopiedHandles::Saturated
+                        } else {
+                            CopiedHandles::Exact(acc, acc_len)
+                        };
+                        let dst = val_handles.entry(r).or_default();
+                        if apply_copied_handles(dst, &copied) {
+                            enqueue_val_users(r, &val_head, &val_nodes, &mut worklist);
+                        }
+                    }
+                }
+                Op::PutLexVar {
+                    slot, value, kind, ..
+                } if *kind != LexEnvKind::Patch => {
+                    let Some(&f_cid) = func_cids.get(fi) else {
+                        continue;
+                    };
+                    let pv = peel_fast(*value);
+                    let copied = match (val_handles.get(value), val_handles.get(&pv)) {
+                        (Some(hs), _) if is_saturated_handles(hs) => CopiedHandles::Saturated,
+                        (_, Some(phs)) if is_saturated_handles(phs) => CopiedHandles::Saturated,
+                        (Some(hs), Some(phs)) if *value != pv => {
+                            let mut acc = [InstId::new(0); MAX_HANDLES_PER_CARRIER];
+                            let mut acc_len = 0usize;
+                            let mut acc_sat = false;
+                            accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, hs);
+                            accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, phs);
+                            if acc_sat {
+                                CopiedHandles::Saturated
+                            } else {
+                                CopiedHandles::Exact(acc, acc_len)
+                            }
+                        }
+                        (Some(hs), _) => copy_slice_handles(hs),
+                        (None, Some(phs)) => copy_slice_handles(phs),
+                        (None, None) => continue,
+                    };
+                    let rkey = (f_cid, lex_kind_tag(*kind), *slot);
+                    let allow_fallback = has_empty_eid_record_slots.contains(&rkey);
+                    if allow_fallback {
+                        let all_dst = all_handles_by_record_slot.entry(rkey).or_default();
+                        if apply_copied_handles(all_dst, &copied)
+                            && let Some(unk_readers) = lex_unknown_readers_by_record_slot.get(&rkey)
+                        {
+                            worklist.extend(unk_readers.iter().copied());
+                        }
+                    }
+                    let eids = static_lex_env.env_ids_at(iid);
+                    if eids.is_empty() {
+                        if allow_fallback {
+                            let unk_dst =
+                                unknown_put_handles_by_record_slot.entry(rkey).or_default();
+                            if apply_copied_handles(unk_dst, &copied)
+                                && let Some(all_readers) = lex_all_readers_by_record_slot.get(&rkey)
+                            {
+                                worklist.extend(all_readers.iter().copied());
+                            }
+                        }
+                    } else {
+                        for &eid in eids {
+                            let dst = lex_handles.entry((eid, *slot)).or_default();
+                            if apply_copied_handles(dst, &copied)
+                                && let Some(readers) = lex_readers.get(&(eid, *slot))
+                            {
+                                worklist.extend(readers.iter().copied());
+                            }
+                        }
+                    }
+                }
+                Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
+                    let Some(r) = inst.result else {
+                        continue;
+                    };
+                    let Some(&f_cid) = func_cids.get(fi) else {
+                        continue;
+                    };
+                    let rkey = (f_cid, lex_kind_tag(*kind), *slot);
+                    let allow_fallback = has_empty_eid_record_slots.contains(&rkey);
+                    let mut acc = [InstId::new(0); MAX_HANDLES_PER_CARRIER];
+                    let mut acc_len = 0usize;
+                    let mut acc_sat = false;
+                    let eids = static_lex_env.env_ids_at(iid);
+                    if eids.is_empty() {
+                        if allow_fallback && let Some(hs) = all_handles_by_record_slot.get(&rkey) {
+                            accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, hs);
+                        }
+                    } else {
+                        for &eid in eids {
+                            if let Some(hs) = lex_handles.get(&(eid, *slot)) {
+                                accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, hs);
+                            }
+                        }
+                        if allow_fallback
+                            && let Some(unk_hs) = unknown_put_handles_by_record_slot.get(&rkey)
+                        {
+                            accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, unk_hs);
+                        }
+                    }
+                    if acc_sat || acc_len > 0 {
+                        let copied = if acc_sat {
+                            CopiedHandles::Saturated
+                        } else {
+                            CopiedHandles::Exact(acc, acc_len)
+                        };
+                        let dst = val_handles.entry(r).or_default();
+                        if apply_copied_handles(dst, &copied) {
+                            enqueue_val_users(r, &val_head, &val_nodes, &mut worklist);
+                        }
+                    }
+                }
+                Op::StoreModuleVar { index, value } => {
+                    let Some(&f_cid) = func_cids.get(fi) else {
+                        continue;
+                    };
+                    let pv = peel_fast(*value);
+                    let copied = match (val_handles.get(value), val_handles.get(&pv)) {
+                        (Some(hs), _) if is_saturated_handles(hs) => CopiedHandles::Saturated,
+                        (_, Some(phs)) if is_saturated_handles(phs) => CopiedHandles::Saturated,
+                        (Some(hs), Some(phs)) if *value != pv => {
+                            let mut acc = [InstId::new(0); MAX_HANDLES_PER_CARRIER];
+                            let mut acc_len = 0usize;
+                            let mut acc_sat = false;
+                            accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, hs);
+                            accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, phs);
+                            if acc_sat {
+                                CopiedHandles::Saturated
+                            } else {
+                                CopiedHandles::Exact(acc, acc_len)
+                            }
+                        }
+                        (Some(hs), _) => copy_slice_handles(hs),
+                        (None, Some(phs)) => copy_slice_handles(phs),
+                        (None, None) => continue,
+                    };
+                    let dst = mod_handles.entry((f_cid, *index)).or_default();
+                    if apply_copied_handles(dst, &copied)
+                        && let Some(readers) = mod_readers.get(&(f_cid, *index))
+                    {
+                        worklist.extend(readers.iter().copied());
+                    }
+                }
+                Op::LoadModuleVar { index, kind } => {
+                    let Some(r) = inst.result else {
+                        continue;
+                    };
+                    let Some(&f_cid) = func_cids.get(fi) else {
+                        continue;
+                    };
+                    let mut acc = [InstId::new(0); MAX_HANDLES_PER_CARRIER];
+                    let mut acc_len = 0usize;
+                    let mut acc_sat = false;
+                    if kind.is_local() {
+                        if let Some(hs) = mod_handles.get(&(f_cid, *index)) {
+                            accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, hs);
+                        }
+                    } else if let Some(ext) = links.external_load(f_cid, *index) {
+                        for sr in &ext.slots {
+                            if let Some(hs) = mod_handles.get(&(sr.class_id, sr.slot)) {
+                                accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, hs);
+                            }
+                        }
+                    }
+                    if acc_sat || acc_len > 0 {
+                        let copied = if acc_sat {
+                            CopiedHandles::Saturated
+                        } else {
+                            CopiedHandles::Exact(acc, acc_len)
+                        };
+                        let dst = val_handles.entry(r).or_default();
+                        if apply_copied_handles(dst, &copied) {
+                            enqueue_val_users(r, &val_head, &val_nodes, &mut worklist);
+                        }
+                    }
+                }
+                Op::StoreProp { name, value, .. } | Op::StoreOwnPropName { name, value, .. } => {
+                    let Some(&f_cid) = func_cids.get(fi) else {
+                        continue;
+                    };
+                    let cls_site = self.func_class_sites.get(fi).copied().flatten();
+                    let pv = peel_fast(*value);
+                    let copied = match (val_handles.get(value), val_handles.get(&pv)) {
+                        (Some(hs), _) if is_saturated_handles(hs) => CopiedHandles::Saturated,
+                        (_, Some(phs)) if is_saturated_handles(phs) => CopiedHandles::Saturated,
+                        (Some(hs), Some(phs)) if *value != pv => {
+                            let mut acc = [InstId::new(0); MAX_HANDLES_PER_CARRIER];
+                            let mut acc_len = 0usize;
+                            let mut acc_sat = false;
+                            accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, hs);
+                            accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, phs);
+                            if acc_sat {
+                                CopiedHandles::Saturated
+                            } else {
+                                CopiedHandles::Exact(acc, acc_len)
+                            }
+                        }
+                        (Some(hs), _) => copy_slice_handles(hs),
+                        (None, Some(phs)) => copy_slice_handles(phs),
+                        (None, None) => continue,
+                    };
+                    matched_store_bits.set(iid.index());
+                    touched_store_funcs.set(fi);
+                    any_prop_store_matched = true;
+
+                    let key = ScopedPropKey::new(f_cid, cls_site, *name);
+                    let dst = prop_handles.entry(key).or_default();
+                    if apply_copied_handles(dst, &copied)
+                        && let Some(readers) = prop_readers.get(&key)
+                    {
+                        worklist.extend(readers.iter().copied());
+                    }
+                    if let Some(peers) = self.bridged_peers.get(name) {
+                        for &peer in peers {
+                            let pkey = ScopedPropKey::new(f_cid, cls_site, peer);
+                            let pdst = prop_handles.entry(pkey).or_default();
+                            if apply_copied_handles(pdst, &copied)
+                                && let Some(readers) = prop_readers.get(&pkey)
+                            {
+                                worklist.extend(readers.iter().copied());
+                            }
+                        }
+                    }
+                }
+                Op::LoadProp { name, .. } => {
+                    let Some(r) = inst.result else {
+                        continue;
+                    };
+                    let Some(&f_cid) = func_cids.get(fi) else {
+                        continue;
+                    };
+                    let cls_site = self.func_class_sites.get(fi).copied().flatten();
+                    let copied = match prop_handles.get(&ScopedPropKey::new(f_cid, cls_site, *name))
+                    {
+                        Some(hs) => copy_slice_handles(hs),
+                        None => continue,
+                    };
+                    let dst = val_handles.entry(r).or_default();
+                    if apply_copied_handles(dst, &copied) {
+                        enqueue_val_users(r, &val_head, &val_nodes, &mut worklist);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Single module-wide linear forward pass computing `val_may_non_handle` across
+        // all carrier edges (`O(V + I + E)`), separating positive handle reachability
+        // (`val_handles`) from non-handle alias uncertainty (`uncertain_handle_carriers`).
+        let mut val_may_non_handle = erek_ir::collections::BitSet::new(n_vals);
+        let mut may_worklist = erek_ir::collections::Worklist::<InstId>::with_domain(n_insts);
+        for (vi, val) in module.values.iter().enumerate() {
+            let v = ValueId::new(vi as u32);
+            let preseeded_uncertain = self.uncertain_handle_carriers.contains(&v)
+                || self.uncertain_handle_carriers.contains(&peel_fast(v));
+            if !preseeded_uncertain && is_nullish_val(v) {
+                continue;
+            }
+            let starts_clean = if preseeded_uncertain {
+                false
+            } else {
+                match val.def {
+                    erek_ir::ValueDef::Param(_)
+                    | erek_ir::ValueDef::ExceptionParam(_)
+                    | erek_ir::ValueDef::Const(_) => false,
+                    erek_ir::ValueDef::Inst(diid) => {
+                        if self.channel_handles.contains_key(&diid) {
+                            !self.uncertain_handle_carriers.contains(&v)
+                                && !self.uncertain_reactive_calls.contains(&diid)
+                        } else {
+                            let dfi =
+                                inst_func.get(diid.index()).copied().unwrap_or(u32::MAX) as usize;
+                            match (module.inst(diid).map(|i| &i.op), func_cids.get(dfi)) {
+                                (Some(Op::Mov { .. }), _) => true,
+                                (Some(Op::Phi { entries }), Some(_)) => !entries.is_empty(),
+                                (Some(Op::GetLexVar { slot, kind, .. }), Some(&dcid))
+                                    if *kind != LexEnvKind::Patch =>
+                                {
+                                    let rkey = (dcid, lex_kind_tag(*kind), *slot);
+                                    let eids = static_lex_env.env_ids_at(diid);
+                                    if eids.is_empty() {
+                                        false
+                                    } else {
+                                        eids.iter()
+                                            .any(|&eid| lex_handles.contains_key(&(eid, *slot)))
+                                            || (has_empty_eid_record_slots.contains(&rkey)
+                                                && unknown_put_handles_by_record_slot
+                                                    .contains_key(&rkey))
+                                    }
+                                }
+                                (Some(Op::LoadModuleVar { index, kind }), Some(&dcid)) => {
+                                    if kind.is_local() {
+                                        mod_handles.contains_key(&(dcid, *index))
+                                    } else {
+                                        links.external_load(dcid, *index).is_some_and(|ext| {
+                                            !ext.unresolved_external
+                                                && ext.external_imports.is_empty()
+                                                && ext.namespace_classes.is_empty()
+                                                && ext.json_consts.is_empty()
+                                                && ext.slots.iter().any(|sr| {
+                                                    mod_handles
+                                                        .contains_key(&(sr.class_id, sr.slot))
+                                                })
+                                        })
+                                    }
+                                }
+                                // `Op::LoadProp` reads a mutable heap object property whose
+                                // receiver may be an external argument, unsealed instance, or
+                                // dynamically mutated object, so property-loaded handle carriers
+                                // are always marked uncertain (`starts_clean = false`).
+                                (Some(Op::LoadProp { .. }), _) => false,
+                                _ => false,
+                            }
+                        }
+                    }
+                }
+            };
+            if !starts_clean {
+                val_may_non_handle.set(vi);
+                enqueue_val_users(v, &val_head, &val_nodes, &mut may_worklist);
+            }
+        }
+
+        let is_val_non_handle = |ov: ValueId, bits: &erek_ir::collections::BitSet| -> bool {
+            if is_nullish_val(ov) {
+                return false;
+            }
+            let pov = peel_fast(ov);
+            bits.contains(ov.index()) || bits.contains(pov.index())
+        };
+        let mut lex_may_non_handle: HashSet<(u32, u16)> = HashSet::new();
+        let mut unk_put_may_non_handle: HashSet<RecordLexSlotKey> = HashSet::new();
+        let mut mod_may_non_handle: HashSet<(ClassId, u32)> = HashSet::new();
+
+        while let Some(iid) = may_worklist.pop() {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            let fi = inst_func.get(iid.index()).copied().unwrap_or(u32::MAX) as usize;
+            match &inst.op {
+                Op::Mov { src } => {
+                    let Some(r) = inst.result else { continue };
+                    if !val_may_non_handle.contains(r.index())
+                        && is_val_non_handle(*src, &val_may_non_handle)
+                    {
+                        val_may_non_handle.set(r.index());
+                        enqueue_val_users(r, &val_head, &val_nodes, &mut may_worklist);
+                    }
+                }
+                Op::Phi { entries } => {
+                    let Some(r) = inst.result else { continue };
+                    if !val_may_non_handle.contains(r.index())
+                        && entries
+                            .iter()
+                            .any(|entry| is_val_non_handle(entry.value, &val_may_non_handle))
+                    {
+                        val_may_non_handle.set(r.index());
+                        enqueue_val_users(r, &val_head, &val_nodes, &mut may_worklist);
+                    }
+                }
+                Op::PutLexVar {
+                    slot, value, kind, ..
+                } if *kind != LexEnvKind::Patch => {
+                    let Some(&f_cid) = func_cids.get(fi) else {
+                        continue;
+                    };
+                    if !is_val_non_handle(*value, &val_may_non_handle) {
+                        continue;
+                    }
+                    let rkey = (f_cid, lex_kind_tag(*kind), *slot);
+                    let eids = static_lex_env.env_ids_at(iid);
+                    if eids.is_empty() {
+                        if unk_put_may_non_handle.insert(rkey)
+                            && let Some(all_readers) = lex_all_readers_by_record_slot.get(&rkey)
+                        {
+                            may_worklist.extend(all_readers.iter().copied());
+                        }
+                    } else {
+                        for &eid in eids {
+                            if lex_may_non_handle.insert((eid, *slot))
+                                && let Some(readers) = lex_readers.get(&(eid, *slot))
+                            {
+                                may_worklist.extend(readers.iter().copied());
+                            }
+                        }
+                    }
+                }
+                Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
+                    let Some(r) = inst.result else { continue };
+                    if val_may_non_handle.contains(r.index()) {
+                        continue;
+                    }
+                    let Some(&f_cid) = func_cids.get(fi) else {
+                        continue;
+                    };
+                    let rkey = (f_cid, lex_kind_tag(*kind), *slot);
+                    let eids = static_lex_env.env_ids_at(iid);
+                    let is_non_h = eids.is_empty()
+                        || unk_put_may_non_handle.contains(&rkey)
+                        || eids
+                            .iter()
+                            .any(|&eid| lex_may_non_handle.contains(&(eid, *slot)));
+                    if is_non_h {
+                        val_may_non_handle.set(r.index());
+                        enqueue_val_users(r, &val_head, &val_nodes, &mut may_worklist);
+                    }
+                }
+                Op::StoreModuleVar { index, value } => {
+                    let Some(&f_cid) = func_cids.get(fi) else {
+                        continue;
+                    };
+                    if is_val_non_handle(*value, &val_may_non_handle)
+                        && mod_may_non_handle.insert((f_cid, *index))
+                        && let Some(readers) = mod_readers.get(&(f_cid, *index))
+                    {
+                        may_worklist.extend(readers.iter().copied());
+                    }
+                }
+                Op::LoadModuleVar { index, kind } => {
+                    let Some(r) = inst.result else { continue };
+                    if val_may_non_handle.contains(r.index()) {
+                        continue;
+                    }
+                    let Some(&f_cid) = func_cids.get(fi) else {
+                        continue;
+                    };
+                    let is_non_h = if kind.is_local() {
+                        mod_may_non_handle.contains(&(f_cid, *index))
+                    } else {
+                        links.external_load(f_cid, *index).is_none_or(|ext| {
+                            ext.slots
+                                .iter()
+                                .any(|sr| mod_may_non_handle.contains(&(sr.class_id, sr.slot)))
+                        })
+                    };
+                    if is_non_h {
+                        val_may_non_handle.set(r.index());
+                        enqueue_val_users(r, &val_head, &val_nodes, &mut may_worklist);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for &v in val_handles.keys() {
+            if is_val_non_handle(v, &val_may_non_handle) {
+                self.uncertain_handle_carriers.insert(v);
+                let pv = peel_fast(v);
+                if val_handles.contains_key(&pv) {
+                    self.uncertain_handle_carriers.insert(pv);
+                }
             }
         }
 
         let mut handle_prop_stores: Vec<HandlePropStore> = Vec::new();
-        for fd in &module.functions {
-            for &b in &fd.blocks {
-                let Some(bb) = module.block(b) else { continue };
-                for &iid in &bb.insts {
-                    if let Some(
-                        Op::StoreProp { object, value, .. }
-                        | Op::StoreOwnPropName { object, value, .. },
-                    ) = module.inst(iid).map(|i| &i.op)
-                    {
-                        let pv = peel_movs(module, *value);
-                        if let Some(hs) = val_handles.get(value).or_else(|| val_handles.get(&pv)) {
-                            handle_prop_stores.push(HandlePropStore::new(iid, *object, hs.clone()));
+        if any_prop_store_matched {
+            for fi in touched_store_funcs.iter_ones() {
+                let Some(fd) = module.functions.get(fi) else {
+                    continue;
+                };
+                for &b in &fd.blocks {
+                    let Some(bb) = module.block(b) else { continue };
+                    for &iid in &bb.insts {
+                        if !matched_store_bits.contains(iid.index()) {
+                            continue;
+                        }
+                        if let Some(
+                            Op::StoreProp { object, value, .. }
+                            | Op::StoreOwnPropName { object, value, .. },
+                        ) = module.inst(iid).map(|i| &i.op)
+                        {
+                            let pv = peel_fast(*value);
+                            let store_hs = match (val_handles.get(value), val_handles.get(&pv)) {
+                                (Some(hs), _) if is_saturated_handles(hs) => {
+                                    Some(vec![SATURATED_CHANNEL_HANDLE])
+                                }
+                                (_, Some(phs)) if is_saturated_handles(phs) => {
+                                    Some(vec![SATURATED_CHANNEL_HANDLE])
+                                }
+                                (Some(hs), Some(phs)) if *value != pv => {
+                                    let mut merged =
+                                        Vec::with_capacity(hs.len().min(MAX_HANDLES_PER_CARRIER));
+                                    for &s in hs.iter().chain(phs.iter()) {
+                                        let _ = merge_handle_site(&mut merged, s);
+                                    }
+                                    Some(merged)
+                                }
+                                (Some(hs), _) => Some(hs.clone()),
+                                (None, Some(phs)) => Some(phs.clone()),
+                                (None, None) => None,
+                            };
+                            if let Some(hs) = store_hs {
+                                handle_prop_stores.push(HandlePropStore::new(iid, *object, hs));
+                            }
                         }
                     }
                 }
@@ -1181,10 +2020,128 @@ impl ReactiveTaintIndex {
         (val_handles, handle_prop_stores)
     }
 
+    #[inline]
+    pub(crate) fn handle_sites_overflow_heap_cap(h_sites: &[InstId]) -> bool {
+        h_sites.contains(&SATURATED_CHANNEL_HANDLE) || h_sites.len() > 32
+    }
+
+    #[inline]
+    pub(crate) const fn has_any_saturated_handle_write(&self) -> bool {
+        self.has_saturated_handle_write
+    }
+
+    #[inline]
+    pub(crate) const fn has_any_saturated_handle_read(&self) -> bool {
+        self.has_saturated_handle_read
+    }
+
+    pub(crate) fn rebuild_saturated_handle_caches(&mut self) {
+        const SATURATED_FOLD_THRESHOLD: usize = 32;
+
+        let sat_read = self
+            .handle_get_calls
+            .values()
+            .any(|hs| Self::handle_sites_overflow_heap_cap(hs));
+        let sat_write = sat_read
+            || self
+                .handle_set_calls
+                .values()
+                .any(|hset| Self::handle_sites_overflow_heap_cap(&hset.handle_sites));
+        self.has_saturated_handle_read = sat_read;
+        self.has_saturated_handle_write = sat_write;
+
+        if self.channel_handles.is_empty() {
+            self.sorted_channel_handles = Box::new([]);
+            self.saturated_two_way_channel_syms = Box::new([]);
+            self.saturated_all_channel_syms = Box::new([]);
+            self.precomputed_saturated_set_sites = AllocSiteSet::new();
+            return;
+        }
+
+        let mut sorted: Vec<(InstId, ChannelHandleInfo)> = self
+            .channel_handles
+            .iter()
+            .filter(|&(&hs, _)| hs != SATURATED_CHANNEL_HANDLE)
+            .map(|(&hs, &info)| (hs, info))
+            .collect();
+        sorted.sort_unstable_by_key(|&(hs, _)| hs);
+
+        let mut sat_sites = AllocSiteSet::new();
+        for &(hs, info) in &sorted {
+            if !info.is_two_way && sat_sites.len() < SATURATED_FOLD_THRESHOLD {
+                sat_sites.insert(hs);
+            }
+        }
+        for &(hs, info) in &sorted {
+            if info.is_two_way && sat_sites.len() < SATURATED_FOLD_THRESHOLD {
+                sat_sites.insert(hs);
+            }
+        }
+        self.precomputed_saturated_set_sites = sat_sites;
+
+        let fold = sorted.len() > SATURATED_FOLD_THRESHOLD;
+        let map_sym = |csym: Sym| -> Sym {
+            if !fold {
+                csym
+            } else if let Some(dom) = channel_domain_of_sym(csym) {
+                channel_any_sym(dom)
+            } else if is_context_sym(csym) {
+                CONTEXT_ANY_SYM
+            } else {
+                csym
+            }
+        };
+
+        let mut two_way_syms: Vec<Sym> = Vec::new();
+        let mut all_syms: Vec<Sym> = Vec::new();
+        for &(_, info) in &sorted {
+            let mapped = map_sym(info.channel_sym);
+            all_syms.push(mapped);
+            if info.is_two_way {
+                two_way_syms.push(mapped);
+            }
+        }
+        two_way_syms.sort_unstable();
+        two_way_syms.dedup();
+        all_syms.sort_unstable();
+        all_syms.dedup();
+
+        self.sorted_channel_handles = sorted.into_boxed_slice();
+        self.saturated_two_way_channel_syms = two_way_syms.into_boxed_slice();
+        self.saturated_all_channel_syms = all_syms.into_boxed_slice();
+    }
+
     /// Recompute derived lookup maps (`channel_writes_by_sym`, `dynamic_*_reader_funcs`,
     /// `has_dynamic_*_writer`, and `synched_two_way_by_site`) from primary channel tables
     /// in canonical `N20` order.
     pub fn rebuild_derived_channel_tables(&mut self) {
+        self.rebuild_saturated_handle_caches();
+        if !self.saturated_two_way_channel_syms.is_empty()
+            || self.has_saturated_handle_write
+            || self.has_saturated_handle_read
+        {
+            for (&set_iid, hset) in &self.handle_set_calls {
+                if hset.handle_sites.contains(&SATURATED_CHANNEL_HANDLE) {
+                    for &csym in &self.saturated_two_way_channel_syms {
+                        self.channel_value_operands
+                            .push(ChannelValueWrite::new(csym, set_iid, hset.value));
+                    }
+                }
+                if Self::handle_sites_overflow_heap_cap(&hset.handle_sites) {
+                    self.channel_value_operands.push(ChannelValueWrite::new(
+                        SATURATED_HANDLE_HEAP_SYM,
+                        set_iid,
+                        hset.value,
+                    ));
+                } else if self.has_saturated_handle_read {
+                    self.channel_value_operands.push(ChannelValueWrite::new(
+                        SATURATED_HANDLE_READ_SYM,
+                        set_iid,
+                        hset.value,
+                    ));
+                }
+            }
+        }
         self.post_read_dyn_loads.sort_unstable();
         self.post_read_dyn_loads.dedup();
         self.channel_value_operands.sort_unstable();
@@ -1218,6 +2175,7 @@ impl ReactiveTaintIndex {
                 .filter_map(|&(sym, fid)| (sym == any).then_some(fid))
                 .collect();
         }
+        self.rebuild_channel_reader_caches();
 
         let mut dyn_ctx = self.has_dynamic_context_writer;
         let mut dyn_dom = [false; ChannelDomain::MAX_DOMAINS];
@@ -1323,6 +2281,17 @@ impl ReactiveTaintIndex {
             ctr_call_bits,
             scoped_handle_new_call_bits,
             call_bits_finalized,
+            sorted_channel_handles: _,
+            saturated_two_way_channel_syms: _,
+            saturated_all_channel_syms: _,
+            uncertain_handle_carriers,
+            uncertain_reactive_calls,
+            has_saturated_handle_write: _,
+            has_saturated_handle_read: _,
+            precomputed_saturated_set_sites: _,
+            readers_by_sym: _,
+            domain_all_readers: _,
+            context_all_readers: _,
         } = other;
 
         for (k, vs) in bridged_peers {
@@ -1483,18 +2452,38 @@ impl ReactiveTaintIndex {
         for (k, v) in channel_handles {
             self.channel_handles.entry(k).or_insert(v);
         }
+        let merge_handle_sites = |dst: &mut Vec<InstId>, src: Vec<InstId>| {
+            if dst.first().copied() == Some(SATURATED_CHANNEL_HANDLE) {
+                return;
+            }
+            if src.contains(&SATURATED_CHANNEL_HANDLE) {
+                *dst = vec![SATURATED_CHANNEL_HANDLE];
+                return;
+            }
+            for s in src {
+                if dst.contains(&s) {
+                    continue;
+                }
+                if dst.len() >= 16 {
+                    *dst = vec![SATURATED_CHANNEL_HANDLE];
+                    return;
+                }
+                dst.push(s);
+            }
+        };
         for (k, vs) in handle_get_calls {
-            extend_unique_vec(self.handle_get_calls.entry(k).or_default(), vs);
+            merge_handle_sites(self.handle_get_calls.entry(k).or_default(), vs);
         }
         for (k, hset) in handle_set_calls {
             match self.handle_set_calls.get_mut(&k) {
-                Some(existing) => extend_unique_vec(&mut existing.handle_sites, hset.handle_sites),
+                Some(existing) => merge_handle_sites(&mut existing.handle_sites, hset.handle_sites),
                 None => {
                     self.handle_set_calls.insert(k, hset);
                 }
             }
         }
         extend_unique_vec(&mut self.handle_prop_stores, handle_prop_stores);
+        self.rebuild_saturated_handle_caches();
         for (dst, src) in self
             .domain_handle_new_calls
             .iter_mut()
@@ -1518,6 +2507,11 @@ impl ReactiveTaintIndex {
             }
         }
         self.bookkeeping_noop_calls.extend(bookkeeping_noop_calls);
+        self.uncertain_handle_carriers
+            .extend(uncertain_handle_carriers);
+        self.uncertain_reactive_calls
+            .extend(uncertain_reactive_calls);
+        self.rebuild_channel_reader_caches();
         if self.modeled_call_bits.is_empty() {
             self.modeled_call_bits = modeled_call_bits;
         } else if !modeled_call_bits.is_empty() {
@@ -1595,11 +2589,13 @@ impl ReactiveTaintIndex {
                 self.confirmed_channel_writes.remove(&iid);
                 self.confirmed_channel_reads.remove(&iid);
                 self.wrapper_init_args.remove(&iid);
+                self.uncertain_reactive_calls.remove(&iid);
             }
             self.channel_value_operands
                 .retain(|w| !drop_set.contains(&w.inst));
             self.post_read_dyn_loads
                 .retain(|&(iid, _)| !drop_set.contains(&iid));
+            self.rebuild_saturated_handle_caches();
         }
         self.bookkeeping_noop_calls
             .retain(|&iid| !has_body_callee(iid));
@@ -1618,6 +2614,9 @@ impl ReactiveTaintIndex {
         self.context_provider_links = Vec::new();
         self.channel_value_operands = Vec::new();
         self.channel_global_readers = Vec::new();
+        self.readers_by_sym = erek_ir::collections::DetHashMap::default();
+        self.domain_all_readers = std::array::from_fn(|_| Box::default());
+        self.context_all_readers = Box::default();
         self.synched_two_way_inits = Vec::new();
         self.handle_prop_stores = Vec::new();
         self.domain_handle_new_calls = std::array::from_fn(|_| HashSet::new());
@@ -1829,6 +2828,150 @@ impl ReactiveTaintIndex {
     }
 
     #[inline]
+    pub(crate) fn saturated_two_way_channel_syms(&self) -> &[Sym] {
+        &self.saturated_two_way_channel_syms
+    }
+
+    #[inline]
+    pub(crate) fn saturated_all_channel_syms(&self) -> &[Sym] {
+        &self.saturated_all_channel_syms
+    }
+
+    /// Iterate synthetic channel symbols read by `h_sites` (folding above `32` handles
+    /// when `h_sites` contains [`SATURATED_CHANNEL_HANDLE`]).
+    pub(crate) fn for_each_expanded_handle_channel_sym(
+        &self,
+        h_sites: &[InstId],
+        mut f: impl FnMut(Sym),
+    ) {
+        if h_sites.contains(&SATURATED_CHANNEL_HANDLE) {
+            for &csym in &self.saturated_all_channel_syms {
+                f(csym);
+            }
+        } else {
+            for &hs in h_sites {
+                if let Some(info) = self.channel_handle_info(hs) {
+                    f(info.channel_sym);
+                }
+            }
+        }
+    }
+
+    /// Whether a `h.get()` site with `h_sites` matches a heap predicate (`match_heap`)
+    /// or channel predicate (`match_chan`), handling [`SATURATED_CHANNEL_HANDLE`] in
+    /// `O(1)` (`<= 32` bounded steps) alongside [`SATURATED_HANDLE_HEAP_SYM`] and
+    /// [`SATURATED_HANDLE_READ_SYM`].
+    pub(crate) fn handle_get_matches(
+        &self,
+        h_sites: &[InstId],
+        mut match_heap: impl FnMut(InstId) -> bool,
+        mut match_chan: impl FnMut(Sym) -> bool,
+    ) -> bool {
+        if self.has_saturated_handle_write && match_chan(SATURATED_HANDLE_HEAP_SYM) {
+            return true;
+        }
+        if Self::handle_sites_overflow_heap_cap(h_sites) {
+            if match_chan(SATURATED_HANDLE_READ_SYM) {
+                return true;
+            }
+            if h_sites.contains(&SATURATED_CHANNEL_HANDLE) {
+                if self
+                    .saturated_all_channel_syms
+                    .iter()
+                    .any(|&csym| match_chan(csym))
+                {
+                    return true;
+                }
+            } else if h_sites.iter().any(|&hs| {
+                self.channel_handle_info(hs)
+                    .is_some_and(|info| match_chan(info.channel_sym))
+            }) {
+                return true;
+            }
+            let (bounded_hs, _) = self.collect_bounded_handle_set_sites(h_sites);
+            bounded_hs.iter().any(&mut match_heap)
+        } else {
+            h_sites.iter().any(|&hs| {
+                match_heap(hs)
+                    || self
+                        .channel_handle_info(hs)
+                        .is_some_and(|info| match_chan(info.channel_sym))
+            })
+        }
+    }
+
+    /// Collect up to `32` real non-sentinel handle sites (`AllocSiteSet`) plus whether
+    /// `h_sites` overflowed or contained [`SATURATED_CHANNEL_HANDLE`] (requiring
+    /// [`SATURATED_HANDLE_HEAP_SYM`] emission so one-way handles beyond site `32` stay sound).
+    #[must_use]
+    pub(crate) fn collect_bounded_handle_set_sites(
+        &self,
+        h_sites: &[InstId],
+    ) -> (AllocSiteSet, bool) {
+        const MAX_SATURATED_HEAP_HANDLE_SITES: usize = 32;
+        if h_sites == [SATURATED_CHANNEL_HANDLE] {
+            return (self.precomputed_saturated_set_sites.clone(), true);
+        }
+        let mut hs_set = AllocSiteSet::new();
+        if h_sites.contains(&SATURATED_CHANNEL_HANDLE) {
+            for &hs in h_sites {
+                if hs != SATURATED_CHANNEL_HANDLE && hs_set.len() < MAX_SATURATED_HEAP_HANDLE_SITES
+                {
+                    hs_set.insert(hs);
+                }
+            }
+            for hs in self.precomputed_saturated_set_sites.iter() {
+                if hs_set.len() >= MAX_SATURATED_HEAP_HANDLE_SITES {
+                    break;
+                }
+                hs_set.insert(hs);
+            }
+            (hs_set, true)
+        } else {
+            let mut overflowed = false;
+            for &hs in h_sites {
+                if hs_set.len() < MAX_SATURATED_HEAP_HANDLE_SITES || hs_set.contains(hs) {
+                    hs_set.insert(hs);
+                } else {
+                    overflowed = true;
+                }
+            }
+            (hs_set, overflowed)
+        }
+    }
+
+    /// Mark `call` as a modeled reactive call whose receiver is not definitely
+    /// confirmed, preserving positive reactive/channel transfers while keeping
+    /// native call-argument-to-return fallback active.
+    #[inline]
+    pub fn mark_uncertain_reactive_call(&mut self, call: InstId) {
+        self.uncertain_reactive_calls.insert(call);
+    }
+
+    /// Mark `val` as a reactive channel-handle carrier that may also hold a
+    /// non-handle runtime value, preventing handle methods on `val` (or values
+    /// derived from `val`) from suppressing native call fallback.
+    #[inline]
+    pub fn mark_uncertain_handle_carrier(&mut self, val: ValueId) {
+        self.uncertain_handle_carriers.insert(val);
+    }
+
+    /// Returns `true` when `val` may reach a reactive channel handle *and* may also
+    /// alias a non-handle runtime value (so handle-only bookkeeping methods such as
+    /// `.info(...)` must not suppress conservative call fallback).
+    #[must_use]
+    #[inline]
+    pub fn is_uncertain_handle_carrier(&self, val: ValueId) -> bool {
+        self.uncertain_handle_carriers.contains(&val)
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn is_uncertain_reactive_call(&self, call: InstId) -> bool {
+        self.uncertain_reactive_calls.contains(&call)
+    }
+
+    #[inline]
     pub(crate) fn is_channel_handle_site(&self, iid: InstId) -> bool {
         self.channel_handles.contains_key(&iid)
     }
@@ -1867,7 +3010,24 @@ impl ReactiveTaintIndex {
     }
 
     #[inline]
+    pub(crate) fn is_uncertain_handle_call(&self, call: InstId) -> bool {
+        (self.handle_set_calls.contains_key(&call)
+            && self
+                .wrapper_set_calls
+                .get(&call)
+                .is_some_and(|w| self.is_uncertain_handle_carrier(w.receiver)))
+            || (self.handle_get_calls.contains_key(&call)
+                && self
+                    .wrapper_get_calls
+                    .get(&call)
+                    .is_some_and(|&r| self.is_uncertain_handle_carrier(r)))
+    }
+
+    #[inline]
     pub(crate) fn suppresses_native_identity(&self, call: InstId) -> bool {
+        if self.uncertain_reactive_calls.contains(&call) || self.is_uncertain_handle_call(call) {
+            return false;
+        }
         self.is_modeled_reactive_call(call)
             || self.bookkeeping_noop_calls.contains(&call)
             || self.pruned_thin_channel_inner_calls.contains(&call)
@@ -1875,6 +3035,9 @@ impl ReactiveTaintIndex {
 
     #[inline]
     pub(crate) fn is_non_storing_view_call(&self, call: InstId) -> bool {
+        if self.uncertain_reactive_calls.contains(&call) || self.is_uncertain_handle_call(call) {
+            return false;
+        }
         self.has_custom_call_flow(call)
             || self.view_create_calls.contains(&call)
             || self.bookkeeping_noop_calls.contains(&call)
@@ -1882,11 +3045,17 @@ impl ReactiveTaintIndex {
 
     #[inline]
     pub(crate) fn is_non_escaping_view_call(&self, call: InstId) -> bool {
+        if self.uncertain_reactive_calls.contains(&call) || self.is_uncertain_handle_call(call) {
+            return false;
+        }
         self.is_non_storing_view_call(call) || self.param_sync_calls.contains_key(&call)
     }
 
     #[inline]
     pub(crate) fn is_non_host_escaping_call(&self, call: InstId) -> bool {
+        if self.uncertain_reactive_calls.contains(&call) || self.is_uncertain_handle_call(call) {
+            return false;
+        }
         self.is_non_escaping_view_call(call)
             || self.is_modeled_reactive_call(call)
             || self.is_scoped_handle_new_call(call)
@@ -1945,52 +3114,123 @@ impl ReactiveTaintIndex {
         }
     }
 
-    pub(crate) fn readers_of_channel(&self, csym: Sym) -> Vec<FuncId> {
-        let mut out: BTreeSet<FuncId> = BTreeSet::new();
-        if let Some(dom) = channel_domain_of_sym(csym) {
-            let any = channel_any_sym(dom);
-            if csym == any {
-                for &(sym, fid) in &self.channel_global_readers {
-                    if is_domain_sym(dom, sym) {
-                        out.insert(fid);
+    fn rebuild_channel_reader_caches(&mut self) {
+        self.readers_by_sym.clear();
+        let mut raw_dom_all: [Vec<FuncId>; ChannelDomain::MAX_DOMAINS] =
+            self.dynamic_domain_reader_funcs.clone();
+        let mut raw_ctx_all: Vec<FuncId> = self.dynamic_context_reader_funcs.clone();
+
+        let entries = self.channel_global_readers.as_slice();
+        let mut start = 0usize;
+        while start < entries.len() {
+            let sym = entries[start].0;
+            let mut end = start + 1;
+            while end < entries.len() && entries[end].0 == sym {
+                end += 1;
+            }
+            let run = &entries[start..end];
+            if let Some(dom) = channel_domain_of_sym(sym) {
+                let di = dom.idx();
+                raw_dom_all[di].extend(run.iter().map(|&(_, fid)| fid));
+                if sym != channel_any_sym(dom) {
+                    let list: Vec<FuncId> = run.iter().map(|&(_, fid)| fid).collect();
+                    self.readers_by_sym.insert(sym, list.into_boxed_slice());
+                }
+            } else if is_context_sym(sym) {
+                raw_ctx_all.extend(run.iter().map(|&(_, fid)| fid));
+                if sym != CONTEXT_ANY_SYM {
+                    let list: Vec<FuncId> = run.iter().map(|&(_, fid)| fid).collect();
+                    self.readers_by_sym.insert(sym, list.into_boxed_slice());
+                }
+            } else if is_exact_channel_sym(sym) {
+                let list: Vec<FuncId> = run.iter().map(|&(_, fid)| fid).collect();
+                self.readers_by_sym.insert(sym, list.into_boxed_slice());
+            }
+            start = end;
+        }
+
+        for (di, mut list) in raw_dom_all.into_iter().enumerate() {
+            list.sort_unstable();
+            list.dedup();
+            self.domain_all_readers[di] = list.into_boxed_slice();
+        }
+        raw_ctx_all.sort_unstable();
+        raw_ctx_all.dedup();
+        self.context_all_readers = raw_ctx_all.into_boxed_slice();
+    }
+
+    #[inline]
+    pub(crate) fn exact_readers_of_channel(&self, csym: Sym) -> &[FuncId] {
+        self.readers_by_sym.get(&csym).map_or(&[], Box::as_ref)
+    }
+
+    #[inline]
+    pub(crate) fn domain_all_readers(&self, domain: ChannelDomain) -> &[FuncId] {
+        &self.domain_all_readers[domain.idx()]
+    }
+
+    #[inline]
+    pub(crate) fn context_all_readers(&self) -> &[FuncId] {
+        &self.context_all_readers
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn for_each_reader_of_channel(&self, csym: Sym, mut f: impl FnMut(FuncId)) {
+        fn merge_sorted_slices(a: &[FuncId], b: &[FuncId], f: &mut impl FnMut(FuncId)) {
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < a.len() && j < b.len() {
+                match a[i].cmp(&b[j]) {
+                    std::cmp::Ordering::Less => {
+                        f(a[i]);
+                        i += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        f(b[j]);
+                        j += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        f(a[i]);
+                        i += 1;
+                        j += 1;
                     }
                 }
-            } else {
-                for &(sym, fid) in &self.channel_global_readers {
-                    if sym == csym {
-                        out.insert(fid);
-                    }
-                }
             }
-            for &fid in self.dynamic_reader_funcs(dom) {
-                out.insert(fid);
+            for &fid in &a[i..] {
+                f(fid);
             }
-        } else if csym == CONTEXT_ANY_SYM {
-            for &(sym, fid) in &self.channel_global_readers {
-                if is_context_sym(sym) {
-                    out.insert(fid);
-                }
-            }
-            for &fid in &self.dynamic_context_reader_funcs {
-                out.insert(fid);
-            }
-        } else if is_context_sym(csym) {
-            for &(sym, fid) in &self.channel_global_readers {
-                if sym == csym {
-                    out.insert(fid);
-                }
-            }
-            for &fid in &self.dynamic_context_reader_funcs {
-                out.insert(fid);
-            }
-        } else if is_scoped_param_sym(csym) {
-            for &(sym, fid) in &self.channel_global_readers {
-                if sym == csym {
-                    out.insert(fid);
-                }
+            for &fid in &b[j..] {
+                f(fid);
             }
         }
-        out.into_iter().collect()
+
+        if let Some(dom) = channel_domain_of_sym(csym) {
+            if csym == channel_any_sym(dom) {
+                for &fid in &self.domain_all_readers[dom.idx()] {
+                    f(fid);
+                }
+            } else {
+                merge_sorted_slices(
+                    self.exact_readers_of_channel(csym),
+                    self.dynamic_reader_funcs(dom),
+                    &mut f,
+                );
+            }
+        } else if csym == CONTEXT_ANY_SYM {
+            for &fid in &self.context_all_readers {
+                f(fid);
+            }
+        } else if is_context_sym(csym) {
+            merge_sorted_slices(
+                self.exact_readers_of_channel(csym),
+                self.dynamic_context_reader_funcs(),
+                &mut f,
+            );
+        } else if is_exact_channel_sym(csym) {
+            for &fid in self.exact_readers_of_channel(csym) {
+                f(fid);
+            }
+        }
     }
 
     pub(crate) fn replay_operand_pairs(&self) -> Vec<(InstId, ValueId)> {
@@ -2392,10 +3632,19 @@ mod tests {
             ..ReactiveTaintIndex::default()
         };
         idx.rebuild_derived_channel_tables();
-        assert_eq!(idx.readers_of_channel(p0), vec![FuncId::new(10)]);
-        assert_eq!(idx.readers_of_channel(p1), vec![FuncId::new(11)]);
+        assert_eq!(idx.exact_readers_of_channel(p0), &[FuncId::new(10)]);
+        assert_eq!(idx.exact_readers_of_channel(p1), &[FuncId::new(11)]);
+        let collect_readers = |csym: Sym| -> Vec<FuncId> {
+            let mut out = Vec::new();
+            idx.for_each_reader_of_channel(csym, |fid| out.push(fid));
+            out
+        };
         assert_eq!(
-            idx.readers_of_channel(CONTEXT_ANY_SYM),
+            collect_readers(context_sym(Sym::new(2))),
+            vec![FuncId::new(12), FuncId::new(13)]
+        );
+        assert_eq!(
+            collect_readers(CONTEXT_ANY_SYM),
             vec![FuncId::new(12), FuncId::new(13)]
         );
     }
@@ -2494,5 +3743,1174 @@ mod tests {
         let fe4 = a.foreach_update_at(InstId::new(4)).expect("fe4");
         assert_eq!(fe4.gen_funcs, &[FuncId::new(8), FuncId::new(9)]);
         assert_eq!(fe4.wrap_field, None);
+    }
+
+    #[test]
+    fn empty_and_void_channel_handles_take_o1_fast_path() {
+        use erek_ir::ValueDef;
+        use erek_ir::function::{Block, FunctionData, Inst, Value};
+        use erek_ir::id::BlockId;
+        use erek_ir::module::{
+            ClassData, ClassRole, EsModule, FunctionKind, ModuleRecord, ModuleRecordKind,
+        };
+        use erek_ir::ty::Ty;
+
+        let mut m = Module::new();
+        let d_rec = m.sym.intern("Lpkg/FastPath;");
+        let cid = ClassId::new(0);
+        let mut cls = ClassData::new(d_rec, d_rec);
+        cls.role = ClassRole::ModuleRecord;
+        m.classes.push(cls);
+        m.add_module_record(ModuleRecord {
+            name: d_rec,
+            owner_class: Some(cid),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule::default()),
+        });
+
+        let fn_sym = m.sym.intern("worker");
+        let fid = FuncId::new(0);
+        let mut fd = FunctionData::new(cid, fn_sym, FunctionKind::Function);
+        let bid = BlockId::new(0);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        let p0 = ValueId::new(0);
+        m.values.push(Value {
+            def: ValueDef::Param(0),
+            ty: Ty::Any,
+        });
+        fd.params.push(p0);
+        m.functions.push(fd);
+        m.classes[0].methods.push(fid);
+
+        let prop_sym = m.sym.intern("handleSlot");
+        let store_iid = InstId::new(0);
+        m.insts.push(Inst {
+            op: Op::StoreProp {
+                object: p0,
+                name: prop_sym,
+                value: p0,
+            },
+            result: None,
+            block: bid,
+            loc: None,
+        });
+        let ret_iid = InstId::new(1);
+        m.insts.push(Inst {
+            op: Op::Return { value: None },
+            result: None,
+            block: bid,
+            loc: None,
+        });
+        m.blocks[0].insts.extend([store_iid, ret_iid]);
+
+        let links = ModuleLinkTable::build(&m);
+        let static_lex = StaticLexEnvIndex::build(&m, &links);
+
+        // 1. Empty `channel_handles` (`sorted_hs.is_empty()`) exits immediately in O(1).
+        let mut empty_idx = ReactiveTaintIndex::default();
+        let (vh0, hps0) = empty_idx.propagate_channel_handle_vals(&m, &links, &static_lex);
+        assert!(vh0.is_empty());
+        assert!(hps0.is_empty());
+
+        // 2. Non-empty `channel_handles` whose site has no SSA result (`val_handles.is_empty()`)
+        //    also exits immediately in O(1).
+        let mut void_idx = ReactiveTaintIndex::default();
+        void_idx.channel_handles.insert(
+            store_iid,
+            ChannelHandleInfo {
+                channel_sym: channel_sym(ChannelDomain::DOMAIN_0, prop_sym),
+                is_two_way: true,
+            },
+        );
+        let (vh1, hps1) = void_idx.propagate_channel_handle_vals(&m, &links, &static_lex);
+        assert!(vh1.is_empty());
+        assert!(hps1.is_empty());
+    }
+
+    #[test]
+    fn sparse_worklist_propagates_eight_hop_handle_chain_across_mov_phi_lex_esm_and_bridged_props()
+    {
+        use erek_ir::ValueDef;
+        use erek_ir::consts::Const;
+        use erek_ir::function::{Block, Edge, EdgeKind, FunctionData, Inst, Value};
+        use erek_ir::id::BlockId;
+        use erek_ir::module::{
+            ClassData, ClassRole, EsModule, ExportDecl, FunctionKind, ImportDecl, ModuleRecord,
+            ModuleRecordKind, ModuleRequest,
+        };
+        use erek_ir::op::{DefineClassData, EnvBase, ModuleVarKind, OwnStoreKind, PhiInput};
+        use erek_ir::ty::Ty;
+
+        let mut m = Module::new();
+        let sym_exported = m.sym.intern("sharedChannelHandle");
+        let sym_prod_req = m.sym.intern("./Producer");
+
+        // Record 0: `LProducer;` exports `sharedChannelHandle` at module slot 0.
+        let prod_desc = m.sym.intern("LProducer;");
+        let prod_cid = ClassId::new(0);
+        let mut prod_cls = ClassData::new(prod_desc, prod_desc);
+        prod_cls.role = ClassRole::ModuleRecord;
+        m.classes.push(prod_cls);
+        m.add_module_record(ModuleRecord {
+            name: prod_desc,
+            owner_class: Some(prod_cid),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule {
+                imports: Vec::new(),
+                exports: vec![ExportDecl::Local {
+                    export_name: sym_exported,
+                    local_name: sym_exported,
+                }],
+                module_requests: Vec::new(),
+            }),
+        });
+
+        // Record 1: `LConsumer;` imports `sharedChannelHandle` from `./Producer`.
+        let cons_desc = m.sym.intern("LConsumer;");
+        let cons_cid = ClassId::new(1);
+        let mut cons_cls = ClassData::new(cons_desc, cons_desc);
+        cons_cls.role = ClassRole::ModuleRecord;
+        m.classes.push(cons_cls);
+        m.add_module_record(ModuleRecord {
+            name: cons_desc,
+            owner_class: Some(cons_cid),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule {
+                imports: vec![ImportDecl::Regular {
+                    local_name: sym_exported,
+                    import_name: sym_exported,
+                    module_request: sym_prod_req,
+                }],
+                exports: Vec::new(),
+                module_requests: vec![ModuleRequest {
+                    specifier: sym_prod_req,
+                    lazy: false,
+                }],
+            }),
+        });
+
+        let add_fn = |m: &mut Module, cid: ClassId, name: &str, params: u16| -> (FuncId, BlockId) {
+            let sym = m.sym.intern(name);
+            let fid = FuncId::new(m.functions.len() as u32);
+            let mut fd = FunctionData::new(cid, sym, FunctionKind::Function);
+            for i in 0..params {
+                let pv = ValueId::new(m.values.len() as u32);
+                m.values.push(Value {
+                    def: ValueDef::Param(i),
+                    ty: Ty::Any,
+                });
+                fd.params.push(pv);
+            }
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            fd.blocks.push(bid);
+            m.functions.push(fd);
+            m.classes[cid.index()].methods.push(fid);
+            (fid, bid)
+        };
+        let emit_val = |m: &mut Module, b: BlockId, op: Op| -> (InstId, ValueId) {
+            let iid = InstId::new(m.insts.len() as u32);
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Inst(iid),
+                ty: Ty::Any,
+            });
+            m.insts.push(Inst {
+                op,
+                result: Some(vid),
+                block: b,
+                loc: None,
+            });
+            m.blocks[b.index()].insts.push(iid);
+            (iid, vid)
+        };
+        let emit_void = |m: &mut Module, b: BlockId, op: Op| -> InstId {
+            let iid = InstId::new(m.insts.len() as u32);
+            m.insts.push(Inst {
+                op,
+                result: None,
+                block: b,
+                loc: None,
+            });
+            m.blocks[b.index()].insts.push(iid);
+            iid
+        };
+
+        // Producer functions: `prod_entry` creates handle -> Mov (hop 1) -> Phi (hop 2) ->
+        // PutLexVar (hop 3), and nested `prod_export_cb` reads GetLexVar (hop 4) ->
+        // StoreModuleVar (hop 5).
+        let (f_prod, b_prod_entry) = add_fn(&mut m, prod_cid, "prodEntry", 3);
+        let b_prod_then = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        let b_prod_join = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        m.functions[f_prod.index()]
+            .blocks
+            .extend([b_prod_then, b_prod_join]);
+        m.blocks[b_prod_then.index()].preds.push(Edge {
+            from: b_prod_entry,
+            kind: EdgeKind::Normal,
+        });
+        m.blocks[b_prod_join.index()].preds.extend([
+            Edge {
+                from: b_prod_entry,
+                kind: EdgeKind::Normal,
+            },
+            Edge {
+                from: b_prod_then,
+                kind: EdgeKind::Normal,
+            },
+        ]);
+
+        let (f_prod_cb, b_prod_cb) = add_fn(&mut m, prod_cid, "prodExportCb", 3);
+
+        let factory_sym = m.sym.intern("makeHandle");
+        let (_, v_factory) = emit_val(
+            &mut m,
+            b_prod_entry,
+            Op::TryGetGlobal {
+                name: factory_sym,
+                default: None,
+            },
+        );
+        let (handle_site, v0) = emit_val(
+            &mut m,
+            b_prod_entry,
+            Op::Call {
+                callee: v_factory,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        let (_, v1_mov) = emit_val(&mut m, b_prod_entry, Op::Mov { src: v0 });
+        let _ = emit_void(
+            &mut m,
+            b_prod_entry,
+            Op::NewLexEnv {
+                num_vars: 1,
+                parent: EnvBase::Current,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let cond_p = m.functions[f_prod.index()].params[2];
+        let _ = emit_void(
+            &mut m,
+            b_prod_entry,
+            Op::CondBranch {
+                cond: cond_p,
+                true_dest: b_prod_then,
+                false_dest: b_prod_join,
+            },
+        );
+
+        let c_null = m.consts.intern(Const::Null);
+        let (_, v_alt) = emit_val(&mut m, b_prod_then, Op::LoadConst(c_null));
+        let _ = emit_void(&mut m, b_prod_then, Op::Branch { dest: b_prod_join });
+
+        let (_, v2_phi) = emit_val(
+            &mut m,
+            b_prod_join,
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(b_prod_entry, v1_mov),
+                    PhiInput::normal(b_prod_then, v_alt),
+                ],
+            },
+        );
+        let _ = emit_void(
+            &mut m,
+            b_prod_join,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: v2_phi,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let (_, v_cb) = emit_val(
+            &mut m,
+            b_prod_join,
+            Op::DefineFunc {
+                body: f_prod_cb,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let _ = emit_void(
+            &mut m,
+            b_prod_join,
+            Op::Call {
+                callee: v_cb,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        let _ = emit_void(&mut m, b_prod_join, Op::Return { value: None });
+
+        let (_, v3_lex) = emit_val(
+            &mut m,
+            b_prod_cb,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let _ = emit_void(
+            &mut m,
+            b_prod_cb,
+            Op::StoreModuleVar {
+                index: 0,
+                value: v3_lex,
+            },
+        );
+        let _ = emit_void(&mut m, b_prod_cb, Op::Return { value: None });
+
+        // Consumer functions inside a `DefineClass` with bridged accessor peers:
+        // cross-record LoadModuleVar (hop 6) -> StoreProp(backingProp) (hop 7) ->
+        // bridged LoadProp(publicProp) (hop 8) -> Mov (hop 9) -> StoreOwnPropName(boxField) ->
+        // LoadProp(boxField) (hop 10).
+        let (_f_cons_init, b_cons_init) = add_fn(&mut m, cons_cid, "consInit", 3);
+        let (f_cls_ctor, b_cls_ctor) = add_fn(&mut m, cons_cid, "WidgetCtor", 3);
+        let (f_cls_read, b_cls_read) = add_fn(&mut m, cons_cid, "WidgetRead", 3);
+
+        let prop_backing = m.sym.intern("__cellHandle");
+        let prop_public = m.sym.intern("cellHandle");
+        let prop_box = m.sym.intern("boxHandle");
+        let mname_read = m.sym.intern("readHandle");
+        let c_mname = m.consts.intern(Const::String(mname_read));
+        let c_mref = m.consts.push(Const::method_ref(f_cls_read));
+        let c_one = m.consts.intern(Const::Int32(1));
+        let members_lit = m
+            .consts
+            .push(Const::ArrayLiteral(vec![c_mname, c_mref, c_one]));
+
+        let (cls_def_iid, _) = emit_val(
+            &mut m,
+            b_cons_init,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: f_cls_ctor,
+                heritage: None,
+                members: members_lit,
+                member_attrs: Vec::new(),
+                count: 1,
+            })),
+        );
+        let _ = emit_void(&mut m, b_cons_init, Op::Return { value: None });
+
+        let ctor_this = m.functions[f_cls_ctor.index()].params[2];
+        let (_, v4_imp) = emit_val(
+            &mut m,
+            b_cls_ctor,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: ModuleVarKind::External,
+            },
+        );
+        let store_backing_iid = emit_void(
+            &mut m,
+            b_cls_ctor,
+            Op::StoreProp {
+                object: ctor_this,
+                name: prop_backing,
+                value: v4_imp,
+            },
+        );
+        let _ = emit_void(
+            &mut m,
+            b_cls_ctor,
+            Op::Return {
+                value: Some(ctor_this),
+            },
+        );
+
+        let read_this = m.functions[f_cls_read.index()].params[2];
+        let (_, v5_bridged_load) = emit_val(
+            &mut m,
+            b_cls_read,
+            Op::LoadProp {
+                object: read_this,
+                name: prop_public,
+            },
+        );
+        let (_, v6_mov) = emit_val(
+            &mut m,
+            b_cls_read,
+            Op::Mov {
+                src: v5_bridged_load,
+            },
+        );
+        let empty_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
+        let (_, v_box) = emit_val(&mut m, b_cls_read, Op::AllocObject { shape: empty_shape });
+        let store_box_iid = emit_void(
+            &mut m,
+            b_cls_read,
+            Op::StoreOwnPropName {
+                object: v_box,
+                name: prop_box,
+                value: v6_mov,
+                kind: OwnStoreKind::OwnProp,
+            },
+        );
+        let (_, v7_final) = emit_val(
+            &mut m,
+            b_cls_read,
+            Op::LoadProp {
+                object: v_box,
+                name: prop_box,
+            },
+        );
+        let _ = emit_void(
+            &mut m,
+            b_cls_read,
+            Op::Return {
+                value: Some(v7_final),
+            },
+        );
+
+        let links = ModuleLinkTable::build(&m);
+        let static_lex = StaticLexEnvIndex::build(&m, &links);
+        let rm = ReactiveModelIndex::default();
+
+        let mut idx = ReactiveTaintIndex::from_reactive_model_bridges(&m, &rm);
+        assert_eq!(idx.func_class_site(f_cls_ctor), Some(cls_def_iid));
+        assert_eq!(idx.func_class_site(f_cls_read), Some(cls_def_iid));
+        idx.bridged_peers.insert(prop_backing, vec![prop_public]);
+        idx.bridged_peers.insert(prop_public, vec![prop_backing]);
+
+        let chan_key = m.sym.intern("sessionToken");
+        idx.channel_handles.insert(
+            handle_site,
+            ChannelHandleInfo {
+                channel_sym: channel_sym(ChannelDomain::DOMAIN_0, chan_key),
+                is_two_way: true,
+            },
+        );
+
+        let (val_handles, handle_prop_stores) =
+            idx.propagate_channel_handle_vals(&m, &links, &static_lex);
+
+        for expected_v in [
+            v0,
+            v1_mov,
+            v2_phi,
+            v3_lex,
+            v4_imp,
+            v5_bridged_load,
+            v6_mov,
+            v7_final,
+        ] {
+            assert_eq!(
+                val_handles.get(&expected_v).map(Vec::as_slice),
+                Some(&[handle_site][..]),
+                "handle must propagate across all >6 hops to {expected_v:?}"
+            );
+        }
+        assert!(!val_handles.contains_key(&v_alt));
+        assert_eq!(
+            handle_prop_stores,
+            vec![
+                HandlePropStore::new(store_backing_iid, ctor_this, vec![handle_site]),
+                HandlePropStore::new(store_box_iid, v_box, vec![handle_site]),
+            ]
+        );
+    }
+
+    #[test]
+    fn seventeen_handles_saturate_to_singleton_sentinel_and_orphan_mov_peel_seeds_cleanly() {
+        use erek_ir::ValueDef;
+        use erek_ir::consts::Const;
+        use erek_ir::function::{Block, FunctionData, Inst, Value};
+        use erek_ir::id::BlockId;
+        use erek_ir::module::{
+            ClassData, ClassRole, EsModule, FunctionKind, ModuleRecord, ModuleRecordKind,
+        };
+        use erek_ir::op::ModuleVarKind;
+        use erek_ir::ty::Ty;
+
+        let mut m = Module::new();
+        let d_rec = m.sym.intern("LSaturatedHandles;");
+        let cid = ClassId::new(0);
+        let mut cls = ClassData::new(d_rec, d_rec);
+        cls.role = ClassRole::ModuleRecord;
+        m.classes.push(cls);
+        m.add_module_record(ModuleRecord {
+            name: d_rec,
+            owner_class: Some(cid),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule::default()),
+        });
+
+        let sym_fn = m.sym.intern("run");
+        let fid = FuncId::new(0);
+        let mut fd = FunctionData::new(cid, sym_fn, FunctionKind::Function);
+        for i in 0..3u16 {
+            let pv = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Param(i),
+                ty: Ty::Any,
+            });
+            fd.params.push(pv);
+        }
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        // Unattached block holding a `Mov` to test `peel_movs` seeding when the `Mov` block
+        // itself is bypassed during function block iteration.
+        let orphan_bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        m.functions.push(fd);
+        m.classes[0].methods.push(fid);
+
+        let emit_val = |m: &mut Module, b: BlockId, op: Op| -> (InstId, ValueId) {
+            let iid = InstId::new(m.insts.len() as u32);
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Inst(iid),
+                ty: Ty::Any,
+            });
+            m.insts.push(Inst {
+                op,
+                result: Some(vid),
+                block: b,
+                loc: None,
+            });
+            m.blocks[b.index()].insts.push(iid);
+            (iid, vid)
+        };
+        let emit_void = |m: &mut Module, b: BlockId, op: Op| -> InstId {
+            let iid = InstId::new(m.insts.len() as u32);
+            m.insts.push(Inst {
+                op,
+                result: None,
+                block: b,
+                loc: None,
+            });
+            m.blocks[b.index()].insts.push(iid);
+            iid
+        };
+
+        let s_mk = m.sym.intern("openHandle");
+        let (_, v_cal) = emit_val(
+            &mut m,
+            bid,
+            Op::TryGetGlobal {
+                name: s_mk,
+                default: None,
+            },
+        );
+
+        // Handle #1 ("secret") routed through an orphan-block `Mov` -> `StoreModuleVar(1)`
+        // AND a live-block `Mov` -> `StoreModuleVar(0)`.
+        let (secret_hs, v_secret) = emit_val(
+            &mut m,
+            bid,
+            Op::Call {
+                callee: v_cal,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        let (_, v_orphan_mov) = emit_val(&mut m, orphan_bid, Op::Mov { src: v_secret });
+        let _ = emit_void(
+            &mut m,
+            bid,
+            Op::StoreModuleVar {
+                index: 1,
+                value: v_orphan_mov,
+            },
+        );
+        let (_, v_loaded_orphan) = emit_val(
+            &mut m,
+            bid,
+            Op::LoadModuleVar {
+                index: 1,
+                kind: ModuleVarKind::Local,
+            },
+        );
+
+        let (_, v_live_mov) = emit_val(&mut m, bid, Op::Mov { src: v_secret });
+
+        // Handles #2..=#17 stored directly into `StoreModuleVar(0)` ahead of `v_live_mov`'s store.
+        let mut idx = ReactiveTaintIndex::default();
+        let s_secret = m.sym.intern("secret");
+        idx.channel_handles.insert(
+            secret_hs,
+            ChannelHandleInfo {
+                channel_sym: channel_sym(ChannelDomain::DOMAIN_0, s_secret),
+                is_two_way: true,
+            },
+        );
+        for k in 2..=17u32 {
+            let (hs, vh) = emit_val(
+                &mut m,
+                bid,
+                Op::Call {
+                    callee: v_cal,
+                    this: None,
+                    args: Vec::new(),
+                    kind: CallKind::Direct,
+                },
+            );
+            let _ = emit_void(
+                &mut m,
+                bid,
+                Op::StoreModuleVar {
+                    index: 0,
+                    value: vh,
+                },
+            );
+            let ks = m.sym.intern(&format!("decoy_{k}"));
+            idx.channel_handles.insert(
+                hs,
+                ChannelHandleInfo {
+                    channel_sym: channel_sym(ChannelDomain::DOMAIN_0, ks),
+                    is_two_way: true,
+                },
+            );
+        }
+        // Now store the 17th (`v_live_mov`) into slot 0.
+        let _ = emit_void(
+            &mut m,
+            bid,
+            Op::StoreModuleVar {
+                index: 0,
+                value: v_live_mov,
+            },
+        );
+        let (_, v_merged) = emit_val(
+            &mut m,
+            bid,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: ModuleVarKind::Local,
+            },
+        );
+        let empty_shape = m.consts.push(Const::ObjectLiteral(Vec::new()));
+        let (_, v_holder) = emit_val(&mut m, bid, Op::AllocObject { shape: empty_shape });
+        let s_hprop = m.sym.intern("hProp");
+        let store_iid = emit_void(
+            &mut m,
+            bid,
+            Op::StoreProp {
+                object: v_holder,
+                name: s_hprop,
+                value: v_merged,
+            },
+        );
+        let (_, v_prop_read) = emit_val(
+            &mut m,
+            bid,
+            Op::LoadProp {
+                object: v_holder,
+                name: s_hprop,
+            },
+        );
+        let _ = emit_void(&mut m, bid, Op::Return { value: None });
+
+        let links = ModuleLinkTable::build(&m);
+        let static_lex = StaticLexEnvIndex::build(&m, &links);
+        let (val_handles, handle_prop_stores) =
+            idx.propagate_channel_handle_vals(&m, &links, &static_lex);
+
+        // Orphan-block `Mov` still seeds `StoreModuleVar(1)` via `peel_movs`.
+        assert_eq!(
+            val_handles.get(&v_loaded_orphan).map(Vec::as_slice),
+            Some(&[secret_hs][..])
+        );
+        // 17-handle carrier saturates monotonically to `[SATURATED_CHANNEL_HANDLE]` (1 element).
+        assert_eq!(
+            val_handles.get(&v_merged).map(Vec::as_slice),
+            Some(&[SATURATED_CHANNEL_HANDLE][..])
+        );
+        assert_eq!(
+            val_handles.get(&v_prop_read).map(Vec::as_slice),
+            Some(&[SATURATED_CHANNEL_HANDLE][..])
+        );
+        assert_eq!(
+            handle_prop_stores,
+            vec![HandlePropStore::new(
+                store_iid,
+                v_holder,
+                vec![SATURATED_CHANNEL_HANDLE],
+            )]
+        );
+    }
+
+    #[test]
+    fn propagate_channel_handle_vals_two_thousand_forty_eight_chained_movs_linear() {
+        use erek_ir::ValueDef;
+        use erek_ir::function::{Block, FunctionData, Inst, Value};
+        use erek_ir::id::BlockId;
+        use erek_ir::module::{
+            ClassData, ClassRole, EsModule, FunctionKind, ModuleRecord, ModuleRecordKind,
+        };
+        use erek_ir::ty::Ty;
+
+        const CHAIN_LEN: usize = 2_048;
+
+        let mut m = Module::new();
+        let rec_name = m.sym.intern("Lmov_chain_2048;");
+        let cid = ClassId::new(0);
+        let mut cls = ClassData::new(rec_name, rec_name);
+        cls.role = ClassRole::ModuleRecord;
+        m.classes.push(cls);
+        m.add_module_record(ModuleRecord {
+            name: rec_name,
+            owner_class: Some(cid),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule::default()),
+        });
+
+        let sym_fn = m.sym.intern("chain2048");
+        let fid = FuncId::new(0);
+        let mut fd = FunctionData::new(cid, sym_fn, FunctionKind::Function);
+        let bid = BlockId::new(0);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[0].methods.push(fid);
+
+        let emit_val = |m: &mut Module, b: BlockId, op: Op| -> (InstId, ValueId) {
+            let iid = InstId::new(m.insts.len() as u32);
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Inst(iid),
+                ty: Ty::Any,
+            });
+            m.insts.push(Inst {
+                op,
+                result: Some(vid),
+                block: b,
+                loc: None,
+            });
+            m.blocks[b.index()].insts.push(iid);
+            (iid, vid)
+        };
+        let emit_void = |m: &mut Module, b: BlockId, op: Op| -> InstId {
+            let iid = InstId::new(m.insts.len() as u32);
+            m.insts.push(Inst {
+                op,
+                result: None,
+                block: b,
+                loc: None,
+            });
+            m.blocks[b.index()].insts.push(iid);
+            iid
+        };
+
+        let cal_sym = m.sym.intern("mkHandle");
+        let (_, v_cal) = emit_val(
+            &mut m,
+            bid,
+            Op::TryGetGlobal {
+                name: cal_sym,
+                default: None,
+            },
+        );
+        let (handle_hs, v_root) = emit_val(
+            &mut m,
+            bid,
+            Op::Call {
+                callee: v_cal,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        let mut cur = v_root;
+        let mut chain_vals = Vec::with_capacity(CHAIN_LEN);
+        for _ in 0..CHAIN_LEN {
+            let (_, v_next) = emit_val(&mut m, bid, Op::Mov { src: cur });
+            chain_vals.push(v_next);
+            cur = v_next;
+        }
+        let s_get = m.sym.intern("getHelper");
+        let (_, v_get_fn) = emit_val(
+            &mut m,
+            bid,
+            Op::TryGetGlobal {
+                name: s_get,
+                default: None,
+            },
+        );
+        let (get_iid, v_got) = emit_val(
+            &mut m,
+            bid,
+            Op::Call {
+                callee: v_get_fn,
+                this: Some(cur),
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        let _ = emit_void(&mut m, bid, Op::Return { value: Some(v_got) });
+
+        let links = ModuleLinkTable::build(&m);
+        let static_lex = StaticLexEnvIndex::build(&m, &links);
+        let s_key = m.sym.intern("chainKey");
+        let csym = channel_sym(ChannelDomain::DOMAIN_0, s_key);
+        let mut idx = ReactiveTaintIndex::default();
+        idx.channel_handles.insert(
+            handle_hs,
+            ChannelHandleInfo {
+                channel_sym: csym,
+                is_two_way: true,
+            },
+        );
+        let (val_handles, _) = idx.propagate_channel_handle_vals(&m, &links, &static_lex);
+        assert_eq!(
+            val_handles.get(&cur).map(Vec::as_slice),
+            Some(&[handle_hs][..])
+        );
+        assert_eq!(val_handles.len(), CHAIN_LEN + 1);
+        assert!(!idx.is_uncertain_handle_carrier(v_root));
+        assert!(!idx.is_uncertain_handle_carrier(cur));
+
+        idx.wrapper_get_calls.insert(get_iid, v_root);
+        idx.handle_get_calls.insert(get_iid, vec![handle_hs]);
+        idx.rebuild_call_bits(m.insts.len());
+        assert!(!idx.is_uncertain_handle_call(get_iid));
+        assert!(idx.suppresses_native_identity(get_iid));
+        assert!(idx.is_non_host_escaping_call(get_iid));
+
+        let mut read_calls = HashMap::from([(handle_hs, csym)]);
+        let mut init_args = HashMap::new();
+        prune_pure_wrapper_channel_reads(
+            &WrapperReadPruneCtx {
+                module: &m,
+                links: &links,
+                func_class_sites: &idx.func_class_sites,
+                readable_channel_props: &idx.readable_channel_props,
+                wrapper_get_calls: &idx.wrapper_get_calls,
+                wrapper_set_calls: &idx.wrapper_set_calls,
+                handle_get_calls: &idx.handle_get_calls,
+                handle_set_calls: &idx.handle_set_calls,
+                bookkeeping_noop_calls: &idx.bookkeeping_noop_calls,
+                context_provide_calls: &HashMap::new(),
+                channel_handles: &idx.channel_handles,
+                channel_write_calls: &idx.channel_write_calls,
+            },
+            &[WrapperCandidateSite::new(fid, handle_hs, Some(v_root))],
+            &mut read_calls,
+            &mut init_args,
+        );
+        assert!(
+            !read_calls.contains_key(&handle_hs),
+            "2,048-Mov pure handle chain must prune cleanly in linear time"
+        );
+
+        idx.uncertain_handle_carriers.insert(v_root);
+        assert!(idx.is_uncertain_handle_call(get_iid));
+        assert!(idx.is_modeled_reactive_call(get_iid));
+        assert!(!idx.suppresses_native_identity(get_iid));
+        assert!(!idx.is_non_host_escaping_call(get_iid));
+    }
+
+    #[test]
+    fn uncertain_reactive_call_and_preseeded_handle_carrier_propagate_and_merge() {
+        use erek_ir::ValueDef;
+        use erek_ir::function::{Block, FunctionData, Inst, Value};
+        use erek_ir::id::BlockId;
+        use erek_ir::module::{
+            ClassData, ClassRole, EsModule, FunctionKind, ModuleRecord, ModuleRecordKind,
+        };
+        use erek_ir::op::{EnvBase, ModuleVarKind};
+        use erek_ir::ty::Ty;
+
+        let mut m = Module::new();
+        let rec_name = m.sym.intern("Luncertain_reactive_and_handle;");
+        let cid = ClassId::new(0);
+        let mut cls = ClassData::new(rec_name, rec_name);
+        cls.role = ClassRole::ModuleRecord;
+        m.classes.push(cls);
+        m.add_module_record(ModuleRecord {
+            name: rec_name,
+            owner_class: Some(cid),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule::default()),
+        });
+
+        let add_fn = |m: &mut Module, name: &str| -> (FuncId, BlockId) {
+            let fn_sym = m.sym.intern(name);
+            let fid = FuncId::new(m.functions.len() as u32);
+            let mut fd = FunctionData::new(cid, fn_sym, FunctionKind::Function);
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            fd.blocks.push(bid);
+            m.functions.push(fd);
+            m.classes[cid.index()].methods.push(fid);
+            (fid, bid)
+        };
+        let emit_val = |m: &mut Module, b: BlockId, op: Op| -> (InstId, ValueId) {
+            let iid = InstId::new(m.insts.len() as u32);
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Inst(iid),
+                ty: Ty::Any,
+            });
+            m.insts.push(Inst {
+                op,
+                result: Some(vid),
+                block: b,
+                loc: None,
+            });
+            m.blocks[b.index()].insts.push(iid);
+            (iid, vid)
+        };
+        let emit_void = |m: &mut Module, b: BlockId, op: Op| -> InstId {
+            let iid = InstId::new(m.insts.len() as u32);
+            m.insts.push(Inst {
+                op,
+                result: None,
+                block: b,
+                loc: None,
+            });
+            m.blocks[b.index()].insts.push(iid);
+            iid
+        };
+
+        let (_f_outer, b_outer) = add_fn(&mut m, "outer_fn");
+        let (f_inner, b_inner) = add_fn(&mut m, "inner_fn");
+
+        let _ = emit_val(
+            &mut m,
+            b_outer,
+            Op::NewLexEnv {
+                parent: EnvBase::Current,
+                num_vars: 3,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let s_store = m.sym.intern("SharedStore");
+        let (_, v_store) = emit_val(
+            &mut m,
+            b_outer,
+            Op::TryGetGlobal {
+                name: s_store,
+                default: None,
+            },
+        );
+        let (direct_get_iid, _) = emit_val(
+            &mut m,
+            b_outer,
+            Op::Call {
+                callee: v_store,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        let (hs_call_unc, v_hs_call_unc) = emit_val(
+            &mut m,
+            b_outer,
+            Op::Call {
+                callee: v_store,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        let (hs_val_unc, v_hs_val_unc) = emit_val(
+            &mut m,
+            b_outer,
+            Op::Call {
+                callee: v_store,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        let (hs_clean, v_hs_clean) = emit_val(
+            &mut m,
+            b_outer,
+            Op::Call {
+                callee: v_store,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        let (_, v_mov_a) = emit_val(&mut m, b_outer, Op::Mov { src: v_hs_call_unc });
+        let (_, v_mov_b) = emit_val(&mut m, b_outer, Op::Mov { src: v_hs_val_unc });
+        let (_, v_mov_clean) = emit_val(&mut m, b_outer, Op::Mov { src: v_hs_clean });
+        let _ = emit_void(
+            &mut m,
+            b_outer,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: v_mov_a,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let _ = emit_void(
+            &mut m,
+            b_outer,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                value: v_mov_b,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let _ = emit_void(
+            &mut m,
+            b_outer,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 2,
+                value: v_mov_clean,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let _ = emit_void(
+            &mut m,
+            b_outer,
+            Op::StoreModuleVar {
+                index: 0,
+                value: v_mov_b,
+            },
+        );
+        let (_, v_closure) = emit_val(
+            &mut m,
+            b_outer,
+            Op::DefineFunc {
+                body: f_inner,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+        );
+        let _ = emit_void(
+            &mut m,
+            b_outer,
+            Op::Call {
+                callee: v_closure,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+        );
+        let _ = emit_void(&mut m, b_outer, Op::Return { value: None });
+
+        let (_, v_lex_a) = emit_val(
+            &mut m,
+            b_inner,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let (_, v_lex_b) = emit_val(
+            &mut m,
+            b_inner,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let (_, v_lex_clean) = emit_val(
+            &mut m,
+            b_inner,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 2,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let (_, v_mod_b) = emit_val(
+            &mut m,
+            b_inner,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: ModuleVarKind::Local,
+            },
+        );
+        let _ = emit_void(&mut m, b_inner, Op::Return { value: None });
+
+        let links = ModuleLinkTable::build(&m);
+        let static_lex = StaticLexEnvIndex::build(&m, &links);
+        let csym_a = channel_sym(ChannelDomain::DOMAIN_0, m.sym.intern("k_a"));
+        let csym_b = channel_sym(ChannelDomain::DOMAIN_0, m.sym.intern("k_b"));
+        let csym_c = channel_sym(ChannelDomain::DOMAIN_0, m.sym.intern("k_c"));
+
+        let mut idx = ReactiveTaintIndex::default();
+        idx.channel_read_calls.insert(direct_get_iid, csym_a);
+        idx.mark_uncertain_reactive_call(direct_get_iid);
+
+        let mut other = ReactiveTaintIndex::default();
+        other.channel_handles.insert(
+            hs_call_unc,
+            ChannelHandleInfo {
+                channel_sym: csym_a,
+                is_two_way: true,
+            },
+        );
+        other.mark_uncertain_reactive_call(hs_call_unc);
+        other.channel_handles.insert(
+            hs_val_unc,
+            ChannelHandleInfo {
+                channel_sym: csym_b,
+                is_two_way: true,
+            },
+        );
+        other.mark_uncertain_handle_carrier(v_hs_val_unc);
+        other.channel_handles.insert(
+            hs_clean,
+            ChannelHandleInfo {
+                channel_sym: csym_c,
+                is_two_way: true,
+            },
+        );
+        idx.merge(other);
+
+        let (val_handles, _) = idx.propagate_channel_handle_vals(&m, &links, &static_lex);
+        idx.rebuild_call_bits(m.insts.len());
+
+        assert!(idx.is_modeled_reactive_call(direct_get_iid));
+        assert!(!idx.suppresses_native_identity(direct_get_iid));
+        assert!(!idx.is_non_host_escaping_call(direct_get_iid));
+
+        for uv in [
+            v_hs_call_unc,
+            v_mov_a,
+            v_lex_a,
+            v_hs_val_unc,
+            v_mov_b,
+            v_lex_b,
+            v_mod_b,
+        ] {
+            assert!(val_handles.contains_key(&uv));
+            assert!(
+                idx.is_uncertain_handle_carrier(uv),
+                "expected {uv:?} to be marked as uncertain handle carrier"
+            );
+        }
+        for cv in [v_hs_clean, v_mov_clean, v_lex_clean] {
+            assert_eq!(
+                val_handles.get(&cv).map(Vec::as_slice),
+                Some(&[hs_clean][..])
+            );
+            assert!(
+                !idx.is_uncertain_handle_carrier(cv),
+                "confirmed handle carrier {cv:?} must remain definite"
+            );
+        }
     }
 }

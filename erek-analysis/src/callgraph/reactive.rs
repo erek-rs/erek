@@ -12,19 +12,21 @@
 //!   and storage channel tables directly without introducing framework
 //!   identifiers or virtual dispatch into `erek-analysis`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+use erek_ir::collections::{DetHashMap, DetHashSet, Worklist};
 use erek_ir::op::ClassMemberValue;
 use erek_ir::query::{ConstPropKey, resolve_const_prop_key};
 use erek_ir::{
-    CallKind, ClassId, ConstView, FuncId, FunctionKind, InstId, LexEnvKind, Module, Op, Sym,
-    ValueDef, ValueId,
+    BlockId, CallKind, ClassId, ConstId, ConstView, FuncId, FunctionKind, InstId, LexEnvKind,
+    LitMethodKind, Module, Op, Sym, ValueDef, ValueId,
 };
 
 use crate::dataflow::callable::{ParamBinding, classify_dyn_prop_key, param_binding};
 use crate::dataflow::const_strings::{
-    AccessorKey, AccessorPair, ConstStringAnalysis, Placement, is_definitely_pure_primitive_val,
-    is_nullish_val, peel_movs_and_hole_checks,
+    AccessorKey, AccessorPair, ConstStringAnalysis, EscapedUnknownProtoOverrides,
+    MultiAccessorPair, Placement, is_definitely_pure_primitive_val, is_nullish_val,
+    peel_movs_and_hole_checks,
 };
 use crate::dataflow::heap::{FieldKey, peel_movs};
 use crate::dataflow::lex_env::StaticLexEnvIndex;
@@ -535,9 +537,15 @@ pub struct ReactiveModelIndex {
     pub bridges_by_class: BTreeMap<InstId, Vec<ReactiveAccessorBridge>>,
     /// `(class_site, prop)` pairs defining an own non-bridge instance method or accessor.
     pub own_non_bridge_inst_members: HashSet<(InstId, Sym)>,
+    /// Property symbols written to an uncertain/saturated prototype (`may_unknown || saturated`),
+    /// shadowing inherited bridges across all classes in `O(1)`.
+    pub global_own_non_bridge_inst_member_syms: HashSet<Sym>,
     /// `DefineClass` / `DefineSendableClass` sites with an opaque or dynamic non-static
     /// member/prototype property write that may shadow any interned [`Sym`].
     pub opaque_inst_member_classes: HashSet<InstId>,
+    /// Whether an uncertain/saturated prototype (`may_unknown || saturated`) received an
+    /// opaque or dynamic non-static property write, shadowing inherited bridges in `O(1)`.
+    pub global_opaque_inst_members: bool,
     /// All inline and prototype/static `DefineGetterSetterByValue` class accessors.
     pub class_accessors: Vec<AttachedClassAccessor>,
     /// `class_site` → slice of [`AttachedClassAccessor`] entries.
@@ -641,6 +649,147 @@ pub struct ReactiveModelIndex {
     pub const_strings: ConstStringAnalysis,
 }
 
+const MAX_CARRIER_CLS_SITES: usize = 32;
+
+#[derive(Clone, Debug, Default)]
+struct ClsFact {
+    /// Up to `MAX_CARRIER_CLS_SITES` (`32`) distinct real `DefineClass` / `DefineSendableClass` sites.
+    sites: Vec<InstId>,
+    /// `true` iff `> 32` distinct real `DefineClass` sites reached this location.
+    saturated: bool,
+    /// `true` iff a non-nullish non-`DefineClass` value (external parameter, call,
+    /// unstored lexical/module read, external ESM import, etc.) may reach this location.
+    may_unknown: bool,
+}
+
+impl ClsFact {
+    fn merge_from(&mut self, src: &Self) -> bool {
+        let mut changed = false;
+        if src.may_unknown && !self.may_unknown {
+            self.may_unknown = true;
+            changed = true;
+        }
+        if src.saturated && !self.saturated {
+            self.saturated = true;
+            changed = true;
+        }
+        if !self.saturated {
+            for &s in &src.sites {
+                if self.sites.contains(&s) {
+                    continue;
+                }
+                if self.sites.len() >= MAX_CARRIER_CLS_SITES {
+                    self.saturated = true;
+                    changed = true;
+                    break;
+                }
+                self.sites.push(s);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    #[inline]
+    fn mark_unknown(&mut self) -> bool {
+        if self.may_unknown {
+            false
+        } else {
+            self.may_unknown = true;
+            true
+        }
+    }
+
+    #[inline]
+    fn has_any_cls(&self) -> bool {
+        self.saturated || !self.sites.is_empty()
+    }
+
+    /// Exact unpoisoned singleton `DefineClass` site (`!may_unknown && !saturated && sites.len() == 1`).
+    #[inline]
+    fn singleton(&self) -> Option<InstId> {
+        if !self.may_unknown
+            && !self.saturated
+            && let [only] = self.sites.as_slice()
+        {
+            Some(*only)
+        } else {
+            None
+        }
+    }
+}
+
+struct ReaderTable<K> {
+    map: DetHashMap<K, Vec<u32>>,
+}
+
+impl<K> ReaderTable<K> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            map: DetHashMap::default(),
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash> ReaderTable<K> {
+    #[inline]
+    fn push(&mut self, key: K, node: u32) {
+        let list = self.map.entry(key).or_default();
+        if list.last() != Some(&node) {
+            list.push(node);
+        }
+    }
+
+    fn finalize(&mut self) {
+        for list in self.map.values_mut() {
+            if list.len() > 1 {
+                list.sort_unstable();
+                list.dedup();
+            }
+        }
+    }
+
+    #[inline]
+    fn wake_all(&self, key: &K, wl: &mut Worklist<u32>) {
+        if let Some(readers) = self.map.get(key) {
+            for &n in readers {
+                wl.push(n);
+            }
+        }
+    }
+}
+
+#[inline]
+const fn lex_kind_tag(kind: LexEnvKind) -> u8 {
+    match kind {
+        LexEnvKind::Plain => 0,
+        LexEnvKind::Sendable => 1,
+        LexEnvKind::Patch => 2,
+    }
+}
+
+fn index_inst_props_by_class(set: &HashSet<(InstId, Sym)>) -> DetHashMap<InstId, Box<[Sym]>> {
+    if set.is_empty() {
+        return DetHashMap::default();
+    }
+    let mut pairs: Vec<(InstId, Sym)> = set.iter().copied().collect();
+    pairs.sort_unstable();
+    let mut out: DetHashMap<InstId, Box<[Sym]>> = DetHashMap::default();
+    let mut start = 0;
+    while start < pairs.len() {
+        let cls_site = pairs[start].0;
+        let mut end = start + 1;
+        while end < pairs.len() && pairs[end].0 == cls_site {
+            end += 1;
+        }
+        let props: Box<[Sym]> = pairs[start..end].iter().map(|&(_, sym)| sym).collect();
+        out.insert(cls_site, props);
+        start = end;
+    }
+    out
+}
+
 impl ReactiveModelIndex {
     /// Harvest standard ECMAScript `DefineClass` / `DefineSendableClass` inline
     /// getters/setters, `Cls.prototype` / `Cls` `DefineGetterSetterByValue`
@@ -706,6 +855,10 @@ impl ReactiveModelIndex {
         .saturating_add(hash_bytes(
             self.own_non_bridge_inst_members.capacity(),
             std::mem::size_of::<(InstId, Sym)>(),
+        ))
+        .saturating_add(hash_bytes(
+            self.global_own_non_bridge_inst_member_syms.capacity(),
+            std::mem::size_of::<Sym>(),
         ))
         .saturating_add(hash_bytes(
             self.opaque_inst_member_classes.capacity(),
@@ -961,7 +1114,7 @@ impl ReactiveModelIndex {
         lex_env: &StaticLexEnvIndex,
     ) -> Self {
         let mut idx = Self::from_es_accessors_only(module, links, lex_env);
-        idx.const_strings = ConstStringAnalysis::build_with_lex_env(
+        let mut built_const_strings = ConstStringAnalysis::build_with_lex_env(
             module,
             links,
             lex_env,
@@ -969,6 +1122,8 @@ impl ReactiveModelIndex {
             &idx.accessor_lookup,
             &idx.observed_decorator_calls,
         );
+        built_const_strings.extend_from(std::mem::take(&mut idx.const_strings));
+        idx.const_strings = built_const_strings;
         idx
     }
 
@@ -982,11 +1137,13 @@ impl ReactiveModelIndex {
         lex_env: &StaticLexEnvIndex,
     ) -> Self {
         let mut class_sites_ordered: Vec<(InstId, FuncId, FuncId, Option<ValueId>)> = Vec::new();
+        let mut cls_def_block: HashMap<InstId, BlockId> = HashMap::new();
         let mut ctor_to_class_site: HashMap<FuncId, InstId> = HashMap::new();
-        let mut val_cls: HashMap<ValueId, Vec<InstId>> = HashMap::new();
-        let mut lex_cls: HashMap<(u32, u16), Vec<InstId>> = HashMap::new();
-        let mut mod_cls: HashMap<ModuleSlotRef, Vec<InstId>> = HashMap::new();
+        let mut val_cls: DetHashMap<ValueId, ClsFact> = DetHashMap::default();
+        let mut is_tracked_cls_val = vec![false; module.values.len()];
         let mut carrier_insts: Vec<(ClassId, InstId)> = Vec::new();
+        let mut proto_load_insts: Vec<InstId> = Vec::new();
+        let mut proto_relay_insts: Vec<InstId> = Vec::new();
 
         for (fi, fd) in module.functions.iter().enumerate() {
             if fd.blocks.is_empty() {
@@ -1002,20 +1159,61 @@ impl ReactiveModelIndex {
                     match &inst.op {
                         Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
                             class_sites_ordered.push((iid, fid, cls.ctor, cls.heritage));
+                            cls_def_block.insert(iid, b);
                             ctor_to_class_site.entry(cls.ctor).or_insert(iid);
                             if let Some(r) = inst.result {
-                                val_cls.insert(r, vec![iid]);
+                                if let Some(flag) = is_tracked_cls_val.get_mut(r.index()) {
+                                    *flag = true;
+                                }
+                                val_cls.insert(
+                                    r,
+                                    ClsFact {
+                                        sites: vec![iid],
+                                        saturated: false,
+                                        may_unknown: false,
+                                    },
+                                );
                             }
                         }
                         Op::Mov { .. }
+                        | Op::CheckCast { .. }
                         | Op::ThrowUndefinedIfHole { .. }
                         | Op::ThrowUndefinedIfHoleWithName { .. }
-                        | Op::Phi { .. }
-                        | Op::PutLexVar { .. }
-                        | Op::GetLexVar { .. }
-                        | Op::StoreModuleVar { .. }
-                        | Op::LoadModuleVar { .. } => {
+                        | Op::Phi { .. } => {
+                            if let Some(r) = inst.result
+                                && let Some(flag) = is_tracked_cls_val.get_mut(r.index())
+                            {
+                                *flag = true;
+                            }
                             carrier_insts.push((fd.class_id, iid));
+                            proto_relay_insts.push(iid);
+                        }
+                        Op::PutLexVar { kind, .. } if *kind != LexEnvKind::Patch => {
+                            carrier_insts.push((fd.class_id, iid));
+                        }
+                        Op::GetLexVar { kind, .. } if *kind != LexEnvKind::Patch => {
+                            if let Some(r) = inst.result
+                                && let Some(flag) = is_tracked_cls_val.get_mut(r.index())
+                            {
+                                *flag = true;
+                            }
+                            carrier_insts.push((fd.class_id, iid));
+                        }
+                        Op::StoreModuleVar { .. } => {
+                            carrier_insts.push((fd.class_id, iid));
+                        }
+                        Op::LoadModuleVar { .. } => {
+                            if let Some(r) = inst.result
+                                && let Some(flag) = is_tracked_cls_val.get_mut(r.index())
+                            {
+                                *flag = true;
+                            }
+                            carrier_insts.push((fd.class_id, iid));
+                        }
+                        Op::LoadProp { name, .. }
+                            if module.sym.resolve(*name) == Some("prototype") =>
+                        {
+                            proto_load_insts.push(iid);
                         }
                         _ => {}
                     }
@@ -1023,159 +1221,395 @@ impl ReactiveModelIndex {
             }
         }
 
-        let push_site = |dst: &mut Vec<InstId>, s: InstId| {
-            if !dst.contains(&s) && dst.len() < 32 {
-                dst.push(s);
+        if !class_sites_ordered.is_empty() && !carrier_insts.is_empty() {
+            let mut has_lex_put_eid: HashSet<(u32, u16)> = HashSet::new();
+            let mut has_rec_slot_put: HashSet<(ClassId, u8, u16)> = HashSet::new();
+            let mut has_mod_store: HashSet<ModuleSlotRef> = HashSet::new();
+
+            let mut val_readers: ReaderTable<ValueId> = ReaderTable::new();
+            let mut lex_readers: ReaderTable<(u32, u16)> = ReaderTable::new();
+            let mut empty_eid_rec_readers: ReaderTable<(ClassId, u8, u16)> = ReaderTable::new();
+            let mut all_rec_readers: ReaderTable<(ClassId, u8, u16)> = ReaderTable::new();
+            let mut mod_readers: ReaderTable<ModuleSlotRef> = ReaderTable::new();
+
+            for (idx, &(class_id, iid)) in carrier_insts.iter().enumerate() {
+                let cn = idx as u32;
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::Mov { src }
+                    | Op::CheckCast { val: src, .. }
+                    | Op::ThrowUndefinedIfHole { value: src, .. }
+                    | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                        val_readers.push(*src, cn);
+                    }
+                    Op::Phi { entries } => {
+                        for entry in entries {
+                            val_readers.push(entry.value, cn);
+                        }
+                    }
+                    Op::PutLexVar {
+                        slot, value, kind, ..
+                    } if *kind != LexEnvKind::Patch => {
+                        val_readers.push(*value, cn);
+                        let rec_key = (class_id, lex_kind_tag(*kind), *slot);
+                        has_rec_slot_put.insert(rec_key);
+                        for &eid in lex_env.env_ids_at(iid) {
+                            has_lex_put_eid.insert((eid, *slot));
+                        }
+                    }
+                    Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
+                        let rec_key = (class_id, lex_kind_tag(*kind), *slot);
+                        all_rec_readers.push(rec_key, cn);
+                        let eids = lex_env.env_ids_at(iid);
+                        if eids.is_empty() {
+                            empty_eid_rec_readers.push(rec_key, cn);
+                        } else {
+                            for &eid in eids {
+                                lex_readers.push((eid, *slot), cn);
+                            }
+                        }
+                    }
+                    Op::StoreModuleVar { index, value } => {
+                        val_readers.push(*value, cn);
+                        has_mod_store.insert(ModuleSlotRef {
+                            class_id,
+                            slot: *index,
+                        });
+                    }
+                    Op::LoadModuleVar { index, kind } => {
+                        if kind.is_local() {
+                            mod_readers.push(
+                                ModuleSlotRef {
+                                    class_id,
+                                    slot: *index,
+                                },
+                                cn,
+                            );
+                        } else if let Some(t) = links.external_load(class_id, *index) {
+                            for &sr in &t.slots {
+                                mod_readers.push(sr, cn);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
+            val_readers.finalize();
+            lex_readers.finalize();
+            empty_eid_rec_readers.finalize();
+            all_rec_readers.finalize();
+            mod_readers.finalize();
+
+            let eval_cls_val = |v: ValueId, val_map: &DetHashMap<ValueId, ClsFact>| -> ClsFact {
+                if is_tracked_cls_val.get(v.index()).copied().unwrap_or(false) {
+                    val_map.get(&v).cloned().unwrap_or_default()
+                } else if is_nullish_val(module, v) {
+                    ClsFact::default()
+                } else {
+                    ClsFact {
+                        sites: Vec::new(),
+                        saturated: false,
+                        may_unknown: true,
+                    }
+                }
+            };
+
+            let mut lex_cls: DetHashMap<(u32, u16), ClsFact> = DetHashMap::default();
+            let mut rec_slot_cls: DetHashMap<(ClassId, u8, u16), ClsFact> = DetHashMap::default();
+            let mut unknown_put_rec_cls: DetHashMap<(ClassId, u8, u16), ClsFact> =
+                DetHashMap::default();
+            let mut mod_cls: DetHashMap<ModuleSlotRef, ClsFact> = DetHashMap::default();
+
+            let mut cls_wl: Worklist<u32> = Worklist::with_domain(carrier_insts.len());
+            for cn in 0..carrier_insts.len() {
+                cls_wl.push(cn as u32);
+            }
+
+            while let Some(cn) = cls_wl.pop() {
+                let (class_id, iid) = carrier_insts[cn as usize];
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                match &inst.op {
+                    Op::Mov { src }
+                    | Op::CheckCast { val: src, .. }
+                    | Op::ThrowUndefinedIfHole { value: src, .. }
+                    | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                        if let Some(r) = inst.result {
+                            let inc = eval_cls_val(*src, &val_cls);
+                            if val_cls.entry(r).or_default().merge_from(&inc) {
+                                val_readers.wake_all(&r, &mut cls_wl);
+                            }
+                        }
+                    }
+                    Op::Phi { entries } => {
+                        if let Some(r) = inst.result {
+                            let mut acc = ClsFact::default();
+                            if entries.is_empty() {
+                                let _ = acc.mark_unknown();
+                            } else {
+                                for entry in entries {
+                                    let inc = eval_cls_val(entry.value, &val_cls);
+                                    let _ = acc.merge_from(&inc);
+                                }
+                            }
+                            if val_cls.entry(r).or_default().merge_from(&acc) {
+                                val_readers.wake_all(&r, &mut cls_wl);
+                            }
+                        }
+                    }
+                    Op::PutLexVar {
+                        slot, value, kind, ..
+                    } if *kind != LexEnvKind::Patch => {
+                        let inc = eval_cls_val(*value, &val_cls);
+                        let rec_key = (class_id, lex_kind_tag(*kind), *slot);
+                        if rec_slot_cls.entry(rec_key).or_default().merge_from(&inc) {
+                            empty_eid_rec_readers.wake_all(&rec_key, &mut cls_wl);
+                        }
+                        let eids = lex_env.env_ids_at(iid);
+                        if eids.is_empty() {
+                            if unknown_put_rec_cls
+                                .entry(rec_key)
+                                .or_default()
+                                .merge_from(&inc)
+                            {
+                                all_rec_readers.wake_all(&rec_key, &mut cls_wl);
+                            }
+                        } else {
+                            for &eid in eids {
+                                let key = (eid, *slot);
+                                if lex_cls.entry(key).or_default().merge_from(&inc) {
+                                    lex_readers.wake_all(&key, &mut cls_wl);
+                                }
+                            }
+                        }
+                    }
+                    Op::GetLexVar {
+                        env, slot, kind, ..
+                    } if *kind != LexEnvKind::Patch => {
+                        if let Some(r) = inst.result {
+                            let rec_key = (class_id, lex_kind_tag(*kind), *slot);
+                            let eids = lex_env.env_ids_at(iid);
+                            let mut acc = ClsFact::default();
+                            if eids.is_empty() {
+                                if let Some(f) = rec_slot_cls.get(&rec_key) {
+                                    let _ = acc.merge_from(f);
+                                }
+                                if !has_rec_slot_put.contains(&rec_key)
+                                    || matches!(env, erek_ir::EnvBase::Value(_))
+                                {
+                                    let _ = acc.mark_unknown();
+                                }
+                            } else {
+                                for &eid in eids {
+                                    if let Some(f) = lex_cls.get(&(eid, *slot)) {
+                                        let _ = acc.merge_from(f);
+                                    }
+                                    if !has_lex_put_eid.contains(&(eid, *slot)) {
+                                        let _ = acc.mark_unknown();
+                                    }
+                                }
+                                if let Some(unk_f) = unknown_put_rec_cls.get(&rec_key) {
+                                    let _ = acc.merge_from(unk_f);
+                                }
+                            }
+                            if val_cls.entry(r).or_default().merge_from(&acc) {
+                                val_readers.wake_all(&r, &mut cls_wl);
+                            }
+                        }
+                    }
+                    Op::StoreModuleVar { index, value } => {
+                        let inc = eval_cls_val(*value, &val_cls);
+                        let sr = ModuleSlotRef {
+                            class_id,
+                            slot: *index,
+                        };
+                        if mod_cls.entry(sr).or_default().merge_from(&inc) {
+                            mod_readers.wake_all(&sr, &mut cls_wl);
+                        }
+                    }
+                    Op::LoadModuleVar { index, kind } => {
+                        if let Some(r) = inst.result {
+                            let mut acc = ClsFact::default();
+                            if kind.is_local() {
+                                let sr = ModuleSlotRef {
+                                    class_id,
+                                    slot: *index,
+                                };
+                                if let Some(f) = mod_cls.get(&sr) {
+                                    let _ = acc.merge_from(f);
+                                }
+                                if !has_mod_store.contains(&sr) {
+                                    let _ = acc.mark_unknown();
+                                }
+                            } else if let Some(t) = links.external_load(class_id, *index) {
+                                if t.unresolved_external
+                                    || !t.namespace_classes.is_empty()
+                                    || t.slots.is_empty()
+                                {
+                                    let _ = acc.mark_unknown();
+                                }
+                                for &sr in &t.slots {
+                                    if let Some(f) = mod_cls.get(&sr) {
+                                        let _ = acc.merge_from(f);
+                                    }
+                                    if !has_mod_store.contains(&sr) {
+                                        let _ = acc.mark_unknown();
+                                    }
+                                }
+                            } else {
+                                let _ = acc.mark_unknown();
+                            }
+                            if val_cls.entry(r).or_default().merge_from(&acc) {
+                                val_readers.wake_all(&r, &mut cls_wl);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let lookup_cls_fact = |v: ValueId| -> Option<&ClsFact> {
+            let pv = peel_movs_and_hole_checks(module, v);
+            val_cls.get(&v).or_else(|| val_cls.get(&pv))
         };
-        if !val_cls.is_empty() {
-            for _pass in 0..3 {
-                for &(class_id, iid) in &carrier_insts {
+
+        let mut class_super_site: HashMap<InstId, InstId> = HashMap::new();
+        for &(cls_site, _enc_fid, _ctor, heritage) in &class_sites_ordered {
+            let Some(hv) = heritage else { continue };
+            if let Some(sup_site) = lookup_cls_fact(hv).and_then(ClsFact::singleton)
+                && sup_site != cls_site
+            {
+                class_super_site.insert(cls_site, sup_site);
+            }
+        }
+
+        // Worklist-driven `proto_to_cls` propagation across `Mov` / `CheckCast` /
+        // `ThrowUndefinedIfHole*` / `Phi`, preserving `sites`, `saturated`, and `may_unknown`.
+        let mut proto_to_cls: DetHashMap<ValueId, ClsFact> = DetHashMap::default();
+        if !class_sites_ordered.is_empty() && !proto_load_insts.is_empty() {
+            let mut is_proto_reachable = vec![false; module.values.len()];
+            let mut reach_queue: VecDeque<ValueId> = VecDeque::new();
+            for &iid in &proto_load_insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                if let (Some(r), Op::LoadProp { object, .. }) = (inst.result, &inst.op)
+                    && let Some(obj_fact) = lookup_cls_fact(*object)
+                    && obj_fact.has_any_cls()
+                {
+                    proto_to_cls.insert(r, obj_fact.clone());
+                    if let Some(flag) = is_proto_reachable.get_mut(r.index())
+                        && !*flag
+                    {
+                        *flag = true;
+                        reach_queue.push_back(r);
+                    }
+                }
+            }
+
+            if !proto_to_cls.is_empty() && !proto_relay_insts.is_empty() {
+                let mut proto_readers: ReaderTable<ValueId> = ReaderTable::new();
+                for (idx, &iid) in proto_relay_insts.iter().enumerate() {
+                    let pn = idx as u32;
                     let Some(inst) = module.inst(iid) else {
                         continue;
                     };
                     match &inst.op {
                         Op::Mov { src }
+                        | Op::CheckCast { val: src, .. }
                         | Op::ThrowUndefinedIfHole { value: src, .. }
                         | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
-                            if let Some(r) = inst.result
-                                && let Some(cs) = val_cls.get(src).cloned()
-                            {
-                                let dst = val_cls.entry(r).or_default();
-                                for c in cs {
-                                    push_site(dst, c);
-                                }
-                            }
+                            proto_readers.push(*src, pn);
                         }
                         Op::Phi { entries } => {
-                            if let Some(r) = inst.result {
-                                let mut acc = Vec::new();
-                                for entry in entries {
-                                    if let Some(cs) = val_cls.get(&entry.value) {
-                                        for &c in cs {
-                                            push_site(&mut acc, c);
-                                        }
-                                    }
-                                }
-                                if !acc.is_empty() {
-                                    let dst = val_cls.entry(r).or_default();
-                                    for c in acc {
-                                        push_site(dst, c);
-                                    }
-                                }
-                            }
-                        }
-                        Op::PutLexVar {
-                            slot, value, kind, ..
-                        } if *kind != LexEnvKind::Patch => {
-                            if let Some(cs) = val_cls.get(value).cloned() {
-                                for &eid in lex_env.env_ids_at(iid) {
-                                    let dst = lex_cls.entry((eid, *slot)).or_default();
-                                    for c in &cs {
-                                        push_site(dst, *c);
-                                    }
-                                }
-                            }
-                        }
-                        Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
-                            if let Some(r) = inst.result {
-                                for &eid in lex_env.env_ids_at(iid) {
-                                    if let Some(cs) = lex_cls.get(&(eid, *slot)).cloned() {
-                                        let dst = val_cls.entry(r).or_default();
-                                        for c in cs {
-                                            push_site(dst, c);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Op::StoreModuleVar { index, value } => {
-                            if let Some(cs) = val_cls.get(value).cloned() {
-                                let sr = ModuleSlotRef {
-                                    class_id,
-                                    slot: *index,
-                                };
-                                let dst = mod_cls.entry(sr).or_default();
-                                for c in cs {
-                                    push_site(dst, c);
-                                }
-                            }
-                        }
-                        Op::LoadModuleVar { index, kind } => {
-                            if let Some(r) = inst.result {
-                                if kind.is_local() {
-                                    let sr = ModuleSlotRef {
-                                        class_id,
-                                        slot: *index,
-                                    };
-                                    if let Some(cs) = mod_cls.get(&sr).cloned() {
-                                        let dst = val_cls.entry(r).or_default();
-                                        for c in cs {
-                                            push_site(dst, c);
-                                        }
-                                    }
-                                } else if let Some(t) = links.external_load(class_id, *index) {
-                                    for sr in &t.slots {
-                                        if let Some(cs) = mod_cls.get(sr).cloned() {
-                                            let dst = val_cls.entry(r).or_default();
-                                            for c in cs {
-                                                push_site(dst, c);
-                                            }
-                                        }
-                                    }
-                                }
+                            for entry in entries {
+                                proto_readers.push(entry.value, pn);
                             }
                         }
                         _ => {}
                     }
                 }
-            }
-        }
+                proto_readers.finalize();
 
-        let mut class_super_site: HashMap<InstId, InstId> = HashMap::new();
-        for &(cls_site, _enc_fid, _ctor, heritage) in &class_sites_ordered {
-            let Some(hv) = heritage else { continue };
-            let phv = peel_movs_and_hole_checks(module, hv);
-            if let Some(cs) = val_cls.get(&hv).or_else(|| val_cls.get(&phv))
-                && let [sup_site] = cs.as_slice()
-                && *sup_site != cls_site
-            {
-                class_super_site.insert(cls_site, *sup_site);
-            }
-        }
+                let mut proto_wl: Worklist<u32> = Worklist::with_domain(proto_relay_insts.len());
+                while let Some(v) = reach_queue.pop_front() {
+                    if let Some(readers) = proto_readers.map.get(&v) {
+                        for &pn in readers {
+                            proto_wl.push(pn);
+                            if let Some(r) = module
+                                .inst(proto_relay_insts[pn as usize])
+                                .and_then(|i| i.result)
+                                && let Some(flag) = is_proto_reachable.get_mut(r.index())
+                                && !*flag
+                            {
+                                *flag = true;
+                                reach_queue.push_back(r);
+                            }
+                        }
+                    }
+                }
 
-        let mut proto_to_cls: HashMap<ValueId, InstId> = HashMap::new();
-        for fd in &module.functions {
-            for &b in &fd.blocks {
-                let Some(bb) = module.block(b) else { continue };
-                for &iid in &bb.insts {
+                let eval_proto_val = |v: ValueId, pmap: &DetHashMap<ValueId, ClsFact>| -> ClsFact {
+                    if is_proto_reachable.get(v.index()).copied().unwrap_or(false) {
+                        pmap.get(&v).cloned().unwrap_or_default()
+                    } else if is_nullish_val(module, v) {
+                        ClsFact::default()
+                    } else {
+                        ClsFact {
+                            sites: Vec::new(),
+                            saturated: false,
+                            may_unknown: true,
+                        }
+                    }
+                };
+
+                while let Some(pn) = proto_wl.pop() {
+                    let iid = proto_relay_insts[pn as usize];
                     let Some(inst) = module.inst(iid) else {
                         continue;
                     };
-                    match &inst.op {
-                        Op::LoadProp { object, name }
-                            if module.sym.resolve(*name) == Some("prototype") =>
-                        {
-                            let pobj = peel_movs(module, *object);
-                            if let Some(r) = inst.result
-                                && let Some(cs) = val_cls.get(object).or_else(|| val_cls.get(&pobj))
-                                && let [cls_site] = cs.as_slice()
-                            {
-                                proto_to_cls.insert(r, *cls_site);
-                            }
+                    let Some(r) = inst.result else {
+                        continue;
+                    };
+                    let next_fact = match &inst.op {
+                        Op::Mov { src }
+                        | Op::CheckCast { val: src, .. }
+                        | Op::ThrowUndefinedIfHole { value: src, .. }
+                        | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                            eval_proto_val(*src, &proto_to_cls)
                         }
-                        Op::Mov { src } => {
-                            if let Some(r) = inst.result
-                                && let Some(&cls_site) = proto_to_cls.get(src)
-                            {
-                                proto_to_cls.insert(r, cls_site);
+                        Op::Phi { entries } => {
+                            let mut acc = ClsFact::default();
+                            if entries.is_empty() {
+                                let _ = acc.mark_unknown();
+                            } else {
+                                for entry in entries {
+                                    let inc = eval_proto_val(entry.value, &proto_to_cls);
+                                    let _ = acc.merge_from(&inc);
+                                }
                             }
+                            acc
                         }
-                        _ => {}
+                        _ => continue,
+                    };
+                    if proto_to_cls.entry(r).or_default().merge_from(&next_fact) {
+                        proto_readers.wake_all(&r, &mut proto_wl);
                     }
                 }
             }
         }
+
+        let lookup_proto_fact = |v: ValueId| -> Option<&ClsFact> {
+            let pv = peel_movs_and_hole_checks(module, v);
+            proto_to_cls
+                .get(&v)
+                .or_else(|| proto_to_cls.get(&pv))
+                .filter(|f| f.has_any_cls())
+        };
 
         let mut class_accessors: Vec<AttachedClassAccessor> = Vec::new();
         let mut sealed_accessor_attach_insts: HashSet<InstId> = HashSet::new();
@@ -1252,135 +1686,347 @@ impl ReactiveModelIndex {
             }
         }
 
-        for fd in &module.functions {
-            if fd.blocks.is_empty() {
-                continue;
-            }
-            for &b in &fd.blocks {
-                let Some(bb) = module.block(b) else { continue };
-                for &iid in &bb.insts {
-                    let Some(inst) = module.inst(iid) else {
-                        continue;
-                    };
-                    match &inst.op {
-                        Op::DefineMethod { object, name, .. }
-                        | Op::StoreProp { object, name, .. }
-                        | Op::StoreOwnPropName { object, name, .. } => {
-                            let pobj = peel_movs(module, *object);
-                            if let Some(&cls_site) =
-                                proto_to_cls.get(object).or_else(|| proto_to_cls.get(&pobj))
-                            {
-                                own_non_bridge_inst_members.insert((cls_site, *name));
-                            }
+        let mut global_own_non_bridge_inst_member_syms: HashSet<Sym> = HashSet::new();
+        let mut may_own_non_bridge_inst_members: HashSet<(InstId, Sym)> = HashSet::new();
+        let mut definite_proto_own_props: HashSet<(InstId, Sym)> = HashSet::new();
+        let mut global_opaque_inst_members = false;
+        let mut unsealed_all_accessors = [false; 2];
+        let mut unsealed_cls_accessors: HashSet<(InstId, bool)> = HashSet::new();
+        let mut unsealed_all_named_accessors: [HashSet<Sym>; 2] =
+            std::array::from_fn(|_| HashSet::new());
+        let mut unsealed_cls_named_accessors: HashSet<(InstId, bool, Sym)> = HashSet::new();
+        let mut uninterrupted_same_block_classes: HashSet<InstId> = HashSet::new();
+
+        let record_cls_accessor_unsealing =
+            |fact: &ClsFact,
+             is_static: bool,
+             unsealed_all_accessors: &mut [bool; 2],
+             unsealed_cls_accessors: &mut HashSet<(InstId, bool)>,
+             global_opaque_inst_members: &mut bool,
+             opaque_inst_member_classes: &mut HashSet<InstId>| {
+                let uncertain_all = fact.saturated || fact.may_unknown;
+                if uncertain_all {
+                    unsealed_all_accessors[usize::from(is_static)] = true;
+                    if !is_static {
+                        *global_opaque_inst_members = true;
+                    }
+                } else {
+                    for &cls_site in &fact.sites {
+                        unsealed_cls_accessors.insert((cls_site, is_static));
+                        if !is_static {
+                            opaque_inst_member_classes.insert(cls_site);
                         }
-                        Op::StorePropDyn { object, .. }
-                        | Op::StoreOwnPropDyn { object, .. }
-                        | Op::StorePropIdx { object, .. }
-                        | Op::StoreOwnPropIdx { object, .. }
-                        | Op::CopyDataProps { dst: object, .. }
-                        | Op::StoreElem { arr: object, .. } => {
-                            let pobj = peel_movs(module, *object);
-                            if let Some(&cls_site) =
-                                proto_to_cls.get(object).or_else(|| proto_to_cls.get(&pobj))
-                            {
-                                class_accessors.retain(|a| {
-                                    let remove = a.class_site == cls_site && !a.is_static;
-                                    if remove && let Some(att_iid) = a.attach_inst {
-                                        sealed_accessor_attach_insts.remove(&att_iid);
-                                    }
-                                    !remove
-                                });
-                                opaque_inst_member_classes.insert(cls_site);
-                            } else if let Some(cs) =
-                                val_cls.get(object).or_else(|| val_cls.get(&pobj))
-                                && let [cls_site] = cs.as_slice()
-                            {
-                                class_accessors.retain(|a| {
-                                    let remove = a.class_site == *cls_site && a.is_static;
-                                    if remove && let Some(att_iid) = a.attach_inst {
-                                        sealed_accessor_attach_insts.remove(&att_iid);
-                                    }
-                                    !remove
-                                });
+                    }
+                }
+            };
+
+        if !class_sites_ordered.is_empty() {
+            let dom_facts = EsDominanceFacts::build(module, &val_cls, &proto_to_cls);
+
+            for fd in &module.functions {
+                if fd.blocks.is_empty() {
+                    continue;
+                }
+                for &b in &fd.blocks {
+                    uninterrupted_same_block_classes.clear();
+                    let Some(bb) = module.block(b) else { continue };
+                    for &iid in &bb.insts {
+                        let Some(inst) = module.inst(iid) else {
+                            continue;
+                        };
+                        if let Op::DefineClass(cls) | Op::DefineSendableClass(cls) = &inst.op {
+                            if cls.heritage.is_some_and(|hv| {
+                                !is_nullish_val(module, hv)
+                                    && !dom_facts.is_definite_class_val(module, &val_cls, hv)
+                            }) {
+                                uninterrupted_same_block_classes.clear();
                             }
+                            if cls_def_block.get(&iid) == Some(&b) {
+                                uninterrupted_same_block_classes.insert(iid);
+                            }
+                        } else if inst.op.is_terminator()
+                            || es_op_interrupts_proto_dominance(
+                                module, &inst.op, &val_cls, &dom_facts,
+                            )
+                        {
+                            uninterrupted_same_block_classes.clear();
                         }
-                        Op::DefineGetterSetterByValue {
-                            obj,
-                            key,
-                            getter,
-                            setter,
-                            ..
-                        } => {
-                            let pobj = peel_movs(module, *obj);
-                            let target = if let Some(&cls_site) =
-                                proto_to_cls.get(obj).or_else(|| proto_to_cls.get(&pobj))
-                            {
-                                Some((cls_site, false))
-                            } else if let Some(cs) = val_cls.get(obj).or_else(|| val_cls.get(&pobj))
-                                && let [cls_site] = cs.as_slice()
-                            {
-                                Some((*cls_site, true))
-                            } else {
-                                None
+                        match &inst.op {
+                            Op::DefineMethod { object, name, .. }
+                            | Op::StoreOwnPropName { object, name, .. } => {
+                                let is_non_accessor_own = match &inst.op {
+                                Op::DefineMethod { func, .. } => peel_callable_func(module, *func)
+                                    .and_then(|mfid| module.func(mfid))
+                                    .is_some_and(|mfd| {
+                                        !matches!(
+                                            mfd.kind,
+                                            FunctionKind::Getter | FunctionKind::Setter
+                                        ) && !matches!(
+                                            mfd.static_role,
+                                            erek_ir::module::StaticCallableRole::AccessorGetter
+                                                | erek_ir::module::StaticCallableRole::AccessorSetter
+                                        )
+                                    }),
+                                _ => true,
                             };
-                            let Some((cls_site, is_static)) = target else {
-                                continue;
-                            };
-                            let FieldKey::Named(prop) = classify_dyn_prop_key(module, *key) else {
-                                class_accessors.retain(|a| {
-                                    let remove =
-                                        a.class_site == cls_site && a.is_static == is_static;
-                                    if remove && let Some(att_iid) = a.attach_inst {
-                                        sealed_accessor_attach_insts.remove(&att_iid);
+                                if let Some(pf) = lookup_proto_fact(*object) {
+                                    if let Some(cls_site) = pf.singleton()
+                                        && is_non_accessor_own
+                                        && cls_def_block.get(&cls_site) == Some(&b)
+                                        && uninterrupted_same_block_classes.contains(&cls_site)
+                                    {
+                                        own_non_bridge_inst_members.insert((cls_site, *name));
+                                        definite_proto_own_props.insert((cls_site, *name));
+                                        unsealed_cls_named_accessors
+                                            .insert((cls_site, false, *name));
+                                    } else {
+                                        if pf.saturated || pf.may_unknown {
+                                            global_own_non_bridge_inst_member_syms.insert(*name);
+                                            unsealed_all_named_accessors[0].insert(*name);
+                                        }
+                                        for &cls_site in &pf.sites {
+                                            may_own_non_bridge_inst_members
+                                                .insert((cls_site, *name));
+                                            unsealed_cls_named_accessors
+                                                .insert((cls_site, false, *name));
+                                        }
                                     }
-                                    !remove
-                                });
-                                if !is_static {
-                                    opaque_inst_member_classes.insert(cls_site);
                                 }
-                                continue;
-                            };
-                            if matches!(module.sym.resolve(prop), Some("__proto__" | "constructor"))
-                                || (is_static && module.sym.resolve(prop) == Some("prototype"))
-                            {
-                                continue;
+                                if let Some(vf) =
+                                    lookup_cls_fact(*object).filter(|f| f.has_any_cls())
+                                {
+                                    if vf.saturated || vf.may_unknown {
+                                        unsealed_all_named_accessors[1].insert(*name);
+                                    }
+                                    for &cls_site in &vf.sites {
+                                        unsealed_cls_named_accessors
+                                            .insert((cls_site, true, *name));
+                                    }
+                                }
                             }
-                            let g_opt = if is_nullish_val(module, *getter) {
-                                Some(None)
-                            } else {
-                                peel_callable_func(module, *getter).map(Some)
-                            };
-                            let s_opt = if is_nullish_val(module, *setter) {
-                                Some(None)
-                            } else {
-                                peel_callable_func(module, *setter).map(Some)
-                            };
-                            if let (Some(gf), Some(sf)) = (g_opt, s_opt) {
-                                sealed_accessor_attach_insts.insert(iid);
-                                class_accessors.push(AttachedClassAccessor {
-                                    attach_inst: Some(iid),
-                                    class_site: cls_site,
-                                    is_static,
-                                    prop,
-                                    getter: gf,
-                                    setter: sf,
-                                });
+                            Op::StoreProp { object, name, .. } => {
+                                if let Some(pf) = lookup_proto_fact(*object) {
+                                    if pf.saturated || pf.may_unknown {
+                                        global_own_non_bridge_inst_member_syms.insert(*name);
+                                        unsealed_all_named_accessors[0].insert(*name);
+                                    }
+                                    for &cls_site in &pf.sites {
+                                        may_own_non_bridge_inst_members.insert((cls_site, *name));
+                                        unsealed_cls_named_accessors
+                                            .insert((cls_site, false, *name));
+                                    }
+                                }
+                                if let Some(vf) =
+                                    lookup_cls_fact(*object).filter(|f| f.has_any_cls())
+                                {
+                                    if vf.saturated || vf.may_unknown {
+                                        unsealed_all_named_accessors[1].insert(*name);
+                                    }
+                                    for &cls_site in &vf.sites {
+                                        unsealed_cls_named_accessors
+                                            .insert((cls_site, true, *name));
+                                    }
+                                }
                             }
+                            Op::StorePropDyn { object, .. }
+                            | Op::StoreOwnPropDyn { object, .. }
+                            | Op::StorePropIdx { object, .. }
+                            | Op::StoreOwnPropIdx { object, .. }
+                            | Op::CopyDataProps { dst: object, .. }
+                            | Op::StoreElem { arr: object, .. } => {
+                                if let Some(pf) = lookup_proto_fact(*object) {
+                                    record_cls_accessor_unsealing(
+                                        pf,
+                                        false,
+                                        &mut unsealed_all_accessors,
+                                        &mut unsealed_cls_accessors,
+                                        &mut global_opaque_inst_members,
+                                        &mut opaque_inst_member_classes,
+                                    );
+                                }
+                                if let Some(vf) =
+                                    lookup_cls_fact(*object).filter(|f| f.has_any_cls())
+                                {
+                                    record_cls_accessor_unsealing(
+                                        vf,
+                                        true,
+                                        &mut unsealed_all_accessors,
+                                        &mut unsealed_cls_accessors,
+                                        &mut global_opaque_inst_members,
+                                        &mut opaque_inst_member_classes,
+                                    );
+                                }
+                            }
+                            Op::DefineGetterSetterByValue {
+                                obj,
+                                key,
+                                getter,
+                                setter,
+                                ..
+                            } => {
+                                let pf_opt = lookup_proto_fact(*obj);
+                                let vf_opt = lookup_cls_fact(*obj).filter(|f| f.has_any_cls());
+                                if pf_opt.is_none() && vf_opt.is_none() {
+                                    continue;
+                                }
+                                let FieldKey::Named(prop) = classify_dyn_prop_key(module, *key)
+                                else {
+                                    if let Some(pf) = pf_opt {
+                                        record_cls_accessor_unsealing(
+                                            pf,
+                                            false,
+                                            &mut unsealed_all_accessors,
+                                            &mut unsealed_cls_accessors,
+                                            &mut global_opaque_inst_members,
+                                            &mut opaque_inst_member_classes,
+                                        );
+                                    }
+                                    if let Some(vf) = vf_opt {
+                                        record_cls_accessor_unsealing(
+                                            vf,
+                                            true,
+                                            &mut unsealed_all_accessors,
+                                            &mut unsealed_cls_accessors,
+                                            &mut global_opaque_inst_members,
+                                            &mut opaque_inst_member_classes,
+                                        );
+                                    }
+                                    continue;
+                                };
+                                if matches!(
+                                    module.sym.resolve(prop),
+                                    Some("__proto__" | "constructor")
+                                ) {
+                                    continue;
+                                }
+                                let target_singleton = match (pf_opt, vf_opt) {
+                                    (Some(pf), None) => pf.singleton().map(|cs| (cs, false)),
+                                    (None, Some(vf)) => vf.singleton().map(|cs| (cs, true)),
+                                    _ => None,
+                                };
+                                let Some((cls_site, is_static)) = target_singleton else {
+                                    if let Some(pf) = pf_opt {
+                                        if pf.saturated || pf.may_unknown {
+                                            global_own_non_bridge_inst_member_syms.insert(prop);
+                                            unsealed_all_named_accessors[0].insert(prop);
+                                        }
+                                        for &cls_site in &pf.sites {
+                                            may_own_non_bridge_inst_members
+                                                .insert((cls_site, prop));
+                                            unsealed_cls_named_accessors
+                                                .insert((cls_site, false, prop));
+                                        }
+                                    }
+                                    if let Some(vf) = vf_opt {
+                                        if vf.saturated || vf.may_unknown {
+                                            unsealed_all_named_accessors[1].insert(prop);
+                                        }
+                                        for &cls_site in &vf.sites {
+                                            unsealed_cls_named_accessors
+                                                .insert((cls_site, true, prop));
+                                        }
+                                    }
+                                    continue;
+                                };
+                                if is_static && module.sym.resolve(prop) == Some("prototype") {
+                                    continue;
+                                }
+                                let is_dominating_same_block = cls_def_block.get(&cls_site)
+                                    == Some(&b)
+                                    && uninterrupted_same_block_classes.contains(&cls_site);
+                                let g_opt = if is_nullish_val(module, *getter) {
+                                    Some(None)
+                                } else {
+                                    peel_callable_func(module, *getter).map(Some)
+                                };
+                                let s_opt = if is_nullish_val(module, *setter) {
+                                    Some(None)
+                                } else {
+                                    peel_callable_func(module, *setter).map(Some)
+                                };
+                                if let (Some(gf), Some(sf)) = (g_opt, s_opt) {
+                                    sealed_accessor_attach_insts.insert(iid);
+                                    class_accessors.push(AttachedClassAccessor {
+                                        attach_inst: Some(iid),
+                                        class_site: cls_site,
+                                        is_static,
+                                        prop,
+                                        getter: gf,
+                                        setter: sf,
+                                    });
+                                    if !is_static {
+                                        if is_dominating_same_block {
+                                            own_non_bridge_inst_members.insert((cls_site, prop));
+                                        } else {
+                                            may_own_non_bridge_inst_members
+                                                .insert((cls_site, prop));
+                                            unsealed_cls_named_accessors
+                                                .insert((cls_site, false, prop));
+                                        }
+                                    }
+                                } else if !is_static {
+                                    may_own_non_bridge_inst_members.insert((cls_site, prop));
+                                    unsealed_cls_named_accessors.insert((cls_site, false, prop));
+                                } else {
+                                    unsealed_cls_named_accessors.insert((cls_site, true, prop));
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
             }
         }
 
+        if !definite_proto_own_props.is_empty() {
+            for a in &class_accessors {
+                if !a.is_static
+                    && a.attach_inst.is_some()
+                    && definite_proto_own_props.contains(&(a.class_site, a.prop))
+                {
+                    may_own_non_bridge_inst_members.insert((a.class_site, a.prop));
+                }
+            }
+            class_accessors.retain(|a| {
+                !(!a.is_static
+                    && a.attach_inst.is_none()
+                    && definite_proto_own_props.contains(&(a.class_site, a.prop)))
+            });
+        }
+
+        if unsealed_all_accessors[0]
+            || unsealed_all_accessors[1]
+            || !unsealed_cls_accessors.is_empty()
+            || !unsealed_all_named_accessors[0].is_empty()
+            || !unsealed_all_named_accessors[1].is_empty()
+            || !unsealed_cls_named_accessors.is_empty()
+        {
+            for a in &class_accessors {
+                let st = usize::from(a.is_static);
+                let unseal = unsealed_all_accessors[st]
+                    || unsealed_cls_accessors.contains(&(a.class_site, a.is_static))
+                    || unsealed_all_named_accessors[st].contains(&a.prop)
+                    || unsealed_cls_named_accessors.contains(&(a.class_site, a.is_static, a.prop));
+                if unseal && let Some(att_iid) = a.attach_inst {
+                    sealed_accessor_attach_insts.remove(&att_iid);
+                }
+            }
+        }
+
+        let mut const_strings = ConstStringAnalysis::default();
+        const_strings.may_own_non_bridge_inst_members = may_own_non_bridge_inst_members;
+
         let mut model = Self {
             ctor_to_class_site,
             class_super_site,
             own_non_bridge_inst_members,
+            global_own_non_bridge_inst_member_syms,
             opaque_inst_member_classes,
+            global_opaque_inst_members,
             class_accessors,
             sealed_accessor_attach_insts,
             channel_registry: ChannelRegistry::new(),
+            const_strings,
             ..Self::default()
         };
         model.rebuild_derived_tables();
@@ -1410,35 +2056,137 @@ impl ReactiveModelIndex {
         }
 
         let mut by_cls_tmp: BTreeMap<InstId, Vec<AttachedClassAccessor>> = BTreeMap::new();
-        self.accessor_lookup.clear();
+        let pre_accessor_lookup = std::mem::take(&mut self.accessor_lookup);
+        let pre_multi_lookup = std::mem::take(&mut self.const_strings.multi_accessor_lookup);
+        let has_extra_lookup = !pre_multi_lookup.is_empty() || !pre_accessor_lookup.is_empty();
+        let mut in_by_cls: DetHashSet<(AccessorKey, bool, FuncId)> = DetHashSet::default();
+        if has_extra_lookup {
+            in_by_cls.reserve(self.class_accessors.len().saturating_mul(2));
+        }
+        let mut multi_lookup: DetHashMap<AccessorKey, MultiAccessorPair> = DetHashMap::default();
         for &acc in &self.class_accessors {
             by_cls_tmp.entry(acc.class_site).or_default().push(acc);
+            let key = AccessorKey {
+                class_site: acc.class_site,
+                placement: Placement::from_is_static(acc.is_static),
+                prop: acc.prop,
+            };
+            if has_extra_lookup {
+                if let Some(g) = acc.getter {
+                    in_by_cls.insert((key, false, g));
+                }
+                if let Some(s) = acc.setter {
+                    in_by_cls.insert((key, true, s));
+                }
+            }
             if !acc.is_static
-                && self
-                    .bridges_by_class_prop
-                    .contains_key(&(acc.class_site, acc.prop))
+                && let Some(b) = self.bridges_by_class_prop.get(&(acc.class_site, acc.prop))
             {
+                let alt_g = acc.getter.filter(|&g| g != b.getter);
+                let alt_s = acc.setter.filter(|&s| b.setter != Some(s));
+                if alt_g.is_some() || alt_s.is_some() {
+                    let entry = self.accessor_lookup.entry(key).or_default();
+                    let multi = multi_lookup.entry(key).or_default();
+                    if let Some(g) = alt_g {
+                        entry.getter = Some(g);
+                        multi.getters.push_unique(g);
+                    }
+                    if let Some(s) = alt_s {
+                        entry.setter = Some(s);
+                        multi.setters.push_unique(s);
+                    }
+                }
                 continue;
             }
-            if !acc.is_static {
+            if !acc.is_static
+                && (acc.attach_inst.is_none()
+                    || !self
+                        .const_strings
+                        .may_own_non_bridge_inst_members
+                        .contains(&(acc.class_site, acc.prop)))
+            {
                 self.own_non_bridge_inst_members
                     .insert((acc.class_site, acc.prop));
             }
-            let entry = self
-                .accessor_lookup
-                .entry(AccessorKey {
-                    class_site: acc.class_site,
-                    placement: Placement::from_is_static(acc.is_static),
-                    prop: acc.prop,
-                })
-                .or_default();
+            let entry = self.accessor_lookup.entry(key).or_default();
+            let multi = multi_lookup.entry(key).or_default();
             if let Some(g) = acc.getter {
                 entry.getter = Some(g);
+                multi.getters.push_unique(g);
             }
             if let Some(s) = acc.setter {
                 entry.setter = Some(s);
+                multi.setters.push_unique(s);
             }
         }
+        if has_extra_lookup {
+            let mut extra_keys: Vec<AccessorKey> = Vec::with_capacity(
+                pre_multi_lookup
+                    .len()
+                    .saturating_add(pre_accessor_lookup.len()),
+            );
+            let mut sorted_pre_multi: Vec<(AccessorKey, MultiAccessorPair)> =
+                pre_multi_lookup.into_iter().collect();
+            sorted_pre_multi.sort_unstable_by_key(|(k, _)| *k);
+            let mut sorted_pre_single: Vec<(AccessorKey, AccessorPair)> =
+                pre_accessor_lookup.into_iter().collect();
+            sorted_pre_single.sort_unstable_by_key(|(k, _)| *k);
+
+            let may_own = &self.const_strings.may_own_non_bridge_inst_members;
+            let bridges = &self.bridges_by_class_prop;
+            let own_non_bridge = &mut self.own_non_bridge_inst_members;
+            let acc_lookup = &mut self.accessor_lookup;
+            let mut fold_existing_multi = |key: AccessorKey, gs: &[FuncId], ss: &[FuncId]| {
+                let b = (!key.placement.is_static())
+                    .then(|| bridges.get(&(key.class_site, key.prop)))
+                    .flatten();
+                let mut added_any = false;
+                for &g in gs {
+                    if b.is_none_or(|br| br.getter != g) {
+                        let entry = acc_lookup.entry(key).or_default();
+                        if entry.getter.is_none() {
+                            entry.getter = Some(g);
+                        }
+                        multi_lookup.entry(key).or_default().getters.push_unique(g);
+                        added_any = true;
+                    }
+                }
+                for &s in ss {
+                    if b.is_none_or(|br| br.setter != Some(s)) {
+                        let entry = acc_lookup.entry(key).or_default();
+                        if entry.setter.is_none() {
+                            entry.setter = Some(s);
+                        }
+                        multi_lookup.entry(key).or_default().setters.push_unique(s);
+                        added_any = true;
+                    }
+                }
+                if added_any {
+                    extra_keys.push(key);
+                    if !key.placement.is_static()
+                        && b.is_none()
+                        && !may_own.contains(&(key.class_site, key.prop))
+                    {
+                        own_non_bridge.insert((key.class_site, key.prop));
+                    }
+                }
+            };
+            for (key, pair) in sorted_pre_multi {
+                fold_existing_multi(key, pair.getters.as_slice(), pair.setters.as_slice());
+            }
+            for (key, pair) in sorted_pre_single {
+                fold_existing_multi(key, pair.getter.as_slice(), pair.setter.as_slice());
+            }
+            extra_keys.sort_unstable();
+            extra_keys.dedup();
+            synthesize_missing_class_accessors(
+                &mut by_cls_tmp,
+                &in_by_cls,
+                &extra_keys,
+                &multi_lookup,
+            );
+        }
+        self.const_strings.multi_accessor_lookup = multi_lookup;
         self.accessors_by_class = by_cls_tmp
             .into_iter()
             .map(|(k, v)| (k, v.into_boxed_slice()))
@@ -1707,7 +2455,9 @@ impl ReactiveModelIndex {
             bridges_by_class_prop,
             bridges_by_class,
             own_non_bridge_inst_members,
+            global_own_non_bridge_inst_member_syms,
             opaque_inst_member_classes,
+            global_opaque_inst_members,
             class_accessors,
             accessors_by_class: _,
             accessor_lookup,
@@ -1801,8 +2551,11 @@ impl ReactiveModelIndex {
 
         self.own_non_bridge_inst_members
             .extend(own_non_bridge_inst_members);
+        self.global_own_non_bridge_inst_member_syms
+            .extend(global_own_non_bridge_inst_member_syms);
         self.opaque_inst_member_classes
             .extend(opaque_inst_member_classes);
+        self.global_opaque_inst_members |= global_opaque_inst_members;
         self.sealed_accessor_attach_insts
             .extend(sealed_accessor_attach_insts);
         if !class_accessors.is_empty() {
@@ -1814,58 +2567,168 @@ impl ReactiveModelIndex {
                 }
             }
         }
-        for (
-            k,
-            AccessorPair {
-                getter: og,
-                setter: os,
-            },
-        ) in accessor_lookup
-        {
-            if !k.placement.is_static() && sorted_bridges.contains_key(&(k.class_site, k.prop)) {
-                continue;
-            }
-            let entry = self.accessor_lookup.entry(k).or_default();
-            if entry.getter.is_none() {
-                entry.getter = og;
-            }
-            if entry.setter.is_none() {
-                entry.setter = os;
-            }
-        }
+        let self_pre_accessor_lookup = std::mem::take(&mut self.accessor_lookup);
+        let self_pre_multi = std::mem::take(&mut self.const_strings.multi_accessor_lookup);
+        let mut other_const_strings = const_strings;
+        let other_pre_multi = std::mem::take(&mut other_const_strings.multi_accessor_lookup);
+        self.const_strings.extend_from(other_const_strings);
         for &(cls_site, prop) in sorted_bridges.keys() {
             self.own_non_bridge_inst_members.remove(&(cls_site, prop));
-            self.accessor_lookup.remove(&AccessorKey {
-                class_site: cls_site,
-                placement: Placement::Instance,
-                prop,
-            });
+        }
+        let has_extra_lookup = !self_pre_multi.is_empty()
+            || !self_pre_accessor_lookup.is_empty()
+            || !other_pre_multi.is_empty()
+            || !accessor_lookup.is_empty();
+        let mut in_by_cls: DetHashSet<(AccessorKey, bool, FuncId)> = DetHashSet::default();
+        if has_extra_lookup {
+            in_by_cls.reserve(self.class_accessors.len().saturating_mul(2));
         }
         let mut by_cls_tmp: BTreeMap<InstId, Vec<AttachedClassAccessor>> = BTreeMap::new();
+        let mut multi_lookup: DetHashMap<AccessorKey, MultiAccessorPair> = DetHashMap::default();
         for &acc in &self.class_accessors {
             by_cls_tmp.entry(acc.class_site).or_default().push(acc);
-            if !acc.is_static && sorted_bridges.contains_key(&(acc.class_site, acc.prop)) {
+            let key = AccessorKey {
+                class_site: acc.class_site,
+                placement: Placement::from_is_static(acc.is_static),
+                prop: acc.prop,
+            };
+            if has_extra_lookup {
+                if let Some(g) = acc.getter {
+                    in_by_cls.insert((key, false, g));
+                }
+                if let Some(s) = acc.setter {
+                    in_by_cls.insert((key, true, s));
+                }
+            }
+            if !acc.is_static
+                && let Some(b) = sorted_bridges.get(&(acc.class_site, acc.prop))
+            {
+                let alt_g = acc.getter.filter(|&g| g != b.getter);
+                let alt_s = acc.setter.filter(|&s| b.setter != Some(s));
+                if alt_g.is_some() || alt_s.is_some() {
+                    let entry = self.accessor_lookup.entry(key).or_default();
+                    let multi = multi_lookup.entry(key).or_default();
+                    if entry.getter.is_none() {
+                        entry.getter = alt_g;
+                    }
+                    if entry.setter.is_none() {
+                        entry.setter = alt_s;
+                    }
+                    if let Some(g) = alt_g {
+                        multi.getters.push_unique(g);
+                    }
+                    if let Some(s) = alt_s {
+                        multi.setters.push_unique(s);
+                    }
+                }
                 continue;
             }
-            if !acc.is_static {
+            if !acc.is_static
+                && (acc.attach_inst.is_none()
+                    || !self
+                        .const_strings
+                        .may_own_non_bridge_inst_members
+                        .contains(&(acc.class_site, acc.prop)))
+            {
                 self.own_non_bridge_inst_members
                     .insert((acc.class_site, acc.prop));
             }
-            let entry = self
-                .accessor_lookup
-                .entry(AccessorKey {
-                    class_site: acc.class_site,
-                    placement: Placement::from_is_static(acc.is_static),
-                    prop: acc.prop,
-                })
-                .or_default();
+            let entry = self.accessor_lookup.entry(key).or_default();
+            let multi = multi_lookup.entry(key).or_default();
             if entry.getter.is_none() {
                 entry.getter = acc.getter;
             }
             if entry.setter.is_none() {
                 entry.setter = acc.setter;
             }
+            if let Some(g) = acc.getter {
+                multi.getters.push_unique(g);
+            }
+            if let Some(s) = acc.setter {
+                multi.setters.push_unique(s);
+            }
         }
+        if has_extra_lookup {
+            let mut extra_keys: Vec<AccessorKey> = Vec::with_capacity(
+                self_pre_multi
+                    .len()
+                    .saturating_add(self_pre_accessor_lookup.len())
+                    .saturating_add(other_pre_multi.len())
+                    .saturating_add(accessor_lookup.len()),
+            );
+            let mut s_pre_multi: Vec<(AccessorKey, MultiAccessorPair)> =
+                self_pre_multi.into_iter().collect();
+            s_pre_multi.sort_unstable_by_key(|(k, _)| *k);
+            let mut s_pre_single: Vec<(AccessorKey, AccessorPair)> =
+                self_pre_accessor_lookup.into_iter().collect();
+            s_pre_single.sort_unstable_by_key(|(k, _)| *k);
+            let mut o_pre_multi: Vec<(AccessorKey, MultiAccessorPair)> =
+                other_pre_multi.into_iter().collect();
+            o_pre_multi.sort_unstable_by_key(|(k, _)| *k);
+            let mut o_pre_single: Vec<(AccessorKey, AccessorPair)> =
+                accessor_lookup.into_iter().collect();
+            o_pre_single.sort_unstable_by_key(|(k, _)| *k);
+
+            let may_own = &self.const_strings.may_own_non_bridge_inst_members;
+            let own_non_bridge = &mut self.own_non_bridge_inst_members;
+            let acc_lookup = &mut self.accessor_lookup;
+            let mut push_filtered_multi = |key: AccessorKey, gs: &[FuncId], ss: &[FuncId]| {
+                let b = (!key.placement.is_static())
+                    .then(|| sorted_bridges.get(&(key.class_site, key.prop)))
+                    .flatten();
+                let mut added_any = false;
+                for &g in gs {
+                    if b.is_none_or(|br| br.getter != g) {
+                        let entry = acc_lookup.entry(key).or_default();
+                        if entry.getter.is_none() {
+                            entry.getter = Some(g);
+                        }
+                        multi_lookup.entry(key).or_default().getters.push_unique(g);
+                        added_any = true;
+                    }
+                }
+                for &s in ss {
+                    if b.is_none_or(|br| br.setter != Some(s)) {
+                        let entry = acc_lookup.entry(key).or_default();
+                        if entry.setter.is_none() {
+                            entry.setter = Some(s);
+                        }
+                        multi_lookup.entry(key).or_default().setters.push_unique(s);
+                        added_any = true;
+                    }
+                }
+                if added_any {
+                    extra_keys.push(key);
+                    if !key.placement.is_static()
+                        && b.is_none()
+                        && !may_own.contains(&(key.class_site, key.prop))
+                    {
+                        own_non_bridge.insert((key.class_site, key.prop));
+                    }
+                }
+            };
+            for (key, pair) in s_pre_multi {
+                push_filtered_multi(key, pair.getters.as_slice(), pair.setters.as_slice());
+            }
+            for (key, pair) in s_pre_single {
+                push_filtered_multi(key, pair.getter.as_slice(), pair.setter.as_slice());
+            }
+            for (key, pair) in o_pre_multi {
+                push_filtered_multi(key, pair.getters.as_slice(), pair.setters.as_slice());
+            }
+            for (key, pair) in o_pre_single {
+                push_filtered_multi(key, pair.getter.as_slice(), pair.setter.as_slice());
+            }
+            extra_keys.sort_unstable();
+            extra_keys.dedup();
+            synthesize_missing_class_accessors(
+                &mut by_cls_tmp,
+                &in_by_cls,
+                &extra_keys,
+                &multi_lookup,
+            );
+        }
+        self.const_strings.multi_accessor_lookup = multi_lookup;
         self.accessors_by_class = by_cls_tmp
             .into_iter()
             .map(|(k, v)| (k, v.into_boxed_slice()))
@@ -2054,7 +2917,6 @@ impl ReactiveModelIndex {
                 let _ = self.channel_registry.register(name);
             }
         }
-        self.const_strings.extend_from(const_strings);
     }
 
     /// Whether no reactive component, wrapper, context provider, or storage channel
@@ -2124,18 +2986,17 @@ impl ReactiveModelIndex {
     }
 
     /// Look up a [`ReactiveAccessorBridge`] on `class_site` (walking internal
-    /// superclasses, stopping if a subclass shadows `prop` with a non-bridge member).
+    /// superclasses, stopping only if a subclass definitely shadows `prop` with
+    /// an own non-bridge member).
     #[must_use]
     pub fn bridge_on(&self, class_site: InstId, prop: Sym) -> Option<ReactiveAccessorBridge> {
         let mut cur = class_site;
         let mut visited = HashSet::new();
-        while visited.len() < 64 && visited.insert(cur) {
+        while visited.insert(cur) {
             if let Some(&b) = self.bridges_by_class_prop.get(&(cur, prop)) {
                 return Some(b);
             }
-            if self.own_non_bridge_inst_members.contains(&(cur, prop))
-                || self.opaque_inst_member_classes.contains(&cur)
-            {
+            if self.has_definite_own_non_bridge_inst_member(cur, prop) {
                 return None;
             }
             match self.class_super_site.get(&cur) {
@@ -2144,6 +3005,30 @@ impl ReactiveModelIndex {
             }
         }
         None
+    }
+
+    /// Whether [`Self::may_override_inst_member`] holds on `class_site` or any
+    /// internal superclass at or below a resolved [`ReactiveAccessorBridge`]
+    /// for `prop`.
+    #[must_use]
+    pub(crate) fn bridge_may_be_overridden_on(&self, class_site: InstId, prop: Sym) -> bool {
+        let mut cur = class_site;
+        let mut visited = HashSet::new();
+        while visited.insert(cur) {
+            if self.may_override_inst_member(cur, prop) {
+                return true;
+            }
+            if self.bridges_by_class_prop.contains_key(&(cur, prop))
+                || self.has_definite_own_non_bridge_inst_member(cur, prop)
+            {
+                return false;
+            }
+            match self.class_super_site.get(&cur) {
+                Some(&sup) => cur = sup,
+                None => break,
+            }
+        }
+        false
     }
 
     /// Alias for [`Self::bridge_on`].
@@ -2281,6 +3166,41 @@ impl ReactiveModelIndex {
             .copied()
     }
 
+    /// Look up all deduplicated non-bridge getter and setter [`FuncId`]s on
+    /// `(class_site, is_static, prop)` in `O(1)`.
+    #[must_use]
+    #[inline]
+    pub(crate) fn non_bridge_multi_accessors_on(
+        &self,
+        class_site: InstId,
+        is_static: bool,
+        prop: Sym,
+    ) -> (&[FuncId], &[FuncId]) {
+        let key = AccessorKey {
+            class_site,
+            placement: Placement::from_is_static(is_static),
+            prop,
+        };
+        if let Some(multi) = self.const_strings.multi_accessor_lookup.get(&key) {
+            return (multi.getters.as_slice(), multi.setters.as_slice());
+        }
+        if let Some(pair) = self.accessor_lookup.get(&key) {
+            let b = (!is_static)
+                .then(|| self.bridges_by_class_prop.get(&(class_site, prop)))
+                .flatten();
+            let gs = match &pair.getter {
+                Some(g) if b.is_none_or(|br| br.getter != *g) => std::slice::from_ref(g),
+                _ => &[],
+            };
+            let ss = match &pair.setter {
+                Some(s) if b.is_none_or(|br| br.setter != Some(*s)) => std::slice::from_ref(s),
+                _ => &[],
+            };
+            return (gs, ss);
+        }
+        (&[], &[])
+    }
+
     /// Whether `inst` is a sealed class `DefineGetterSetterByValue` attachment.
     #[must_use]
     #[inline]
@@ -2288,12 +3208,100 @@ impl ReactiveModelIndex {
         self.sealed_accessor_attach_insts.contains(&inst)
     }
 
-    /// Whether `class_site` defines an own non-bridge instance member named `prop`.
+    /// Record that `class_site` may define or override an own non-bridge
+    /// instance/prototype member named `prop` (for example via `Op::StoreProp`
+    /// on `Cls.prototype` or a write to a multi-class uncertain prototype).
+    pub fn add_may_own_non_bridge_inst_member(&mut self, class_site: InstId, prop: Sym) {
+        self.const_strings
+            .may_own_non_bridge_inst_members
+            .insert((class_site, prop));
+    }
+
+    /// Record multiple `(class_site, prop)` pairs that may define or override
+    /// own non-bridge instance/prototype members.
+    pub fn extend_may_own_non_bridge_inst_members<I: IntoIterator<Item = (InstId, Sym)>>(
+        &mut self,
+        iter: I,
+    ) {
+        self.const_strings
+            .may_own_non_bridge_inst_members
+            .extend(iter);
+    }
+
+    /// Mark a modeled reactive view SDK call (`declare_watch_calls`,
+    /// `view_render_calls`, `view_param_sync_calls`, or `bookkeeping_calls`)
+    /// whose receiver may also dispatch to a user-defined method override.
+    pub fn mark_uncertain_view_sdk_call(&mut self, call: InstId) {
+        self.const_strings.uncertain_view_sdk_calls.insert(call);
+    }
+
+    /// Whether `call` is a modeled reactive view SDK call whose receiver may
+    /// also dispatch to a user-defined method override.
+    #[must_use]
+    #[inline]
+    pub fn is_uncertain_view_sdk_call(&self, call: InstId) -> bool {
+        self.const_strings.uncertain_view_sdk_calls.contains(&call)
+    }
+
+    /// Whether `class_site` defines (or may define via named prototype writes)
+    /// an own non-bridge instance member named `prop`.
     #[must_use]
     #[inline]
     pub fn has_own_non_bridge_inst_member(&self, class_site: InstId, prop: Sym) -> bool {
+        self.has_definite_own_non_bridge_inst_member(class_site, prop)
+            || self
+                .const_strings
+                .may_own_non_bridge_inst_members
+                .contains(&(class_site, prop))
+            || self.global_own_non_bridge_inst_member_syms.contains(&prop)
+            || (self.is_escaped_cls_site(class_site) && self.is_escaped_unknown_proto_sym(prop))
+    }
+
+    /// Whether `class_site` definitely defines an own non-bridge instance member named `prop`.
+    #[must_use]
+    #[inline]
+    pub fn has_definite_own_non_bridge_inst_member(&self, class_site: InstId, prop: Sym) -> bool {
         self.own_non_bridge_inst_members
             .contains(&(class_site, prop))
+    }
+
+    /// Whether `class_site` may dynamically override instance or prototype member `prop`
+    /// via uncertain prototype writes, opaque instance/prototype members, or factored
+    /// escaped-class unknown-prototype overrides.
+    #[must_use]
+    #[inline]
+    pub fn may_override_inst_member(&self, class_site: InstId, prop: Sym) -> bool {
+        self.global_own_non_bridge_inst_member_syms.contains(&prop)
+            || self.global_opaque_inst_members
+            || self.opaque_inst_member_classes.contains(&class_site)
+            || self
+                .const_strings
+                .may_own_non_bridge_inst_members
+                .contains(&(class_site, prop))
+            || (self.is_escaped_cls_site(class_site)
+                && (self.is_escaped_unknown_proto_sym(prop)
+                    || self.has_escaped_unknown_proto_opaque()))
+    }
+
+    /// Build a deterministic (`N20`) per-class index of own non-bridge instance
+    /// member [`Sym`]s from [`Self::own_non_bridge_inst_members`] so single-pass
+    /// superclass walks can record all own shadowing members of `cls_site` in
+    /// `O(own_members(cls_site))`.
+    #[must_use]
+    pub(crate) fn build_own_non_bridge_inst_props_by_class(
+        &self,
+    ) -> DetHashMap<InstId, Box<[Sym]>> {
+        index_inst_props_by_class(&self.own_non_bridge_inst_members)
+    }
+
+    /// Build a deterministic (`N20`) per-class index of may-overridden non-bridge
+    /// instance member [`Sym`]s from `const_strings.may_own_non_bridge_inst_members`
+    /// so single-pass superclass walks maintain `may_shadowed` in `O(1)` per getter.
+    #[must_use]
+    pub(crate) fn build_may_own_non_bridge_inst_props_by_class(
+        &self,
+    ) -> DetHashMap<InstId, Box<[Sym]>> {
+        index_inst_props_by_class(&self.const_strings.may_own_non_bridge_inst_members)
     }
 
     /// Whether `call_inst` is an identity class-decorator call.
@@ -2568,11 +3576,16 @@ impl ReactiveModelIndex {
     /// Whether `class_site` or any internal superclass defines an instance member named `prop`.
     #[must_use]
     pub fn view_hierarchy_defines_member(&self, class_site: InstId, prop: Sym) -> bool {
+        if self.global_opaque_inst_members
+            || self.global_own_non_bridge_inst_member_syms.contains(&prop)
+        {
+            return true;
+        }
         let mut cur = class_site;
         let mut visited = HashSet::new();
-        while visited.len() < 64 && visited.insert(cur) {
-            if self.own_non_bridge_inst_members.contains(&(cur, prop))
-                || self.opaque_inst_member_classes.contains(&cur)
+        while visited.insert(cur) {
+            if self.has_own_non_bridge_inst_member(cur, prop)
+                || self.has_opaque_inst_member(cur)
                 || self.bridges_by_class_prop.contains_key(&(cur, prop))
                 || self.accessor_lookup.contains_key(&AccessorKey {
                     class_site: cur,
@@ -2630,7 +3643,7 @@ impl ReactiveModelIndex {
         let mut shadowed_syms: HashSet<Sym> = HashSet::new();
         let mut cur = class_site;
         let mut visited = HashSet::new();
-        while visited.len() < 32 && visited.insert(cur) {
+        while visited.insert(cur) {
             if let Some(list) = self.view_lifecycle_methods.get(&cur) {
                 for &ViewLifecycleEntry {
                     prop: sym,
@@ -2671,11 +3684,70 @@ impl ReactiveModelIndex {
         self.host_lifecycle_base_props.contains(&prop)
     }
 
+    /// Register factored unknown-constructor prototype overrides across
+    /// `escaped_cls_sites` (`O(|C| + |W|)` storage without materializing
+    /// `(escaped_cls, prop)` pairs into [`Self::own_non_bridge_inst_members`]).
+    pub fn set_escaped_unknown_proto_overrides(
+        &mut self,
+        escaped_cls_sites: HashSet<InstId>,
+        syms: HashSet<Sym>,
+        opaque: bool,
+    ) {
+        if escaped_cls_sites.is_empty() && syms.is_empty() && !opaque {
+            self.const_strings.escaped_proto_overrides = None;
+        } else {
+            self.const_strings.escaped_proto_overrides =
+                Some(Box::new(EscapedUnknownProtoOverrides {
+                    escaped_cls_sites,
+                    escaped_unknown_proto_syms: syms,
+                    escaped_unknown_proto_opaque: opaque,
+                }));
+        }
+    }
+
+    /// Whether `class_site` is registered in the factored escaped-class override set.
+    #[must_use]
+    #[inline]
+    pub fn is_escaped_cls_site(&self, class_site: InstId) -> bool {
+        self.const_strings
+            .escaped_proto_overrides
+            .as_deref()
+            .is_some_and(|ov| ov.escaped_cls_sites.contains(&class_site))
+    }
+
+    /// Whether `prop` is registered in the factored unknown-constructor prototype override set.
+    #[must_use]
+    #[inline]
+    pub fn is_escaped_unknown_proto_sym(&self, prop: Sym) -> bool {
+        self.const_strings
+            .escaped_proto_overrides
+            .as_deref()
+            .is_some_and(|ov| ov.escaped_unknown_proto_syms.contains(&prop))
+    }
+
+    /// Whether an opaque unknown-constructor prototype write applies to at least one escaped class.
+    #[must_use]
+    #[inline]
+    pub fn has_escaped_unknown_proto_opaque(&self) -> bool {
+        self.const_strings
+            .escaped_proto_overrides
+            .as_deref()
+            .is_some_and(|ov| ov.escaped_unknown_proto_opaque && !ov.escaped_cls_sites.is_empty())
+    }
+
     /// Whether `class_site` defines an opaque or dynamic non-static member/prototype property.
     #[must_use]
     #[inline]
     pub fn has_opaque_inst_member(&self, class_site: InstId) -> bool {
-        self.opaque_inst_member_classes.contains(&class_site)
+        self.global_opaque_inst_members
+            || self.opaque_inst_member_classes.contains(&class_site)
+            || self
+                .const_strings
+                .escaped_proto_overrides
+                .as_deref()
+                .is_some_and(|ov| {
+                    ov.escaped_unknown_proto_opaque && ov.escaped_cls_sites.contains(&class_site)
+                })
     }
 
     /// Whether `prop` is proven free of inherited setters or non-writable descriptors
@@ -2684,6 +3756,968 @@ impl ReactiveModelIndex {
     #[inline]
     pub fn is_reactive_view_setter_free_prop(&self, prop: Sym) -> bool {
         self.reactive_view_setter_free_props.contains(&prop)
+    }
+}
+
+fn synthesize_missing_class_accessors(
+    by_cls_tmp: &mut BTreeMap<InstId, Vec<AttachedClassAccessor>>,
+    in_by_cls: &DetHashSet<(AccessorKey, bool, FuncId)>,
+    sorted_extra_keys: &[AccessorKey],
+    multi_lookup: &DetHashMap<AccessorKey, MultiAccessorPair>,
+) {
+    for &key in sorted_extra_keys {
+        let Some(multi) = multi_lookup.get(&key) else {
+            continue;
+        };
+        let gs = multi.getters.as_slice();
+        let ss = multi.setters.as_slice();
+        let has_missing_g = gs.iter().any(|&g| !in_by_cls.contains(&(key, false, g)));
+        let has_missing_s = ss.iter().any(|&s| !in_by_cls.contains(&(key, true, s)));
+        if !has_missing_g && !has_missing_s {
+            continue;
+        }
+        let mut g_iter = gs
+            .iter()
+            .copied()
+            .filter(|&g| !in_by_cls.contains(&(key, false, g)));
+        let mut s_iter = ss
+            .iter()
+            .copied()
+            .filter(|&s| !in_by_cls.contains(&(key, true, s)));
+        let list = by_cls_tmp.entry(key.class_site).or_default();
+        loop {
+            let next_g = g_iter.next();
+            let next_s = s_iter.next();
+            if next_g.is_none() && next_s.is_none() {
+                break;
+            }
+            list.push(AttachedClassAccessor {
+                attach_inst: None,
+                class_site: key.class_site,
+                is_static: key.placement.is_static(),
+                prop: key.prop,
+                getter: next_g,
+                setter: next_s,
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AllocLattice {
+    TopUnset,
+    CleanSingle(ValueId),
+    Poisoned,
+}
+
+struct EsDominanceFacts {
+    peel_root: Vec<u32>,
+    has_prim_seed: Vec<bool>,
+    not_pure_prim: Vec<bool>,
+    single_clean_alloc_obj: Vec<AllocLattice>,
+    object_proto_clean: bool,
+}
+
+#[inline]
+fn has_val_bit(bits: &[bool], v: ValueId) -> bool {
+    bits.get(v.index()).copied().unwrap_or(false)
+}
+
+fn propagate_forward_bool(
+    succ_off: &[u32],
+    succ_dst: &[ValueId],
+    bits: &mut [bool],
+    queue: &mut Vec<ValueId>,
+) {
+    while let Some(u) = queue.pop() {
+        let ui = u.index();
+        let Some(&start_u32) = succ_off.get(ui) else {
+            continue;
+        };
+        let Some(&end_u32) = succ_off.get(ui + 1) else {
+            continue;
+        };
+        for &v in &succ_dst[start_u32 as usize..end_u32 as usize] {
+            if let Some(slot) = bits.get_mut(v.index())
+                && !*slot
+            {
+                *slot = true;
+                queue.push(v);
+            }
+        }
+    }
+}
+
+fn alloc_shape_has_accessor_or_proto(module: &Module, shape: ConstId) -> bool {
+    match module.consts.get(shape) {
+        Some(ConstView::ObjectLiteral(entries)) => entries.iter().any(|entry| {
+            let is_proto_key = matches!(
+                module.consts.get(entry.key),
+                Some(ConstView::String(s)) if module.sym.resolve(s) == Some("__proto__")
+            );
+            let is_accessor_val = matches!(
+                module.consts.get(entry.value),
+                Some(
+                    ConstView::AccessorPlaceholder
+                        | ConstView::MethodRef {
+                            kind: LitMethodKind::Getter | LitMethodKind::Setter,
+                            ..
+                        }
+                )
+            );
+            is_proto_key || is_accessor_val
+        }),
+        Some(ConstView::ArrayLiteral(items)) => items.iter().any(|&cid| {
+            matches!(
+                module.consts.get(cid),
+                Some(ConstView::AccessorPlaceholder)
+                    | Some(ConstView::MethodRef {
+                        kind: LitMethodKind::Getter | LitMethodKind::Setter,
+                        ..
+                    })
+            ) || matches!(
+                module.consts.get(cid),
+                Some(ConstView::String(s)) if module.sym.resolve(s) == Some("__proto__")
+            )
+        }),
+        _ => false,
+    }
+}
+
+fn is_pure_prim_const_es(module: &Module, cid: ConstId) -> bool {
+    matches!(
+        module.consts.get(cid),
+        Some(
+            ConstView::Undefined
+                | ConstView::Hole
+                | ConstView::Null
+                | ConstView::Bool(_)
+                | ConstView::Int32(_)
+                | ConstView::Float32(_)
+                | ConstView::Number(_)
+                | ConstView::Int64(_)
+                | ConstView::UInt64(_)
+                | ConstView::String(_)
+                | ConstView::BigInt(_)
+                | ConstView::AccessorPlaceholder
+                | ConstView::MethodAffiliate(_)
+        )
+    )
+}
+
+impl EsDominanceFacts {
+    #[inline]
+    fn peel(&self, v: ValueId) -> ValueId {
+        self.peel_root
+            .get(v.index())
+            .map_or(v, |&raw| ValueId::new(raw))
+    }
+
+    #[inline]
+    fn is_definite_class_val(
+        &self,
+        module: &Module,
+        val_cls: &DetHashMap<ValueId, ClsFact>,
+        v: ValueId,
+    ) -> bool {
+        let pv = self.peel(v);
+        if matches!(
+            module.value(pv).and_then(|val| match val.def {
+                ValueDef::Inst(iid) => module.inst(iid).map(|i| &i.op),
+                _ => None,
+            }),
+            Some(Op::DefineClass(_) | Op::DefineSendableClass(_))
+        ) {
+            return true;
+        }
+        val_cls
+            .get(&v)
+            .or_else(|| val_cls.get(&pv))
+            .is_some_and(|f| !f.saturated && !f.may_unknown && !f.sites.is_empty())
+    }
+
+    #[inline]
+    fn is_pure_prim(&self, v: ValueId) -> bool {
+        has_val_bit(&self.has_prim_seed, v) && !has_val_bit(&self.not_pure_prim, v)
+    }
+
+    #[inline]
+    fn is_clean_single_alloc_obj(&self, v: ValueId) -> bool {
+        matches!(
+            self.single_clean_alloc_obj.get(v.index()),
+            Some(AllocLattice::CleanSingle(_))
+        )
+    }
+
+    fn build(
+        module: &Module,
+        val_cls: &DetHashMap<ValueId, ClsFact>,
+        proto_to_cls: &DetHashMap<ValueId, ClsFact>,
+    ) -> Self {
+        let num_values = module.values.len();
+
+        // 1. Build forward CSR adjacency over `Mov` / `CheckCast` / `ThrowUndefinedIfHole*` / `Phi`
+        //    edges (`src -> dst`) and unary carrier CSR (`src -> dst`) in `O(|V| + |E|)`.
+        let mut succ_deg = vec![0u32; num_values];
+        let mut carrier_deg = vec![0u32; num_values];
+        for vi in 0..num_values {
+            let v = ValueId::new(vi as u32);
+            let Some(ValueDef::Inst(iid)) = module.value(v).map(|vd| vd.def) else {
+                continue;
+            };
+            let Some(op) = module.inst(iid).map(|i| &i.op) else {
+                continue;
+            };
+            match op {
+                Op::Mov { src }
+                | Op::CheckCast { val: src, .. }
+                | Op::ThrowUndefinedIfHole { value: src, .. }
+                | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                    if *src != v && src.index() < num_values {
+                        succ_deg[src.index()] = succ_deg[src.index()].saturating_add(1);
+                        carrier_deg[src.index()] = carrier_deg[src.index()].saturating_add(1);
+                    }
+                }
+                Op::Phi { entries } => {
+                    for e in entries {
+                        if e.value.index() < num_values {
+                            succ_deg[e.value.index()] = succ_deg[e.value.index()].saturating_add(1);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut succ_off = vec![0u32; num_values + 1];
+        let mut carrier_off = vec![0u32; num_values + 1];
+        for i in 0..num_values {
+            succ_off[i + 1] = succ_off[i].saturating_add(succ_deg[i]);
+            carrier_off[i + 1] = carrier_off[i].saturating_add(carrier_deg[i]);
+        }
+        let mut succ_dst = vec![ValueId::new(0); succ_off[num_values] as usize];
+        let mut carrier_dst = vec![ValueId::new(0); carrier_off[num_values] as usize];
+        let mut succ_cur = succ_off[..num_values].to_vec();
+        let mut carrier_cur = carrier_off[..num_values].to_vec();
+
+        let mut peel_root = vec![u32::MAX; num_values];
+        let mut q: Vec<ValueId> = Vec::new();
+
+        for (vi, root_slot) in peel_root.iter_mut().enumerate() {
+            let v = ValueId::new(vi as u32);
+            let mut is_unary_carrier = false;
+            if let Some(ValueDef::Inst(iid)) = module.value(v).map(|vd| vd.def)
+                && let Some(op) = module.inst(iid).map(|i| &i.op)
+            {
+                match op {
+                    Op::Mov { src }
+                    | Op::CheckCast { val: src, .. }
+                    | Op::ThrowUndefinedIfHole { value: src, .. }
+                    | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                        if *src != v && src.index() < num_values {
+                            is_unary_carrier = true;
+                            let pos = succ_cur[src.index()] as usize;
+                            succ_dst[pos] = v;
+                            succ_cur[src.index()] += 1;
+
+                            let cpos = carrier_cur[src.index()] as usize;
+                            carrier_dst[cpos] = v;
+                            carrier_cur[src.index()] += 1;
+                        }
+                    }
+                    Op::Phi { entries } => {
+                        for e in entries {
+                            if e.value.index() < num_values {
+                                let pos = succ_cur[e.value.index()] as usize;
+                                succ_dst[pos] = v;
+                                succ_cur[e.value.index()] += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !is_unary_carrier {
+                *root_slot = v.raw();
+                q.push(v);
+            }
+        }
+
+        while let Some(u) = q.pop() {
+            let root = peel_root[u.index()];
+            let start = carrier_off[u.index()] as usize;
+            let end = carrier_off[u.index() + 1] as usize;
+            for &dst in &carrier_dst[start..end] {
+                if peel_root[dst.index()] == u32::MAX {
+                    peel_root[dst.index()] = root;
+                    q.push(dst);
+                }
+            }
+        }
+        for (vi, slot) in peel_root.iter_mut().enumerate() {
+            if *slot == u32::MAX {
+                *slot = vi as u32;
+            }
+        }
+        drop((
+            succ_deg,
+            carrier_deg,
+            succ_cur,
+            carrier_cur,
+            carrier_off,
+            carrier_dst,
+        ));
+
+        let peel_fast =
+            |v: ValueId| -> ValueId { peel_root.get(v.index()).map_or(v, |&r| ValueId::new(r)) };
+        let is_def_cls_fast = |v: ValueId| -> bool {
+            let pv = peel_fast(v);
+            if matches!(
+                module.value(pv).and_then(|val| match val.def {
+                    ValueDef::Inst(iid) => module.inst(iid).map(|i| &i.op),
+                    _ => None,
+                }),
+                Some(Op::DefineClass(_) | Op::DefineSendableClass(_))
+            ) {
+                return true;
+            }
+            val_cls
+                .get(&v)
+                .or_else(|| val_cls.get(&pv))
+                .is_some_and(|f| !f.saturated && !f.may_unknown && !f.sites.is_empty())
+        };
+
+        // 2. Monotone forward boolean propagation (`O(|V| + |E|)` each, zero resets):
+        //    (a) `may_alias_global_this`
+        let mut may_alias_global_this = vec![false; num_values];
+        for (vi, slot) in may_alias_global_this.iter_mut().enumerate() {
+            let v = ValueId::new(vi as u32);
+            let is_seed = match module.value(v).and_then(|vd| match vd.def {
+                ValueDef::Inst(iid) => module.inst(iid).map(|i| &i.op),
+                _ => None,
+            }) {
+                Some(Op::LoadGlobalObject) => true,
+                Some(Op::TryGetGlobal { name, .. }) => matches!(
+                    module.sym.resolve(*name),
+                    Some("globalThis" | "global" | "window" | "self")
+                ),
+                _ => false,
+            };
+            if is_seed {
+                *slot = true;
+                q.push(v);
+            }
+        }
+        propagate_forward_bool(&succ_off, &succ_dst, &mut may_alias_global_this, &mut q);
+
+        //    (b) `may_alias_object_global`
+        let mut may_alias_object_global = vec![false; num_values];
+        for (vi, slot) in may_alias_object_global.iter_mut().enumerate() {
+            let v = ValueId::new(vi as u32);
+            let is_seed = match module.value(v).and_then(|vd| match vd.def {
+                ValueDef::Inst(iid) => module.inst(iid).map(|i| &i.op),
+                _ => None,
+            }) {
+                Some(Op::TryGetGlobal { name, .. }) => module.sym.resolve(*name) == Some("Object"),
+                Some(Op::LoadProp { object, name }) => {
+                    has_val_bit(&may_alias_global_this, *object)
+                        && module.sym.resolve(*name) == Some("Object")
+                }
+                Some(Op::LoadPropDyn { object, key }) => {
+                    has_val_bit(&may_alias_global_this, *object)
+                        && !matches!(
+                            classify_dyn_prop_key(module, *key),
+                            FieldKey::Named(s) if module.sym.resolve(s) != Some("Object")
+                        )
+                }
+                _ => false,
+            };
+            if is_seed {
+                *slot = true;
+                q.push(v);
+            }
+        }
+        propagate_forward_bool(&succ_off, &succ_dst, &mut may_alias_object_global, &mut q);
+
+        //    (c) `may_alias_object_proto`
+        let mut may_alias_object_proto = vec![false; num_values];
+        for (vi, slot) in may_alias_object_proto.iter_mut().enumerate() {
+            let v = ValueId::new(vi as u32);
+            let is_seed = match module.value(v).and_then(|vd| match vd.def {
+                ValueDef::Inst(iid) => module.inst(iid).map(|i| &i.op),
+                _ => None,
+            }) {
+                Some(Op::LoadProp { object, name }) => match module.sym.resolve(*name) {
+                    Some("__proto__") => true,
+                    Some("prototype") => has_val_bit(&may_alias_object_global, *object),
+                    _ => false,
+                },
+                Some(Op::LoadPropDyn { object, key }) => {
+                    match classify_dyn_prop_key(module, *key) {
+                        FieldKey::Named(s) => match module.sym.resolve(s) {
+                            Some("__proto__") => true,
+                            Some("prototype") => has_val_bit(&may_alias_object_global, *object),
+                            _ => false,
+                        },
+                        _ => has_val_bit(&may_alias_object_global, *object),
+                    }
+                }
+                _ => false,
+            };
+            if is_seed {
+                *slot = true;
+                q.push(v);
+            }
+        }
+        propagate_forward_bool(&succ_off, &succ_dst, &mut may_alias_object_proto, &mut q);
+
+        //    (d) `has_prim_seed` & `not_pure_prim`, plus `has_non_obj_proto_seed` & `not_known_non_obj_proto`
+        let mut has_prim_seed = vec![false; num_values];
+        let mut not_pure_prim = vec![false; num_values];
+        let mut has_non_obj_proto_seed = vec![false; num_values];
+        let mut not_known_non_obj_proto = vec![false; num_values];
+
+        let mut q_prim_seed: Vec<ValueId> = Vec::new();
+        let mut q_not_prim: Vec<ValueId> = Vec::new();
+        let mut q_non_obj_seed: Vec<ValueId> = Vec::new();
+        let mut q_not_non_obj: Vec<ValueId> = Vec::new();
+
+        for vi in 0..num_values {
+            let v = ValueId::new(vi as u32);
+            let Some(vd) = module.value(v) else {
+                not_pure_prim[vi] = true;
+                not_known_non_obj_proto[vi] = true;
+                continue;
+            };
+
+            // Pure-primitive seeding (`Mov` / `ThrowUndefinedIfHole*` / non-empty `Phi` start unset):
+            if matches!(vd.ty, erek_ir::Ty::DynPrim(_)) {
+                has_prim_seed[vi] = true;
+                q_prim_seed.push(v);
+            } else {
+                match vd.def {
+                    ValueDef::Const(cid) => {
+                        if is_pure_prim_const_es(module, cid) {
+                            has_prim_seed[vi] = true;
+                            q_prim_seed.push(v);
+                        } else {
+                            not_pure_prim[vi] = true;
+                            q_not_prim.push(v);
+                        }
+                    }
+                    ValueDef::Param(_) | ValueDef::ExceptionParam(_) => {
+                        not_pure_prim[vi] = true;
+                        q_not_prim.push(v);
+                    }
+                    ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
+                        Some(Op::LoadConst(cid)) => {
+                            if is_pure_prim_const_es(module, *cid) {
+                                has_prim_seed[vi] = true;
+                                q_prim_seed.push(v);
+                            } else {
+                                not_pure_prim[vi] = true;
+                                q_not_prim.push(v);
+                            }
+                        }
+                        Some(
+                            Op::BinaryOp { .. }
+                            | Op::UnaryOp { .. }
+                            | Op::Compare { .. }
+                            | Op::DeleteProp { .. }
+                            | Op::TestProp { .. }
+                            | Op::TestPrivate { .. }
+                            | Op::NextPropName { .. }
+                            | Op::GetResumeMode { .. },
+                        ) => {
+                            has_prim_seed[vi] = true;
+                            q_prim_seed.push(v);
+                        }
+                        Some(
+                            Op::Mov { src }
+                            | Op::ThrowUndefinedIfHole { value: src, .. }
+                            | Op::ThrowUndefinedIfHoleWithName { value: src, .. },
+                        ) if *src != v => {}
+                        Some(Op::Phi { entries }) if !entries.is_empty() => {}
+                        _ => {
+                            not_pure_prim[vi] = true;
+                            q_not_prim.push(v);
+                        }
+                    },
+                }
+            }
+
+            // Known non-`Object.prototype` target seeding:
+            let pv = peel_fast(v);
+            let known_cls_or_proto = proto_to_cls
+                .get(&v)
+                .or_else(|| proto_to_cls.get(&pv))
+                .is_some_and(|pf| !pf.saturated && !pf.may_unknown && !pf.sites.is_empty())
+                || is_def_cls_fast(v);
+            if known_cls_or_proto {
+                has_non_obj_proto_seed[vi] = true;
+                q_non_obj_seed.push(v);
+            } else {
+                match vd.def {
+                    ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
+                        Some(
+                            Op::Mov { src }
+                            | Op::CheckCast { val: src, .. }
+                            | Op::ThrowUndefinedIfHole { value: src, .. }
+                            | Op::ThrowUndefinedIfHoleWithName { value: src, .. },
+                        ) if *src != v => {}
+                        Some(Op::Phi { entries }) if !entries.is_empty() => {}
+                        Some(
+                            Op::AllocObject { .. }
+                            | Op::AllocArray { .. }
+                            | Op::AllocClosure { .. }
+                            | Op::AllocRegExp { .. }
+                            | Op::NewObject { .. }
+                            | Op::NewArray { .. }
+                            | Op::CreateObjectWithExcludedKeys { .. }
+                            | Op::CreateIterResultObj { .. }
+                            | Op::DefineClass(_)
+                            | Op::DefineSendableClass(_),
+                        ) => {
+                            has_non_obj_proto_seed[vi] = true;
+                            q_non_obj_seed.push(v);
+                        }
+                        Some(Op::LoadProp { object, name })
+                            if module.sym.resolve(*name) == Some("prototype")
+                                && is_def_cls_fast(*object) =>
+                        {
+                            has_non_obj_proto_seed[vi] = true;
+                            q_non_obj_seed.push(v);
+                        }
+                        _ => {
+                            not_known_non_obj_proto[vi] = true;
+                            q_not_non_obj.push(v);
+                        }
+                    },
+                    _ => {
+                        not_known_non_obj_proto[vi] = true;
+                        q_not_non_obj.push(v);
+                    }
+                }
+            }
+        }
+
+        propagate_forward_bool(&succ_off, &succ_dst, &mut has_prim_seed, &mut q_prim_seed);
+        propagate_forward_bool(&succ_off, &succ_dst, &mut not_pure_prim, &mut q_not_prim);
+        propagate_forward_bool(
+            &succ_off,
+            &succ_dst,
+            &mut has_non_obj_proto_seed,
+            &mut q_non_obj_seed,
+        );
+        propagate_forward_bool(
+            &succ_off,
+            &succ_dst,
+            &mut not_known_non_obj_proto,
+            &mut q_not_non_obj,
+        );
+
+        let is_known_non_obj_proto = |v: ValueId| -> bool {
+            has_val_bit(&has_non_obj_proto_seed, v) && !has_val_bit(&not_known_non_obj_proto, v)
+        };
+        let may_be_obj_or_proto = |v: ValueId| -> bool {
+            has_val_bit(&may_alias_object_global, v) || has_val_bit(&may_alias_object_proto, v)
+        };
+
+        // 3. Scan instructions once in `O(|Insts|)` to check `object_proto_clean` and seed
+        //    backward `tainted_alloc_reach` roots for `single_clean_alloc_obj`.
+        let mut object_proto_clean = true;
+        let mut tainted_alloc_reach = vec![false; num_values];
+        let mut back_q: Vec<ValueId> = Vec::new();
+        let mut mark_hazard_target = |v: ValueId| {
+            if let Some(slot) = tainted_alloc_reach.get_mut(v.index())
+                && !*slot
+            {
+                *slot = true;
+                back_q.push(v);
+            }
+        };
+
+        for fd in &module.functions {
+            if fd.blocks.is_empty() {
+                continue;
+            }
+            for &b in &fd.blocks {
+                let Some(bb) = module.block(b) else { continue };
+                for &iid in &bb.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::AllocObject { shape } => {
+                            if let Some(r) = inst.result
+                                && alloc_shape_has_accessor_or_proto(module, *shape)
+                            {
+                                mark_hazard_target(r);
+                            }
+                        }
+                        Op::DefineGetterSetterByValue { obj, .. }
+                        | Op::SetObjectWithProto { obj, .. } => {
+                            mark_hazard_target(*obj);
+                            if object_proto_clean
+                                && (!is_known_non_obj_proto(*obj) || may_be_obj_or_proto(*obj))
+                            {
+                                object_proto_clean = false;
+                            }
+                        }
+                        Op::StoreGlobal { name, value }
+                        | Op::StoreGlobalRecord { name, value, .. }
+                        | Op::TryStoreGlobal { name, value } => {
+                            if object_proto_clean
+                                && (module.sym.resolve(*name) == Some("Object")
+                                    || may_be_obj_or_proto(*value))
+                            {
+                                object_proto_clean = false;
+                            }
+                        }
+                        Op::PutLexVar { value, .. }
+                        | Op::StoreModuleVar { value, .. }
+                        | Op::Return { value: Some(value) } => {
+                            if object_proto_clean && may_be_obj_or_proto(*value) {
+                                object_proto_clean = false;
+                            }
+                        }
+                        Op::StoreProp {
+                            object,
+                            name,
+                            value,
+                        }
+                        | Op::StoreOwnPropName {
+                            object,
+                            name,
+                            value,
+                            ..
+                        } => {
+                            if module.sym.resolve(*name) == Some("__proto__") {
+                                mark_hazard_target(*object);
+                                if object_proto_clean && !is_known_non_obj_proto(*object) {
+                                    object_proto_clean = false;
+                                }
+                            }
+                            if object_proto_clean
+                                && (may_be_obj_or_proto(*object)
+                                    || may_be_obj_or_proto(*value)
+                                    || (has_val_bit(&may_alias_global_this, *object)
+                                        && module.sym.resolve(*name) == Some("Object")))
+                            {
+                                object_proto_clean = false;
+                            }
+                        }
+                        Op::DefineMethod { object, name, .. } => {
+                            if module.sym.resolve(*name) == Some("__proto__") {
+                                mark_hazard_target(*object);
+                            }
+                            if object_proto_clean
+                                && (may_be_obj_or_proto(*object)
+                                    || (has_val_bit(&may_alias_global_this, *object)
+                                        && module.sym.resolve(*name) == Some("Object")))
+                            {
+                                object_proto_clean = false;
+                            }
+                        }
+                        Op::StorePropDyn { object, key, value }
+                        | Op::StoreOwnPropDyn {
+                            object, key, value, ..
+                        } => {
+                            mark_hazard_target(*object);
+                            if object_proto_clean
+                                && (may_be_obj_or_proto(*object)
+                                    || may_be_obj_or_proto(*value)
+                                    || (has_val_bit(&may_alias_global_this, *object)
+                                        && !matches!(
+                                            classify_dyn_prop_key(module, *key),
+                                            FieldKey::Named(s) if module.sym.resolve(s) != Some("Object")
+                                        )))
+                            {
+                                object_proto_clean = false;
+                            }
+                        }
+                        Op::StorePropIdx { object, value, .. }
+                        | Op::StoreOwnPropIdx { object, value, .. }
+                        | Op::StoreElem {
+                            arr: object,
+                            val: value,
+                            ..
+                        } => {
+                            mark_hazard_target(*object);
+                            if object_proto_clean
+                                && (has_val_bit(&may_alias_global_this, *object)
+                                    || may_be_obj_or_proto(*object)
+                                    || may_be_obj_or_proto(*value))
+                            {
+                                object_proto_clean = false;
+                            }
+                        }
+                        Op::DeleteProp { object, key } => {
+                            if object_proto_clean
+                                && (may_be_obj_or_proto(*object)
+                                    || (has_val_bit(&may_alias_global_this, *object)
+                                        && !matches!(
+                                            classify_dyn_prop_key(module, *key),
+                                            FieldKey::Named(s) if module.sym.resolve(s) != Some("Object")
+                                        )))
+                            {
+                                object_proto_clean = false;
+                            }
+                        }
+                        Op::CopyDataProps { dst, .. } => {
+                            mark_hazard_target(*dst);
+                            if object_proto_clean
+                                && (has_val_bit(&may_alias_global_this, *dst)
+                                    || may_be_obj_or_proto(*dst))
+                            {
+                                object_proto_clean = false;
+                            }
+                        }
+                        Op::Call {
+                            callee, this, args, ..
+                        } => {
+                            for &arg in args {
+                                mark_hazard_target(arg);
+                                if object_proto_clean && may_be_obj_or_proto(arg) {
+                                    object_proto_clean = false;
+                                }
+                            }
+                            if let Some(recv) = *this {
+                                mark_hazard_target(recv);
+                            }
+                            let pcal = peel_fast(*callee);
+                            let callee_load = module
+                                .value(pcal)
+                                .and_then(|v| match v.def {
+                                    ValueDef::Inst(ciid) => module.inst(ciid).map(|i| &i.op),
+                                    _ => None,
+                                })
+                                .and_then(|op| match op {
+                                    Op::LoadProp {
+                                        object: cal_obj,
+                                        name,
+                                    } => Some((*cal_obj, *name)),
+                                    _ => None,
+                                });
+                            if let Some(recv) = *this
+                                && object_proto_clean
+                                && has_val_bit(&may_alias_object_proto, recv)
+                            {
+                                let is_pure_proto_query = callee_load
+                                    .and_then(|(_, n)| module.sym.resolve(n))
+                                    .is_some_and(|s| {
+                                        matches!(
+                                            s,
+                                            "hasOwnProperty"
+                                                | "toString"
+                                                | "toLocaleString"
+                                                | "valueOf"
+                                                | "isPrototypeOf"
+                                                | "propertyIsEnumerable"
+                                        )
+                                    });
+                                if !is_pure_proto_query {
+                                    object_proto_clean = false;
+                                }
+                            }
+                            if let Some((cal_obj, mname)) = callee_load {
+                                match module.sym.resolve(mname) {
+                                    Some(
+                                        "defineProperty" | "defineProperties" | "setPrototypeOf",
+                                    ) => {
+                                        if let Some(&target) = args.first() {
+                                            mark_hazard_target(target);
+                                            if object_proto_clean && !is_known_non_obj_proto(target)
+                                            {
+                                                object_proto_clean = false;
+                                            }
+                                        }
+                                    }
+                                    Some("__defineGetter__" | "__defineSetter__") => {
+                                        let recv = this.unwrap_or(cal_obj);
+                                        mark_hazard_target(recv);
+                                        if object_proto_clean && !is_known_non_obj_proto(recv) {
+                                            object_proto_clean = false;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // 4. Backward BFS over `Mov`/`CheckCast`/`ThrowUndefinedIfHole*`/`Phi` inputs to taint
+        //    any `Op::AllocObject` reaching an accessor/proto/call hazard (`O(|V| + |E|)`).
+        while let Some(cur) = back_q.pop() {
+            let Some(ValueDef::Inst(iid)) = module.value(cur).map(|vd| vd.def) else {
+                continue;
+            };
+            let Some(op) = module.inst(iid).map(|i| &i.op) else {
+                continue;
+            };
+            match op {
+                Op::Mov { src }
+                | Op::CheckCast { val: src, .. }
+                | Op::ThrowUndefinedIfHole { value: src, .. }
+                | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                    if let Some(slot) = tainted_alloc_reach.get_mut(src.index())
+                        && !*slot
+                    {
+                        *slot = true;
+                        back_q.push(*src);
+                    }
+                }
+                Op::Phi { entries } => {
+                    for e in entries {
+                        if let Some(slot) = tainted_alloc_reach.get_mut(e.value.index())
+                            && !*slot
+                        {
+                            *slot = true;
+                            back_q.push(e.value);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 5. Monotone 3-state forward propagation (`TopUnset < CleanSingle(id) < Poisoned`)
+        //    for `single_clean_alloc_obj` (`O(|V| + |E|)`).
+        let mut single_clean_alloc_obj = vec![AllocLattice::TopUnset; num_values];
+        let mut alloc_q: Vec<ValueId> = Vec::new();
+        for vi in 0..num_values {
+            let v = ValueId::new(vi as u32);
+            let seed = match module.value(v).map(|vd| vd.def) {
+                Some(ValueDef::Inst(iid)) => match module.inst(iid).map(|i| &i.op) {
+                    Some(Op::AllocObject { .. }) => {
+                        if tainted_alloc_reach[vi] {
+                            AllocLattice::Poisoned
+                        } else {
+                            AllocLattice::CleanSingle(v)
+                        }
+                    }
+                    Some(
+                        Op::Mov { src }
+                        | Op::CheckCast { val: src, .. }
+                        | Op::ThrowUndefinedIfHole { value: src, .. }
+                        | Op::ThrowUndefinedIfHoleWithName { value: src, .. },
+                    ) if *src != v => AllocLattice::TopUnset,
+                    Some(Op::Phi { entries }) if !entries.is_empty() => AllocLattice::TopUnset,
+                    _ => AllocLattice::Poisoned,
+                },
+                _ => AllocLattice::Poisoned,
+            };
+            if seed != AllocLattice::TopUnset {
+                single_clean_alloc_obj[vi] = seed;
+                alloc_q.push(v);
+            }
+        }
+
+        while let Some(u) = alloc_q.pop() {
+            let u_state = single_clean_alloc_obj[u.index()];
+            if u_state == AllocLattice::TopUnset {
+                continue;
+            }
+            let start = succ_off[u.index()] as usize;
+            let end = succ_off[u.index() + 1] as usize;
+            for &v in &succ_dst[start..end] {
+                let cur = single_clean_alloc_obj[v.index()];
+                let next = match (cur, u_state) {
+                    (AllocLattice::Poisoned, _) | (_, AllocLattice::Poisoned) => {
+                        AllocLattice::Poisoned
+                    }
+                    (AllocLattice::TopUnset, s) | (s, AllocLattice::TopUnset) => s,
+                    (AllocLattice::CleanSingle(a), AllocLattice::CleanSingle(b)) => {
+                        if a == b {
+                            AllocLattice::CleanSingle(a)
+                        } else {
+                            AllocLattice::Poisoned
+                        }
+                    }
+                };
+                if next != cur {
+                    single_clean_alloc_obj[v.index()] = next;
+                    alloc_q.push(v);
+                }
+            }
+        }
+
+        Self {
+            peel_root,
+            has_prim_seed,
+            not_pure_prim,
+            single_clean_alloc_obj,
+            object_proto_clean,
+        }
+    }
+}
+
+fn es_op_interrupts_proto_dominance(
+    module: &Module,
+    op: &Op,
+    val_cls: &DetHashMap<ValueId, ClsFact>,
+    dom_facts: &EsDominanceFacts,
+) -> bool {
+    match op {
+        Op::Call { .. }
+        | Op::CallStatic { .. }
+        | Op::CallVirt { .. }
+        | Op::EtsCallByName { .. }
+        | Op::NewObject { .. }
+        | Op::DynamicImport { .. }
+        | Op::RequireModule { .. }
+        | Op::Await { .. }
+        | Op::AwaitUncaught { .. }
+        | Op::SuspendGenerator { .. }
+        | Op::ResumeGenerator { .. }
+        | Op::Throw { .. }
+        | Op::ThrowIfSuperNotCalled { .. }
+        | Op::ThrowNotExists
+        | Op::ThrowPatternNonCoercible
+        | Op::ThrowDeleteSuperProperty
+        | Op::ThrowConstAssignment { .. }
+        | Op::ThrowIfNotObject { .. }
+        | Op::LoadPropIdx { .. }
+        | Op::LoadPropDyn { .. }
+        | Op::LoadSuper { .. }
+        | Op::TestProp { .. }
+        | Op::DeleteProp { .. }
+        | Op::GetPropIterator { .. }
+        | Op::NextPropName { .. }
+        | Op::GetIterator { .. }
+        | Op::GetAsyncIterator { .. }
+        | Op::IteratorNext { .. }
+        | Op::IteratorReturn { .. }
+        | Op::IteratorThrow { .. }
+        | Op::ArraySpread { .. }
+        | Op::CopyDataProps { .. }
+        | Op::CreateObjectWithExcludedKeys { .. }
+        | Op::SetObjectWithProto { .. }
+        | Op::StorePropIdx { .. }
+        | Op::StorePropDyn { .. }
+        | Op::StoreSuper { .. } => true,
+        Op::LoadModuleVar { kind, .. } => kind.is_lazy(),
+        Op::LoadProp { object, name } => {
+            !(module.sym.resolve(*name) == Some("prototype")
+                && dom_facts.is_definite_class_val(module, val_cls, *object))
+        }
+        Op::StoreProp { object, name, .. } => {
+            !(dom_facts.object_proto_clean
+                && module.sym.resolve(*name) != Some("__proto__")
+                && dom_facts.is_clean_single_alloc_obj(*object))
+        }
+        Op::UnaryOp { operand, .. } => !dom_facts.is_pure_prim(*operand),
+        Op::BinaryOp { lhs, rhs, .. } | Op::Compare { lhs, rhs, .. } => {
+            !dom_facts.is_pure_prim(*lhs) || !dom_facts.is_pure_prim(*rhs)
+        }
+        Op::StoreOwnPropDyn { key, .. } | Op::DefineGetterSetterByValue { key, .. } => {
+            !dom_facts.is_pure_prim(*key)
+        }
+        _ => false,
     }
 }
 
@@ -3036,5 +5070,1169 @@ mod tests {
         );
         assert_eq!(peel_callable_func(&m, cur), Some(target));
         assert_eq!(peel_callable_func(&m, gen_val), Some(mref_target));
+    }
+
+    #[test]
+    fn depth_33_unknown_lex_frame_preserves_class_identity_and_blocks_partial_singleton() {
+        use crate::testutil::{add_func_named, add_param, emit, emit_void, entry_of, mk_module};
+        use erek_ir::DefineClassData;
+
+        let build_depth33_case = |with_conflicting_unknown_write: bool| {
+            let mut m = mk_module();
+            let base_ctor = add_func_named(&mut m, "BaseCtor");
+            let b_bc = entry_of(&m, base_ctor);
+            emit_void(&mut m, b_bc, Op::Return { value: None });
+
+            let sub_ctor = add_func_named(&mut m, "SubCtor");
+            let b_sc = entry_of(&m, sub_ctor);
+            emit_void(&mut m, b_sc, Op::Return { value: None });
+
+            let getter_fn = add_func_named(&mut m, "get_val");
+            let b_gf = entry_of(&m, getter_fn);
+            emit_void(&mut m, b_gf, Op::Return { value: None });
+
+            let driver = add_func_named(&mut m, "depth33_driver");
+            let ext_param = add_param(&mut m, driver, 0);
+            let dyn_key = add_param(&mut m, driver, 1);
+            let b = entry_of(&m, driver);
+
+            // Outer frame #0 + 32 inner frames = 33 explicit pushes, evicting frame #0
+            // past `MAX_ENV_CHAIN_DEPTH = 32` so `level: 32` queries have `env_ids_at == &[]`.
+            let _ = emit(
+                &mut m,
+                b,
+                Op::NewLexEnv {
+                    parent: EnvBase::Current,
+                    num_vars: 1,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let empty_members = m.consts.push_array([]);
+            let base_cls_val = emit(
+                &mut m,
+                b,
+                Op::DefineClass(Box::new(DefineClassData {
+                    ctor: base_ctor,
+                    heritage: None,
+                    members: empty_members,
+                    member_attrs: Vec::new(),
+                    count: 0,
+                })),
+            );
+            let base_cls_iid = match m.value(base_cls_val).expect("val").def {
+                ValueDef::Inst(i) => i,
+                other => panic!("expected inst, got {other:?}"),
+            };
+            // Store `BaseCls` in frame #0 (`level: 0` here, known `eid`).
+            emit_void(
+                &mut m,
+                b,
+                Op::PutLexVar {
+                    env: EnvBase::Current,
+                    level: 0,
+                    slot: 0,
+                    value: base_cls_val,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+
+            for _ in 0..32 {
+                let _ = emit(
+                    &mut m,
+                    b,
+                    Op::NewLexEnv {
+                        parent: EnvBase::Current,
+                        num_vars: 1,
+                        kind: LexEnvKind::Plain,
+                    },
+                );
+            }
+
+            if with_conflicting_unknown_write {
+                // Unknown-env `PutLexVar` (`level: 32` -> `eids.is_empty()`) writing a
+                // non-class value to `slot: 0`: must prevent partial singleton certification
+                // while still keeping `BaseCls` for dynamic prototype mutation invalidation!
+                emit_void(
+                    &mut m,
+                    b,
+                    Op::PutLexVar {
+                        env: EnvBase::Current,
+                        level: 32,
+                        slot: 0,
+                        value: ext_param,
+                        kind: LexEnvKind::Plain,
+                    },
+                );
+            }
+
+            // Unknown-env `GetLexVar` (`level: 32` -> `eids.is_empty()`).
+            let loaded_base = emit(
+                &mut m,
+                b,
+                Op::GetLexVar {
+                    env: EnvBase::Current,
+                    level: 32,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            assert!(
+                StaticLexEnvIndex::build(&m, &ModuleLinkTable::build(&m))
+                    .env_ids_at(match m.value(loaded_base).expect("val").def {
+                        ValueDef::Inst(i) => i,
+                        other => panic!("expected inst, got {other:?}"),
+                    })
+                    .is_empty()
+            );
+
+            let sub_cls_val = emit(
+                &mut m,
+                b,
+                Op::DefineClass(Box::new(DefineClassData {
+                    ctor: sub_ctor,
+                    heritage: Some(loaded_base),
+                    members: empty_members,
+                    member_attrs: Vec::new(),
+                    count: 0,
+                })),
+            );
+            let sub_cls_iid = match m.value(sub_cls_val).expect("val").def {
+                ValueDef::Inst(i) => i,
+                other => panic!("expected inst, got {other:?}"),
+            };
+
+            let proto_sym = m.sym.intern("prototype");
+            let prop_sym = m.sym.intern("val");
+            let prop_cid = m.consts.push(Const::String(prop_sym));
+            let prop_key = emit(&mut m, b, Op::LoadConst(prop_cid));
+            let undef_cid = m.consts.push(Const::Undefined);
+            let undef_val = emit(&mut m, b, Op::LoadConst(undef_cid));
+            let getter_clos = emit(
+                &mut m,
+                b,
+                Op::DefineFunc {
+                    body: getter_fn,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+            );
+            let proto_val = emit(
+                &mut m,
+                b,
+                Op::LoadProp {
+                    object: loaded_base,
+                    name: proto_sym,
+                },
+            );
+            let attach_iid = InstId::new(m.insts.len() as u32);
+            let _ = emit(
+                &mut m,
+                b,
+                Op::DefineGetterSetterByValue {
+                    obj: proto_val,
+                    key: prop_key,
+                    getter: getter_clos,
+                    setter: undef_val,
+                    set_name: undef_val,
+                },
+            );
+            if with_conflicting_unknown_write {
+                // Dynamic store on `loaded_base.prototype` must STILL mark `BaseCls` opaque!
+                emit_void(
+                    &mut m,
+                    b,
+                    Op::StorePropDyn {
+                        object: proto_val,
+                        key: dyn_key,
+                        value: ext_param,
+                    },
+                );
+            }
+            emit_void(&mut m, b, Op::Return { value: None });
+
+            let links = ModuleLinkTable::build(&m);
+            let lex_env = StaticLexEnvIndex::build(&m, &links);
+            let model =
+                ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(&m, &links, &lex_env);
+            (model, base_cls_iid, sub_cls_iid, attach_iid)
+        };
+
+        // 1. Unambiguous depth-33 lexical slot (`0` conflicting writes): preserves `BaseCls`
+        //    across `eids.is_empty()` for heritage and prototype accessor attachment.
+        let (clean_model, base_clean, sub_clean, attach_clean) = build_depth33_case(false);
+        assert_eq!(
+            clean_model.class_super_site.get(&sub_clean).copied(),
+            Some(base_clean)
+        );
+        assert!(clean_model.is_sealed_accessor_attach(attach_clean));
+
+        // 2. Conflicting unknown write to `slot: 0`: refuses partial singleton certification
+        //    (`class_super_site == None`, `!is_sealed_accessor_attach`) while STILL invalidating
+        //    `BaseCls` as an opaque instance-member class under `StorePropDyn`!
+        let (conflict_model, base_conf, sub_conf, attach_conf) = build_depth33_case(true);
+        assert_eq!(
+            conflict_model.class_super_site.get(&sub_conf).copied(),
+            None
+        );
+        assert!(!conflict_model.is_sealed_accessor_attach(attach_conf));
+        assert!(conflict_model.has_opaque_inst_member(base_conf));
+    }
+
+    #[test]
+    fn phi_external_ctor_depth33_blocks_singleton_33_class_saturation_invalidates_and_70_hop_66_deep_hierarchy_resolves()
+     {
+        use crate::testutil::{
+            add_block, add_func_named, add_param, emit, emit_void, entry_of, link, mk_module,
+        };
+        use erek_ir::module::{
+            ClassRole, EsModule, ExportDecl, ImportDecl, ModuleRecord, ModuleRecordKind,
+            ModuleRequest,
+        };
+        use erek_ir::op::{ModuleVarKind, PhiInput};
+        use erek_ir::{DefineClassData, Edge, EdgeKind};
+
+        // ── Part A: `Phi(Base, externalCtor)` stored into depth-33 lexical slot ──
+        {
+            let mut m = mk_module();
+            let base_ctor = add_func_named(&mut m, "BaseCtorPhi");
+            let b_bc = entry_of(&m, base_ctor);
+            emit_void(&mut m, b_bc, Op::Return { value: None });
+            let sub_ctor = add_func_named(&mut m, "SubCtorPhi");
+            let b_sc = entry_of(&m, sub_ctor);
+            emit_void(&mut m, b_sc, Op::Return { value: None });
+            let getter_fn = add_func_named(&mut m, "get_phi_prop");
+            let b_gf = entry_of(&m, getter_fn);
+            emit_void(&mut m, b_gf, Op::Return { value: None });
+
+            let driver = add_func_named(&mut m, "phi_depth33_driver");
+            let cond = add_param(&mut m, driver, 0);
+            let ext_ctor = add_param(&mut m, driver, 1);
+            let b_entry = entry_of(&m, driver);
+            let b_left = add_block(&mut m, driver);
+            let b_right = add_block(&mut m, driver);
+            let b_join = add_block(&mut m, driver);
+
+            // Outer frame #0 pushed before branching; 32 inner frames pushed after `Phi`!
+            let _ = emit(
+                &mut m,
+                b_entry,
+                Op::NewLexEnv {
+                    parent: EnvBase::Current,
+                    num_vars: 1,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let empty_members = m.consts.push_array([]);
+            let base_cls = emit(
+                &mut m,
+                b_entry,
+                Op::DefineClass(Box::new(DefineClassData {
+                    ctor: base_ctor,
+                    heritage: None,
+                    members: empty_members,
+                    member_attrs: Vec::new(),
+                    count: 0,
+                })),
+            );
+            emit_void(
+                &mut m,
+                b_entry,
+                Op::CondBranch {
+                    cond,
+                    true_dest: b_left,
+                    false_dest: b_right,
+                },
+            );
+            link(&mut m, b_entry, b_left);
+            link(&mut m, b_entry, b_right);
+            emit_void(&mut m, b_left, Op::Branch { dest: b_join });
+            link(&mut m, b_left, b_join);
+            emit_void(&mut m, b_right, Op::Branch { dest: b_join });
+            link(&mut m, b_right, b_join);
+
+            let phi_ctor = emit(
+                &mut m,
+                b_join,
+                Op::Phi {
+                    entries: vec![
+                        PhiInput {
+                            edge: Edge {
+                                from: b_left,
+                                kind: EdgeKind::Normal,
+                            },
+                            value: base_cls,
+                        },
+                        PhiInput {
+                            edge: Edge {
+                                from: b_right,
+                                kind: EdgeKind::Normal,
+                            },
+                            value: ext_ctor,
+                        },
+                    ],
+                },
+            );
+            for _ in 0..32 {
+                let _ = emit(
+                    &mut m,
+                    b_join,
+                    Op::NewLexEnv {
+                        parent: EnvBase::Current,
+                        num_vars: 1,
+                        kind: LexEnvKind::Plain,
+                    },
+                );
+            }
+            emit_void(
+                &mut m,
+                b_join,
+                Op::PutLexVar {
+                    env: EnvBase::Current,
+                    level: 32,
+                    slot: 0,
+                    value: phi_ctor,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let loaded_ctor = emit(
+                &mut m,
+                b_join,
+                Op::GetLexVar {
+                    env: EnvBase::Current,
+                    level: 32,
+                    slot: 0,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            let sub_cls = emit(
+                &mut m,
+                b_join,
+                Op::DefineClass(Box::new(DefineClassData {
+                    ctor: sub_ctor,
+                    heritage: Some(loaded_ctor),
+                    members: empty_members,
+                    member_attrs: Vec::new(),
+                    count: 0,
+                })),
+            );
+            let sub_cls_iid = match m.value(sub_cls).expect("val").def {
+                ValueDef::Inst(i) => i,
+                other => panic!("expected inst, got {other:?}"),
+            };
+            let proto_sym = m.sym.intern("prototype");
+            let prop_sym = m.sym.intern("prop");
+            let prop_cid = m.consts.push(Const::String(prop_sym));
+            let prop_key = emit(&mut m, b_join, Op::LoadConst(prop_cid));
+            let undef_cid = m.consts.push(Const::Undefined);
+            let undef_val = emit(&mut m, b_join, Op::LoadConst(undef_cid));
+            let getter_clos = emit(
+                &mut m,
+                b_join,
+                Op::DefineFunc {
+                    body: getter_fn,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+            );
+            let proto_val = emit(
+                &mut m,
+                b_join,
+                Op::LoadProp {
+                    object: loaded_ctor,
+                    name: proto_sym,
+                },
+            );
+            let proto_attach_iid = InstId::new(m.insts.len() as u32);
+            let _ = emit(
+                &mut m,
+                b_join,
+                Op::DefineGetterSetterByValue {
+                    obj: proto_val,
+                    key: prop_key,
+                    getter: getter_clos,
+                    setter: undef_val,
+                    set_name: undef_val,
+                },
+            );
+            let static_attach_iid = InstId::new(m.insts.len() as u32);
+            let _ = emit(
+                &mut m,
+                b_join,
+                Op::DefineGetterSetterByValue {
+                    obj: loaded_ctor,
+                    key: prop_key,
+                    getter: getter_clos,
+                    setter: undef_val,
+                    set_name: undef_val,
+                },
+            );
+            emit_void(&mut m, b_join, Op::Return { value: None });
+
+            let links = ModuleLinkTable::build(&m);
+            let lex_env = StaticLexEnvIndex::build(&m, &links);
+            let model =
+                ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(&m, &links, &lex_env);
+            assert_eq!(model.class_super_site.get(&sub_cls_iid).copied(), None);
+            assert!(!model.is_sealed_accessor_attach(proto_attach_iid));
+            assert!(!model.is_sealed_accessor_attach(static_attach_iid));
+        }
+
+        // ── Part B: 33-class saturated `Phi` + dynamic `proto[k] = 1` invalidates 33rd class ──
+        {
+            let mut m = mk_module();
+            let getter_fn = add_func_named(&mut m, "get_33");
+            let bg = entry_of(&m, getter_fn);
+            emit_void(&mut m, bg, Op::Return { value: None });
+
+            let mut ctors = Vec::with_capacity(33);
+            for i in 0..33 {
+                let ct = add_func_named(&mut m, &format!("Cls33_{i}"));
+                let bc = entry_of(&m, ct);
+                emit_void(&mut m, bc, Op::Return { value: None });
+                ctors.push(ct);
+            }
+            let driver = add_func_named(&mut m, "sat_33_driver");
+            let disc = add_param(&mut m, driver, 0);
+            let dyn_key = add_param(&mut m, driver, 1);
+            let b_entry = entry_of(&m, driver);
+            let empty_members = m.consts.push_array([]);
+            let proto_sym = m.sym.intern("prototype");
+            let prop_sym = m.sym.intern("sealed_prop");
+            let prop_cid = m.consts.push(Const::String(prop_sym));
+            let prop_key = emit(&mut m, b_entry, Op::LoadConst(prop_cid));
+            let undef_cid = m.consts.push(Const::Undefined);
+            let undef_val = emit(&mut m, b_entry, Op::LoadConst(undef_cid));
+            let one_cid = m.consts.push(Const::Number(1.0f64.to_bits()));
+            let one_val = emit(&mut m, b_entry, Op::LoadConst(one_cid));
+            let getter_clos = emit(
+                &mut m,
+                b_entry,
+                Op::DefineFunc {
+                    body: getter_fn,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+            );
+
+            let mut cls_vals = Vec::with_capacity(33);
+            let mut cls_iids = Vec::with_capacity(33);
+            let mut attach_iids = Vec::with_capacity(33);
+            for &ct in &ctors {
+                let cv = emit(
+                    &mut m,
+                    b_entry,
+                    Op::DefineClass(Box::new(DefineClassData {
+                        ctor: ct,
+                        heritage: None,
+                        members: empty_members,
+                        member_attrs: Vec::new(),
+                        count: 0,
+                    })),
+                );
+                let ciid = match m.value(cv).expect("val").def {
+                    ValueDef::Inst(i) => i,
+                    other => panic!("expected inst, got {other:?}"),
+                };
+                let pv = emit(
+                    &mut m,
+                    b_entry,
+                    Op::LoadProp {
+                        object: cv,
+                        name: proto_sym,
+                    },
+                );
+                let att = InstId::new(m.insts.len() as u32);
+                let _ = emit(
+                    &mut m,
+                    b_entry,
+                    Op::DefineGetterSetterByValue {
+                        obj: pv,
+                        key: prop_key,
+                        getter: getter_clos,
+                        setter: undef_val,
+                        set_name: undef_val,
+                    },
+                );
+                cls_vals.push(cv);
+                cls_iids.push(ciid);
+                attach_iids.push(att);
+            }
+
+            let b_join = add_block(&mut m, driver);
+            let b_def = add_block(&mut m, driver);
+            let mut cases = Vec::with_capacity(32);
+            let mut phi_entries = Vec::with_capacity(33);
+            for (idx, &cv) in cls_vals[..32].iter().enumerate() {
+                let arm = add_block(&mut m, driver);
+                let c_cid = m.consts.push(Const::Int32(idx as u32));
+                cases.push(erek_ir::op::SwitchCase {
+                    value: c_cid,
+                    target: arm,
+                });
+                link(&mut m, b_entry, arm);
+                emit_void(&mut m, arm, Op::Branch { dest: b_join });
+                link(&mut m, arm, b_join);
+                phi_entries.push(PhiInput {
+                    edge: Edge {
+                        from: arm,
+                        kind: EdgeKind::Normal,
+                    },
+                    value: cv,
+                });
+            }
+            link(&mut m, b_entry, b_def);
+            emit_void(&mut m, b_def, Op::Branch { dest: b_join });
+            link(&mut m, b_def, b_join);
+            phi_entries.push(PhiInput {
+                edge: Edge {
+                    from: b_def,
+                    kind: EdgeKind::Normal,
+                },
+                value: cls_vals[32],
+            });
+            emit_void(
+                &mut m,
+                b_entry,
+                Op::Switch(Box::new(erek_ir::op::SwitchData {
+                    discriminant: disc,
+                    cases,
+                    default_dest: b_def,
+                })),
+            );
+
+            let merged_33_cls = emit(
+                &mut m,
+                b_join,
+                Op::Phi {
+                    entries: phi_entries,
+                },
+            );
+            let merged_proto = emit(
+                &mut m,
+                b_join,
+                Op::LoadProp {
+                    object: merged_33_cls,
+                    name: proto_sym,
+                },
+            );
+            emit_void(
+                &mut m,
+                b_join,
+                Op::StorePropDyn {
+                    object: merged_proto,
+                    key: dyn_key,
+                    value: one_val,
+                },
+            );
+            emit_void(&mut m, b_join, Op::Return { value: None });
+
+            let links = ModuleLinkTable::build(&m);
+            let lex_env = StaticLexEnvIndex::build(&m, &links);
+            let model =
+                ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(&m, &links, &lex_env);
+            assert!(
+                !model.is_sealed_accessor_attach(attach_iids[32]),
+                "33rd class prototype accessor must be unsealed under saturated StorePropDyn"
+            );
+            assert!(!model.accessors_of_class(cls_iids[32]).is_empty());
+            assert!(model.has_opaque_inst_member(cls_iids[32]));
+        }
+
+        // ── Part C: 70-hop reverse ESM relay + 66-deep `C65 -> ... -> C0 -> ExternalBase` hierarchy ──
+        {
+            let mut m = Module::new();
+            let hops = 70usize;
+            let exp_sym = m.sym.intern("RootViewCls");
+            let override_sym = m.sym.intern("customRenderHook");
+            let ext_base_sym = m.sym.intern("ExternalComponentBase");
+
+            // Create 70 ESM records in REVERSE order (`rec_69 .. rec_0`) so naive fixed-pass
+            // forward iteration (< 70 passes) could never relay `C0` from `rec_0` to `rec_69`!
+            let mut rec_classes = vec![ClassId::new(0); hops];
+            let mut rec_inits = vec![FuncId::new(0); hops];
+            for rev_idx in (0..hops).rev() {
+                let spec_str = format!("com.app/relay_{rev_idx}");
+                let desc_str = format!("L{spec_str};");
+                let rec_sym = m.sym.intern(&spec_str);
+                let desc_sym = m.sym.intern(&desc_str);
+                let cid = ClassId::new(m.classes.len() as u32);
+                let mut cd = ClassData::new(desc_sym, rec_sym);
+                cd.role = ClassRole::ModuleRecord;
+                m.classes.push(cd);
+
+                let init_sym = m.sym.intern(&format!("init_{rev_idx}"));
+                let fid = FuncId::new(m.functions.len() as u32);
+                let mut fd =
+                    erek_ir::function::FunctionData::new(cid, init_sym, FunctionKind::Function);
+                let bid = erek_ir::BlockId::new(m.blocks.len() as u32);
+                m.blocks.push(erek_ir::function::Block::default());
+                fd.blocks.push(bid);
+                m.functions.push(fd);
+                m.classes[cid.index()].methods.push(fid);
+
+                let esm = if rev_idx == 0 {
+                    EsModule {
+                        imports: Vec::new(),
+                        exports: vec![ExportDecl::Local {
+                            local_name: exp_sym,
+                            export_name: exp_sym,
+                        }],
+                        module_requests: Vec::new(),
+                    }
+                } else {
+                    let prev_spec = m.sym.intern(&format!("com.app/relay_{}", rev_idx - 1));
+                    EsModule {
+                        imports: vec![ImportDecl::Regular {
+                            local_name: exp_sym,
+                            import_name: exp_sym,
+                            module_request: prev_spec,
+                        }],
+                        exports: if rev_idx + 1 < hops {
+                            vec![ExportDecl::Local {
+                                local_name: exp_sym,
+                                export_name: exp_sym,
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                        module_requests: vec![ModuleRequest {
+                            specifier: prev_spec,
+                            lazy: false,
+                        }],
+                    }
+                };
+                let _ = m.add_module_record(ModuleRecord {
+                    name: rec_sym,
+                    owner_class: Some(cid),
+                    entry_func: Some(fid),
+                    kind: ModuleRecordKind::Esm(esm),
+                });
+                rec_classes[rev_idx] = cid;
+                rec_inits[rev_idx] = fid;
+            }
+
+            // Populate `rec_0`: defines `C0 extends ExternalComponentBase` + prototype method `customRenderHook`,
+            // and stores `C0` into local module var `0`.
+            let c0_ctor = add_func_named(&mut m, "C0_ctor");
+            let bc0 = entry_of(&m, c0_ctor);
+            emit_void(&mut m, bc0, Op::Return { value: None });
+            let override_fn = add_func_named(&mut m, "c0_override_fn");
+            let bof = entry_of(&m, override_fn);
+            emit_void(&mut m, bof, Op::Return { value: None });
+
+            let b0 = entry_of(&m, rec_inits[0]);
+            let ext_base_val = emit(
+                &mut m,
+                b0,
+                Op::TryGetGlobal {
+                    name: ext_base_sym,
+                    default: None,
+                },
+            );
+            let empty_members = m.consts.push_array([]);
+            let c0_val = emit(
+                &mut m,
+                b0,
+                Op::DefineClass(Box::new(DefineClassData {
+                    ctor: c0_ctor,
+                    heritage: Some(ext_base_val),
+                    members: empty_members,
+                    member_attrs: Vec::new(),
+                    count: 0,
+                })),
+            );
+            let c0_iid = match m.value(c0_val).expect("val").def {
+                ValueDef::Inst(i) => i,
+                other => panic!("expected inst, got {other:?}"),
+            };
+            let proto_sym = m.sym.intern("prototype");
+            let c0_proto = emit(
+                &mut m,
+                b0,
+                Op::LoadProp {
+                    object: c0_val,
+                    name: proto_sym,
+                },
+            );
+            let ov_clos = emit(
+                &mut m,
+                b0,
+                Op::DefineFunc {
+                    body: override_fn,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+            );
+            let _ = emit(
+                &mut m,
+                b0,
+                Op::DefineMethod {
+                    object: c0_proto,
+                    name: override_sym,
+                    func: ov_clos,
+                    length: 0,
+                },
+            );
+            emit_void(
+                &mut m,
+                b0,
+                Op::StoreModuleVar {
+                    index: 0,
+                    value: c0_val,
+                },
+            );
+            emit_void(&mut m, b0, Op::Return { value: None });
+
+            // Populate intermediate hops `rec_1 .. rec_68`: `LoadModuleVar(External, 0) -> Mov -> StoreModuleVar(0)`.
+            for &hop_init in &rec_inits[1..(hops - 1)] {
+                let bh = entry_of(&m, hop_init);
+                let imp = emit(
+                    &mut m,
+                    bh,
+                    Op::LoadModuleVar {
+                        index: 0,
+                        kind: ModuleVarKind::External,
+                    },
+                );
+                let relayed = emit(&mut m, bh, Op::Mov { src: imp });
+                emit_void(
+                    &mut m,
+                    bh,
+                    Op::StoreModuleVar {
+                        index: 0,
+                        value: relayed,
+                    },
+                );
+                emit_void(&mut m, bh, Op::Return { value: None });
+            }
+
+            // Populate `rec_69`: loads `C0` after 69 cross-record hops + 1 local hop = 70 module/Mov hops,
+            // and builds `C1 -> C0`, `C2 -> C1`, ..., `C65 -> C64` (66 internal classes deep!).
+            let mut chain_ctors = Vec::with_capacity(65);
+            for d in 1..=65 {
+                let ct = add_func_named(&mut m, &format!("C{d}_ctor"));
+                let bct = entry_of(&m, ct);
+                emit_void(&mut m, bct, Op::Return { value: None });
+                chain_ctors.push(ct);
+            }
+            let b_last = entry_of(&m, rec_inits[hops - 1]);
+            let mut prev_cls_val = emit(
+                &mut m,
+                b_last,
+                Op::LoadModuleVar {
+                    index: 0,
+                    kind: ModuleVarKind::External,
+                },
+            );
+            let mut c_iids = vec![c0_iid];
+            for &ct in &chain_ctors {
+                let cv = emit(
+                    &mut m,
+                    b_last,
+                    Op::DefineClass(Box::new(DefineClassData {
+                        ctor: ct,
+                        heritage: Some(prev_cls_val),
+                        members: empty_members,
+                        member_attrs: Vec::new(),
+                        count: 0,
+                    })),
+                );
+                let ciid = match m.value(cv).expect("val").def {
+                    ValueDef::Inst(i) => i,
+                    other => panic!("expected inst, got {other:?}"),
+                };
+                c_iids.push(ciid);
+                prev_cls_val = cv;
+            }
+            emit_void(&mut m, b_last, Op::Return { value: None });
+
+            let links = ModuleLinkTable::build(&m);
+            let lex_env = StaticLexEnvIndex::build(&m, &links);
+            let model =
+                ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(&m, &links, &lex_env);
+
+            for d in 1..=65 {
+                assert_eq!(
+                    model.class_super_site.get(&c_iids[d]).copied(),
+                    Some(c_iids[d - 1]),
+                    "missing superclass link at depth {d}"
+                );
+            }
+            let c65_iid = c_iids[65];
+            assert!(
+                model.view_hierarchy_defines_member(c65_iid, override_sym),
+                "66-deep class chain must discover C0's override without hitting a 64-class cap"
+            );
+        }
+    }
+
+    #[test]
+    fn phi_with_external_ctor_invalidates_unrelated_accessors_and_named_bridges_in_o1() {
+        use crate::testutil::{
+            add_block, add_func_named, add_param, emit, emit_void, entry_of, link, mk_module,
+        };
+        use erek_ir::op::PhiInput;
+        use erek_ir::{DefineClassData, Edge, EdgeKind};
+
+        // 1. Dynamic `StoreOwnPropDyn(K.prototype, key, val)` where `K = Phi(A, externalCtor)`
+        //    (`may_unknown == true, saturated == false, sites == [A]`) must unseal
+        //    unrelated class `B`'s prototype getter while preserving its positive
+        //    accessor entry (`has_opaque_inst_member == true`) without touching
+        //    static accessors or expanding `opaque_inst_member_classes` across all classes.
+        {
+            let mut m = mk_module();
+            let a_ctor = add_func_named(&mut m, "ClsA");
+            let ba = entry_of(&m, a_ctor);
+            emit_void(&mut m, ba, Op::Return { value: None });
+            let b_ctor = add_func_named(&mut m, "ClsB");
+            let bb_ctor = entry_of(&m, b_ctor);
+            emit_void(&mut m, bb_ctor, Op::Return { value: None });
+            let getter_fn = add_func_named(&mut m, "get_x");
+            let bg = entry_of(&m, getter_fn);
+            emit_void(&mut m, bg, Op::Return { value: None });
+
+            // Put the dynamic store in `fn_writer` BEFORE `fn_defs` defines `B` + attaches getter
+            // so post-scan batch invalidation handles arbitrary function declaration order.
+            let fn_writer = add_func_named(&mut m, "fn_writer");
+            let cond = add_param(&mut m, fn_writer, 0);
+            let ext_ctor = add_param(&mut m, fn_writer, 1);
+            let dyn_key = add_param(&mut m, fn_writer, 2);
+            let fn_defs = add_func_named(&mut m, "fn_defs");
+
+            let empty_members = m.consts.push_array([]);
+            let proto_sym = m.sym.intern("prototype");
+            let prop_x = m.sym.intern("x");
+            let prop_s = m.sym.intern("stat");
+
+            let bw_entry = entry_of(&m, fn_writer);
+            let bw_l = add_block(&mut m, fn_writer);
+            let bw_r = add_block(&mut m, fn_writer);
+            let bw_j = add_block(&mut m, fn_writer);
+            let cls_a = emit(
+                &mut m,
+                bw_entry,
+                Op::DefineClass(Box::new(DefineClassData {
+                    ctor: a_ctor,
+                    heritage: None,
+                    members: empty_members,
+                    member_attrs: Vec::new(),
+                    count: 0,
+                })),
+            );
+            emit_void(
+                &mut m,
+                bw_entry,
+                Op::CondBranch {
+                    cond,
+                    true_dest: bw_l,
+                    false_dest: bw_r,
+                },
+            );
+            link(&mut m, bw_entry, bw_l);
+            link(&mut m, bw_entry, bw_r);
+            emit_void(&mut m, bw_l, Op::Branch { dest: bw_j });
+            link(&mut m, bw_l, bw_j);
+            emit_void(&mut m, bw_r, Op::Branch { dest: bw_j });
+            link(&mut m, bw_r, bw_j);
+
+            let k_ctor = emit(
+                &mut m,
+                bw_j,
+                Op::Phi {
+                    entries: vec![
+                        PhiInput {
+                            edge: Edge {
+                                from: bw_l,
+                                kind: EdgeKind::Normal,
+                            },
+                            value: cls_a,
+                        },
+                        PhiInput {
+                            edge: Edge {
+                                from: bw_r,
+                                kind: EdgeKind::Normal,
+                            },
+                            value: ext_ctor,
+                        },
+                    ],
+                },
+            );
+            let k_proto = emit(
+                &mut m,
+                bw_j,
+                Op::LoadProp {
+                    object: k_ctor,
+                    name: proto_sym,
+                },
+            );
+            emit_void(
+                &mut m,
+                bw_j,
+                Op::StoreOwnPropDyn {
+                    object: k_proto,
+                    key: dyn_key,
+                    value: ext_ctor,
+                    kind: erek_ir::op::OwnStoreKind::OwnProp,
+                },
+            );
+            emit_void(&mut m, bw_j, Op::Return { value: None });
+
+            let bd = entry_of(&m, fn_defs);
+            let b_cls_iid = InstId::new(m.insts.len() as u32);
+            let cls_b = emit(
+                &mut m,
+                bd,
+                Op::DefineClass(Box::new(DefineClassData {
+                    ctor: b_ctor,
+                    heritage: None,
+                    members: empty_members,
+                    member_attrs: Vec::new(),
+                    count: 0,
+                })),
+            );
+            let b_proto = emit(
+                &mut m,
+                bd,
+                Op::LoadProp {
+                    object: cls_b,
+                    name: proto_sym,
+                },
+            );
+            let x_cid = m.consts.push(Const::String(prop_x));
+            let x_key = emit(&mut m, bd, Op::LoadConst(x_cid));
+            let s_cid = m.consts.push(Const::String(prop_s));
+            let s_key = emit(&mut m, bd, Op::LoadConst(s_cid));
+            let undef_cid = m.consts.push(Const::Undefined);
+            let undef_val = emit(&mut m, bd, Op::LoadConst(undef_cid));
+            let g_clos = emit(
+                &mut m,
+                bd,
+                Op::DefineFunc {
+                    body: getter_fn,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+            );
+            let proto_att = InstId::new(m.insts.len() as u32);
+            let _ = emit(
+                &mut m,
+                bd,
+                Op::DefineGetterSetterByValue {
+                    obj: b_proto,
+                    key: x_key,
+                    getter: g_clos,
+                    setter: undef_val,
+                    set_name: undef_val,
+                },
+            );
+            let static_att = InstId::new(m.insts.len() as u32);
+            let _ = emit(
+                &mut m,
+                bd,
+                Op::DefineGetterSetterByValue {
+                    obj: cls_b,
+                    key: s_key,
+                    getter: g_clos,
+                    setter: undef_val,
+                    set_name: undef_val,
+                },
+            );
+            emit_void(&mut m, bd, Op::Return { value: None });
+
+            let model = ReactiveModelIndex::from_es_accessors(&m);
+            assert!(!model.is_sealed_accessor_attach(proto_att));
+            assert!(
+                model
+                    .non_bridge_accessor_on(b_cls_iid, false, prop_x)
+                    .is_some()
+            );
+            assert!(model.is_sealed_accessor_attach(static_att));
+            assert!(
+                model
+                    .non_bridge_accessor_on(b_cls_iid, true, prop_s)
+                    .is_some()
+            );
+            assert!(model.global_opaque_inst_members);
+            assert!(model.opaque_inst_member_classes.is_empty());
+            assert!(model.has_opaque_inst_member(b_cls_iid));
+            assert!(model.view_hierarchy_defines_member(b_cls_iid, prop_x));
+        }
+
+        // 2. Named `StoreProp(K.prototype, "x", fn)` where `K = Phi(A, externalCtor)`
+        //    records `x` in `global_own_non_bridge_inst_member_syms` in `O(1)` (`0` per-class
+        //    entries) and shadows inherited reactive bridges on unrelated `SubB extends BaseB`.
+        {
+            let mut m = mk_module();
+            let a_ctor = add_func_named(&mut m, "NamedA");
+            let ba = entry_of(&m, a_ctor);
+            emit_void(&mut m, ba, Op::Return { value: None });
+            let base_b_ctor = add_func_named(&mut m, "BaseB");
+            let b_base = entry_of(&m, base_b_ctor);
+            emit_void(&mut m, b_base, Op::Return { value: None });
+            let sub_b_ctor = add_func_named(&mut m, "SubB");
+            let b_sub = entry_of(&m, sub_b_ctor);
+            emit_void(&mut m, b_sub, Op::Return { value: None });
+            let bridge_getter = add_func_named(&mut m, "bridge_get");
+            let b_bg = entry_of(&m, bridge_getter);
+            emit_void(&mut m, b_bg, Op::Return { value: None });
+
+            let driver = add_func_named(&mut m, "named_uncertain_proto_driver");
+            let cond = add_param(&mut m, driver, 0);
+            let ext_ctor = add_param(&mut m, driver, 1);
+            let b0 = entry_of(&m, driver);
+            let bl = add_block(&mut m, driver);
+            let br = add_block(&mut m, driver);
+            let bj = add_block(&mut m, driver);
+
+            let empty_members = m.consts.push_array([]);
+            let cls_a = emit(
+                &mut m,
+                b0,
+                Op::DefineClass(Box::new(DefineClassData {
+                    ctor: a_ctor,
+                    heritage: None,
+                    members: empty_members,
+                    member_attrs: Vec::new(),
+                    count: 0,
+                })),
+            );
+            let base_b_iid = InstId::new(m.insts.len() as u32);
+            let base_b = emit(
+                &mut m,
+                b0,
+                Op::DefineClass(Box::new(DefineClassData {
+                    ctor: base_b_ctor,
+                    heritage: None,
+                    members: empty_members,
+                    member_attrs: Vec::new(),
+                    count: 0,
+                })),
+            );
+            let sub_b_iid = InstId::new(m.insts.len() as u32);
+            let _sub_b = emit(
+                &mut m,
+                b0,
+                Op::DefineClass(Box::new(DefineClassData {
+                    ctor: sub_b_ctor,
+                    heritage: Some(base_b),
+                    members: empty_members,
+                    member_attrs: Vec::new(),
+                    count: 0,
+                })),
+            );
+            emit_void(
+                &mut m,
+                b0,
+                Op::CondBranch {
+                    cond,
+                    true_dest: bl,
+                    false_dest: br,
+                },
+            );
+            link(&mut m, b0, bl);
+            link(&mut m, b0, br);
+            emit_void(&mut m, bl, Op::Branch { dest: bj });
+            link(&mut m, bl, bj);
+            emit_void(&mut m, br, Op::Branch { dest: bj });
+            link(&mut m, br, bj);
+
+            let k_ctor = emit(
+                &mut m,
+                bj,
+                Op::Phi {
+                    entries: vec![
+                        PhiInput {
+                            edge: Edge {
+                                from: bl,
+                                kind: EdgeKind::Normal,
+                            },
+                            value: cls_a,
+                        },
+                        PhiInput {
+                            edge: Edge {
+                                from: br,
+                                kind: EdgeKind::Normal,
+                            },
+                            value: ext_ctor,
+                        },
+                    ],
+                },
+            );
+            let proto_sym = m.sym.intern("prototype");
+            let prop_x = m.sym.intern("x");
+            let prop_y = m.sym.intern("y");
+            let backing_x = m.sym.intern("__x");
+            let backing_y = m.sym.intern("__y");
+            let k_proto = emit(
+                &mut m,
+                bj,
+                Op::LoadProp {
+                    object: k_ctor,
+                    name: proto_sym,
+                },
+            );
+            emit_void(
+                &mut m,
+                bj,
+                Op::StoreProp {
+                    object: k_proto,
+                    name: prop_x,
+                    value: ext_ctor,
+                },
+            );
+            emit_void(&mut m, bj, Op::Return { value: None });
+
+            let mut model = ReactiveModelIndex::from_es_accessors(&m);
+            assert_eq!(model.global_own_non_bridge_inst_member_syms.len(), 1);
+            assert!(model.own_non_bridge_inst_members.is_empty());
+            assert!(model.has_own_non_bridge_inst_member(sub_b_iid, prop_x));
+            assert!(!model.has_own_non_bridge_inst_member(sub_b_iid, prop_y));
+            assert!(!model.has_definite_own_non_bridge_inst_member(sub_b_iid, prop_x));
+            assert!(model.may_override_inst_member(sub_b_iid, prop_x));
+            assert!(!model.may_override_inst_member(sub_b_iid, prop_y));
+            assert!(model.view_hierarchy_defines_member(sub_b_iid, prop_x));
+
+            model.bridges_by_class_prop.insert(
+                (base_b_iid, prop_x),
+                ReactiveAccessorBridge {
+                    class_site: base_b_iid,
+                    prop: prop_x,
+                    backing_prop: backing_x,
+                    getter: bridge_getter,
+                    setter: None,
+                    unwraps_observed: false,
+                },
+            );
+            model.bridges_by_class_prop.insert(
+                (base_b_iid, prop_y),
+                ReactiveAccessorBridge {
+                    class_site: base_b_iid,
+                    prop: prop_y,
+                    backing_prop: backing_y,
+                    getter: bridge_getter,
+                    setter: None,
+                    unwraps_observed: false,
+                },
+            );
+            model.rebuild_derived_tables();
+            // Uncertain prototype writes (`may_override_inst_member`) must NOT erase
+            // positive inherited bridges on `SubB`; only definite own members stop
+            // `bridge_on` inheritance.
+            assert!(model.bridge_on(sub_b_iid, prop_x).is_some());
+            assert!(model.bridge_on(sub_b_iid, prop_y).is_some());
+            assert!(model.bridge_may_be_overridden_on(sub_b_iid, prop_x));
+            assert!(!model.bridge_may_be_overridden_on(sub_b_iid, prop_y));
+
+            model
+                .own_non_bridge_inst_members
+                .insert((sub_b_iid, prop_x));
+            assert!(model.has_definite_own_non_bridge_inst_member(sub_b_iid, prop_x));
+            assert_eq!(model.bridge_on(sub_b_iid, prop_x), None);
+        }
     }
 }

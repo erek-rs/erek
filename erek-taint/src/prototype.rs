@@ -194,6 +194,9 @@ fn is_async_promise_func(module: &Module, fid: FuncId) -> bool {
     ) {
         return false;
     }
+    // Soundness of bounded 4-inst prologue window (#166): `AsyncFunctionEnter` is emitted
+    // in the entry prologue; returning `false` conservatively omits the non-exclusive
+    // `Promise.prototype.*` receiver hint and falls through to `NamedNativeKeep` / `UnknownKeep`.
     fd.blocks.first().is_some_and(|&entry_b| {
         module.block(entry_b).is_some_and(|bb| {
             bb.insts.iter().take(4).any(|&iid| {

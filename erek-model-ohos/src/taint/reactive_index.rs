@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use erek_analysis::callgraph::reactive::{ChannelDomain, ReactiveWrapperKind};
 use erek_analysis::dataflow::const_string_sym;
-use erek_analysis::dataflow::heap::peel_movs;
 use erek_analysis::dataflow::ifds::CallGraphOracle;
 use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy};
 use erek_ir::{CallKind, ClassId, FuncId, InstId, Op, Sym, ValueDef, ValueId};
@@ -16,17 +15,18 @@ use erek_taint::reactive::{
     WrapperCandidateSite, channel_sym, channel_sym_or_any, context_sym, scoped_param_sym,
 };
 
-use crate::reactive::OhosChannelDomains;
 use crate::reactive::arkui_v2::{ArkUiV2Scan, V2ContextPropSpec, scan_arkui_v2};
+use crate::reactive::{OhosChannelDomains, PeeledVals};
 
 use super::ohos_sdk::{
-    is_nullish_val, is_observed_get_raw_object, is_plausible_view_this_recv, is_sdk_storage_ident,
+    is_observed_get_raw_object, is_plausible_view_this_recv, is_sdk_storage_ident,
     is_storage_bookkeeping_method_name, member_call_recv_and_name,
 };
 use super::reactive_props::associate_reactive_props_and_readers;
 use super::storage::{LocalStoragePreScan, collect_local_storage_and_shadowing};
 
 pub(super) struct HarvestedPass1 {
+    pub(super) peeled: PeeledVals,
     pub(super) idx: ReactiveTaintIndex,
     pub(super) pre_scan: LocalStoragePreScan,
     pub(super) confirmed_channel_has_calls: HashSet<InstId>,
@@ -86,6 +86,7 @@ fn harvest_pass1(
     let oracle = ctx.oracle;
     let global_stores = ctx.global_stores;
 
+    let peeled = PeeledVals::build(module);
     let mut idx = ReactiveTaintIndex::from_reactive_model_bridges(module, prop_idx);
     let owned_v2_scan;
     let v2_scan: &ArkUiV2Scan = match ctx
@@ -146,14 +147,14 @@ fn harvest_pass1(
                                 value: mval,
                                 ..
                             } => {
-                                let pobj = peel_movs(module, *object);
+                                let pobj = peeled.mov(*object);
                                 if let Some(&csite) = v2_scan
                                     .proto_to_cls
                                     .get(object)
                                     .or_else(|| v2_scan.proto_to_cls.get(&pobj))
                                     && let Some(mfid) = peel_closure_func_with_policy(
                                         module,
-                                        *mval,
+                                        peeled.get(*mval),
                                         CarrierPolicy::METHOD_OR_CLOSURE,
                                     )
                                     && let Some(slot) = idx.func_class_sites.get_mut(mfid.index())
@@ -183,7 +184,7 @@ fn harvest_pass1(
                         Some(Op::DefineFunc { body, .. }) => Some(*body),
                         Some(Op::AllocClosure { func }) => peel_closure_func_with_policy(
                             module,
-                            *func,
+                            peeled.get(*func),
                             CarrierPolicy::CALLABLE_NO_GENERATORS,
                         ),
                         _ => None,
@@ -228,6 +229,8 @@ fn harvest_pass1(
     let mut synched_two_way_by_site: HashMap<InstId, ValueId> = HashMap::new();
     let mut synched_two_way_val_map: HashMap<ValueId, (InstId, ValueId)> = HashMap::new();
     let mut storage_handles: HashMap<InstId, ChannelHandleInfo> = HashMap::new();
+    let mut uncertain_reactive_calls: Vec<InstId> = Vec::new();
+    let mut uncertain_handle_vals: Vec<ValueId> = Vec::new();
     let mut bookkeeping_noop_calls: HashSet<InstId> = HashSet::new();
     let local_storage_new_calls = if pre_scan.local_storage_shadowed {
         HashSet::new()
@@ -251,7 +254,7 @@ fn harvest_pass1(
             .collect();
         sorted_inits.sort_by_key(|&(i, _)| i);
         for (new_iid, init_v) in sorted_inits {
-            let p_init = peel_movs(module, init_v);
+            let p_init = peeled.mov(init_v);
             if let Some(ValueDef::Inst(alloc_iid)) = module.value(p_init).map(|v| v.def)
                 && matches!(
                     module.inst(alloc_iid).map(|i| &i.op),
@@ -278,7 +281,7 @@ fn harvest_pass1(
                                     value,
                                     ..
                                 },
-                            ) if peel_movs(module, *object) == p_init => {
+                            ) if peeled.mov(*object) == p_init => {
                                 channel_value_operands.push(ChannelValueWrite::new(
                                     channel_sym(ls_dom, *name),
                                     new_iid,
@@ -290,7 +293,7 @@ fn harvest_pass1(
                                 | Op::StoreOwnPropDyn {
                                     object, key, value, ..
                                 },
-                            ) if peel_movs(module, *object) == p_init => {
+                            ) if peeled.mov(*object) == p_init => {
                                 let ssym = channel_sym_or_any(
                                     ls_dom,
                                     prop_idx.resolve_const_string_sym(module, *key),
@@ -316,7 +319,7 @@ fn harvest_pass1(
     let view_hier_opt =
         if module.sym.get("initParam").is_some() || module.sym.get("updateParam").is_some() {
             Some(super::hierarchy::LocalViewHierarchy::build_for_pass1(
-                ctx, v2_scan,
+                ctx, v2_scan, &peeled,
             ))
         } else {
             None
@@ -349,19 +352,23 @@ fn harvest_pass1(
                         kind,
                     } => {
                         if let Some(wkind) = prop_idx.wrapper_kind(iid) {
-                            wrapper_sites.insert(iid);
-                            if let Some(res) = inst.result {
-                                wrapper_val_sites.insert(res);
-                            }
                             match wkind {
                                 ReactiveWrapperKind::ObservedLocal
                                 | ReactiveWrapperKind::SynchedOneWay
                                 | ReactiveWrapperKind::SynchedObjectLink => {
+                                    wrapper_sites.insert(iid);
+                                    if let Some(res) = inst.result {
+                                        wrapper_val_sites.insert(res);
+                                    }
                                     if let Some(&init_v) = args.first() {
                                         wrapper_init_args.insert(iid, init_v);
                                     }
                                 }
                                 ReactiveWrapperKind::SynchedTwoWay => {
+                                    wrapper_sites.insert(iid);
+                                    if let Some(res) = inst.result {
+                                        wrapper_val_sites.insert(res);
+                                    }
                                     if let Some(&init_v) = args.first() {
                                         wrapper_init_args.insert(iid, init_v);
                                         synched_two_way_inits.push((iid, init_v));
@@ -372,6 +379,10 @@ fn harvest_pass1(
                                     }
                                 }
                                 ReactiveWrapperKind::ContextConsume { alias } => {
+                                    wrapper_sites.insert(iid);
+                                    if let Some(res) = inst.result {
+                                        wrapper_val_sites.insert(res);
+                                    }
                                     let psym = context_sym(alias);
                                     consume_calls.insert(iid, psym);
                                     channel_read_calls.insert(iid, psym);
@@ -386,13 +397,21 @@ fn harvest_pass1(
                                     }
                                 }
                                 ReactiveWrapperKind::ChannelBacked => {
-                                    let r_and_n = member_call_recv_and_name(module, *callee, *this);
+                                    let r_and_n = member_call_recv_and_name(
+                                        module,
+                                        peeled.get(*callee),
+                                        this.map(|t| peeled.get(t)),
+                                    );
                                     if is_view_fn
                                         && let Some((recv_obj, "initializeConsume")) = r_and_n
-                                        && is_plausible_view_this_recv(module, recv_obj)
+                                        && is_plausible_view_this_recv(module, peeled.get(recv_obj))
                                     {
+                                        wrapper_sites.insert(iid);
+                                        if let Some(res) = inst.result {
+                                            wrapper_val_sites.insert(res);
+                                        }
                                         let alias_opt = args.first().and_then(|&a0| {
-                                            if is_nullish_val(module, a0) {
+                                            if peeled.is_nullish(module, a0) {
                                                 args.get(1).and_then(|&a1| {
                                                     prop_idx.resolve_const_string_sym(module, a1)
                                                 })
@@ -414,31 +433,65 @@ fn harvest_pass1(
                                         }
                                     } else {
                                         let mname = r_and_n.map(|(_, n)| n);
-                                        let ch = match r_and_n {
+                                        let (ch, is_confirmed_recv) = match r_and_n {
                                             Some((
-                                                _,
+                                                recv_obj,
                                                 "createLocalStorageLink" | "createLocalStorageProp",
-                                            )) => ls_dom,
+                                            )) => (
+                                                ls_dom,
+                                                !pre_scan.local_storage_shadowed
+                                                    && is_view_fn
+                                                    && is_plausible_view_this_recv(
+                                                        module,
+                                                        peeled.get(recv_obj),
+                                                    ),
+                                            ),
                                             Some((
-                                                _,
+                                                recv_obj,
                                                 "createStorageLink" | "createStorageProp",
-                                            )) => app_dom,
-                                            Some((recv_obj, _))
-                                                if is_sdk_storage_ident(
-                                                    module,
-                                                    links,
-                                                    global_stores,
-                                                    f_cid,
-                                                    recv_obj,
-                                                ) == Some("LocalStorage")
-                                                    || pre_scan.is_local_storage_instance_at(
-                                                        oracle, recv_obj, iid,
-                                                    ) =>
-                                            {
-                                                ls_dom
-                                            }
-                                            _ => app_dom,
+                                            )) => (
+                                                app_dom,
+                                                !pre_scan.app_storage_shadowed
+                                                    && is_view_fn
+                                                    && is_plausible_view_this_recv(
+                                                        module,
+                                                        peeled.get(recv_obj),
+                                                    ),
+                                            ),
+                                            Some((recv_obj, _)) => match is_sdk_storage_ident(
+                                                module,
+                                                links,
+                                                global_stores,
+                                                f_cid,
+                                                peeled.get(recv_obj),
+                                            ) {
+                                                Some("LocalStorage") => {
+                                                    (ls_dom, !pre_scan.local_storage_shadowed)
+                                                }
+                                                Some("AppStorage") => {
+                                                    (app_dom, !pre_scan.app_storage_shadowed)
+                                                }
+                                                _ if pre_scan.is_local_storage_instance_at(
+                                                    oracle, recv_obj, iid,
+                                                ) =>
+                                                {
+                                                    (ls_dom, true)
+                                                }
+                                                _ if pre_scan.may_be_local_storage_instance_at(
+                                                    oracle, recv_obj, iid,
+                                                ) =>
+                                                {
+                                                    (ls_dom, false)
+                                                }
+                                                _ => (app_dom, false),
+                                            },
+                                            None => (app_dom, false),
                                         };
+                                        if is_confirmed_recv {
+                                            wrapper_sites.insert(iid);
+                                        } else {
+                                            uncertain_reactive_calls.push(iid);
+                                        }
                                         let is_two_way_link = matches!(
                                             mname,
                                             Some(
@@ -450,6 +503,8 @@ fn harvest_pass1(
                                                     | "Ref"
                                                     | "setAndLink"
                                                     | "SetAndLink"
+                                                    | "setAndRef"
+                                                    | "SetAndRef"
                                             )
                                         );
                                         let has_default_arg = !matches!(
@@ -485,6 +540,11 @@ fn harvest_pass1(
                                                 .push(ChannelValueWrite::new(ssym, iid, init_v));
                                         }
                                         if let Some(res) = inst.result {
+                                            if is_confirmed_recv {
+                                                wrapper_val_sites.insert(res);
+                                            } else {
+                                                uncertain_handle_vals.push(res);
+                                            }
                                             push_sym_uniq(&mut readable_wrapper_vals, res, ssym);
                                             if is_two_way_link {
                                                 push_sym_uniq(
@@ -504,14 +564,18 @@ fn harvest_pass1(
                             if is_view_fn
                                 && args.len() >= 2
                                 && let Some((recv_obj, "addProvidedVar")) =
-                                    member_call_recv_and_name(module, *callee, *this)
-                                && is_plausible_view_this_recv(module, recv_obj)
+                                    member_call_recv_and_name(
+                                        module,
+                                        peeled.get(*callee),
+                                        this.map(|t| peeled.get(t)),
+                                    )
+                                && is_plausible_view_this_recv(module, peeled.get(recv_obj))
                             {
                                 let psym = prop_idx
                                     .resolve_const_string_sym(module, args[0])
                                     .map_or(CONTEXT_ANY_SYM, context_sym);
                                 provide_calls.insert(iid, ContextProviderLink::new(psym, args[1]));
-                                let p_arg = peel_movs(module, args[1]);
+                                let p_arg = peeled.mov(args[1]);
                                 if wrapper_val_sites.contains(&p_arg) {
                                     if let Some(ValueDef::Inst(wiid)) =
                                         module.value(p_arg).map(|v| v.def)
@@ -560,41 +624,54 @@ fn harvest_pass1(
                                     links,
                                     global_stores,
                                     f_cid,
-                                    *callee,
+                                    peeled.get(*callee),
                                 )
                             {
                                 get_raw_object_calls.insert(iid, args[0]);
                                 continue;
                             }
 
-                            if let Some((recv_obj, mname)) =
-                                member_call_recv_and_name(module, *callee, *this)
-                            {
-                                let recv_channel = match is_sdk_storage_ident(
+                            if let Some((recv_obj, mname)) = member_call_recv_and_name(
+                                module,
+                                peeled.get(*callee),
+                                this.map(|t| peeled.get(t)),
+                            ) {
+                                let (recv_channel, is_confirmed_recv) = match is_sdk_storage_ident(
                                     module,
                                     links,
                                     global_stores,
                                     f_cid,
-                                    recv_obj,
+                                    peeled.get(recv_obj),
                                 ) {
                                     Some("AppStorage") if !pre_scan.app_storage_shadowed => {
-                                        Some(app_dom)
+                                        (Some(app_dom), true)
                                     }
                                     Some("LocalStorage") if !pre_scan.local_storage_shadowed => {
-                                        Some(ls_dom)
+                                        (Some(ls_dom), true)
                                     }
                                     _ if pre_scan
                                         .is_local_storage_instance_at(oracle, recv_obj, iid) =>
                                     {
-                                        Some(ls_dom)
+                                        (Some(ls_dom), true)
                                     }
-                                    _ => None,
+                                    _ if pre_scan.may_be_local_storage_instance_at(
+                                        oracle, recv_obj, iid,
+                                    ) =>
+                                    {
+                                        (Some(ls_dom), false)
+                                    }
+                                    _ => (None, false),
                                 };
                                 if let Some(ch) = recv_channel {
                                     if is_storage_bookkeeping_method_name(mname) {
-                                        bookkeeping_noop_calls.insert(iid);
-                                        if matches!(mname, "has" | "Has" | "hasProp" | "HasProp") {
-                                            confirmed_channel_has_calls.insert(iid);
+                                        if is_confirmed_recv {
+                                            bookkeeping_noop_calls.insert(iid);
+                                            if matches!(
+                                                mname,
+                                                "has" | "Has" | "hasProp" | "HasProp"
+                                            ) {
+                                                confirmed_channel_has_calls.insert(iid);
+                                            }
                                         }
                                     } else {
                                         match mname {
@@ -606,7 +683,11 @@ fn harvest_pass1(
                                                             module, args[0],
                                                         ),
                                                     );
-                                                    confirmed_storage_writes.insert(iid, ch);
+                                                    if is_confirmed_recv {
+                                                        confirmed_storage_writes.insert(iid, ch);
+                                                    } else {
+                                                        uncertain_reactive_calls.push(iid);
+                                                    }
                                                     channel_write_calls
                                                         .entry(iid)
                                                         .or_default()
@@ -616,7 +697,7 @@ fn harvest_pass1(
                                                     channel_value_operands.push(
                                                         ChannelValueWrite::new(ssym, iid, args[1]),
                                                     );
-                                                } else {
+                                                } else if is_confirmed_recv {
                                                     bookkeeping_noop_calls.insert(iid);
                                                 }
                                             }
@@ -628,15 +709,19 @@ fn harvest_pass1(
                                                             module, args[0],
                                                         ),
                                                     );
-                                                    confirmed_storage_reads.insert(iid, ch);
+                                                    if is_confirmed_recv {
+                                                        confirmed_storage_reads.insert(iid, ch);
+                                                    } else {
+                                                        uncertain_reactive_calls.push(iid);
+                                                    }
                                                     channel_read_calls.insert(iid, ssym);
-                                                } else {
+                                                } else if is_confirmed_recv {
                                                     bookkeeping_noop_calls.insert(iid);
                                                 }
                                             }
                                             "link" | "Link" | "ref" | "Ref" | "prop" | "Prop"
-                                            | "setAndLink" | "SetAndLink" | "setAndProp"
-                                            | "SetAndProp" => {
+                                            | "setAndLink" | "SetAndLink" | "setAndRef"
+                                            | "SetAndRef" | "setAndProp" | "SetAndProp" => {
                                                 if !args.is_empty() {
                                                     let is_two_way = matches!(
                                                         mname,
@@ -646,6 +731,8 @@ fn harvest_pass1(
                                                             | "Ref"
                                                             | "setAndLink"
                                                             | "SetAndLink"
+                                                            | "setAndRef"
+                                                            | "SetAndRef"
                                                     );
                                                     let ssym = channel_sym_or_any(
                                                         ch,
@@ -653,7 +740,11 @@ fn harvest_pass1(
                                                             module, args[0],
                                                         ),
                                                     );
-                                                    wrapper_sites.insert(iid);
+                                                    if is_confirmed_recv {
+                                                        wrapper_sites.insert(iid);
+                                                    } else {
+                                                        uncertain_reactive_calls.push(iid);
+                                                    }
                                                     storage_handles.insert(
                                                         iid,
                                                         ChannelHandleInfo {
@@ -673,6 +764,8 @@ fn harvest_pass1(
                                                         mname,
                                                         "setAndLink"
                                                             | "SetAndLink"
+                                                            | "setAndRef"
+                                                            | "SetAndRef"
                                                             | "setAndProp"
                                                             | "SetAndProp"
                                                     ) && let Some(&init_v) = args.get(1)
@@ -691,7 +784,11 @@ fn harvest_pass1(
                                                         );
                                                     }
                                                     if let Some(res) = inst.result {
-                                                        wrapper_val_sites.insert(res);
+                                                        if is_confirmed_recv {
+                                                            wrapper_val_sites.insert(res);
+                                                        } else {
+                                                            uncertain_handle_vals.push(res);
+                                                        }
                                                         push_sym_uniq(
                                                             &mut readable_wrapper_vals,
                                                             res,
@@ -705,7 +802,7 @@ fn harvest_pass1(
                                                             );
                                                         }
                                                     }
-                                                } else {
+                                                } else if is_confirmed_recv {
                                                     bookkeeping_noop_calls.insert(iid);
                                                 }
                                             }
@@ -723,18 +820,26 @@ fn harvest_pass1(
                                         })
                                     })
                                 {
-                                    let ks = oracle.known_sites_at(recv_obj, iid);
-                                    if !ks.is_empty() {
+                                    let info = oracle.site_info_at(recv_obj, iid);
+                                    if !info.sites.is_empty() && !info.has_unknown {
                                         let mut targets: BTreeSet<(ClassId, InstId)> =
                                             BTreeSet::new();
-                                        let all_child_views = ks.iter().all(|s| {
-                                            if !matches!(
-                                                module.inst(s).map(|i| &i.op),
-                                                Some(Op::Call {
-                                                    kind: CallKind::New,
-                                                    ..
-                                                })
-                                            ) {
+                                        let all_child_views = info.sites.iter().all(|s| {
+                                            let Some(Op::Call {
+                                                callee: new_cal,
+                                                kind: CallKind::New,
+                                                ..
+                                            }) = module.inst(s).map(|i| &i.op)
+                                            else {
+                                                return false;
+                                            };
+                                            let pnew_cal = peeled.mov(*new_cal);
+                                            if view_hier.may_unknown_cls.contains(new_cal)
+                                                || view_hier.may_unknown_cls.contains(&pnew_cal)
+                                                || view_hier.saturated_val_cls.contains(new_cal)
+                                                || view_hier.saturated_val_cls.contains(&pnew_cal)
+                                                || oracle.site_info_at(*new_cal, s).has_unknown
+                                            {
                                                 return false;
                                             }
                                             let cals = ctx.callgraph.callees_of_call_at(s);
@@ -785,7 +890,7 @@ fn harvest_pass1(
                     }
                     Op::StoreProp { name, value, .. }
                     | Op::StoreOwnPropName { name, value, .. } => {
-                        let pv = peel_movs(module, *value);
+                        let pv = peeled.mov(*value);
                         if wrapper_val_sites.contains(&pv) {
                             idx.backing_props.insert(*name);
                         }
@@ -926,8 +1031,24 @@ fn harvest_pass1(
     for (&iid, &cls_v) in &v2_scan.tslib_class_decorate_2arg_calls {
         get_raw_object_calls.insert(iid, cls_v);
     }
+    let def_prop_acc_by_inst = v2_scan.index_define_property_accessors_by_inst();
     for &iid in &v2_scan.decorator_bookkeeping_calls {
-        bookkeeping_noop_calls.insert(iid);
+        let export_bookkeeping = !v2_scan.non_generic_define_property_calls.contains(&iid)
+            || v2_scan.any_define_property_accessor_at(&def_prop_acc_by_inst, iid, |acc| {
+                !acc.is_static
+                    && prop_idx.is_sealed_accessor_attach(iid)
+                    && !prop_idx.may_override_inst_member(acc.class_site, acc.prop)
+                    && prop_idx
+                        .bridges_by_class_prop
+                        .get(&(acc.class_site, acc.prop))
+                        .is_some_and(|b| {
+                            acc.getter.is_none_or(|g| g == b.getter)
+                                && acc.setter.is_none_or(|s| b.setter == Some(s))
+                        })
+            });
+        if export_bookkeeping {
+            bookkeeping_noop_calls.insert(iid);
+        }
     }
     for &iid in &v2_scan.v2_synthetic_monitor_calls {
         bookkeeping_noop_calls.insert(iid);
@@ -1058,10 +1179,20 @@ fn harvest_pass1(
     consume_provider_links.dedup();
 
     idx.channel_handles = storage_handles;
+    for &iid in &uncertain_reactive_calls {
+        idx.mark_uncertain_reactive_call(iid);
+    }
+    for &v in &uncertain_handle_vals {
+        idx.mark_uncertain_handle_carrier(v);
+    }
     let (val_handles, handle_prop_stores) =
         idx.propagate_channel_handle_vals(module, links, static_lex_env);
+    for &v in &uncertain_handle_vals {
+        idx.mark_uncertain_handle_carrier(v);
+    }
 
     Ok(HarvestedPass1 {
+        peeled,
         idx,
         pre_scan,
         confirmed_channel_has_calls,

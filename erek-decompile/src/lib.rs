@@ -142,6 +142,7 @@ pub mod emit;
 pub(crate) mod expr;
 pub mod fitness;
 pub(crate) mod folds;
+pub(crate) mod ident_set_dag;
 pub(crate) mod legalize;
 pub(crate) mod names;
 pub mod recover;

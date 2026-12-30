@@ -20,8 +20,8 @@ use erek_ir::op::{BinOp, CallKind, UnOp};
 use crate::consts::{ConstMethodRefCache, sym_str};
 use crate::emit::{PreparedFunc, escaped_temps};
 use crate::expr::{Expr, Lit, LogicalOp};
-use crate::folds::{expr_children, leaf_exprs};
-use crate::legalize::{is_ident_name, is_legal_ident, sanitize};
+use crate::folds::{leaf_exprs, push_expr_children};
+use crate::legalize::{is_ident_name, is_legal_ident, sanitize, sanitize_cow};
 use crate::recover::Stmt;
 use crate::structure::{Leaf, SNode};
 
@@ -154,6 +154,7 @@ pub(crate) fn match_enum_marker_leaf(leaf: &Leaf) -> Option<FuncId> {
 #[must_use]
 pub(crate) fn desugar_ts_enums_in_batch(
     module: &Module,
+    summary: Option<&crate::names::ModuleDesugarSummary>,
     method_refs: &ConstMethodRefCache,
     batch: &mut BTreeMap<FuncId, PreparedFunc>,
 ) -> BTreeMap<FuncId, TsEnumDecl> {
@@ -174,10 +175,13 @@ pub(crate) fn desugar_ts_enums_in_batch(
         );
     }
 
-    // 2. Parse single-use candidate enum initializer bodies.
+    // 2. Parse single-use candidate enum initializer bodies (checking both
+    //    batch-local and module-wide `ModuleDesugarSummary` reference counts so
+    //    shared helper closures are never misclassified under tight `BatchLimits`).
     let mut candidates: BTreeMap<FuncId, Vec<(String, Expr)>> = BTreeMap::new();
     for (&fid, prep) in batch.iter() {
-        if closure_refs.get(&fid) == Some(&1)
+        if !summary.is_some_and(|s| s.is_multi_or_non_closure_ref(fid))
+            && closure_refs.get(&fid) == Some(&1)
             && !non_closure_refs.contains(&fid)
             && let Some(members) = parse_enum_closure_body(prep)
         {
@@ -216,17 +220,19 @@ pub(crate) fn desugar_ts_enums_in_batch(
     recovered
 }
 
-fn count_func_refs_in_nodes(
-    nodes: &[SNode],
+fn count_func_refs_in_nodes<'a>(
+    nodes: &'a [SNode],
     method_refs: &ConstMethodRefCache,
     closure_refs: &mut HashMap<FuncId, usize>,
     non_closure_refs: &mut HashSet<FuncId>,
 ) {
-    let count_expr = |root: &Expr,
-                      closure_refs: &mut HashMap<FuncId, usize>,
-                      non_closure_refs: &mut HashSet<FuncId>| {
-        let mut stack = vec![root];
-        while let Some(cur) = stack.pop() {
+    let mut estack: Vec<&'a Expr> = Vec::new();
+    let mut count_expr = |root: &'a Expr,
+                          closure_refs: &mut HashMap<FuncId, usize>,
+                          non_closure_refs: &mut HashSet<FuncId>| {
+        estack.clear();
+        estack.push(root);
+        while let Some(cur) = estack.pop() {
             match cur {
                 Expr::Closure { body, .. } => {
                     *closure_refs.entry(*body).or_insert(0) += 1;
@@ -261,7 +267,7 @@ fn count_func_refs_in_nodes(
                 }
                 _ => {}
             }
-            stack.extend(expr_children(cur));
+            push_expr_children(cur, &mut estack);
         }
     };
 
@@ -352,11 +358,16 @@ fn collect_lit_method_refs(root: &Lit, out: &mut HashSet<FuncId>) {
     }
 }
 
-fn ident_or_temp(e: &Expr) -> Option<String> {
+#[inline]
+fn ident_or_temp_cow(e: &Expr) -> Option<std::borrow::Cow<'_, str>> {
     match e {
-        Expr::Ident(n) | Expr::Temp { name: n, .. } => Some(sanitize(n)),
+        Expr::Ident(n) | Expr::Temp { name: n, .. } => Some(sanitize_cow(n)),
         _ => None,
     }
+}
+
+fn ident_or_temp(e: &Expr) -> Option<String> {
+    ident_or_temp_cow(e).map(std::borrow::Cow::into_owned)
 }
 
 fn numeric_value_of(e: &Expr) -> Option<f64> {
@@ -971,9 +982,14 @@ impl LocalNameCensus {
         let mut stack = vec![root];
         while let Some(cur) = stack.pop() {
             if let Expr::Ident(n) | Expr::Temp { name: n, .. } = cur {
-                *self.reads.entry(sanitize(n)).or_insert(0) += 1;
+                let clean = sanitize_cow(n);
+                if let Some(slot) = self.reads.get_mut(clean.as_ref()) {
+                    *slot += 1;
+                } else {
+                    self.reads.insert(clean.into_owned(), 1);
+                }
             }
-            stack.extend(expr_children(cur));
+            push_expr_children(cur, &mut stack);
         }
     }
 }
@@ -1313,11 +1329,11 @@ fn leaf_writes_ident(leaf: &Leaf, target: &str) -> bool {
             | Stmt::LexStore { name, .. }
             | Stmt::ModuleStore { name, .. }
             | Stmt::GlobalStore { name, .. },
-        ) => sanitize(name) == target,
+        ) => sanitize_cow(name) == target,
         Leaf::Destructure { keys, rest, .. } => {
-            sanitize(rest) == target || keys.iter().any(|(_, t)| sanitize(t) == target)
+            sanitize_cow(rest) == target || keys.iter().any(|(_, t)| sanitize_cow(t) == target)
         }
-        Leaf::ObjDestructure { keys, .. } => keys.iter().any(|(_, t)| sanitize(t) == target),
+        Leaf::ObjDestructure { keys, .. } => keys.iter().any(|(_, t)| sanitize_cow(t) == target),
         Leaf::Raw(_) => false,
     }
 }
@@ -1646,26 +1662,30 @@ fn make_enum_marker_leaf(fn_id: FuncId, enum_name: &str) -> Leaf {
 }
 
 fn leaf_reads_ident(leaf: &Leaf, target: &str) -> bool {
+    let mut stack = Vec::new();
     for e in leaf_exprs(leaf) {
-        let mut stack = vec![e];
+        stack.clear();
+        stack.push(e);
         while let Some(cur) = stack.pop() {
-            if ident_or_temp(cur).as_deref() == Some(target) {
+            if ident_or_temp_cow(cur).as_deref() == Some(target) {
                 return true;
             }
-            stack.extend(expr_children(cur));
+            push_expr_children(cur, &mut stack);
         }
     }
     false
 }
 
-fn snode_reads_ident(node: &SNode, target: &str) -> bool {
-    let expr_reads = |root: &Expr| -> bool {
-        let mut estack = vec![root];
+fn snode_reads_ident<'a>(node: &'a SNode, target: &str) -> bool {
+    let mut estack: Vec<&'a Expr> = Vec::new();
+    let mut expr_reads = |root: &'a Expr| -> bool {
+        estack.clear();
+        estack.push(root);
         while let Some(cur) = estack.pop() {
-            if ident_or_temp(cur).as_deref() == Some(target) {
+            if ident_or_temp_cow(cur).as_deref() == Some(target) {
                 return true;
             }
-            estack.extend(expr_children(cur));
+            push_expr_children(cur, &mut estack);
         }
         false
     };
@@ -1689,7 +1709,7 @@ fn snode_reads_ident(node: &SNode, target: &str) -> bool {
                 stack.extend(then.iter());
             }
             SNode::While { cond, body, .. } => {
-                if cond.as_ref().is_some_and(expr_reads) {
+                if cond.as_ref().is_some_and(&mut expr_reads) {
                     return true;
                 }
                 stack.extend(body.iter());
@@ -1734,7 +1754,7 @@ fn snode_reads_ident(node: &SNode, target: &str) -> bool {
                     return true;
                 }
                 for c in cases {
-                    if c.tests.iter().any(expr_reads) {
+                    if c.tests.iter().any(&mut expr_reads) {
                         return true;
                     }
                     stack.extend(c.body.iter());

@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use erek_analysis::dataflow::const_string_sym;
-use erek_analysis::dataflow::heap::{AllocSiteSet, FieldKey, peel_movs};
+use erek_analysis::dataflow::heap::{AllocSiteSet, FieldKey};
 use erek_analysis::dataflow::ifds::CallGraphOracle;
 use erek_ir::{CallKind, FuncId, InstId, Module, Op, ValueDef, ValueId};
 use erek_taint::platform::ReactiveTaintViewCtx;
@@ -14,6 +14,8 @@ use erek_taint::reactive::{
     ParamSyncCallInfo, ReactiveTaintIndex, RenderClosureInfo, RenderClosureKind,
 };
 
+use crate::reactive::PeeledVals;
+
 use super::hierarchy::{
     LocalViewHierarchy, is_modeled_sdk_view_method_name, is_view_bookkeeping_method_name,
 };
@@ -21,8 +23,8 @@ use super::lazy_datasource::{has_closure_arg_at, resolve_lazy_datasource_get_dat
 use super::ohos_sdk::{is_ohos_lifecycle_method_name, is_sdk_storage_ident};
 
 #[inline]
-fn is_global_object(module: &Module, v: ValueId) -> bool {
-    let root = peel_movs(module, v);
+fn is_global_object(peeled: &PeeledVals, module: &Module, v: ValueId) -> bool {
+    let root = peeled.mov(v);
     let Some(ValueDef::Inst(iid)) = module.value(root).map(|val| val.def) else {
         return false;
     };
@@ -35,6 +37,7 @@ pub(super) fn populate_ohos_view_edges(
     edges: &mut BTreeMap<InstId, Vec<FuncId>>,
 ) {
     let module = ctx.module();
+    let peeled = PeeledVals::build(module);
     let owned_v2_scan;
     let v2_scan: &crate::reactive::arkui_v2::ArkUiV2Scan = match ctx
         .facts()
@@ -48,7 +51,7 @@ pub(super) fn populate_ohos_view_edges(
             &owned_v2_scan
         }
     };
-    let view_hier = LocalViewHierarchy::build(ctx, v2_scan);
+    let view_hier = LocalViewHierarchy::build_with_peeled(ctx, v2_scan, &peeled);
 
     let mut synthetic_idx = 0u32;
     let mut lazy_creates: HashMap<InstId, LazyIterCreateInfo> = HashMap::new();
@@ -66,7 +69,7 @@ pub(super) fn populate_ohos_view_edges(
     bookkeeping_noop_calls.retain(|&iid| !ctx.call_has_body_callee(iid));
 
     let is_fresh_user_obj = |v: ValueId| -> bool {
-        let pv = peel_movs(module, v);
+        let pv = peeled.mov(v);
         matches!(
             module.value(pv).and_then(|val| match val.def {
                 ValueDef::Inst(oi) => module.inst(oi).map(|i| &i.op),
@@ -103,7 +106,9 @@ pub(super) fn populate_ohos_view_edges(
                     Op::StoreProp { object, name, .. }
                     | Op::StoreOwnPropName { object, name, .. }
                     | Op::DefineMethod { object, name, .. } => {
-                        if !is_fresh_user_obj(*object) && !is_global_object(module, *object) {
+                        if !is_fresh_user_obj(*object)
+                            && !is_global_object(&peeled, module, *object)
+                        {
                             match module.sym.resolve(*name) {
                                 Some("create" | "pop") => shadowed_create = true,
                                 Some("animateTo") => shadowed_animate_to = true,
@@ -151,82 +156,148 @@ pub(super) fn populate_ohos_view_edges(
                 return;
             }
             let entry = edges.entry(call_iid).or_default();
-            for &f in funcs {
-                if !entry.contains(&f) {
-                    entry.push(f);
-                }
-            }
-            entry.sort();
+            entry.extend_from_slice(funcs);
+            entry.sort_unstable();
+            entry.dedup();
         };
 
-    let resolve_view_cb_or_method =
-        |cls_site: InstId, recv_this: ValueId, cb_val: ValueId, call_iid: InstId| -> Vec<FuncId> {
-            let mut cbs: BTreeSet<FuncId> = BTreeSet::new();
-            {
-                let oracle = ctx.oracle();
-                for f in erek_taint::gap::resolve_callback_funcs(module, &oracle, cb_val, call_iid)
-                {
-                    cbs.insert(f);
+    let resolve_view_cb_or_method = |cls_sites: &[InstId],
+                                     is_sat_view_fn: bool,
+                                     recv_this: ValueId,
+                                     cb_val: ValueId,
+                                     call_iid: InstId,
+                                     allow_method_name_str: bool|
+     -> Vec<FuncId> {
+        let mut cbs: BTreeSet<FuncId> = BTreeSet::new();
+        let mut gap_visiting: HashSet<ValueId> = HashSet::new();
+        let oracle = ctx.oracle();
+        erek_taint::gap::resolve_callback_funcs_into(
+            module,
+            &oracle,
+            cb_val,
+            call_iid,
+            &mut gap_visiting,
+            &mut cbs,
+        );
+        let precv_this = peeled.mov(recv_this);
+        let root_cb = peeled.mov(cb_val);
+        let mut stack = vec![cb_val];
+        let mut seen: HashSet<ValueId> = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            let pv = peeled.mov(cur);
+            if !seen.insert(pv) {
+                continue;
+            }
+            if allow_method_name_str && let Some(msym) = const_string_sym(module, pv) {
+                for &cs in cls_sites {
+                    for wf in view_hier.resolve_view_method_targets(cs, msym) {
+                        cbs.insert(wf);
+                    }
+                }
+                if is_sat_view_fn {
+                    cbs.extend(
+                        view_hier
+                            .resolve_saturated_view_method_targets(msym)
+                            .iter()
+                            .copied(),
+                    );
                 }
             }
-            let mut stack = vec![cb_val];
-            let mut seen: Vec<ValueId> = Vec::new();
-            while let Some(cur) = stack.pop() {
-                let pv = peel_movs(module, cur);
-                if seen.contains(&pv) || seen.len() >= 16 {
-                    continue;
+            let Some(ValueDef::Inst(diid)) = module.value(pv).map(|v| v.def) else {
+                if pv != root_cb {
+                    erek_taint::gap::resolve_callback_funcs_into(
+                        module,
+                        &oracle,
+                        pv,
+                        call_iid,
+                        &mut gap_visiting,
+                        &mut cbs,
+                    );
                 }
-                seen.push(pv);
-                let Some(ValueDef::Inst(diid)) = module.value(pv).map(|v| v.def) else {
-                    continue;
-                };
-                let Some(dinst) = module.inst(diid) else {
-                    continue;
-                };
-                match &dinst.op {
-                    Op::Phi { entries } => {
-                        for entry in entries {
-                            stack.push(entry.value);
-                        }
+                continue;
+            };
+            let Some(dinst) = module.inst(diid) else {
+                continue;
+            };
+            let is_relay_op = matches!(
+                dinst.op,
+                Op::Phi { .. }
+                    | Op::Mov { .. }
+                    | Op::CheckCast { .. }
+                    | Op::ThrowUndefinedIfHole { .. }
+                    | Op::ThrowUndefinedIfHoleWithName { .. }
+            );
+            if !is_relay_op && pv != root_cb {
+                erek_taint::gap::resolve_callback_funcs_into(
+                    module,
+                    &oracle,
+                    pv,
+                    call_iid,
+                    &mut gap_visiting,
+                    &mut cbs,
+                );
+            }
+            match &dinst.op {
+                Op::Phi { entries } => {
+                    for entry in entries {
+                        stack.push(entry.value);
                     }
-                    Op::LoadProp {
-                        object: cb_recv,
-                        name: msym,
-                    } => {
-                        if peel_movs(module, *cb_recv) == peel_movs(module, recv_this)
-                            || ctx.local_alias_evidence(*cb_recv, recv_this, call_iid)
-                        {
-                            for f in view_hier.resolve_view_method_targets(cls_site, *msym) {
+                }
+                Op::CheckCast { val: value, .. }
+                | Op::ThrowUndefinedIfHole { value, .. }
+                | Op::ThrowUndefinedIfHoleWithName { value, .. } => {
+                    stack.push(*value);
+                }
+                Op::LoadProp {
+                    object: cb_recv,
+                    name: msym,
+                } => {
+                    if peeled.mov(*cb_recv) == precv_this
+                        || ctx.local_alias_evidence(*cb_recv, recv_this, call_iid)
+                    {
+                        for &cs in cls_sites {
+                            for f in view_hier.resolve_view_method_targets(cs, *msym) {
                                 cbs.insert(f);
                             }
                         }
+                        if is_sat_view_fn {
+                            cbs.extend(
+                                view_hier
+                                    .resolve_saturated_view_method_targets(*msym)
+                                    .iter()
+                                    .copied(),
+                            );
+                        }
                     }
-                    Op::LoadPropDyn {
-                        object: cb_recv,
-                        key,
-                    } => {
-                        if let Some(msym) = const_string_sym(module, *key)
-                            && (peel_movs(module, *cb_recv) == peel_movs(module, recv_this)
-                                || ctx.local_alias_evidence(*cb_recv, recv_this, call_iid))
-                        {
-                            for f in view_hier.resolve_view_method_targets(cls_site, msym) {
+                }
+                Op::LoadPropDyn {
+                    object: cb_recv,
+                    key,
+                } => {
+                    if let Some(msym) = const_string_sym(module, peeled.mov(*key))
+                        && (peeled.mov(*cb_recv) == precv_this
+                            || ctx.local_alias_evidence(*cb_recv, recv_this, call_iid))
+                    {
+                        for &cs in cls_sites {
+                            for f in view_hier.resolve_view_method_targets(cs, msym) {
                                 cbs.insert(f);
                             }
                         }
+                        if is_sat_view_fn {
+                            cbs.extend(
+                                view_hier
+                                    .resolve_saturated_view_method_targets(msym)
+                                    .iter()
+                                    .copied(),
+                            );
+                        }
                     }
-                    _ => {}
                 }
+                _ => {}
             }
-            for &f in ctx.callgraph().callees_of_call_at(call_iid) {
-                if module
-                    .func(f)
-                    .is_some_and(|cfd| !cfd.is_external && !cfd.blocks.is_empty())
-                {
-                    cbs.insert(f);
-                }
-            }
-            cbs.into_iter().collect()
-        };
+        }
+        cbs.into_iter().collect()
+    };
 
     for (fi, fd) in module.functions.iter().enumerate() {
         let fid = FuncId::new(fi as u32);
@@ -234,7 +305,10 @@ pub(super) fn populate_ohos_view_edges(
             continue;
         }
         let f_cid = ctx.links().func_class(fid).unwrap_or(fd.class_id);
-        let view_cls_opt = view_hier.view_func_class_site.get(&fid).copied();
+        let view_owners = view_hier.view_func_owners(fid);
+        let is_sat_view_fn = view_hier.is_saturated_view_func(fid);
+        let view_owners_sealed =
+            !view_owners.is_empty() && !is_sat_view_fn && !view_hier.has_non_view_owner(fid);
         let mut open_creates: Vec<InstId> = Vec::new();
         let mut paired: HashMap<InstId, InstId> = HashMap::new();
         let mut fn_creates: Vec<InstId> = Vec::new();
@@ -277,8 +351,8 @@ pub(super) fn populate_ohos_view_edges(
                     ..
                 } = &inst.op
                     && !ctx.call_has_body_callee(iid)
-                    && let Some(ctor_fid) =
-                        view_hier.is_direct_sdk_super_ctor_call(module, fid, *kind, *callee)
+                    && let Some(ctor_fid) = view_hier
+                        .is_direct_sdk_super_ctor_call(&peeled, module, fid, *kind, *callee)
                 {
                     let own_this = this.or_else(|| ctx.ctor_this_of(ctor_fid));
                     if let Some(ot) = own_this {
@@ -299,14 +373,13 @@ pub(super) fn populate_ohos_view_edges(
                 } = &inst.op
                     && !ctx.call_has_body_callee(iid)
                 {
-                    let pcal = peel_movs(module, *callee);
+                    let pcal = peeled.mov(*callee);
                     if let Some(ValueDef::Inst(load_iid)) = module.value(pcal).map(|v| v.def)
                         && let Some(Op::LoadSuper {
                             key: erek_ir::op::SuperKey::Name(method_sym),
                             this_value,
                         }) = module.inst(load_iid).map(|i| &i.op)
-                        && this
-                            .is_none_or(|t| peel_movs(module, t) == peel_movs(module, *this_value))
+                        && this.is_none_or(|t| peeled.mov(t) == peeled.mov(*this_value))
                         && let Some(&cls_site) = view_hier.sdk_func_class_site.get(&fid)
                         && !view_hier.ambiguous_sdk_funcs.contains(&fid)
                         && (view_hier.is_view_class_site(cls_site)
@@ -314,7 +387,7 @@ pub(super) fn populate_ohos_view_edges(
                                 .sym
                                 .resolve(*method_sym)
                                 .is_some_and(is_ohos_lifecycle_method_name))
-                        && view_hier.is_sdk_this_at(ctx, fid, iid, *this_value)
+                        && view_hier.is_sdk_this_at(&peeled, ctx, fid, iid, *this_value)
                         && !view_hier
                             .is_method_defined_in_strict_superclasses(cls_site, *method_sym)
                         && !has_closure_arg_at(ctx, iid, args)
@@ -333,7 +406,7 @@ pub(super) fn populate_ohos_view_edges(
                     continue;
                 };
 
-                let pcal = peel_movs(module, *callee);
+                let pcal = peeled.mov(*callee);
                 let Some(ValueDef::Inst(load_iid)) = module.value(pcal).map(|v| v.def) else {
                     continue;
                 };
@@ -344,8 +417,8 @@ pub(super) fn populate_ohos_view_edges(
                 else {
                     continue;
                 };
-                let recv_obj = peel_movs(module, *raw_recv);
-                if this.is_some_and(|t| peel_movs(module, t) != recv_obj) {
+                let recv_obj = peeled.mov(*raw_recv);
+                if this.is_some_and(|t| peeled.mov(t) != recv_obj) {
                     continue;
                 }
                 let Some(mname) = module.sym.resolve(*method_sym) else {
@@ -395,21 +468,27 @@ pub(super) fn populate_ohos_view_edges(
                                             object: w_owner,
                                             name: rprop,
                                         }) if index.backing_props.contains(rprop)
-                                            || (view_cls_opt.is_some_and(|cs| {
-                                                view_hier.is_view_this_at(ctx, fid, iid, *w_owner)
-                                                    && !view_hier
+                                            || (view_owners_sealed
+                                                && module
+                                                    .sym
+                                                    .resolve(*rprop)
+                                                    .is_some_and(|s| s.starts_with("__") && s.len() > 2)
+                                                && view_hier.is_view_this_at(
+                                                    &peeled, ctx, fid, iid, *w_owner,
+                                                )
+                                                && view_owners.iter().all(|&cs| {
+                                                    !view_hier
                                                         .is_method_overridden_in_hierarchy(cs, *rprop)
-                                            }) && module
-                                                .sym
-                                                .resolve(*rprop)
-                                                .is_some_and(|s| s.starts_with("__") && s.len() > 2))
+                                                }))
                                     )
                             }
                             _ => false,
                         }
                         || {
-                            let ks = ctx.oracle().known_sites_at(recv_obj, iid);
-                            !ks.is_empty() && ks.iter().all(|s| index.wrapper_sites.contains(&s))
+                            let info = ctx.oracle().site_info_at(recv_obj, iid);
+                            !info.sites.is_empty()
+                                && !info.has_unknown
+                                && info.sites.iter().all(|s| index.wrapper_sites.contains(&s))
                         };
                     if is_wrapper {
                         bookkeeping_noop_calls.insert(iid);
@@ -417,174 +496,316 @@ pub(super) fn populate_ohos_view_edges(
                     }
                 }
 
-                // 3) `ViewPU` / `ViewV2` / `View` / `BaseCustomDialog` instance calls on `this`.
-                if let Some(cls_site) = view_cls_opt
-                    && is_modeled_sdk_view_method_name(mname)
-                    && view_hier.is_view_this_at(ctx, fid, iid, recv_obj)
-                    && !view_hier.is_method_overridden_in_hierarchy(cls_site, *method_sym)
-                {
-                    match mname {
-                        "declareWatch" if args.len() >= 2 => {
-                            let mut watch_funcs =
-                                resolve_view_cb_or_method(cls_site, recv_obj, args[1], iid);
-                            if watch_funcs.is_empty()
-                                && let Some(msym) = const_string_sym(module, args[1])
-                            {
-                                watch_funcs = view_hier.resolve_view_method_targets(cls_site, msym);
-                            }
-                            insert_gap_callees(edges, iid, &watch_funcs);
-                            declare_watch_calls.insert(
-                                iid,
-                                DeclareWatchInfo {
-                                    recv_this: this.unwrap_or(*raw_recv),
-                                    prop_arg: args[0],
-                                    watch_funcs,
-                                },
-                            );
-                            continue;
-                        }
-                        "observeComponentCreation" | "observeComponentCreation2"
-                            if !args.is_empty() =>
-                        {
-                            let cb_funcs =
-                                resolve_view_cb_or_method(cls_site, recv_obj, args[0], iid);
-                            insert_gap_callees(edges, iid, &cb_funcs);
-                            render_closure_calls.insert(
-                                iid,
-                                RenderClosureInfo {
-                                    kind: RenderClosureKind::ObserveComponent,
-                                    cb_funcs,
-                                },
-                            );
-                            continue;
-                        }
-                        "observeRecycleComponentCreation" if args.len() >= 2 => {
-                            let cb_funcs =
-                                resolve_view_cb_or_method(cls_site, recv_obj, args[1], iid);
-                            insert_gap_callees(edges, iid, &cb_funcs);
-                            render_closure_calls.insert(
-                                iid,
-                                RenderClosureInfo {
-                                    kind: RenderClosureKind::IfElseBranch,
-                                    cb_funcs,
-                                },
-                            );
-                            continue;
-                        }
-                        "ifElseBranchUpdateFunction" if args.len() >= 2 => {
-                            let cb_funcs =
-                                resolve_view_cb_or_method(cls_site, recv_obj, args[1], iid);
-                            insert_gap_callees(edges, iid, &cb_funcs);
-                            render_closure_calls.insert(
-                                iid,
-                                RenderClosureInfo {
-                                    kind: RenderClosureKind::IfElseBranch,
-                                    cb_funcs,
-                                },
-                            );
-                            continue;
-                        }
-                        "forEachUpdateFunction" if args.len() >= 3 => {
-                            let mut gen_set: BTreeSet<FuncId> = BTreeSet::new();
-                            for f in resolve_view_cb_or_method(cls_site, recv_obj, args[2], iid) {
-                                gen_set.insert(f);
-                            }
-                            if let Some(&kg_v) = args.get(3) {
-                                for f in resolve_view_cb_or_method(cls_site, recv_obj, kg_v, iid) {
-                                    gen_set.insert(f);
+                // 3) `ViewPU` / `ViewV2` / `View` / `BaseCustomDialog` instance calls on `this` or may-View receivers.
+                if is_modeled_sdk_view_method_name(mname) {
+                    let recv_info =
+                        view_hier.may_view_this_info_at(&peeled, ctx, fid, iid, recv_obj);
+                    let may_view_this = recv_info.definite_view_this
+                        || !recv_info.candidate_view_sites.is_empty()
+                        || recv_info.is_saturated;
+                    if may_view_this {
+                        let all_owners_unoverridden = recv_info.definite_view_this
+                            && recv_info.owners_sealed
+                            && recv_info.candidate_view_sites.iter().all(|&cs| {
+                                !view_hier.is_method_overridden_in_hierarchy(cs, *method_sym)
+                            });
+                        let any_candidate_owner_unoverridden = recv_info.is_saturated
+                            || recv_info.candidate_view_sites.iter().any(|&cs| {
+                                !view_hier.is_method_overridden_on_or_above(cs, *method_sym)
+                            });
+                        let mark_uncertain = !recv_info.definite_view_this
+                            || !recv_info.owners_sealed
+                            || !all_owners_unoverridden;
+                        if !all_owners_unoverridden {
+                            let cg_cals = ctx.callgraph().callees_of_call_at(iid);
+                            let mut ov_set: BTreeSet<FuncId> = BTreeSet::new();
+                            for &cs in &recv_info.candidate_view_sites {
+                                for f in view_hier.resolve_view_method_targets(cs, *method_sym) {
+                                    if !cg_cals.contains(&f) {
+                                        ov_set.insert(f);
+                                    }
                                 }
                             }
-                            let gen_funcs: Vec<FuncId> = gen_set.into_iter().collect();
-                            insert_gap_callees(edges, iid, &gen_funcs);
-                            foreach_update_calls.insert(
-                                iid,
-                                ForEachUpdateInfo {
-                                    arr: args[1],
-                                    gen_funcs,
-                                    wrap_field: None,
-                                },
-                            );
-                            continue;
+                            if recv_info.is_saturated {
+                                for &f in
+                                    view_hier.resolve_saturated_view_method_targets(*method_sym)
+                                {
+                                    if !cg_cals.contains(&f) {
+                                        ov_set.insert(f);
+                                    }
+                                }
+                            }
+                            if !ov_set.is_empty() {
+                                let ov_funcs: Vec<FuncId> = ov_set.into_iter().collect();
+                                insert_gap_callees(edges, iid, &ov_funcs);
+                            }
                         }
-                        "initParam" | "updateParam"
-                            if args.len() >= 2 && !ctx.call_has_body_callee(iid) =>
-                        {
-                            let key = match const_string_sym(module, args[0]) {
-                                Some(sym) => FieldKey::Named(sym),
-                                None => FieldKey::AnyDynamic,
-                            };
-                            param_sync_calls.insert(
-                                iid,
-                                ParamSyncCallInfo {
-                                    recv_this: this.unwrap_or(*raw_recv),
-                                    key,
-                                    val: args[1],
-                                },
-                            );
-                            continue;
+                        match mname {
+                            "declareWatch"
+                                if any_candidate_owner_unoverridden && args.len() >= 2 =>
+                            {
+                                let watch_funcs = resolve_view_cb_or_method(
+                                    &recv_info.candidate_view_sites,
+                                    recv_info.is_saturated,
+                                    recv_obj,
+                                    args[1],
+                                    iid,
+                                    true,
+                                );
+                                insert_gap_callees(edges, iid, &watch_funcs);
+                                declare_watch_calls.insert(
+                                    iid,
+                                    DeclareWatchInfo {
+                                        recv_this: this.unwrap_or(*raw_recv),
+                                        prop_arg: args[0],
+                                        watch_funcs,
+                                    },
+                                );
+                                if mark_uncertain {
+                                    index.mark_uncertain_reactive_call(iid);
+                                }
+                                continue;
+                            }
+                            "observeComponentCreation" | "observeComponentCreation2"
+                                if any_candidate_owner_unoverridden && !args.is_empty() =>
+                            {
+                                let cb_funcs = resolve_view_cb_or_method(
+                                    &recv_info.candidate_view_sites,
+                                    recv_info.is_saturated,
+                                    recv_obj,
+                                    args[0],
+                                    iid,
+                                    false,
+                                );
+                                insert_gap_callees(edges, iid, &cb_funcs);
+                                render_closure_calls.insert(
+                                    iid,
+                                    RenderClosureInfo {
+                                        kind: RenderClosureKind::ObserveComponent,
+                                        cb_funcs,
+                                    },
+                                );
+                                if mark_uncertain {
+                                    index.mark_uncertain_reactive_call(iid);
+                                }
+                                continue;
+                            }
+                            "observeRecycleComponentCreation"
+                                if any_candidate_owner_unoverridden && args.len() >= 2 =>
+                            {
+                                let cb_funcs = resolve_view_cb_or_method(
+                                    &recv_info.candidate_view_sites,
+                                    recv_info.is_saturated,
+                                    recv_obj,
+                                    args[1],
+                                    iid,
+                                    false,
+                                );
+                                insert_gap_callees(edges, iid, &cb_funcs);
+                                render_closure_calls.insert(
+                                    iid,
+                                    RenderClosureInfo {
+                                        kind: RenderClosureKind::IfElseBranch,
+                                        cb_funcs,
+                                    },
+                                );
+                                if mark_uncertain {
+                                    index.mark_uncertain_reactive_call(iid);
+                                }
+                                continue;
+                            }
+                            "ifElseBranchUpdateFunction"
+                                if any_candidate_owner_unoverridden && args.len() >= 2 =>
+                            {
+                                let cb_funcs = resolve_view_cb_or_method(
+                                    &recv_info.candidate_view_sites,
+                                    recv_info.is_saturated,
+                                    recv_obj,
+                                    args[1],
+                                    iid,
+                                    false,
+                                );
+                                insert_gap_callees(edges, iid, &cb_funcs);
+                                render_closure_calls.insert(
+                                    iid,
+                                    RenderClosureInfo {
+                                        kind: RenderClosureKind::IfElseBranch,
+                                        cb_funcs,
+                                    },
+                                );
+                                if mark_uncertain {
+                                    index.mark_uncertain_reactive_call(iid);
+                                }
+                                continue;
+                            }
+                            "forEachUpdateFunction"
+                                if any_candidate_owner_unoverridden && args.len() >= 3 =>
+                            {
+                                let mut gen_set: BTreeSet<FuncId> = BTreeSet::new();
+                                for f in resolve_view_cb_or_method(
+                                    &recv_info.candidate_view_sites,
+                                    recv_info.is_saturated,
+                                    recv_obj,
+                                    args[2],
+                                    iid,
+                                    false,
+                                ) {
+                                    gen_set.insert(f);
+                                }
+                                if let Some(&kg_v) = args.get(3) {
+                                    for f in resolve_view_cb_or_method(
+                                        &recv_info.candidate_view_sites,
+                                        recv_info.is_saturated,
+                                        recv_obj,
+                                        kg_v,
+                                        iid,
+                                        false,
+                                    ) {
+                                        gen_set.insert(f);
+                                    }
+                                }
+                                let gen_funcs: Vec<FuncId> = gen_set.into_iter().collect();
+                                insert_gap_callees(edges, iid, &gen_funcs);
+                                foreach_update_calls.insert(
+                                    iid,
+                                    ForEachUpdateInfo {
+                                        arr: args[1],
+                                        gen_funcs,
+                                        wrap_field: None,
+                                    },
+                                );
+                                if mark_uncertain {
+                                    index.mark_uncertain_reactive_call(iid);
+                                }
+                                continue;
+                            }
+                            "initParam" | "updateParam"
+                                if any_candidate_owner_unoverridden && args.len() >= 2 =>
+                            {
+                                let key = match const_string_sym(module, peeled.mov(args[0])) {
+                                    Some(sym) => FieldKey::Named(sym),
+                                    None => FieldKey::AnyDynamic,
+                                };
+                                param_sync_calls.insert(
+                                    iid,
+                                    ParamSyncCallInfo {
+                                        recv_this: this.unwrap_or(*raw_recv),
+                                        key,
+                                        val: args[1],
+                                    },
+                                );
+                                if mark_uncertain || ctx.call_has_body_callee(iid) {
+                                    index.mark_uncertain_reactive_call(iid);
+                                }
+                                continue;
+                            }
+                            _ if all_owners_unoverridden
+                                && is_view_bookkeeping_method_name(mname)
+                                && !ctx.call_has_body_callee(iid) =>
+                            {
+                                bookkeeping_noop_calls.insert(iid);
+                                continue;
+                            }
+                            _ => {}
                         }
-                        _ if is_view_bookkeeping_method_name(mname)
-                            && !ctx.call_has_body_callee(iid) =>
-                        {
-                            bookkeeping_noop_calls.insert(iid);
-                            continue;
-                        }
-                        _ => {}
                     }
                 }
 
                 // 3b) `initParam` / `updateParam` / view bookkeeping on constructed child
                 //     `ViewPU` / `ViewV2` instances (`const c = new ChildV2(); c.initParam("k", v);`).
-                if (matches!(mname, "initParam" | "updateParam")
-                    || is_view_bookkeeping_method_name(mname))
-                    && !ctx.call_has_body_callee(iid)
+                if matches!(mname, "initParam" | "updateParam")
+                    || is_view_bookkeeping_method_name(mname)
                 {
-                    let is_child_view_inst = {
-                        let ks = ctx.oracle().known_sites_at(recv_obj, iid);
-                        !ks.is_empty()
-                            && ks.iter().all(|s| {
-                                if !matches!(
-                                    module.inst(s).map(|i| &i.op),
-                                    Some(Op::Call {
-                                        kind: CallKind::New,
-                                        ..
-                                    })
-                                ) {
-                                    return false;
+                    let (all_child_views_clean, any_child_view_unoverridden_above) = {
+                        let oracle = ctx.oracle();
+                        let info = oracle.site_info_at(recv_obj, iid);
+                        if info.sites.is_empty() || info.has_unknown {
+                            (false, false)
+                        } else {
+                            let mut all_clean = true;
+                            let mut any_unoverridden_above = false;
+                            let mut all_sites_view = true;
+                            for s in info.sites.iter() {
+                                let Some(Op::Call {
+                                    callee: new_cal,
+                                    kind: CallKind::New,
+                                    ..
+                                }) = module.inst(s).map(|i| &i.op)
+                                else {
+                                    all_sites_view = false;
+                                    break;
+                                };
+                                let pnew_cal = peeled.mov(*new_cal);
+                                let cal_uncertain = view_hier.may_unknown_cls.contains(new_cal)
+                                    || view_hier.may_unknown_cls.contains(&pnew_cal)
+                                    || view_hier.saturated_val_cls.contains(new_cal)
+                                    || view_hier.saturated_val_cls.contains(&pnew_cal)
+                                    || oracle.site_info_at(*new_cal, s).has_unknown;
+                                if cal_uncertain {
+                                    all_clean = false;
                                 }
                                 let cals = ctx.callgraph().callees_of_call_at(s);
-                                !cals.is_empty()
-                                    && cals.iter().all(|cf| {
-                                        view_hier.ctor_to_class_site.get(cf).is_some_and(|&cs| {
-                                            view_hier.is_view_class_site(cs)
-                                                && !view_hier.is_method_overridden_in_hierarchy(
-                                                    cs,
-                                                    *method_sym,
-                                                )
-                                        })
+                                if cals.is_empty()
+                                    || !cals.iter().all(|cf| {
+                                        view_hier
+                                            .ctor_to_class_site
+                                            .get(cf)
+                                            .is_some_and(|&cs| view_hier.is_view_class_site(cs))
                                     })
-                            })
+                                {
+                                    all_sites_view = false;
+                                    break;
+                                }
+                                for cf in cals {
+                                    if let Some(&cs) = view_hier.ctor_to_class_site.get(cf) {
+                                        if view_hier
+                                            .is_method_overridden_in_hierarchy(cs, *method_sym)
+                                        {
+                                            all_clean = false;
+                                        }
+                                        if !view_hier
+                                            .is_method_overridden_on_or_above(cs, *method_sym)
+                                        {
+                                            any_unoverridden_above = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !all_sites_view {
+                                (false, false)
+                            } else {
+                                (all_clean, any_unoverridden_above)
+                            }
+                        }
                     };
-                    if is_child_view_inst {
-                        if matches!(mname, "initParam" | "updateParam") && args.len() >= 2 {
-                            let key = match const_string_sym(module, args[0]) {
-                                Some(sym) => FieldKey::Named(sym),
-                                None => FieldKey::AnyDynamic,
-                            };
-                            param_sync_calls.insert(
-                                iid,
-                                ParamSyncCallInfo {
-                                    recv_this: this.unwrap_or(*raw_recv),
-                                    key,
-                                    val: args[1],
-                                },
-                            );
-                            continue;
+                    if matches!(mname, "initParam" | "updateParam")
+                        && any_child_view_unoverridden_above
+                        && args.len() >= 2
+                        && (!ctx.call_has_body_callee(iid) || !all_child_views_clean)
+                    {
+                        let key = match const_string_sym(module, peeled.mov(args[0])) {
+                            Some(sym) => FieldKey::Named(sym),
+                            None => FieldKey::AnyDynamic,
+                        };
+                        param_sync_calls.insert(
+                            iid,
+                            ParamSyncCallInfo {
+                                recv_this: this.unwrap_or(*raw_recv),
+                                key,
+                                val: args[1],
+                            },
+                        );
+                        if !all_child_views_clean || ctx.call_has_body_callee(iid) {
+                            index.mark_uncertain_reactive_call(iid);
                         }
-                        if is_view_bookkeeping_method_name(mname) {
-                            bookkeeping_noop_calls.insert(iid);
-                            continue;
-                        }
+                        continue;
+                    }
+                    if all_child_views_clean
+                        && !ctx.call_has_body_callee(iid)
+                        && is_view_bookkeeping_method_name(mname)
+                    {
+                        bookkeeping_noop_calls.insert(iid);
+                        continue;
                     }
                 }
 
@@ -805,12 +1026,14 @@ pub(super) fn populate_ohos_view_edges(
             };
             if !get_data_funcs.is_empty() || !unpaired_gen_funcs.is_empty() {
                 let c_entry = edges.entry(create_iid).or_default();
-                for &f in get_data_funcs.iter().chain(unpaired_gen_funcs.iter()) {
-                    if !c_entry.contains(&f) {
-                        c_entry.push(f);
-                    }
-                }
-                c_entry.sort();
+                c_entry.extend(
+                    get_data_funcs
+                        .iter()
+                        .copied()
+                        .chain(unpaired_gen_funcs.iter().copied()),
+                );
+                c_entry.sort_unstable();
+                c_entry.dedup();
             }
             lazy_creates.insert(
                 create_iid,

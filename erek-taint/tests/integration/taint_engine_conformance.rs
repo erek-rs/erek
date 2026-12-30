@@ -1,5 +1,6 @@
-//! Round 4 Sub-batch 2B regression suite (`R4-C1`, `R4-C2`, `R4-P2a`, `R4-H1`,
-//! `R4-H3`, `R4-H4`, `R4-H5`, and `256 KiB` stack-size scaling).
+//! Core taint engine conformance suite (multi-phi entry mapping, scaling parity,
+//! indexed/dynamic stores, exception unwinding, object/array spread, and
+//! `256 KiB` stack-size scaling).
 
 use crate::common::*;
 use erek_ir::op::SuperKey;
@@ -1342,7 +1343,7 @@ fn r4_h5_missing_ops_and_call_kinds() {
 /// long `Mov` def chains, and multi-frame uncaught-exception call chains run
 /// without stack overflow inside a `256 KiB`-stack worker thread.
 #[test]
-fn round4_256kib_stack_scaling() {
+fn worker_256kib_stack_scaling() {
     let handle = std::thread::Builder::new()
         .name("taint-256kib".to_owned())
         .stack_size(256 * 1024)

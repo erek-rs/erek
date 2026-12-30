@@ -552,7 +552,7 @@ impl<'m> Pta<'m> {
             }
             ChannelApiCall::SharedHandle { domain } => {
                 let ls_loc = ObjLoc::Site(iid, ctx);
-                self.channel_handle_locs.insert(ls_loc, domain);
+                self.locs.set_channel_handle(ls_loc, domain);
                 if let Some(r) = result {
                     self.add_fact(
                         local(r),
@@ -567,7 +567,7 @@ impl<'m> Pta<'m> {
             }
             ChannelApiCall::NewHandle { domain, init_obj } => {
                 let ls_loc = ObjLoc::Site(iid, ctx);
-                self.channel_handle_locs.insert(ls_loc, domain);
+                self.locs.set_channel_handle(ls_loc, domain);
                 if let Some(r) = result {
                     self.add_fact(
                         local(r),
@@ -638,12 +638,13 @@ impl<'m> Pta<'m> {
         let Some(loc) = o.loc() else {
             return false;
         };
-        self.channel_handle_locs.contains_key(&loc)
-            && !self.tainted_locs.contains(&loc)
+        self.locs.channel_handle(loc).is_some()
+            && !self.locs.is_tainted(loc)
             && !self.loc_accessors.contains_key(&(loc, method_sym))
-            && !self.buckets.get(&loc).is_some_and(|b: &BTreeSet<Slot>| {
-                b.contains(&Slot::Named(method_sym)) || b.contains(&Slot::Dynamic)
-            })
+            && !self
+                .locs
+                .buckets(loc)
+                .is_some_and(|b| b.has_named(method_sym) || b.has_dynamic())
     }
 
     /// Execute one storage `Handler` step (`ChannelInitObj` or
@@ -660,19 +661,11 @@ impl<'m> Pta<'m> {
                         self.taint_storage_dyn_deferred(ch, is_recorded);
                         return;
                     }
-                    self.dyn_loads_by_obj
-                        .entry(src_loc)
-                        .or_default()
-                        .insert((handler_id, o));
+                    self.locs.insert_dyn_load(src_loc, (handler_id, o));
                     let slots: Vec<Slot> = self
-                        .buckets
-                        .get(&src_loc)
-                        .map(|b| {
-                            b.iter()
-                                .copied()
-                                .filter(|s| !matches!(s, Slot::Private(_) | Slot::ReactiveCellVal))
-                                .collect()
-                        })
+                        .locs
+                        .buckets(src_loc)
+                        .map(|b| b.collect_public_with_wrapper(false))
                         .unwrap_or_default();
                     for slot in slots {
                         let src_ptr = Ptr::Field(src_loc, slot);
@@ -691,10 +684,13 @@ impl<'m> Pta<'m> {
                             Slot::Private(_) | Slot::ReactiveCellVal => {}
                         }
                     }
-                    if self.loc_accessor_funcs.contains_key(&src_loc) {
+                    if !self.locs.accessor_funcs(src_loc).is_empty() {
                         let mut own_getter_props: BTreeSet<Sym> = BTreeSet::new();
-                        for (&(loc, prop), &(gfid, _)) in &self.loc_accessors {
-                            if loc == src_loc && gfid.is_some() {
+                        for &prop in self.locs.accessor_props(src_loc) {
+                            if matches!(
+                                self.loc_accessors.get(&(src_loc, prop)),
+                                Some(&(Some(_), _))
+                            ) {
                                 own_getter_props.insert(prop);
                             }
                         }
@@ -757,7 +753,7 @@ impl<'m> Pta<'m> {
                             }
                         }
                     }
-                    if self.tainted_locs.contains(&src_loc) {
+                    if self.locs.is_tainted(src_loc) {
                         self.taint_storage_dyn_deferred(ch, is_recorded);
                     }
                 }
@@ -782,7 +778,7 @@ impl<'m> Pta<'m> {
                 let Some(loc) = o.loc() else {
                     return;
                 };
-                let Some(&ch) = self.channel_handle_locs.get(&loc) else {
+                let Some(ch) = self.locs.channel_handle(loc) else {
                     return;
                 };
                 if let CandChannelOp::Read { key } | CandChannelOp::Wrapper { key, .. } = cand.op {
@@ -824,7 +820,7 @@ impl<'m> Pta<'m> {
                         two_way,
                     } => {
                         let w_loc = ObjLoc::Site(call_site, caller_ctx);
-                        self.wrapper_locs.insert(w_loc);
+                        self.locs.mark_wrapper(w_loc);
                         if two_way {
                             self.storage_link_wrappers
                                 .entry(w_loc)
