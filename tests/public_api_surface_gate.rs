@@ -23,23 +23,26 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "public_api_surface_gate/structural_audit.rs"]
+mod structural_audit;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-struct CrateSurfaceSpec {
-    name: &'static str,
-    publishable_lib: bool,
-    neutral_root: bool,
-    approved_pub_mods: &'static [&'static str],
+pub(crate) struct CrateSurfaceSpec {
+    pub(crate) name: &'static str,
+    pub(crate) publishable_lib: bool,
+    pub(crate) neutral_root: bool,
+    pub(crate) approved_pub_mods: &'static [&'static str],
     /// Exact ratcheted root export count (`pub use` leaf paths + root `pub` items).
     /// Note: on `erek-abc`, Wave 1 replaces the legacy `pub use model::*;` entry
     /// with a curated `model` export set and updates this baseline deliberately.
-    exact_root_exports: usize,
+    pub(crate) exact_root_exports: usize,
 }
 
-const CRATE_SPECS: &[CrateSurfaceSpec] = &[
+pub(crate) const CRATE_SPECS: &[CrateSurfaceSpec] = &[
     CrateSurfaceSpec {
         name: "erek-pkg",
         publishable_lib: true,
@@ -2049,4 +2052,312 @@ fn retired_design_scanner_handles_multibyte_unicode_whitespace_safely() {
     assert!(!line_references_retired_design_doc(&format!(
         "co-{retired_path}"
     )));
+}
+
+#[test]
+fn syn_structural_ledger_enforces_type_depth_boundary_tuples_and_transitive_pub_surface() {
+    structural_audit::assert_structural_baseline_conformance();
+}
+
+#[test]
+fn syn_type_depth_and_cfg_test_evaluator_handles_aliases_and_edge_cases() {
+    // 1. Standalone `D(T)` formula & tuple checks (`#174` Pillar 4).
+    let d0 = structural_audit::eval_standalone_type_str("FuncBuilder<'a>");
+    assert_eq!(d0.depth, 0);
+    assert!(d0.banned_tuple_reason.is_none());
+
+    let d0_ref = structural_audit::eval_standalone_type_str("&'a mut (Module)");
+    assert_eq!(d0_ref.depth, 0);
+
+    let d1_cow = structural_audit::eval_standalone_type_str("Cow<'a, str>");
+    assert_eq!(d1_cow.depth, 1);
+
+    let d2_into = structural_audit::eval_standalone_type_str("impl Into<Vec<ValueId>>");
+    assert_eq!(d2_into.depth, 2);
+    assert!(d2_into.banned_tuple_reason.is_none());
+
+    let d2_fn = structural_audit::eval_standalone_type_str("Box<dyn Fn(u32, bool, u32) -> bool>");
+    assert_eq!(d2_fn.depth, 2);
+    assert!(
+        d2_fn.banned_tuple_reason.is_none(),
+        "Fn(...) argument lists are not tuples"
+    );
+
+    let d5_variadic = structural_audit::eval_standalone_type_str(
+        "DetHashMap<FuncId, Box<[(InstId, Option<u16>)]>>",
+    );
+    assert_eq!(d5_variadic.depth, 5);
+    assert!(d5_variadic.banned_tuple_reason.is_none());
+
+    let d2_bool_tup = structural_audit::eval_standalone_type_str("Option<(Sym, bool)>");
+    assert_eq!(d2_bool_tup.depth, 2);
+    assert!(d2_bool_tup.banned_tuple_reason.is_some());
+
+    let d2_tri_tup = structural_audit::eval_standalone_type_str("Vec<(u32, u32, u32)>");
+    assert_eq!(d2_tri_tup.depth, 2);
+    assert!(d2_tri_tup.banned_tuple_reason.is_some());
+
+    // 2. `#[cfg(test)]` vs `#[cfg(not(test))]` vs `#[cfg(all(test, unix))]`.
+    let fn_test: syn::ItemFn = syn::parse_str("#[cfg(test)] fn t() {}").expect("parse");
+    let fn_all_test: syn::ItemFn =
+        syn::parse_str("#[cfg(all(unix, test))] fn t() {}").expect("parse");
+    let fn_not_test: syn::ItemFn = syn::parse_str("#[cfg(not(test))] fn t() {}").expect("parse");
+    assert!(structural_audit::has_cfg_test_attr(&fn_test.attrs));
+    assert!(structural_audit::has_cfg_test_attr(&fn_all_test.attrs));
+    assert!(!structural_audit::has_cfg_test_attr(&fn_not_test.attrs));
+
+    // 3. Verify workspace audit populates all 14 crates, counts declarative-macro IDs/ops,
+    //    and excludes external `#[cfg(test)] mod <file>;` trees from production baselines.
+    let audit = structural_audit::workspace_audit();
+    assert_eq!(audit.crates.len(), CRATE_SPECS.len());
+    let ir_rep = audit.crates.get("erek-ir").expect("erek-ir report");
+    assert!(
+        ir_rep
+            .pub_items
+            .iter()
+            .any(|r| r.public_path == "id::InstId" || r.public_path == "InstId"),
+        "declarative-macro `define_id!(InstId)` must be counted in erek-ir transitive pub inventory"
+    );
+    let hbc_rep = audit.crates.get("erek-hbc").expect("erek-hbc report");
+    assert!(
+        hbc_rep
+            .pub_items
+            .iter()
+            .any(|r| r.public_path.ends_with("HbcOp")),
+        "declarative-macro `define_hbc_op!` (`HbcOp`) must be counted in erek-hbc transitive pub inventory"
+    );
+    let analysis_rep = audit
+        .crates
+        .get("erek-analysis")
+        .expect("erek-analysis report");
+    assert!(
+        analysis_rep.pub_counts.pub_types >= 50 && analysis_rep.pub_counts.pub_fns >= 200,
+        "transitive pub inventory on erek-analysis must uncover submodule pub types/fns beyond its 6 root exports, got {:?}",
+        analysis_rep.pub_counts
+    );
+    assert!(
+        !analysis_rep
+            .pub_items
+            .iter()
+            .any(|r| r.public_path.ends_with("mark_const_pool_funcs")),
+        "`pub(crate)` items inside `pub use dataflow::heap;` must never leak into transitive pub inventory"
+    );
+    assert!(
+        !audit
+            .observed_baseline
+            .bounded_range_loops
+            .keys()
+            .any(|k| k.contains("sparse_tests.rs") || k.contains("param_flow_tests.rs")),
+        "external `#[cfg(test)] mod` files must be excluded from production structural baselines"
+    );
+
+    // 4. Synthetic multi-module regression suite covering all Round-1 edge cases:
+    //    - `#[cfg(test)] #[path = "ext_test_only.rs"] mod tests;` exclusion
+    //    - self-nested `Deep<Deep<u32>>` (`D = 4`) & defaulted type parameter `DefMap<u32>` (`D = 4`)
+    //    - reverse-declared 1-field wrapper chain `Outer(Inner)` before `Inner(Vec<Option<u32>>)` (`D = 4`)
+    //    - `type Flag = bool; (u32, Flag)` bool-tuple through alias
+    //    - `std::result::Result<(), (u32, u32, bool)>` not hijacked by crate-local `type Result<T>`
+    //    - local 2-field `struct State` not hijacked by sibling `mod a`'s `type State`
+    //    - generic trait bound `<I: Iterator<Item = (u32, u32, bool)>>` & external `impl Iterator` associated type
+    //    - distinct `<X as From<A>>` vs `<X as From<B>>` impl keys
+    //    - nested `pub mod` under `pub use imp::api;` + `pub(crate)` exclusion + same-name `Config` in two mods
+    //    - `diff_structural_baselines` catching tuple-reason changes and schema mismatches
+    let synth = structural_audit::audit_synthetic_temp_crate(&[
+        (
+            "synth-crate/src/lib.rs",
+            r#"
+            //! # synth-crate — synthetic multi-module fixture
+            //!
+            //! Verifies multi-module `syn` structural analysis invariants.
+            mod a;
+            pub mod b;
+            mod imp;
+            pub use imp::api;
+            use crate::imp::aliased_mod as local_mod;
+            pub use local_mod::ViaLocalAlias;
+
+            #[cfg(test)]
+            #[path = "ext_test_only.rs"]
+            mod ext_tests;
+
+            type Deep<T> = Vec<Option<T>>;
+            type DefMap<K, V = Vec<Option<u32>>> = std::collections::HashMap<K, V>;
+            type Flag = bool;
+
+            struct Outer(Vec<Inner>);
+            struct Inner(Vec<Option<u8>>);
+
+            pub fn nested_self_alias() -> Deep<Deep<u32>> { Vec::new() }
+            pub fn defaulted_alias() -> Option<DefMap<u32>> { None }
+            pub fn reverse_wrapper_order(x: Option<Outer>) -> usize { let _ = x; 0 }
+            pub(crate) fn bool_alias_tuple() -> (u32, Flag) { (0, false) }
+            pub(crate) fn bound_tuple<I: Iterator<Item = (u32, u32, bool)>>(it: I) -> usize {
+                let _ = it;
+                0
+            }
+
+            pub struct PubIter;
+            impl Iterator for PubIter {
+                type Item = (u32, u32, u32);
+                fn next(&mut self) -> Option<Self::Item> { None }
+            }
+
+            pub struct Conv;
+            impl From<u8> for Conv {
+                fn from(_: u8) -> Self { Self }
+            }
+            impl From<u16> for Conv {
+                fn from(_: u16) -> Self { Self }
+            }
+            "#,
+        ),
+        (
+            "synth-crate/src/a.rs",
+            r#"
+            pub(crate) type Result<T> = std::result::Result<T, u32>;
+            pub(crate) type State = std::collections::HashMap<u32, Vec<Option<u32>>>;
+            pub struct Config;
+            impl Config {
+                pub fn only_on_private_a_config() {}
+            }
+            "#,
+        ),
+        (
+            "synth-crate/src/b.rs",
+            r#"
+            pub struct State {
+                pub x: u32,
+                pub y: u32,
+            }
+            pub struct Config;
+            impl Config {
+                pub fn new_b() -> Self { Self }
+            }
+            pub fn nominal_not_hijacked() -> Option<Vec<State>> { None }
+            pub(crate) fn std_result_not_hijacked() -> std::result::Result<(), (u32, u32, bool)> {
+                Ok(())
+            }
+            "#,
+        ),
+        (
+            "synth-crate/src/imp.rs",
+            r#"
+            pub mod api {
+                pub(crate) fn secret_internal() {}
+                pub mod v2 {
+                    pub struct NestedExport;
+                    pub fn nested_api() {}
+                }
+            }
+            pub mod aliased_mod {
+                pub struct ViaLocalAlias;
+            }
+            "#,
+        ),
+        (
+            "synth-crate/src/ext_test_only.rs",
+            r#"
+            pub fn test_helper_not_prod() -> (u32, u32, u32, bool) {
+                for _ in 0..5 {}
+                (1, 2, 3, true)
+            }
+            "#,
+        ),
+    ]);
+
+    let srep = synth.crates.get("synth-crate").expect("synth-crate report");
+    assert_eq!(
+        srep.handwritten_files, 4,
+        "ext_test_only.rs must be excluded"
+    );
+    assert!(
+        srep.root_doc_summary.len() >= 2,
+        "doc summary must capture paragraph past `# Heading`: {:?}",
+        srep.root_doc_summary
+    );
+
+    let d_keys: BTreeMap<&str, usize> = synth
+        .observed_baseline
+        .type_depth_gt_3
+        .iter()
+        .map(|(k, &d)| (k.as_str(), d))
+        .collect();
+    assert_eq!(
+        d_keys.get("synth-crate/src/lib.rs :: fn nested_self_alias -> return"),
+        Some(&4)
+    );
+    assert_eq!(
+        d_keys.get("synth-crate/src/lib.rs :: fn defaulted_alias -> return"),
+        Some(&4)
+    );
+    assert_eq!(
+        d_keys.get("synth-crate/src/lib.rs :: fn reverse_wrapper_order(param #0 x)"),
+        Some(&4)
+    );
+    assert!(
+        !d_keys.contains_key("synth-crate/src/b.rs :: fn b::nominal_not_hijacked -> return"),
+        "local 2-field nominal struct State must not be hijacked by mod a's type alias"
+    );
+
+    let t_keys = &synth.observed_baseline.boundary_tuple_violations;
+    assert!(t_keys.contains_key("synth-crate/src/lib.rs :: fn bool_alias_tuple -> return"));
+    assert!(t_keys.contains_key("synth-crate/src/lib.rs :: fn bound_tuple<I>[bound #0]"));
+    assert!(t_keys.contains_key("synth-crate/src/lib.rs :: impl type <PubIter as Iterator>::Item"));
+    assert!(
+        t_keys.contains_key("synth-crate/src/b.rs :: fn b::std_result_not_hijacked -> return"),
+        "std::result::Result must not be hijacked by mod a's 1-arg Result<T>"
+    );
+    assert!(
+        !t_keys.keys().any(|k| k.contains("ext_test_only.rs")),
+        "external #[cfg(test)] file tuples must never appear"
+    );
+    assert!(
+        synth.observed_baseline.bounded_range_loops.is_empty(),
+        "external #[cfg(test)] file loops must never appear: {:?}",
+        synth.observed_baseline.bounded_range_loops
+    );
+
+    let pub_paths: BTreeSet<&str> = srep
+        .pub_items
+        .iter()
+        .map(|r| r.public_path.as_str())
+        .collect();
+    assert!(pub_paths.contains("api::v2::NestedExport"));
+    assert!(pub_paths.contains("api::v2::nested_api"));
+    assert!(pub_paths.contains("ViaLocalAlias"));
+    assert!(pub_paths.contains("b::Config::new_b"));
+    assert!(
+        !pub_paths.contains("api::secret_internal"),
+        "pub(crate) item must not leak via pub use imp::api"
+    );
+    assert!(
+        !pub_paths
+            .iter()
+            .any(|p| p.ends_with("only_on_private_a_config")),
+        "private mod a::Config::only_on_private_a_config must not collide onto pub b::Config"
+    );
+
+    // Verify `diff_structural_baselines` rejects tuple-reason drift and schema drift.
+    let mut mutated = synth.observed_baseline.clone();
+    let first_tup_key = mutated
+        .boundary_tuple_violations
+        .keys()
+        .next()
+        .expect("tuple key")
+        .clone();
+    mutated
+        .boundary_tuple_violations
+        .insert(first_tup_key, "9-element tuple".to_owned());
+    let diffs =
+        structural_audit::diff_structural_baselines(&mutated, &synth.observed_baseline, None);
+    assert!(
+        diffs.iter().any(|d| d.contains("tuple shape changed")),
+        "expected tuple shape change violation, got {diffs:?}"
+    );
+}
+
+#[test]
+#[ignore = "on-demand review packet JSON emitter invoked by scripts/review-packet.py"]
+fn emit_review_packet_json() {
+    structural_audit::emit_review_packet_json_from_env();
 }

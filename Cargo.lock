@@ -327,9 +327,12 @@ dependencies = [
  "erek-opt",
  "erek-pkg",
  "erek-taint",
+ "proc-macro2",
+ "quote",
  "rayon",
  "serde",
  "serde_json",
+ "syn",
 ]
 
 [[package]]

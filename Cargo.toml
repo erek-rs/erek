@@ -101,6 +101,9 @@ erek-pkg = { workspace = true }
 erek = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+syn = { version = "2", features = ["full"] }
 # Test-only: the corpus gates' per-fixture loops parallelize with rayon
 # (cargo's harness parallelism splits across test FUNCTIONS, not the
 # fixture loop inside one gate). Aggregation stays deterministic: every
@@ -116,3 +119,13 @@ inherits = "release"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+# Keep `syn` AST parsing in `tests/public_api_surface_gate.rs` fast (<3s) in `dev`/`test` runs.
+[profile.dev.package.proc-macro2]
+opt-level = 2
+
+[profile.dev.package.quote]
+opt-level = 2
+
+[profile.dev.package.syn]
+opt-level = 2

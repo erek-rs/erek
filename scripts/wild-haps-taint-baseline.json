@@ -1,0 +1,583 @@
+{
+  "schema_version": 1,
+  "package_count": 156,
+  "module_count": 276,
+  "total_ir_functions": 277790,
+  "packages_with_hits": 102,
+  "total_hits": 782,
+  "degraded_modules": {
+    "OpenHarmony-3.2-Release/SystemUI-DropdownPanel.hap#ets/pages/index.abc": {
+      "alias_rung_used": 2,
+      "pta_status": "Converged1Cfa",
+      "pta_root_sliced": false,
+      "closed_dispatch": "BudgetFallback",
+      "ifds_capped": false
+    },
+    "OpenHarmony-4.0-Beta1/SystemUI-DropdownPanel.hap#ets/pages/index.abc": {
+      "alias_rung_used": 2,
+      "pta_status": "Converged1Cfa",
+      "pta_root_sliced": false,
+      "closed_dispatch": "BudgetFallback",
+      "ifds_capped": false
+    },
+    "OpenHarmony-4.0-Beta2/SystemUI-DropdownPanel.hap#ets/pages/index.abc": {
+      "alias_rung_used": 2,
+      "pta_status": "Converged1Cfa",
+      "pta_root_sliced": false,
+      "closed_dispatch": "BudgetFallback",
+      "ifds_capped": false
+    }
+  },
+  "hits_by_module": {
+    "OpenHarmony-3.2-Release/CallUI.hap#ets/modules.abc": {
+      "Lcom.ohos.callui/callui/ets/ServiceAbility/CallManagerService;::startAbility | UIAbilityContext.startAbility | arg 0 @ 117:117": 9
+    },
+    "OpenHarmony-4.0-Release/Launcher.hap#ets/modules.abc": {
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | callee @ 387:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | callee @ 388:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | this @ 387:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | this @ 388:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::insertIntoSmartdock | @ohos.data.relationalStore.RdbStore.insert | arg 1 @ 366:0": 12,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::insertIntoSmartdock | @ohos.data.relationalStore.RdbStore.insert | callee @ 366:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::insertIntoSmartdock | @ohos.data.relationalStore.RdbStore.insert | this @ 366:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateBadgeByBundle | @ohos.data.relationalStore.RdbStore.insert | arg 1 @ 159:0": 30,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateBadgeByBundle | @ohos.data.relationalStore.RdbStore.insert | callee @ 159:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateBadgeByBundle | @ohos.data.relationalStore.RdbStore.insert | this @ 159:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateFormInfoById | @ohos.data.relationalStore.RdbStore.insert | arg 1 @ 265:0": 9,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateFormInfoById | @ohos.data.relationalStore.RdbStore.insert | callee @ 265:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateFormInfoById | @ohos.data.relationalStore.RdbStore.insert | this @ 265:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateSettings | @ohos.data.relationalStore.RdbStore.executeSql | callee @ 335:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateSettings | @ohos.data.relationalStore.RdbStore.insert | callee @ 329:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/utils/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 31:31": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/utils/Log;::showError | @ohos.hilog.error | arg 2 @ 57:57": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/utils/Log;::showInfo | @ohos.hilog.info | arg 2 @ 18:18": 1
+    },
+    "OpenHarmony-4.0-Release/Photos.hap#ets/modules.abc": {
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::debug | @ohos.hilog.debug | arg 2 @ 22:22": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::error | @ohos.hilog.error | arg 2 @ 43:43": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::info | @ohos.hilog.info | arg 2 @ 29:29": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::warn | @ohos.hilog.warn | arg 2 @ 36:36": 1
+    },
+    "OpenHarmony-4.0-Release/Settings.hap#ets/modules.abc": {
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::debug | @ohos.hilog.debug | arg 2 @ 9:8": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::error | @ohos.hilog.error | arg 2 @ 21:8": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::info | @ohos.hilog.info | arg 2 @ 15:8": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::log | @ohos.hilog.info | arg 2 @ 12:8": 1
+    },
+    "OpenHarmony-4.0-Release/SystemUI-DropdownPanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 72:72": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-4.0-Release/SystemUI-NavigationBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_navigationBar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-4.0-Release/SystemUI-ScreenLock.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-4.0-Release/SystemUI-StatusBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 72:72": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-4.0-Release/SystemUI-VolumePanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_volumepanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-4.1-Beta1/SystemUI-DropdownPanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 72:72": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-4.1-Beta1/SystemUI-NavigationBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_navigationBar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-4.1-Beta1/SystemUI-ScreenLock.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-4.1-Beta1/SystemUI-StatusBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-4.1-Beta1/SystemUI-VolumePanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_volumepanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-4.1-Release/Launcher.hap#ets/modules.abc": {
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | callee @ 387:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | callee @ 388:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | this @ 387:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | this @ 388:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::insertIntoSmartdock | @ohos.data.relationalStore.RdbStore.insert | arg 1 @ 366:0": 12,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::insertIntoSmartdock | @ohos.data.relationalStore.RdbStore.insert | callee @ 366:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::insertIntoSmartdock | @ohos.data.relationalStore.RdbStore.insert | this @ 366:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateBadgeByBundle | @ohos.data.relationalStore.RdbStore.insert | arg 1 @ 159:0": 30,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateBadgeByBundle | @ohos.data.relationalStore.RdbStore.insert | callee @ 159:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateBadgeByBundle | @ohos.data.relationalStore.RdbStore.insert | this @ 159:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateFormInfoById | @ohos.data.relationalStore.RdbStore.insert | arg 1 @ 265:0": 9,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateFormInfoById | @ohos.data.relationalStore.RdbStore.insert | callee @ 265:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateFormInfoById | @ohos.data.relationalStore.RdbStore.insert | this @ 265:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateSettings | @ohos.data.relationalStore.RdbStore.executeSql | callee @ 335:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateSettings | @ohos.data.relationalStore.RdbStore.insert | callee @ 329:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/utils/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 31:31": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/utils/Log;::showError | @ohos.hilog.error | arg 2 @ 57:57": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/utils/Log;::showInfo | @ohos.hilog.info | arg 2 @ 18:18": 1
+    },
+    "OpenHarmony-4.1-Release/Photos.hap#ets/modules.abc": {
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::debug | @ohos.hilog.debug | arg 2 @ 8:8": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::error | @ohos.hilog.error | arg 2 @ 29:29": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::info | @ohos.hilog.info | arg 2 @ 15:15": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::warn | @ohos.hilog.warn | arg 2 @ 22:22": 1
+    },
+    "OpenHarmony-4.1-Release/Settings.hap#ets/modules.abc": {
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::debug | @ohos.hilog.debug | arg 2 @ 6:6": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::error | @ohos.hilog.error | arg 2 @ 18:18": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::info | @ohos.hilog.info | arg 2 @ 12:12": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::log | @ohos.hilog.info | arg 2 @ 9:9": 1
+    },
+    "OpenHarmony-4.1-Release/SystemUI-DropdownPanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 72:72": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-4.1-Release/SystemUI-NavigationBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_navigationBar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-4.1-Release/SystemUI-ScreenLock.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-4.1-Release/SystemUI-StatusBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 72:72": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-4.1-Release/SystemUI-VolumePanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_volumepanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-4.1-Release/SystemUI.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_entry@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0-Beta1/SystemUI-DropdownPanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 72:72": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0-Beta1/SystemUI-NavigationBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_navigationBar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0-Beta1/SystemUI-ScreenLock.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0-Beta1/SystemUI-StatusBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 72:72": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0-Beta1/SystemUI-VolumePanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_volumepanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0-Release/SystemUI-DropdownPanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 72:72": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0-Release/SystemUI-NavigationBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_navigationBar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0-Release/SystemUI-ScreenLock.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0-Release/SystemUI-StatusBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 72:72": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0-Release/SystemUI-VolumePanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_volumepanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.0-Release/SystemUI-DropdownPanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 72:72": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.0-Release/SystemUI-NavigationBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_navigationBar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.0-Release/SystemUI-ScreenLock.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.0-Release/SystemUI-StatusBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 72:72": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.0-Release/SystemUI-VolumePanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_volumepanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.1-Release/SystemUI-DropdownPanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 72:72": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.1-Release/SystemUI-NavigationBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_navigationBar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.1-Release/SystemUI-ScreenLock.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.1-Release/SystemUI-StatusBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 72:72": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.1-Release/SystemUI-VolumePanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_volumepanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.2-Release/SystemUI-DropdownPanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 72:72": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.2-Release/SystemUI-NavigationBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_navigationBar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.2-Release/SystemUI-ScreenLock.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.2-Release/SystemUI-StatusBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 72:72": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.2-Release/SystemUI-VolumePanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_volumepanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.3-Release/Launcher.hap#ets/modules.abc": {
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | callee @ 387:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | callee @ 388:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | this @ 387:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | this @ 388:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::insertIntoSmartdock | @ohos.data.relationalStore.RdbStore.insert | arg 1 @ 366:0": 12,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::insertIntoSmartdock | @ohos.data.relationalStore.RdbStore.insert | callee @ 366:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::insertIntoSmartdock | @ohos.data.relationalStore.RdbStore.insert | this @ 366:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateBadgeByBundle | @ohos.data.relationalStore.RdbStore.insert | arg 1 @ 159:0": 30,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateBadgeByBundle | @ohos.data.relationalStore.RdbStore.insert | callee @ 159:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateBadgeByBundle | @ohos.data.relationalStore.RdbStore.insert | this @ 159:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateFormInfoById | @ohos.data.relationalStore.RdbStore.insert | arg 1 @ 265:0": 9,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateFormInfoById | @ohos.data.relationalStore.RdbStore.insert | callee @ 265:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateFormInfoById | @ohos.data.relationalStore.RdbStore.insert | this @ 265:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateSettings | @ohos.data.relationalStore.RdbStore.executeSql | arg 0 @ 335:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateSettings | @ohos.data.relationalStore.RdbStore.executeSql | callee @ 335:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateSettings | @ohos.data.relationalStore.RdbStore.insert | callee @ 329:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/utils/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 31:31": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/utils/Log;::showError | @ohos.hilog.error | arg 2 @ 57:57": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/utils/Log;::showInfo | @ohos.hilog.info | arg 2 @ 18:18": 1
+    },
+    "OpenHarmony-5.0.3-Release/Photos.hap#ets/modules.abc": {
+      "Lcom.ohos.photos/phone_photos/ets/pages/SaveUIExtensionPage;::#~@0>#getImageMaps | @ohos.file.fs.openSync | arg 0 @ 360:0": 12,
+      "Lcom.ohos.photos/phone_photos/ets/pages/SaveUIExtensionPage;::#~@0>#getImageMaps | @ohos.file.fs.openSync | arg 0 @ 366:0": 12,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::#~@0<#debug | @ohos.hilog.debug | arg 2 @ 8:0": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::#~@0<#error | @ohos.hilog.error | arg 2 @ 29:0": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::#~@0<#info | @ohos.hilog.info | arg 2 @ 15:0": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::#~@0<#warn | @ohos.hilog.warn | arg 2 @ 22:0": 1
+    },
+    "OpenHarmony-5.0.3-Release/Settings.hap#ets/modules.abc": {
+      "Lcom.ohos.settings/phone/ets/pages/vpn/customComponent;::#11852724538708970573# | @ohos.file.fs.openSync | arg 0 @ 486:31": 2,
+      "Lcom.ohos.settings/phone/ets/pages/vpn/customComponent;::#11852724538708970573# | @ohos.file.fs.openSync | arg 1 @ 486:31": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::debug | @ohos.hilog.debug | arg 2 @ 9:8": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::error | @ohos.hilog.error | arg 2 @ 21:8": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::info | @ohos.hilog.info | arg 2 @ 15:8": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::log | @ohos.hilog.info | arg 2 @ 12:8": 1
+    },
+    "OpenHarmony-5.0.3-Release/SystemUI-DropdownPanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 72:72": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.3-Release/SystemUI-NavigationBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_navigationBar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.3-Release/SystemUI-ScreenLock.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.3-Release/SystemUI-StatusBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 72:72": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.3-Release/SystemUI-VolumePanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_volumepanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.0.3-Release/SystemUI.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_entry@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-5.1.0-Release/Launcher.hap#ets/modules.abc": {
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | callee @ 387:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | callee @ 388:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | this @ 387:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | this @ 388:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::insertIntoSmartdock | @ohos.data.relationalStore.RdbStore.insert | arg 1 @ 366:0": 12,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::insertIntoSmartdock | @ohos.data.relationalStore.RdbStore.insert | callee @ 366:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::insertIntoSmartdock | @ohos.data.relationalStore.RdbStore.insert | this @ 366:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateBadgeByBundle | @ohos.data.relationalStore.RdbStore.insert | arg 1 @ 159:0": 30,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateBadgeByBundle | @ohos.data.relationalStore.RdbStore.insert | callee @ 159:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateBadgeByBundle | @ohos.data.relationalStore.RdbStore.insert | this @ 159:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateFormInfoById | @ohos.data.relationalStore.RdbStore.insert | arg 1 @ 265:0": 9,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateFormInfoById | @ohos.data.relationalStore.RdbStore.insert | callee @ 265:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateFormInfoById | @ohos.data.relationalStore.RdbStore.insert | this @ 265:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateSettings | @ohos.data.relationalStore.RdbStore.executeSql | arg 0 @ 335:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateSettings | @ohos.data.relationalStore.RdbStore.executeSql | callee @ 335:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateSettings | @ohos.data.relationalStore.RdbStore.insert | callee @ 329:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/utils/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 31:31": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/utils/Log;::showError | @ohos.hilog.error | arg 2 @ 57:57": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/utils/Log;::showInfo | @ohos.hilog.info | arg 2 @ 18:18": 1
+    },
+    "OpenHarmony-5.1.0-Release/Photos.hap#ets/modules.abc": {
+      "Lcom.ohos.photos/phone_photos/ets/pages/SaveUIExtensionPage;::#~@0>#getImageMaps | @ohos.file.fs.openSync | arg 0 @ 360:0": 12,
+      "Lcom.ohos.photos/phone_photos/ets/pages/SaveUIExtensionPage;::#~@0>#getImageMaps | @ohos.file.fs.openSync | arg 0 @ 366:0": 12,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::#~@0<#debug | @ohos.hilog.debug | arg 2 @ 8:0": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::#~@0<#error | @ohos.hilog.error | arg 2 @ 29:0": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::#~@0<#info | @ohos.hilog.info | arg 2 @ 15:0": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::#~@0<#warn | @ohos.hilog.warn | arg 2 @ 22:0": 1
+    },
+    "OpenHarmony-5.1.0-Release/Settings.hap#ets/modules.abc": {
+      "Lcom.ohos.settings/phone/ets/pages/vpn/customComponent;::#~@6>@7*# | @ohos.file.fs.openSync | arg 0 @ 486:0": 4,
+      "Lcom.ohos.settings/phone/ets/pages/vpn/customComponent;::#~@6>@7*# | @ohos.file.fs.openSync | arg 1 @ 486:0": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::#~@0>#debug | @ohos.hilog.debug | arg 2 @ 6:0": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::#~@0>#error | @ohos.hilog.error | arg 2 @ 18:0": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::#~@0>#info | @ohos.hilog.info | arg 2 @ 12:0": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::#~@0>#log | @ohos.hilog.info | arg 2 @ 9:0": 1
+    },
+    "OpenHarmony-5.1.0-Release/SystemUI-DropdownPanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 22:0": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 37:0": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 27:0": 1
+    },
+    "OpenHarmony-5.1.0-Release/SystemUI-NavigationBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_navigationBar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 27:0": 1
+    },
+    "OpenHarmony-5.1.0-Release/SystemUI-ScreenLock.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 27:0": 1
+    },
+    "OpenHarmony-5.1.0-Release/SystemUI-StatusBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 22:0": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 37:0": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 27:0": 1
+    },
+    "OpenHarmony-5.1.0-Release/SystemUI-VolumePanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_volumepanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 27:0": 1
+    },
+    "OpenHarmony-6.0-Beta1/SystemUI-DropdownPanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 72:72": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-6.0-Beta1/SystemUI-NavigationBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_navigationBar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-6.0-Beta1/SystemUI-ScreenLock.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 27:0": 1
+    },
+    "OpenHarmony-6.0-Beta1/SystemUI-StatusBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 72:72": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-6.0-Beta1/SystemUI-VolumePanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_volumepanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-6.0-Release/Contacts.hap#ets/modules.abc": {
+      "Lcom.ohos.contacts/entry/ets/feature/missedCall/MissedCallManager;::cancelNotification | @ohos.commonEventManager.publish | arg 1 @ 15:15": 2,
+      "Lcom.ohos.contacts/entry@common/ets/util/HiLog;::d | @ohos.hilog.debug | arg 2 @ 11:11": 1,
+      "Lcom.ohos.contacts/entry@common/ets/util/HiLog;::e | @ohos.hilog.error | arg 2 @ 20:20": 1,
+      "Lcom.ohos.contacts/entry@common/ets/util/HiLog;::i | @ohos.hilog.info | arg 2 @ 14:14": 1,
+      "Lcom.ohos.contacts/entry@common/ets/util/HiLog;::i | @ohos.hilog.info | arg 3 @ 14:14": 4,
+      "Lcom.ohos.contacts/entry@common/ets/util/HiLog;::w | @ohos.hilog.warn | arg 2 @ 17:17": 1
+    },
+    "OpenHarmony-6.0-Release/Photos.hap#ets/modules.abc": {
+      "Lcom.ohos.photos/phone_photos/ets/pages/SaveUIExtensionPage;::#~@0>#getImageMaps | @ohos.file.fs.openSync | arg 0 @ 367:26": 12,
+      "Lcom.ohos.photos/phone_photos/ets/pages/SaveUIExtensionPage;::#~@0>#getImageMaps | @ohos.file.fs.openSync | arg 0 @ 373:32": 12,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::#~@0<#debug | @ohos.hilog.debug | arg 2 @ 8:18": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::#~@0<#error | @ohos.hilog.error | arg 2 @ 29:18": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::#~@0<#info | @ohos.hilog.info | arg 2 @ 15:18": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::#~@0<#warn | @ohos.hilog.warn | arg 2 @ 22:18": 1
+    },
+    "OpenHarmony-6.0-Release/Settings.hap#ets/modules.abc": {
+      "Lcom.ohos.settings/phone/ets/pages/vpn/customComponent;::#~@6>@7*# | @ohos.file.fs.openSync | arg 0 @ 486:38": 4,
+      "Lcom.ohos.settings/phone/ets/pages/vpn/customComponent;::#~@6>@7*# | @ohos.file.fs.openSync | arg 1 @ 486:38": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::#~@0>#debug | @ohos.hilog.debug | arg 2 @ 6:14": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::#~@0>#error | @ohos.hilog.error | arg 2 @ 18:14": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::#~@0>#info | @ohos.hilog.info | arg 2 @ 12:14": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::#~@0>#log | @ohos.hilog.info | arg 2 @ 9:14": 1
+    },
+    "OpenHarmony-6.0-Release/SystemUI-DropdownPanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 22:0": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 37:0": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 27:0": 1
+    },
+    "OpenHarmony-6.0-Release/SystemUI-NavigationBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_navigationBar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-6.0-Release/SystemUI-ScreenLock.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 27:0": 1
+    },
+    "OpenHarmony-6.0-Release/SystemUI-StatusBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 33:33": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 72:72": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-6.0-Release/SystemUI-VolumePanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_volumepanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 46:46": 1
+    },
+    "OpenHarmony-6.1-LTS/Contacts.hap#ets/modules.abc": {
+      "Lcom.ohos.contacts/entry/ets/feature/missedCall/MissedCallManager;::#~@0>#cancelNotification | @ohos.commonEventManager.publish | arg 1 @ 16:20": 2,
+      "Lcom.ohos.contacts/entry@common/ets/util/HiLog;::#~@0<#d | @ohos.hilog.debug | arg 2 @ 11:12": 1,
+      "Lcom.ohos.contacts/entry@common/ets/util/HiLog;::#~@0<#e | @ohos.hilog.error | arg 2 @ 20:12": 1,
+      "Lcom.ohos.contacts/entry@common/ets/util/HiLog;::#~@0<#i | @ohos.hilog.info | arg 2 @ 14:12": 1,
+      "Lcom.ohos.contacts/entry@common/ets/util/HiLog;::#~@0<#i | @ohos.hilog.info | arg 3 @ 14:12": 2,
+      "Lcom.ohos.contacts/entry@common/ets/util/HiLog;::#~@0<#w | @ohos.hilog.warn | arg 2 @ 17:12": 1
+    },
+    "OpenHarmony-6.1-LTS/Launcher.hap#ets/modules.abc": {
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | callee @ 387:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | callee @ 388:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | this @ 387:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | this @ 388:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::insertIntoSmartdock | @ohos.data.relationalStore.RdbStore.insert | arg 1 @ 366:0": 12,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::insertIntoSmartdock | @ohos.data.relationalStore.RdbStore.insert | callee @ 366:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::insertIntoSmartdock | @ohos.data.relationalStore.RdbStore.insert | this @ 366:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateBadgeByBundle | @ohos.data.relationalStore.RdbStore.insert | arg 1 @ 159:0": 30,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateBadgeByBundle | @ohos.data.relationalStore.RdbStore.insert | callee @ 159:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateBadgeByBundle | @ohos.data.relationalStore.RdbStore.insert | this @ 159:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateFormInfoById | @ohos.data.relationalStore.RdbStore.insert | arg 1 @ 265:0": 9,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateFormInfoById | @ohos.data.relationalStore.RdbStore.insert | callee @ 265:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateFormInfoById | @ohos.data.relationalStore.RdbStore.insert | this @ 265:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateSettings | @ohos.data.relationalStore.RdbStore.executeSql | arg 0 @ 335:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateSettings | @ohos.data.relationalStore.RdbStore.executeSql | callee @ 335:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateSettings | @ohos.data.relationalStore.RdbStore.insert | callee @ 329:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/utils/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 31:31": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/utils/Log;::showError | @ohos.hilog.error | arg 2 @ 57:57": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/utils/Log;::showInfo | @ohos.hilog.info | arg 2 @ 18:18": 1
+    },
+    "OpenHarmony-6.1-LTS/Photos.hap#ets/modules.abc": {
+      "Lcom.ohos.photos/phone_photos/ets/pages/SaveUIExtensionPage;::#~@0>#getImageMaps | @ohos.file.fs.openSync | arg 0 @ 369:26": 14,
+      "Lcom.ohos.photos/phone_photos/ets/pages/SaveUIExtensionPage;::#~@0>#getImageMaps | @ohos.file.fs.openSync | arg 0 @ 375:32": 14,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::#~@0<#debug | @ohos.hilog.debug | arg 2 @ 8:18": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::#~@0<#error | @ohos.hilog.error | arg 2 @ 29:18": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::#~@0<#info | @ohos.hilog.info | arg 2 @ 15:18": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::#~@0<#warn | @ohos.hilog.warn | arg 2 @ 22:18": 1
+    },
+    "OpenHarmony-6.1-LTS/Settings.hap#ets/modules.abc": {
+      "Lcom.ohos.settings/phone/ets/pages/vpn/customComponent;::#~@6>@7*# | @ohos.file.fs.openSync | arg 0 @ 486:38": 4,
+      "Lcom.ohos.settings/phone/ets/pages/vpn/customComponent;::#~@6>@7*# | @ohos.file.fs.openSync | arg 1 @ 486:38": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::#~@0>#debug | @ohos.hilog.debug | arg 2 @ 6:14": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::#~@0>#error | @ohos.hilog.error | arg 2 @ 18:14": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::#~@0>#info | @ohos.hilog.info | arg 2 @ 12:14": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::#~@0>#log | @ohos.hilog.info | arg 2 @ 9:14": 1
+    },
+    "OpenHarmony-6.1-LTS/SystemUI-DropdownPanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 22:0": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 37:0": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 27:0": 1
+    },
+    "OpenHarmony-6.1-LTS/SystemUI-NavigationBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_navigationBar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 27:0": 1
+    },
+    "OpenHarmony-6.1-LTS/SystemUI-ScreenLock.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone@common/ets/default/Log;::#~@1<#showInfo | @ohos.hilog.info | arg 2 @ 27:18": 1
+    },
+    "OpenHarmony-6.1-LTS/SystemUI-StatusBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 22:0": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 37:0": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 27:0": 1
+    },
+    "OpenHarmony-6.1-LTS/SystemUI-VolumePanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_volumepanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 27:0": 1
+    },
+    "OpenHarmony-6.1-Release/SystemUI-DropdownPanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 22:0": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 37:0": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 27:0": 1
+    },
+    "OpenHarmony-6.1-Release/SystemUI-NavigationBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_navigationBar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 27:0": 1
+    },
+    "OpenHarmony-6.1-Release/SystemUI-ScreenLock.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone@common/ets/default/Log;::#~@1<#showInfo | @ohos.hilog.info | arg 2 @ 27:18": 1
+    },
+    "OpenHarmony-6.1-Release/SystemUI-StatusBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 22:0": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 37:0": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 27:0": 1
+    },
+    "OpenHarmony-6.1-Release/SystemUI-VolumePanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_volumepanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 27:0": 1
+    },
+    "OpenHarmony-7.0-Beta1/Contacts.hap#ets/modules.abc": {
+      "Lcom.ohos.contacts/entry/ets/feature/missedCall/MissedCallManager;::cancelNotification | @ohos.commonEventManager.publish | arg 1 @ 15:15": 2,
+      "Lcom.ohos.contacts/entry@common/ets/util/HiLog;::d | @ohos.hilog.debug | arg 2 @ 11:11": 1,
+      "Lcom.ohos.contacts/entry@common/ets/util/HiLog;::e | @ohos.hilog.error | arg 2 @ 20:20": 1,
+      "Lcom.ohos.contacts/entry@common/ets/util/HiLog;::i | @ohos.hilog.info | arg 2 @ 14:14": 1,
+      "Lcom.ohos.contacts/entry@common/ets/util/HiLog;::i | @ohos.hilog.info | arg 3 @ 14:14": 4,
+      "Lcom.ohos.contacts/entry@common/ets/util/HiLog;::w | @ohos.hilog.warn | arg 2 @ 17:17": 1
+    },
+    "OpenHarmony-7.0-Beta1/Launcher.hap#ets/modules.abc": {
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | callee @ 387:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | callee @ 388:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | this @ 387:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::deleteTable | @ohos.data.relationalStore.RdbStore.executeSql | this @ 388:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::insertIntoSmartdock | @ohos.data.relationalStore.RdbStore.insert | arg 1 @ 366:0": 12,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::insertIntoSmartdock | @ohos.data.relationalStore.RdbStore.insert | callee @ 366:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::insertIntoSmartdock | @ohos.data.relationalStore.RdbStore.insert | this @ 366:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateBadgeByBundle | @ohos.data.relationalStore.RdbStore.insert | arg 1 @ 159:0": 30,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateBadgeByBundle | @ohos.data.relationalStore.RdbStore.insert | callee @ 159:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateBadgeByBundle | @ohos.data.relationalStore.RdbStore.insert | this @ 159:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateFormInfoById | @ohos.data.relationalStore.RdbStore.insert | arg 1 @ 265:0": 9,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateFormInfoById | @ohos.data.relationalStore.RdbStore.insert | callee @ 265:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateFormInfoById | @ohos.data.relationalStore.RdbStore.insert | this @ 265:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateSettings | @ohos.data.relationalStore.RdbStore.executeSql | arg 0 @ 335:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateSettings | @ohos.data.relationalStore.RdbStore.executeSql | callee @ 335:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/manager/RdbStoreManager;::updateSettings | @ohos.data.relationalStore.RdbStore.insert | callee @ 329:0": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/utils/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 31:31": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/utils/Log;::showError | @ohos.hilog.error | arg 2 @ 57:57": 1,
+      "Lcom.ohos.launcher/phone_launcher@launcher_common/ets/default/utils/Log;::showInfo | @ohos.hilog.info | arg 2 @ 18:18": 1
+    },
+    "OpenHarmony-7.0-Beta1/Music_Demo.hap#ets/modules.abc": {
+      "Lohos.samples.distributedmusicplayer/entry/ets/model/Logger;::#~@0>#info | @ohos.hilog.info | arg 3 @ 13:14": 2,
+      "Lohos.samples.distributedmusicplayer/entry/ets/model/Logger;::#~@0>#warn | @ohos.hilog.warn | arg 3 @ 16:14": 2,
+      "Lohos.samples.distributedmusicplayer/entry/ets/serviceability/ServiceAbility;::#~@4>#onCreate | UIAbilityContext.startAbility | arg 0 @ 168:25": 2
+    },
+    "OpenHarmony-7.0-Beta1/Photos.hap#ets/modules.abc": {
+      "Lcom.ohos.photos/phone_photos/ets/pages/SaveUIExtensionPage;::#~@0>#getImageMaps | @ohos.file.fs.openSync | arg 0 @ 369:26": 12,
+      "Lcom.ohos.photos/phone_photos/ets/pages/SaveUIExtensionPage;::#~@0>#getImageMaps | @ohos.file.fs.openSync | arg 0 @ 375:32": 12,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::#~@0<#debug | @ohos.hilog.debug | arg 2 @ 8:18": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::#~@0<#error | @ohos.hilog.error | arg 2 @ 29:18": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::#~@0<#info | @ohos.hilog.info | arg 2 @ 15:18": 1,
+      "Lcom.ohos.photos/phone_photos@photos_common/ets/default/utils/Log;::#~@0<#warn | @ohos.hilog.warn | arg 2 @ 22:18": 1
+    },
+    "OpenHarmony-7.0-Beta1/Settings.hap#ets/modules.abc": {
+      "Lcom.ohos.settings/phone/ets/pages/vpn/customComponent;::#~@6>@7*# | @ohos.file.fs.openSync | arg 0 @ 486:38": 4,
+      "Lcom.ohos.settings/phone/ets/pages/vpn/customComponent;::#~@6>@7*# | @ohos.file.fs.openSync | arg 1 @ 486:38": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::#~@0>#debug | @ohos.hilog.debug | arg 2 @ 6:14": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::#~@0>#error | @ohos.hilog.error | arg 2 @ 18:14": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::#~@0>#info | @ohos.hilog.info | arg 2 @ 12:14": 1,
+      "Lcom.ohos.settings/phone@utils/ets/default/baseUtil/LogUtil;::#~@0>#log | @ohos.hilog.info | arg 2 @ 9:14": 1
+    },
+    "OpenHarmony-7.0-Beta1/SystemUI-DropdownPanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 22:0": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 37:0": 1,
+      "Lcom.ohos.systemui/phone_dropdownpanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 27:0": 1
+    },
+    "OpenHarmony-7.0-Beta1/SystemUI-NavigationBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_navigationBar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 27:0": 1
+    },
+    "OpenHarmony-7.0-Beta1/SystemUI-ScreenLock.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone@common/ets/default/Log;::#~@1<#showInfo | @ohos.hilog.info | arg 2 @ 27:18": 1
+    },
+    "OpenHarmony-7.0-Beta1/SystemUI-StatusBar.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showDebug | @ohos.hilog.debug | arg 2 @ 22:0": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showError | @ohos.hilog.error | arg 2 @ 37:0": 1,
+      "Lcom.ohos.systemui/phone_statusbar@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 27:0": 1
+    },
+    "OpenHarmony-7.0-Beta1/SystemUI-VolumePanel.hap#ets/modules.abc": {
+      "Lcom.ohos.systemui/default_volumepanel@common/ets/default/Log;::showInfo | @ohos.hilog.info | arg 2 @ 27:0": 1
+    }
+  }
+}
