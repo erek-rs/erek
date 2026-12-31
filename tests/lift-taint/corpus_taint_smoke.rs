@@ -596,3 +596,363 @@ fn wild_haps_public_ohos_taint_scale_gate() {
         PUBLIC_SCALE_HAPS.len()
     );
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct WildModuleDegradation {
+    alias_rung_used: u8,
+    pta_status: String,
+    pta_root_sliced: bool,
+    closed_dispatch: String,
+    ifds_capped: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct WildHapsTaintBaseline {
+    schema_version: u32,
+    package_count: usize,
+    module_count: usize,
+    total_ir_functions: usize,
+    packages_with_hits: usize,
+    total_hits: usize,
+    /// Two-way self-cleaning ledger of modules where PTA fell below Rung 2,
+    /// `ClosedDispatchIndex` hit a budget/round-limit fallback, or IFDS capped.
+    degraded_modules: std::collections::BTreeMap<String, WildModuleDegradation>,
+    /// Only modules with `>= 1` taint hits are listed (`"<hap_path>#<entry_name>" -> signature -> count`);
+    /// unlisted modules in the 156-HAP manifest are pinned to `0` hits.
+    hits_by_module: std::collections::BTreeMap<String, std::collections::BTreeMap<String, usize>>,
+}
+
+const fn closed_dispatch_status_tag(
+    status: erek_taint::driver::ClosedDispatchStatus,
+) -> &'static str {
+    match status {
+        erek_taint::driver::ClosedDispatchStatus::NotBuilt => "NotBuilt",
+        erek_taint::driver::ClosedDispatchStatus::Converged => "Converged",
+        erek_taint::driver::ClosedDispatchStatus::BudgetFallback { .. } => "BudgetFallback",
+        erek_taint::driver::ClosedDispatchStatus::RoundLimitFallback => "RoundLimitFallback",
+    }
+}
+
+const fn pta_status_tag(status: erek_taint::driver::PtaExecutionStatus) -> &'static str {
+    match status {
+        erek_taint::driver::PtaExecutionStatus::Skipped { .. } => "Skipped",
+        erek_taint::driver::PtaExecutionStatus::Converged1Cfa(_) => "Converged1Cfa",
+        erek_taint::driver::PtaExecutionStatus::Converged0CfaInitial(_) => "Converged0CfaInitial",
+        erek_taint::driver::PtaExecutionStatus::Converged0CfaRetry { .. } => "Converged0CfaRetry",
+        erek_taint::driver::PtaExecutionStatus::FellBackToRung1 { .. } => "FellBackToRung1",
+    }
+}
+
+fn format_module_hit_signatures(
+    module: &erek_ir::Module,
+    hits: &[erek_taint::SinkHit],
+) -> std::collections::BTreeMap<String, usize> {
+    let mut sigs = std::collections::BTreeMap::new();
+    if hits.is_empty() {
+        return sigs;
+    }
+    let mut inst_owner = vec![u32::MAX; module.insts.len()];
+    for (fidx, fd) in module.functions.iter().enumerate() {
+        for &bid in &fd.blocks {
+            if let Some(bb) = module.block(bid) {
+                for &iid in &bb.insts {
+                    if let Some(slot) = inst_owner.get_mut(iid.index()) {
+                        *slot = fidx as u32;
+                    }
+                }
+            }
+        }
+    }
+    for hit in hits {
+        let owner_label = inst_owner
+            .get(hit.call.index())
+            .copied()
+            .filter(|&idx| idx != u32::MAX)
+            .and_then(|idx| module.functions.get(idx as usize))
+            .map_or_else(
+                || "<unowned>".to_owned(),
+                |fd| {
+                    let cls_desc = module
+                        .class(fd.class_id)
+                        .and_then(|c| module.sym.resolve(c.descriptor))
+                        .unwrap_or("<cls>");
+                    let fn_name = module.sym.resolve(fd.name).unwrap_or("<fn>");
+                    format!("{cls_desc}::{fn_name}")
+                },
+            );
+        let loc_label = hit.loc.map_or_else(
+            || "n/a".to_owned(),
+            |l| match l.column {
+                Some(c) => format!("{}:{c}", l.line),
+                None => l.line.to_string(),
+            },
+        );
+        let key = format!(
+            "{owner_label} | {} | {} @ {loc_label}",
+            hit.sink, hit.position
+        );
+        *sigs.entry(key).or_insert(0) += 1;
+    }
+    sigs
+}
+
+/// Full 156-wild-HAP deterministic OHOS preset taint-hit & convergence baseline
+/// gate (`#175`, `S1.0`), ensuring every Stage 1/2 convergence PR proves exact
+/// behavioral deltas across all 156 official OpenHarmony `.hap` fixtures with
+/// zero uncapped/fallback regressions and zero binary blobs in Git.
+#[test]
+#[ignore = "requires exported wild corpus (wild-haps)"]
+fn wild_haps_156_ohos_taint_baseline_gate() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let wild_root = std::env::var_os("EREK_CORPUS_WILD_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| repo_root.join("exports/corpus/wild/wild-haps"));
+    let manifest_path = wild_root.join("manifest.json");
+    if !manifest_path.is_file() {
+        assert!(
+            std::env::var_os("EREK_REQUIRE_FIXTURES").is_none_or(|v| v != "1"),
+            "EREK_REQUIRE_FIXTURES=1 but wild corpus manifest absent at {}",
+            manifest_path.display()
+        );
+        eprintln!(
+            "skipping 156-wild-haps OHOS taint baseline gate: {} absent",
+            manifest_path.display()
+        );
+        return;
+    }
+
+    let manifest_raw =
+        std::fs::read_to_string(&manifest_path).expect("read wild-haps/manifest.json");
+    let manifest_json: serde_json::Value =
+        serde_json::from_str(&manifest_raw).expect("parse wild-haps/manifest.json");
+    let packages = manifest_json["packages"]
+        .as_array()
+        .expect("manifest.packages array");
+    assert_eq!(
+        packages.len(),
+        156,
+        "expected exactly 156 wild .hap entries in manifest.json"
+    );
+
+    let mut hap_paths: Vec<String> = packages
+        .iter()
+        .map(|p| {
+            p["path"]
+                .as_str()
+                .expect("manifest package path")
+                .to_owned()
+        })
+        .collect();
+    hap_paths.sort();
+
+    struct ModuleTaintOut {
+        module_key: String,
+        ir_funcs: usize,
+        ifds_steps: usize,
+        hits_count: usize,
+        degradation: Option<WildModuleDegradation>,
+        hit_sigs: std::collections::BTreeMap<String, usize>,
+    }
+
+    let start = std::time::Instant::now();
+    let config = erek_model_ohos::ohos_preset();
+
+    let per_hap: Vec<(String, Vec<ModuleTaintOut>)> = hap_paths
+        .par_iter()
+        .map(|rel| {
+            let hap_bytes = std::fs::read(wild_root.join(rel))
+                .unwrap_or_else(|e| panic!("read wild hap {rel}: {e}"));
+            let mut modules = erek_pkg::abc_modules(&hap_bytes)
+                .unwrap_or_else(|e| panic!("extract abc_modules from {rel}: {e}"));
+            assert!(!modules.is_empty(), "expected .abc modules inside {rel}");
+            modules.sort_by(|a, b| a.entry_name.cmp(&b.entry_name));
+
+            let mut outs = Vec::with_capacity(modules.len());
+            for m in modules {
+                let raw: std::sync::Arc<[u8]> = std::sync::Arc::from(m.data.as_slice());
+                let file = erek_abc::decode_lazy(raw)
+                    .unwrap_or_else(|e| panic!("decode_lazy {rel}#{}: {e}", m.entry_name));
+                let ir = erek_abc_ir::lift::lift_file_with_options(
+                    &file,
+                    &erek_abc_ir::lift::LiftOptions {
+                        retain_tail_capacity: config.lifecycle_harness,
+                        parallel: false,
+                        ..erek_abc_ir::lift::LiftOptions::default()
+                    },
+                )
+                .unwrap_or_else(|e| panic!("lift {rel}#{}: {e}", m.entry_name));
+                drop(file);
+
+                let prepared = erek_taint::PreparedModule::owned(ir, &config);
+                let report = erek_taint::run_taint_prepared(&prepared, &config);
+                assert!(
+                    !report.ifds_capped,
+                    "156-wild-haps IFDS must finish uncapped on {rel}#{}",
+                    m.entry_name
+                );
+                let pta_tag = pta_status_tag(report.pta_status);
+                let cd_tag = closed_dispatch_status_tag(report.closed_dispatch_status);
+                let is_degraded = report.alias_rung_used != 2
+                    || report.pta_root_sliced
+                    || pta_tag != "Converged1Cfa"
+                    || cd_tag != "Converged"
+                    || report.ifds_capped;
+                let degradation = is_degraded.then(|| WildModuleDegradation {
+                    alias_rung_used: report.alias_rung_used,
+                    pta_status: pta_tag.to_owned(),
+                    pta_root_sliced: report.pta_root_sliced,
+                    closed_dispatch: cd_tag.to_owned(),
+                    ifds_capped: report.ifds_capped,
+                });
+                let hit_sigs = format_module_hit_signatures(prepared.module(), &report.hits);
+                outs.push(ModuleTaintOut {
+                    module_key: format!("{rel}#{}", m.entry_name),
+                    ir_funcs: prepared.module().functions.len(),
+                    ifds_steps: report.ifds_steps,
+                    hits_count: report.hits.len(),
+                    degradation,
+                    hit_sigs,
+                });
+            }
+            (rel.clone(), outs)
+        })
+        .collect();
+
+    let mut observed = WildHapsTaintBaseline {
+        schema_version: 1,
+        package_count: per_hap.len(),
+        ..WildHapsTaintBaseline::default()
+    };
+    let mut total_ifds_steps = 0usize;
+
+    for (_rel, mods) in per_hap {
+        let mut pkg_had_hit = false;
+        for m in mods {
+            observed.module_count += 1;
+            observed.total_ir_functions += m.ir_funcs;
+            observed.total_hits += m.hits_count;
+            total_ifds_steps += m.ifds_steps;
+            if let Some(deg) = m.degradation {
+                observed.degraded_modules.insert(m.module_key.clone(), deg);
+            }
+            if m.hits_count > 0 {
+                pkg_had_hit = true;
+                observed.hits_by_module.insert(m.module_key, m.hit_sigs);
+            }
+        }
+        if pkg_had_hit {
+            observed.packages_with_hits += 1;
+        }
+    }
+
+    let elapsed = start.elapsed();
+    eprintln!(
+        "WILD-156-OHOS-TAINT-BASELINE packages={} modules={} ir_funcs={} packages_with_hits={} total_hits={} degraded_modules={} total_ifds_steps={} elapsed={elapsed:?}",
+        observed.package_count,
+        observed.module_count,
+        observed.total_ir_functions,
+        observed.packages_with_hits,
+        observed.total_hits,
+        observed.degraded_modules.len(),
+        total_ifds_steps,
+    );
+
+    let baseline_path = repo_root.join("scripts/wild-haps-taint-baseline.json");
+    if std::env::var_os("EREK_WRITE_WILD_TAINT_BASELINE").is_some_and(|v| v == "1") {
+        let json =
+            serde_json::to_string_pretty(&observed).expect("serialize WildHapsTaintBaseline");
+        std::fs::write(&baseline_path, format!("{json}\n"))
+            .expect("write scripts/wild-haps-taint-baseline.json");
+        return;
+    }
+
+    let write_observed_copy = || -> std::path::PathBuf {
+        let out = repo_root.join("target/wild-haps-taint/observed-baseline.json");
+        if let Some(p) = out.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let json =
+            serde_json::to_string_pretty(&observed).expect("serialize WildHapsTaintBaseline");
+        std::fs::write(&out, format!("{json}\n")).expect("write observed wild-haps baseline");
+        out
+    };
+
+    let expected_raw = std::fs::read_to_string(&baseline_path).unwrap_or_else(|e| {
+        let out = write_observed_copy();
+        panic!(
+            "missing {} ({e}); observed snapshot written to {}",
+            baseline_path.display(),
+            out.display()
+        )
+    });
+    let expected: WildHapsTaintBaseline =
+        serde_json::from_str(&expected_raw).expect("parse scripts/wild-haps-taint-baseline.json");
+
+    if observed != expected {
+        let out = write_observed_copy();
+        let mut diffs = Vec::new();
+        if (
+            observed.package_count,
+            observed.module_count,
+            observed.total_ir_functions,
+        ) != (
+            expected.package_count,
+            expected.module_count,
+            expected.total_ir_functions,
+        ) {
+            diffs.push(format!(
+                "corpus shape changed: expected (pkgs={}, mods={}, ir_funcs={}), observed ({}, {}, {})",
+                expected.package_count,
+                expected.module_count,
+                expected.total_ir_functions,
+                observed.package_count,
+                observed.module_count,
+                observed.total_ir_functions,
+            ));
+        }
+        let all_deg: std::collections::BTreeSet<&String> = observed
+            .degraded_modules
+            .keys()
+            .chain(expected.degraded_modules.keys())
+            .collect();
+        for mkey in all_deg {
+            let od = observed.degraded_modules.get(mkey);
+            let ed = expected.degraded_modules.get(mkey);
+            if od != ed {
+                diffs.push(format!(
+                    "[degradation {mkey}] expected {ed:?}, observed {od:?}"
+                ));
+            }
+        }
+        let all_mods: std::collections::BTreeSet<&String> = observed
+            .hits_by_module
+            .keys()
+            .chain(expected.hits_by_module.keys())
+            .collect();
+        for mkey in all_mods {
+            let obs_map = observed.hits_by_module.get(mkey);
+            let exp_map = expected.hits_by_module.get(mkey);
+            if obs_map == exp_map {
+                continue;
+            }
+            let empty = std::collections::BTreeMap::new();
+            let om = obs_map.unwrap_or(&empty);
+            let em = exp_map.unwrap_or(&empty);
+            let all_sigs: std::collections::BTreeSet<&String> =
+                om.keys().chain(em.keys()).collect();
+            for sig in all_sigs {
+                let oc = om.get(sig).copied().unwrap_or(0);
+                let ec = em.get(sig).copied().unwrap_or(0);
+                if oc != ec {
+                    diffs.push(format!("[{mkey}] `{sig}`: expected {ec}, observed {oc}"));
+                }
+            }
+        }
+        panic!(
+            "156-wild-haps OHOS taint baseline drifted ({} signature deltas; observed written to {}):\n  {}",
+            diffs.len(),
+            out.display(),
+            diffs.join("\n  ")
+        );
+    }
+}

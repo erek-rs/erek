@@ -564,7 +564,9 @@ jobs:
             --test ir_neutrality_gate --test dependency_ring_gate \
             --test public_api_surface_gate \
             --test lift-analysis --test lift-taint \
-            -- --include-ignored --skip modules_abc_ohos_taint_full_ifds_gate
+            -- --include-ignored --skip modules_abc_ohos_taint_full_ifds_gate \
+            --skip wild_haps_156_ohos_taint_baseline_gate \
+            --skip emit_review_packet_json
           cargo llvm-cov report --release --lcov --output-path lcov-middle.info
       - name: "Collect coverage (decompile-cli: decompile + cli + facade)"
         if: matrix.lane == 'decompile-cli'
