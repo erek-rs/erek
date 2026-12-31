@@ -13,6 +13,7 @@
 //!   identifiers or virtual dispatch into `erek-analysis`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use erek_ir::collections::{DetHashMap, DetHashSet, DetKey, Worklist};
 use erek_ir::op::ClassMemberValue;
@@ -25,8 +26,8 @@ use erek_ir::{
 use crate::dataflow::callable::{ParamBinding, classify_dyn_prop_key, param_binding};
 use crate::dataflow::const_strings::{
     AccessorKey, AccessorPair, ConstStringAnalysis, EscapedUnknownProtoOverrides,
-    MultiAccessorPair, Placement, is_definitely_pure_primitive_val, is_nullish_val,
-    peel_movs_and_hole_checks,
+    MultiAccessorPair, Placement, SharedAccessorGroup, is_definitely_pure_primitive_val,
+    is_nullish_val, peel_movs_and_hole_checks,
 };
 use crate::dataflow::heap::{FieldKey, peel_movs};
 use crate::dataflow::lex_env::StaticLexEnvIndex;
@@ -788,6 +789,97 @@ fn index_inst_props_by_class(set: &HashSet<(InstId, Sym)>) -> DetHashMap<InstId,
         start = end;
     }
     out
+}
+
+fn dedup_arc_funcs(funcs: Arc<[FuncId]>) -> Arc<[FuncId]> {
+    if funcs.len() <= 1 {
+        return funcs;
+    }
+    let mut seen = DetHashSet::default();
+    seen.reserve(funcs.len());
+    if funcs.iter().all(|&f| seen.insert(f)) {
+        return funcs;
+    }
+    seen.clear();
+    let mut out = Vec::with_capacity(funcs.len());
+    for &f in funcs.iter() {
+        if seen.insert(f) {
+            out.push(f);
+        }
+    }
+    Arc::from(out)
+}
+
+#[inline]
+fn first_distinct_func(deduped: &[FuncId], excluded: Option<FuncId>) -> Option<FuncId> {
+    match deduped.first().copied() {
+        Some(first) if Some(first) == excluded => deduped.get(1).copied(),
+        other => other,
+    }
+}
+
+#[derive(Default)]
+struct SharedGroupFuncSets {
+    getters: Vec<DetHashSet<FuncId>>,
+    setters: Vec<DetHashSet<FuncId>>,
+}
+
+impl SharedGroupFuncSets {
+    fn build(groups: &[SharedAccessorGroup]) -> Self {
+        if groups.is_empty() {
+            return Self::default();
+        }
+        let mut getters = Vec::with_capacity(groups.len());
+        let mut setters = Vec::with_capacity(groups.len());
+        for grp in groups {
+            let mut gs = DetHashSet::default();
+            gs.reserve(grp.getters.len());
+            for &g in grp.getters.iter() {
+                gs.insert(g);
+            }
+            getters.push(gs);
+
+            let mut ss = DetHashSet::default();
+            ss.reserve(grp.setters.len());
+            for &s in grp.setters.iter() {
+                ss.insert(s);
+            }
+            setters.push(ss);
+        }
+        Self { getters, setters }
+    }
+
+    #[inline]
+    fn key_contains_getter(
+        &self,
+        key_groups: &DetHashMap<AccessorKey, Vec<u32>>,
+        key: AccessorKey,
+        func: FuncId,
+    ) -> bool {
+        key_groups.get(&key).is_some_and(|gids| {
+            gids.iter().any(|&gid| {
+                self.getters
+                    .get(gid as usize)
+                    .is_some_and(|s| s.contains(&func))
+            })
+        })
+    }
+
+    #[inline]
+    fn key_contains_setter(
+        &self,
+        key_groups: &DetHashMap<AccessorKey, Vec<u32>>,
+        key: AccessorKey,
+        func: FuncId,
+    ) -> bool {
+        key_groups.get(&key).is_some_and(|gids| {
+            gids.iter().any(|&gid| {
+                self.setters
+                    .get(gid as usize)
+                    .is_some_and(|s| s.contains(&func))
+            })
+        })
+    }
 }
 
 impl ReactiveModelIndex {
@@ -2055,6 +2147,8 @@ impl ReactiveModelIndex {
             list.sort_by_key(|b| b.prop);
         }
 
+        self.ensure_shared_may_own_inst_members();
+
         let mut by_cls_tmp: BTreeMap<InstId, Vec<AttachedClassAccessor>> = BTreeMap::new();
         let pre_accessor_lookup = std::mem::take(&mut self.accessor_lookup);
         let pre_multi_lookup = std::mem::take(&mut self.const_strings.multi_accessor_lookup);
@@ -2132,6 +2226,9 @@ impl ReactiveModelIndex {
                 pre_accessor_lookup.into_iter().collect();
             sorted_pre_single.sort_unstable_by_key(|(k, _)| *k);
 
+            let shared_sets =
+                SharedGroupFuncSets::build(&self.const_strings.shared_accessor_groups);
+            let shared_key_groups = &self.const_strings.shared_accessor_key_groups;
             let may_own = &self.const_strings.may_own_non_bridge_inst_members;
             let bridges = &self.bridges_by_class_prop;
             let own_non_bridge = &mut self.own_non_bridge_inst_members;
@@ -2142,7 +2239,9 @@ impl ReactiveModelIndex {
                     .flatten();
                 let mut added_any = false;
                 for &g in gs {
-                    if b.is_none_or(|br| br.getter != g) {
+                    if b.is_none_or(|br| br.getter != g)
+                        && !shared_sets.key_contains_getter(shared_key_groups, key, g)
+                    {
                         let entry = acc_lookup.entry(key).or_default();
                         if entry.getter.is_none() {
                             entry.getter = Some(g);
@@ -2152,7 +2251,9 @@ impl ReactiveModelIndex {
                     }
                 }
                 for &s in ss {
-                    if b.is_none_or(|br| br.setter != Some(s)) {
+                    if b.is_none_or(|br| br.setter != Some(s))
+                        && !shared_sets.key_contains_setter(shared_key_groups, key, s)
+                    {
                         let entry = acc_lookup.entry(key).or_default();
                         if entry.setter.is_none() {
                             entry.setter = Some(s);
@@ -2191,6 +2292,7 @@ impl ReactiveModelIndex {
             .into_iter()
             .map(|(k, v)| (k, v.into_boxed_slice()))
             .collect();
+        self.repopulate_shared_accessor_lookup();
 
         if !self.provide_calls_by_inst.is_empty() {
             self.providers_by_alias.clear();
@@ -2572,6 +2674,7 @@ impl ReactiveModelIndex {
         let mut other_const_strings = const_strings;
         let other_pre_multi = std::mem::take(&mut other_const_strings.multi_accessor_lookup);
         self.const_strings.extend_from(other_const_strings);
+        self.ensure_shared_may_own_inst_members();
         for &(cls_site, prop) in sorted_bridges.keys() {
             self.own_non_bridge_inst_members.remove(&(cls_site, prop));
         }
@@ -2669,6 +2772,9 @@ impl ReactiveModelIndex {
                 accessor_lookup.into_iter().collect();
             o_pre_single.sort_unstable_by_key(|(k, _)| *k);
 
+            let shared_sets =
+                SharedGroupFuncSets::build(&self.const_strings.shared_accessor_groups);
+            let shared_key_groups = &self.const_strings.shared_accessor_key_groups;
             let may_own = &self.const_strings.may_own_non_bridge_inst_members;
             let own_non_bridge = &mut self.own_non_bridge_inst_members;
             let acc_lookup = &mut self.accessor_lookup;
@@ -2678,7 +2784,9 @@ impl ReactiveModelIndex {
                     .flatten();
                 let mut added_any = false;
                 for &g in gs {
-                    if b.is_none_or(|br| br.getter != g) {
+                    if b.is_none_or(|br| br.getter != g)
+                        && !shared_sets.key_contains_getter(shared_key_groups, key, g)
+                    {
                         let entry = acc_lookup.entry(key).or_default();
                         if entry.getter.is_none() {
                             entry.getter = Some(g);
@@ -2688,7 +2796,9 @@ impl ReactiveModelIndex {
                     }
                 }
                 for &s in ss {
-                    if b.is_none_or(|br| br.setter != Some(s)) {
+                    if b.is_none_or(|br| br.setter != Some(s))
+                        && !shared_sets.key_contains_setter(shared_key_groups, key, s)
+                    {
                         let entry = acc_lookup.entry(key).or_default();
                         if entry.setter.is_none() {
                             entry.setter = Some(s);
@@ -2733,6 +2843,7 @@ impl ReactiveModelIndex {
             .into_iter()
             .map(|(k, v)| (k, v.into_boxed_slice()))
             .collect();
+        self.repopulate_shared_accessor_lookup();
 
         for (k, v) in wrapper_calls {
             self.wrapper_calls.entry(k).or_insert(v);
@@ -3166,6 +3277,122 @@ impl ReactiveModelIndex {
             .copied()
     }
 
+    /// Register a shared multi-getter / multi-setter group across `keys` in
+    /// `O(|keys| + |getters| + |setters|)` without materializing
+    /// `|keys| * (|getters| + |setters|)` entries in [`Self::class_accessors`]
+    /// or [`Self::accessors_by_class`].
+    ///
+    /// Shared groups always represent conservative `May` attachments: non-static
+    /// keys record [`Self::may_override_inst_member`] without setting
+    /// [`Self::has_definite_own_non_bridge_inst_member`].
+    pub fn register_shared_multi_accessor_group(
+        &mut self,
+        keys: &[AccessorKey],
+        getters: Arc<[FuncId]>,
+        setters: Arc<[FuncId]>,
+    ) {
+        if keys.is_empty() {
+            return;
+        }
+        let getters = dedup_arc_funcs(getters);
+        let setters = dedup_arc_funcs(setters);
+        if getters.is_empty() && setters.is_empty() {
+            return;
+        }
+        let Ok(gid) = u32::try_from(self.const_strings.shared_accessor_groups.len()) else {
+            return;
+        };
+        self.const_strings
+            .shared_accessor_groups
+            .push(SharedAccessorGroup {
+                getters: Arc::clone(&getters),
+                setters: Arc::clone(&setters),
+            });
+
+        let mut seen_keys = (keys.len() > 1).then(|| {
+            let mut s = DetHashSet::default();
+            s.reserve(keys.len());
+            s
+        });
+        for &key in keys {
+            if let Some(seen) = &mut seen_keys
+                && !seen.insert(key)
+            {
+                continue;
+            }
+            self.const_strings.record_shared_key_group(key, gid);
+            if !key.placement.is_static() {
+                self.const_strings
+                    .may_own_non_bridge_inst_members
+                    .insert((key.class_site, key.prop));
+            }
+            let bridge = (!key.placement.is_static())
+                .then(|| self.bridges_by_class_prop.get(&(key.class_site, key.prop)))
+                .flatten();
+            let rep_g = first_distinct_func(&getters, bridge.map(|b| b.getter));
+            let rep_s = first_distinct_func(&setters, bridge.and_then(|b| b.setter));
+            if rep_g.is_some() || rep_s.is_some() {
+                let entry = self.accessor_lookup.entry(key).or_default();
+                if entry.getter.is_none() {
+                    entry.getter = rep_g;
+                }
+                if entry.setter.is_none() {
+                    entry.setter = rep_s;
+                }
+            }
+        }
+    }
+
+    fn ensure_shared_may_own_inst_members(&mut self) {
+        for &key in &self.const_strings.shared_accessor_keys_ordered {
+            if !key.placement.is_static() {
+                self.const_strings
+                    .may_own_non_bridge_inst_members
+                    .insert((key.class_site, key.prop));
+            }
+        }
+    }
+
+    fn repopulate_shared_accessor_lookup(&mut self) {
+        if self.const_strings.shared_accessor_keys_ordered.is_empty() {
+            return;
+        }
+        for &key in &self.const_strings.shared_accessor_keys_ordered {
+            let Some(gids) = self.const_strings.shared_accessor_key_groups.get(&key) else {
+                continue;
+            };
+            let bridge = (!key.placement.is_static())
+                .then(|| self.bridges_by_class_prop.get(&(key.class_site, key.prop)))
+                .flatten();
+            let excluded_g = bridge.map(|b| b.getter);
+            let excluded_s = bridge.and_then(|b| b.setter);
+            let mut rep_g = None;
+            let mut rep_s = None;
+            for &gid in gids {
+                if let Some(grp) = self.const_strings.shared_accessor_groups.get(gid as usize) {
+                    if rep_g.is_none() {
+                        rep_g = first_distinct_func(&grp.getters, excluded_g);
+                    }
+                    if rep_s.is_none() {
+                        rep_s = first_distinct_func(&grp.setters, excluded_s);
+                    }
+                    if rep_g.is_some() && rep_s.is_some() {
+                        break;
+                    }
+                }
+            }
+            if rep_g.is_some() || rep_s.is_some() {
+                let entry = self.accessor_lookup.entry(key).or_default();
+                if entry.getter.is_none() {
+                    entry.getter = rep_g;
+                }
+                if entry.setter.is_none() {
+                    entry.setter = rep_s;
+                }
+            }
+        }
+    }
+
     /// Look up all deduplicated non-bridge getter and setter [`FuncId`]s on
     /// `(class_site, is_static, prop)` in `O(1)`.
     #[must_use]
@@ -3181,6 +3408,36 @@ impl ReactiveModelIndex {
             placement: Placement::from_is_static(is_static),
             prop,
         };
+        if let Some(&[gid]) = self
+            .const_strings
+            .shared_accessor_key_groups
+            .get(&key)
+            .map(Vec::as_slice)
+            && let Some(grp) = self.const_strings.shared_accessor_groups.get(gid as usize)
+            && (is_static || !self.bridges_by_class_prop.contains_key(&(class_site, prop)))
+        {
+            let covered = match self.const_strings.multi_accessor_lookup.get(&key) {
+                None => self.accessor_lookup.get(&key).is_none_or(|pair| {
+                    pair.getter.is_none_or(|pg| grp.getters.contains(&pg))
+                        && pair.setter.is_none_or(|ps| grp.setters.contains(&ps))
+                }),
+                Some(multi) => {
+                    multi
+                        .getters
+                        .as_slice()
+                        .iter()
+                        .all(|g| grp.getters.contains(g))
+                        && multi
+                            .setters
+                            .as_slice()
+                            .iter()
+                            .all(|s| grp.setters.contains(s))
+                }
+            };
+            if covered {
+                return (&grp.getters, &grp.setters);
+            }
+        }
         if let Some(multi) = self.const_strings.multi_accessor_lookup.get(&key) {
             return (multi.getters.as_slice(), multi.setters.as_slice());
         }
@@ -3199,6 +3456,187 @@ impl ReactiveModelIndex {
             return (gs, ss);
         }
         (&[], &[])
+    }
+
+    /// Visit all deduplicated non-bridge getters and setters on
+    /// `(class_site, is_static, prop)` across direct lookup tables and any
+    /// registered [`SharedAccessorGroup`]s.
+    pub(crate) fn for_each_non_bridge_accessor_on(
+        &self,
+        class_site: InstId,
+        is_static: bool,
+        prop: Sym,
+        mut on_getter: impl FnMut(FuncId),
+        mut on_setter: impl FnMut(FuncId),
+    ) {
+        let key = AccessorKey {
+            class_site,
+            placement: Placement::from_is_static(is_static),
+            prop,
+        };
+        let bridge = (!is_static)
+            .then(|| self.bridges_by_class_prop.get(&(class_site, prop)))
+            .flatten();
+        let excluded_g = bridge.map(|b| b.getter);
+        let excluded_s = bridge.and_then(|b| b.setter);
+        let shared_gids = self
+            .const_strings
+            .shared_accessor_key_groups
+            .get(&key)
+            .map_or(&[][..], Vec::as_slice);
+        let multi_opt = self.const_strings.multi_accessor_lookup.get(&key);
+
+        if shared_gids.is_empty() {
+            let (gs, ss) = self.non_bridge_multi_accessors_on(class_site, is_static, prop);
+            for &g in gs {
+                if Some(g) != excluded_g {
+                    on_getter(g);
+                }
+            }
+            for &s in ss {
+                if Some(s) != excluded_s {
+                    on_setter(s);
+                }
+            }
+            return;
+        }
+
+        if let &[gid] = shared_gids
+            && multi_opt.is_none()
+            && let Some(grp) = self.const_strings.shared_accessor_groups.get(gid as usize)
+        {
+            let rep_covered = self.accessor_lookup.get(&key).is_none_or(|pair| {
+                pair.getter.is_none_or(|pg| grp.getters.contains(&pg))
+                    && pair.setter.is_none_or(|ps| grp.setters.contains(&ps))
+            });
+            if rep_covered {
+                let (gs, ss) = if is_static || bridge.is_none() {
+                    self.non_bridge_multi_accessors_on(class_site, is_static, prop)
+                } else {
+                    (&grp.getters[..], &grp.setters[..])
+                };
+                for &g in gs {
+                    if Some(g) != excluded_g {
+                        on_getter(g);
+                    }
+                }
+                for &s in ss {
+                    if Some(s) != excluded_s {
+                        on_setter(s);
+                    }
+                }
+                return;
+            }
+        }
+
+        let mut seen_g = DetHashSet::default();
+        let mut seen_s = DetHashSet::default();
+        if let Some(multi) = multi_opt {
+            for &g in multi.getters.as_slice() {
+                if Some(g) != excluded_g && seen_g.insert(g) {
+                    on_getter(g);
+                }
+            }
+            for &s in multi.setters.as_slice() {
+                if Some(s) != excluded_s && seen_s.insert(s) {
+                    on_setter(s);
+                }
+            }
+        } else if let Some(pair) = self.accessor_lookup.get(&key) {
+            if let Some(g) = pair.getter
+                && Some(g) != excluded_g
+                && seen_g.insert(g)
+            {
+                on_getter(g);
+            }
+            if let Some(s) = pair.setter
+                && Some(s) != excluded_s
+                && seen_s.insert(s)
+            {
+                on_setter(s);
+            }
+        }
+        for &gid in shared_gids {
+            let Some(grp) = self.const_strings.shared_accessor_groups.get(gid as usize) else {
+                continue;
+            };
+            for &g in grp.getters.iter() {
+                if Some(g) != excluded_g && seen_g.insert(g) {
+                    on_getter(g);
+                }
+            }
+            for &s in grp.setters.iter() {
+                if Some(s) != excluded_s && seen_s.insert(s) {
+                    on_setter(s);
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn shared_accessor_group_count(&self) -> usize {
+        self.const_strings.shared_accessor_groups.len()
+    }
+
+    #[inline]
+    pub(crate) fn shared_inst_accessor_props_of_class(&self, class_site: InstId) -> &[Sym] {
+        self.const_strings
+            .shared_accessor_inst_props_by_class
+            .get(&class_site)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub(crate) fn shared_static_accessor_props_of_class(&self, class_site: InstId) -> &[Sym] {
+        self.const_strings
+            .shared_accessor_static_props_by_class
+            .get(&class_site)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub(crate) fn shared_group_ids_on(
+        &self,
+        class_site: InstId,
+        is_static: bool,
+        prop: Sym,
+    ) -> &[u32] {
+        self.const_strings
+            .shared_accessor_key_groups
+            .get(&AccessorKey {
+                class_site,
+                placement: Placement::from_is_static(is_static),
+                prop,
+            })
+            .map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub(crate) fn shared_accessor_group_getters(&self, gid: u32) -> &[FuncId] {
+        self.const_strings
+            .shared_accessor_groups
+            .get(gid as usize)
+            .map_or(&[], |grp| &grp.getters)
+    }
+
+    pub(crate) fn for_each_shared_accessor_group_of_class(
+        &self,
+        class_site: InstId,
+        mut on_group: impl FnMut(u32, &[FuncId], &[FuncId]),
+    ) {
+        let Some(gids) = self
+            .const_strings
+            .shared_accessor_class_groups
+            .get(&class_site)
+        else {
+            return;
+        };
+        for &gid in gids {
+            if let Some(grp) = self.const_strings.shared_accessor_groups.get(gid as usize) {
+                on_group(gid, &grp.getters, &grp.setters);
+            }
+        }
     }
 
     /// Whether `inst` is a sealed class `DefineGetterSetterByValue` attachment.

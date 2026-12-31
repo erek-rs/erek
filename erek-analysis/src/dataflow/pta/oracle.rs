@@ -1668,6 +1668,8 @@ fn compute_externally_invocable(
     // Fixed point over escaped objects and values returned by `unrec[fid]`
     // functions, driven by an explicit `unrec_queue` (`O(n_funcs + |Insts| + |EscapedObjs|)`
     // instead of rescanning `0..n_funcs` inside `loop`; `#104` P3-ANA-3).
+    let mut visited_shared_acc_groups =
+        erek_ir::collections::BitSet::new(reactive.shared_accessor_group_count());
     loop {
         while let Some(fi) = unrec_queue.pop_front() {
             let fid = FuncId::new(fi as u32);
@@ -1781,6 +1783,18 @@ fn compute_externally_invocable(
                             mark_unrec(sf.index(), &mut unrec, &mut unrec_queue);
                         }
                     }
+                    reactive.for_each_shared_accessor_group_of_class(site, |gid, gs, ss| {
+                        let gi = gid as usize;
+                        if !visited_shared_acc_groups.contains(gi) {
+                            visited_shared_acc_groups.set(gi);
+                            for &gf in gs {
+                                mark_unrec(gf.index(), &mut unrec, &mut unrec_queue);
+                            }
+                            for &sf in ss {
+                                mark_unrec(sf.index(), &mut unrec, &mut unrec_queue);
+                            }
+                        }
+                    });
                     if let Some(fptrs) = fields_by_obj.get(&ObjLoc::ClassProto(site, ctx)) {
                         for &fp in fptrs {
                             enqueue_ptr(fp, pts, &mut escaped_objs, &mut obj_queue);
@@ -1816,6 +1830,33 @@ fn compute_externally_invocable(
                         }
                     };
                 match loc {
+                    ObjLoc::ClassProto(cls_site, _) => {
+                        for acc in reactive.accessors_of_class(cls_site) {
+                            if !acc.is_static {
+                                if let Some(gf) = acc.getter {
+                                    mark_unrec(gf.index(), &mut unrec, &mut unrec_queue);
+                                }
+                                if let Some(sf) = acc.setter {
+                                    mark_unrec(sf.index(), &mut unrec, &mut unrec_queue);
+                                }
+                            }
+                        }
+                        reactive.for_each_shared_accessor_group_of_class(
+                            cls_site,
+                            |gid, gs, ss| {
+                                let gi = gid as usize;
+                                if !visited_shared_acc_groups.contains(gi) {
+                                    visited_shared_acc_groups.set(gi);
+                                    for &gf in gs {
+                                        mark_unrec(gf.index(), &mut unrec, &mut unrec_queue);
+                                    }
+                                    for &sf in ss {
+                                        mark_unrec(sf.index(), &mut unrec, &mut unrec_queue);
+                                    }
+                                }
+                            },
+                        );
+                    }
                     ObjLoc::ChannelCatchAll(ch, is_rec) => {
                         enqueue_canary_group(
                             StorageCanaryGroup::all_group(ch),

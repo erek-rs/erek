@@ -419,6 +419,10 @@ const APPROVED_CROSS_MODULE_DET_KEY_IMPLS: &[(&str, &str)] = &[
     ("erek-ir/src/ty/static_index.rs", "RightUnionId"),
     // `erek-analysis` internal dense / structural solver keys
     (
+        "erek-analysis/src/callgraph/class_hierarchy.rs",
+        "ClassSymKey",
+    ),
+    (
         "erek-analysis/src/callgraph/closed_dispatch/param_flow.rs",
         "EmitSourceKey",
     ),

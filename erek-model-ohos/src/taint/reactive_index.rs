@@ -125,6 +125,46 @@ fn harvest_pass1(
                 }
             }
         }
+        let mut ov_assigned_owner: std::collections::BTreeMap<FuncId, Option<InstId>> =
+            std::collections::BTreeMap::new();
+        for grp in &v2_scan.overflow_define_property_groups {
+            if grp.is_saturated_carrier_group {
+                continue;
+            }
+            let Some(first) = grp.inst_targets.first() else {
+                continue;
+            };
+            let grp_single_cs = grp.inst_targets[1..]
+                .iter()
+                .all(|t| t.class_site == first.class_site)
+                .then_some(first.class_site);
+            for &fn_id in grp
+                .getters
+                .iter()
+                .chain(grp.setters.iter())
+                .chain(grp.methods.iter())
+            {
+                match ov_assigned_owner.entry(fn_id) {
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        e.insert(grp_single_cs);
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut e) => {
+                        if *e.get() != grp_single_cs {
+                            e.insert(None);
+                        }
+                    }
+                }
+            }
+        }
+        for (fn_id, cs_opt) in ov_assigned_owner {
+            if let Some(csite) = cs_opt
+                && let Some(slot) = idx.func_class_sites.get_mut(fn_id.index())
+                && slot.is_none()
+            {
+                *slot = Some(csite);
+                closure_work.push_back(fn_id);
+            }
+        }
         if !v2_scan.proto_to_cls.is_empty() {
             for fd in &module.functions {
                 for &b in &fd.blocks {

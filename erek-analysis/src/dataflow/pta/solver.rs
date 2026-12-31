@@ -40,6 +40,13 @@ pub(super) enum FireStep {
     AddEdge(Ptr, Ptr),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StringifySharedGroupState {
+    Unvisited,
+    VisitedExcluding(FuncId),
+    VisitedAll,
+}
+
 fn is_global_this_val(module: &Module, val: ValueId) -> bool {
     let root = crate::dataflow::heap::peel_movs(module, val);
     matches!(
@@ -87,6 +94,8 @@ pub(super) struct Pta<'m> {
     pub(super) seal_internal_esm_exports: bool,
     /// `(class_site, class_ctx)` pairs already activated via `activate_escaped_obj_deferred`.
     pub(super) escaped_class_sites: DetHashSet<(InstId, PackedCtx)>,
+    /// Shared accessor groups already activated at `PackedCtx::NONE` upon escape (`O(W + C)`).
+    pub(super) activated_shared_acc_groups: erek_ir::collections::BitSet,
     /// Root set when running in demand-driven / root-sliced mode (`None` =
     /// whole-module mode).
     pub(super) root_keep: Option<BTreeSet<FuncId>>,
@@ -187,6 +196,8 @@ pub(super) struct Pta<'m> {
     pub(super) stringify_scanned_funcs: DetHashSet<FuncId>,
     pub(super) stringify_hook_funcs: BTreeSet<FuncId>,
     pub(super) stringify_to_json_getter_funcs: DetHashSet<FuncId>,
+    pub(super) stringify_shared_groups_plain: erek_ir::collections::BitSet,
+    pub(super) stringify_shared_groups_tj: Box<[StringifySharedGroupState]>,
     pub(super) stringify_has_static_open_hazard: bool,
     pub(super) stringify_sliced_all_checked: bool,
     pub(super) dyn_slot_callables: BTreeSet<FuncId>,
@@ -460,6 +471,7 @@ impl<'m> Pta<'m> {
             .clone()
             .or_else(|| links_compatible_facts.and_then(|f| f.reactive_model().cloned()))
             .unwrap_or_else(|| default_reactive_model(module, links, &static_lex_env));
+        let shared_acc_group_count = reactive.shared_accessor_group_count();
         let static_tables = base.shared_static_tables(module);
         let n_funcs = module.functions.len();
 
@@ -476,6 +488,7 @@ impl<'m> Pta<'m> {
             demand_base_ctx: false,
             seal_internal_esm_exports: false,
             escaped_class_sites: DetHashSet::default(),
+            activated_shared_acc_groups: erek_ir::collections::BitSet::new(shared_acc_group_count),
             root_keep,
             slice_allow,
             func_hop,
@@ -566,6 +579,14 @@ impl<'m> Pta<'m> {
             stringify_scanned_funcs: DetHashSet::default(),
             stringify_hook_funcs: BTreeSet::new(),
             stringify_to_json_getter_funcs: DetHashSet::default(),
+            stringify_shared_groups_plain: erek_ir::collections::BitSet::new(
+                shared_acc_group_count,
+            ),
+            stringify_shared_groups_tj: vec![
+                StringifySharedGroupState::Unvisited;
+                shared_acc_group_count
+            ]
+            .into_boxed_slice(),
             stringify_has_static_open_hazard: false,
             stringify_sliced_all_checked: false,
             dyn_slot_callables: BTreeSet::new(),

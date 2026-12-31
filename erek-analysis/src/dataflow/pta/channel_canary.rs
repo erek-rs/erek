@@ -379,6 +379,20 @@ impl<'m> Pta<'m> {
                         props.insert(acc.prop);
                     }
                 }
+                for &prop in self.reactive.shared_inst_accessor_props_of_class(cur) {
+                    if !seen_on_cls.contains(&prop)
+                        && !self
+                            .reactive
+                            .bridges_by_class_prop
+                            .contains_key(&(cur, prop))
+                        && self
+                            .reactive
+                            .non_bridge_accessor_on(cur, false, prop)
+                            .is_some_and(|p| p.getter.is_some())
+                    {
+                        props.insert(prop);
+                    }
+                }
                 for &own_sym in self.own_non_bridge_inst_props_of_class(cur) {
                     seen_on_cls.insert(own_sym);
                 }
@@ -421,14 +435,31 @@ impl<'m> Pta<'m> {
             let mut guard = super::reactive::SuperChainGuard::for_map(&self.class_super_sites);
             while guard.visit(cur) {
                 for acc in self.reactive.accessors_of_class(cur) {
-                    if acc.is_static && !seen_static.contains(&acc.prop) {
-                        let (gs, ss) = self
-                            .reactive
-                            .non_bridge_multi_accessors_on(cur, true, acc.prop);
-                        if !gs.is_empty() || !ss.is_empty() {
+                    if acc.is_static
+                        && !seen_static.contains(&acc.prop)
+                        && let Some(pair) =
+                            self.reactive.non_bridge_accessor_on(cur, true, acc.prop)
+                    {
+                        let has_g = pair.getter.is_some();
+                        let has_s = pair.setter.is_some();
+                        if has_g || has_s {
                             seen_static.insert(acc.prop);
-                            if !gs.is_empty() && self.accessor_props.contains(&acc.prop) {
+                            if has_g && self.accessor_props.contains(&acc.prop) {
                                 props.insert(acc.prop);
+                            }
+                        }
+                    }
+                }
+                for &prop in self.reactive.shared_static_accessor_props_of_class(cur) {
+                    if !seen_static.contains(&prop)
+                        && let Some(pair) = self.reactive.non_bridge_accessor_on(cur, true, prop)
+                    {
+                        let has_g = pair.getter.is_some();
+                        let has_s = pair.setter.is_some();
+                        if has_g || has_s {
+                            seen_static.insert(prop);
+                            if has_g && self.accessor_props.contains(&prop) {
+                                props.insert(prop);
                             }
                         }
                     }
@@ -567,17 +598,26 @@ impl<'m> Pta<'m> {
         if let Some(&(Some(gfid), _)) = self.loc_accessors.get(&(m_loc, prop)) {
             self.wire_implicit_getter_deferred(load_id, gfid, m_obj, result);
             if self.accessor_props.contains(&prop)
-                && let Some((gs, _)) = self.static_accessors_for_class_loc(m_loc, prop)
+                && let Some(targets) = self.static_accessors_for_class_loc(m_loc, prop)
             {
-                let extra_gs: Vec<_> = gs.iter().copied().filter(|&g| g != gfid).collect();
-                for extra_g in extra_gs {
-                    self.wire_implicit_getter_deferred(load_id, extra_g, m_obj, result);
+                for extra_g in targets.getters {
+                    if extra_g != gfid {
+                        self.wire_implicit_getter_deferred(load_id, extra_g, m_obj, result);
+                    }
                 }
             } else if let ObjLoc::ClassProto(cls_site, _) = m_loc {
-                let (gs, _) = self
-                    .reactive
-                    .non_bridge_multi_accessors_on(cls_site, false, prop);
-                let extra_gs: Vec<_> = gs.iter().copied().filter(|&g| g != gfid).collect();
+                let mut extra_gs = Vec::new();
+                self.reactive.for_each_non_bridge_accessor_on(
+                    cls_site,
+                    false,
+                    prop,
+                    |g| {
+                        if g != gfid {
+                            extra_gs.push(g);
+                        }
+                    },
+                    |_| {},
+                );
                 for extra_g in extra_gs {
                     self.wire_implicit_getter_deferred(load_id, extra_g, m_obj, result);
                 }
@@ -606,10 +646,9 @@ impl<'m> Pta<'m> {
                 self.wire_implicit_getter_deferred(load_id, gfid, m_obj, result);
             }
         } else if self.accessor_props.contains(&prop)
-            && let Some((gs, _)) = self.static_accessors_for_class_loc(m_loc, prop)
+            && let Some(targets) = self.static_accessors_for_class_loc(m_loc, prop)
         {
-            let gs_owned = gs.to_vec();
-            for gfid in gs_owned {
+            for gfid in targets.getters {
                 self.wire_implicit_getter_deferred(load_id, gfid, m_obj, result);
             }
         }

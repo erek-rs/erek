@@ -7,6 +7,7 @@ mod init_cfg;
 mod ns_imports;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use erek_ir::collections::{DetHashMap, DetHashSet, DetKey, Worklist};
 use erek_ir::query::resolve_const_prop_key;
@@ -294,6 +295,14 @@ pub(crate) struct MultiAccessorPair {
     pub(crate) setters: SmallFuncVec,
 }
 
+/// Deduplicated getter and setter lists shared across multiple [`AccessorKey`]s
+/// in `O(W + C)` without materializing `W * C` pairs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SharedAccessorGroup {
+    pub(crate) getters: Arc<[FuncId]>,
+    pub(crate) setters: Arc<[FuncId]>,
+}
+
 /// Whole-module constant-string carrier resolution table (`ValueId -> Sym`).
 #[derive(Clone, Debug, Default)]
 pub struct ConstStringAnalysis {
@@ -302,6 +311,13 @@ pub struct ConstStringAnalysis {
     pub(crate) may_own_non_bridge_inst_members: HashSet<(InstId, Sym)>,
     pub(crate) uncertain_view_sdk_calls: HashSet<InstId>,
     pub(crate) multi_accessor_lookup: DetHashMap<AccessorKey, MultiAccessorPair>,
+    pub(crate) shared_accessor_groups: Vec<SharedAccessorGroup>,
+    pub(crate) shared_accessor_keys_ordered: Vec<AccessorKey>,
+    pub(crate) shared_accessor_classes_ordered: Vec<InstId>,
+    pub(crate) shared_accessor_key_groups: DetHashMap<AccessorKey, Vec<u32>>,
+    pub(crate) shared_accessor_class_groups: DetHashMap<InstId, Vec<u32>>,
+    pub(crate) shared_accessor_inst_props_by_class: DetHashMap<InstId, Vec<Sym>>,
+    pub(crate) shared_accessor_static_props_by_class: DetHashMap<InstId, Vec<Sym>>,
 }
 
 impl ConstStringAnalysis {
@@ -314,6 +330,49 @@ impl ConstStringAnalysis {
             may_own_non_bridge_inst_members: HashSet::new(),
             uncertain_view_sdk_calls: HashSet::new(),
             multi_accessor_lookup: DetHashMap::default(),
+            shared_accessor_groups: Vec::new(),
+            shared_accessor_keys_ordered: Vec::new(),
+            shared_accessor_classes_ordered: Vec::new(),
+            shared_accessor_key_groups: DetHashMap::default(),
+            shared_accessor_class_groups: DetHashMap::default(),
+            shared_accessor_inst_props_by_class: DetHashMap::default(),
+            shared_accessor_static_props_by_class: DetHashMap::default(),
+        }
+    }
+
+    pub(crate) fn record_shared_key_group(&mut self, key: AccessorKey, gid: u32) {
+        let key_gids = match self.shared_accessor_key_groups.get_mut(&key) {
+            Some(existing) => existing,
+            None => {
+                self.shared_accessor_keys_ordered.push(key);
+                let props = if key.placement.is_static() {
+                    self.shared_accessor_static_props_by_class
+                        .entry(key.class_site)
+                        .or_default()
+                } else {
+                    self.shared_accessor_inst_props_by_class
+                        .entry(key.class_site)
+                        .or_default()
+                };
+                props.push(key.prop);
+                self.shared_accessor_key_groups.entry(key).or_default()
+            }
+        };
+        if !key_gids.contains(&gid) {
+            key_gids.push(gid);
+        }
+
+        let cls_gids = match self.shared_accessor_class_groups.get_mut(&key.class_site) {
+            Some(existing) => existing,
+            None => {
+                self.shared_accessor_classes_ordered.push(key.class_site);
+                self.shared_accessor_class_groups
+                    .entry(key.class_site)
+                    .or_default()
+            }
+        };
+        if !cls_gids.contains(&gid) {
+            cls_gids.push(gid);
         }
     }
 
@@ -340,6 +399,30 @@ impl ConstStringAnalysis {
             }
             for &s in pair.setters.as_slice() {
                 dst.setters.push_unique(s);
+            }
+        }
+        if !other.shared_accessor_groups.is_empty()
+            && let Ok(base) = u32::try_from(self.shared_accessor_groups.len())
+        {
+            for grp in other.shared_accessor_groups {
+                if u32::try_from(self.shared_accessor_groups.len()).is_err() {
+                    break;
+                }
+                self.shared_accessor_groups.push(grp);
+            }
+            let total_groups = self.shared_accessor_groups.len();
+            for key in other.shared_accessor_keys_ordered {
+                if let Some(gids) = other.shared_accessor_key_groups.get(&key) {
+                    for &gid in gids {
+                        let Some(rebased) = base.checked_add(gid) else {
+                            break;
+                        };
+                        if (rebased as usize) >= total_groups {
+                            break;
+                        }
+                        self.record_shared_key_group(key, rebased);
+                    }
+                }
             }
         }
         if let Some(other_ov) = other.escaped_proto_overrides
@@ -441,6 +524,64 @@ impl ConstStringAnalysis {
             base = base
                 .saturating_add(pair.getters.spilled_heap_bytes())
                 .saturating_add(pair.setters.spilled_heap_bytes());
+        }
+        let shared_grp_elem = std::mem::size_of::<SharedAccessorGroup>() as u64;
+        let shared_key_elem = std::mem::size_of::<AccessorKey>() as u64;
+        let shared_cls_elem = std::mem::size_of::<InstId>() as u64;
+        let shared_key_map_slot = (std::mem::size_of::<(AccessorKey, Vec<u32>)>() + 1) as u64;
+        let shared_cls_map_slot = (std::mem::size_of::<(InstId, Vec<u32>)>() + 1) as u64;
+        let shared_props_map_slot = (std::mem::size_of::<(InstId, Vec<Sym>)>() + 1) as u64;
+        let u32_bytes = std::mem::size_of::<u32>() as u64;
+        let sym_bytes = std::mem::size_of::<Sym>() as u64;
+        let func_bytes = std::mem::size_of::<FuncId>() as u64;
+        base = base
+            .saturating_add(
+                (self.shared_accessor_groups.capacity() as u64).saturating_mul(shared_grp_elem),
+            )
+            .saturating_add(
+                (self.shared_accessor_keys_ordered.capacity() as u64)
+                    .saturating_mul(shared_key_elem),
+            )
+            .saturating_add(
+                (self.shared_accessor_classes_ordered.capacity() as u64)
+                    .saturating_mul(shared_cls_elem),
+            )
+            .saturating_add(
+                (self.shared_accessor_key_groups.capacity() as u64)
+                    .saturating_mul(shared_key_map_slot),
+            )
+            .saturating_add(
+                (self.shared_accessor_class_groups.capacity() as u64)
+                    .saturating_mul(shared_cls_map_slot),
+            )
+            .saturating_add(
+                (self.shared_accessor_inst_props_by_class.capacity() as u64)
+                    .saturating_mul(shared_props_map_slot),
+            )
+            .saturating_add(
+                (self.shared_accessor_static_props_by_class.capacity() as u64)
+                    .saturating_mul(shared_props_map_slot),
+            );
+        for grp in &self.shared_accessor_groups {
+            base = base
+                .saturating_add((grp.getters.len() as u64).saturating_mul(func_bytes))
+                .saturating_add((grp.setters.len() as u64).saturating_mul(func_bytes));
+        }
+        for key in &self.shared_accessor_keys_ordered {
+            if let Some(v) = self.shared_accessor_key_groups.get(key) {
+                base = base.saturating_add((v.capacity() as u64).saturating_mul(u32_bytes));
+            }
+        }
+        for cls_site in &self.shared_accessor_classes_ordered {
+            if let Some(v) = self.shared_accessor_class_groups.get(cls_site) {
+                base = base.saturating_add((v.capacity() as u64).saturating_mul(u32_bytes));
+            }
+            if let Some(v) = self.shared_accessor_inst_props_by_class.get(cls_site) {
+                base = base.saturating_add((v.capacity() as u64).saturating_mul(sym_bytes));
+            }
+            if let Some(v) = self.shared_accessor_static_props_by_class.get(cls_site) {
+                base = base.saturating_add((v.capacity() as u64).saturating_mul(sym_bytes));
+            }
         }
         match &self.escaped_proto_overrides {
             Some(ov) => base.saturating_add(ov.approx_heap_bytes()),

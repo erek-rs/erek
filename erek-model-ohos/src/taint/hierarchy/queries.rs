@@ -12,7 +12,7 @@ use crate::taint::ohos_sdk::is_plausible_view_this_recv;
 
 use super::{
     HierarchyEulerIndex, LocalViewHierarchy, MAX_CARRIER_CLASS_SITES, MethodDefinerNode,
-    NearestMethodInterval,
+    NearestMethodInterval, OverflowMethodTin,
 };
 
 /// Receiver classification result for a View SDK method call (`this.<m>(...)` or `r.<m>(...)`).
@@ -79,6 +79,7 @@ impl LocalViewHierarchy {
             .chain(self.own_inst_overrides.iter().map(|&(cs, _)| cs))
             .chain(self.bridged_prop_set.iter().map(|&(cs, _)| cs))
             .chain(self.inst_methods_by_class.keys().map(|&(cs, _)| cs))
+            .chain(self.overflow_direct_groups.keys().map(|t| t.class_site))
             .collect();
         all_sites.sort_unstable_by_key(|id| id.raw());
         all_sites.dedup();
@@ -362,7 +363,31 @@ impl LocalViewHierarchy {
             .map(|(p, raw)| (p, coalesce_intervals(raw)))
             .collect();
 
+        let mut raw_overflow_sub_tins: std::collections::BTreeMap<Sym, Vec<OverflowMethodTin>> =
+            std::collections::BTreeMap::new();
+        for (target, gids) in &self.overflow_direct_groups {
+            if let Some(&u) = cls_to_idx.get(&target.class_site) {
+                let t_in = tin[u as usize];
+                let list = raw_overflow_sub_tins.entry(target.prop).or_default();
+                for &gid in gids {
+                    list.push(OverflowMethodTin {
+                        tin: t_in,
+                        group_id: gid,
+                    });
+                }
+            }
+        }
+        let mut overflow_sub_tins: DetHashMap<Sym, Box<[OverflowMethodTin]>> =
+            DetHashMap::default();
+        for (prop, mut list) in raw_overflow_sub_tins {
+            list.sort_unstable();
+            list.dedup();
+            overflow_sub_tins.insert(prop, list.into_boxed_slice());
+        }
+
         let mut saturated_all_view_methods: DetHashMap<Sym, Box<[FuncId]>> = DetHashMap::default();
+        let mut saturated_all_view_overflow_groups: DetHashMap<Sym, Box<[u32]>> =
+            DetHashMap::default();
         if !self.saturated_view_funcs.is_empty() {
             let mut acc: DetHashMap<Sym, Vec<FuncId>> = DetHashMap::default();
             for (&(cs, prop), fids) in &self.inst_methods_by_class {
@@ -372,6 +397,27 @@ impl LocalViewHierarchy {
                         .is_some_and(|&u| sub_has_view[u as usize]);
                 if in_view_family {
                     acc.entry(prop).or_default().extend(fids.iter().copied());
+                }
+            }
+            if !self.overflow_direct_groups.is_empty() {
+                let mut ov_gids_by_prop: std::collections::BTreeMap<Sym, Vec<u32>> =
+                    std::collections::BTreeMap::new();
+                for (target, gids) in &self.overflow_direct_groups {
+                    let in_view_family = self.view_class_sites.contains(&target.class_site)
+                        || cls_to_idx
+                            .get(&target.class_site)
+                            .is_some_and(|&u| sub_has_view[u as usize]);
+                    if in_view_family {
+                        ov_gids_by_prop
+                            .entry(target.prop)
+                            .or_default()
+                            .extend(gids.iter().copied());
+                    }
+                }
+                for (prop, mut gids) in ov_gids_by_prop {
+                    gids.sort_unstable();
+                    gids.dedup();
+                    saturated_all_view_overflow_groups.insert(prop, gids.into_boxed_slice());
                 }
             }
             for map in [
@@ -406,7 +452,9 @@ impl LocalViewHierarchy {
             nearest_method_intervals,
             method_definer_chains,
             method_tins,
+            overflow_sub_tins,
             saturated_all_view_methods,
+            saturated_all_view_overflow_groups,
         };
     }
 
@@ -866,14 +914,29 @@ impl LocalViewHierarchy {
     }
 
     #[inline]
-    pub(in crate::taint) fn resolve_saturated_view_method_targets(
+    pub(in crate::taint) fn extend_saturated_view_method_targets(
         &self,
         method_sym: Sym,
-    ) -> &[FuncId] {
-        self.euler
-            .saturated_all_view_methods
+        mut on_func: impl FnMut(FuncId),
+    ) {
+        if let Some(fids) = self.euler.saturated_all_view_methods.get(&method_sym) {
+            for &fid in fids.iter() {
+                on_func(fid);
+            }
+        }
+        if let Some(gids) = self
+            .euler
+            .saturated_all_view_overflow_groups
             .get(&method_sym)
-            .map_or(&[], Box::as_ref)
+        {
+            for &gid in gids.iter() {
+                if let Some(grp_fids) = self.overflow_method_groups.get(gid as usize) {
+                    for &fid in grp_fids.iter() {
+                        on_func(fid);
+                    }
+                }
+            }
+        }
     }
 
     pub(in crate::taint) fn resolve_view_method_targets(
@@ -923,6 +986,46 @@ impl LocalViewHierarchy {
                         if let Some(ms) = self.inst_methods_by_class.get(&(sub_cs, method_sym)) {
                             out.extend(ms.iter().copied());
                         }
+                    }
+                }
+            }
+        }
+        if !self.overflow_method_groups.is_empty() {
+            let mut matched_gids: Vec<u32> = Vec::new();
+            let mut visited_anc: BTreeSet<InstId> = BTreeSet::new();
+            let mut cur_anc = Some(cls_site);
+            while let Some(anc_cs) = cur_anc {
+                if !visited_anc.insert(anc_cs) {
+                    break;
+                }
+                let key = crate::reactive::arkui_v2::ClassPropTarget {
+                    class_site: anc_cs,
+                    prop: method_sym,
+                };
+                if let Some(gids) = self.overflow_direct_groups.get(&key) {
+                    matched_gids.extend(gids.iter().copied());
+                }
+                cur_anc = self.class_super_site.get(&anc_cs).copied();
+            }
+            if let Some(u) = u_opt
+                && let Some(sub_list) = self.euler.overflow_sub_tins.get(&method_sym)
+            {
+                let lo = self.euler.tin[u as usize];
+                let hi = self.euler.tout[u as usize];
+                let start = sub_list.partition_point(|e| e.tin <= lo);
+                for entry in &sub_list[start..] {
+                    if entry.tin >= hi {
+                        break;
+                    }
+                    matched_gids.push(entry.group_id);
+                }
+            }
+            if !matched_gids.is_empty() {
+                matched_gids.sort_unstable();
+                matched_gids.dedup();
+                for gid in matched_gids {
+                    if let Some(grp_methods) = self.overflow_method_groups.get(gid as usize) {
+                        out.extend(grp_methods.iter().copied());
                     }
                 }
             }

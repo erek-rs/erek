@@ -22301,3 +22301,1372 @@ fn uncertain_descriptor_with_12_distinct_getter_writes_retains_early_and_last_ge
         );
     }
 }
+
+#[test]
+fn overflow_shared_define_property_widens_and_phi_descriptor_retains_all_closures() {
+    use erek_ir::{Dialect, build::FuncBuilder, frame::FrameAbi};
+
+    fn mk_fn(
+        m: &mut Module,
+        name: &str,
+        kind: FunctionKind,
+        np: usize,
+        extra_blocks: usize,
+    ) -> (FuncId, Vec<BlockId>) {
+        let (sym, tys) = (m.sym.intern(name), vec![Ty::Any; np]);
+        let mut fb = FuncBuilder::in_class(
+            m,
+            ClassId::new(0),
+            sym,
+            kind,
+            Dialect::DynamicEcma,
+            FrameAbi::DYNAMIC_DEFAULT,
+            &tys,
+        );
+        fb.set_modifiers(Modifiers::PUBLIC.union(Modifiers::STATIC));
+        if name == "func_main_0" {
+            fb.set_role(FuncRole::ModuleInit);
+        }
+        let mut bs = vec![fb.entry_block()];
+        bs.extend((0..extra_blocks).map(|_| fb.new_block()));
+        (fb.finish(), bs)
+    }
+
+    fn mk_module(rec_name: &str) -> Module {
+        let mut m = Module::new();
+        let d = m.sym.intern(rec_name);
+        let mut cd = ClassData::new(d, d);
+        cd.role = ClassRole::ModuleRecord;
+        m.classes.push(cd);
+        m.add_module_record(ModuleRecord {
+            name: d,
+            owner_class: Some(ClassId::new(0)),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule::default()),
+        });
+        m
+    }
+
+    fn def_fn(m: &mut Module, b: BlockId, body: FuncId, length: u16) -> ValueId {
+        let op = Op::DefineFunc {
+            body,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length,
+        };
+        push_op(m, b, op, true).1
+    }
+
+    fn new_inst(m: &mut Module, b: BlockId, callee: ValueId, args: Vec<ValueId>) -> ValueId {
+        let op = Op::Call {
+            callee,
+            this: None,
+            args,
+            kind: CallKind::New,
+        };
+        push_op(m, b, op, true).1
+    }
+
+    fn def_cls(
+        m: &mut Module,
+        b: BlockId,
+        ctor: FuncId,
+        heritage: Option<ValueId>,
+        members: ConstId,
+        count: u16,
+    ) -> (InstId, ValueId) {
+        let d = DefineClassData {
+            ctor,
+            heritage,
+            members,
+            member_attrs: Vec::new(),
+            count,
+        };
+        push_op(m, b, Op::DefineClass(Box::new(d)), true)
+    }
+
+    fn wire_fork(
+        m: &mut Module,
+        b0: BlockId,
+        cond: ValueId,
+        bt: BlockId,
+        bf: BlockId,
+        bj: BlockId,
+    ) {
+        let _ = push_op(
+            m,
+            b0,
+            Op::CondBranch {
+                cond,
+                true_dest: bt,
+                false_dest: bf,
+            },
+            false,
+        );
+        let _ = push_op(m, bt, Op::Branch { dest: bj }, false);
+        let _ = push_op(m, bf, Op::Branch { dest: bj }, false);
+        for (from, to) in [(b0, bt), (b0, bf), (bt, bj), (bf, bj)] {
+            m.blocks[to.index()].preds.push(Edge {
+                from,
+                kind: EdgeKind::Normal,
+            });
+        }
+    }
+
+    fn mk_sink_getter(m: &mut Module, tag: &str, sink: Option<&str>) -> FuncId {
+        let (fa, ba) = mk_fn(m, &format!("arr_{tag}"), FunctionKind::Arrow, 4, 0);
+        if let Some(sk) = sink {
+            let sk_sym = m.sym.intern(sk);
+            let px = m.functions[fa.index()].params[3];
+            call_sink(m, ba[0], sk_sym, px);
+        }
+        ret_none(m, ba[0]);
+        let (fg, bg) = mk_fn(m, &format!("get_{tag}"), FunctionKind::Getter, 3, 0);
+        let va = def_fn(m, bg[0], fa, 1);
+        let _ = push_op(m, bg[0], Op::Return { value: Some(va) }, false);
+        fg
+    }
+
+    fn assert_hits(m: &Module, rung: u8, harness: bool, src: &str, sinks: &[&str]) {
+        let cfg = TaintConfig {
+            alias_rung: rung,
+            lifecycle_harness: harness,
+            sources: vec![SourceSpec::GlobalLoad {
+                name: src.to_owned(),
+            }],
+            sinks: sinks
+                .iter()
+                .map(|&s| SinkSpec::Call { name: s.to_owned() })
+                .collect(),
+            platform_model: Some(ohos_platform_model()),
+            ..TaintConfig::default()
+        };
+        let rep = run_taint(m, &cfg);
+        for &sk in sinks {
+            assert!(
+                rep.hits.iter().any(|h| h.sink == sk),
+                "rung={rung} missing {sk}: {:?}",
+                rep.hits
+            );
+        }
+    }
+
+    // 1) Shared uncertain descriptor exceeding `MAX_UNCERTAIN_PAIR_BUDGET` (`260 * 12 = 3,120 > 2,048`,
+    //    where old `max_cands = (2048 / 260).max(2) = 7` dropped earliest getter `g_0`!)
+    let mut m = mk_module("L_overflow_defprop;");
+    let (s_obj, s_proto, s_dp) = (
+        m.sym.intern("Object"),
+        m.sym.intern("prototype"),
+        m.sym.intern("defineProperty"),
+    );
+    let (s_get, s_set, s_val) = (
+        m.sym.intern("get"),
+        m.sym.intern("set"),
+        m.sym.intern("value"),
+    );
+    let (s_vpu, s_create, s_obs) = (
+        m.sym.intern("ViewPU"),
+        m.sym.intern("create"),
+        m.sym.intern("ObservedPropertySimplePU"),
+    );
+    let (s_dw, s_onw, s_ir) = (
+        m.sym.intern("declareWatch"),
+        m.sym.intern("onWatch"),
+        m.sym.intern("initialRender"),
+    );
+    let (s_p, s_back, s_box, s_flag) = (
+        m.sym.intern("p"),
+        m.sym.intern("__p"),
+        m.sym.intern("box"),
+        m.sym.intern("OV_FLAG"),
+    );
+    let (s_sg, s_ss, s_sw) = (
+        m.sym.intern("SRC_OV_GET"),
+        m.sym.intern("SRC_OV_SET"),
+        m.sym.intern("SRC_OV_WATCH"),
+    );
+    let (sk_s0, sk_wv, sk_ws) = (
+        m.sym.intern("sink_overflow_set_0"),
+        m.sym.intern("sink_overflow_watch_val"),
+        m.sym.intern("sink_overflow_watch_sdk"),
+    );
+    let (cz, c2, ce) = (
+        m.consts.push(Const::Int32(0)),
+        m.consts.push(Const::Int32(2)),
+        m.consts.push_array([]),
+    );
+    let (c_dw, c_p, c_onw, c_ir) = (
+        m.consts.push(Const::String(s_dw)),
+        m.consts.push(Const::String(s_p)),
+        m.consts.push(Const::String(s_onw)),
+        m.consts.push(Const::String(s_ir)),
+    );
+    let empty_mems = m.consts.push_array([cz]);
+
+    let gs: Vec<FuncId> = (0..8)
+        .map(|i| {
+            let sk = (i == 0)
+                .then_some("sink_overflow_get_0")
+                .or((i == 7).then_some("sink_overflow_get_7"));
+            mk_sink_getter(&mut m, &format!("ov_{i}"), sk)
+        })
+        .collect();
+    let (fs0, bs0) = mk_fn(&mut m, "s0", FunctionKind::Setter, 4, 0);
+    let (st, sv) = (
+        m.functions[fs0.index()].params[2],
+        m.functions[fs0.index()].params[3],
+    );
+    store_prop(&mut m, bs0[0], st, s_box, sv);
+    ret_none(&mut m, bs0[0]);
+    let (fs1, bs1) = mk_fn(&mut m, "s1", FunctionKind::Setter, 4, 0);
+    ret_none(&mut m, bs1[0]);
+    let (fv0, bv0) = mk_fn(&mut m, "v0", FunctionKind::Function, 5, 0);
+    let pvb = m.functions[fv0.index()].params[4];
+    call_sink(&mut m, bv0[0], sk_wv, pvb);
+    ret_none(&mut m, bv0[0]);
+    let (fv1, bv1) = mk_fn(&mut m, "v1", FunctionKind::Function, 5, 0);
+    ret_none(&mut m, bv1[0]);
+
+    let (fc0, bc0) = mk_fn(&mut m, "C_0", FunctionKind::Constructor, 3, 0);
+    let c0t = m.functions[fc0.index()].params[2];
+    let (v_obs, v_sw0, v_kp0) = (
+        get_global(&mut m, bc0[0], s_obs),
+        get_global(&mut m, bc0[0], s_sw),
+        load_const(&mut m, bc0[0], c_p),
+    );
+    let v_wr = new_inst(&mut m, bc0[0], v_obs, vec![v_sw0, c0t, v_kp0]);
+    store_prop(&mut m, bc0[0], c0t, s_back, v_wr);
+    let (kp1, konw) = (
+        load_const(&mut m, bc0[0], c_p),
+        load_const(&mut m, bc0[0], c_onw),
+    );
+    let _ = call_method(&mut m, bc0[0], c0t, s_dw, vec![kp1, konw], false);
+    let (kp2, sw1) = (
+        load_const(&mut m, bc0[0], c_p),
+        get_global(&mut m, bc0[0], s_sw),
+    );
+    let _ = call_method(&mut m, bc0[0], c0t, s_dw, vec![kp2, sw1], false);
+    let _ = push_op(&mut m, bc0[0], Op::Return { value: Some(c0t) }, false);
+
+    let (fonw, bow) = mk_fn(&mut m, "onWatch", FunctionKind::Function, 4, 0);
+    let owt = m.functions[fonw.index()].params[2];
+    let wref = load_prop(&mut m, bow[0], owt, s_back);
+    let wgot = call_method(&mut m, bow[0], wref, s_get, Vec::new(), true);
+    call_sink(&mut m, bow[0], sk_ws, wgot);
+    ret_none(&mut m, bow[0]);
+    let (fir, bir) = mk_fn(&mut m, "initialRender", FunctionKind::Function, 3, 0);
+    ret_none(&mut m, bir[0]);
+    let (cm_ir, cm_onw) = (
+        m.consts.push(Const::method_ref(fir)),
+        m.consts.push(Const::method_ref(fonw)),
+    );
+    let c0_mems = m.consts.push_array([c_ir, cm_ir, c_onw, cm_onw, c2]);
+
+    let mut ctors = vec![fc0];
+    for i in 1..260 {
+        let (fc, bc) = mk_fn(&mut m, &format!("C_{i}"), FunctionKind::Constructor, 3, 0);
+        let pt = m.functions[fc.index()].params[2];
+        let _ = push_op(&mut m, bc[0], Op::Return { value: Some(pt) }, false);
+        ctors.push(fc);
+    }
+    let (fm, bm) = mk_fn(&mut m, "func_main_0", FunctionKind::Function, 3, 3);
+    m.module_records[0].entry_func = Some(fm);
+    let (b0, bl, br, bj) = (bm[0], bm[1], bm[2], bm[3]);
+    let v_vpu = get_global(&mut m, b0, s_vpu);
+    let cls: Vec<(InstId, ValueId)> = ctors
+        .iter()
+        .enumerate()
+        .map(|(i, &fc)| {
+            if i == 0 {
+                def_cls(&mut m, b0, fc, Some(v_vpu), c0_mems, 2)
+            } else {
+                def_cls(&mut m, b0, fc, None, empty_mems, 0)
+            }
+        })
+        .collect();
+    let (_, vd) = push_op(&mut m, b0, Op::AllocObject { shape: ce }, true);
+    let vc = get_global(&mut m, b0, s_flag);
+    for (k, f, l) in [(s_get, gs[0], 0), (s_set, fs0, 1), (s_val, fv0, 2)] {
+        let vf = def_fn(&mut m, bl, f, l);
+        store_prop(&mut m, bl, vd, k, vf);
+    }
+    for &gf in &gs[1..] {
+        let vf = def_fn(&mut m, br, gf, 0);
+        store_prop(&mut m, br, vd, s_get, vf);
+    }
+    for (k, f, l) in [(s_set, fs1, 1), (s_val, fv1, 2)] {
+        let vf = def_fn(&mut m, br, f, l);
+        store_prop(&mut m, br, vd, k, vf);
+    }
+    wire_fork(&mut m, b0, vc, bl, br, bj);
+    let v_obj = get_global(&mut m, bj, s_obj);
+    for &(_, cv) in &cls {
+        let (vp, vk) = (
+            load_prop(&mut m, bj, cv, s_proto),
+            load_const(&mut m, bj, c_dw),
+        );
+        let _ = call_method(&mut m, bj, v_obj, s_dp, vec![vp, vk, vd], true);
+    }
+    let c0i = new_inst(&mut m, bj, cls[0].1, Vec::new());
+    let _ = call_method(&mut m, bj, v_vpu, s_create, vec![c0i], false);
+    let (c1a, sg) = (
+        new_inst(&mut m, bj, cls[1].1, Vec::new()),
+        get_global(&mut m, bj, s_sg),
+    );
+    let _ = call_method(&mut m, bj, c1a, s_dw, vec![sg], false);
+    let (_, c1b_src_obj) = push_op(&mut m, bj, Op::AllocObject { shape: ce }, true);
+    let ss = get_global(&mut m, bj, s_ss);
+    store_prop(&mut m, bj, c1b_src_obj, s_p, ss);
+    let c1b = new_inst(&mut m, bj, cls[1].1, Vec::new());
+    store_prop(&mut m, bj, c1b, s_dw, c1b_src_obj);
+    let vbox = load_prop(&mut m, bj, c1b, s_box);
+    call_sink(&mut m, bj, sk_s0, vbox);
+    ret_none(&mut m, bj);
+
+    let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+    let model = build_ohos_reactive_index(&m, &links);
+    assert!(
+        !model.has_opaque_inst_member(cls[0].0)
+            && !model.has_opaque_inst_member(cls[1].0)
+            && model.may_override_inst_member(cls[0].0, s_dw)
+            && model.may_override_inst_member(cls[1].0, s_dw)
+            && model.class_accessors.is_empty()
+    );
+    for rung in [0u8, 2u8] {
+        assert_hits(
+            &m,
+            rung,
+            false,
+            "SRC_OV_GET",
+            &["sink_overflow_get_0", "sink_overflow_get_7"],
+        );
+        if rung == 2 {
+            assert_hits(&m, rung, false, "SRC_OV_SET", &["sink_overflow_set_0"]);
+        }
+        assert_hits(
+            &m,
+            rung,
+            true,
+            "SRC_OV_WATCH",
+            &["sink_overflow_watch_val", "sink_overflow_watch_sdk"],
+        );
+    }
+
+    // 2) Multi-closure `Phi` descriptor (`Object.defineProperty(C.prototype, "h", { get: flag ? g_a : g_b })`)
+    let mut mp = mk_module("L_phi_defprop;");
+    let (sp_obj, sp_pr, sp_dp, sp_get, sp_h, sp_fl, sp_src) = (
+        mp.sym.intern("Object"),
+        mp.sym.intern("prototype"),
+        mp.sym.intern("defineProperty"),
+        mp.sym.intern("get"),
+        mp.sym.intern("h"),
+        mp.sym.intern("PHI_DP_FLAG"),
+        mp.sym.intern("SRC_PHI_DP"),
+    );
+    let (cpz, cpe, cph) = (
+        mp.consts.push(Const::Int32(0)),
+        mp.consts.push_array([]),
+        mp.consts.push(Const::String(sp_h)),
+    );
+    let cpm = mp.consts.push_array([cpz]);
+    let (fga, fgb) = (
+        mk_sink_getter(&mut mp, "pa", Some("sink_phi_dp_a")),
+        mk_sink_getter(&mut mp, "pb", Some("sink_phi_dp_b")),
+    );
+    let (fpc, bpc) = mk_fn(&mut mp, "PhiC", FunctionKind::Constructor, 3, 0);
+    let p_ct = mp.functions[fpc.index()].params[2];
+    let _ = push_op(&mut mp, bpc[0], Op::Return { value: Some(p_ct) }, false);
+    let (fpm, pm) = mk_fn(&mut mp, "func_main_0", FunctionKind::Function, 3, 3);
+    mp.module_records[0].entry_func = Some(fpm);
+    let (_, vpc) = def_cls(&mut mp, pm[0], fpc, None, cpm, 0);
+    let vfl = get_global(&mut mp, pm[0], sp_fl);
+    let (va, vb) = (
+        def_fn(&mut mp, pm[1], fga, 0),
+        def_fn(&mut mp, pm[2], fgb, 0),
+    );
+    wire_fork(&mut mp, pm[0], vfl, pm[1], pm[2], pm[3]);
+    let (_, vphi) = push_op(
+        &mut mp,
+        pm[3],
+        Op::Phi {
+            entries: vec![PhiInput::normal(pm[1], va), PhiInput::normal(pm[2], vb)],
+        },
+        true,
+    );
+    let (_, vpd) = push_op(&mut mp, pm[3], Op::AllocObject { shape: cpe }, true);
+    store_prop(&mut mp, pm[3], vpd, sp_get, vphi);
+    let (vpr, vob, vkh) = (
+        load_prop(&mut mp, pm[3], vpc, sp_pr),
+        get_global(&mut mp, pm[3], sp_obj),
+        load_const(&mut mp, pm[3], cph),
+    );
+    let _ = call_method(&mut mp, pm[3], vob, sp_dp, vec![vpr, vkh, vpd], true);
+    let (vpi, vps) = (
+        new_inst(&mut mp, pm[3], vpc, Vec::new()),
+        get_global(&mut mp, pm[3], sp_src),
+    );
+    let _ = call_method(&mut mp, pm[3], vpi, sp_h, vec![vps], false);
+    ret_none(&mut mp, pm[3]);
+    for rung in [0u8, 2u8] {
+        assert_hits(
+            &mp,
+            rung,
+            false,
+            "SRC_PHI_DP",
+            &["sink_phi_dp_a", "sink_phi_dp_b"],
+        );
+    }
+
+    // 3) Named `Object.defineProperty(V.prototype, "meta", { value: makeMeta() })` must NOT mark
+    //    `V` whole-class opaque or disable `this.createStorageLink("k", "", "x")` on `ViewPU`.
+    let mut mv = mk_module("L_named_defprop_view_link;");
+    let (sv_obj, sv_pr, sv_dp, sv_val, sv_vpu, sv_cr, sv_link, sv_app, sv_soc, sv_get) = (
+        mv.sym.intern("Object"),
+        mv.sym.intern("prototype"),
+        mv.sym.intern("defineProperty"),
+        mv.sym.intern("value"),
+        mv.sym.intern("ViewPU"),
+        mv.sym.intern("create"),
+        mv.sym.intern("createStorageLink"),
+        mv.sym.intern("AppStorage"),
+        mv.sym.intern("setOrCreate"),
+        mv.sym.intern("get"),
+    );
+    let (sv_ir, sv_meta, sv_mk, sv_k, sv_emp, sv_x, sv_bx, sv_src, sk_vlink) = (
+        mv.sym.intern("initialRender"),
+        mv.sym.intern("meta"),
+        mv.sym.intern("makeMeta"),
+        mv.sym.intern("k"),
+        mv.sym.intern(""),
+        mv.sym.intern("x"),
+        mv.sym.intern("__x"),
+        mv.sym.intern("SRC_VIEW_META_LINK"),
+        mv.sym.intern("sink_view_meta_link"),
+    );
+    let (cv_1, cv_e, cv_ir, cv_meta, cv_k, cv_emp, cv_x) = (
+        mv.consts.push(Const::Int32(1)),
+        mv.consts.push_array([]),
+        mv.consts.push(Const::String(sv_ir)),
+        mv.consts.push(Const::String(sv_meta)),
+        mv.consts.push(Const::String(sv_k)),
+        mv.consts.push(Const::String(sv_emp)),
+        mv.consts.push(Const::String(sv_x)),
+    );
+    let (fv_ctor, bv_ctor) = mk_fn(&mut mv, "MetaView", FunctionKind::Constructor, 3, 0);
+    let vt = mv.functions[fv_ctor.index()].params[2];
+    let (vk0, vemp, vx0) = (
+        load_const(&mut mv, bv_ctor[0], cv_k),
+        load_const(&mut mv, bv_ctor[0], cv_emp),
+        load_const(&mut mv, bv_ctor[0], cv_x),
+    );
+    let vwrap = call_method(&mut mv, bv_ctor[0], vt, sv_link, vec![vk0, vemp, vx0], true);
+    store_prop(&mut mv, bv_ctor[0], vt, sv_bx, vwrap);
+    let _ = push_op(&mut mv, bv_ctor[0], Op::Return { value: Some(vt) }, false);
+
+    let (fv_ir, bv_ir) = mk_fn(&mut mv, "initialRender", FunctionKind::Function, 3, 0);
+    let irt = mv.functions[fv_ir.index()].params[2];
+    let vbx = load_prop(&mut mv, bv_ir[0], irt, sv_bx);
+    let vgot = call_method(&mut mv, bv_ir[0], vbx, sv_get, Vec::new(), true);
+    call_sink(&mut mv, bv_ir[0], sk_vlink, vgot);
+    ret_none(&mut mv, bv_ir[0]);
+    let cm_vir = mv.consts.push(Const::method_ref(fv_ir));
+    let vmems = mv.consts.push_array([cv_ir, cm_vir, cv_1]);
+
+    let (fvm, bvm) = mk_fn(&mut mv, "func_main_0", FunctionKind::Function, 3, 0);
+    mv.module_records[0].entry_func = Some(fvm);
+    let vv_vpu = get_global(&mut mv, bvm[0], sv_vpu);
+    let (v_site, v_cls) = def_cls(&mut mv, bvm[0], fv_ctor, Some(vv_vpu), vmems, 1);
+    let v_mk = get_global(&mut mv, bvm[0], sv_mk);
+    let (_, v_mval) = push_op(
+        &mut mv,
+        bvm[0],
+        Op::Call {
+            callee: v_mk,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::Direct,
+        },
+        true,
+    );
+    let (_, v_md) = push_op(&mut mv, bvm[0], Op::AllocObject { shape: cv_e }, true);
+    store_prop(&mut mv, bvm[0], v_md, sv_val, v_mval);
+    let (vv_pr, vv_ob, vv_km) = (
+        load_prop(&mut mv, bvm[0], v_cls, sv_pr),
+        get_global(&mut mv, bvm[0], sv_obj),
+        load_const(&mut mv, bvm[0], cv_meta),
+    );
+    let _ = call_method(
+        &mut mv,
+        bvm[0],
+        vv_ob,
+        sv_dp,
+        vec![vv_pr, vv_km, v_md],
+        true,
+    );
+    let (vv_app, vk1, vv_src) = (
+        get_global(&mut mv, bvm[0], sv_app),
+        load_const(&mut mv, bvm[0], cv_k),
+        get_global(&mut mv, bvm[0], sv_src),
+    );
+    let _ = call_method(&mut mv, bvm[0], vv_app, sv_soc, vec![vk1, vv_src], false);
+    let vv_inst = new_inst(&mut mv, bvm[0], v_cls, Vec::new());
+    let _ = call_method(&mut mv, bvm[0], vv_vpu, sv_cr, vec![vv_inst], false);
+    ret_none(&mut mv, bvm[0]);
+
+    let v_links = ModuleLinkTable::build_with_policy(&mv, None, OHOS_SPECIFIER_POLICY);
+    let v_model = build_ohos_reactive_index(&mv, &v_links);
+    assert!(
+        !v_model.has_opaque_inst_member(v_site)
+            && v_model.may_override_inst_member(v_site, sv_meta)
+            && !v_model.may_override_inst_member(v_site, sv_link)
+    );
+    for rung in [0u8, 2u8] {
+        assert_hits(
+            &mv,
+            rung,
+            true,
+            "SRC_VIEW_META_LINK",
+            &["sink_view_meta_link"],
+        );
+    }
+
+    // 4) Overflow static getter+setter group on `(BaseC, Static, "KEY")` must seed `accessor_lookup`
+    //    before `ConstStringAnalysis`, blocking invalid folding of `SubD.KEY = "wrong_k"`.
+    let mut ms = mk_module("L_overflow_static_const_fold;");
+    let (ss_obj, ss_dp, ss_get, ss_set, ss_key, ss_wk, ss_ok, ss_app, ss_soc, ss_fl, ss_src) = (
+        ms.sym.intern("Object"),
+        ms.sym.intern("defineProperty"),
+        ms.sym.intern("get"),
+        ms.sym.intern("set"),
+        ms.sym.intern("KEY"),
+        ms.sym.intern("wrong_k"),
+        ms.sym.intern("other_k"),
+        ms.sym.intern("AppStorage"),
+        ms.sym.intern("setOrCreate"),
+        ms.sym.intern("ST_OV_FLAG"),
+        ms.sym.intern("SRC_ST_OV_FOLD"),
+    );
+    let sk_st = ms.sym.intern("sink_static_ov_no_fold");
+    let (cs_z, cs_e, cs_key, cs_wk, cs_ok) = (
+        ms.consts.push(Const::Int32(0)),
+        ms.consts.push_array([]),
+        ms.consts.push(Const::String(ss_key)),
+        ms.consts.push(Const::String(ss_wk)),
+        ms.consts.push(Const::String(ss_ok)),
+    );
+    let cs_m = ms.consts.push_array([cs_z]);
+    let st_gs: Vec<FuncId> = (0..9)
+        .map(|i| {
+            let (fg, bg) = mk_fn(&mut ms, &format!("stg_{i}"), FunctionKind::Getter, 3, 0);
+            let vok = load_const(&mut ms, bg[0], cs_ok);
+            let _ = push_op(&mut ms, bg[0], Op::Return { value: Some(vok) }, false);
+            fg
+        })
+        .collect();
+    let st_ss: Vec<FuncId> = (0..2)
+        .map(|i| {
+            let (fs, bs) = mk_fn(&mut ms, &format!("sts_{i}"), FunctionKind::Setter, 4, 0);
+            ret_none(&mut ms, bs[0]);
+            fs
+        })
+        .collect();
+    let mut st_ctors = Vec::new();
+    for i in 0..205 {
+        let (fc, bc) = mk_fn(
+            &mut ms,
+            &format!("Base_{i}"),
+            FunctionKind::Constructor,
+            3,
+            0,
+        );
+        let pt = ms.functions[fc.index()].params[2];
+        let _ = push_op(&mut ms, bc[0], Op::Return { value: Some(pt) }, false);
+        st_ctors.push(fc);
+    }
+    let (f_subd, b_subd) = mk_fn(&mut ms, "SubD", FunctionKind::Constructor, 3, 0);
+    let sdt = ms.functions[f_subd.index()].params[2];
+    let _ = push_op(&mut ms, b_subd[0], Op::Return { value: Some(sdt) }, false);
+    let (fsm, bsm) = mk_fn(&mut ms, "func_main_0", FunctionKind::Function, 3, 3);
+    ms.module_records[0].entry_func = Some(fsm);
+    let st_cls: Vec<(InstId, ValueId)> = st_ctors
+        .iter()
+        .map(|&fc| def_cls(&mut ms, bsm[0], fc, None, cs_m, 0))
+        .collect();
+    let (_, v_subd) = def_cls(&mut ms, bsm[0], f_subd, Some(st_cls[0].1), cs_m, 0);
+    let (_, v_sd) = push_op(&mut ms, bsm[0], Op::AllocObject { shape: cs_e }, true);
+    let v_sfl = get_global(&mut ms, bsm[0], ss_fl);
+    let (vg0, vs0) = (
+        def_fn(&mut ms, bsm[1], st_gs[0], 0),
+        def_fn(&mut ms, bsm[1], st_ss[0], 1),
+    );
+    store_prop(&mut ms, bsm[1], v_sd, ss_get, vg0);
+    store_prop(&mut ms, bsm[1], v_sd, ss_set, vs0);
+    for &gf in &st_gs[1..] {
+        let vf = def_fn(&mut ms, bsm[2], gf, 0);
+        store_prop(&mut ms, bsm[2], v_sd, ss_get, vf);
+    }
+    let vs1 = def_fn(&mut ms, bsm[2], st_ss[1], 1);
+    store_prop(&mut ms, bsm[2], v_sd, ss_set, vs1);
+    wire_fork(&mut ms, bsm[0], v_sfl, bsm[1], bsm[2], bsm[3]);
+    let vs_obj = get_global(&mut ms, bsm[3], ss_obj);
+    for &(_, cv) in &st_cls {
+        let vk = load_const(&mut ms, bsm[3], cs_key);
+        let _ = call_method(&mut ms, bsm[3], vs_obj, ss_dp, vec![cv, vk, v_sd], true);
+    }
+    let v_wk = load_const(&mut ms, bsm[3], cs_wk);
+    store_prop(&mut ms, bsm[3], v_subd, ss_key, v_wk);
+    let (v_kread, vs_app, vs_src) = (
+        load_prop(&mut ms, bsm[3], v_subd, ss_key),
+        get_global(&mut ms, bsm[3], ss_app),
+        get_global(&mut ms, bsm[3], ss_src),
+    );
+    let _ = call_method(
+        &mut ms,
+        bsm[3],
+        vs_app,
+        ss_soc,
+        vec![v_kread, vs_src],
+        false,
+    );
+    let v_ok = load_const(&mut ms, bsm[3], cs_ok);
+    let v_agot = call_method(&mut ms, bsm[3], vs_app, ss_get, vec![v_ok], true);
+    call_sink(&mut ms, bsm[3], sk_st, v_agot);
+    ret_none(&mut ms, bsm[3]);
+
+    let s_links = ModuleLinkTable::build_with_policy(&ms, None, OHOS_SPECIFIER_POLICY);
+    let s_model = build_ohos_reactive_index(&ms, &s_links);
+    assert!(s_model.class_accessors.is_empty());
+    for rung in [0u8, 2u8] {
+        assert_hits(
+            &ms,
+            rung,
+            false,
+            "SRC_ST_OV_FOLD",
+            &["sink_static_ov_no_fold"],
+        );
+    }
+
+    // 5) Saturated callable carrier (`20` closures > `16` cap) across `150` exact same-block
+    //    `Object.defineProperty` calls + single-target uncertain descriptor + `150`-target reused
+    //    same-block multi-closure (`16`-arm `Phi`) descriptor: zero `W * S` / `W * C` blowup!
+    let mut mc = mk_module("L_saturated_and_exact_multi_defprop;");
+    let (sc_obj, sc_pr, sc_dp, sc_get, sc_en, sc_p, sc_q, sc_r, sc_fl) = (
+        mc.sym.intern("Object"),
+        mc.sym.intern("prototype"),
+        mc.sym.intern("defineProperty"),
+        mc.sym.intern("get"),
+        mc.sym.intern("enumerable"),
+        mc.sym.intern("p"),
+        mc.sym.intern("q"),
+        mc.sym.intern("r"),
+        mc.sym.intern("SAT_DP_FLAG"),
+    );
+    let (sc_s1, sc_s2, sc_s3) = (
+        mc.sym.intern("SRC_SAT_EXACT"),
+        mc.sym.intern("SRC_SAT_SINGLE"),
+        mc.sym.intern("SRC_EXACT_MULTI"),
+    );
+    let (cc_z, cc_t, cc_e, cc_p, cc_q, cc_r) = (
+        mc.consts.push(Const::Int32(0)),
+        mc.consts.push(Const::Bool(true)),
+        mc.consts.push_array([]),
+        mc.consts.push(Const::String(sc_p)),
+        mc.consts.push(Const::String(sc_q)),
+        mc.consts.push(Const::String(sc_r)),
+    );
+    let cc_m = mc.consts.push_array([cc_z]);
+    // Define `g_19` first (lowest `FuncId`) down to `g_0`, then merge `g_0 .. g_19` in forward
+    // order so `g_19` is the 20th merged closure (excluded from `fact.funcs[0..16]`, present only
+    // in `saturated_all_funcs_arc()`) while `g_15` is the 16th closure of non-saturated `phi_16`.
+    let mut rev_gs = Vec::new();
+    for rev_i in (0..20).rev() {
+        let sk = (rev_i == 19)
+            .then_some("sink_sat_20th")
+            .or((rev_i == 15).then_some("sink_exact_multi_16th"));
+        rev_gs.push((rev_i, mk_sink_getter(&mut mc, &format!("sc_{rev_i}"), sk)));
+    }
+    rev_gs.sort_by_key(|&(idx, _)| idx);
+    let sat_gs: Vec<FuncId> = rev_gs.into_iter().map(|(_, f)| f).collect();
+
+    let mut sc_ctors = Vec::new();
+    for i in 0..151 {
+        let (fc, bc) = mk_fn(&mut mc, &format!("SC_{i}"), FunctionKind::Constructor, 3, 0);
+        let pt = mc.functions[fc.index()].params[2];
+        let _ = push_op(&mut mc, bc[0], Op::Return { value: Some(pt) }, false);
+        sc_ctors.push(fc);
+    }
+    // Blocks: `0..19` dispatch chain (`0` = entry), `19..39` 20 Phi arms, `39` join,
+    // `40..42` fork for single-target uncertain descriptor, `42` final block.
+    let (fcm, bcm) = mk_fn(&mut mc, "func_main_0", FunctionKind::Function, 3, 42);
+    mc.module_records[0].entry_func = Some(fcm);
+    let sc_cls: Vec<(InstId, ValueId)> = sc_ctors
+        .iter()
+        .map(|&fc| def_cls(&mut mc, bcm[0], fc, None, cc_m, 0))
+        .collect();
+    for k in 0..19 {
+        let db = bcm[k];
+        let cond = get_global(&mut mc, db, sc_fl);
+        let tb = bcm[19 + k];
+        let fb = if k + 1 < 19 { bcm[k + 1] } else { bcm[19 + 19] };
+        let _ = push_op(
+            &mut mc,
+            db,
+            Op::CondBranch {
+                cond,
+                true_dest: tb,
+                false_dest: fb,
+            },
+            false,
+        );
+        for dest in [tb, fb] {
+            mc.blocks[dest.index()].preds.push(Edge {
+                from: db,
+                kind: EdgeKind::Normal,
+            });
+        }
+    }
+    let b_join = bcm[39];
+    let mut arm_vals = Vec::new();
+    for k in 0..20 {
+        let ab = bcm[19 + k];
+        let vf = def_fn(&mut mc, ab, sat_gs[k], 0);
+        let _ = push_op(&mut mc, ab, Op::Branch { dest: b_join }, false);
+        mc.blocks[b_join.index()].preds.push(Edge {
+            from: ab,
+            kind: EdgeKind::Normal,
+        });
+        arm_vals.push((ab, vf));
+    }
+    let (_, sat_fn) = push_op(
+        &mut mc,
+        b_join,
+        Op::Phi {
+            entries: arm_vals
+                .iter()
+                .map(|&(ab, vf)| PhiInput::normal(ab, vf))
+                .collect(),
+        },
+        true,
+    );
+    let (_, phi_16) = push_op(
+        &mut mc,
+        b_join,
+        Op::Phi {
+            entries: arm_vals
+                .iter()
+                .enumerate()
+                .map(|(k, &(ab, vf))| PhiInput::normal(ab, if k < 16 { vf } else { arm_vals[0].1 }))
+                .collect(),
+        },
+        true,
+    );
+    let vc_obj = get_global(&mut mc, b_join, sc_obj);
+    let (_, d_multi) = push_op(&mut mc, b_join, Op::AllocObject { shape: cc_e }, true);
+    store_prop(&mut mc, b_join, d_multi, sc_get, phi_16);
+    for &(_, cv) in &sc_cls[..150] {
+        let (_, di) = push_op(&mut mc, b_join, Op::AllocObject { shape: cc_e }, true);
+        store_prop(&mut mc, b_join, di, sc_get, sat_fn);
+        let (vpr, vkp, vkr) = (
+            load_prop(&mut mc, b_join, cv, sc_pr),
+            load_const(&mut mc, b_join, cc_p),
+            load_const(&mut mc, b_join, cc_r),
+        );
+        let _ = call_method(&mut mc, b_join, vc_obj, sc_dp, vec![vpr, vkp, di], true);
+        let _ = call_method(
+            &mut mc,
+            b_join,
+            vc_obj,
+            sc_dp,
+            vec![vpr, vkr, d_multi],
+            true,
+        );
+    }
+    let (_, unc_d) = push_op(&mut mc, b_join, Op::AllocObject { shape: cc_e }, true);
+    let v_ufl = get_global(&mut mc, b_join, sc_fl);
+    let (b_ul, b_ur, b_end) = (bcm[40], bcm[41], bcm[42]);
+    store_prop(&mut mc, b_ul, unc_d, sc_get, sat_fn);
+    let v_true = load_const(&mut mc, b_ur, cc_t);
+    store_prop(&mut mc, b_ur, unc_d, sc_en, v_true);
+    wire_fork(&mut mc, b_join, v_ufl, b_ul, b_ur, b_end);
+    let (v_spr, v_kq) = (
+        load_prop(&mut mc, b_end, sc_cls[150].1, sc_pr),
+        load_const(&mut mc, b_end, cc_q),
+    );
+    let _ = call_method(
+        &mut mc,
+        b_end,
+        vc_obj,
+        sc_dp,
+        vec![v_spr, v_kq, unc_d],
+        true,
+    );
+    let (i_149, s1, s3) = (
+        new_inst(&mut mc, b_end, sc_cls[149].1, Vec::new()),
+        get_global(&mut mc, b_end, sc_s1),
+        get_global(&mut mc, b_end, sc_s3),
+    );
+    let _ = call_method(&mut mc, b_end, i_149, sc_p, vec![s1], false);
+    let _ = call_method(&mut mc, b_end, i_149, sc_r, vec![s3], false);
+    let (i_150, s2) = (
+        new_inst(&mut mc, b_end, sc_cls[150].1, Vec::new()),
+        get_global(&mut mc, b_end, sc_s2),
+    );
+    let _ = call_method(&mut mc, b_end, i_150, sc_q, vec![s2], false);
+    ret_none(&mut mc, b_end);
+
+    let c_links = ModuleLinkTable::build_with_policy(&mc, None, OHOS_SPECIFIER_POLICY);
+    let c_model = build_ohos_reactive_index(&mc, &c_links);
+    assert!(
+        c_model.class_accessors.len() <= 32,
+        "unexpected accessor materialization: {}",
+        c_model.class_accessors.len()
+    );
+    for rung in [0u8, 2u8] {
+        assert_hits(&mc, rung, false, "SRC_SAT_EXACT", &["sink_sat_20th"]);
+        assert_hits(&mc, rung, false, "SRC_SAT_SINGLE", &["sink_sat_20th"]);
+        assert_hits(
+            &mc,
+            rung,
+            false,
+            "SRC_EXACT_MULTI",
+            &["sink_exact_multi_16th"],
+        );
+    }
+
+    // 6) Opus P0-1: `Object.defineProperty(V.prototype, "meta", { value: { a: 1 } })` + an ES5
+    //    `function inherits(d, b) { d.prototype = b; }` helper on unknown parameters must keep the
+    //    defineProperty call in `decorator_bookkeeping_calls` (not escaping `V` into opaque ES5
+    //    prototype pollution) so `this.createStorageLink("k", "", "x")` hits across Rung 0 & 2.
+    let mut m6 = mk_module("L_es5_inherits_view_meta_obj;");
+    let (s6_obj, s6_pr, s6_dp, s6_val, s6_vpu, s6_cr, s6_link, s6_app, s6_soc, s6_get) = (
+        m6.sym.intern("Object"),
+        m6.sym.intern("prototype"),
+        m6.sym.intern("defineProperty"),
+        m6.sym.intern("value"),
+        m6.sym.intern("ViewPU"),
+        m6.sym.intern("create"),
+        m6.sym.intern("createStorageLink"),
+        m6.sym.intern("AppStorage"),
+        m6.sym.intern("setOrCreate"),
+        m6.sym.intern("get"),
+    );
+    let (s6_ir, s6_meta, s6_a, s6_k, s6_emp, s6_x, s6_bx, s6_ud, s6_ub, s6_src, sk6) = (
+        m6.sym.intern("initialRender"),
+        m6.sym.intern("meta"),
+        m6.sym.intern("a"),
+        m6.sym.intern("k"),
+        m6.sym.intern(""),
+        m6.sym.intern("x"),
+        m6.sym.intern("__x"),
+        m6.sym.intern("UNK_D"),
+        m6.sym.intern("UNK_B"),
+        m6.sym.intern("SRC_ES5_VIEW_META_LINK"),
+        m6.sym.intern("sink_es5_view_meta_link"),
+    );
+    let (c6_1, c6_e, c6_ir, c6_meta, c6_k, c6_emp, c6_x) = (
+        m6.consts.push(Const::Int32(1)),
+        m6.consts.push_array([]),
+        m6.consts.push(Const::String(s6_ir)),
+        m6.consts.push(Const::String(s6_meta)),
+        m6.consts.push(Const::String(s6_k)),
+        m6.consts.push(Const::String(s6_emp)),
+        m6.consts.push(Const::String(s6_x)),
+    );
+    let (f6_inh, b6_inh) = mk_fn(&mut m6, "inherits", FunctionKind::Function, 5, 0);
+    let (p6_d, p6_b) = (
+        m6.functions[f6_inh.index()].params[3],
+        m6.functions[f6_inh.index()].params[4],
+    );
+    store_prop(&mut m6, b6_inh[0], p6_d, s6_pr, p6_b);
+    ret_none(&mut m6, b6_inh[0]);
+
+    let (f6_vc, b6_vc) = mk_fn(&mut m6, "V", FunctionKind::Constructor, 3, 0);
+    let v6_t = m6.functions[f6_vc.index()].params[2];
+    let (v6_k0, v6_e0, v6_x0) = (
+        load_const(&mut m6, b6_vc[0], c6_k),
+        load_const(&mut m6, b6_vc[0], c6_emp),
+        load_const(&mut m6, b6_vc[0], c6_x),
+    );
+    let v6_wr = call_method(
+        &mut m6,
+        b6_vc[0],
+        v6_t,
+        s6_link,
+        vec![v6_k0, v6_e0, v6_x0],
+        true,
+    );
+    store_prop(&mut m6, b6_vc[0], v6_t, s6_bx, v6_wr);
+    let _ = push_op(&mut m6, b6_vc[0], Op::Return { value: Some(v6_t) }, false);
+
+    let (f6_ir, b6_ir) = mk_fn(&mut m6, "initialRender", FunctionKind::Function, 3, 0);
+    let v6_irt = m6.functions[f6_ir.index()].params[2];
+    let v6_bx = load_prop(&mut m6, b6_ir[0], v6_irt, s6_bx);
+    let v6_got = call_method(&mut m6, b6_ir[0], v6_bx, s6_get, Vec::new(), true);
+    call_sink(&mut m6, b6_ir[0], sk6, v6_got);
+    ret_none(&mut m6, b6_ir[0]);
+    let cm6_ir = m6.consts.push(Const::method_ref(f6_ir));
+    let v6_mems = m6.consts.push_array([c6_ir, cm6_ir, c6_1]);
+
+    let (f6_m, b6_m) = mk_fn(&mut m6, "func_main_0", FunctionKind::Function, 3, 0);
+    m6.module_records[0].entry_func = Some(f6_m);
+    let (v6_inh, v6_ud, v6_ub) = (
+        def_fn(&mut m6, b6_m[0], f6_inh, 2),
+        get_global(&mut m6, b6_m[0], s6_ud),
+        get_global(&mut m6, b6_m[0], s6_ub),
+    );
+    let _ = push_op(
+        &mut m6,
+        b6_m[0],
+        Op::Call {
+            callee: v6_inh,
+            this: None,
+            args: vec![v6_ud, v6_ub],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let v6_vpu = get_global(&mut m6, b6_m[0], s6_vpu);
+    let (v6_site, v6_cls) = def_cls(&mut m6, b6_m[0], f6_vc, Some(v6_vpu), v6_mems, 1);
+    let (_, v6_inner) = push_op(&mut m6, b6_m[0], Op::AllocObject { shape: c6_e }, true);
+    let v6_one = load_const(&mut m6, b6_m[0], c6_1);
+    store_prop(&mut m6, b6_m[0], v6_inner, s6_a, v6_one);
+    let (_, v6_md) = push_op(&mut m6, b6_m[0], Op::AllocObject { shape: c6_e }, true);
+    store_prop(&mut m6, b6_m[0], v6_md, s6_val, v6_inner);
+    let (v6_pr, v6_ob, v6_km) = (
+        load_prop(&mut m6, b6_m[0], v6_cls, s6_pr),
+        get_global(&mut m6, b6_m[0], s6_obj),
+        load_const(&mut m6, b6_m[0], c6_meta),
+    );
+    let _ = call_method(
+        &mut m6,
+        b6_m[0],
+        v6_ob,
+        s6_dp,
+        vec![v6_pr, v6_km, v6_md],
+        true,
+    );
+    let (v6_app, v6_k1, v6_src) = (
+        get_global(&mut m6, b6_m[0], s6_app),
+        load_const(&mut m6, b6_m[0], c6_k),
+        get_global(&mut m6, b6_m[0], s6_src),
+    );
+    let _ = call_method(&mut m6, b6_m[0], v6_app, s6_soc, vec![v6_k1, v6_src], false);
+    let v6_inst = new_inst(&mut m6, b6_m[0], v6_cls, Vec::new());
+    let _ = call_method(&mut m6, b6_m[0], v6_vpu, s6_cr, vec![v6_inst], false);
+    ret_none(&mut m6, b6_m[0]);
+
+    let v6_links = ModuleLinkTable::build_with_policy(&m6, None, OHOS_SPECIFIER_POLICY);
+    let v6_model = build_ohos_reactive_index(&m6, &v6_links);
+    assert!(
+        !v6_model.has_opaque_inst_member(v6_site)
+            && v6_model.may_override_inst_member(v6_site, s6_meta)
+    );
+    for rung in [0u8, 2u8] {
+        assert_hits(
+            &m6,
+            rung,
+            true,
+            "SRC_ES5_VIEW_META_LINK",
+            &["sink_es5_view_meta_link"],
+        );
+    }
+
+    // 7) Neon P0-1 + Opus P0-2:
+    //    - Standalone `F(v) { this.x = v; }` / `F_link(box) { box.h = AppStorage.link("k_sat"); }`
+    //      inside a 17-closure saturated carrier + single class `C` calling
+    //      `Object.defineProperty(C.prototype, "p", { get: otherSat })` must NOT bind `C` as owner
+    //      in `collect_class_ownership_maps` (`@Monitor("x")` on `M`) or `func_class_sites`
+    //      (`ScopedPropKey` across Rung 0 & Rung 2).
+    //    - Multi-class overflow group (`A`, `B`) followed by single-class overflow group (`C2`)
+    //      sharing `f_sh` must keep `f_sh` owner-cleared across both `@Monitor("x")` and
+    //      `func_class_sites` (`ScopedPropKey` across Rung 0 & Rung 2).
+    let mut m7 = mk_module("L_sat_owner_and_sticky_multi_monitor;");
+    let (s7_obj, s7_pr, s7_dp, s7_get, s7_val, s7_obs2, s7_mon, s7_app, s7_soc, s7_lnk, s7_fl) = (
+        m7.sym.intern("Object"),
+        m7.sym.intern("prototype"),
+        m7.sym.intern("defineProperty"),
+        m7.sym.intern("get"),
+        m7.sym.intern("value"),
+        m7.sym.intern("ObservedV2"),
+        m7.sym.intern("Monitor"),
+        m7.sym.intern("AppStorage"),
+        m7.sym.intern("setOrCreate"),
+        m7.sym.intern("link"),
+        m7.sym.intern("SAT_MON_FLAG"),
+    );
+    let (s7_p, s7_x, s7_f, s7_run, s7_h1, s7_h2, s7_ksat, s7_kst, s7_onx, s7_onax) = (
+        m7.sym.intern("p"),
+        m7.sym.intern("x"),
+        m7.sym.intern("f"),
+        m7.sym.intern("run"),
+        m7.sym.intern("h1"),
+        m7.sym.intern("h2"),
+        m7.sym.intern("k_sat"),
+        m7.sym.intern("k_sticky"),
+        m7.sym.intern("onX"),
+        m7.sym.intern("onAx"),
+    );
+    let (s7_src_f, s7_src_sh, s7_src_lk1, s7_src_lk2, sk7_f, sk7_sh, sk7_lk1, sk7_lk2) = (
+        m7.sym.intern("SRC_SAT_MON_F"),
+        m7.sym.intern("SRC_STICKY_MULTI_MON"),
+        m7.sym.intern("SRC_SAT_SCOPED_LINK"),
+        m7.sym.intern("SRC_STICKY_SCOPED_LINK"),
+        m7.sym.intern("sink_sat_mon_f"),
+        m7.sym.intern("sink_sticky_multi_mon"),
+        m7.sym.intern("sink_sat_scoped_link"),
+        m7.sym.intern("sink_sticky_scoped_link"),
+    );
+    let (c7_0, c7_1, c7_e, c7_p, c7_x, c7_ksat, c7_kst, c7_onx, c7_onax) = (
+        m7.consts.push(Const::Int32(0)),
+        m7.consts.push(Const::Int32(1)),
+        m7.consts.push_array([]),
+        m7.consts.push(Const::String(s7_p)),
+        m7.consts.push(Const::String(s7_x)),
+        m7.consts.push(Const::String(s7_ksat)),
+        m7.consts.push(Const::String(s7_kst)),
+        m7.consts.push(Const::String(s7_onx)),
+        m7.consts.push(Const::String(s7_onax)),
+    );
+    let c7_empty_m = m7.consts.push_array([c7_0]);
+    let ab_keys: Vec<ConstId> = (0..65)
+        .map(|i| {
+            let s = m7.sym.intern(&format!("ab_{i}"));
+            m7.consts.push(Const::String(s))
+        })
+        .collect();
+    let c2_keys: Vec<ConstId> = (0..125)
+        .map(|i| {
+            let s = m7.sym.intern(&format!("c2_{i}"));
+            m7.consts.push(Const::String(s))
+        })
+        .collect();
+
+    let (f7_f, b7_f) = mk_fn(&mut m7, "F", FunctionKind::Function, 5, 0);
+    let (f_th, f_v, f_bx) = (
+        m7.functions[f7_f.index()].params[2],
+        m7.functions[f7_f.index()].params[3],
+        m7.functions[f7_f.index()].params[4],
+    );
+    store_prop(&mut m7, b7_f[0], f_th, s7_x, f_v);
+    let (f_app, f_ks) = (
+        get_global(&mut m7, b7_f[0], s7_app),
+        load_const(&mut m7, b7_f[0], c7_ksat),
+    );
+    let f_hnd = call_method(&mut m7, b7_f[0], f_app, s7_lnk, vec![f_ks], true);
+    store_prop(&mut m7, b7_f[0], f_bx, s7_h1, f_hnd);
+    ret_none(&mut m7, b7_f[0]);
+
+    let (f7_sh, b7_sh) = mk_fn(&mut m7, "f_sh", FunctionKind::Function, 5, 0);
+    let (sh_th, sh_v, sh_bx) = (
+        m7.functions[f7_sh.index()].params[2],
+        m7.functions[f7_sh.index()].params[3],
+        m7.functions[f7_sh.index()].params[4],
+    );
+    store_prop(&mut m7, b7_sh[0], sh_th, s7_x, sh_v);
+    let (sh_app, sh_ks) = (
+        get_global(&mut m7, b7_sh[0], s7_app),
+        load_const(&mut m7, b7_sh[0], c7_kst),
+    );
+    let sh_hnd = call_method(&mut m7, b7_sh[0], sh_app, s7_lnk, vec![sh_ks], true);
+    store_prop(&mut m7, b7_sh[0], sh_bx, s7_h2, sh_hnd);
+    ret_none(&mut m7, b7_sh[0]);
+
+    let noops: Vec<FuncId> = (0..16)
+        .map(|i| {
+            let (fnop, bnop) = mk_fn(&mut m7, &format!("noop_{i}"), FunctionKind::Function, 3, 0);
+            ret_none(&mut m7, bnop[0]);
+            fnop
+        })
+        .collect();
+    let sat_other_gs: Vec<FuncId> = (0..17)
+        .map(|i| {
+            let (fg, bg) = mk_fn(&mut m7, &format!("og_{i}"), FunctionKind::Getter, 3, 0);
+            ret_none(&mut m7, bg[0]);
+            fg
+        })
+        .collect();
+
+    let (f7_onx, b7_onx) = mk_fn(&mut m7, "onX", FunctionKind::Function, 4, 0);
+    let onx_th = m7.functions[f7_onx.index()].params[2];
+    let vx_m = load_prop(&mut m7, b7_onx[0], onx_th, s7_x);
+    call_sink(&mut m7, b7_onx[0], sk7_f, vx_m);
+    ret_none(&mut m7, b7_onx[0]);
+    let cm7_onx = m7.consts.push(Const::method_ref(f7_onx));
+    let m_mems = m7.consts.push_array([c7_onx, cm7_onx, c7_1]);
+
+    let (f7_onax, b7_onax) = mk_fn(&mut m7, "onAx", FunctionKind::Function, 4, 0);
+    let onax_th = m7.functions[f7_onax.index()].params[2];
+    let vx_a = load_prop(&mut m7, b7_onax[0], onax_th, s7_x);
+    call_sink(&mut m7, b7_onax[0], sk7_sh, vx_a);
+    ret_none(&mut m7, b7_onax[0]);
+    let cm7_onax = m7.consts.push(Const::method_ref(f7_onax));
+    let a_mems = m7.consts.push_array([c7_onax, cm7_onax, c7_1]);
+
+    let mut cls7_ctors = Vec::new();
+    for name in ["C", "M", "A", "B", "C2"] {
+        let (fc, bc) = mk_fn(&mut m7, name, FunctionKind::Constructor, 3, 0);
+        let pt = m7.functions[fc.index()].params[2];
+        let _ = push_op(&mut m7, bc[0], Op::Return { value: Some(pt) }, false);
+        cls7_ctors.push(fc);
+    }
+
+    let (f7_m, b7) = mk_fn(&mut m7, "func_main_0", FunctionKind::Function, 3, 36);
+    m7.module_records[0].entry_func = Some(f7_m);
+    let (_, v7_c) = def_cls(&mut m7, b7[0], cls7_ctors[0], None, c7_empty_m, 0);
+    let (_, v7_m_raw) = def_cls(&mut m7, b7[0], cls7_ctors[1], None, m_mems, 1);
+    let (_, v7_a_raw) = def_cls(&mut m7, b7[0], cls7_ctors[2], None, a_mems, 1);
+    let (_, v7_b) = def_cls(&mut m7, b7[0], cls7_ctors[3], None, c7_empty_m, 0);
+    let (_, v7_c2) = def_cls(&mut m7, b7[0], cls7_ctors[4], None, c7_empty_m, 0);
+
+    let (v7_obs2, v7_mon, v7_kx) = (
+        get_global(&mut m7, b7[0], s7_obs2),
+        get_global(&mut m7, b7[0], s7_mon),
+        load_const(&mut m7, b7[0], c7_x),
+    );
+    let (_, dec_m) = push_op(
+        &mut m7,
+        b7[0],
+        Op::Call {
+            callee: v7_obs2,
+            this: None,
+            args: vec![v7_m_raw],
+            kind: CallKind::Direct,
+        },
+        true,
+    );
+    let (_, dec_a) = push_op(
+        &mut m7,
+        b7[0],
+        Op::Call {
+            callee: v7_obs2,
+            this: None,
+            args: vec![v7_a_raw],
+            kind: CallKind::Direct,
+        },
+        true,
+    );
+    let (_, mon_fac) = push_op(
+        &mut m7,
+        b7[0],
+        Op::Call {
+            callee: v7_mon,
+            this: None,
+            args: vec![v7_kx],
+            kind: CallKind::Direct,
+        },
+        true,
+    );
+    for (dcls, mname_cid) in [(dec_m, c7_onx), (dec_a, c7_onax)] {
+        let (dpr, vmstr) = (
+            load_prop(&mut m7, b7[0], dcls, s7_pr),
+            load_const(&mut m7, b7[0], mname_cid),
+        );
+        let _ = push_op(
+            &mut m7,
+            b7[0],
+            Op::Call {
+                callee: mon_fac,
+                this: None,
+                args: vec![dpr, vmstr],
+                kind: CallKind::Direct,
+            },
+            false,
+        );
+    }
+
+    for k in 0..16 {
+        let db = b7[k];
+        let cond = get_global(&mut m7, db, s7_fl);
+        let tb = b7[16 + k];
+        let fb = if k + 1 < 16 { b7[k + 1] } else { b7[16 + 16] };
+        let _ = push_op(
+            &mut m7,
+            db,
+            Op::CondBranch {
+                cond,
+                true_dest: tb,
+                false_dest: fb,
+            },
+            false,
+        );
+        for dest in [tb, fb] {
+            m7.blocks[dest.index()].preds.push(Edge {
+                from: db,
+                kind: EdgeKind::Normal,
+            });
+        }
+    }
+    let b7_join = b7[33];
+    let mut f_arms = Vec::new();
+    let mut g_arms = Vec::new();
+    for k in 0..17 {
+        let ab = b7[16 + k];
+        let fn_k = if k == 0 { f7_f } else { noops[k - 1] };
+        let vf = def_fn(&mut m7, ab, fn_k, 2);
+        let vg = def_fn(&mut m7, ab, sat_other_gs[k], 0);
+        let _ = push_op(&mut m7, ab, Op::Branch { dest: b7_join }, false);
+        m7.blocks[b7_join.index()].preds.push(Edge {
+            from: ab,
+            kind: EdgeKind::Normal,
+        });
+        f_arms.push((ab, vf));
+        g_arms.push((ab, vg));
+    }
+    let (_, _sat_f_carrier) = push_op(
+        &mut m7,
+        b7_join,
+        Op::Phi {
+            entries: f_arms
+                .iter()
+                .map(|&(ab, vf)| PhiInput::normal(ab, vf))
+                .collect(),
+        },
+        true,
+    );
+    let (_, other_sat_val) = push_op(
+        &mut m7,
+        b7_join,
+        Op::Phi {
+            entries: g_arms
+                .iter()
+                .map(|&(ab, vg)| PhiInput::normal(ab, vg))
+                .collect(),
+        },
+        true,
+    );
+    let v7_obj = get_global(&mut m7, b7_join, s7_obj);
+    let (_, d_sat_c) = push_op(&mut m7, b7_join, Op::AllocObject { shape: c7_e }, true);
+    store_prop(&mut m7, b7_join, d_sat_c, s7_get, other_sat_val);
+    let (v7_cpr, v7_kp) = (
+        load_prop(&mut m7, b7_join, v7_c, s7_pr),
+        load_const(&mut m7, b7_join, c7_p),
+    );
+    let _ = call_method(
+        &mut m7,
+        b7_join,
+        v7_obj,
+        s7_dp,
+        vec![v7_cpr, v7_kp, d_sat_c],
+        true,
+    );
+
+    let (_, d_ab) = push_op(&mut m7, b7_join, Op::AllocObject { shape: c7_e }, true);
+    let (_, d_c2) = push_op(&mut m7, b7_join, Op::AllocObject { shape: c7_e }, true);
+    let v7_fl2 = get_global(&mut m7, b7_join, s7_fl);
+    let (b7_l, b7_r, b7_end) = (b7[34], b7[35], b7[36]);
+    let vf_sh_l = def_fn(&mut m7, b7_l, f7_sh, 2);
+    store_prop(&mut m7, b7_l, d_ab, s7_val, vf_sh_l);
+    store_prop(&mut m7, b7_l, d_c2, s7_val, vf_sh_l);
+    for &fnop in &noops {
+        let vnop = def_fn(&mut m7, b7_r, fnop, 0);
+        store_prop(&mut m7, b7_r, d_ab, s7_val, vnop);
+        store_prop(&mut m7, b7_r, d_c2, s7_val, vnop);
+    }
+    wire_fork(&mut m7, b7_join, v7_fl2, b7_l, b7_r, b7_end);
+
+    let (v7_apr, v7_bpr, v7_c2pr) = (
+        load_prop(&mut m7, b7_end, dec_a, s7_pr),
+        load_prop(&mut m7, b7_end, v7_b, s7_pr),
+        load_prop(&mut m7, b7_end, v7_c2, s7_pr),
+    );
+    for &kcid in &ab_keys {
+        let vk = load_const(&mut m7, b7_end, kcid);
+        let _ = call_method(&mut m7, b7_end, v7_obj, s7_dp, vec![v7_apr, vk, d_ab], true);
+        let _ = call_method(&mut m7, b7_end, v7_obj, s7_dp, vec![v7_bpr, vk, d_ab], true);
+    }
+    for &kcid in &c2_keys {
+        let vk = load_const(&mut m7, b7_end, kcid);
+        let _ = call_method(
+            &mut m7,
+            b7_end,
+            v7_obj,
+            s7_dp,
+            vec![v7_c2pr, vk, d_c2],
+            true,
+        );
+    }
+
+    let (_, box1) = push_op(&mut m7, b7_end, Op::AllocObject { shape: c7_e }, true);
+    let (_, box2) = push_op(&mut m7, b7_end, Op::AllocObject { shape: c7_e }, true);
+    let (m_inst, vf_direct, v_src_f) = (
+        new_inst(&mut m7, b7_end, dec_m, Vec::new()),
+        def_fn(&mut m7, b7_end, f7_f, 2),
+        get_global(&mut m7, b7_end, s7_src_f),
+    );
+    store_prop(&mut m7, b7_end, m_inst, s7_f, vf_direct);
+    let _ = call_method(&mut m7, b7_end, m_inst, s7_f, vec![v_src_f, box1], false);
+    let _ = push_op(
+        &mut m7,
+        b7_end,
+        Op::Call {
+            callee: vf_direct,
+            this: Some(m_inst),
+            args: vec![v_src_f, box1],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+
+    let (a_inst, vsh_direct, v_src_sh) = (
+        new_inst(&mut m7, b7_end, dec_a, Vec::new()),
+        def_fn(&mut m7, b7_end, f7_sh, 2),
+        get_global(&mut m7, b7_end, s7_src_sh),
+    );
+    store_prop(&mut m7, b7_end, a_inst, s7_run, vsh_direct);
+    let _ = call_method(&mut m7, b7_end, a_inst, s7_run, vec![v_src_sh, box2], false);
+    let _ = push_op(
+        &mut m7,
+        b7_end,
+        Op::Call {
+            callee: vsh_direct,
+            this: Some(a_inst),
+            args: vec![v_src_sh, box2],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+
+    let (v7_app, vk_sat, vk_st, vs_lk1, vs_lk2) = (
+        get_global(&mut m7, b7_end, s7_app),
+        load_const(&mut m7, b7_end, c7_ksat),
+        load_const(&mut m7, b7_end, c7_kst),
+        get_global(&mut m7, b7_end, s7_src_lk1),
+        get_global(&mut m7, b7_end, s7_src_lk2),
+    );
+    let _ = call_method(&mut m7, b7_end, v7_app, s7_soc, vec![vk_sat, vs_lk1], false);
+    let _ = call_method(&mut m7, b7_end, v7_app, s7_soc, vec![vk_st, vs_lk2], false);
+    let h1_ld = load_prop(&mut m7, b7_end, box1, s7_h1);
+    let h1_val = call_method(&mut m7, b7_end, h1_ld, s7_get, Vec::new(), true);
+    call_sink(&mut m7, b7_end, sk7_lk1, h1_val);
+    let h2_ld = load_prop(&mut m7, b7_end, box2, s7_h2);
+    let h2_val = call_method(&mut m7, b7_end, h2_ld, s7_get, Vec::new(), true);
+    call_sink(&mut m7, b7_end, sk7_lk2, h2_val);
+    ret_none(&mut m7, b7_end);
+
+    for rung in [0u8, 2u8] {
+        assert_hits(
+            &m7,
+            rung,
+            false,
+            "SRC_SAT_SCOPED_LINK",
+            &["sink_sat_scoped_link"],
+        );
+        assert_hits(
+            &m7,
+            rung,
+            false,
+            "SRC_STICKY_SCOPED_LINK",
+            &["sink_sticky_scoped_link"],
+        );
+        if rung == 2 {
+            assert_hits(&m7, rung, false, "SRC_SAT_MON_F", &["sink_sat_mon_f"]);
+            assert_hits(
+                &m7,
+                rung,
+                false,
+                "SRC_STICKY_MULTI_MON",
+                &["sink_sticky_multi_mon"],
+            );
+        }
+    }
+}

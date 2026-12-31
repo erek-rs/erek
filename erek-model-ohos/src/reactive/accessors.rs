@@ -2248,7 +2248,7 @@ impl FnCarrierFact {
         &mut self,
         src: &Self,
         extra_unk: bool,
-        sat_out: Option<&mut HashSet<FuncId>>,
+        sat_out: Option<&mut BTreeSet<FuncId>>,
     ) -> bool {
         let mut ch = self.merge_from(
             &src.funcs,
@@ -2283,7 +2283,7 @@ impl FnCarrierFact {
         src_fns: &[FuncId],
         src_sat: bool,
         src_unk: bool,
-        sat_out: Option<&mut HashSet<FuncId>>,
+        sat_out: Option<&mut BTreeSet<FuncId>>,
     ) -> bool {
         let was_sat = self.saturated;
         let mut ch = false;
@@ -2630,12 +2630,21 @@ pub(crate) fn inst_may_interrupt_class_init_dominance(
     }
 }
 
+/// Resolved synchronous callable targets for an SSA value in [`CallableCarrierIndex`].
+pub(crate) struct ResolvedCallable<'a> {
+    pub(crate) funcs: &'a [FuncId],
+    pub(crate) saturated: bool,
+}
+
 /// Module-wide synchronous callable carrier & escaped-function index (`O(|Module|)`).
 pub(crate) struct CallableCarrierIndex {
+    val_fns: DetHashMap<ValueId, FnCarrierFact>,
     val_ret_fns: DetHashMap<ValueId, FnCarrierFact>,
     val_new_fns: DetHashMap<ValueId, FnCarrierFact>,
     pub(crate) ctor_may_ret_non_self: BitSet,
     pub(crate) can_ret_cls_cand: BitSet,
+    saturated_all_carrier_funcs: std::sync::Arc<[FuncId]>,
+    saturated_non_accessor_carrier_funcs: std::sync::Arc<[FuncId]>,
     pub(crate) saturated_ret_carrier_funcs: Vec<FuncId>,
     pub(crate) custom_ret_cls_ctors: Vec<FuncId>,
     pub(crate) has_custom_return_ctor: bool,
@@ -2644,6 +2653,36 @@ pub(crate) struct CallableCarrierIndex {
 }
 
 impl CallableCarrierIndex {
+    #[must_use]
+    pub(crate) fn resolve_any_callable(
+        &self,
+        peeled: &PeeledVals,
+        val: ValueId,
+    ) -> Option<ResolvedCallable<'_>> {
+        let pval = peeled.get(val);
+        let f = self
+            .val_fns
+            .get(&val)
+            .or_else(|| self.val_fns.get(&pval))
+            .filter(|f| f.has_any_func())?;
+        Some(ResolvedCallable {
+            funcs: &f.funcs,
+            saturated: f.saturated,
+        })
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn saturated_all_funcs_arc(&self) -> &std::sync::Arc<[FuncId]> {
+        &self.saturated_all_carrier_funcs
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) fn saturated_non_accessor_funcs_arc(&self) -> &std::sync::Arc<[FuncId]> {
+        &self.saturated_non_accessor_carrier_funcs
+    }
+
     #[must_use]
     pub(crate) fn resolve_for_kind(
         &self,
@@ -2895,8 +2934,8 @@ impl CallableCarrierIndex {
             }
         }
 
-        let mut saturated_all_funcs: HashSet<FuncId> = HashSet::new();
-        let mut saturated_ret_set: HashSet<FuncId> = HashSet::new();
+        let mut saturated_all_funcs: BTreeSet<FuncId> = BTreeSet::new();
+        let mut saturated_ret_set: BTreeSet<FuncId> = BTreeSet::new();
 
         let mut val_new_fns: DetHashMap<ValueId, FnCarrierFact> = if has_custom_return_ctor {
             val_ret_fns.clone()
@@ -2924,6 +2963,21 @@ impl CallableCarrierIndex {
                 &mut val_fns,
             );
         }
+        let saturated_all_vec: Vec<FuncId> = saturated_all_funcs.iter().copied().collect();
+        let saturated_non_acc_vec: Vec<FuncId> = saturated_all_vec
+            .iter()
+            .copied()
+            .filter(|&f| {
+                !matches!(
+                    module.func(f).map(|fd| fd.kind),
+                    Some(FunctionKind::Getter | FunctionKind::Setter)
+                )
+            })
+            .collect();
+        let saturated_all_carrier_funcs: std::sync::Arc<[FuncId]> =
+            std::sync::Arc::from(saturated_all_vec);
+        let saturated_non_accessor_carrier_funcs: std::sync::Arc<[FuncId]> =
+            std::sync::Arc::from(saturated_non_acc_vec);
 
         if !val_ret_fns.is_empty() && !carriers.is_empty() {
             solve_callable_carriers(
@@ -2988,15 +3042,18 @@ impl CallableCarrierIndex {
             module,
             lex_env,
             &val_fns,
-            saturated_all_funcs,
+            saturated_all_funcs.into_iter().collect(),
             skip_func,
             skip_harness,
         );
         Self {
+            val_fns,
             val_ret_fns,
             val_new_fns,
             ctor_may_ret_non_self,
             can_ret_cls_cand,
+            saturated_all_carrier_funcs,
+            saturated_non_accessor_carrier_funcs,
             saturated_ret_carrier_funcs,
             custom_ret_cls_ctors,
             has_custom_return_ctor,
@@ -3025,7 +3082,7 @@ fn solve_callable_carriers(
     stored_mod: &HashSet<ModuleSlotRef>,
     stored_glob: &HashSet<Sym>,
     has_dyn_glob: bool,
-    sat_out: &mut HashSet<FuncId>,
+    sat_out: &mut BTreeSet<FuncId>,
     val_fns: &mut DetHashMap<ValueId, FnCarrierFact>,
 ) {
     let mut val_r: DetHashMap<ValueId, Vec<u32>> = DetHashMap::default();
@@ -3299,7 +3356,7 @@ fn eval_callable_slot_step(
     unk_bad: &mut HashSet<(ClassId, u8, u16)>,
     mod_bad: &mut HashSet<ModuleSlotRef>,
     glob_bad: &mut HashSet<Sym>,
-    sat_out: &mut HashSet<FuncId>,
+    sat_out: &mut BTreeSet<FuncId>,
     val_fns: &mut DetHashMap<ValueId, FnCarrierFact>,
     wl: &mut Worklist<u32>,
 ) -> Option<ValueId> {
@@ -5784,6 +5841,72 @@ pub(crate) fn compute_non_view_owned_funcs(
             }
         }
     }
+    let mut ov_dyn_methods: Vec<Box<[FuncId]>> =
+        Vec::with_capacity(inp.v2_scan.overflow_define_property_groups.len());
+    let mut ov_view_groups_by_sym: DetHashMap<Sym, Vec<usize>> = DetHashMap::default();
+    for (gi, grp) in inp
+        .v2_scan
+        .overflow_define_property_groups
+        .iter()
+        .enumerate()
+    {
+        let mut has_view_inst = false;
+        let mut has_non_view_inst = false;
+        for t in &grp.inst_targets {
+            if view_class_sites.contains(&t.class_site) {
+                has_view_inst = true;
+            } else {
+                has_non_view_inst = true;
+            }
+        }
+        let has_view_static = grp
+            .static_targets
+            .iter()
+            .any(|t| view_class_sites.contains(&t.class_site));
+        let has_any_static = !grp.static_targets.is_empty();
+        if has_view_inst || has_view_static {
+            for &fn_id in grp.getters.iter().chain(grp.setters.iter()) {
+                direct_or_proto_view_funcs.insert(fn_id);
+            }
+        }
+        if has_non_view_inst || has_any_static {
+            for &fn_id in grp.getters.iter().chain(grp.setters.iter()) {
+                raw_non_view_funcs.insert(fn_id);
+            }
+        }
+        if has_view_inst {
+            for &fn_id in grp.methods.iter() {
+                direct_or_proto_view_funcs.insert(fn_id);
+            }
+        }
+        if has_non_view_inst || has_any_static {
+            for &fn_id in grp.methods.iter() {
+                raw_non_view_funcs.insert(fn_id);
+            }
+        }
+        let dyn_ms: Box<[FuncId]> = if has_view_inst && !grp.methods.is_empty() {
+            grp.methods
+                .iter()
+                .copied()
+                .filter(|&f| is_dynamic_this_body_func(f))
+                .collect::<Vec<FuncId>>()
+                .into_boxed_slice()
+        } else {
+            Box::new([])
+        };
+        let active_view_methods = !dyn_ms.is_empty();
+        if active_view_methods {
+            for t in &grp.inst_targets {
+                if view_class_sites.contains(&t.class_site) {
+                    let list = ov_view_groups_by_sym.entry(t.prop).or_default();
+                    if list.last() != Some(&gi) {
+                        list.push(gi);
+                    }
+                }
+            }
+        }
+        ov_dyn_methods.push(dyn_ms);
+    }
 
     // Identify clean `Object.defineProperty(StrictView.prototype, "prop", desc)` descriptor objects.
     let mut clean_view_desc_objs: HashSet<ValueId> = HashSet::new();
@@ -6065,6 +6188,9 @@ pub(crate) fn compute_non_view_owned_funcs(
                             let pf_opt = proto_may_cls
                                 .get(object)
                                 .or_else(|| proto_may_cls.get(&pobj));
+                            let ov_gis = ov_view_groups_by_sym
+                                .get(name)
+                                .map_or(&[][..], Vec::as_slice);
                             let mut fact = FnCarrierFact::default();
                             if let Some(pf) = pf_opt {
                                 'pf_prop_loop: for &cs in &pf.sites {
@@ -6083,6 +6209,33 @@ pub(crate) fn compute_non_view_owned_funcs(
                                             }
                                         }
                                     }
+                                    if !ov_gis.is_empty() && view_class_sites.contains(&cs) {
+                                        let target = super::arkui_v2::ClassPropTarget {
+                                            class_site: cs,
+                                            prop: *name,
+                                        };
+                                        for &gi in ov_gis {
+                                            if inp.v2_scan.overflow_define_property_groups[gi]
+                                                .inst_targets
+                                                .binary_search(&target)
+                                                .is_ok()
+                                            {
+                                                for &f in &ov_dyn_methods[gi] {
+                                                    if fact.funcs.contains(&f) {
+                                                        continue;
+                                                    }
+                                                    if fact.funcs.len() < MAX_CALLABLE_TARGETS {
+                                                        fact.funcs.push(f);
+                                                    } else {
+                                                        if !fact.overflow_inst_syms.contains(name) {
+                                                            fact.overflow_inst_syms.push(*name);
+                                                        }
+                                                        break 'pf_prop_loop;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             let is_strict_proto_only = (proto_to_cls.contains_key(object)
@@ -6090,6 +6243,9 @@ pub(crate) fn compute_non_view_owned_funcs(
                                 && pf_opt.is_none_or(|pf| {
                                     !pf.may_escaped_or_unknown && !pf.saturated_classes
                                 });
+                            let inst_fids = view_inst_methods_by_sym
+                                .get(name)
+                                .map_or(&[][..], Vec::as_slice);
                             if !is_strict_proto_only
                                 && !fact.has_any_func()
                                 && ns_carriers
@@ -6100,16 +6256,18 @@ pub(crate) fn compute_non_view_owned_funcs(
                                 if !fn_seeds.contains(&r) {
                                     derived_vals.insert(r);
                                 }
-                            } else if let Some(fids) = view_inst_methods_by_sym.get(name)
-                                && !fids.is_empty()
-                            {
+                            } else if !inst_fids.is_empty() || !ov_gis.is_empty() {
                                 if pf_opt.is_none() {
                                     direct_inst_method_load_recv.insert(r, pobj);
                                 }
                                 if !(fact.funcs.len() >= MAX_CALLABLE_TARGETS
                                     && fact.overflow_inst_syms.contains(name))
                                 {
-                                    for &f in fids {
+                                    'inst_prop_loop: for f in inst_fids.iter().copied().chain(
+                                        ov_gis
+                                            .iter()
+                                            .flat_map(|&gi| ov_dyn_methods[gi].iter().copied()),
+                                    ) {
                                         if fact.funcs.contains(&f) {
                                             continue;
                                         }
@@ -6119,7 +6277,7 @@ pub(crate) fn compute_non_view_owned_funcs(
                                             if !fact.overflow_inst_syms.contains(name) {
                                                 fact.overflow_inst_syms.push(*name);
                                             }
-                                            break;
+                                            break 'inst_prop_loop;
                                         }
                                     }
                                 }
@@ -6139,6 +6297,9 @@ pub(crate) fn compute_non_view_owned_funcs(
                                 .or_else(|| proto_may_cls.get(&pobj));
                             let mut fact = FnCarrierFact::default();
                             if let (Some(ksym), Some(pf)) = (ksym_opt, pf_opt) {
+                                let ov_gis = ov_view_groups_by_sym
+                                    .get(&ksym)
+                                    .map_or(&[][..], Vec::as_slice);
                                 'pf_dyn_loop: for &cs in &pf.sites {
                                     if let Some(fids) = view_proto_methods.get(&(cs, ksym)) {
                                         for &f in fids {
@@ -6152,6 +6313,34 @@ pub(crate) fn compute_non_view_owned_funcs(
                                                     fact.overflow_inst_syms.push(ksym);
                                                 }
                                                 break 'pf_dyn_loop;
+                                            }
+                                        }
+                                    }
+                                    if !ov_gis.is_empty() && view_class_sites.contains(&cs) {
+                                        let target = super::arkui_v2::ClassPropTarget {
+                                            class_site: cs,
+                                            prop: ksym,
+                                        };
+                                        for &gi in ov_gis {
+                                            if inp.v2_scan.overflow_define_property_groups[gi]
+                                                .inst_targets
+                                                .binary_search(&target)
+                                                .is_ok()
+                                            {
+                                                for &f in &ov_dyn_methods[gi] {
+                                                    if fact.funcs.contains(&f) {
+                                                        continue;
+                                                    }
+                                                    if fact.funcs.len() < MAX_CALLABLE_TARGETS {
+                                                        fact.funcs.push(f);
+                                                    } else {
+                                                        if !fact.overflow_inst_syms.contains(&ksym)
+                                                        {
+                                                            fact.overflow_inst_syms.push(ksym);
+                                                        }
+                                                        break 'pf_dyn_loop;
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -6173,27 +6362,36 @@ pub(crate) fn compute_non_view_owned_funcs(
                                 if !fn_seeds.contains(&r) {
                                     derived_vals.insert(r);
                                 }
-                            } else if let Some(ksym) = ksym_opt
-                                && let Some(fids) = view_inst_methods_by_sym.get(&ksym)
-                                && !fids.is_empty()
-                            {
-                                if pf_opt.is_none() {
-                                    direct_inst_method_load_recv.insert(r, pobj);
-                                }
-                                if !(fact.funcs.len() >= MAX_CALLABLE_TARGETS
-                                    && fact.overflow_inst_syms.contains(&ksym))
-                                {
-                                    for &f in fids {
-                                        if fact.funcs.contains(&f) {
-                                            continue;
-                                        }
-                                        if fact.funcs.len() < MAX_CALLABLE_TARGETS {
-                                            fact.funcs.push(f);
-                                        } else {
-                                            if !fact.overflow_inst_syms.contains(&ksym) {
-                                                fact.overflow_inst_syms.push(ksym);
+                            } else if let Some(ksym) = ksym_opt {
+                                let inst_fids = view_inst_methods_by_sym
+                                    .get(&ksym)
+                                    .map_or(&[][..], Vec::as_slice);
+                                let ov_gis = ov_view_groups_by_sym
+                                    .get(&ksym)
+                                    .map_or(&[][..], Vec::as_slice);
+                                if !inst_fids.is_empty() || !ov_gis.is_empty() {
+                                    if pf_opt.is_none() {
+                                        direct_inst_method_load_recv.insert(r, pobj);
+                                    }
+                                    if !(fact.funcs.len() >= MAX_CALLABLE_TARGETS
+                                        && fact.overflow_inst_syms.contains(&ksym))
+                                    {
+                                        'inst_dyn_loop: for f in inst_fids.iter().copied().chain(
+                                            ov_gis
+                                                .iter()
+                                                .flat_map(|&gi| ov_dyn_methods[gi].iter().copied()),
+                                        ) {
+                                            if fact.funcs.contains(&f) {
+                                                continue;
                                             }
-                                            break;
+                                            if fact.funcs.len() < MAX_CALLABLE_TARGETS {
+                                                fact.funcs.push(f);
+                                            } else {
+                                                if !fact.overflow_inst_syms.contains(&ksym) {
+                                                    fact.overflow_inst_syms.push(ksym);
+                                                }
+                                                break 'inst_dyn_loop;
+                                            }
                                         }
                                     }
                                 }
@@ -6280,7 +6478,7 @@ pub(crate) fn compute_non_view_owned_funcs(
         }
     }
 
-    let mut saturated_all_funcs: HashSet<FuncId> = HashSet::new();
+    let mut saturated_all_funcs: BTreeSet<FuncId> = BTreeSet::new();
     if !val_fns.is_empty() && !carriers.is_empty() {
         solve_callable_carriers(
             peeled,
@@ -6318,6 +6516,7 @@ pub(crate) fn compute_non_view_owned_funcs(
     };
 
     let mut expanded_overflow_syms: DetHashSet<Sym> = DetHashSet::default();
+    let mut expanded_ov_groups = BitSet::new(ov_dyn_methods.len());
     let mut expanded_all_overflow_inst_methods = false;
 
     for (fi, fd) in module.functions.iter().enumerate() {
@@ -6518,13 +6717,28 @@ pub(crate) fn compute_non_view_owned_funcs(
                                         raw_non_view_funcs.extend(fids.iter().copied());
                                     }
                                 }
+                                for (gi, fids) in ov_dyn_methods.iter().enumerate() {
+                                    if !fids.is_empty() && !expanded_ov_groups.contains(gi) {
+                                        expanded_ov_groups.set(gi);
+                                        raw_non_view_funcs.extend(fids.iter().copied());
+                                    }
+                                }
                             }
                         } else {
                             for &osym in &fact.overflow_inst_syms {
-                                if expanded_overflow_syms.insert(osym)
-                                    && let Some(fids) = view_inst_methods_by_sym.get(&osym)
-                                {
-                                    raw_non_view_funcs.extend(fids.iter().copied());
+                                if expanded_overflow_syms.insert(osym) {
+                                    if let Some(fids) = view_inst_methods_by_sym.get(&osym) {
+                                        raw_non_view_funcs.extend(fids.iter().copied());
+                                    }
+                                    if let Some(gis) = ov_view_groups_by_sym.get(&osym) {
+                                        for &gi in gis {
+                                            if !expanded_ov_groups.contains(gi) {
+                                                expanded_ov_groups.set(gi);
+                                                raw_non_view_funcs
+                                                    .extend(ov_dyn_methods[gi].iter().copied());
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
