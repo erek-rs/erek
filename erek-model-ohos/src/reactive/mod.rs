@@ -20,7 +20,7 @@ use erek_analysis::callgraph::reactive::{
 };
 use erek_analysis::dataflow::{StaticLexEnvIndex, const_string_sym};
 use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
-use erek_ir::collections::{DetHashMap, Worklist};
+use erek_ir::collections::{DetHashMap, DetHashSet, Worklist};
 use erek_ir::{CallKind, ClassId, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef, ValueId};
 
 use self::accessors::{
@@ -1743,6 +1743,84 @@ fn build_ohos_reactive_index_inner(
             }
         }
     }
+    for grp in &v2_scan.overflow_define_property_groups {
+        for ak in &grp.accessor_keys {
+            let is_st = ak.placement.is_static();
+            acc_state
+                .unsealed_named_by_cls
+                .insert((ak.class_site, is_st, ak.prop));
+            if !is_st {
+                acc_state
+                    .may_own_non_bridge_inst_members
+                    .insert((ak.class_site, ak.prop));
+            }
+        }
+        let mut unique_inst_view_sites: Vec<InstId> = Vec::new();
+        let mut has_inst_view_target = false;
+        let mut inst_view_saturated = false;
+        for t in &grp.inst_targets {
+            if view_class_sites.contains(&t.class_site) {
+                has_inst_view_target = true;
+                if grp.is_saturated_carrier_group {
+                    inst_view_saturated = true;
+                    break;
+                }
+                if !inst_view_saturated
+                    && unique_inst_view_sites.last() != Some(&t.class_site)
+                    && !unique_inst_view_sites.contains(&t.class_site)
+                {
+                    if unique_inst_view_sites.len() < accessors::MAX_VIEW_FUNC_OWNERS {
+                        unique_inst_view_sites.push(t.class_site);
+                    } else {
+                        inst_view_saturated = true;
+                    }
+                }
+            }
+        }
+        let has_static_view_target = !has_inst_view_target
+            && grp
+                .static_targets
+                .iter()
+                .any(|t| view_class_sites.contains(&t.class_site));
+        if has_inst_view_target || has_static_view_target {
+            for &fn_id in grp.getters.iter().chain(grp.setters.iter()) {
+                if acc_state.view_related_funcs.insert(fn_id) {
+                    v2_added_view_funcs.push(fn_id);
+                }
+                if inst_view_saturated {
+                    acc_state.saturated_view_inst_funcs.insert(fn_id);
+                } else {
+                    for &vcs in &unique_inst_view_sites {
+                        accessors::record_view_inst_owner(
+                            &mut acc_state.view_inst_func_owners,
+                            &mut acc_state.saturated_view_inst_funcs,
+                            fn_id,
+                            vcs,
+                        );
+                    }
+                }
+            }
+        }
+        if has_inst_view_target {
+            for &fn_id in grp.methods.iter() {
+                if acc_state.view_related_funcs.insert(fn_id) {
+                    v2_added_view_funcs.push(fn_id);
+                }
+                if inst_view_saturated {
+                    acc_state.saturated_view_inst_funcs.insert(fn_id);
+                } else {
+                    for &vcs in &unique_inst_view_sites {
+                        accessors::record_view_inst_owner(
+                            &mut acc_state.view_inst_func_owners,
+                            &mut acc_state.saturated_view_inst_funcs,
+                            fn_id,
+                            vcs,
+                        );
+                    }
+                }
+            }
+        }
+    }
     if !v2_added_view_funcs.is_empty() {
         accessors::close_view_related_funcs(
             &peeled,
@@ -1754,9 +1832,15 @@ fn build_ohos_reactive_index_inner(
     let mut sorted_view_class_sites: Vec<InstId> = view_class_sites.iter().copied().collect();
     sorted_view_class_sites.sort_unstable_by_key(|id| id.raw());
     for view_cs in sorted_view_class_sites {
-        for (msym, mfid) in v2_scan.resolved_monitor_funcs(module, view_cs) {
-            let list = acc_state.view_lifecycle_methods.entry(view_cs).or_default();
-            if !list.iter().any(|e| e.prop == msym && e.func == mfid) {
+        let resolved = v2_scan.resolved_monitor_funcs(module, view_cs);
+        if resolved.is_empty() {
+            continue;
+        }
+        let list = acc_state.view_lifecycle_methods.entry(view_cs).or_default();
+        let mut seen_entries: DetHashSet<(Sym, FuncId)> =
+            list.iter().map(|e| (e.prop, e.func)).collect();
+        for (msym, mfid) in resolved {
+            if seen_entries.insert((msym, mfid)) {
                 list.push(ViewLifecycleEntry {
                     prop: msym,
                     func: mfid,
@@ -1820,6 +1904,7 @@ fn build_ohos_reactive_index_inner(
         &may_unknown_cls,
         &observed_decorator_calls,
         &v2_safe_class_calls,
+        &v2_scan.overflow_define_property_groups,
         &carrier_insts,
         channels,
         &mut acc_state,
@@ -2149,6 +2234,15 @@ fn build_ohos_reactive_index_inner(
         const_strings: sdk_and_storage.const_strings,
     };
     model.extend_may_own_non_bridge_inst_members(may_own_non_bridge_inst_members);
+    for grp in &v2_scan.overflow_define_property_groups {
+        if !grp.getters.is_empty() || !grp.setters.is_empty() {
+            model.register_shared_multi_accessor_group(
+                &grp.accessor_keys,
+                std::sync::Arc::clone(&grp.getters),
+                std::sync::Arc::clone(&grp.setters),
+            );
+        }
+    }
     for iid in view_sdk.uncertain_view_sdk_calls {
         model.mark_uncertain_view_sdk_call(iid);
     }

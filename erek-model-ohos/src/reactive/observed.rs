@@ -52,6 +52,7 @@ pub(super) fn finalize_bridges_and_escaped_views(
     may_unknown_cls: &HashSet<ValueId>,
     observed_decorator_calls: &HashSet<InstId>,
     v2_safe_class_calls: &HashSet<InstId>,
+    overflow_define_property_groups: &[super::arkui_v2::OverflowDefinePropertyGroup],
     carrier_insts: &[(ClassId, InstId)],
     channels: OhosChannelDomains,
     acc_state: &mut CollectedAccessors,
@@ -196,6 +197,42 @@ pub(super) fn finalize_bridges_and_escaped_views(
         }
         if let Some(s) = acc.setter {
             entry.setter = Some(s);
+        }
+    }
+    for grp in overflow_define_property_groups {
+        if grp.getters.is_empty() && grp.setters.is_empty() {
+            continue;
+        }
+        for &ak in &grp.accessor_keys {
+            let bridge = (!ak.placement.is_static())
+                .then(|| bridges_by_class_prop.get(&(ak.class_site, ak.prop)))
+                .flatten();
+            let bridge_g = bridge.map(|b| b.getter);
+            let rep_g = grp
+                .getters
+                .first()
+                .copied()
+                .filter(|&g| Some(g) != bridge_g)
+                .or_else(|| grp.getters.get(1).copied());
+            let bridge_s = bridge.and_then(|b| b.setter);
+            let rep_s = grp
+                .setters
+                .first()
+                .copied()
+                .filter(|&s| Some(s) != bridge_s)
+                .or_else(|| grp.setters.get(1).copied());
+            if !ak.placement.is_static() {
+                may_own_non_bridge_inst_members.insert((ak.class_site, ak.prop));
+            }
+            if rep_g.is_some() || rep_s.is_some() {
+                let entry = accessor_lookup.entry(ak).or_default();
+                if entry.getter.is_none() {
+                    entry.getter = rep_g;
+                }
+                if entry.setter.is_none() {
+                    entry.setter = rep_s;
+                }
+            }
         }
     }
     let accessors_by_class: HashMap<InstId, Box<[AttachedClassAccessor]>> = by_cls_tmp

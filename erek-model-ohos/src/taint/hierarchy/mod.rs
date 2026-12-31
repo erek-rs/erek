@@ -108,6 +108,12 @@ pub(super) struct MethodDefinerNode {
     pub(super) prev_idx: Option<u32>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct OverflowMethodTin {
+    pub(super) tin: u32,
+    pub(super) group_id: u32,
+}
+
 #[derive(Default)]
 pub(super) struct HierarchyEulerIndex {
     pub(super) cls_to_idx: DetHashMap<InstId, u32>,
@@ -124,7 +130,9 @@ pub(super) struct HierarchyEulerIndex {
     pub(super) nearest_method_intervals: DetHashMap<Sym, Box<[NearestMethodInterval]>>,
     pub(super) method_definer_chains: DetHashMap<Sym, Box<[MethodDefinerNode]>>,
     pub(super) method_tins: DetHashMap<Sym, Vec<(u32, InstId)>>,
+    pub(super) overflow_sub_tins: DetHashMap<Sym, Box<[OverflowMethodTin]>>,
     pub(super) saturated_all_view_methods: DetHashMap<Sym, Box<[FuncId]>>,
+    pub(super) saturated_all_view_overflow_groups: DetHashMap<Sym, Box<[u32]>>,
 }
 
 pub(super) struct LocalViewHierarchy {
@@ -163,6 +171,9 @@ pub(super) struct LocalViewHierarchy {
     bridged_prop_set: HashSet<(InstId, Sym)>,
     dyn_overridden_classes: HashSet<InstId>,
     inst_methods_by_class: HashMap<(InstId, Sym), Vec<FuncId>>,
+    overflow_method_groups: Vec<std::sync::Arc<[FuncId]>>,
+    overflow_direct_groups:
+        std::collections::BTreeMap<crate::reactive::arkui_v2::ClassPropTarget, Vec<u32>>,
     shadowed_sdk_view_methods: HashSet<Sym>,
     all_sdk_view_methods_shadowed: bool,
     valid_sdk_this: HashMap<FuncId, HashSet<ValueId>>,
@@ -1628,6 +1639,8 @@ impl LocalViewHierarchy {
                 bridged_prop_set: HashSet::new(),
                 dyn_overridden_classes: HashSet::new(),
                 inst_methods_by_class: HashMap::new(),
+                overflow_method_groups: Vec::new(),
+                overflow_direct_groups: std::collections::BTreeMap::new(),
                 shadowed_sdk_view_methods: HashSet::new(),
                 all_sdk_view_methods_shadowed: false,
                 valid_sdk_this: HashMap::new(),
@@ -1797,6 +1810,8 @@ impl LocalViewHierarchy {
             bridged_prop_set,
             dyn_overridden_classes: ambiguous_super_classes,
             inst_methods_by_class: HashMap::new(),
+            overflow_method_groups: Vec::new(),
+            overflow_direct_groups: std::collections::BTreeMap::new(),
             shadowed_sdk_view_methods: HashSet::new(),
             all_sdk_view_methods_shadowed: false,
             valid_sdk_this: HashMap::new(),

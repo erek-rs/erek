@@ -195,12 +195,9 @@ pub(super) fn populate_ohos_view_edges(
                     }
                 }
                 if is_sat_view_fn {
-                    cbs.extend(
-                        view_hier
-                            .resolve_saturated_view_method_targets(msym)
-                            .iter()
-                            .copied(),
-                    );
+                    view_hier.extend_saturated_view_method_targets(msym, |wf| {
+                        cbs.insert(wf);
+                    });
                 }
             }
             let Some(ValueDef::Inst(diid)) = module.value(pv).map(|v| v.def) else {
@@ -261,12 +258,9 @@ pub(super) fn populate_ohos_view_edges(
                             }
                         }
                         if is_sat_view_fn {
-                            cbs.extend(
-                                view_hier
-                                    .resolve_saturated_view_method_targets(*msym)
-                                    .iter()
-                                    .copied(),
-                            );
+                            view_hier.extend_saturated_view_method_targets(*msym, |f| {
+                                cbs.insert(f);
+                            });
                         }
                     }
                 }
@@ -284,12 +278,9 @@ pub(super) fn populate_ohos_view_edges(
                             }
                         }
                         if is_sat_view_fn {
-                            cbs.extend(
-                                view_hier
-                                    .resolve_saturated_view_method_targets(msym)
-                                    .iter()
-                                    .copied(),
-                            );
+                            view_hier.extend_saturated_view_method_targets(msym, |f| {
+                                cbs.insert(f);
+                            });
                         }
                     }
                 }
@@ -527,13 +518,11 @@ pub(super) fn populate_ohos_view_edges(
                                 }
                             }
                             if recv_info.is_saturated {
-                                for &f in
-                                    view_hier.resolve_saturated_view_method_targets(*method_sym)
-                                {
+                                view_hier.extend_saturated_view_method_targets(*method_sym, |f| {
                                     if !cg_cals.contains(&f) {
                                         ov_set.insert(f);
                                     }
-                                }
+                                });
                             }
                             if !ov_set.is_empty() {
                                 let ov_funcs: Vec<FuncId> = ov_set.into_iter().collect();

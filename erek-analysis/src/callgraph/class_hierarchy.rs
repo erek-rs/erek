@@ -23,7 +23,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use erek_ir::cfg::ExceptionHandlerMap;
-use erek_ir::collections::{DetHashMap, HybridBitSet};
+use erek_ir::collections::{DetHashMap, DetKey, HybridBitSet};
 use erek_ir::module::{AnnValue, StaticClassType};
 use erek_ir::op::{DefineClassData, EtsAsyncKind, LexEnvKind, ModuleVarKind, SuperKey};
 use erek_ir::query::{peel_closure_func, resolve_const_prop_key};
@@ -36,6 +36,7 @@ use erek_ir::{
 use crate::callgraph::reactive::{ReactiveModelIndex, ReactiveWrapperKind, WrapperMethodOp};
 use crate::callgraph::{CallEdge, CallEdgeKind, CallTargets};
 use crate::control::awaited_values_for_resume;
+use crate::dataflow::const_strings::SharedAccessorGroup;
 use crate::dataflow::heap::{CanonicalEtsNullSite, peel_movs};
 use crate::frame::frame_slots_of;
 use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
@@ -1603,6 +1604,66 @@ struct DualEnvStack {
     sendable: EnvStack,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ClassSymKey {
+    class_id: ClassDefId,
+    prop: Sym,
+}
+
+impl DetKey for ClassSymKey {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChaGroupOwner {
+    class_id: ClassDefId,
+    is_static: bool,
+}
+
+impl Default for ChaGroupOwner {
+    fn default() -> Self {
+        Self {
+            class_id: ClassDefId(0),
+            is_static: false,
+        }
+    }
+}
+
+const MAX_CHA_GROUP_OWNERS: usize = MAX_PROV_SET + 1;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ChaGroupOwnerSummary {
+    owners: [ChaGroupOwner; MAX_CHA_GROUP_OWNERS],
+    len: u8,
+    overflow: bool,
+    first_sendable: Option<ClassDefId>,
+}
+
+impl ChaGroupOwnerSummary {
+    fn record(&mut self, class_id: ClassDefId, is_static: bool, is_sendable: bool) {
+        if is_sendable && self.first_sendable.is_none() {
+            self.first_sendable = Some(class_id);
+        }
+        let candidate = ChaGroupOwner {
+            class_id,
+            is_static,
+        };
+        if self.as_slice().contains(&candidate) {
+            return;
+        }
+        if usize::from(self.len) < MAX_CHA_GROUP_OWNERS {
+            self.owners[usize::from(self.len)] = candidate;
+            self.len += 1;
+        }
+        if usize::from(self.len) > MAX_PROV_SET {
+            self.overflow = true;
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[ChaGroupOwner] {
+        &self.owners[..usize::from(self.len)]
+    }
+}
+
 /// Whole-module class hierarchy, lexical-slot, and bounded field/return index.
 pub(crate) struct ClassHierarchyIndex<'m> {
     module: &'m Module,
@@ -1612,6 +1673,10 @@ pub(crate) struct ClassHierarchyIndex<'m> {
     static_types: Arc<StaticTypeIndex>,
     null_type_class: Option<ClassId>,
     classes: Vec<ClassDef>,
+    shared_accessor_groups: Vec<SharedAccessorGroup>,
+    shared_group_getter_returns: Vec<BTreeSet<Prov>>,
+    shared_inst_getters: DetHashMap<ClassSymKey, Vec<u32>>,
+    shared_static_getters: DetHashMap<ClassSymKey, Vec<u32>>,
     class_by_inst: Vec<Option<ClassDefId>>,
     class_def_inst: Vec<Option<InstId>>,
     record_to_class_def: Vec<Option<ClassDefId>>,
@@ -2079,6 +2144,75 @@ impl<'m> ClassHierarchyIndex<'m> {
             }
         }
 
+        let shared_accessor_groups = reactive.const_strings.shared_accessor_groups.clone();
+        let mut shared_inst_getters: DetHashMap<ClassSymKey, Vec<u32>> = DetHashMap::default();
+        let mut shared_static_getters: DetHashMap<ClassSymKey, Vec<u32>> = DetHashMap::default();
+        if !shared_accessor_groups.is_empty() {
+            let mut group_owners: Vec<ChaGroupOwnerSummary> =
+                vec![ChaGroupOwnerSummary::default(); shared_accessor_groups.len()];
+            for &akey in &reactive.const_strings.shared_accessor_keys_ordered {
+                let Some(cid) = class_by_inst
+                    .get(akey.class_site.index())
+                    .copied()
+                    .flatten()
+                else {
+                    continue;
+                };
+                let Some(gids) = reactive.const_strings.shared_accessor_key_groups.get(&akey)
+                else {
+                    continue;
+                };
+                let is_static = akey.placement.is_static();
+                let is_sendable = classes[cid.index()].is_sendable;
+                let ckey = ClassSymKey {
+                    class_id: cid,
+                    prop: akey.prop,
+                };
+                for &gid in gids {
+                    let Some(grp) = shared_accessor_groups.get(gid as usize) else {
+                        continue;
+                    };
+                    if let Some(summary) = group_owners.get_mut(gid as usize) {
+                        summary.record(cid, is_static, is_sendable);
+                    }
+                    if !grp.getters.is_empty() {
+                        let map = if is_static {
+                            &mut shared_static_getters
+                        } else {
+                            &mut shared_inst_getters
+                        };
+                        let list = map.entry(ckey).or_default();
+                        if !list.contains(&gid) {
+                            list.push(gid);
+                        }
+                    }
+                }
+            }
+            for (gi, grp) in shared_accessor_groups.iter().enumerate() {
+                let summary = &group_owners[gi];
+                for &fid in grp.getters.iter().chain(grp.setters.iter()) {
+                    for owner in summary.as_slice() {
+                        record_cha_method_owner(
+                            &mut method_owner,
+                            fid,
+                            (owner.class_id, owner.is_static),
+                        );
+                    }
+                    if summary.overflow
+                        && let Some(inc) = func_has_incomplete_exit.get_mut(fid.index())
+                    {
+                        *inc = true;
+                    }
+                    if let Some(scid) = summary.first_sendable
+                        && let Some(slot) = enclosing_sendable_class.get_mut(fid.index())
+                        && slot.is_none()
+                    {
+                        *slot = Some(scid);
+                    }
+                }
+            }
+        }
+
         for cls in &mut classes {
             sort_dedup_method_map(&mut cls.instance_methods);
             sort_dedup_method_map(&mut cls.static_methods);
@@ -2308,6 +2442,7 @@ impl<'m> ClassHierarchyIndex<'m> {
             }
         }
 
+        let num_shared_groups = shared_accessor_groups.len();
         let mut index = ClassHierarchyIndex {
             module,
             links,
@@ -2316,6 +2451,10 @@ impl<'m> ClassHierarchyIndex<'m> {
             static_types,
             null_type_class,
             classes,
+            shared_accessor_groups,
+            shared_group_getter_returns: vec![BTreeSet::new(); num_shared_groups],
+            shared_inst_getters,
+            shared_static_getters,
             class_by_inst,
             class_def_inst,
             record_to_class_def,
@@ -2573,6 +2712,7 @@ impl<'m> ClassHierarchyIndex<'m> {
                     }
                 }
             }
+            index.refresh_shared_group_getter_returns();
             if index.func_returns_complete != round_ret_complete {
                 index.func_returns_complete = round_ret_complete;
                 changed = true;
@@ -5014,6 +5154,13 @@ impl<'m> ClassHierarchyIndex<'m> {
                                         .instance_getters
                                         .get(&name)
                                         .is_some_and(|gs| !gs.is_empty())
+                                        || self
+                                            .shared_inst_getters
+                                            .get(&ClassSymKey {
+                                                class_id: cur_cdef,
+                                                prop: name,
+                                            })
+                                            .is_some_and(|gids| !gids.is_empty())
                                     {
                                         return None;
                                     }
@@ -5741,16 +5888,18 @@ impl<'m> ClassHierarchyIndex<'m> {
             } else {
                 &cls.instance_getters
             };
-            if !getter_resolved_on_branch
-                && let Some(gs) = getters.get(&name)
-                && !gs.is_empty()
-            {
-                getter_resolved_on_branch = true;
-                for &g in gs {
-                    if let Some(rets) = self.func_returns.get(g.index()) {
-                        union_prov_set(out, rets);
+            if !getter_resolved_on_branch {
+                if let Some(gs) = getters.get(&name)
+                    && !gs.is_empty()
+                {
+                    getter_resolved_on_branch = true;
+                    for &g in gs {
+                        if let Some(rets) = self.func_returns.get(g.index()) {
+                            union_prov_set(out, rets);
+                        }
                     }
                 }
+                self.union_shared_getters(cur, is_static, name, out);
             }
             for &sc in &cls.super_classes {
                 if visited_a.insert(sc) {
@@ -5787,10 +5936,67 @@ impl<'m> ClassHierarchyIndex<'m> {
                         }
                     }
                 }
+                self.union_shared_getters(cur, false, name, out);
                 for &sub in &cls.sub_classes {
                     if vis_sub_f.insert(sub) {
                         sub_f_q.push_back(sub);
                     }
+                }
+            }
+        }
+    }
+
+    fn refresh_shared_group_getter_returns(&mut self) {
+        if self.shared_accessor_groups.is_empty() {
+            return;
+        }
+        for (grp, cached) in self
+            .shared_accessor_groups
+            .iter()
+            .zip(self.shared_group_getter_returns.iter_mut())
+        {
+            cached.clear();
+            for &g in grp.getters.iter() {
+                if let Some(rets) = self.func_returns.get(g.index())
+                    && !rets.is_empty()
+                {
+                    union_prov_set(cached, rets);
+                    if cached.len() >= MAX_PROV_SET {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn union_shared_getters(
+        &self,
+        cid: ClassDefId,
+        is_static: bool,
+        name: Sym,
+        out: &mut BTreeSet<Prov>,
+    ) {
+        if out.len() >= MAX_PROV_SET {
+            return;
+        }
+        let map = if is_static {
+            &self.shared_static_getters
+        } else {
+            &self.shared_inst_getters
+        };
+        let Some(gids) = map.get(&ClassSymKey {
+            class_id: cid,
+            prop: name,
+        }) else {
+            return;
+        };
+        for &gid in gids {
+            if let Some(cached_rets) = self.shared_group_getter_returns.get(gid as usize)
+                && !cached_rets.is_empty()
+            {
+                union_prov_set(out, cached_rets);
+                if out.len() >= MAX_PROV_SET {
+                    return;
                 }
             }
         }
@@ -5852,6 +6058,7 @@ impl<'m> ClassHierarchyIndex<'m> {
                     }
                 }
             }
+            self.union_shared_getters(cur, is_static, name, out);
             let fields_map = if is_static {
                 &self.static_fields
             } else {

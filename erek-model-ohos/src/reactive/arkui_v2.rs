@@ -5,7 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use erek_analysis::callgraph::reactive::AttachedClassAccessor;
-use erek_analysis::dataflow::const_strings::{ConstStringAnalysis, peel_movs_and_hole_checks};
+use erek_analysis::dataflow::const_strings::{
+    AccessorKey, ConstStringAnalysis, Placement, peel_movs_and_hole_checks,
+};
 use erek_analysis::dataflow::{
     FieldKey, ParamBinding, StaticLexEnvIndex, classify_dyn_prop_key, const_string_sym,
     param_binding, peel_movs,
@@ -165,6 +167,30 @@ pub(crate) struct DefinePropInstOverride {
     pub(crate) is_definite_data: bool,
 }
 
+/// Canonical `(class_site, prop)` target for prototype or static `Object.defineProperty`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ClassPropTarget {
+    pub(crate) class_site: InstId,
+    pub(crate) prop: Sym,
+}
+
+/// Maximum `(distinct_target_count * cands_total)` budget before factoring shared
+/// uncertain `Object.defineProperty` descriptors or skipping `@Monitor` expansion.
+const MAX_UNCERTAIN_PAIR_BUDGET: usize = 2048;
+
+/// Factored `O(W + C)` representation for a shared uncertain `Object.defineProperty`
+/// descriptor whose `(distinct_target_count * cands_total)` exceeds the pair budget.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OverflowDefinePropertyGroup {
+    pub(crate) accessor_keys: Box<[AccessorKey]>,
+    pub(crate) inst_targets: Box<[ClassPropTarget]>,
+    pub(crate) static_targets: Box<[ClassPropTarget]>,
+    pub(crate) getters: std::sync::Arc<[FuncId]>,
+    pub(crate) setters: std::sync::Arc<[FuncId]>,
+    pub(crate) methods: std::sync::Arc<[FuncId]>,
+    pub(crate) is_saturated_carrier_group: bool,
+}
+
 /// Pre-indexed `attach_inst -> define_property_accessors` slot(s) for `O(1)` lookup.
 pub(crate) enum DefPropAccRef {
     Single(usize),
@@ -279,6 +305,29 @@ struct SameBlockCfgDef {
     prop: Sym,
 }
 
+struct ExactCursorEpoch {
+    write_cursor: usize,
+    getters: std::sync::Arc<[FuncId]>,
+    setters: std::sync::Arc<[FuncId]>,
+    values: std::sync::Arc<[FuncId]>,
+    uses_saturated_g: bool,
+    uses_saturated_s: bool,
+    uses_saturated_v: bool,
+    get_single_clean: bool,
+    set_single_clean: bool,
+    val_single_clean: bool,
+    overflow_builder_idx: Option<u32>,
+}
+
+struct ExactOverflowGroupBuilder {
+    accessor_keys: Vec<AccessorKey>,
+    inst_targets: Vec<ClassPropTarget>,
+    static_targets: Vec<ClassPropTarget>,
+    getters: std::sync::Arc<[FuncId]>,
+    setters: std::sync::Arc<[FuncId]>,
+    methods: std::sync::Arc<[FuncId]>,
+}
+
 #[derive(Default)]
 struct TrackedDesc {
     alloc_loc: Option<(FuncId, BlockId, usize)>,
@@ -288,11 +337,24 @@ struct TrackedDesc {
     single_write_block: Option<(FuncId, BlockId)>,
     running_state: EffectiveDescState,
     write_cursor: usize,
+    cached_cursor_epoch: Option<ExactCursorEpoch>,
     distinct_target_count: usize,
     uncertain_cands_ready: bool,
+    included_saturated_g: bool,
+    included_saturated_s: bool,
+    included_saturated_v: bool,
     uncertain_getters: Vec<FuncId>,
     uncertain_setters: Vec<FuncId>,
     uncertain_values: Vec<FuncId>,
+    overflow_accessor_keys: Vec<AccessorKey>,
+    overflow_inst_targets: Vec<ClassPropTarget>,
+    overflow_static_targets: Vec<ClassPropTarget>,
+}
+
+struct ResolvedDescCallables {
+    funcs: Vec<FuncId>,
+    uses_saturated_all: bool,
+    is_single_clean: bool,
 }
 
 /// Pre-indexed ArkUI V1/V2 decorator, store, accessor, and `Repeat` metadata.
@@ -331,6 +393,8 @@ pub(crate) struct ArkUiV2Scan {
     pub(crate) define_property_inst_data_props: Vec<DefinePropInstOverride>,
     /// `Object.defineProperty(Cls, "prop", desc)` static data/opaque overrides requiring unsealing.
     pub(crate) define_property_static_overrides: Vec<(InstId, Sym)>,
+    /// Factored `O(W + C)` shared uncertain `Object.defineProperty` groups exceeding the pair budget.
+    pub(crate) overflow_define_property_groups: Vec<OverflowDefinePropertyGroup>,
     /// Whether the global `Object` binding and `Object.{defineProperty, getOwnPropertyDescriptor}`
     /// are free of rebinding, deletion, or mutation across the module.
     pub(crate) object_builtin_unmutated: bool,
@@ -461,6 +525,7 @@ impl ArkUiV2Scan {
             && self.define_property_methods == other.define_property_methods
             && self.define_property_inst_data_props == other.define_property_inst_data_props
             && self.define_property_static_overrides == other.define_property_static_overrides
+            && self.overflow_define_property_groups == other.overflow_define_property_groups
             && self.object_builtin_unmutated == other.object_builtin_unmutated
             && self.object_proto_clean == other.object_proto_clean
             && self.objs_with_own_accessors == other.objs_with_own_accessors
@@ -553,6 +618,10 @@ impl ArkUiV2Scan {
             self.define_property_static_overrides.capacity(),
             std::mem::size_of::<(InstId, Sym)>(),
         ))
+        .saturating_add(vec_bytes(
+            self.overflow_define_property_groups.capacity(),
+            std::mem::size_of::<OverflowDefinePropertyGroup>(),
+        ))
         .saturating_add(hash_bytes(
             self.objs_with_own_accessors.capacity(),
             std::mem::size_of::<ValueId>(),
@@ -611,6 +680,24 @@ impl ArkUiV2Scan {
         for fids in self.define_property_methods.values() {
             total = total.saturating_add(vec_bytes(fids.capacity(), std::mem::size_of::<FuncId>()));
         }
+        for grp in &self.overflow_define_property_groups {
+            total = total
+                .saturating_add(vec_bytes(
+                    grp.accessor_keys.len(),
+                    std::mem::size_of::<AccessorKey>(),
+                ))
+                .saturating_add(vec_bytes(
+                    grp.inst_targets.len(),
+                    std::mem::size_of::<ClassPropTarget>(),
+                ))
+                .saturating_add(vec_bytes(
+                    grp.static_targets.len(),
+                    std::mem::size_of::<ClassPropTarget>(),
+                ))
+                .saturating_add(vec_bytes(grp.getters.len(), std::mem::size_of::<FuncId>()))
+                .saturating_add(vec_bytes(grp.setters.len(), std::mem::size_of::<FuncId>()))
+                .saturating_add(vec_bytes(grp.methods.len(), std::mem::size_of::<FuncId>()));
+        }
         for specs in self.monitor_methods_by_class.values() {
             total = total.saturating_add(vec_bytes(
                 specs.capacity(),
@@ -661,10 +748,11 @@ impl ArkUiV2Scan {
         let method_map =
             collect_class_instance_methods(module, cls_site, &self.proto_method_stores);
         let mut out: Vec<(Sym, FuncId)> = Vec::new();
+        let mut seen: DetHashSet<(Sym, FuncId)> = DetHashSet::default();
         for spec in specs {
             if let Some(fids) = method_map.get(&spec.method_sym) {
                 for &mfid in fids {
-                    if !out.contains(&(spec.method_sym, mfid)) {
+                    if seen.insert((spec.method_sym, mfid)) {
                         out.push((spec.method_sym, mfid));
                     }
                 }
@@ -674,8 +762,31 @@ impl ArkUiV2Scan {
                 .get(&(cls_site, spec.method_sym))
             {
                 for &mfid in fids {
-                    if !out.contains(&(spec.method_sym, mfid)) {
+                    if seen.insert((spec.method_sym, mfid)) {
                         out.push((spec.method_sym, mfid));
+                    }
+                }
+            }
+            let target = ClassPropTarget {
+                class_site: cls_site,
+                prop: spec.method_sym,
+            };
+            for grp in &self.overflow_define_property_groups {
+                if grp.is_saturated_carrier_group
+                    || grp.methods.is_empty()
+                    || self
+                        .monitor_methods_by_class
+                        .len()
+                        .saturating_mul(grp.methods.len())
+                        > MAX_UNCERTAIN_PAIR_BUDGET
+                {
+                    continue;
+                }
+                if grp.inst_targets.binary_search(&target).is_ok() {
+                    for &mfid in grp.methods.iter() {
+                        if seen.insert((spec.method_sym, mfid)) {
+                            out.push((spec.method_sym, mfid));
+                        }
                     }
                 }
             }
@@ -1846,6 +1957,8 @@ pub(crate) fn scan_arkui_v2(
         changed
     }
 
+    let mut callable_carriers_opt: Option<super::accessors::CallableCarrierIndex> = None;
+
     if !val_cls.is_empty() {
         let mut unknown_put_lex_cls: HashMap<(ClassId, u8, u16), Vec<InstId>> = HashMap::new();
         let mut saturated_unknown_put_lex_cls: HashSet<(ClassId, u8, u16)> = HashSet::new();
@@ -2952,6 +3065,7 @@ pub(crate) fn scan_arkui_v2(
                 }
             }
         }
+        callable_carriers_opt = Some(callable_carriers);
     }
 
     let is_v2_cls_uncertain = |v: ValueId, pv: ValueId| -> bool {
@@ -3835,12 +3949,28 @@ pub(crate) fn scan_arkui_v2(
 
     let mut define_property_inst_data_props: Vec<DefinePropInstOverride> = Vec::new();
     let mut define_property_static_overrides: Vec<(InstId, Sym)> = Vec::new();
+    let mut overflow_define_property_groups: Vec<OverflowDefinePropertyGroup> = Vec::new();
     if !pending_def_prop_calls.is_empty() {
+        if callable_carriers_opt.is_none() {
+            callable_carriers_opt = Some(super::accessors::CallableCarrierIndex::build(
+                &peeled,
+                module,
+                links,
+                lex_env,
+                &ns_carriers,
+                None,
+                true,
+            ));
+        }
         let mut tracked_descs: DetHashMap<ValueId, TrackedDesc> = DetHashMap::default();
+        let mut tracked_pdescs: Vec<ValueId> = Vec::new();
         let mut seen_desc_targets: DetHashSet<(ValueId, InstId, bool, Sym)> = DetHashSet::default();
         let mut target_cls_sites: DetHashSet<InstId> = DetHashSet::default();
         for call in &pending_def_prop_calls {
-            let td = tracked_descs.entry(call.pdesc).or_default();
+            let td = tracked_descs.entry(call.pdesc).or_insert_with(|| {
+                tracked_pdescs.push(call.pdesc);
+                TrackedDesc::default()
+            });
             if seen_desc_targets.insert((call.pdesc, call.cls_site, call.is_static, call.prop)) {
                 td.distinct_target_count += 1;
             }
@@ -4139,7 +4269,13 @@ pub(crate) fn scan_arkui_v2(
             set: module.sym.get("set"),
         };
 
-        for td in tracked_descs.values_mut() {
+        for &pdesc_k in &tracked_pdescs {
+            let Some(td) = tracked_descs.get_mut(&pdesc_k) else {
+                continue;
+            };
+            if td.alloc_loc.is_none() {
+                td.escape_or_opaque = true;
+            }
             for &(k, rv) in &td.static_props {
                 td.running_state.apply_key(&desc_syms, k, rv);
             }
@@ -4157,8 +4293,68 @@ pub(crate) fn scan_arkui_v2(
             DetHashMap::default();
         let mut emitted_uncertain_desc_targets: DetHashSet<(ValueId, InstId, bool, Sym)> =
             DetHashSet::default();
+        let mut exact_overflow_epochs: Vec<ExactOverflowGroupBuilder> = Vec::new();
+        let mut overflowed_pdescs: Vec<ValueId> = Vec::new();
+        let mut sat_getter_keys: Vec<AccessorKey> = Vec::new();
+        let mut sat_setter_keys: Vec<AccessorKey> = Vec::new();
+        let mut sat_method_inst_targets: Vec<ClassPropTarget> = Vec::new();
+        let mut sat_method_static_targets: Vec<ClassPropTarget> = Vec::new();
         let mut cur_cfg_block: Option<(FuncId, BlockId)> = None;
         let mut cur_cfg_idx: usize = 0;
+
+        let sorted_dedup_arc = |slice: &[FuncId]| -> std::sync::Arc<[FuncId]> {
+            if slice.is_empty() {
+                return std::sync::Arc::from([]);
+            }
+            let mut v: Vec<FuncId> = slice.to_vec();
+            v.sort_unstable_by_key(|f| f.raw());
+            v.dedup();
+            std::sync::Arc::from(v)
+        };
+        let push_exact_overflow_target = |builders: &mut Vec<ExactOverflowGroupBuilder>,
+                                          slot: &mut Option<u32>,
+                                          getters: &[FuncId],
+                                          setters: &[FuncId],
+                                          methods: &[FuncId],
+                                          cls_site: InstId,
+                                          is_static: bool,
+                                          prop: Sym|
+         -> bool {
+            let idx_opt = match *slot {
+                Some(existing) => Some(existing as usize),
+                None => u32::try_from(builders.len()).ok().map(|new_idx| {
+                    builders.push(ExactOverflowGroupBuilder {
+                        accessor_keys: Vec::new(),
+                        inst_targets: Vec::new(),
+                        static_targets: Vec::new(),
+                        getters: sorted_dedup_arc(getters),
+                        setters: sorted_dedup_arc(setters),
+                        methods: sorted_dedup_arc(methods),
+                    });
+                    *slot = Some(new_idx);
+                    new_idx as usize
+                }),
+            };
+            let Some(b_idx) = idx_opt else {
+                return false;
+            };
+            let eb = &mut builders[b_idx];
+            eb.accessor_keys.push(AccessorKey {
+                class_site: cls_site,
+                placement: Placement::from_is_static(is_static),
+                prop,
+            });
+            let target = ClassPropTarget {
+                class_site: cls_site,
+                prop,
+            };
+            if is_static {
+                eb.static_targets.push(target);
+            } else {
+                eb.inst_targets.push(target);
+            }
+            true
+        };
 
         for call in pending_def_prop_calls {
             let PendingDefinePropertyCall {
@@ -4228,6 +4424,64 @@ pub(crate) fn scan_arkui_v2(
                 } else {
                     None
                 };
+            if same_block_exact_cursor
+                && let Some(td) = tracked_descs.get_mut(&pdesc)
+                && td
+                    .cached_cursor_epoch
+                    .as_ref()
+                    .is_none_or(|e| e.write_cursor != td.write_cursor)
+            {
+                let eff = td.running_state;
+                let get_info = eff.get.map(|rv| {
+                    resolve_desc_callables(
+                        module,
+                        &peeled,
+                        &peel_with_lex,
+                        callable_carriers_opt.as_ref(),
+                        rv,
+                        false,
+                    )
+                });
+                let set_info = eff.set.map(|rv| {
+                    resolve_desc_callables(
+                        module,
+                        &peeled,
+                        &peel_with_lex,
+                        callable_carriers_opt.as_ref(),
+                        rv,
+                        false,
+                    )
+                });
+                let val_info = eff.value.map(|rv| {
+                    resolve_desc_callables(
+                        module,
+                        &peeled,
+                        &peel_with_lex,
+                        callable_carriers_opt.as_ref(),
+                        rv,
+                        true,
+                    )
+                });
+                td.cached_cursor_epoch = Some(ExactCursorEpoch {
+                    write_cursor: td.write_cursor,
+                    getters: std::sync::Arc::from(
+                        get_info.as_ref().map_or(&[][..], |i| i.funcs.as_slice()),
+                    ),
+                    setters: std::sync::Arc::from(
+                        set_info.as_ref().map_or(&[][..], |i| i.funcs.as_slice()),
+                    ),
+                    values: std::sync::Arc::from(
+                        val_info.as_ref().map_or(&[][..], |i| i.funcs.as_slice()),
+                    ),
+                    uses_saturated_g: get_info.as_ref().is_some_and(|i| i.uses_saturated_all),
+                    uses_saturated_s: set_info.as_ref().is_some_and(|i| i.uses_saturated_all),
+                    uses_saturated_v: val_info.as_ref().is_some_and(|i| i.uses_saturated_all),
+                    get_single_clean: get_info.as_ref().is_none_or(|i| i.is_single_clean),
+                    set_single_clean: set_info.as_ref().is_none_or(|i| i.is_single_clean),
+                    val_single_clean: val_info.as_ref().is_none_or(|i| i.is_single_clean),
+                    overflow_builder_idx: None,
+                });
+            }
 
             let prop_key = (cls_site, is_static, prop);
             let may_throw_non_configurable = non_configurable_defined_props.contains(&prop_key);
@@ -4276,47 +4530,85 @@ pub(crate) fn scan_arkui_v2(
 
                     if eff.has_get_or_set() {
                         non_generic_define_property_calls.insert(call_iid);
-                        let get_res = eff
-                            .get
-                            .map(|rv| resolve_desc_raw_val(module, &peel_with_lex, rv, false));
-                        let set_res = eff
-                            .set
-                            .map(|rv| resolve_desc_raw_val(module, &peel_with_lex, rv, false));
-                        let g_fid = match get_res {
-                            Some(ResolvedDescVal::ResolvedMethod(f)) => Some(f),
-                            _ => None,
-                        };
-                        let s_fid = match set_res {
-                            Some(ResolvedDescVal::ResolvedMethod(f)) => Some(f),
-                            _ => None,
-                        };
-                        let all_acc_halves_clean = !may_throw_non_configurable
-                            && !eff.has_val_or_writable()
-                            && matches!(
-                                get_res,
-                                None | Some(
-                                    ResolvedDescVal::ExplicitUndefined
-                                        | ResolvedDescVal::ResolvedMethod(_)
-                                )
-                            )
-                            && matches!(
-                                set_res,
-                                None | Some(
-                                    ResolvedDescVal::ExplicitUndefined
-                                        | ResolvedDescVal::ResolvedMethod(_)
-                                )
-                            );
-                        if g_fid.is_some() || s_fid.is_some() {
-                            define_property_accessors.push(AttachedClassAccessor {
-                                attach_inst: Some(call_iid),
-                                class_site: cls_site,
-                                is_static,
-                                prop,
-                                getter: g_fid,
-                                setter: s_fid,
-                            });
+                        let mut all_acc_halves_clean = false;
+                        let mut has_any_local_acc = false;
+                        if let Some(td) = tracked_descs.get_mut(&pdesc)
+                            && let Some(ref mut epoch) = td.cached_cursor_epoch
+                        {
+                            if epoch.uses_saturated_g {
+                                sat_getter_keys.push(AccessorKey {
+                                    class_site: cls_site,
+                                    placement: Placement::from_is_static(is_static),
+                                    prop,
+                                });
+                            }
+                            if epoch.uses_saturated_s {
+                                sat_setter_keys.push(AccessorKey {
+                                    class_site: cls_site,
+                                    placement: Placement::from_is_static(is_static),
+                                    prop,
+                                });
+                            }
+                            let g_fids = &epoch.getters;
+                            let s_fids = &epoch.setters;
+                            has_any_local_acc = !g_fids.is_empty() || !s_fids.is_empty();
+                            all_acc_halves_clean = !may_throw_non_configurable
+                                && !eff.has_val_or_writable()
+                                && epoch.get_single_clean
+                                && epoch.set_single_clean;
+                            let exact_multi = g_fids.len() > 1 || s_fids.len() > 1;
+                            let exact_overflow = exact_multi
+                                && td
+                                    .distinct_target_count
+                                    .saturating_mul(g_fids.len().saturating_add(s_fids.len()))
+                                    > MAX_UNCERTAIN_PAIR_BUDGET
+                                && push_exact_overflow_target(
+                                    &mut exact_overflow_epochs,
+                                    &mut epoch.overflow_builder_idx,
+                                    g_fids,
+                                    s_fids,
+                                    &[],
+                                    cls_site,
+                                    is_static,
+                                    prop,
+                                );
+                            if !exact_overflow {
+                                if g_fids.len() <= 1 && s_fids.len() <= 1 {
+                                    if has_any_local_acc {
+                                        define_property_accessors.push(AttachedClassAccessor {
+                                            attach_inst: Some(call_iid),
+                                            class_site: cls_site,
+                                            is_static,
+                                            prop,
+                                            getter: g_fids.first().copied(),
+                                            setter: s_fids.first().copied(),
+                                        });
+                                    }
+                                } else {
+                                    for &gf in g_fids.iter() {
+                                        define_property_accessors.push(AttachedClassAccessor {
+                                            attach_inst: Some(call_iid),
+                                            class_site: cls_site,
+                                            is_static,
+                                            prop,
+                                            getter: Some(gf),
+                                            setter: None,
+                                        });
+                                    }
+                                    for &sf in s_fids.iter() {
+                                        define_property_accessors.push(AttachedClassAccessor {
+                                            attach_inst: Some(call_iid),
+                                            class_site: cls_site,
+                                            is_static,
+                                            prop,
+                                            getter: None,
+                                            setter: Some(sf),
+                                        });
+                                    }
+                                }
+                            }
                         }
-                        if all_acc_halves_clean && (g_fid.is_some() || s_fid.is_some()) {
+                        if all_acc_halves_clean && has_any_local_acc {
                             decorator_bookkeeping_calls.insert(call_iid);
                         } else if !is_static {
                             define_property_inst_data_props.push(DefinePropInstOverride {
@@ -4329,29 +4621,61 @@ pub(crate) fn scan_arkui_v2(
                             define_property_static_overrides.push((cls_site, prop));
                         }
                     } else if eff.has_val_or_writable() {
+                        let mut val_is_single_clean = false;
+                        if let Some(td) = tracked_descs.get_mut(&pdesc)
+                            && let Some(ref mut epoch) = td.cached_cursor_epoch
+                        {
+                            val_is_single_clean = epoch.val_single_clean;
+                            if epoch.uses_saturated_v {
+                                let target = ClassPropTarget {
+                                    class_site: cls_site,
+                                    prop,
+                                };
+                                if is_static {
+                                    sat_method_static_targets.push(target);
+                                } else {
+                                    sat_method_inst_targets.push(target);
+                                }
+                            }
+                            let v_fids = &epoch.values;
+                            let exact_overflow = v_fids.len() > 1
+                                && td.distinct_target_count.saturating_mul(v_fids.len())
+                                    > MAX_UNCERTAIN_PAIR_BUDGET
+                                && push_exact_overflow_target(
+                                    &mut exact_overflow_epochs,
+                                    &mut epoch.overflow_builder_idx,
+                                    &[],
+                                    &[],
+                                    v_fids,
+                                    cls_site,
+                                    is_static,
+                                    prop,
+                                );
+                            if !exact_overflow && !is_static && !v_fids.is_empty() {
+                                let seen = define_property_methods_seen
+                                    .entry((cls_site, prop))
+                                    .or_default();
+                                let list =
+                                    define_property_methods.entry((cls_site, prop)).or_default();
+                                for &v_fid in v_fids.iter() {
+                                    if seen.insert(v_fid) {
+                                        list.push(v_fid);
+                                    }
+                                }
+                            }
+                        }
                         if !may_throw_non_configurable {
                             decorator_bookkeeping_calls.insert(call_iid);
                         }
                         non_generic_define_property_calls.insert(call_iid);
                         if !is_static {
-                            if let Some(val_raw) = eff.value
-                                && let ResolvedDescVal::ResolvedMethod(v_fid) =
-                                    resolve_desc_raw_val(module, &peel_with_lex, val_raw, true)
-                                && define_property_methods_seen
-                                    .entry((cls_site, prop))
-                                    .or_default()
-                                    .insert(v_fid)
-                            {
-                                define_property_methods
-                                    .entry((cls_site, prop))
-                                    .or_default()
-                                    .push(v_fid);
-                            }
                             define_property_inst_data_props.push(DefinePropInstOverride {
                                 call_iid,
                                 class_site: cls_site,
                                 prop,
-                                is_definite_data: !may_throw_non_configurable,
+                                is_definite_data: !may_throw_non_configurable
+                                    && !eff.has_other_non_attr
+                                    && val_is_single_clean,
                             });
                         } else {
                             define_property_static_overrides.push((cls_site, prop));
@@ -4380,53 +4704,107 @@ pub(crate) fn scan_arkui_v2(
                     non_generic_define_property_calls.insert(call_iid);
 
                     if same_block_exact_cursor {
-                        if let Some(td) = tracked_descs.get(&pdesc) {
-                            let eff = td.running_state;
-                            let g_fid = match eff
-                                .get
-                                .map(|rv| resolve_desc_raw_val(module, &peel_with_lex, rv, false))
-                            {
-                                Some(ResolvedDescVal::ResolvedMethod(f)) => Some(f),
-                                _ => None,
-                            };
-                            let s_fid = match eff
-                                .set
-                                .map(|rv| resolve_desc_raw_val(module, &peel_with_lex, rv, false))
-                            {
-                                Some(ResolvedDescVal::ResolvedMethod(f)) => Some(f),
-                                _ => None,
-                            };
-                            if g_fid.is_some() || s_fid.is_some() {
-                                define_property_accessors.push(AttachedClassAccessor {
-                                    attach_inst: Some(call_iid),
+                        if let Some(td) = tracked_descs.get_mut(&pdesc)
+                            && let Some(ref mut epoch) = td.cached_cursor_epoch
+                        {
+                            if epoch.uses_saturated_g {
+                                sat_getter_keys.push(AccessorKey {
                                     class_site: cls_site,
-                                    is_static,
+                                    placement: Placement::from_is_static(is_static),
                                     prop,
-                                    getter: g_fid,
-                                    setter: s_fid,
                                 });
                             }
-                            if !is_static
-                                && let Some(val_raw) = eff.value
-                                && let ResolvedDescVal::ResolvedMethod(v_fid) =
-                                    resolve_desc_raw_val(module, &peel_with_lex, val_raw, true)
-                                && define_property_methods_seen
-                                    .entry((cls_site, prop))
-                                    .or_default()
-                                    .insert(v_fid)
-                            {
-                                define_property_methods
-                                    .entry((cls_site, prop))
-                                    .or_default()
-                                    .push(v_fid);
+                            if epoch.uses_saturated_s {
+                                sat_setter_keys.push(AccessorKey {
+                                    class_site: cls_site,
+                                    placement: Placement::from_is_static(is_static),
+                                    prop,
+                                });
+                            }
+                            if epoch.uses_saturated_v {
+                                let target = ClassPropTarget {
+                                    class_site: cls_site,
+                                    prop,
+                                };
+                                if is_static {
+                                    sat_method_static_targets.push(target);
+                                } else {
+                                    sat_method_inst_targets.push(target);
+                                }
+                            }
+                            let g_fids = &epoch.getters;
+                            let s_fids = &epoch.setters;
+                            let v_fids = &epoch.values;
+                            let cands_len = g_fids
+                                .len()
+                                .saturating_add(s_fids.len())
+                                .saturating_add(v_fids.len());
+                            let exact_multi =
+                                g_fids.len() > 1 || s_fids.len() > 1 || v_fids.len() > 1;
+                            let exact_overflow = exact_multi
+                                && td.distinct_target_count.saturating_mul(cands_len)
+                                    > MAX_UNCERTAIN_PAIR_BUDGET
+                                && push_exact_overflow_target(
+                                    &mut exact_overflow_epochs,
+                                    &mut epoch.overflow_builder_idx,
+                                    g_fids,
+                                    s_fids,
+                                    v_fids,
+                                    cls_site,
+                                    is_static,
+                                    prop,
+                                );
+                            if !exact_overflow {
+                                if g_fids.len() <= 1 && s_fids.len() <= 1 {
+                                    if !g_fids.is_empty() || !s_fids.is_empty() {
+                                        define_property_accessors.push(AttachedClassAccessor {
+                                            attach_inst: Some(call_iid),
+                                            class_site: cls_site,
+                                            is_static,
+                                            prop,
+                                            getter: g_fids.first().copied(),
+                                            setter: s_fids.first().copied(),
+                                        });
+                                    }
+                                } else {
+                                    for &gf in g_fids.iter() {
+                                        define_property_accessors.push(AttachedClassAccessor {
+                                            attach_inst: Some(call_iid),
+                                            class_site: cls_site,
+                                            is_static,
+                                            prop,
+                                            getter: Some(gf),
+                                            setter: None,
+                                        });
+                                    }
+                                    for &sf in s_fids.iter() {
+                                        define_property_accessors.push(AttachedClassAccessor {
+                                            attach_inst: Some(call_iid),
+                                            class_site: cls_site,
+                                            is_static,
+                                            prop,
+                                            getter: None,
+                                            setter: Some(sf),
+                                        });
+                                    }
+                                }
+                                if !is_static && !v_fids.is_empty() {
+                                    let seen = define_property_methods_seen
+                                        .entry((cls_site, prop))
+                                        .or_default();
+                                    let list = define_property_methods
+                                        .entry((cls_site, prop))
+                                        .or_default();
+                                    for &v_fid in v_fids.iter() {
+                                        if seen.insert(v_fid) {
+                                            list.push(v_fid);
+                                        }
+                                    }
+                                }
                             }
                         }
                     } else if let Some(td) = tracked_descs.get_mut(&pdesc) {
-                        const MAX_UNCERTAIN_PAIR_BUDGET: usize = 2048;
                         if !td.uncertain_cands_ready {
-                            let max_cands = (MAX_UNCERTAIN_PAIR_BUDGET
-                                / td.distinct_target_count.max(1))
-                            .max(2);
                             let mut seen_g: DetHashSet<FuncId> = DetHashSet::default();
                             let mut seen_s: DetHashSet<FuncId> = DetHashSet::default();
                             let mut seen_v: DetHashSet<FuncId> = DetHashSet::default();
@@ -4452,120 +4830,163 @@ pub(crate) fn scan_arkui_v2(
                             {
                                 td.uncertain_values.push(f);
                             }
-                            for w in td.writes.iter().rev() {
-                                if td.uncertain_getters.len() >= max_cands
-                                    && td.uncertain_setters.len() >= max_cands
-                                    && td.uncertain_values.len() >= max_cands
-                                {
-                                    break;
-                                }
-                                let rv = DescRawVal::SsaVal(w.val);
-                                if td.uncertain_getters.len() < max_cands
-                                    && Some(w.key) == desc_syms.get
-                                {
-                                    if let ResolvedDescVal::ResolvedMethod(f) =
-                                        resolve_desc_raw_val(module, &peel_with_lex, rv, false)
-                                        && seen_g.insert(f)
-                                    {
-                                        td.uncertain_getters.push(f);
+                            let mut collect_desc_entry = |key: Sym, rv: DescRawVal| {
+                                if Some(key) == desc_syms.get {
+                                    let info = resolve_desc_callables(
+                                        module,
+                                        &peeled,
+                                        &peel_with_lex,
+                                        callable_carriers_opt.as_ref(),
+                                        rv,
+                                        false,
+                                    );
+                                    for f in info.funcs {
+                                        if seen_g.insert(f) {
+                                            td.uncertain_getters.push(f);
+                                        }
                                     }
-                                } else if td.uncertain_setters.len() < max_cands
-                                    && Some(w.key) == desc_syms.set
-                                {
-                                    if let ResolvedDescVal::ResolvedMethod(f) =
-                                        resolve_desc_raw_val(module, &peel_with_lex, rv, false)
-                                        && seen_s.insert(f)
-                                    {
-                                        td.uncertain_setters.push(f);
+                                    td.included_saturated_g |= info.uses_saturated_all;
+                                } else if Some(key) == desc_syms.set {
+                                    let info = resolve_desc_callables(
+                                        module,
+                                        &peeled,
+                                        &peel_with_lex,
+                                        callable_carriers_opt.as_ref(),
+                                        rv,
+                                        false,
+                                    );
+                                    for f in info.funcs {
+                                        if seen_s.insert(f) {
+                                            td.uncertain_setters.push(f);
+                                        }
                                     }
-                                } else if td.uncertain_values.len() < max_cands
-                                    && Some(w.key) == desc_syms.value
-                                    && let ResolvedDescVal::ResolvedMethod(f) =
-                                        resolve_desc_raw_val(module, &peel_with_lex, rv, true)
-                                    && seen_v.insert(f)
-                                {
-                                    td.uncertain_values.push(f);
+                                    td.included_saturated_s |= info.uses_saturated_all;
+                                } else if Some(key) == desc_syms.value {
+                                    let info = resolve_desc_callables(
+                                        module,
+                                        &peeled,
+                                        &peel_with_lex,
+                                        callable_carriers_opt.as_ref(),
+                                        rv,
+                                        true,
+                                    );
+                                    for f in info.funcs {
+                                        if seen_v.insert(f) {
+                                            td.uncertain_values.push(f);
+                                        }
+                                    }
+                                    td.included_saturated_v |= info.uses_saturated_all;
                                 }
+                            };
+                            for &(k, rv) in &td.static_props {
+                                collect_desc_entry(k, rv);
                             }
-                            for &(k, rv) in td.static_props.iter().rev() {
-                                if td.uncertain_getters.len() < max_cands
-                                    && Some(k) == desc_syms.get
-                                {
-                                    if let ResolvedDescVal::ResolvedMethod(f) =
-                                        resolve_desc_raw_val(module, &peel_with_lex, rv, false)
-                                        && seen_g.insert(f)
-                                    {
-                                        td.uncertain_getters.push(f);
-                                    }
-                                } else if td.uncertain_setters.len() < max_cands
-                                    && Some(k) == desc_syms.set
-                                {
-                                    if let ResolvedDescVal::ResolvedMethod(f) =
-                                        resolve_desc_raw_val(module, &peel_with_lex, rv, false)
-                                        && seen_s.insert(f)
-                                    {
-                                        td.uncertain_setters.push(f);
-                                    }
-                                } else if td.uncertain_values.len() < max_cands
-                                    && Some(k) == desc_syms.value
-                                    && let ResolvedDescVal::ResolvedMethod(f) =
-                                        resolve_desc_raw_val(module, &peel_with_lex, rv, true)
-                                    && seen_v.insert(f)
-                                {
-                                    td.uncertain_values.push(f);
-                                }
+                            for w in &td.writes {
+                                collect_desc_entry(w.key, DescRawVal::SsaVal(w.val));
                             }
-                            td.uncertain_getters.reverse();
-                            td.uncertain_setters.reverse();
-                            td.uncertain_values.reverse();
                             td.uncertain_cands_ready = true;
                         }
+                        let cands_total = td
+                            .uncertain_getters
+                            .len()
+                            .saturating_add(td.uncertain_setters.len())
+                            .saturating_add(td.uncertain_values.len());
+                        let pair_overflow = td.distinct_target_count.saturating_mul(cands_total)
+                            > MAX_UNCERTAIN_PAIR_BUDGET;
                         if emitted_uncertain_desc_targets.insert((pdesc, cls_site, is_static, prop))
                         {
-                            if td.uncertain_getters.len() <= 1 && td.uncertain_setters.len() <= 1 {
-                                if !td.uncertain_getters.is_empty()
-                                    || !td.uncertain_setters.is_empty()
-                                {
-                                    define_property_accessors.push(AttachedClassAccessor {
-                                        attach_inst: Some(call_iid),
-                                        class_site: cls_site,
-                                        is_static,
-                                        prop,
-                                        getter: td.uncertain_getters.first().copied(),
-                                        setter: td.uncertain_setters.first().copied(),
-                                    });
-                                }
-                            } else {
-                                for &gf in &td.uncertain_getters {
-                                    define_property_accessors.push(AttachedClassAccessor {
-                                        attach_inst: Some(call_iid),
-                                        class_site: cls_site,
-                                        is_static,
-                                        prop,
-                                        getter: Some(gf),
-                                        setter: None,
-                                    });
-                                }
-                                for &sf in &td.uncertain_setters {
-                                    define_property_accessors.push(AttachedClassAccessor {
-                                        attach_inst: Some(call_iid),
-                                        class_site: cls_site,
-                                        is_static,
-                                        prop,
-                                        getter: None,
-                                        setter: Some(sf),
-                                    });
+                            if td.included_saturated_g {
+                                sat_getter_keys.push(AccessorKey {
+                                    class_site: cls_site,
+                                    placement: Placement::from_is_static(is_static),
+                                    prop,
+                                });
+                            }
+                            if td.included_saturated_s {
+                                sat_setter_keys.push(AccessorKey {
+                                    class_site: cls_site,
+                                    placement: Placement::from_is_static(is_static),
+                                    prop,
+                                });
+                            }
+                            if td.included_saturated_v {
+                                let target = ClassPropTarget {
+                                    class_site: cls_site,
+                                    prop,
+                                };
+                                if is_static {
+                                    sat_method_static_targets.push(target);
+                                } else {
+                                    sat_method_inst_targets.push(target);
                                 }
                             }
-                            if !is_static && !td.uncertain_values.is_empty() {
-                                let seen = define_property_methods_seen
-                                    .entry((cls_site, prop))
-                                    .or_default();
-                                let list =
-                                    define_property_methods.entry((cls_site, prop)).or_default();
-                                for &vf in &td.uncertain_values {
-                                    if seen.insert(vf) {
-                                        list.push(vf);
+                            if pair_overflow {
+                                if td.overflow_accessor_keys.is_empty() {
+                                    overflowed_pdescs.push(pdesc);
+                                }
+                                td.overflow_accessor_keys.push(AccessorKey {
+                                    class_site: cls_site,
+                                    placement: Placement::from_is_static(is_static),
+                                    prop,
+                                });
+                                let target = ClassPropTarget {
+                                    class_site: cls_site,
+                                    prop,
+                                };
+                                if is_static {
+                                    td.overflow_static_targets.push(target);
+                                } else {
+                                    td.overflow_inst_targets.push(target);
+                                }
+                            } else {
+                                if td.uncertain_getters.len() <= 1
+                                    && td.uncertain_setters.len() <= 1
+                                {
+                                    if !td.uncertain_getters.is_empty()
+                                        || !td.uncertain_setters.is_empty()
+                                    {
+                                        define_property_accessors.push(AttachedClassAccessor {
+                                            attach_inst: Some(call_iid),
+                                            class_site: cls_site,
+                                            is_static,
+                                            prop,
+                                            getter: td.uncertain_getters.first().copied(),
+                                            setter: td.uncertain_setters.first().copied(),
+                                        });
+                                    }
+                                } else {
+                                    for &gf in &td.uncertain_getters {
+                                        define_property_accessors.push(AttachedClassAccessor {
+                                            attach_inst: Some(call_iid),
+                                            class_site: cls_site,
+                                            is_static,
+                                            prop,
+                                            getter: Some(gf),
+                                            setter: None,
+                                        });
+                                    }
+                                    for &sf in &td.uncertain_setters {
+                                        define_property_accessors.push(AttachedClassAccessor {
+                                            attach_inst: Some(call_iid),
+                                            class_site: cls_site,
+                                            is_static,
+                                            prop,
+                                            getter: None,
+                                            setter: Some(sf),
+                                        });
+                                    }
+                                }
+                                if !is_static && !td.uncertain_values.is_empty() {
+                                    let seen = define_property_methods_seen
+                                        .entry((cls_site, prop))
+                                        .or_default();
+                                    let list = define_property_methods
+                                        .entry((cls_site, prop))
+                                        .or_default();
+                                    for &vf in &td.uncertain_values {
+                                        if seen.insert(vf) {
+                                            list.push(vf);
+                                        }
                                     }
                                 }
                             }
@@ -4583,6 +5004,148 @@ pub(crate) fn scan_arkui_v2(
                         define_property_static_overrides.push((cls_site, prop));
                     }
                 }
+            }
+        }
+        for mut eb in exact_overflow_epochs {
+            eb.accessor_keys
+                .sort_unstable_by_key(|ak| (ak.class_site, ak.placement.is_static(), ak.prop));
+            eb.accessor_keys.dedup();
+            eb.inst_targets.sort_unstable();
+            eb.inst_targets.dedup();
+            eb.static_targets.sort_unstable();
+            eb.static_targets.dedup();
+            overflow_define_property_groups.push(OverflowDefinePropertyGroup {
+                accessor_keys: eb.accessor_keys.into_boxed_slice(),
+                inst_targets: eb.inst_targets.into_boxed_slice(),
+                static_targets: eb.static_targets.into_boxed_slice(),
+                getters: eb.getters,
+                setters: eb.setters,
+                methods: eb.methods,
+                is_saturated_carrier_group: false,
+            });
+        }
+        if !overflowed_pdescs.is_empty() {
+            overflowed_pdescs.sort_unstable_by_key(|v| v.raw());
+            overflowed_pdescs.dedup();
+            for pdesc in overflowed_pdescs {
+                let Some(mut td) = tracked_descs.remove(&pdesc) else {
+                    continue;
+                };
+                td.overflow_accessor_keys
+                    .sort_unstable_by_key(|ak| (ak.class_site, ak.placement.is_static(), ak.prop));
+                td.overflow_accessor_keys.dedup();
+                td.overflow_inst_targets.sort_unstable();
+                td.overflow_inst_targets.dedup();
+                td.overflow_static_targets.sort_unstable();
+                td.overflow_static_targets.dedup();
+                td.uncertain_getters.sort_unstable_by_key(|f| f.raw());
+                td.uncertain_getters.dedup();
+                td.uncertain_setters.sort_unstable_by_key(|f| f.raw());
+                td.uncertain_setters.dedup();
+                td.uncertain_values.sort_unstable_by_key(|f| f.raw());
+                td.uncertain_values.dedup();
+                overflow_define_property_groups.push(OverflowDefinePropertyGroup {
+                    accessor_keys: td.overflow_accessor_keys.into_boxed_slice(),
+                    inst_targets: td.overflow_inst_targets.into_boxed_slice(),
+                    static_targets: td.overflow_static_targets.into_boxed_slice(),
+                    getters: std::sync::Arc::from(td.uncertain_getters),
+                    setters: std::sync::Arc::from(td.uncertain_setters),
+                    methods: std::sync::Arc::from(td.uncertain_values),
+                    is_saturated_carrier_group: false,
+                });
+            }
+        }
+        if let Some(ref cc) = callable_carriers_opt {
+            let empty_funcs: std::sync::Arc<[FuncId]> = std::sync::Arc::from([]);
+            let split_targets_from_keys =
+                |keys: &[AccessorKey]| -> (Box<[ClassPropTarget]>, Box<[ClassPropTarget]>) {
+                    let mut inst_ts: Vec<ClassPropTarget> = Vec::new();
+                    let mut static_ts: Vec<ClassPropTarget> = Vec::new();
+                    for ak in keys {
+                        let t = ClassPropTarget {
+                            class_site: ak.class_site,
+                            prop: ak.prop,
+                        };
+                        if ak.placement.is_static() {
+                            static_ts.push(t);
+                        } else {
+                            inst_ts.push(t);
+                        }
+                    }
+                    inst_ts.sort_unstable();
+                    inst_ts.dedup();
+                    static_ts.sort_unstable();
+                    static_ts.dedup();
+                    (inst_ts.into_boxed_slice(), static_ts.into_boxed_slice())
+                };
+            if !sat_getter_keys.is_empty() && !cc.saturated_all_funcs_arc().is_empty() {
+                sat_getter_keys
+                    .sort_unstable_by_key(|ak| (ak.class_site, ak.placement.is_static(), ak.prop));
+                sat_getter_keys.dedup();
+                let (inst_targets, static_targets) = split_targets_from_keys(&sat_getter_keys);
+                overflow_define_property_groups.push(OverflowDefinePropertyGroup {
+                    accessor_keys: sat_getter_keys.into_boxed_slice(),
+                    inst_targets,
+                    static_targets,
+                    getters: std::sync::Arc::clone(cc.saturated_all_funcs_arc()),
+                    setters: std::sync::Arc::clone(&empty_funcs),
+                    methods: std::sync::Arc::clone(&empty_funcs),
+                    is_saturated_carrier_group: true,
+                });
+            }
+            if !sat_setter_keys.is_empty() && !cc.saturated_all_funcs_arc().is_empty() {
+                sat_setter_keys
+                    .sort_unstable_by_key(|ak| (ak.class_site, ak.placement.is_static(), ak.prop));
+                sat_setter_keys.dedup();
+                let (inst_targets, static_targets) = split_targets_from_keys(&sat_setter_keys);
+                overflow_define_property_groups.push(OverflowDefinePropertyGroup {
+                    accessor_keys: sat_setter_keys.into_boxed_slice(),
+                    inst_targets,
+                    static_targets,
+                    getters: std::sync::Arc::clone(&empty_funcs),
+                    setters: std::sync::Arc::clone(cc.saturated_all_funcs_arc()),
+                    methods: std::sync::Arc::clone(&empty_funcs),
+                    is_saturated_carrier_group: true,
+                });
+            }
+            if (!sat_method_inst_targets.is_empty() || !sat_method_static_targets.is_empty())
+                && !cc.saturated_non_accessor_funcs_arc().is_empty()
+            {
+                sat_method_inst_targets.sort_unstable();
+                sat_method_inst_targets.dedup();
+                sat_method_static_targets.sort_unstable();
+                sat_method_static_targets.dedup();
+                let mut method_aks: Vec<AccessorKey> = Vec::with_capacity(
+                    sat_method_inst_targets
+                        .len()
+                        .saturating_add(sat_method_static_targets.len()),
+                );
+                for &t in &sat_method_inst_targets {
+                    method_aks.push(AccessorKey {
+                        class_site: t.class_site,
+                        placement: Placement::Instance,
+                        prop: t.prop,
+                    });
+                }
+                for &t in &sat_method_static_targets {
+                    method_aks.push(AccessorKey {
+                        class_site: t.class_site,
+                        placement: Placement::Static,
+                        prop: t.prop,
+                    });
+                }
+                method_aks
+                    .sort_unstable_by_key(|ak| (ak.class_site, ak.placement.is_static(), ak.prop));
+                method_aks.dedup();
+                overflow_define_property_groups.push(OverflowDefinePropertyGroup {
+                    accessor_keys: method_aks.into_boxed_slice(),
+                    inst_targets: sat_method_inst_targets.into_boxed_slice(),
+                    static_targets: sat_method_static_targets.into_boxed_slice(),
+                    getters: std::sync::Arc::clone(&empty_funcs),
+                    setters: std::sync::Arc::clone(&empty_funcs),
+                    methods: std::sync::Arc::clone(cc.saturated_non_accessor_funcs_arc()),
+                    is_saturated_carrier_group: true,
+                });
             }
         }
     }
@@ -4606,6 +5169,7 @@ pub(crate) fn scan_arkui_v2(
         define_property_methods,
         define_property_inst_data_props,
         define_property_static_overrides,
+        overflow_define_property_groups,
         object_builtin_unmutated,
         object_proto_clean,
         objs_with_own_accessors,
@@ -4767,6 +5331,96 @@ fn is_raw_val_bool_true(
                     _ => false,
                 },
                 _ => false,
+            }
+        }
+    }
+}
+
+fn is_definitely_non_callable_desc_data_val(
+    module: &Module,
+    peel_with_lex: &dyn Fn(ValueId) -> ValueId,
+    raw: DescRawVal,
+) -> bool {
+    match raw {
+        DescRawVal::StaticConst(cid) => !matches!(
+            module.consts.get(cid),
+            Some(ConstView::MethodRef { .. }) | None
+        ),
+        DescRawVal::SsaVal(v) => {
+            let pv = peel_with_lex(v);
+            erek_analysis::dataflow::definitely_not_callable(module, pv)
+                || is_generator_object_val(module, pv)
+        }
+    }
+}
+
+fn resolve_desc_callables(
+    module: &Module,
+    peeled: &super::PeeledVals,
+    peel_with_lex: &dyn Fn(ValueId) -> ValueId,
+    callable_carriers: Option<&super::accessors::CallableCarrierIndex>,
+    raw: DescRawVal,
+    is_value_role: bool,
+) -> ResolvedDescCallables {
+    match resolve_desc_raw_val(module, peel_with_lex, raw, is_value_role) {
+        ResolvedDescVal::ExplicitUndefined => ResolvedDescCallables {
+            funcs: Vec::new(),
+            uses_saturated_all: false,
+            is_single_clean: true,
+        },
+        ResolvedDescVal::ResolvedMethod(f) => ResolvedDescCallables {
+            funcs: vec![f],
+            uses_saturated_all: false,
+            is_single_clean: true,
+        },
+        ResolvedDescVal::OtherVal => {
+            if is_value_role && is_definitely_non_callable_desc_data_val(module, peel_with_lex, raw)
+            {
+                return ResolvedDescCallables {
+                    funcs: Vec::new(),
+                    uses_saturated_all: false,
+                    is_single_clean: true,
+                };
+            }
+            if let (DescRawVal::SsaVal(v), Some(cc)) = (raw, callable_carriers) {
+                let resolved = cc.resolve_any_callable(peeled, v).or_else(|| {
+                    let pv = peel_with_lex(v);
+                    (pv != v)
+                        .then(|| cc.resolve_any_callable(peeled, pv))
+                        .flatten()
+                });
+                if let Some(res) = resolved {
+                    if res.saturated {
+                        return ResolvedDescCallables {
+                            funcs: Vec::new(),
+                            uses_saturated_all: true,
+                            is_single_clean: false,
+                        };
+                    }
+                    let mut seen: DetHashSet<FuncId> = DetHashSet::default();
+                    let mut funcs: Vec<FuncId> = Vec::new();
+                    for &f in res.funcs {
+                        if (!is_value_role
+                            || !matches!(
+                                module.func(f).map(|fd| fd.kind),
+                                Some(FunctionKind::Getter | FunctionKind::Setter)
+                            ))
+                            && seen.insert(f)
+                        {
+                            funcs.push(f);
+                        }
+                    }
+                    return ResolvedDescCallables {
+                        funcs,
+                        uses_saturated_all: false,
+                        is_single_clean: false,
+                    };
+                }
+            }
+            ResolvedDescCallables {
+                funcs: Vec::new(),
+                uses_saturated_all: false,
+                is_single_clean: false,
             }
         }
     }
@@ -5403,6 +6057,7 @@ impl ResolvedClassMonitor {
 impl ArkUiV2Scan {
     fn lower_v2_monitors(&self, module: &mut Module, links: &ModuleLinkTable) {
         let mut class_monitors: Vec<ResolvedClassMonitor> = Vec::new();
+        let mut monitor_idx_by_key: DetHashMap<(InstId, FuncId), usize> = DetHashMap::default();
 
         for (&cls_site, specs) in &self.monitor_methods_by_class {
             let resolved = self.resolved_monitor_funcs(module, cls_site);
@@ -5428,10 +6083,8 @@ impl ArkUiV2Scan {
                     if msym != spec.method_sym {
                         continue;
                     }
-                    if let Some(existing) = class_monitors
-                        .iter_mut()
-                        .find(|cm| cm.cls_site == cls_site && cm.monitor_fid == mfid)
-                    {
+                    if let Some(&idx) = monitor_idx_by_key.get(&(cls_site, mfid)) {
+                        let existing = &mut class_monitors[idx];
                         existing.has_dynamic_path |= spec.has_dynamic_path;
                         for path in &spec.watched_paths {
                             if !existing.watched_paths.contains(path) {
@@ -5439,6 +6092,8 @@ impl ArkUiV2Scan {
                             }
                         }
                     } else {
+                        let idx = class_monitors.len();
+                        monitor_idx_by_key.insert((cls_site, mfid), idx);
                         class_monitors.push(ResolvedClassMonitor {
                             cls_site,
                             cls_owner_cid,
@@ -6234,6 +6889,29 @@ impl ArkUiV2Scan {
             for &mfid in fids {
                 push_owner(&mut func_owners, mfid, cls_site);
             }
+        }
+        let mut clear_owner_funcs: Vec<FuncId> = Vec::new();
+        for grp in &self.overflow_define_property_groups {
+            if let [first, rest @ ..] = grp.inst_targets.as_ref() {
+                let grp_fids = grp
+                    .getters
+                    .iter()
+                    .chain(grp.setters.iter())
+                    .chain(grp.methods.iter())
+                    .copied();
+                if !grp.is_saturated_carrier_group
+                    && rest.iter().all(|t| t.class_site == first.class_site)
+                {
+                    for mfid in grp_fids {
+                        push_owner(&mut func_owners, mfid, first.class_site);
+                    }
+                } else {
+                    clear_owner_funcs.extend(grp_fids);
+                }
+            }
+        }
+        for mfid in clear_owner_funcs {
+            func_owners.remove(&mfid);
         }
         (super_map, func_owners)
     }

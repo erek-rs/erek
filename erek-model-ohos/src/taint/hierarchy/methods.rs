@@ -83,6 +83,11 @@ impl LocalViewHierarchy {
         let mut definite_method_sites: HashSet<(InstId, Sym)> = HashSet::new();
         let mut dyn_overridden_classes: HashSet<InstId> = self.dyn_overridden_classes.clone();
         let mut inst_methods_by_class: HashMap<(InstId, Sym), Vec<FuncId>> = HashMap::new();
+        let mut overflow_method_groups: Vec<std::sync::Arc<[FuncId]>> = Vec::new();
+        let mut overflow_direct_groups: std::collections::BTreeMap<
+            crate::reactive::arkui_v2::ClassPropTarget,
+            Vec<u32>,
+        > = std::collections::BTreeMap::new();
         let mut shadowed_sdk_view_methods: HashSet<Sym> = HashSet::new();
         let mut all_sdk_view_methods_shadowed = false;
         let mut escaped_proto_overrides: DetHashSet<Sym> = DetHashSet::default();
@@ -338,6 +343,143 @@ impl LocalViewHierarchy {
                         cls_site,
                     );
                     direct_sdk_member_funcs.insert(fn_id);
+                }
+            }
+        }
+        for grp in &inputs.v2_scan.overflow_define_property_groups {
+            let mut unique_inst_view_sites: Vec<InstId> = Vec::new();
+            let mut has_inst_view_target = false;
+            let mut inst_view_saturated = false;
+            let mut has_non_view_inst = false;
+            let mut unique_inst_sdk_cs: Option<InstId> = None;
+            let mut multiple_inst_sdk_cs = false;
+            for t in &grp.inst_targets {
+                own_inst_overrides.insert((t.class_site, t.prop));
+                if view_class_sites.contains(&t.class_site) {
+                    has_inst_view_target = true;
+                    if grp.is_saturated_carrier_group {
+                        inst_view_saturated = true;
+                    } else if !inst_view_saturated
+                        && unique_inst_view_sites.last() != Some(&t.class_site)
+                        && !unique_inst_view_sites.contains(&t.class_site)
+                    {
+                        if unique_inst_view_sites.len() < MAX_VIEW_FUNC_OWNERS {
+                            unique_inst_view_sites.push(t.class_site);
+                        } else {
+                            inst_view_saturated = true;
+                        }
+                    }
+                } else {
+                    has_non_view_inst = true;
+                }
+                if sdk_base_class_sites.contains(&t.class_site) {
+                    match unique_inst_sdk_cs {
+                        None => unique_inst_sdk_cs = Some(t.class_site),
+                        Some(prev) if prev == t.class_site => {}
+                        Some(_) => multiple_inst_sdk_cs = true,
+                    }
+                }
+            }
+            let mut unique_all_sdk_cs = unique_inst_sdk_cs;
+            let mut multiple_all_sdk_cs = multiple_inst_sdk_cs;
+            for st in &grp.static_targets {
+                if sdk_base_class_sites.contains(&st.class_site) {
+                    match unique_all_sdk_cs {
+                        None => unique_all_sdk_cs = Some(st.class_site),
+                        Some(prev) if prev == st.class_site => {}
+                        Some(_) => multiple_all_sdk_cs = true,
+                    }
+                }
+            }
+
+            if has_inst_view_target {
+                for &fn_id in grp
+                    .getters
+                    .iter()
+                    .chain(grp.setters.iter())
+                    .chain(grp.methods.iter())
+                {
+                    if inst_view_saturated {
+                        saturated_view_funcs.insert(fn_id);
+                    } else {
+                        for &vcs in &unique_inst_view_sites {
+                            bind_view_func(
+                                &mut view_func_class_sites,
+                                &mut saturated_view_funcs,
+                                fn_id,
+                                vcs,
+                            );
+                        }
+                    }
+                    direct_view_member_funcs.insert(fn_id);
+                }
+            }
+            if has_non_view_inst || !grp.static_targets.is_empty() {
+                for &fn_id in grp.methods.iter() {
+                    if !matches!(
+                        module.func(fn_id).map(|f| f.kind),
+                        Some(FunctionKind::Arrow | FunctionKind::AsyncArrow)
+                    ) {
+                        raw_non_view_funcs.insert(fn_id);
+                    }
+                }
+            }
+            if let Some(sdk_cs) = unique_all_sdk_cs {
+                for &fn_id in grp.getters.iter().chain(grp.setters.iter()) {
+                    bind_sdk_func(
+                        &mut sdk_func_class_site,
+                        &mut ambiguous_sdk_funcs,
+                        fn_id,
+                        sdk_cs,
+                    );
+                    if multiple_all_sdk_cs || grp.is_saturated_carrier_group {
+                        ambiguous_sdk_funcs.insert(fn_id);
+                    }
+                    direct_sdk_member_funcs.insert(fn_id);
+                }
+            }
+            if let Some(sdk_cs) = unique_inst_sdk_cs {
+                for &fn_id in grp.methods.iter() {
+                    bind_sdk_func(
+                        &mut sdk_func_class_site,
+                        &mut ambiguous_sdk_funcs,
+                        fn_id,
+                        sdk_cs,
+                    );
+                    if multiple_inst_sdk_cs || grp.is_saturated_carrier_group {
+                        ambiguous_sdk_funcs.insert(fn_id);
+                    }
+                    direct_sdk_member_funcs.insert(fn_id);
+                }
+            }
+            if !grp.methods.is_empty() && !grp.inst_targets.is_empty() {
+                let is_valid_body = |fid: FuncId| -> bool {
+                    module
+                        .func(fid)
+                        .is_some_and(|f| !f.is_external && !f.blocks.is_empty())
+                };
+                let valid_arc: std::sync::Arc<[FuncId]> =
+                    if grp.methods.iter().all(|&f| is_valid_body(f)) {
+                        std::sync::Arc::clone(&grp.methods)
+                    } else {
+                        let filtered: Vec<FuncId> = grp
+                            .methods
+                            .iter()
+                            .copied()
+                            .filter(|&f| is_valid_body(f))
+                            .collect();
+                        std::sync::Arc::from(filtered)
+                    };
+                if !valid_arc.is_empty()
+                    && let Ok(gid) = u32::try_from(overflow_method_groups.len())
+                {
+                    overflow_method_groups.push(valid_arc);
+                    for &t in &grp.inst_targets {
+                        let list = overflow_direct_groups.entry(t).or_default();
+                        if list.last() != Some(&gid) {
+                            list.push(gid);
+                        }
+                    }
                 }
             }
         }
@@ -2162,6 +2304,8 @@ impl LocalViewHierarchy {
         self.definite_method_sites = definite_method_sites;
         self.dyn_overridden_classes = dyn_overridden_classes;
         self.inst_methods_by_class = inst_methods_by_class;
+        self.overflow_method_groups = overflow_method_groups;
+        self.overflow_direct_groups = overflow_direct_groups;
         self.shadowed_sdk_view_methods = shadowed_sdk_view_methods;
         self.all_sdk_view_methods_shadowed = all_sdk_view_methods_shadowed;
         self.valid_sdk_this = valid_sdk_this;

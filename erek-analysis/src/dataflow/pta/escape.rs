@@ -18,7 +18,7 @@ use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 
 use super::channel_canary::StorageCanaryGroup;
 use super::scan::{class_named_methods, const_string_sym, is_super_call_kind};
-use super::solver::{FireStep, Pta};
+use super::solver::{FireStep, Pta, StringifySharedGroupState};
 use super::{Handler, Obj, ObjLoc, PackedCtx, PackedFunc, Ptr, Slot};
 
 const ROOT_BOOLEAN: u8 = 1 << 0;
@@ -681,6 +681,26 @@ impl<'m> Pta<'m> {
         }
     }
 
+    fn activate_shared_accessor_groups_of_class(&mut self, cls_site: InstId) {
+        if self.reactive.shared_accessor_group_count() == 0 {
+            return;
+        }
+        let mut shared_fids = Vec::new();
+        let activated_groups = &mut self.activated_shared_acc_groups;
+        self.reactive
+            .for_each_shared_accessor_group_of_class(cls_site, |gid, gs, ss| {
+                let gi = gid as usize;
+                if !activated_groups.contains(gi) {
+                    activated_groups.set(gi);
+                    shared_fids.extend_from_slice(gs);
+                    shared_fids.extend_from_slice(ss);
+                }
+            });
+        for afid in shared_fids {
+            self.activate(afid, PackedCtx::NONE);
+        }
+    }
+
     /// Transitively activate callables, classes, accessors, and public fields of
     /// `first_obj` at `PackedCtx::NONE` without polluting `tainted_locs` or
     /// seeding `Obj::Unknown` into `Slot::Index` / `Slot::Dynamic`.
@@ -731,6 +751,7 @@ impl<'m> Pta<'m> {
                             self.activate(s, PackedCtx::NONE);
                         }
                     }
+                    self.activate_shared_accessor_groups_of_class(site);
                     stack.push(Obj::Proto(ObjLoc::ClassProto(site, ctx)));
                 }
             }
@@ -768,6 +789,24 @@ impl<'m> Pta<'m> {
             for afid in afids {
                 self.activate(afid, PackedCtx::NONE);
             }
+            if let ObjLoc::ClassProto(cls_site, _) = loc {
+                let accs: Vec<(Option<FuncId>, Option<FuncId>)> = self
+                    .reactive
+                    .accessors_of_class(cls_site)
+                    .iter()
+                    .filter(|a| !a.is_static)
+                    .map(|a| (a.getter, a.setter))
+                    .collect();
+                for (gf, sf) in accs {
+                    if let Some(g) = gf {
+                        self.activate(g, PackedCtx::NONE);
+                    }
+                    if let Some(s) = sf {
+                        self.activate(s, PackedCtx::NONE);
+                    }
+                }
+                self.activate_shared_accessor_groups_of_class(cls_site);
+            }
             let cls_sites = self.locs.inst_classes(loc).to_vec();
             for cls_site in cls_sites {
                 let mut cur = cls_site;
@@ -787,6 +826,7 @@ impl<'m> Pta<'m> {
                             self.activate(s, PackedCtx::NONE);
                         }
                     }
+                    self.activate_shared_accessor_groups_of_class(cur);
                     match self.class_super_sites.get(&cur).copied() {
                         Some(sup) => cur = sup,
                         None => break,
@@ -1308,6 +1348,91 @@ impl<'m> Pta<'m> {
                                 }
                             }
                         }
+                        let mut shared_hooks: Vec<(FuncId, bool)> = Vec::new();
+                        for &prop in self.reactive.shared_inst_accessor_props_of_class(iid) {
+                            if self.to_json_syms.contains(&prop) {
+                                let excluded_g = self
+                                    .reactive
+                                    .bridges_by_class_prop
+                                    .get(&(iid, prop))
+                                    .map(|b| b.getter);
+                                for &gid in self.reactive.shared_group_ids_on(iid, false, prop) {
+                                    let gi = gid as usize;
+                                    let Some(&state) = self.stringify_shared_groups_tj.get(gi)
+                                    else {
+                                        continue;
+                                    };
+                                    match state {
+                                        StringifySharedGroupState::VisitedAll => continue,
+                                        StringifySharedGroupState::VisitedExcluding(prev_ex) => {
+                                            if excluded_g != Some(prev_ex) {
+                                                shared_hooks.push((prev_ex, true));
+                                                self.stringify_shared_groups_tj[gi] =
+                                                    StringifySharedGroupState::VisitedAll;
+                                            }
+                                        }
+                                        StringifySharedGroupState::Unvisited => {
+                                            let mut saw_excluded_g = false;
+                                            for &gfid in
+                                                self.reactive.shared_accessor_group_getters(gid)
+                                            {
+                                                if Some(gfid) == excluded_g {
+                                                    saw_excluded_g = true;
+                                                } else {
+                                                    shared_hooks.push((gfid, true));
+                                                }
+                                            }
+                                            self.stringify_shared_groups_tj[gi] = match excluded_g {
+                                                Some(ex) if saw_excluded_g => {
+                                                    StringifySharedGroupState::VisitedExcluding(ex)
+                                                }
+                                                _ => StringifySharedGroupState::VisitedAll,
+                                            };
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for &prop in self.reactive.shared_static_accessor_props_of_class(iid) {
+                            let is_tj = self.to_json_syms.contains(&prop);
+                            for &gid in self.reactive.shared_group_ids_on(iid, true, prop) {
+                                let gi = gid as usize;
+                                if is_tj {
+                                    let Some(&state) = self.stringify_shared_groups_tj.get(gi)
+                                    else {
+                                        continue;
+                                    };
+                                    match state {
+                                        StringifySharedGroupState::VisitedAll => continue,
+                                        StringifySharedGroupState::VisitedExcluding(prev_ex) => {
+                                            shared_hooks.push((prev_ex, true));
+                                            self.stringify_shared_groups_tj[gi] =
+                                                StringifySharedGroupState::VisitedAll;
+                                        }
+                                        StringifySharedGroupState::Unvisited => {
+                                            for &gfid in
+                                                self.reactive.shared_accessor_group_getters(gid)
+                                            {
+                                                shared_hooks.push((gfid, true));
+                                            }
+                                            self.stringify_shared_groups_tj[gi] =
+                                                StringifySharedGroupState::VisitedAll;
+                                        }
+                                    }
+                                } else {
+                                    if self.stringify_shared_groups_plain.contains(gi) {
+                                        continue;
+                                    }
+                                    for &gfid in self.reactive.shared_accessor_group_getters(gid) {
+                                        shared_hooks.push((gfid, false));
+                                    }
+                                    self.stringify_shared_groups_plain.set(gi);
+                                }
+                            }
+                        }
+                        for (gfid, is_tj) in shared_hooks {
+                            add_hook(self, gfid, is_tj, &mut newly_added, &mut became_hazardous);
+                        }
                     }
                     Op::StoreProp { name, value, .. }
                     | Op::StoreOwnPropName { name, value, .. }
@@ -1578,17 +1703,20 @@ impl<'m> Pta<'m> {
             let mut tj_getters: BTreeSet<FuncId> = BTreeSet::new();
             if let Some(&(Some(gfid), _)) = self.loc_accessors.get(&(loc, tj_sym)) {
                 tj_getters.insert(gfid);
-                if let Some((gs, _)) = self.static_accessors_for_class_loc(loc, tj_sym) {
-                    for &extra_g in gs {
+                if let Some(targets) = self.static_accessors_for_class_loc(loc, tj_sym) {
+                    for extra_g in targets.getters {
                         tj_getters.insert(extra_g);
                     }
                 } else if let ObjLoc::ClassProto(cls_site, _) = loc {
-                    let (gs, _) = self
-                        .reactive
-                        .non_bridge_multi_accessors_on(cls_site, false, tj_sym);
-                    for &extra_g in gs {
-                        tj_getters.insert(extra_g);
-                    }
+                    self.reactive.for_each_non_bridge_accessor_on(
+                        cls_site,
+                        false,
+                        tj_sym,
+                        |extra_g| {
+                            tj_getters.insert(extra_g);
+                        },
+                        |_| {},
+                    );
                 }
             } else if !self.locs.inst_classes(loc).is_empty() {
                 let mut any_may_shadowed_tj = false;
@@ -1604,8 +1732,8 @@ impl<'m> Pta<'m> {
                 if any_may_shadowed_tj {
                     self.taint_escaped_obj_deferred(o);
                 }
-            } else if let Some((gs, _)) = self.static_accessors_for_class_loc(loc, tj_sym) {
-                for &gfid in gs {
+            } else if let Some(targets) = self.static_accessors_for_class_loc(loc, tj_sym) {
+                for gfid in targets.getters {
                     tj_getters.insert(gfid);
                 }
             }
@@ -1650,12 +1778,27 @@ impl<'m> Pta<'m> {
             if let Some(&(Some(gfid), _)) = self.loc_accessors.get(&(loc, prop)) {
                 own_getters.insert((prop, gfid));
                 if let ObjLoc::ClassProto(cls_site, _) = loc {
-                    let (gs, _) = self
-                        .reactive
-                        .non_bridge_multi_accessors_on(cls_site, false, prop);
-                    for &extra_g in gs {
-                        own_getters.insert((prop, extra_g));
-                    }
+                    self.reactive.for_each_non_bridge_accessor_on(
+                        cls_site,
+                        false,
+                        prop,
+                        |extra_g| {
+                            own_getters.insert((prop, extra_g));
+                        },
+                        |_| {},
+                    );
+                } else if let ObjLoc::Site(cls_site, _) = loc
+                    && self.class_sites.contains(&cls_site)
+                {
+                    self.reactive.for_each_non_bridge_accessor_on(
+                        cls_site,
+                        true,
+                        prop,
+                        |extra_g| {
+                            own_getters.insert((prop, extra_g));
+                        },
+                        |_| {},
+                    );
                 }
             }
         }

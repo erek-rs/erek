@@ -1012,6 +1012,17 @@ impl ThisFilterIndex {
                     non_exclusive_funcs.insert(sf);
                 }
             }
+            for &prop in reactive.shared_inst_accessor_props_of_class(cls_site) {
+                class_inst_has_accessor.insert((cls_site, prop));
+            }
+        }
+        for grp in &reactive.const_strings.shared_accessor_groups {
+            for &gf in grp.getters.iter() {
+                non_exclusive_funcs.insert(gf);
+            }
+            for &sf in grp.setters.iter() {
+                non_exclusive_funcs.insert(sf);
+            }
         }
 
         // 3. Scan prototype method attachments, super/untracked-prototype stores

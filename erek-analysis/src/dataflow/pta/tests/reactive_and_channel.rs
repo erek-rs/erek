@@ -10238,3 +10238,377 @@ fn es_dominance_to_property_key_coercion_and_512_phi_chain_memoization_scale_lin
         let _ = leak_site;
     }
 }
+
+#[test]
+fn shared_multi_accessor_group_scales_without_materializing_pairs_and_unions_inline_and_bridge() {
+    use crate::dataflow::AccessorKey;
+    use crate::dataflow::Placement::{Instance, Static};
+    use crate::dataflow::ifds::CallGraphOracle;
+    use erek_ir::CallKind::{Direct, Dynamic};
+    use erek_ir::Dialect::DynamicEcma;
+    use erek_ir::FunctionKind::{Constructor, Function, Getter, Setter};
+    use erek_ir::build::FuncBuilder;
+    use erek_ir::op::MemberAttrs;
+    use erek_ir::{FrameAbi, LitMethodKind};
+
+    fn fb<'a>(m: &'a mut Module, name: &str, k: FunctionKind, n: usize) -> FuncBuilder<'a> {
+        let (s, tys) = (m.sym.intern(name), vec![Ty::Any; 1 + n]);
+        FuncBuilder::new(m, s, k, DynamicEcma, FrameAbi::HERMES_DEFAULT, &tys)
+    }
+    fn end(mut b: FuncBuilder<'_>, v: Option<ValueId>) -> FuncId {
+        let rv = v.unwrap_or_else(|| b.const_undefined());
+        b.ret(Some(rv));
+        b.finish()
+    }
+    let mref = |b: &mut FuncBuilder<'_>, f| {
+        let c = b.module_mut().consts.push(Const::method_ref(f));
+        b.emit_val(Op::LoadConst(c), Ty::Any)
+    };
+    let cp = |b: &mut FuncBuilder<'_>, obj, prop, args, kind| {
+        let callee = b.load_prop(obj, prop);
+        let iid = InstId::new(b.module().insts.len() as u32);
+        (
+            iid,
+            b.emit_val(
+                Op::Call {
+                    callee,
+                    this: None,
+                    args,
+                    kind,
+                },
+                Ty::Any,
+            ),
+        )
+    };
+    let cls_op = |ctor, members, member_attrs: Vec<MemberAttrs>| {
+        let count = member_attrs.len() as u16;
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor,
+            heritage: None,
+            members,
+            member_attrs,
+            count,
+        }))
+    };
+
+    const N: usize = 64;
+    let (mut m, _) = make_esm_module();
+    let c_arr = m.consts.push_array([]);
+    let [s_h, s_m, s_back, s_og] = ["h", "m", "__h", "Object"].map(|s| m.sym.intern(s));
+    let [(t0, g0_s), (t63, g63_s), (t_inl, inl_s), (t_br, b_s)] =
+        ["t0", "t63", "ti", "tb"].map(|n| {
+            let mut b = fb(&mut m, n, Function, 0);
+            let site = InstId::new(b.module().insts.len() as u32);
+            let o = b.alloc_empty_object();
+            (end(b, Some(o)), site)
+        });
+    let [bg, bs] = [Getter, Setter].map(|k| end(fb(&mut m, "br", k, 0), None));
+    let m_fns: Vec<_> = (0..16)
+        .map(|i| end(fb(&mut m, &format!("m_{i}"), Function, 0), None))
+        .collect();
+    let mut this_m_call_iid = InstId::new(0);
+    let (mut getters, mut setters, mut ctors) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..N {
+        let mut gb = fb(&mut m, &format!("g_{i}"), Getter, 0);
+        if i == 1 {
+            let this_v = gb.param(0).unwrap();
+            this_m_call_iid = cp(&mut gb, this_v, "m", Vec::new(), Dynamic).0;
+        }
+        let gv = (i == 0 || i == N - 1).then(|| mref(&mut gb, if i == 0 { t0 } else { t63 }));
+        getters.push(end(gb, gv));
+        let mut sb = fb(&mut m, &format!("s_{i}"), Setter, 1);
+        if i == 0 || i == N - 1 {
+            let (object, value) = (sb.param(0).unwrap(), sb.param(1).unwrap());
+            sb.store_prop(object, if i == 0 { "o0" } else { "o63" }, value);
+        }
+        setters.push(end(sb, None));
+        ctors.push(end(fb(&mut m, &format!("C_{i}"), Constructor, 0), None));
+    }
+    let mut igb = fb(&mut m, "gi", Getter, 0);
+    let iv = mref(&mut igb, t_inl);
+    let g_inl = end(igb, Some(iv));
+    let m_mems: Vec<_> = m_fns
+        .iter()
+        .map(|&mf| {
+            let ids = [
+                Const::String(s_m),
+                Const::method_ref(mf),
+                Const::MethodAffiliate(0),
+            ]
+            .map(|c| m.consts.push(c));
+            m.consts.push_array(ids)
+        })
+        .collect();
+
+    let mut mb = fb(&mut m, "func_main_0", Function, 0);
+    let (mut c_sites, mut c_vals) = (Vec::with_capacity(N), Vec::with_capacity(N));
+    for (i, &ctor) in ctors.iter().enumerate() {
+        c_sites.push(InstId::new(mb.module().insts.len() as u32));
+        let (mem, attrs) = match m_mems.get(i) {
+            Some(&mm) => (
+                mm,
+                vec![MemberAttrs {
+                    is_static: false,
+                    kind: Function,
+                }],
+            ),
+            None => (c_arr, Vec::new()),
+        };
+        c_vals.push(mb.emit_val(cls_op(ctor, mem, attrs), Ty::Any));
+    }
+    let [i0, i1] = [0, 1].map(|j| mb.call_new(c_vals[j], Vec::new()));
+    let p0 = mb.load_prop(c_vals[0], "prototype");
+    let dst = mb.alloc_empty_object();
+    let dst_proto = mb.alloc_empty_object();
+    let obj_ctor = mb.emit_val(
+        Op::TryGetGlobal {
+            name: s_og,
+            default: None,
+        },
+        Ty::Any,
+    );
+    let _ = cp(&mut mb, obj_ctor, "assign", vec![dst, i0], Direct);
+    let _ = cp(&mut mb, obj_ctor, "assign", vec![dst_proto, p0], Direct);
+    let val_site = InstId::new(mb.module().insts.len() as u32);
+    let vo = mb.alloc_empty_object();
+    let pval_site = InstId::new(mb.module().insts.len() as u32);
+    let pvo = mb.alloc_empty_object();
+    let br_fn = mref(&mut mb, t_br);
+    mb.store_prop(i0, "h", vo);
+    mb.store_prop(p0, "h", pvo);
+    mb.store_prop(i1, "__h", br_fn);
+    let (call_iid, c_inst) = cp(&mut mb, i0, "h", vec![vo], Dynamic);
+    let [c_stat, c_copy, c_proto, c_pcopy, c_br] =
+        [c_vals[0], dst, p0, dst_proto, i1].map(|o| cp(&mut mb, o, "h", Vec::new(), Dynamic).1);
+    let [r_s0, r_s63] = ["o0", "o63"].map(|name| mb.load_prop(i0, name));
+    let [rp_s0, rp_s63] = ["o0", "o63"].map(|name| mb.load_prop(p0, name));
+    let ret_iid = InstId::new(mb.module().insts.len() as u32);
+    let main_f = end(mb, None);
+    m.func_mut(main_f).unwrap().role = erek_ir::FuncRole::ModuleInit;
+    m.classes[0].methods = (0..m.functions.len() as u32).map(FuncId::new).collect();
+
+    let [inst_keys, stat_keys] = [Instance, Static].map(|placement| {
+        c_sites
+            .iter()
+            .map(|&class_site| AccessorKey {
+                class_site,
+                placement,
+                prop: s_h,
+            })
+            .collect::<Vec<_>>()
+    });
+    let (g_arc, s_arc): (Arc<[FuncId]>, Arc<[FuncId]>) = (getters.into(), setters.into());
+    let mut rm_a = ReactiveModelIndex::from_es_accessors(&m);
+    assert!(rm_a.class_accessors().is_empty());
+    rm_a.register_shared_multi_accessor_group(&inst_keys, Arc::clone(&g_arc), Arc::clone(&s_arc));
+    rm_a.rebuild_derived_tables();
+    let mut rm_b = ReactiveModelIndex::default();
+    rm_b.register_shared_multi_accessor_group(&stat_keys, Arc::clone(&g_arc), Arc::clone(&s_arc));
+    rm_a.merge(rm_b);
+    assert!(rm_a.class_accessors().is_empty() && rm_a.accessors_of_class(c_sites[0]).is_empty());
+    assert!(
+        c_sites
+            .iter()
+            .all(|&cs| !rm_a.has_definite_own_non_bridge_inst_member(cs, s_h)
+                && rm_a.may_override_inst_member(cs, s_h))
+    );
+
+    let solve = |m: &Module, rm: ReactiveModelIndex| {
+        let base = CallGraph::build_with_reactive(m, &ModuleLinkTable::build(m), &rm);
+        let p = analyze(
+            m,
+            &base,
+            &PtaConfig {
+                reactive_model: Some(Arc::new(rm)),
+                ..PtaConfig::default()
+            },
+        )
+        .into_parts();
+        (base, p)
+    };
+    let (base, parts) = solve(&m, rm_a);
+    assert_eq!(base.callees_of_call_at(call_iid), &[t0, t63][..]);
+    assert_eq!(base.callees_of_call_at(this_m_call_iid), &m_fns[..]);
+    assert!(base.callees_of_call_at(this_m_call_iid).contains(&m_fns[4]));
+    let oracle = Rung2AliasOracle::new(&m, parts.tables, parts.stats);
+    let has = |o: &Rung2AliasOracle<'_>, v, req: &[InstId]| {
+        req.iter().all(|&s| o.query(v, ret_iid).sites.contains(s))
+    };
+    assert!(
+        [c_inst, c_stat, c_copy, c_proto, c_pcopy]
+            .into_iter()
+            .all(|v| has(&oracle, v, &[g0_s, g63_s]))
+    );
+    assert!(has(&oracle, r_s0, &[val_site]) && has(&oracle, r_s63, &[val_site]));
+    assert!(has(&oracle, rp_s0, &[pval_site]) && has(&oracle, rp_s63, &[pval_site]));
+
+    let mut m_u = m.clone();
+    let mems = [
+        Const::String(s_h),
+        Const::MethodRef {
+            func: g_inl,
+            kind: LitMethodKind::Getter,
+        },
+        Const::MethodAffiliate(0),
+    ];
+    let mem_ids = mems.map(|c| m_u.consts.push(c));
+    let c0_mem = m_u.consts.push_array(mem_ids);
+    m_u.inst_mut(c_sites[0]).unwrap().op = cls_op(
+        ctors[0],
+        c0_mem,
+        vec![MemberAttrs {
+            is_static: false,
+            kind: Getter,
+        }],
+    );
+    let mut rm_u = ReactiveModelIndex::from_es_accessors(&m_u);
+    rm_u.bridges_by_class_prop.insert(
+        (c_sites[1], s_h),
+        ReactiveAccessorBridge {
+            class_site: c_sites[1],
+            prop: s_h,
+            backing_prop: s_back,
+            getter: bg,
+            setter: Some(bs),
+            unwraps_observed: false,
+        },
+    );
+    rm_u.register_shared_multi_accessor_group(&inst_keys, g_arc, s_arc);
+    rm_u.rebuild_derived_tables();
+    assert!(!rm_u.has_definite_own_non_bridge_inst_member(c_sites[1], s_h));
+    let (base_u, parts_u) = solve(&m_u, rm_u);
+    assert_eq!(base_u.callees_of_call_at(call_iid), &[t0, t63, t_inl][..]);
+    let oracle_u = Rung2AliasOracle::new(&m_u, parts_u.tables, parts_u.stats);
+    assert!(
+        has(&oracle_u, c_inst, &[inl_s, g0_s, g63_s]) && has(&oracle_u, c_br, &[b_s, g0_s, g63_s])
+    );
+
+    // Verify 3-state `toJSON` bridge shared-group stringify hook deduplication
+    // (`Unvisited -> VisitedExcluding -> VisitedAll`) and multi-round Pass 2B
+    // `shared_group_getter_returns` refresh across chained shared getters.
+    let (mut m2, _) = make_esm_module();
+    let c_arr2 = m2.consts.push_array([]);
+    let [s_tj, s_b0, s_b1, s_s1, s_s2] =
+        ["toJSON", "__tj0", "__tj1", "step1", "step2"].map(|s| m2.sym.intern(s));
+    let late_t = end(fb(&mut m2, "late_t", Function, 0), None);
+    let [tj_b0, tj_b1, tj_extra] =
+        ["tj_b0", "tj_b1", "tj_ex"].map(|n| end(fb(&mut m2, n, Getter, 0), None));
+    let [v0_ctor, v1_ctor] = ["V0", "V1"].map(|n| end(fb(&mut m2, n, Constructor, 0), None));
+    // Declare `g_step2` BEFORE `g_step1` so `g_step2`'s return provenance (`v0.step1`)
+    // depends on Round 0's `refresh_shared_group_getter_returns` feeding Round 1!
+    let mut gb2 = fb(&mut m2, "g_step2", Getter, 0);
+    let g2_this = gb2.param(0).unwrap();
+    let g2_s1 = gb2.load_prop(g2_this, "step1");
+    let g_step2 = end(gb2, Some(g2_s1));
+    let mut gb1 = fb(&mut m2, "g_step1", Getter, 0);
+    let g1_this = gb1.param(0).unwrap();
+    let g1_seed = gb1.load_prop(g1_this, "seed");
+    let g_step1 = end(gb1, Some(g1_seed));
+
+    let mut f0_b = fb(&mut m2, "scan_v0", Function, 0);
+    let v0_site = InstId::new(f0_b.module().insts.len() as u32);
+    let v0_cls = f0_b.emit_val(cls_op(v0_ctor, c_arr2, Vec::new()), Ty::Any);
+    let v0_inst = f0_b.call_new(v0_cls, Vec::new());
+    let late_ref = mref(&mut f0_b, late_t);
+    f0_b.store_prop(v0_inst, "seed", late_ref);
+    let (step2_call_iid, _) = cp(&mut f0_b, v0_inst, "step2", Vec::new(), Dynamic);
+    let f_v0 = end(f0_b, None);
+
+    let mut f1_b = fb(&mut m2, "scan_v1", Function, 0);
+    let v1_site = InstId::new(f1_b.module().insts.len() as u32);
+    let _ = f1_b.emit_val(cls_op(v1_ctor, c_arr2, Vec::new()), Ty::Any);
+    let f_v1 = end(f1_b, None);
+    m2.func_mut(f_v0).unwrap().role = erek_ir::FuncRole::ModuleInit;
+    m2.classes[0].methods = (0..m2.functions.len() as u32).map(FuncId::new).collect();
+
+    let mut rm2 = ReactiveModelIndex::from_es_accessors(&m2);
+    rm2.bridges_by_class_prop.insert(
+        (v0_site, s_tj),
+        ReactiveAccessorBridge {
+            class_site: v0_site,
+            prop: s_tj,
+            backing_prop: s_b0,
+            getter: tj_b0,
+            setter: None,
+            unwraps_observed: false,
+        },
+    );
+    rm2.bridges_by_class_prop.insert(
+        (v1_site, s_tj),
+        ReactiveAccessorBridge {
+            class_site: v1_site,
+            prop: s_tj,
+            backing_prop: s_b1,
+            getter: tj_b1,
+            setter: None,
+            unwraps_observed: false,
+        },
+    );
+    let tj_grp: Arc<[FuncId]> = Arc::from([tj_b0, tj_b1, tj_extra]);
+    let empty_s: Arc<[FuncId]> = Arc::from([]);
+    rm2.register_shared_multi_accessor_group(
+        &[
+            AccessorKey {
+                class_site: v0_site,
+                placement: Instance,
+                prop: s_tj,
+            },
+            AccessorKey {
+                class_site: v1_site,
+                placement: Instance,
+                prop: s_tj,
+            },
+        ],
+        tj_grp,
+        Arc::clone(&empty_s),
+    );
+    rm2.register_shared_multi_accessor_group(
+        &[AccessorKey {
+            class_site: v0_site,
+            placement: Instance,
+            prop: s_s1,
+        }],
+        Arc::from([g_step1]),
+        Arc::clone(&empty_s),
+    );
+    rm2.register_shared_multi_accessor_group(
+        &[AccessorKey {
+            class_site: v0_site,
+            placement: Instance,
+            prop: s_s2,
+        }],
+        Arc::from([g_step2]),
+        empty_s,
+    );
+    rm2.rebuild_derived_tables();
+
+    let links2 = ModuleLinkTable::build(&m2);
+    let base2 = CallGraph::build_with_reactive(&m2, &links2, &rm2);
+    assert_eq!(base2.callees_of_call_at(step2_call_iid), &[late_t][..]);
+
+    let mut env_steps = 0usize;
+    let env2 = env::env_analysis(&m2, 8, usize::MAX, &mut env_steps);
+    let mut pta2 = solver::Pta::new_boxed(
+        &m2,
+        &links2,
+        &base2,
+        PtaConfig {
+            reactive_model: Some(Arc::new(rm2)),
+            ..PtaConfig::default()
+        },
+        env2.env_stack_at,
+        None,
+        scan::ConstMethodRefMemo::default(),
+    );
+    pta2.note_scanned_func_stringify_hooks(f_v0);
+    assert!(
+        pta2.stringify_shared_groups_tj[0]
+            == solver::StringifySharedGroupState::VisitedExcluding(tj_b0)
+    );
+    assert!(!pta2.stringify_to_json_getter_funcs.contains(&tj_b0));
+    assert!(pta2.stringify_to_json_getter_funcs.contains(&tj_b1));
+    assert!(pta2.stringify_to_json_getter_funcs.contains(&tj_extra));
+    pta2.note_scanned_func_stringify_hooks(f_v1);
+    assert!(pta2.stringify_shared_groups_tj[0] == solver::StringifySharedGroupState::VisitedAll);
+    assert!(pta2.stringify_to_json_getter_funcs.contains(&tj_b0));
+}
