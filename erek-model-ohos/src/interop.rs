@@ -21,6 +21,7 @@ use erek_analysis::bridge::const_u32_of;
 use erek_analysis::callgraph::reactive::peel_callable_func;
 use erek_analysis::dataflow::peel_movs;
 use erek_analysis::module_link::ModuleLinkTable;
+use erek_ir::collections::Worklist;
 use erek_ir::consts::{Const, ConstView, LitMethodKind, ObjectEntry};
 use erek_ir::dom::Dominators;
 use erek_ir::function::{Block, FunctionData, Inst, Value, ValueDef};
@@ -46,6 +47,15 @@ fn is_synthesized_bridge_name(name: &str) -> bool {
     name.starts_with(STATIC_BRIDGE_PREFIX)
         || name.starts_with(STATIC_CTOR_BRIDGE_PREFIX)
         || name.starts_with(STATIC_INST_BRIDGE_PREFIX)
+}
+
+#[inline]
+fn is_callable_dynamic_fn(module: &Module, fd: &FunctionData) -> bool {
+    fd.dialect == Dialect::DynamicEcma
+        && !fd.is_bodyless()
+        && !fd.blocks.is_empty()
+        && fd.role != FuncRole::SyntheticHarness
+        && !is_synthesized_bridge_name(sym_str(module, fd.name))
 }
 
 #[derive(Clone, Debug)]
@@ -129,12 +139,7 @@ pub(crate) fn needs_prepare_interop_module(module: &Module) -> bool {
                 }
             }
             Dialect::DynamicEcma => {
-                if !fd.is_bodyless()
-                    && !fd.blocks.is_empty()
-                    && !is_synthesized_bridge_name(sym_str(module, fd.name))
-                {
-                    has_dynamic_fn = true;
-                }
+                has_dynamic_fn |= is_callable_dynamic_fn(module, fd);
             }
         }
         if has_static_fn && has_dynamic_fn {
@@ -288,11 +293,20 @@ pub(crate) fn prepare_interop_module_cow(
 
 // ── Planning ──────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum InteropVal {
     LoadedModule(Vec<ClassId>),
     GlobalObject,
     ResolvedCallable(FuncId),
+}
+
+impl InteropVal {
+    #[must_use]
+    fn loaded_module(mut cids: Vec<ClassId>) -> Option<Self> {
+        cids.sort_unstable();
+        cids.dedup();
+        (!cids.is_empty()).then_some(Self::LoadedModule(cids))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,6 +314,70 @@ enum InteropClassKind {
     EsValue,
     JsRuntime,
     DynamicFunction,
+}
+
+const MAX_MAY_INTEROP_VALS: usize = 16;
+
+/// Two-axis bounded monotone dataflow fact for intra-procedural `InteropVal`
+/// propagation (`#176`):
+/// - `known`: canonically sorted, deduplicated set of up to
+///   [`MAX_MAY_INTEROP_VALS`] concrete [`InteropVal`]s that may reach this SSA
+///   value along non-null paths.
+/// - `has_unknown`: `true` when an unknown, non-interop, unresolved, or
+///   cap-overflowed runtime value may also reach this SSA value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct InteropFact {
+    known: Vec<InteropVal>,
+    has_unknown: bool,
+}
+
+impl InteropFact {
+    fn unknown() -> Self {
+        let (known, has_unknown) = (Vec::new(), true);
+        Self { known, has_unknown }
+    }
+
+    fn exact(iv: InteropVal) -> Self {
+        let (known, has_unknown) = (vec![iv], false);
+        Self { known, has_unknown }
+    }
+
+    fn from_items(mut known: Vec<InteropVal>, mut has_unknown: bool) -> Self {
+        known.sort_unstable();
+        known.dedup();
+        if known.len() > MAX_MAY_INTEROP_VALS {
+            known.truncate(MAX_MAY_INTEROP_VALS);
+            has_unknown = true;
+        }
+        Self { known, has_unknown }
+    }
+
+    fn as_exact(&self) -> Option<&InteropVal> {
+        (!self.has_unknown && self.known.len() == 1).then(|| &self.known[0])
+    }
+
+    fn is_unreached(&self) -> bool {
+        !self.has_unknown && self.known.is_empty()
+    }
+
+    fn join(&self, other: &Self) -> Self {
+        if self.is_unreached() {
+            return other.clone();
+        }
+        if other.is_unreached() {
+            return self.clone();
+        }
+        let items = [self.known.as_slice(), other.known.as_slice()].concat();
+        Self::from_items(items, self.has_unknown || other.has_unknown)
+    }
+}
+
+enum InteropNodeKind {
+    Fixed(InteropFact),
+    Copy(ValueId),
+    Phi(InstId),
+    GetProp { base: ValueId, prop: String },
+    FromJsFunc(ValueId),
 }
 
 fn plan_interop_rewrites_with_links(module: &Module, links: &ModuleLinkTable) -> InteropPlan {
@@ -369,11 +447,7 @@ fn collect_dynamic_record_classes(module: &Module) -> Vec<(ClassId, Vec<String>)
 fn collect_global_dynamic_funcs(module: &Module) -> BTreeMap<String, Vec<FuncId>> {
     let mut map: BTreeMap<String, Vec<FuncId>> = BTreeMap::new();
     for fd in &module.functions {
-        if fd.dialect != Dialect::DynamicEcma
-            || fd.blocks.is_empty()
-            || fd.role == FuncRole::SyntheticHarness
-            || is_synthesized_bridge_name(sym_str(module, fd.name))
-        {
+        if !is_callable_dynamic_fn(module, fd) {
             continue;
         }
         for &b in &fd.blocks {
@@ -419,6 +493,96 @@ fn collect_global_dynamic_funcs(module: &Module) -> BTreeMap<String, Vec<FuncId>
     map
 }
 
+struct StaticInteropCtx<'a> {
+    module: &'a Module,
+    links: &'a ModuleLinkTable,
+    global_dyn_funcs: &'a BTreeMap<String, Vec<FuncId>>,
+}
+
+impl<'a> StaticInteropCtx<'a> {
+    fn resolve_call<'o>(
+        &self,
+        facts: &BTreeMap<ValueId, InteropFact>,
+        op: &'o Op,
+        exact_only: bool,
+        out: &mut Vec<FuncId>,
+    ) -> Option<(&'o [ValueId], usize)> {
+        let (cls_kind, m_name, recv_opt, args) = classify_static_interop_call(self.module, op)?;
+        let lookup = |v: ValueId| -> Option<&[InteropVal]> {
+            let f = facts.get(&v)?;
+            if exact_only {
+                f.as_exact().map(std::slice::from_ref)
+            } else {
+                (!f.known.is_empty()).then_some(f.known.as_slice())
+            }
+        };
+        let push_fns = |v: ValueId, out: &mut Vec<FuncId>| -> bool {
+            let Some(items) = lookup(v) else { return false };
+            let start = out.len();
+            for iv in items {
+                if let InteropVal::ResolvedCallable(tfid) = iv {
+                    out.push(*tfid);
+                }
+            }
+            out.len() > start
+        };
+        out.clear();
+        let (m, l, g) = (self.module, self.links, self.global_dyn_funcs);
+        match (cls_kind, m_name) {
+            (InteropClassKind::EsValue, "invokeMethod") => {
+                let fn_name = const_string_of(m, *args.first()?)?;
+                for iv in lookup(recv_opt?)? {
+                    match iv {
+                        InteropVal::LoadedModule(cids) => {
+                            let fids = resolve_dynamic_export_funcs(m, l, cids, &fn_name);
+                            let ok = !exact_only
+                                || (fids.len() == 1
+                                    && m.func(fids[0]).is_some_and(|f| !f.is_bodyless()));
+                            if ok {
+                                out.extend(fids);
+                            }
+                        }
+                        InteropVal::GlobalObject => {
+                            let fids = g.get(&fn_name).map_or(&[][..], Vec::as_slice);
+                            if !exact_only || fids.len() == 1 {
+                                out.extend_from_slice(fids);
+                            }
+                        }
+                        InteropVal::ResolvedCallable(_) => {}
+                    }
+                }
+                Some((args.get(1..).unwrap_or(&[]), 0))
+            }
+            (InteropClassKind::EsValue, "invoke") => push_fns(recv_opt?, out).then_some((args, 0)),
+            (InteropClassKind::EsValue, "invokeWithRecv") => {
+                push_fns(recv_opt?, out).then_some((args.get(1..).unwrap_or(&[]), 0))
+            }
+            (InteropClassKind::DynamicFunction, m)
+                if m == "unsafeCall" || m.starts_with("invoke") =>
+            {
+                let fixed = m
+                    .strip_prefix("invokeR")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                push_fns(recv_opt?, out).then_some((args, fixed))
+            }
+            (InteropClassKind::JsRuntime, "invoke") => {
+                if args.get(1).is_some_and(|&v| push_fns(v, out)) {
+                    Some((args.get(2..).unwrap_or(&[]), 0))
+                } else if args.first().is_some_and(|&v| push_fns(v, out)) {
+                    Some((args.get(1..).unwrap_or(&[]), 0))
+                } else {
+                    None
+                }
+            }
+            (InteropClassKind::JsRuntime, "invokeDynamicFunction") => {
+                push_fns(*args.first()?, out).then_some((args.get(1..).unwrap_or(&[]), 0))
+            }
+            _ => None,
+        }
+    }
+}
+
 fn plan_static_func_rewrites(
     module: &Module,
     links: &ModuleLinkTable,
@@ -428,89 +592,16 @@ fn plan_static_func_rewrites(
     fd: &FunctionData,
     out: &mut Vec<StaticCallRewrite>,
 ) {
-    let mut vals: BTreeMap<ValueId, InteropVal> = BTreeMap::new();
-    let mut dom_cache: Option<Dominators> = None;
-
-    // Bounded 2-pass intra-procedural `InteropVal` sweep across `Mov` / `CheckCast` / `Phi`
-    // (`#166`: truncation beyond 2 loop-carried hops leaves `vals` unpopulated, degrading
-    // conservatively without rewriting the dynamic `ESValue` call — callers fall back to
-    // unresolved `ESValue` interop summaries rather than silently dropping taint).
-    for _ in 0..2 {
-        let prev_len = vals.len();
-        for &b in &fd.blocks {
-            let Some(bb) = module.block(b) else { continue };
-            for &iid in &bb.insts {
-                let Some(inst) = module.inst(iid) else {
-                    continue;
-                };
-                let Some(res) = inst.result else {
-                    continue;
-                };
-                match &inst.op {
-                    Op::Mov { src }
-                    | Op::CheckCast { val: src, .. }
-                    | Op::EtsNullCheck { val: src } => {
-                        let root = peel_static_carriers(module, *src);
-                        if let Some(iv) = vals.get(src).or_else(|| vals.get(&root)).cloned() {
-                            vals.insert(res, iv);
-                        }
-                    }
-                    Op::Phi { entries } => {
-                        let mut joined: Option<InteropVal> = None;
-                        let mut conflict = false;
-                        for entry in entries {
-                            let v = &entry.value;
-                            if *v == res {
-                                continue;
-                            }
-                            let root = peel_static_carriers(module, *v);
-                            if let Some(iv) = vals.get(v).or_else(|| vals.get(&root)) {
-                                match &joined {
-                                    None => joined = Some(iv.clone()),
-                                    Some(prev) if prev == iv => {}
-                                    Some(_) => {
-                                        conflict = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if !conflict && let Some(iv) = joined {
-                            vals.insert(res, iv);
-                        }
-                    }
-                    Op::CallStatic { .. } | Op::CallVirt { .. } => {
-                        let Some((cls_kind, method_name, recv_opt, explicit_args)) =
-                            classify_static_interop_call(module, &inst.op)
-                        else {
-                            continue;
-                        };
-                        if let Some(iv) = eval_static_interop_producer(
-                            module,
-                            links,
-                            dyn_records,
-                            global_dyn_funcs,
-                            &vals,
-                            cls_kind,
-                            method_name,
-                            recv_opt,
-                            explicit_args,
-                        ) {
-                            vals.insert(res, iv);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if vals.len() == prev_len {
-            break;
-        }
-    }
-
-    if vals.is_empty() {
+    let ctx = StaticInteropCtx {
+        module,
+        links,
+        global_dyn_funcs,
+    };
+    let facts = solve_static_func_interop_facts(&ctx, dyn_records, fd);
+    if facts.is_empty() {
         return;
     }
+    let (mut dom_cache, mut targets) = (None, Vec::new());
 
     for &b in &fd.blocks {
         let Some(bb) = module.block(b) else { continue };
@@ -518,99 +609,12 @@ fn plan_static_func_rewrites(
             let Some(inst) = module.inst(iid) else {
                 continue;
             };
-            let Some((cls_kind, method_name, recv_opt, explicit_args)) =
-                classify_static_interop_call(module, &inst.op)
+            let Some((raw_args, fixed_prefix)) =
+                ctx.resolve_call(&facts, &inst.op, true, &mut targets)
             else {
                 continue;
             };
-            let lookup_val = |v: ValueId| -> Option<&InteropVal> {
-                let root = peel_static_carriers(module, v);
-                vals.get(&v).or_else(|| vals.get(&root))
-            };
-
-            let target_and_raw_args: Option<(FuncId, &[ValueId], usize)> =
-                match (cls_kind, method_name) {
-                    (InteropClassKind::EsValue, "invokeMethod") => {
-                        let Some(recv_v) = recv_opt else { continue };
-                        let Some(&fn_name_v) = explicit_args.first() else {
-                            continue;
-                        };
-                        let Some(fn_name) = const_string_of(module, fn_name_v) else {
-                            continue;
-                        };
-                        let target_fid = match lookup_val(recv_v) {
-                            Some(InteropVal::LoadedModule(cids)) => {
-                                resolve_unique_dynamic_export_func(module, links, cids, &fn_name)
-                            }
-                            Some(InteropVal::GlobalObject) => {
-                                unique_fid_of_map(global_dyn_funcs, &fn_name)
-                            }
-                            _ => None,
-                        };
-                        target_fid.map(|tfid| (tfid, explicit_args.get(1..).unwrap_or(&[]), 0))
-                    }
-                    (InteropClassKind::EsValue, "invoke") => {
-                        let Some(recv_v) = recv_opt else { continue };
-                        match lookup_val(recv_v) {
-                            Some(InteropVal::ResolvedCallable(tfid)) => {
-                                Some((*tfid, explicit_args, 0))
-                            }
-                            _ => None,
-                        }
-                    }
-                    (InteropClassKind::EsValue, "invokeWithRecv") => {
-                        let Some(recv_v) = recv_opt else { continue };
-                        match lookup_val(recv_v) {
-                            Some(InteropVal::ResolvedCallable(tfid)) => {
-                                Some((*tfid, explicit_args.get(1..).unwrap_or(&[]), 0))
-                            }
-                            _ => None,
-                        }
-                    }
-                    (InteropClassKind::DynamicFunction, m)
-                        if m == "invoke"
-                            || m == "invokeDynamic"
-                            || m == "unsafeCall"
-                            || m.starts_with("invoke") =>
-                    {
-                        let Some(recv_v) = recv_opt else { continue };
-                        let fixed_prefix = m
-                            .strip_prefix("invokeR")
-                            .and_then(|s| s.parse::<usize>().ok())
-                            .unwrap_or(0);
-                        match lookup_val(recv_v) {
-                            Some(InteropVal::ResolvedCallable(tfid)) => {
-                                Some((*tfid, explicit_args, fixed_prefix))
-                            }
-                            _ => None,
-                        }
-                    }
-                    (InteropClassKind::JsRuntime, "invoke") => {
-                        if let Some(&fn_v) = explicit_args.get(1)
-                            && let Some(InteropVal::ResolvedCallable(tfid)) = lookup_val(fn_v)
-                        {
-                            Some((*tfid, explicit_args.get(2..).unwrap_or(&[]), 0))
-                        } else if let Some(&fn_v) = explicit_args.first()
-                            && let Some(InteropVal::ResolvedCallable(tfid)) = lookup_val(fn_v)
-                        {
-                            Some((*tfid, explicit_args.get(1..).unwrap_or(&[]), 0))
-                        } else {
-                            None
-                        }
-                    }
-                    (InteropClassKind::JsRuntime, "invokeDynamicFunction") => {
-                        if let Some(&fn_v) = explicit_args.first()
-                            && let Some(InteropVal::ResolvedCallable(tfid)) = lookup_val(fn_v)
-                        {
-                            Some((*tfid, explicit_args.get(1..).unwrap_or(&[]), 0))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-
-            let Some((target_fid, raw_args, fixed_prefix)) = target_and_raw_args else {
+            let &[target_fid] = targets.as_slice() else {
                 continue;
             };
             let Some(unpacked) = unpack_static_varargs(
@@ -637,67 +641,331 @@ fn plan_static_func_rewrites(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal interop producer evaluator over pre-indexed tables"
-)]
-fn eval_static_interop_producer(
+/// Populate may-callee `gap_edges` for unlowered `Dialect::StaticArkTS`
+/// `std.interop` / `escompat` dynamic call sites carrying known [`InteropVal`] arms (`#176`).
+#[cfg(any(feature = "taint", test))]
+pub(crate) fn populate_unlowered_static_interop_gap_edges(
     module: &Module,
     links: &ModuleLinkTable,
-    dyn_records: &[(ClassId, Vec<String>)],
-    global_dyn_funcs: &BTreeMap<String, Vec<FuncId>>,
-    vals: &BTreeMap<ValueId, InteropVal>,
-    cls_kind: InteropClassKind,
-    method_name: &str,
-    recv_opt: Option<ValueId>,
-    explicit_args: &[ValueId],
-) -> Option<InteropVal> {
-    let lookup_val = |v: ValueId| -> Option<&InteropVal> {
-        let root = peel_static_carriers(module, v);
-        vals.get(&v).or_else(|| vals.get(&root))
+    gap_edges: &mut BTreeMap<InstId, Vec<FuncId>>,
+) {
+    let fns = &module.functions;
+    let is_st = |f: &FunctionData| {
+        f.dialect == Dialect::StaticArkTS
+            && !f.is_bodyless()
+            && !f.blocks.is_empty()
+            && f.role != FuncRole::SyntheticHarness
     };
-    match (cls_kind, method_name) {
-        (InteropClassKind::EsValue, "load")
-        | (InteropClassKind::JsRuntime, "loadModule" | "loadModuleWithBundleName") => {
-            let spec_v = *explicit_args.first()?;
-            let spec = const_string_of(module, spec_v)?;
-            let cids = resolve_dynamic_module_specifier(dyn_records, &spec);
-            (!cids.is_empty()).then_some(InteropVal::LoadedModule(cids))
+    let is_dyn_id = |id| {
+        module
+            .func(id)
+            .is_some_and(|f| is_callable_dynamic_fn(module, f))
+    };
+    let has_st = fns
+        .iter()
+        .any(|f| is_st(f) && static_func_has_interop_invoke_and_root(module, f));
+    if !has_st || !fns.iter().any(|f| is_callable_dynamic_fn(module, f)) {
+        return;
+    }
+
+    let dyn_records = collect_dynamic_record_classes(module);
+    let globals = collect_global_dynamic_funcs(module);
+    let ctx = StaticInteropCtx {
+        module,
+        links,
+        global_dyn_funcs: &globals,
+    };
+    let mut targets = Vec::new();
+    for fd in fns.iter().filter(|f| is_st(f)) {
+        let facts = solve_static_func_interop_facts(&ctx, &dyn_records, fd);
+        if facts.is_empty() {
+            continue;
         }
-        (InteropClassKind::EsValue | InteropClassKind::JsRuntime, "getGlobal") => {
-            Some(InteropVal::GlobalObject)
+        for &b in &fd.blocks {
+            let Some(bb) = module.block(b) else { continue };
+            for &iid in &bb.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                let matched = ctx
+                    .resolve_call(&facts, &inst.op, false, &mut targets)
+                    .is_some();
+                if matched {
+                    targets.retain(|&id| is_dyn_id(id));
+                    if !targets.is_empty() {
+                        let slot = gap_edges.entry(iid).or_default();
+                        slot.extend(targets.iter().copied());
+                        slot.sort_unstable();
+                        slot.dedup();
+                    }
+                }
+            }
         }
-        (InteropClassKind::EsValue, "getProperty" | "getPropertySafe") => {
-            let base_v = recv_opt?;
-            let prop_v = *explicit_args.first()?;
-            let prop = const_string_of(module, prop_v)?;
-            resolve_interop_property_read(
-                module,
-                links,
-                global_dyn_funcs,
-                lookup_val(base_v)?,
-                &prop,
+    }
+}
+
+fn static_func_has_interop_invoke_and_root(module: &Module, fd: &FunctionData) -> bool {
+    let (mut has_invoke, mut has_root) = (false, false);
+    for &b in &fd.blocks {
+        let Some(bb) = module.block(b) else { continue };
+        for &iid in &bb.insts {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            if let Some((cls_kind, method_name, _, _)) =
+                classify_static_interop_call(module, &inst.op)
+            {
+                has_invoke |= is_static_interop_invoke_method(cls_kind, method_name);
+                has_root |= is_static_interop_root_producer(cls_kind, method_name);
+                if has_invoke && has_root {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Solve intra-procedural [`InteropFact`]s across `fd` via a monotone worklist
+/// fixed-point (`#176`): nullish constants act as bottom/identity, non-interop
+/// defs/params contribute `has_unknown = true`, and concrete `known` arms are
+/// unioned up to [`MAX_MAY_INTEROP_VALS`] for both exact lowering and `gap_edges`.
+fn solve_static_func_interop_facts(
+    ctx: &StaticInteropCtx<'_>,
+    dyn_records: &[(ClassId, Vec<String>)],
+    fd: &FunctionData,
+) -> BTreeMap<ValueId, InteropFact> {
+    let module = ctx.module;
+    if !static_func_has_interop_invoke_and_root(module, fd) {
+        return BTreeMap::new();
+    }
+
+    let mut nodes: Vec<InteropNodeKind> = Vec::new();
+    let mut node_vals: Vec<ValueId> = Vec::new();
+    let mut val_to_node: BTreeMap<ValueId, u32> = BTreeMap::new();
+    let mut seen_defs: BTreeSet<ValueId> = BTreeSet::new();
+    let mut nullish_inst_vals: BTreeSet<ValueId> = BTreeSet::new();
+    let mut poisoned_dups: BTreeSet<ValueId> = BTreeSet::new();
+
+    for &b in &fd.blocks {
+        let Some(bb) = module.block(b) else { continue };
+        for &iid in &bb.insts {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            let Some(res) = inst.result else {
+                continue;
+            };
+            if !seen_defs.insert(res) {
+                poisoned_dups.insert(res);
+                nullish_inst_vals.remove(&res);
+                if let Some(&dup_idx) = val_to_node.get(&res) {
+                    nodes[dup_idx as usize] = InteropNodeKind::Fixed(InteropFact::unknown());
+                }
+                continue;
+            }
+            if is_nullish_inst_op(module, &inst.op) {
+                nullish_inst_vals.insert(res);
+                continue;
+            }
+            if let Some(kind) = classify_interop_lattice_node(module, dyn_records, iid, &inst.op)
+                && let Ok(idx) = u32::try_from(nodes.len())
+                && idx < u32::MAX
+            {
+                val_to_node.insert(res, idx);
+                node_vals.push(res);
+                nodes.push(kind);
+            }
+        }
+    }
+
+    if nodes.is_empty() {
+        return BTreeMap::new();
+    }
+
+    let n = nodes.len();
+    let mut dependents: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for (idx, kind) in nodes.iter().enumerate() {
+        let Ok(dst) = u32::try_from(idx) else {
+            continue;
+        };
+        let mut add_dep = |op_v: ValueId| {
+            if let Some(&src) = val_to_node.get(&op_v)
+                && dependents[src as usize].last() != Some(&dst)
+            {
+                dependents[src as usize].push(dst);
+            }
+        };
+        match kind {
+            InteropNodeKind::Fixed(_) => {}
+            InteropNodeKind::Copy(src) | InteropNodeKind::FromJsFunc(src) => add_dep(*src),
+            InteropNodeKind::GetProp { base, .. } => add_dep(*base),
+            InteropNodeKind::Phi(phi_iid) => {
+                if let Some(Op::Phi { entries }) = module.inst(*phi_iid).map(|i| &i.op) {
+                    for entry in entries {
+                        add_dep(entry.value);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut facts: Vec<InteropFact> = vec![InteropFact::default(); n];
+    let mut worklist = Worklist::<u32>::with_domain(n);
+    worklist.extend(0..n as u32);
+
+    while let Some(nid) = worklist.pop() {
+        let idx = nid as usize;
+        let fact_of = |v: ValueId, cur_facts: &[InteropFact]| -> InteropFact {
+            if poisoned_dups.contains(&v) {
+                return InteropFact::unknown();
+            }
+            if let Some(&src_idx) = val_to_node.get(&v) {
+                return cur_facts[src_idx as usize].clone();
+            }
+            if seen_defs.contains(&v) {
+                return if nullish_inst_vals.contains(&v) {
+                    InteropFact::default()
+                } else {
+                    InteropFact::unknown()
+                };
+            }
+            if matches!(
+                module.value(v).map(|val| val.def),
+                Some(ValueDef::Const(cid)) if is_nullish_const(module, cid)
+            ) {
+                return InteropFact::default();
+            }
+            InteropFact::unknown()
+        };
+
+        let next = if poisoned_dups.contains(&node_vals[idx]) {
+            InteropFact::unknown()
+        } else {
+            match &nodes[idx] {
+                InteropNodeKind::Fixed(fixed) => fixed.clone(),
+                InteropNodeKind::Copy(src) => fact_of(*src, &facts),
+                InteropNodeKind::Phi(phi_iid) => {
+                    if let Some(Op::Phi { entries }) = module.inst(*phi_iid).map(|i| &i.op)
+                        && !entries.is_empty()
+                    {
+                        let mut acc = InteropFact::default();
+                        for entry in entries {
+                            acc = acc.join(&fact_of(entry.value, &facts));
+                        }
+                        acc
+                    } else {
+                        InteropFact::unknown()
+                    }
+                }
+                InteropNodeKind::GetProp { base, prop } => {
+                    resolve_interop_property_fact(ctx, &fact_of(*base, &facts), prop)
+                }
+                InteropNodeKind::FromJsFunc(src) => {
+                    let src_fact = fact_of(*src, &facts);
+                    let mut has_unknown = src_fact.has_unknown;
+                    let mut items = Vec::new();
+                    for iv in &src_fact.known {
+                        if let InteropVal::ResolvedCallable(tfid) = iv {
+                            items.push(InteropVal::ResolvedCallable(*tfid));
+                        } else {
+                            has_unknown = true;
+                        }
+                    }
+                    InteropFact::from_items(items, has_unknown)
+                }
+            }
+        };
+
+        let merged = facts[idx].join(&next);
+        if merged != facts[idx] {
+            facts[idx] = merged;
+            worklist.extend(dependents[idx].iter().copied());
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for (idx, fact) in facts.into_iter().enumerate() {
+        let vid = node_vals[idx];
+        if !poisoned_dups.contains(&vid) && !fact.known.is_empty() {
+            out.insert(vid, fact);
+        }
+    }
+    out
+}
+
+#[inline]
+fn is_nullish_const(module: &Module, cid: ConstId) -> bool {
+    matches!(
+        module.consts.get(cid),
+        Some(ConstView::Null | ConstView::Undefined)
+    )
+}
+
+#[inline]
+fn is_nullish_inst_op(module: &Module, op: &Op) -> bool {
+    match op {
+        Op::EtsNullValue => true,
+        Op::LoadConst(cid) => is_nullish_const(module, *cid),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_static_interop_root_producer(cls_kind: InteropClassKind, method_name: &str) -> bool {
+    matches!(
+        (cls_kind, method_name),
+        (InteropClassKind::EsValue, "load" | "getGlobal")
+            | (
+                InteropClassKind::JsRuntime,
+                "loadModule" | "loadModuleWithBundleName" | "getGlobal"
             )
+    )
+}
+
+fn classify_interop_lattice_node(
+    module: &Module,
+    dyn_records: &[(ClassId, Vec<String>)],
+    iid: InstId,
+    op: &Op,
+) -> Option<InteropNodeKind> {
+    match op {
+        Op::Mov { src } | Op::CheckCast { val: src, .. } | Op::EtsNullCheck { val: src } => {
+            Some(InteropNodeKind::Copy(*src))
         }
-        (
-            InteropClassKind::JsRuntime,
-            "getProperty" | "getPropertyJSValue" | "getPropertyObject",
-        ) => {
-            let base_v = *explicit_args.first()?;
-            let prop_v = *explicit_args.get(1)?;
-            let prop = const_string_of(module, prop_v)?;
-            resolve_interop_property_read(
-                module,
-                links,
-                global_dyn_funcs,
-                lookup_val(base_v)?,
-                &prop,
-            )
-        }
-        (InteropClassKind::DynamicFunction, "fromJSFunction") => {
-            let src_v = *explicit_args.first()?;
-            match lookup_val(src_v)? {
-                InteropVal::ResolvedCallable(tfid) => Some(InteropVal::ResolvedCallable(*tfid)),
+        Op::Phi { entries } if !entries.is_empty() => Some(InteropNodeKind::Phi(iid)),
+        Op::CallStatic { .. } | Op::CallVirt { .. } => {
+            let (cls_kind, method_name, recv_opt, explicit_args) =
+                classify_static_interop_call(module, op)?;
+            match (cls_kind, method_name) {
+                (InteropClassKind::EsValue, "load")
+                | (InteropClassKind::JsRuntime, "loadModule" | "loadModuleWithBundleName") => {
+                    let spec_v = *explicit_args.first()?;
+                    let spec = const_string_of(module, spec_v)?;
+                    let cids = resolve_dynamic_module_specifier(dyn_records, &spec);
+                    InteropVal::loaded_module(cids)
+                        .map(|iv| InteropNodeKind::Fixed(InteropFact::exact(iv)))
+                }
+                (InteropClassKind::EsValue | InteropClassKind::JsRuntime, "getGlobal") => Some(
+                    InteropNodeKind::Fixed(InteropFact::exact(InteropVal::GlobalObject)),
+                ),
+                (InteropClassKind::EsValue, "getProperty" | "getPropertySafe") => {
+                    let base = recv_opt?;
+                    let prop = const_string_of(module, *explicit_args.first()?)?;
+                    Some(InteropNodeKind::GetProp { base, prop })
+                }
+                (
+                    InteropClassKind::JsRuntime,
+                    "getProperty" | "getPropertyJSValue" | "getPropertyObject",
+                ) => {
+                    let base = *explicit_args.first()?;
+                    let prop = const_string_of(module, *explicit_args.get(1)?)?;
+                    Some(InteropNodeKind::GetProp { base, prop })
+                }
+                (InteropClassKind::DynamicFunction, "fromJSFunction") => {
+                    let src = *explicit_args.first()?;
+                    Some(InteropNodeKind::FromJsFunc(src))
+                }
                 _ => None,
             }
         }
@@ -705,46 +973,60 @@ fn eval_static_interop_producer(
     }
 }
 
-fn resolve_interop_property_read(
-    module: &Module,
-    links: &ModuleLinkTable,
-    global_dyn_funcs: &BTreeMap<String, Vec<FuncId>>,
-    base: &InteropVal,
+fn resolve_interop_property_fact(
+    ctx: &StaticInteropCtx<'_>,
+    base_fact: &InteropFact,
     prop: &str,
-) -> Option<InteropVal> {
-    match base {
-        InteropVal::LoadedModule(cids) => {
-            if let Some(tfid) = resolve_unique_dynamic_export_func(module, links, cids, prop) {
-                return Some(InteropVal::ResolvedCallable(tfid));
+) -> InteropFact {
+    if base_fact.is_unreached() {
+        return InteropFact::default();
+    }
+    let (mut items, mut has_unknown) = (Vec::new(), base_fact.has_unknown);
+    let push_fids = |fids: &[FuncId], items: &mut Vec<InteropVal>, unk: &mut bool| -> bool {
+        let mut any = false;
+        for &tfid in fids {
+            if ctx.module.func(tfid).is_some_and(|fd| !fd.is_bodyless()) {
+                items.push(InteropVal::ResolvedCallable(tfid));
+                any = true;
+            } else {
+                *unk = true;
             }
-            if let Some(prop_sym) = module.sym.get(prop) {
-                let mut sub_cids = Vec::new();
-                for &cid in cids {
-                    if let Some(subs) = links
-                        .namespace_submodules(cid)
-                        .and_then(|m| m.get(&prop_sym))
-                    {
-                        for &sc in subs {
-                            if !sub_cids.contains(&sc) {
-                                sub_cids.push(sc);
-                            }
+        }
+        any
+    };
+    for base in &base_fact.known {
+        match base {
+            InteropVal::LoadedModule(cids) => {
+                let fids = resolve_dynamic_export_funcs(ctx.module, ctx.links, cids, prop);
+                let mut ok = push_fids(&fids, &mut items, &mut has_unknown);
+                if let Some(prop_sym) = ctx.module.sym.get(prop) {
+                    let mut sub_cids = Vec::new();
+                    for &cid in cids {
+                        let ns = ctx.links.namespace_submodules(cid);
+                        if let Some(subs) = ns.and_then(|m| m.get(&prop_sym)) {
+                            sub_cids.extend_from_slice(subs);
                         }
                     }
+                    if let Some(sub_iv) = InteropVal::loaded_module(sub_cids) {
+                        items.push(sub_iv);
+                        ok = true;
+                    }
                 }
-                if !sub_cids.is_empty() {
-                    return Some(InteropVal::LoadedModule(sub_cids));
+                if !ok && prop == "default" {
+                    items.push(InteropVal::LoadedModule(cids.clone()));
+                    ok = true;
                 }
+                has_unknown |= !ok;
             }
-            if prop == "default" {
-                return Some(InteropVal::LoadedModule(cids.clone()));
+            InteropVal::GlobalObject => {
+                let g = ctx.global_dyn_funcs;
+                let fids = g.get(prop).map_or(&[][..], Vec::as_slice);
+                has_unknown |= !push_fids(fids, &mut items, &mut has_unknown);
             }
-            None
+            InteropVal::ResolvedCallable(_) => has_unknown = true,
         }
-        InteropVal::GlobalObject => {
-            unique_fid_of_map(global_dyn_funcs, prop).map(InteropVal::ResolvedCallable)
-        }
-        InteropVal::ResolvedCallable(_) => None,
     }
+    InteropFact::from_items(items, has_unknown)
 }
 
 #[inline]
@@ -1390,17 +1672,18 @@ fn resolve_dynamic_module_specifier(
     suffix
 }
 
-fn resolve_unique_dynamic_export_func(
+fn resolve_dynamic_export_funcs(
     module: &Module,
     links: &ModuleLinkTable,
     cids: &[ClassId],
     fn_name: &str,
-) -> Option<FuncId> {
+) -> Vec<FuncId> {
     let mut found = Vec::new();
     let fn_sym_opt = module.sym.get(fn_name);
     let default_sym_opt = module.sym.get("default");
 
     for &cid in cids {
+        let cid_start = found.len();
         // 1. Direct ESM export table (`local_exports`, `indirect_exports`, `export *`).
         if let Some(fn_sym) = fn_sym_opt
             && let Some(slots) = links.namespace_exports(cid).and_then(|m| m.get(&fn_sym))
@@ -1415,7 +1698,7 @@ fn resolve_unique_dynamic_export_func(
         }
 
         // 2. `export default { fnName: ... }` property bag on default export slot.
-        if found.is_empty()
+        if found.len() == cid_start
             && fn_name != "default"
             && let (Some(def_sym), Some(fn_sym)) = (default_sym_opt, fn_sym_opt)
             && let Some(slots) = links.namespace_exports(cid).and_then(|m| m.get(&def_sym))
@@ -1432,7 +1715,7 @@ fn resolve_unique_dynamic_export_func(
         }
 
         // 3. CJS `exports.fnName = ...` / top-level global store / named method in `cid`.
-        if found.is_empty()
+        if found.len() == cid_start
             && let Some(cls) = module.class(cid)
         {
             if let Some(fn_sym) = fn_sym_opt {
@@ -1474,7 +1757,7 @@ fn resolve_unique_dynamic_export_func(
                     }
                 }
             }
-            if found.is_empty() && fn_name != "func_main_0" {
+            if found.len() == cid_start && fn_name != "func_main_0" {
                 for &mfid in &cls.methods {
                     let Some(mfd) = module.func(mfid) else {
                         continue;
@@ -1494,11 +1777,7 @@ fn resolve_unique_dynamic_export_func(
             }
         }
     }
-
-    match found.as_slice() {
-        [only] if module.func(*only).is_some_and(|fd| !fd.is_bodyless()) => Some(*only),
-        _ => None,
-    }
+    found
 }
 
 fn resolve_object_prop_callable(
@@ -2728,14 +3007,272 @@ fn push_unique_fid(vec: &mut Vec<FuncId>, fid: FuncId) {
     }
 }
 
-fn unique_fid_of_map(map: &BTreeMap<String, Vec<FuncId>>, key: &str) -> Option<FuncId> {
-    match map.get(key).map(Vec::as_slice) {
-        Some([only]) => Some(*only),
-        _ => None,
-    }
-}
-
 #[inline]
 fn sym_str(module: &Module, sym: Sym) -> &str {
     module.sym.resolve(sym).unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use erek_ir::frame::FrameAbi;
+    use erek_ir::module::{Signature, SourceLang};
+    use erek_ir::op::PhiInput;
+    use erek_ir::{FuncBuilder, verify_module};
+
+    use super::*;
+
+    struct Fx {
+        cls: ClassId,
+        ty: Ty,
+        load: FuncId,
+        prop: FuncId,
+        inv: FuncId,
+        host: ClassId,
+        flag: FuncId,
+        fids: Vec<FuncId>,
+    }
+
+    fn add_cls(m: &mut Module, desc: &str, name: &str, mods: Modifiers) -> ClassId {
+        let cid = ClassId::new(m.classes.len() as u32);
+        let mut cls = ClassData::new(m.sym.intern(desc), m.sym.intern(name));
+        cls.modifiers = mods;
+        cls.source_lang = SourceLang::ArkTS;
+        m.classes.push(cls);
+        cid
+    }
+
+    fn setup_fx(stem: &str, exports: &[&str]) -> (Module, Fx) {
+        let (mut m, fk) = (Module::new(), FunctionKind::Function);
+        let p4 = [Ty::Any, Ty::Any, Ty::Any, Ty::Any];
+        let cid = add_cls(&mut m, &format!("L{stem};"), stem, Modifiers::PUBLIC);
+        let pub_s = Modifiers::PUBLIC.union(Modifiers::STATIC);
+        let abi_d = FrameAbi::DYNAMIC_DEFAULT;
+        let mut fids = Vec::with_capacity(exports.len());
+        for &exp in exports {
+            let s = m.sym.intern(exp);
+            let mut b = FuncBuilder::in_class(&mut m, cid, s, fk, Dialect::DynamicEcma, abi_d, &p4);
+            b.set_modifiers(pub_s);
+            b.ret(None);
+            fids.push(b.finish());
+        }
+        let decl = |m: &mut Module, c: ClassId, n: &str, md: Modifiers, n_p: usize, ret: Ty| {
+            let (fid, s) = (FuncId::new(m.functions.len() as u32), m.sym.intern(n));
+            let mut fd =
+                FunctionData::with_dialect_and_modifiers(c, s, fk, Dialect::StaticArkTS, md);
+            let param_tys = vec![Ty::Any; n_p];
+            fd.sig = Some(Signature {
+                return_ty: Some(ret),
+                param_tys,
+            });
+            m.functions.push(fd);
+            m.classes[c.index()].methods.push(fid);
+            fid
+        };
+        let ext = Modifiers::PUBLIC.union(Modifiers::EXTERNAL);
+        let (ext_s, nat_s) = (ext.union(Modifiers::STATIC), pub_s.union(Modifiers::NATIVE));
+        let cls = add_cls(&mut m, "Lstd/interop/ESValue;", "ESValue", ext);
+        let ty = Ty::Static(StaticTy::Reference(cls));
+        let host = add_cls(&mut m, "Lpkg/ETSGLOBAL;", "ETSGLOBAL", Modifiers::PUBLIC);
+        let specs = [
+            ("load", ext_s, 1),
+            ("getProperty", ext, 1),
+            ("invoke", ext, 0),
+        ];
+        let [load, prop, inv] = specs.map(|(n, md, a)| decl(&mut m, cls, n, md, a, ty.clone()));
+        let flag = decl(&mut m, host, "flag", nat_s, 0, Ty::Static(StaticTy::U1));
+        let fx = Fx {
+            cls,
+            ty,
+            load,
+            prop,
+            inv,
+            host,
+            flag,
+            fids,
+        };
+        (m, fx)
+    }
+
+    impl Fx {
+        fn sfn<'a>(&self, m: &'a mut Module, name: &str, params: &[Ty]) -> FuncBuilder<'a> {
+            let (s, abi) = (m.sym.intern(name), FrameAbi::for_static_arkts(true));
+            let fk = FunctionKind::Function;
+            let mut b =
+                FuncBuilder::in_class(m, self.host, s, fk, Dialect::StaticArkTS, abi, params);
+            b.set_modifiers(Modifiers::PUBLIC.union(Modifiers::STATIC));
+            let return_ty = Some(Ty::Static(StaticTy::Void));
+            b.set_sig(Some(Signature {
+                return_ty,
+                param_tys: params.to_vec(),
+            }));
+            b
+        }
+
+        fn split(&self, b: &mut FuncBuilder<'_>, spec: &str, t: BlockId, f: BlockId) -> ValueId {
+            let sp = b.const_str(spec);
+            let mv = b.call_static(self.load, [sp]);
+            let c = b.call_static(self.flag, []);
+            b.cond_branch(c, t, f);
+            mv
+        }
+
+        fn prop(
+            &self,
+            b: &mut FuncBuilder<'_>,
+            blk: BlockId,
+            to: BlockId,
+            mv: ValueId,
+            k: &str,
+        ) -> ValueId {
+            b.switch_to_block(blk);
+            let key = b.const_str(k);
+            let v = b.call_virt(self.prop, mv, [key]);
+            b.branch(to);
+            v
+        }
+
+        fn inv(&self, b: &mut FuncBuilder<'_>, recv: ValueId) -> InstId {
+            let iid = InstId::new(b.module().insts.len() as u32);
+            let _ = b.call_virt(self.inv, recv, []);
+            iid
+        }
+    }
+
+    fn run_interop_verified(m: &mut Module) {
+        assert!(verify_module(m).errors.is_empty());
+        prepare_interop_module(m);
+        assert!(verify_module(m).errors.is_empty());
+    }
+
+    #[test]
+    fn interop_fact_lattice_laws_cap_and_ungrounded_phi_stays_unreached() {
+        let f_iv = |k| InteropVal::ResolvedCallable(FuncId::new(k));
+        let (iv1, iv2) = (f_iv(1), f_iv(2));
+        let (safe, sink) = (
+            InteropFact::exact(iv1.clone()),
+            InteropFact::exact(iv2.clone()),
+        );
+        let (unr, unk) = (InteropFact::default(), InteropFact::unknown());
+        assert_eq!(unr.join(&safe), safe);
+        assert_eq!(safe.join(&unr), safe);
+        assert_eq!(safe.join(&safe).as_exact(), Some(&iv1));
+        let both = sink.join(&safe);
+        assert!(
+            both.as_exact().is_none() && !both.has_unknown && both.known == vec![iv1.clone(), iv2]
+        );
+        let mixed = unk.join(&safe);
+        assert!(mixed.as_exact().is_none() && mixed.has_unknown && mixed.known == vec![iv1]);
+        let mut capped = InteropFact::default();
+        for k in (0..=MAX_MAY_INTEROP_VALS as u32).rev() {
+            capped = capped.join(&InteropFact::exact(f_iv(k)));
+        }
+        assert_eq!(capped.known.len(), MAX_MAY_INTEROP_VALS);
+        assert!(capped.has_unknown && capped.as_exact().is_none() && capped.known[0] == f_iv(0));
+
+        let (mut m, fx) = setup_fx("dyn_mod", &["safeFn"]);
+        let mut b = fx.sfn(&mut m, "ungrounded", &[]);
+        let (entry, loop_b) = (b.entry_block(), b.new_block());
+        let spec = b.const_str("./dyn_mod");
+        let _ = b.call_static(fx.load, [spec]);
+        let null_v = b.const_null();
+        b.branch(loop_b);
+        b.switch_to_block(loop_b);
+        let phi_v = ValueId::new(b.module().values.len() as u32);
+        let arms = vec![
+            PhiInput::normal(entry, null_v),
+            PhiInput::normal(loop_b, phi_v),
+        ];
+        let _ = b.emit_phi_edges(arms, fx.ty.clone());
+        let inv_iid = fx.inv(&mut b, phi_v);
+        b.branch(loop_b);
+        let _ = b.finish();
+
+        run_interop_verified(&mut m);
+        let op = &m.inst(inv_iid).unwrap().op;
+        assert!(matches!(op, Op::CallVirt { callee, .. } if *callee == fx.inv));
+    }
+
+    #[test]
+    fn reverse_block_conflicting_phi_and_unknown_param_phi_poison_and_do_not_rewrite() {
+        let (mut m, fx) = setup_fx("dyn_mod", &["safeFn", "sinkFn"]);
+        let conflict_inv_iid = {
+            let mut b = fx.sfn(&mut m, "conflictPhi", &[]);
+            let [c_then, c_join, c_else] = std::array::from_fn(|_| b.new_block());
+            let mv = fx.split(&mut b, "./dyn_mod", c_then, c_else);
+            let safe_v = fx.prop(&mut b, c_then, c_join, mv, "safeFn");
+            let sink_v = fx.prop(&mut b, c_else, c_join, mv, "sinkFn");
+            b.switch_to_block(c_join);
+            let phi_v = b.emit_phi(vec![(c_then, safe_v), (c_else, sink_v)], fx.ty.clone());
+            let mov_v = b.emit_val(Op::Mov { src: phi_v }, fx.ty.clone());
+            let iid = fx.inv(&mut b, mov_v);
+            b.ret(None);
+            let _ = b.finish();
+            iid
+        };
+        let param_inv_iid = {
+            let mut b = fx.sfn(&mut m, "paramPhi", std::slice::from_ref(&fx.ty));
+            let (p_entry, [p_then, p_join]) =
+                (b.entry_block(), std::array::from_fn(|_| b.new_block()));
+            let param0 = b.param(0).unwrap();
+            let mv = fx.split(&mut b, "./dyn_mod", p_then, p_join);
+            let safe_v = fx.prop(&mut b, p_then, p_join, mv, "safeFn");
+            b.switch_to_block(p_join);
+            let phi_v = b.emit_phi(vec![(p_then, safe_v), (p_entry, param0)], fx.ty.clone());
+            let iid = fx.inv(&mut b, phi_v);
+            b.ret(None);
+            let _ = b.finish();
+            iid
+        };
+
+        run_interop_verified(&mut m);
+        let c_op = &m.inst(conflict_inv_iid).unwrap().op;
+        assert!(!matches!(c_op, Op::CallStatic { callee, .. } if *callee == fx.fids[0]));
+        for iid in [conflict_inv_iid, param_inv_iid] {
+            let op = &m.inst(iid).unwrap().op;
+            assert!(matches!(op, Op::CallVirt { callee, .. } if *callee == fx.inv));
+        }
+        let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+        let mut gap_edges = BTreeMap::new();
+        populate_unlowered_static_interop_gap_edges(&m, &links, &mut gap_edges);
+        assert_eq!(gap_edges.get(&conflict_inv_iid), Some(&fx.fids));
+        assert_eq!(gap_edges.get(&param_inv_iid), Some(&vec![fx.fids[0]]));
+    }
+
+    #[test]
+    fn six_hop_reverse_block_chain_and_nullable_phi_converge_to_exact_rewrite() {
+        let (mut m, fx) = setup_fx("dyn_target", &["agreedTarget"]);
+        let mut b = fx.sfn(&mut m, "deepChain", &[]);
+        let [b6, b5, b4, b3, b2, b1a, b1b, b3_null] = std::array::from_fn(|_| b.new_block());
+        let mv = fx.split(&mut b, "./dyn_target", b1a, b1b);
+        let h1a = fx.prop(&mut b, b1a, b2, mv, "agreedTarget");
+        let h1b = fx.prop(&mut b, b1b, b3, mv, "agreedTarget");
+        b.switch_to_block(b2);
+        let h2 = b.check_cast(h1a, fx.cls, false);
+        b.ets_null_check(h2);
+        b.branch(b3);
+        b.switch_to_block(b3);
+        let h3 = b.emit_phi(vec![(b2, h2), (b1b, h1b)], fx.ty.clone());
+        let c2 = b.call_static(fx.flag, []);
+        b.cond_branch(c2, b4, b3_null);
+        b.switch_to_block(b3_null);
+        let null_v = b.const_null();
+        b.branch(b4);
+        b.switch_to_block(b4);
+        let h4 = b.emit_phi(vec![(b3, h3), (b3_null, null_v)], fx.ty.clone());
+        b.branch(b5);
+        b.switch_to_block(b5);
+        let h5 = b.emit_val(Op::Mov { src: h4 }, fx.ty.clone());
+        b.branch(b6);
+        b.switch_to_block(b6);
+        let h6 = b.emit_val(Op::Mov { src: h5 }, fx.ty.clone());
+        let invoke_iid = fx.inv(&mut b, h6);
+        b.ret(None);
+        let _ = b.finish();
+
+        run_interop_verified(&mut m);
+        let op = &m.inst(invoke_iid).unwrap().op;
+        assert!(
+            matches!(op, Op::CallStatic { callee, args } if *callee == fx.fids[0] && args.is_empty())
+        );
+    }
 }

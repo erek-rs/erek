@@ -2475,13 +2475,15 @@ impl<'m> TaintProblem<'m> {
                 .any(|(k, &a)| a == v && k < fd.params.len());
         }
         if fd.dialect == erek_ir::Dialect::DynamicEcma
-            && let Some((interop_this, _)) =
+            && let Some(spread) =
                 crate::names::static_interop_varargs_spread(self.module, call_inst)
         {
             return match param_binding(self.module, callee) {
-                ParamBinding::OverApproxAll => !fd.params.is_empty() && interop_this == Some(v),
+                ParamBinding::OverApproxAll => {
+                    !fd.params.is_empty() && spread.interop_this == Some(v)
+                }
                 ParamBinding::Precise { this_slot, .. } => {
-                    this_slot.is_some_and(|s| s < fd.params.len()) && interop_this == Some(v)
+                    this_slot.is_some_and(|s| s < fd.params.len()) && spread.interop_this == Some(v)
                 }
             };
         }

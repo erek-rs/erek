@@ -4203,13 +4203,36 @@ impl<'a> CallSiteView<'a> {
     }
 }
 
-/// When `inst` is a static `std.interop` spread-varargs invocation (`ESValue.{invoke, invokeWithRecv, invokeMethod, instantiate}`,
-/// `JSRuntime.{invoke, invokeDynamicFunction, instantiate}`, or `DynamicFunction.{invokeDynamic, invokeR0, unsafeCall}`),
-/// return `(explicit_this_override, varargs_array_operand)`.
-pub(crate) fn static_interop_varargs_spread(
+/// Normalized receiver and payload arguments for an unlowered Static ArkTS 1.2
+/// `std.interop` / `escompat` invocation (`#176`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StaticInteropSpread<'a> {
+    pub(crate) interop_this: Option<ValueId>,
+    pub(crate) payload_args: &'a [ValueId],
+    pub(crate) dual_jsruntime_invoke: bool,
+}
+
+/// Whether `arg_v` is a Static ArkTS varargs array carrier (`NewArray` or `[...` array reference).
+#[inline]
+pub(crate) fn is_static_interop_varargs_array(m: &Module, arg_v: ValueId) -> bool {
+    let root = erek_ir::query::peel_static_carriers(m, arg_v);
+    let desc = |c| m.class(c).and_then(|k| m.sym.resolve(k.descriptor));
+    let arr_ty = |v| match m.value(v).map(|x| &x.ty) {
+        Some(Ty::Static(StaticTy::Reference(c))) => desc(*c).is_some_and(|d| d.starts_with('[')),
+        _ => false,
+    };
+    let is_new_arr = matches!(m.value(root).map(|v| v.def), Some(ValueDef::Inst(i))
+        if matches!(m.inst(i).map(|x| &x.op), Some(Op::NewArray { .. } | Op::AllocArray { .. })));
+    arr_ty(arg_v) || arr_ty(root) || is_new_arr
+}
+
+/// When `inst` is a static `std.interop` / `escompat` invocation (`ESValue.{invoke, invokeWithRecv, invokeMethod, instantiate}`,
+/// `JSRuntime.{invoke, invokeDynamicFunction, instantiate}`, or `DynamicFunction.{invoke, invokeDynamic, invoke*, unsafeCall}`),
+/// return its normalized [`StaticInteropSpread`].
+pub(crate) fn static_interop_varargs_spread<'a>(
     module: &Module,
-    inst: &Inst,
-) -> Option<(Option<ValueId>, ValueId)> {
+    inst: &'a Inst,
+) -> Option<StaticInteropSpread<'a>> {
     let decl_fid = match &inst.op {
         Op::CallStatic { callee, .. } | Op::CallVirt { callee, .. } => *callee,
         _ => return None,
@@ -4220,30 +4243,45 @@ pub(crate) fn static_interop_varargs_spread(
     }
     let view = CallSiteView::from_inst(module, inst)?;
     let args = view.explicit_args;
-    let cls_desc = module
-        .class(decl_fd.class_id)
-        .and_then(|c| module.sym.resolve(c.descriptor))?;
-    let m_name = module.sym.resolve(decl_fd.name)?;
-    match cls_desc {
-        "Lstd/interop/ESValue;" | "Lstd/interop/js/ESValue;" => match m_name {
-            "invoke" | "instantiate" => args.first().copied().map(|arr| (None, arr)),
-            "invokeMethod" => args.get(1).copied().map(|arr| (view.this_arg, arr)),
-            "invokeWithRecv" => args.get(1).copied().map(|arr| (args.first().copied(), arr)),
-            _ => None,
+    let cls = module.class(decl_fd.class_id)?;
+    let sym = |s| module.sym.resolve(s).filter(|x| !x.is_empty());
+    let raw_desc = sym(cls.descriptor).or_else(|| sym(cls.name))?.trim();
+    let desc = raw_desc
+        .strip_prefix('L')
+        .and_then(|s| s.strip_suffix(';'))
+        .unwrap_or(raw_desc);
+    let tail = desc
+        .strip_prefix("std/interop/")
+        .or_else(|| desc.strip_prefix("std.interop."))
+        .or_else(|| desc.strip_prefix("escompat/"))
+        .or_else(|| desc.strip_prefix("escompat."))?;
+    let raw_mname = module.sym.resolve(decl_fd.name)?;
+    let pre_sig = raw_mname.split(':').next().unwrap_or(raw_mname);
+    let m_name = pre_sig.rsplit(['#', '.']).next().unwrap_or(pre_sig);
+    let mut dual_jsruntime_invoke = false;
+    let (interop_this, payload_args) = match tail.rsplit(['/', '.']).next()? {
+        "ESValue" => match m_name {
+            "invoke" | "instantiate" => (None, args),
+            "invokeMethod" => (view.this_arg, args.get(1..).unwrap_or(&[])),
+            "invokeWithRecv" => (args.first().copied(), args.get(1..).unwrap_or(&[])),
+            _ => return None,
         },
-        "Lstd/interop/js/JSRuntime;" => match m_name {
-            "invoke" => args.get(2).copied().map(|arr| (args.first().copied(), arr)),
-            "invokeDynamicFunction" | "instantiate" => args.get(1).copied().map(|arr| (None, arr)),
-            _ => None,
-        },
-        "Lstd/interop/js/DynamicFunction;" => match m_name {
-            "invokeDynamic" | "invokeR0" | "unsafeCall" => {
-                args.first().copied().map(|arr| (None, arr))
+        "JSRuntime" => match m_name {
+            "invoke" if args.len() >= 2 => {
+                dual_jsruntime_invoke = true;
+                (args.first().copied(), &args[1..])
             }
-            _ => None,
+            "invokeDynamicFunction" | "instantiate" => (None, args.get(1..).unwrap_or(&[])),
+            _ => return None,
         },
-        _ => None,
-    }
+        "DynamicFunction" if m_name == "unsafeCall" || m_name.starts_with("invoke") => (None, args),
+        _ => return None,
+    };
+    Some(StaticInteropSpread {
+        interop_this,
+        payload_args,
+        dual_jsruntime_invoke,
+    })
 }
 
 /// Dialect-aware parameter binding layout for `callee`:

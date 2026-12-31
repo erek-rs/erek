@@ -1902,10 +1902,20 @@ impl<'m> TaintProblem<'m> {
         let args = view.explicit_args;
 
         if (flags & CALL_SPREAD) != 0 {
-            let spread_arr = crate::names::static_interop_varargs_spread(module, call_inst)
-                .map(|(_, a)| a)
-                .or_else(|| args.first().copied());
-            if spread_arr.is_some_and(|arr| self.heap_may_reach(sites, arr, inst)) {
+            let spread_hit = match crate::names::static_interop_varargs_spread(module, call_inst) {
+                Some(spread) => spread.payload_args.iter().any(|&av| {
+                    if crate::names::is_static_interop_varargs_array(module, av) {
+                        self.heap_may_reach(sites, av, inst)
+                    } else {
+                        self.operand_matches_fact(av, tf, inst)
+                    }
+                }),
+                None => args
+                    .first()
+                    .copied()
+                    .is_some_and(|arr| self.heap_may_reach(sites, arr, inst)),
+            };
+            if spread_hit {
                 return true;
             }
         }

@@ -1432,10 +1432,14 @@ impl<'m> TaintProblem<'m> {
                     {
                         check_unk_recv(object);
                     }
-                    if let Some((_, arr)) =
+                    if let Some(spread) =
                         crate::names::static_interop_varargs_spread(self.module, inst)
                     {
-                        check_unk_recv(arr);
+                        for &arr in spread.payload_args {
+                            if crate::names::is_static_interop_varargs_array(self.module, arr) {
+                                check_unk_recv(arr);
+                            }
+                        }
                     } else if let Some(view) = CallSiteView::from_inst(self.module, inst)
                         && matches!(
                             view.kind,

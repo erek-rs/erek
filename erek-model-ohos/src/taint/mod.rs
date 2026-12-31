@@ -265,6 +265,11 @@ impl TaintPlatformModel for OhosPlatformModel {
         gap_edges: &mut BTreeMap<InstId, Vec<FuncId>>,
     ) {
         view::populate_ohos_view_edges(ctx, index, gap_edges);
+        crate::interop::populate_unlowered_static_interop_gap_edges(
+            ctx.module(),
+            ctx.links(),
+            gap_edges,
+        );
     }
 }
 

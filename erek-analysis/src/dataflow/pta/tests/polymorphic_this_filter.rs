@@ -1975,3 +1975,518 @@ fn untracked_helper_prototype_mutation_stays_sound_while_keeping_clean_siblings_
     exp.sort_unstable();
     assert_eq!(q.sites.iter().collect::<Vec<_>>(), exp);
 }
+
+struct PolyFixture {
+    work_sym: Sym,
+    disp_call: InstId,
+    sub_cls: [ValueId; 3],
+    sub_fns: [FuncId; 3],
+    sub_tags: [ValueId; 3],
+}
+
+impl PolyFixture {
+    fn assert_sub(&self, oracle: &Rung2AliasOracle<'_>, idx: usize, exp: &[InstId]) {
+        let mut sorted = exp.to_vec();
+        sorted.sort_unstable();
+        let q = oracle.query(self.sub_tags[idx], self.disp_call);
+        assert!(!q.has_unknown);
+        assert_eq!(q.sites.iter().collect::<Vec<_>>(), sorted);
+    }
+}
+
+type SymFn = (Sym, FuncId);
+
+fn def_cls(
+    m: &mut Module,
+    b: BlockId,
+    ctor: FuncId,
+    sup: Option<ValueId>,
+    ms: &[SymFn],
+) -> ValueId {
+    let d = DefineClassData {
+        ctor,
+        heritage: sup,
+        members: build_class_members_const(m, ms),
+        member_attrs: Vec::new(),
+        count: ms.len() as u16,
+    };
+    emit(m, b, Op::DefineClass(Box::new(d)))
+}
+
+fn load_prop(m: &mut Module, b: BlockId, object: ValueId, name: Sym) -> ValueId {
+    emit(m, b, Op::LoadProp { object, name })
+}
+
+fn store_prop(m: &mut Module, b: BlockId, object: ValueId, name: Sym, value: ValueId) {
+    let op = Op::StoreProp {
+        object,
+        name,
+        value,
+    };
+    emit_void(m, b, op);
+}
+
+fn emit_new(m: &mut Module, b: BlockId, callee: ValueId) -> ValueId {
+    let op = Op::Call {
+        callee,
+        this: None,
+        args: Vec::new(),
+        kind: CallKind::New,
+    };
+    emit(m, b, op)
+}
+
+fn dyn_call(m: &mut Module, b: BlockId, callee: ValueId, this: Option<ValueId>, args: &[ValueId]) {
+    let op = Op::Call {
+        callee,
+        this,
+        args: args.to_vec(),
+        kind: CallKind::Dynamic,
+    };
+    let _ = emit(m, b, op);
+}
+
+fn load_const_val(m: &mut Module, b: BlockId, c: Const) -> ValueId {
+    let cid = m.consts.intern(c);
+    emit(m, b, Op::LoadConst(cid))
+}
+
+fn ret_val(m: &mut Module, b: BlockId, value: Option<ValueId>) {
+    emit_void(m, b, Op::Return { value });
+}
+
+fn try_global(m: &mut Module, b: BlockId, name: &str, default: ValueId) -> ValueId {
+    let (name, default) = (m.sym.intern(name), Some(default));
+    emit(m, b, Op::TryGetGlobal { name, default })
+}
+
+fn emit_poly_hierarchy(m: &mut Module, cid: ClassId, b: BlockId, inl: [bool; 3]) -> PolyFixture {
+    let [disp_sym, work_sym, tag_sym] = ["onActive", "loadData", "tag"].map(|s| m.sym.intern(s));
+    let (base_ctor, bc_b, bc_p) = add_cls_fn(m, cid, "Base", FunctionKind::Constructor, 0);
+    ret_val(m, bc_b, Some(bc_p[2]));
+    let (disp_fn, db, dp) = add_record_fn(m, cid, "dispatch", 0);
+    let cal = load_prop(m, db, dp[2], work_sym);
+    let disp_call = InstId::new(m.insts.len() as u32);
+    dyn_call(m, db, cal, Some(dp[2]), &[]);
+    ret_val(m, db, None);
+
+    let mut ctors = [FuncId::new(0); 3];
+    let mut sub_fns = [FuncId::new(0); 3];
+    let mut sub_tags = [ValueId::new(0); 3];
+    for i in 0..3 {
+        ctors[i] = emit_derived_ctor(m, cid, &format!("Sub{i}"));
+        let (fid, mb, mp) = add_record_fn(m, cid, &format!("sub{i}_work"), 0);
+        sub_tags[i] = load_prop(m, mb, mp[2], tag_sym);
+        ret_val(m, mb, Some(sub_tags[i]));
+        sub_fns[i] = fid;
+    }
+    let base_cls = def_cls(m, b, base_ctor, None, &[(disp_sym, disp_fn)]);
+    let empty: &[SymFn] = &[];
+    let mut sub_cls = [ValueId::new(0); 3];
+    for i in 0..3 {
+        let one = [(work_sym, sub_fns[i])];
+        let ms = if inl[i] { &one[..] } else { empty };
+        sub_cls[i] = def_cls(m, b, ctors[i], Some(base_cls), ms);
+    }
+    PolyFixture {
+        work_sym,
+        disp_call,
+        sub_cls,
+        sub_fns,
+        sub_tags,
+    }
+}
+
+fn push_plain_lex(m: &mut Module, b: BlockId, num_vars: u16) {
+    let op = Op::NewLexEnv {
+        parent: erek_ir::EnvBase::Current,
+        num_vars,
+        kind: erek_ir::LexEnvKind::Plain,
+    };
+    let _ = emit(m, b, op);
+}
+
+fn put_plain_lex(m: &mut Module, b: BlockId, slot: u16, value: ValueId) {
+    let op = Op::PutLexVar {
+        env: erek_ir::EnvBase::Current,
+        level: 0,
+        slot,
+        value,
+        kind: erek_ir::LexEnvKind::Plain,
+    };
+    emit_void(m, b, op);
+}
+
+fn get_plain_lex(m: &mut Module, b: BlockId, slot: u16) -> ValueId {
+    let op = Op::GetLexVar {
+        env: erek_ir::EnvBase::Current,
+        level: 0,
+        slot,
+        kind: erek_ir::LexEnvKind::Plain,
+    };
+    emit(m, b, op)
+}
+
+fn branch_to(m: &mut Module, from: BlockId, dest: BlockId) {
+    emit_void(m, from, Op::Branch { dest });
+    link(m, from, dest);
+}
+
+fn cond_branch_to(m: &mut Module, from: BlockId, cond: ValueId, t_dst: BlockId, f_dst: BlockId) {
+    let op = Op::CondBranch {
+        cond,
+        true_dest: t_dst,
+        false_dest: f_dst,
+    };
+    emit_void(m, from, op);
+    if t_dst != from {
+        link(m, from, t_dst);
+    }
+    if f_dst != from && f_dst != t_dst {
+        link(m, from, f_dst);
+    }
+}
+
+fn phi_edge(from: BlockId, val: ValueId) -> erek_ir::PhiInput {
+    let kind = erek_ir::EdgeKind::Normal;
+    erek_ir::PhiInput::new(erek_ir::Edge { from, kind }, val)
+}
+
+fn emit_phi2(m: &mut Module, b: BlockId, a: (BlockId, ValueId), c: (BlockId, ValueId)) -> ValueId {
+    let entries = vec![phi_edge(a.0, a.1), phi_edge(c.0, c.1)];
+    emit(m, b, Op::Phi { entries })
+}
+
+fn emit_tagged_dispatch(m: &mut Module, b: BlockId, cls_val: ValueId) -> InstId {
+    let (disp_sym, tag_sym) = (m.sym.intern("onActive"), m.sym.intern("tag"));
+    let inst = emit_new(m, b, cls_val);
+    let tag_iid = InstId::new(m.insts.len() as u32);
+    let tag = alloc_object(m, b);
+    store_prop(m, b, inst, tag_sym, tag);
+    let cal = load_prop(m, b, inst, disp_sym);
+    dyn_call(m, b, cal, Some(inst), &[]);
+    tag_iid
+}
+
+fn emit_self_loop_phi(m: &mut Module, b: BlockId, entry_in: Option<(BlockId, ValueId)>) -> ValueId {
+    link(m, b, b);
+    let (phi_iid, entries) = (InstId::new(m.insts.len() as u32), Vec::new());
+    let phi_val = emit(m, b, Op::Phi { entries });
+    let back_mov = emit(m, b, Op::Mov { src: phi_val });
+    let mut entries: Vec<_> = entry_in.into_iter().map(|(p, v)| phi_edge(p, v)).collect();
+    entries.push(phi_edge(b, back_mov));
+    m.inst_mut(phi_iid).unwrap().op = Op::Phi { entries };
+    phi_val
+}
+
+fn run_0cfa(m: &Module) -> Rung2AliasOracle<'_> {
+    let base = CallGraph::build(m);
+    let cfg = PtaConfig {
+        context_collapse_threshold: Some(0),
+        ..PtaConfig::default()
+    };
+    let crate::dataflow::pta::PtaParts { tables, stats, .. } = analyze(m, &base, &cfg).into_parts();
+    assert!(!stats.capped);
+    Rung2AliasOracle::new(m, tables, stats)
+}
+
+#[test]
+fn this_filter_deep_reverse_lex_and_module_slot_poisoning_prevents_false_exact_class() {
+    use erek_ir::module::{ExportDecl, ImportDecl, ModuleRequest};
+    use erek_ir::op::ModuleVarKind::{self, External, Local};
+
+    let mut m = Module::new();
+    let mut paths = vec!["app/entry/ets/pages/Main".to_owned()];
+    paths.extend((0..8).map(|k| format!("app/entry/ets/pages/PoisonHop{k}")));
+    paths.extend((0..7).map(|k| format!("app/entry/ets/pages/CleanHop{k}")));
+    for p in &paths {
+        let (d, n) = (m.sym.intern(&format!("L{p};")), m.sym.intern(p));
+        m.classes.push(ClassData::new(d, n));
+    }
+    let cid_main = ClassId::new(0);
+    let s_exp @ [sa, sb, sc, s_un] =
+        ["SubA", "SubB", "SubC", "UnstoredCls"].map(|s| m.sym.intern(s));
+    let (s_cls, s_imp_un) = (m.sym.intern("CarriedCls"), m.sym.intern("ImpUnstored"));
+    let load_mod = |m: &mut Module, b, index, kind: ModuleVarKind| {
+        emit(m, b, Op::LoadModuleVar { index, kind })
+    };
+    let store_mod =
+        |m: &mut Module, b, index, value| emit_void(m, b, Op::StoreModuleVar { index, value });
+    let wire_esm = |m: &mut Module, cid: ClassId, imps: &[(&str, Sym, Sym)], exps: &[Sym]| {
+        let (mut imports, mut module_requests) = (Vec::new(), Vec::<ModuleRequest>::new());
+        for &(spec_str, local_name, import_name) in imps {
+            let specifier = m.sym.intern(spec_str);
+            imports.push(ImportDecl::Regular {
+                local_name,
+                import_name,
+                module_request: specifier,
+            });
+            if !module_requests.iter().any(|r| r.specifier == specifier) {
+                let req = ModuleRequest {
+                    specifier,
+                    lazy: false,
+                };
+                module_requests.push(req);
+            }
+        }
+        let exports = exps
+            .iter()
+            .map(|&s| ExportDecl::Local {
+                local_name: s,
+                export_name: s,
+            })
+            .collect();
+        let esm = EsModule {
+            imports,
+            exports,
+            module_requests,
+        };
+        set_class_es_module(m, cid, esm);
+    };
+
+    let main_imps = [
+        ("./PoisonHop0", s_cls, s_cls),
+        ("./CleanHop0", sc, s_cls),
+        ("./CleanHop6", s_imp_un, s_un),
+    ];
+    wire_esm(&mut m, cid_main, &main_imps, &s_exp);
+    for k in 0..8usize {
+        let mut imps = vec![("./Main", sa, sa), ("./Main", sb, sb)];
+        let next_s = format!("./PoisonHop{}", k + 1);
+        if k + 1 < 8 {
+            imps.push((&next_s, s_cls, s_cls));
+        }
+        wire_esm(&mut m, ClassId::new((1 + k) as u32), &imps, &[s_cls]);
+    }
+    for k in 0..7usize {
+        let cid = ClassId::new((9 + k) as u32);
+        let next_s = format!("./CleanHop{}", k + 1);
+        let imp = if k + 1 < 7 {
+            [(next_s.as_str(), s_cls, s_cls)]
+        } else {
+            [("./Main", sc, sc)]
+        };
+        let exps: &[Sym] = if k == 6 { &[s_cls, s_un] } else { &[s_cls] };
+        wire_esm(&mut m, cid, &imp, exps);
+    }
+
+    let (anchor_ctor, ab, ap) =
+        add_cls_fn(&mut m, cid_main, "AnchorPage", FunctionKind::Constructor, 0);
+    ret_val(&mut m, ab, Some(ap[2]));
+    let (main_fid, mb, _) = add_record_fn(&mut m, cid_main, "func_main_0", 0);
+    let h = emit_poly_hierarchy(&mut m, cid_main, mb, [true; 3]);
+    let [undef, hole] = [Const::Undefined, Const::Hole].map(|c| load_const_val(&mut m, mb, c));
+    let vpu = try_global(&mut m, mb, "BaseView", undef);
+    let _ = def_cls(&mut m, mb, anchor_ctor, Some(vpu), &[]);
+    for (idx, cls_v) in h.sub_cls.into_iter().enumerate() {
+        store_mod(&mut m, mb, idx as u32, cls_v);
+    }
+
+    // 7-hop reverse-ordered lexical-slot poisoning chain (`slot 7 -> ... -> slot 0`):
+    push_plain_lex(&mut m, mb, 8);
+    for slot in 0..8u16 {
+        put_plain_lex(&mut m, mb, slot, hole);
+        put_plain_lex(&mut m, mb, slot, h.sub_cls[0]);
+    }
+    let lex_chosen = get_plain_lex(&mut m, mb, 0);
+    for slot in 0..7u16 {
+        let next_v = get_plain_lex(&mut m, mb, slot + 1);
+        put_plain_lex(&mut m, mb, slot, next_v);
+    }
+    put_plain_lex(&mut m, mb, 7, h.sub_cls[1]);
+
+    let mod_chosen = load_mod(&mut m, mb, 0, External);
+    let mod_clean_c = load_mod(&mut m, mb, 1, External);
+    let [ca, cb, _] = h.sub_cls;
+    let [tag_a, tag_b, tag_lex, tag_mod, tag_c] =
+        [ca, cb, lex_chosen, mod_chosen, mod_clean_c].map(|c| emit_tagged_dispatch(&mut m, mb, c));
+    let [pb1, pb2, pbj] = std::array::from_fn(|_| add_block(&mut m, main_fid));
+    cond_branch_to(&mut m, mb, undef, pb1, pb2);
+    let loc_a = load_mod(&mut m, pb1, 0, Local);
+    branch_to(&mut m, pb1, pbj);
+    let loc_un = load_mod(&mut m, pb2, 3, Local);
+    let ext_un = load_mod(&mut m, pb2, 2, External);
+    branch_to(&mut m, pb2, pbj);
+    let phi_loc = emit_phi2(&mut m, pbj, (pb1, loc_a), (pb2, loc_un));
+    let phi_ext = emit_phi2(&mut m, pbj, (pb1, loc_a), (pb2, ext_un));
+    ret_val(&mut m, pbj, None);
+
+    let mut add_hop_init = |cid_idx: usize, td_c: Const, ext_slots: &[u32]| -> FuncId {
+        let (fid, hb, _) = add_record_fn(&mut m, ClassId::new(cid_idx as u32), "func_main_0", 0);
+        let td = load_const_val(&mut m, hb, td_c);
+        store_mod(&mut m, hb, 0, td);
+        for &s in ext_slots {
+            let v = load_mod(&mut m, hb, s, External);
+            store_mod(&mut m, hb, 0, v);
+        }
+        ret_val(&mut m, hb, None);
+        fid
+    };
+    let poison_inits: Vec<_> = (0..8)
+        .map(|k| add_hop_init(1 + k, Const::Undefined, &[0, if k + 1 < 8 { 2 } else { 1 }]))
+        .collect();
+    let clean_inits: Vec<_> = (0..7)
+        .map(|k| add_hop_init(9 + k, Const::Hole, &[0]))
+        .collect();
+    assert!(erek_ir::verify_module(&m).is_ok());
+
+    let mut init_funcs = vec![main_fid];
+    init_funcs.extend(poison_inits.into_iter().rev());
+    init_funcs.extend(clean_inits.into_iter().rev());
+    init_funcs.push(main_fid);
+
+    let mut aug = m;
+    use LifecycleArgSpec::{FreshEmptyObject, Undefined};
+    let comp = LifecycleComponentSpec {
+        class_id: cid_main,
+        ctor: anchor_ctor,
+        ctor_args: vec![Undefined, FreshEmptyObject],
+        context_prop: None,
+        creation_calls: vec![],
+        steady_calls: vec![],
+        teardown_calls: vec![],
+    };
+    let hfunc = EntryPlan {
+        config: LifecycleHarnessConfig::default(),
+        init_funcs,
+        shared_preamble: vec![],
+        pre_intern_syms: vec![],
+        components: vec![comp],
+        has_classes: true,
+    }
+    .append(&mut aug)
+    .func
+    .expect("harness");
+    let links = ModuleLinkTable::build_with_harness(&aug, Some(hfunc));
+    let mc = super::this_filter::compute_must_cls(&aug, &links, &Default::default(), &[]);
+    assert!(mc.must_cls.contains_key(&loc_a));
+    assert!(!mc.must_cls.contains_key(&phi_loc) && !mc.must_cls.contains_key(&phi_ext));
+    let base_cg = CallGraph::build_with_links(&aug, &links);
+    let cfg = PtaConfig {
+        harness_func: Some(hfunc),
+        context_collapse_threshold: Some(0),
+        ..PtaConfig::default()
+    };
+    let crate::dataflow::pta::PtaParts { tables, stats, .. } =
+        analyze_with_links_and_roots(&aug, &links, &base_cg, &cfg, None).into_parts();
+    assert!(!stats.capped);
+    let oracle = Rung2AliasOracle::new(&aug, tables, stats);
+
+    h.assert_sub(&oracle, 1, &[tag_b, tag_lex, tag_mod]);
+    h.assert_sub(&oracle, 0, &[tag_a, tag_lex, tag_mod]);
+    h.assert_sub(&oracle, 2, &[tag_lex, tag_mod, tag_c]);
+}
+
+#[test]
+fn this_filter_ungrounded_cyclic_phi_and_lex_loops_stay_unreached_without_claiming_class() {
+    let (mut m, cid) = make_esm_module();
+    let (main_fid, b_entry, _) = add_record_fn(&mut m, cid, "func_main_0", 0);
+    let h = emit_poly_hierarchy(&mut m, cid, b_entry, [true; 3]);
+    let [b_ung, b_grd, b_spl, b_el, b_er] = std::array::from_fn(|_| add_block(&mut m, main_fid));
+    let [b_em, b_pa, b_pm, b_pj, b_dead] = std::array::from_fn(|_| add_block(&mut m, main_fid));
+
+    let [undef, hole] = [Const::Undefined, Const::Hole].map(|c| load_const_val(&mut m, b_entry, c));
+    let cond = try_global(&mut m, b_entry, "condFlag", undef);
+
+    push_plain_lex(&mut m, b_entry, 2);
+    put_plain_lex(&mut m, b_entry, 0, hole);
+    let lex_cyc = get_plain_lex(&mut m, b_entry, 0);
+    let lex_cyc_mov = emit(&mut m, b_entry, Op::Mov { src: lex_cyc });
+    put_plain_lex(&mut m, b_entry, 0, lex_cyc_mov);
+    let lex_unwritten = get_plain_lex(&mut m, b_entry, 1);
+    let _ = emit_new(&mut m, b_entry, lex_unwritten);
+    emit_void(&mut m, b_entry, Op::PopLexEnv);
+    branch_to(&mut m, b_entry, b_ung);
+
+    let phi_ungrounded = emit_self_loop_phi(&mut m, b_ung, Some((b_entry, undef)));
+    let _ = emit_new(&mut m, b_ung, phi_ungrounded);
+    cond_branch_to(&mut m, b_ung, cond, b_ung, b_grd);
+
+    let phi_subc = emit_self_loop_phi(&mut m, b_grd, Some((b_ung, h.sub_cls[2])));
+    cond_branch_to(&mut m, b_grd, cond, b_grd, b_spl);
+    cond_branch_to(&mut m, b_spl, cond, b_el, b_er);
+
+    for (blk, write_b) in [(b_el, true), (b_er, false)] {
+        push_plain_lex(&mut m, blk, 1);
+        if write_b {
+            put_plain_lex(&mut m, blk, 0, h.sub_cls[1]);
+        }
+        branch_to(&mut m, blk, b_em);
+    }
+    let r_mixed = get_plain_lex(&mut m, b_em, 0);
+    emit_void(&mut m, b_em, Op::PopLexEnv);
+    cond_branch_to(&mut m, b_em, cond, b_pa, b_pm);
+    branch_to(&mut m, b_pa, b_pj);
+    branch_to(&mut m, b_pm, b_pj);
+    let phi_mixed = emit_phi2(&mut m, b_pj, (b_pa, h.sub_cls[0]), (b_pm, r_mixed));
+
+    let [tag_a, tag_phi, tag_c] =
+        [h.sub_cls[0], phi_mixed, phi_subc].map(|c| emit_tagged_dispatch(&mut m, b_pj, c));
+    ret_val(&mut m, b_pj, None);
+
+    let _ = emit_self_loop_phi(&mut m, b_dead, None);
+    emit_void(&mut m, b_dead, Op::Branch { dest: b_dead });
+
+    assert!(erek_ir::verify_module(&m).is_ok());
+    let oracle = run_0cfa(&m);
+    h.assert_sub(&oracle, 1, &[tag_phi]);
+    h.assert_sub(&oracle, 0, &[tag_a, tag_phi]);
+    h.assert_sub(&oracle, 2, &[tag_phi, tag_c]);
+}
+
+#[test]
+fn this_filter_reverse_block_proto_to_cls_copy_chains_index_methods_and_track_escapes() {
+    let (mut m, cid) = make_esm_module();
+    let s_proto = m.sym.intern("prototype");
+    let (main_fid, b_entry, _) = add_record_fn(&mut m, cid, "func_main_0", 0);
+    let [b_use, b_hop4, b_phi, b_right, b_left, b_hop1, b_load] =
+        std::array::from_fn(|_| add_block(&mut m, main_fid));
+    let h = emit_poly_hierarchy(&mut m, cid, b_entry, [false, false, true]);
+
+    let (monkey_patch, mp_b, mp_p) = add_record_fn(&mut m, cid, "monkeyPatchProto", 2);
+    store_prop(&mut m, mp_b, mp_p[3], h.work_sym, mp_p[4]);
+    ret_val(&mut m, mp_b, None);
+
+    let undef = load_const_val(&mut m, b_entry, Const::Undefined);
+    let cond = try_global(&mut m, b_entry, "branchCond", undef);
+    branch_to(&mut m, b_entry, b_load);
+
+    let p0 = h.sub_cls.map(|c| load_prop(&mut m, b_load, c, s_proto));
+    branch_to(&mut m, b_load, b_hop1);
+    let hole_guard = Op::ThrowUndefinedIfHoleWithName {
+        name: s_proto,
+        value: p0[0],
+    };
+    emit_void(&mut m, b_hop1, hole_guard);
+    let p1 = p0.map(|v| emit(&mut m, b_hop1, Op::Mov { src: v }));
+    cond_branch_to(&mut m, b_hop1, cond, b_left, b_right);
+
+    let pl = p1.map(|v| emit(&mut m, b_left, Op::Mov { src: v }));
+    branch_to(&mut m, b_left, b_phi);
+    let pr = p1.map(|v| emit(&mut m, b_right, Op::Mov { src: v }));
+    branch_to(&mut m, b_right, b_phi);
+
+    let mut p_final = [ValueId::new(0); 3];
+    for i in 0..3 {
+        let p_phi = emit_phi2(&mut m, b_phi, (b_left, pl[i]), (b_right, pr[i]));
+        p_final[i] = emit(&mut m, b_hop4, Op::Mov { src: p_phi });
+    }
+    branch_to(&mut m, b_phi, b_hop4);
+    branch_to(&mut m, b_hop4, b_use);
+
+    for i in 0..2 {
+        let cl = closure_of(&mut m, b_use, h.sub_fns[i]);
+        store_prop(&mut m, b_use, p_final[i], h.work_sym, cl);
+    }
+    let cl_a_patch = closure_of(&mut m, b_use, h.sub_fns[0]);
+    let cl_mp = closure_of(&mut m, b_use, monkey_patch);
+    dyn_call(&mut m, b_use, cl_mp, None, &[p_final[2], cl_a_patch]);
+
+    let [tag_a, tag_b, tag_esc] = h.sub_cls.map(|c| emit_tagged_dispatch(&mut m, b_use, c));
+    ret_val(&mut m, b_use, None);
+
+    assert!(erek_ir::verify_module(&m).is_ok());
+    let oracle = run_0cfa(&m);
+    h.assert_sub(&oracle, 1, &[tag_b, tag_esc]);
+    h.assert_sub(&oracle, 0, &[tag_a, tag_esc]);
+}
