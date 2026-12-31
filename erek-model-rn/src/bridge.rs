@@ -38,13 +38,13 @@ use erek_analysis::callgraph::{ChannelCanaryPolicy, ChannelDomain, ReactiveModel
 use erek_analysis::dataflow::{StaticLexEnvIndex, const_string_sym};
 use erek_analysis::lifecycle::EntryPlan;
 use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef, SpecifierPolicy};
+use erek_ir::collections::{DetHashMap, DetHashSet};
 use erek_ir::consts::ConstView;
 use erek_ir::frame::FrameSlots;
 use erek_ir::function::{FunctionData, ValueDef};
 use erek_ir::id::{ClassId, FuncId, InstId, Sym, ValueId};
 use erek_ir::module::{Module, ModuleRecordKind};
 use erek_ir::op::{CallKind, LexEnvKind, Op};
-use erek_ir::query::peel_movs;
 
 use crate::lifecycle::{RnSymbols, plan_rn_entry_model, resolve_rn_callee_name_indexed};
 use crate::metro::{
@@ -52,11 +52,12 @@ use crate::metro::{
     peel_closure_func, recover_metro_modules, recover_metro_modules_cow, sym_str,
 };
 use crate::reactive::{
-    RnChannelDomains, RnChannels, build_rn_reactive_index_with_lex_env_and_channels,
+    CjsFactoryShape, FuncGroupTable, FuncMovRoots, GroupIdSet, ReaderTables, RnChannelDomains,
+    RnChannels, build_rn_reactive_index_with_lex_env_and_channels, cjs_store_parts,
+    for_each_cjs_factory, for_each_loaded_mod_slot, forward_sat_set, func_movs, merge_val_sat_set,
+    next_carrier_id, prop_key_sym, push_reader, single_passthrough_src, wake_readers,
 };
 use crate::specifier::{RN_SPECIFIER_POLICY, normalize_rn_specifier, rn_canonical_import_alias};
-
-const MAX_CARRIER_PASSES: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum RnCarrierTag {
@@ -68,14 +69,68 @@ enum RnCarrierTag {
     NativeEventEmitter,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RnCarrierTagSet(u8);
+
+impl RnCarrierTagSet {
+    #[inline]
+    const fn bit(tag: RnCarrierTag) -> u8 {
+        match tag {
+            RnCarrierTag::ReactNativePkg => 1 << 0,
+            RnCarrierTag::TurboModuleRegistry => 1 << 1,
+            RnCarrierTag::TurboModuleProxyFn => 1 << 2,
+            RnCarrierTag::NativeModules => 1 << 3,
+            RnCarrierTag::DeviceEventEmitter => 1 << 4,
+            RnCarrierTag::NativeEventEmitter => 1 << 5,
+        }
+    }
+
+    #[inline]
+    const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    const fn contains(self, tag: RnCarrierTag) -> bool {
+        (self.0 & Self::bit(tag)) != 0
+    }
+
+    #[inline]
+    fn insert(&mut self, tag: RnCarrierTag) -> bool {
+        let next = self.0 | Self::bit(tag);
+        let changed = next != self.0;
+        self.0 = next;
+        changed
+    }
+
+    #[inline]
+    fn union_with(&mut self, other: Self) -> bool {
+        let next = self.0 | other.0;
+        let changed = next != self.0;
+        self.0 = next;
+        changed
+    }
+
+    #[inline]
+    const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EventEmitterKind {
+    Device,
+    Native,
+}
+
 #[derive(Clone, Default)]
 struct CjsCarrierExports {
-    direct_tags: BTreeSet<RnCarrierTag>,
-    named_tags: BTreeMap<String, BTreeSet<RnCarrierTag>>,
+    direct_tags: RnCarrierTagSet,
+    named_tags: BTreeMap<Sym, RnCarrierTagSet>,
 }
 
 struct CarrierMaps {
-    val_tags: BTreeMap<ValueId, BTreeSet<RnCarrierTag>>,
+    val_tags: DetHashMap<ValueId, RnCarrierTagSet>,
 }
 
 /// Composable React Native / Metro [`AnalysisPlatform`] adapter (`feature = "analysis"`).
@@ -229,14 +284,12 @@ pub fn extract_rn_bridge_surface_in_range_with_domain(
     let lex_env = StaticLexEnvIndex::build(module, links);
     let mut interop_idx = InteropCalleeIndex::new(module);
     let metro_entries = collect_metro_entry_funcs(module);
-    let cjs_exports = collect_cjs_carrier_exports(module, links, &mut interop_idx, &metro_entries);
     let carriers = propagate_rn_carriers(
         module,
         links,
         &lex_env,
         &mut interop_idx,
         &metro_entries,
-        &cjs_exports,
         range.clone(),
     );
 
@@ -248,6 +301,7 @@ pub fn extract_rn_bridge_surface_in_range_with_domain(
         if fd.is_external || fd.blocks.is_empty() {
             continue;
         }
+        let movs = FuncMovRoots::build(module, fd);
         for &b in &fd.blocks {
             let Some(bb) = module.block(b) else { continue };
             for &iid in &bb.insts {
@@ -263,7 +317,7 @@ pub fn extract_rn_bridge_surface_in_range_with_domain(
                                 links,
                                 &mut interop_idx,
                                 fid,
-                                *object,
+                                movs.peel(*object),
                                 &carriers.val_tags,
                             )
                         {
@@ -281,7 +335,7 @@ pub fn extract_rn_bridge_surface_in_range_with_domain(
                             links,
                             &mut interop_idx,
                             fid,
-                            *object,
+                            movs.peel(*object),
                             &carriers.val_tags,
                         ) {
                             if let Some(prop) = const_string_from_val(module, *key) {
@@ -306,7 +360,7 @@ pub fn extract_rn_bridge_surface_in_range_with_domain(
                             links,
                             &mut interop_idx,
                             fid,
-                            *object,
+                            movs.peel(*object),
                             &carriers.val_tags,
                         ) {
                             surface.dynamic_module_imports.push(iid);
@@ -318,16 +372,18 @@ pub fn extract_rn_bridge_surface_in_range_with_domain(
                         kind: CallKind::Direct | CallKind::Dynamic,
                         ..
                     } => {
+                        let pc = movs.peel(*callee);
                         let cname = resolve_rn_callee_name_indexed(
                             module,
                             links,
                             &mut interop_idx,
                             fid,
-                            *callee,
+                            pc,
                         );
                         if is_turbo_lookup_call(
                             module,
-                            *callee,
+                            pc,
+                            &movs,
                             cname.as_deref(),
                             &carriers.val_tags,
                         ) {
@@ -346,9 +402,9 @@ pub fn extract_rn_bridge_surface_in_range_with_domain(
                                     surface.dynamic_module_imports.push(iid);
                                 }
                             }
-                        } else if let Some(is_device_emitter) = classify_event_listener_call(
+                        } else if let Some(emitter_kind) = classify_event_listener_call(
                             module,
-                            *callee,
+                            pc,
                             cname.as_deref(),
                             &carriers.val_tags,
                         ) {
@@ -359,17 +415,18 @@ pub fn extract_rn_bridge_surface_in_range_with_domain(
                                     inst: iid,
                                     event_name: const_string_from_val(module, ev_v),
                                     callback: cb_v,
-                                    unwired_payload_global: if is_device_emitter {
-                                        Some(RnSymbols::BRIDGE_PAYLOAD_GLOBAL)
-                                    } else {
-                                        None
+                                    unwired_payload_global: match emitter_kind {
+                                        EventEmitterKind::Device => {
+                                            Some(RnSymbols::BRIDGE_PAYLOAD_GLOBAL)
+                                        }
+                                        EventEmitterKind::Native => None,
                                     },
                                     channel_domain: event_domain,
                                 });
                             }
                         } else if is_event_emit_call(
                             module,
-                            *callee,
+                            pc,
                             cname.as_deref(),
                             &carriers.val_tags,
                         ) {
@@ -415,113 +472,50 @@ fn collect_metro_entry_funcs(module: &Module) -> BTreeSet<FuncId> {
     out
 }
 
-fn collect_cjs_carrier_exports(
+fn lookup_val_tags(
+    val_tags: &DetHashMap<ValueId, RnCarrierTagSet>,
+    val: ValueId,
+) -> RnCarrierTagSet {
+    val_tags.get(&val).copied().unwrap_or_default()
+}
+
+fn merge_val_tags(
+    val_tags: &mut DetHashMap<ValueId, RnCarrierTagSet>,
+    val: ValueId,
+    tags: RnCarrierTagSet,
+) -> bool {
+    !tags.is_empty() && val_tags.entry(val).or_default().union_with(tags)
+}
+
+fn forward_val_tags(
+    val_tags: &mut DetHashMap<ValueId, RnCarrierTagSet>,
+    src: ValueId,
+    dst: ValueId,
+) -> bool {
+    merge_val_tags(val_tags, dst, lookup_val_tags(val_tags, src))
+}
+
+fn insert_val_tag(
+    val_tags: &mut DetHashMap<ValueId, RnCarrierTagSet>,
+    val: ValueId,
+    tag: RnCarrierTag,
+) -> bool {
+    val_tags.entry(val).or_default().insert(tag)
+}
+
+fn collect_cjs_factory_shapes(
     module: &Module,
-    links: &ModuleLinkTable,
-    interop_idx: &mut InteropCalleeIndex<'_>,
-    metro_entries: &BTreeSet<FuncId>,
-) -> BTreeMap<FuncId, CjsCarrierExports> {
-    let mut out: BTreeMap<FuncId, CjsCarrierExports> = BTreeMap::new();
-    for rec in &module.module_records {
-        if !matches!(
-            rec.kind,
-            ModuleRecordKind::Metro { .. } | ModuleRecordKind::Cjs { .. }
-        ) {
-            continue;
-        }
-        let Some(efid) = rec.entry_func else { continue };
-        let Some(fd) = module.func(efid) else {
-            continue;
-        };
-        if fd.is_external || fd.blocks.is_empty() {
-            continue;
-        }
-        let f_cid = links.func_class(efid).unwrap_or(fd.class_id);
-        let is_metro = metro_entries.contains(&efid);
-
-        let h = FrameSlots::of(module, fd).formal_offset();
-        let formal_count = fd.params.len().saturating_sub(h);
-        let mut module_vals: BTreeSet<ValueId> = BTreeSet::new();
-        let mut exports_vals: BTreeSet<ValueId> = BTreeSet::new();
-        if formal_count >= 6 {
-            if let Some(&mv) = fd.params.get(h + 4) {
-                module_vals.insert(mv);
-            }
-            if let Some(&ev) = fd.params.get(h + 5) {
-                exports_vals.insert(ev);
-            }
-        } else if formal_count >= 3 {
-            if let Some(&ev) = fd.params.get(h) {
-                exports_vals.insert(ev);
-            }
-            if let Some(&mv) = fd.params.get(h + 2) {
-                module_vals.insert(mv);
-            }
-        }
-
-        let mut local_tags: BTreeMap<ValueId, BTreeSet<RnCarrierTag>> = BTreeMap::new();
-        let mut export_bag_objs: BTreeSet<ValueId> = BTreeSet::new();
-        let mut exp = CjsCarrierExports::default();
-
-        // Pass 1: seed intra-factory carrier tags and identify `module.exports` / bag objects.
-        for &b in &fd.blocks {
-            let Some(bb) = module.block(b) else { continue };
-            for &iid in &bb.insts {
-                let Some(inst) = module.inst(iid) else {
-                    continue;
-                };
-                if let Some(res) = inst.result {
-                    seed_inst_carrier_tags(
-                        module,
-                        links,
-                        interop_idx,
-                        efid,
-                        f_cid,
-                        fd,
-                        is_metro,
-                        &inst.op,
-                        res,
-                        &mut local_tags,
-                    );
-                }
-                match &inst.op {
-                    Op::LoadProp { object, name } if sym_str(module, *name) == "exports" => {
-                        let po = peel_movs(module, *object);
-                        if (module_vals.contains(object) || module_vals.contains(&po))
-                            && let Some(res) = inst.result
-                        {
-                            exports_vals.insert(res);
-                        }
-                    }
-                    Op::StoreProp {
-                        object,
-                        name,
-                        value,
-                    }
-                    | Op::StoreOwnPropName {
-                        object,
-                        name,
-                        value,
-                        ..
-                    } if sym_str(module, *name) == "exports" => {
-                        let po = peel_movs(module, *object);
-                        if module_vals.contains(object) || module_vals.contains(&po) {
-                            export_bag_objs.insert(peel_movs(module, *value));
-                        }
-                    }
-                    Op::Return { value: Some(rv) } => {
-                        export_bag_objs.insert(peel_movs(module, *rv));
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // Also seed static `ObjectLiteral` shapes on any exported bag object.
-        for &bag_root in &export_bag_objs {
+    cjs_exports: &mut DetHashMap<FuncId, CjsCarrierExports>,
+) -> (DetHashMap<FuncId, CjsFactoryShape>, Vec<FuncId>) {
+    let mut shapes: DetHashMap<FuncId, CjsFactoryShape> = DetHashMap::default();
+    let mut cjs_entry_funcs: Vec<FuncId> = Vec::new();
+    for_each_cjs_factory(module, |efid, _fd, shape, bag_roots| {
+        cjs_entry_funcs.push(efid);
+        let mut static_exp = CjsCarrierExports::default();
+        for bag_root in bag_roots {
             if let Some(ValueDef::Inst(iid)) = module.value(bag_root).map(|v| v.def)
-                && let Some(Op::AllocObject { shape }) = module.inst(iid).map(|i| &i.op)
-                && let Some(ConstView::ObjectLiteral(entries)) = module.consts.get(*shape)
+                && let Some(Op::AllocObject { shape: obj_shape }) = module.inst(iid).map(|i| &i.op)
+                && let Some(ConstView::ObjectLiteral(entries)) = module.consts.get(*obj_shape)
             {
                 for entry in entries {
                     if let (Some(ConstView::String(ks)), Some(ConstView::String(vs))) =
@@ -530,164 +524,58 @@ fn collect_cjs_carrier_exports(
                     {
                         let k = sym_str(module, ks);
                         if !k.is_empty() {
-                            exp.named_tags.entry(k.to_owned()).or_default().insert(tag);
+                            static_exp.named_tags.entry(ks).or_default().insert(tag);
+                            if k == "default" {
+                                static_exp.direct_tags.insert(tag);
+                            }
                         }
                     }
                 }
             }
         }
-
-        // Pass 2: harvest `exports.<prop> = val`, `module.exports = val`, and `return val`.
-        for &b in &fd.blocks {
-            let Some(bb) = module.block(b) else { continue };
-            for &iid in &bb.insts {
-                let Some(inst) = module.inst(iid) else {
-                    continue;
-                };
-                match &inst.op {
-                    Op::StoreProp {
-                        object,
-                        name,
-                        value,
-                    }
-                    | Op::StoreOwnPropName {
-                        object,
-                        name,
-                        value,
-                        ..
-                    } => {
-                        let po = peel_movs(module, *object);
-                        let prop = sym_str(module, *name);
-                        let vtags = value_carrier_tags(
-                            module,
-                            links,
-                            interop_idx,
-                            efid,
-                            *value,
-                            &local_tags,
-                        );
-                        if vtags.is_empty() {
-                            continue;
-                        }
-                        if prop == "exports"
-                            && (module_vals.contains(object) || module_vals.contains(&po))
-                        {
-                            insert_all(&mut exp.direct_tags, &vtags);
-                        } else if !prop.is_empty()
-                            && (exports_vals.contains(object)
-                                || exports_vals.contains(&po)
-                                || export_bag_objs.contains(&po))
-                        {
-                            if prop == "default" {
-                                insert_all(&mut exp.direct_tags, &vtags);
-                            }
-                            insert_all(exp.named_tags.entry(prop.to_owned()).or_default(), &vtags);
-                        }
-                    }
-                    Op::StorePropDyn { object, key, value }
-                    | Op::StoreOwnPropDyn {
-                        object, key, value, ..
-                    } => {
-                        let Some(prop) = const_string_from_val(module, *key) else {
-                            continue;
-                        };
-                        let po = peel_movs(module, *object);
-                        let vtags = value_carrier_tags(
-                            module,
-                            links,
-                            interop_idx,
-                            efid,
-                            *value,
-                            &local_tags,
-                        );
-                        if vtags.is_empty() {
-                            continue;
-                        }
-                        if prop == "exports"
-                            && (module_vals.contains(object) || module_vals.contains(&po))
-                        {
-                            insert_all(&mut exp.direct_tags, &vtags);
-                        } else if !prop.is_empty()
-                            && (exports_vals.contains(object)
-                                || exports_vals.contains(&po)
-                                || export_bag_objs.contains(&po))
-                        {
-                            if prop == "default" {
-                                insert_all(&mut exp.direct_tags, &vtags);
-                            }
-                            insert_all(exp.named_tags.entry(prop).or_default(), &vtags);
-                        }
-                    }
-                    Op::Return { value: Some(rv) } => {
-                        let vtags =
-                            value_carrier_tags(module, links, interop_idx, efid, *rv, &local_tags);
-                        insert_all(&mut exp.direct_tags, &vtags);
-                    }
-                    _ => {}
-                }
-            }
+        if !static_exp.direct_tags.is_empty() || !static_exp.named_tags.is_empty() {
+            cjs_exports.insert(efid, static_exp);
         }
-
-        if !exp.direct_tags.is_empty() || !exp.named_tags.is_empty() {
-            out.insert(efid, exp);
-        }
-    }
-    out
+        shapes.insert(efid, shape);
+    });
+    (shapes, cjs_entry_funcs)
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "single-instruction carrier seeder inspects module, links, interop index, caller frame, and local tag map together"
+    reason = "single-instruction static carrier seeder inspects module, links, interop index, and caller frame together"
 )]
-fn seed_inst_carrier_tags(
+fn static_inst_carrier_tags(
     module: &Module,
     links: &ModuleLinkTable,
     interop_idx: &mut InteropCalleeIndex<'_>,
     fid: FuncId,
     f_cid: ClassId,
     fd: &FunctionData,
+    movs: &FuncMovRoots,
     is_metro_factory: bool,
     op: &Op,
     res: ValueId,
-    tags: &mut BTreeMap<ValueId, BTreeSet<RnCarrierTag>>,
-) {
+) -> RnCarrierTagSet {
+    let mut tags = RnCarrierTagSet::default();
     match op {
         Op::TryGetGlobal { name, .. } => {
             if let Some(tag) = tag_for_ident(sym_str(module, *name)) {
-                tags.entry(res).or_default().insert(tag);
+                tags.insert(tag);
             }
         }
-        Op::Mov { src } => {
-            if let Some(ts) = tags.get(src).cloned() {
-                insert_all(tags.entry(res).or_default(), &ts);
-            }
-        }
-        Op::Phi { entries } => {
-            for entry in entries {
-                if let Some(ts) = tags.get(&entry.value).cloned() {
-                    insert_all(tags.entry(res).or_default(), &ts);
+        Op::LoadProp { .. } | Op::LoadPropDyn { .. } => {
+            if let Some((object, psym)) = prop_key_sym(module, op)
+                && let Some(tag) = tag_for_rn_prop(sym_str(module, psym))
+            {
+                if is_global_like_obj(module, fd, is_metro_factory, movs.peel(object)) {
+                    tags.insert(tag);
+                } else if let Some(cname) =
+                    resolve_rn_callee_name_indexed(module, links, interop_idx, fid, res)
+                    && let Some(rtag) = tag_for_resolved_name(&cname)
+                {
+                    tags.insert(rtag);
                 }
-            }
-        }
-        Op::LoadProp { object, name } => {
-            let prop = sym_str(module, *name);
-            seed_prop_load_tags(module, fd, is_metro_factory, *object, prop, res, tags);
-            if let Some(cname) =
-                resolve_rn_callee_name_indexed(module, links, interop_idx, fid, res)
-                && let Some(tag) = tag_for_resolved_name(&cname)
-            {
-                tags.entry(res).or_default().insert(tag);
-            }
-        }
-        Op::LoadPropDyn { object, key } => {
-            if let Some(prop) = const_string_sym_str(module, *key) {
-                seed_prop_load_tags(module, fd, is_metro_factory, *object, prop, res, tags);
-            }
-            if let Some(cname) =
-                resolve_rn_callee_name_indexed(module, links, interop_idx, fid, res)
-                && let Some(tag) = tag_for_resolved_name(&cname)
-            {
-                tags.entry(res).or_default().insert(tag);
             }
         }
         Op::RequireModule { .. } | Op::LoadModuleVar { .. } | Op::GetModuleNamespace { .. } => {
@@ -695,7 +583,7 @@ fn seed_inst_carrier_tags(
                 resolve_rn_callee_name_indexed(module, links, interop_idx, fid, res)
                 && let Some(tag) = tag_for_resolved_name(&cname)
             {
-                tags.entry(res).or_default().insert(tag);
+                tags.insert(tag);
             }
             if let Op::LoadModuleVar { index, kind } = op
                 && !kind.is_local()
@@ -703,14 +591,12 @@ fn seed_inst_carrier_tags(
             {
                 for &(spec_sym, imp_sym) in &ext.external_imports {
                     if let Some(tag) = tag_for_external_import(module, spec_sym, imp_sym) {
-                        tags.entry(res).or_default().insert(tag);
+                        tags.insert(tag);
                     }
                 }
             }
         }
         Op::Call {
-            callee,
-            args,
             kind: CallKind::Direct | CallKind::Dynamic,
             ..
         } => {
@@ -718,14 +604,7 @@ fn seed_inst_carrier_tags(
                 resolve_rn_callee_name_indexed(module, links, interop_idx, fid, res)
                 && let Some(tag) = tag_for_resolved_name(&cname)
             {
-                tags.entry(res).or_default().insert(tag);
-            }
-            if args.len() == 1 && is_interop_callee(module, links, interop_idx, fid, f_cid, *callee)
-            {
-                let pa0 = peel_movs(module, args[0]);
-                if let Some(ts) = tags.get(&args[0]).or_else(|| tags.get(&pa0)).cloned() {
-                    insert_all(tags.entry(res).or_default(), &ts);
-                }
+                tags.insert(tag);
             }
         }
         Op::Call {
@@ -733,73 +612,45 @@ fn seed_inst_carrier_tags(
             kind: CallKind::New | CallKind::NewSpread,
             ..
         } => {
-            let pc = peel_movs(module, *callee);
-            let is_nee = tags
-                .get(callee)
-                .or_else(|| tags.get(&pc))
-                .is_some_and(|s| s.contains(&RnCarrierTag::NativeEventEmitter))
-                || resolve_rn_callee_name_indexed(module, links, interop_idx, fid, *callee)
-                    .is_some_and(|c| {
-                        c == "NativeEventEmitter" || c.ends_with(".NativeEventEmitter")
-                    });
-            if is_nee {
-                tags.entry(res)
-                    .or_default()
-                    .insert(RnCarrierTag::NativeEventEmitter);
+            let pc = movs.peel(*callee);
+            if resolve_rn_callee_name_indexed(module, links, interop_idx, fid, pc)
+                .is_some_and(|c| c == "NativeEventEmitter" || c.ends_with(".NativeEventEmitter"))
+            {
+                tags.insert(RnCarrierTag::NativeEventEmitter);
             }
         }
         _ => {}
     }
+    tags
 }
 
-fn seed_prop_load_tags(
-    module: &Module,
-    fd: &FunctionData,
-    is_metro_factory: bool,
-    object: ValueId,
-    prop: &str,
-    res: ValueId,
-    tags: &mut BTreeMap<ValueId, BTreeSet<RnCarrierTag>>,
-) {
-    let obj_root = peel_movs(module, object);
-    if prop == "default" {
-        if let Some(ts) = tags.get(&object).or_else(|| tags.get(&obj_root)).cloned() {
-            insert_all(tags.entry(res).or_default(), &ts);
-        }
-    } else if let Some(tag) = tag_for_rn_prop(prop) {
-        let is_rn_or_global = is_global_like_obj(module, fd, is_metro_factory, obj_root)
-            || tags
-                .get(&object)
-                .or_else(|| tags.get(&obj_root))
-                .is_some_and(|s| s.contains(&RnCarrierTag::ReactNativePkg));
-        if is_rn_or_global {
-            tags.entry(res).or_default().insert(tag);
-        }
-    }
-}
-
-fn value_carrier_tags(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "export seeder resolves peeled root once and seeds the exported SSA operand directly"
+)]
+fn seed_resolved_export_val(
     module: &Module,
     links: &ModuleLinkTable,
     interop_idx: &mut InteropCalleeIndex<'_>,
-    fid: FuncId,
+    efid: FuncId,
     val: ValueId,
-    local_tags: &BTreeMap<ValueId, BTreeSet<RnCarrierTag>>,
-) -> BTreeSet<RnCarrierTag> {
-    let mut out = BTreeSet::new();
-    let pv = peel_movs(module, val);
-    if let Some(ts) = local_tags.get(&val) {
-        insert_all(&mut out, ts);
-    }
-    if let Some(ts) = local_tags.get(&pv) {
-        insert_all(&mut out, ts);
-    }
-    if let Some(cname) = resolve_rn_callee_name_indexed(module, links, interop_idx, fid, val)
+    peeled_val: ValueId,
+    val_tags: &mut DetHashMap<ValueId, RnCarrierTagSet>,
+    seed_vals: &mut Vec<ValueId>,
+) {
+    if let Some(cname) =
+        resolve_rn_callee_name_indexed(module, links, interop_idx, efid, peeled_val)
         && let Some(tag) = tag_for_resolved_name(&cname)
+        && insert_val_tag(val_tags, val, tag)
     {
-        out.insert(tag);
+        seed_vals.push(val);
     }
-    out
+}
+
+#[derive(Default)]
+struct BridgeSlotState {
+    tags: RnCarrierTagSet,
+    reqs: GroupIdSet,
 }
 
 fn propagate_rn_carriers(
@@ -808,26 +659,43 @@ fn propagate_rn_carriers(
     lex_env: &StaticLexEnvIndex,
     interop_idx: &mut InteropCalleeIndex<'_>,
     metro_entries: &BTreeSet<FuncId>,
-    cjs_exports: &BTreeMap<FuncId, CjsCarrierExports>,
     range: Range<usize>,
 ) -> CarrierMaps {
-    let mut val_tags: BTreeMap<ValueId, BTreeSet<RnCarrierTag>> = BTreeMap::new();
-    let mut req_targets: BTreeMap<ValueId, Vec<FuncId>> = BTreeMap::new();
-    let mut lex_tags: BTreeMap<(u32, u16), BTreeSet<RnCarrierTag>> = BTreeMap::new();
-    let mut lex_reqs: BTreeMap<(u32, u16), Vec<FuncId>> = BTreeMap::new();
-    let mut mod_tags: BTreeMap<ModuleSlotRef, BTreeSet<RnCarrierTag>> = BTreeMap::new();
-    let mut mod_reqs: BTreeMap<ModuleSlotRef, Vec<FuncId>> = BTreeMap::new();
-    let mut class_prop_tags: BTreeMap<(ClassId, Sym), BTreeSet<RnCarrierTag>> = BTreeMap::new();
-    let mut carrier_insts: Vec<(FuncId, ClassId, bool, InstId)> = Vec::new();
+    let mut cjs_exports: DetHashMap<FuncId, CjsCarrierExports> = DetHashMap::default();
+    let (cjs_shapes, cjs_entry_funcs) = collect_cjs_factory_shapes(module, &mut cjs_exports);
 
-    for fi in range {
-        let fid = FuncId::new(fi as u32);
+    let mut scan_funcs: Vec<FuncId> = Vec::with_capacity(range.len() + cjs_entry_funcs.len());
+    for fi in range.clone() {
+        scan_funcs.push(FuncId::new(fi as u32));
+    }
+    for &efid in &cjs_entry_funcs {
+        if !range.contains(&efid.index()) {
+            scan_funcs.push(efid);
+        }
+    }
+
+    let mut req_groups = FuncGroupTable::default();
+    let mut val_tags: DetHashMap<ValueId, RnCarrierTagSet> = DetHashMap::default();
+    let mut req_targets: DetHashMap<ValueId, GroupIdSet> = DetHashMap::default();
+    let mut seed_vals: Vec<ValueId> = Vec::new();
+    let mut carrier_insts: Vec<(FuncId, InstId)> = Vec::new();
+    let mut this_obj_vals: DetHashSet<ValueId> = DetHashSet::default();
+    let mut global_obj_vals: DetHashSet<ValueId> = DetHashSet::default();
+
+    let mut readers = ReaderTables::default();
+    let mut class_prop_readers: DetHashMap<(ClassId, Sym), Vec<u32>> = DetHashMap::default();
+    let mut cjs_readers: DetHashMap<FuncId, Vec<u32>> = DetHashMap::default();
+
+    for fid in scan_funcs {
         let Some(fd) = module.func(fid) else { continue };
         if fd.is_external || fd.blocks.is_empty() {
             continue;
         }
         let f_cid = links.func_class(fid).unwrap_or(fd.class_id);
         let is_metro = metro_entries.contains(&fid);
+        let cjs_shape = cjs_shapes.get(&fid);
+        let mut tmp_movs = None;
+        let movs = func_movs(module, fd, cjs_shape, &mut tmp_movs);
 
         for &b in &fd.blocks {
             let Some(bb) = module.block(b) else { continue };
@@ -836,277 +704,378 @@ fn propagate_rn_carriers(
                     continue;
                 };
                 if let Some(res) = inst.result {
-                    seed_inst_carrier_tags(
+                    let init_tags = static_inst_carrier_tags(
                         module,
                         links,
                         interop_idx,
                         fid,
                         f_cid,
                         fd,
+                        movs,
                         is_metro,
                         &inst.op,
                         res,
-                        &mut val_tags,
                     );
-                    if let Op::RequireModule { specifier } = &inst.op {
-                        let targets = links.resolve_require_module(module, Some(fid), *specifier);
-                        if !targets.is_empty() {
-                            for &efid in &targets {
-                                if let Some(ex) = cjs_exports.get(&efid) {
-                                    insert_all(val_tags.entry(res).or_default(), &ex.direct_tags);
-                                }
-                            }
-                            extend_funcs(req_targets.entry(res).or_default(), &targets);
-                        }
+                    if merge_val_tags(&mut val_tags, res, init_tags) {
+                        seed_vals.push(res);
                     }
                 }
 
-                let track = match &inst.op {
-                    Op::Mov { .. }
-                    | Op::Phi { .. }
-                    | Op::LoadProp { .. }
-                    | Op::LoadPropDyn { .. }
-                    | Op::PutLexVar { .. }
-                    | Op::GetLexVar { .. }
-                    | Op::StoreModuleVar { .. }
-                    | Op::LoadModuleVar { .. }
-                    | Op::Call {
+                let Some(ci) = next_carrier_id(carrier_insts.len()) else {
+                    continue;
+                };
+                let watched = match &inst.op {
+                    Op::Mov { src } if inst.result.is_some() => Some(*src),
+                    Op::StoreModuleVar { value, .. } => Some(*value),
+                    Op::Call {
+                        callee,
                         kind: CallKind::New | CallKind::NewSpread,
                         ..
-                    } => true,
+                    } if inst.result.is_some() => Some(*callee),
+                    Op::PutLexVar { value, kind, .. }
+                        if *kind != LexEnvKind::Patch && !lex_env.env_ids_at(iid).is_empty() =>
+                    {
+                        Some(*value)
+                    }
                     Op::Call {
                         callee,
                         args,
                         kind: CallKind::Direct | CallKind::Dynamic,
                         ..
-                    } => {
-                        args.len() == 1
-                            && is_interop_callee(module, links, interop_idx, fid, f_cid, *callee)
+                    } if inst.result.is_some()
+                        && args.len() == 1
+                        && is_interop_callee(
+                            module,
+                            links,
+                            interop_idx,
+                            fid,
+                            f_cid,
+                            movs.peel(*callee),
+                        ) =>
+                    {
+                        Some(args[0])
                     }
-                    Op::StoreProp { object, .. } | Op::StoreOwnPropName { object, .. } => {
-                        is_this_param(module, fd, peel_movs(module, *object))
-                    }
-                    _ => false,
+                    _ => None,
                 };
-                if track {
-                    carrier_insts.push((fid, f_cid, is_metro, iid));
+                if let Some(val) = watched {
+                    carrier_insts.push((fid, iid));
+                    readers.add_val(val, ci);
+                    continue;
+                }
+                if readers.index_common_op(inst, iid, f_cid, lex_env, links, ci) {
+                    carrier_insts.push((fid, iid));
+                    continue;
+                }
+                match &inst.op {
+                    Op::LoadProp { .. } | Op::LoadPropDyn { .. } if inst.result.is_some() => {
+                        if let Some((object, psym)) = prop_key_sym(module, &inst.op) {
+                            carrier_insts.push((fid, iid));
+                            readers.add_val(object, ci);
+                            let po = movs.peel(object);
+                            if is_this_param(module, fd, po) {
+                                this_obj_vals.insert(object);
+                                push_reader(
+                                    class_prop_readers.entry((f_cid, psym)).or_default(),
+                                    ci,
+                                );
+                            }
+                            if is_global_like_obj(module, fd, is_metro, po) {
+                                global_obj_vals.insert(object);
+                            }
+                        }
+                    }
+                    Op::StoreProp { .. }
+                    | Op::StoreOwnPropName { .. }
+                    | Op::StorePropDyn { .. }
+                    | Op::StoreOwnPropDyn { .. }
+                    | Op::Return { value: Some(_) } => {
+                        let export_and_watch = if let Op::Return { value: Some(rv) } = &inst.op {
+                            cjs_shape.map(|_| (*rv, true, false))
+                        } else {
+                            cjs_store_parts(module, &inst.op).map(|st| {
+                                let is_this = is_this_param(module, fd, movs.peel(st.object));
+                                if is_this {
+                                    this_obj_vals.insert(st.object);
+                                }
+                                let is_cjs = cjs_shape.is_some_and(|sh| {
+                                    sh.is_direct_export(module, st.object, st.prop)
+                                        || sh.is_named_export(module, st.object, st.prop)
+                                });
+                                (st.value, is_cjs, is_this)
+                            })
+                        };
+                        if let Some((val, is_cjs, is_this)) = export_and_watch {
+                            if is_cjs {
+                                seed_resolved_export_val(
+                                    module,
+                                    links,
+                                    interop_idx,
+                                    fid,
+                                    val,
+                                    movs.peel(val),
+                                    &mut val_tags,
+                                    &mut seed_vals,
+                                );
+                            }
+                            if is_this || is_cjs {
+                                carrier_insts.push((fid, iid));
+                                readers.add_val(val, ci);
+                            }
+                        }
+                    }
+                    Op::RequireModule { specifier } => {
+                        if let Some(res) = inst.result {
+                            let targets =
+                                links.resolve_require_module(module, Some(fid), *specifier);
+                            if !targets.is_empty() {
+                                let mut direct_seed = RnCarrierTagSet::default();
+                                for &efid in &targets {
+                                    push_reader(cjs_readers.entry(efid).or_default(), ci);
+                                    if let Some(ex) = cjs_exports.get(&efid) {
+                                        direct_seed = direct_seed.union(ex.direct_tags);
+                                    }
+                                }
+                                carrier_insts.push((fid, iid));
+                                let mut seeded = merge_val_tags(&mut val_tags, res, direct_seed);
+                                if let Some(gid) = req_groups.intern(targets) {
+                                    seeded |= req_targets.entry(res).or_default().insert(gid);
+                                }
+                                if seeded {
+                                    seed_vals.push(res);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     }
 
-    for _pass in 0..MAX_CARRIER_PASSES {
-        let mut changed = false;
-        for &(fid, f_cid, is_metro, iid) in &carrier_insts {
-            let Some(fd) = module.func(fid) else { continue };
-            let Some(inst) = module.inst(iid) else {
-                continue;
-            };
-            match &inst.op {
-                Op::Mov { src } => {
-                    if let Some(res) = inst.result {
-                        if let Some(ts) = val_tags.get(src).cloned() {
-                            changed |= insert_all(val_tags.entry(res).or_default(), &ts);
-                        }
-                        if let Some(rs) = req_targets.get(src).cloned() {
-                            changed |= extend_funcs(req_targets.entry(res).or_default(), &rs);
-                        }
+    if seed_vals.is_empty() {
+        return CarrierMaps { val_tags };
+    }
+
+    let mut lex_slots: DetHashMap<(u32, u16), BridgeSlotState> = DetHashMap::default();
+    let mut mod_slots: DetHashMap<ModuleSlotRef, BridgeSlotState> = DetHashMap::default();
+    let mut class_prop_tags: DetHashMap<(ClassId, Sym), RnCarrierTagSet> = DetHashMap::default();
+    let mut subscribed_cjs: DetHashSet<(u32, FuncId)> = DetHashSet::default();
+    let mut worklist = readers.init_worklist(&seed_vals, carrier_insts.len());
+
+    while let Some(ci) = worklist.pop() {
+        let Some(&(fid, iid)) = carrier_insts.get(ci as usize) else {
+            continue;
+        };
+        let Some(fd) = module.func(fid) else { continue };
+        let Some(inst) = module.inst(iid) else {
+            continue;
+        };
+        let f_cid = links.func_class(fid).unwrap_or(fd.class_id);
+        if let Some(src) = single_passthrough_src(&inst.op) {
+            if let Some(res) = inst.result
+                && (forward_val_tags(&mut val_tags, src, res)
+                    | forward_sat_set(&mut req_targets, src, res))
+            {
+                wake_readers(readers.val.get(&res), &mut worklist);
+            }
+            continue;
+        }
+        match &inst.op {
+            Op::Phi { entries } => {
+                if let Some(res) = inst.result {
+                    let mut changed = false;
+                    for entry in entries {
+                        changed |= forward_val_tags(&mut val_tags, entry.value, res);
+                        changed |= forward_sat_set(&mut req_targets, entry.value, res);
+                    }
+                    if changed {
+                        wake_readers(readers.val.get(&res), &mut worklist);
                     }
                 }
-                Op::Phi { entries } => {
-                    if let Some(res) = inst.result {
-                        for entry in entries {
-                            if let Some(ts) = val_tags.get(&entry.value).cloned() {
-                                changed |= insert_all(val_tags.entry(res).or_default(), &ts);
-                            }
-                            if let Some(rs) = req_targets.get(&entry.value).cloned() {
-                                changed |= extend_funcs(req_targets.entry(res).or_default(), &rs);
-                            }
-                        }
-                    }
-                }
-                Op::LoadProp { object, name } => {
-                    if let Some(res) = inst.result {
-                        let prop = sym_str(module, *name);
-                        changed |= propagate_prop_load(
-                            module,
-                            fd,
-                            f_cid,
-                            is_metro,
-                            *object,
-                            prop,
-                            Some(*name),
-                            res,
-                            cjs_exports,
-                            &class_prop_tags,
-                            &mut val_tags,
-                            &mut req_targets,
-                        );
-                    }
-                }
-                Op::LoadPropDyn { object, key } => {
-                    if let Some(res) = inst.result
-                        && let Some(prop) = const_string_sym_str(module, *key)
+            }
+            Op::LoadProp { .. } | Op::LoadPropDyn { .. } => {
+                if let Some(res) = inst.result
+                    && let Some((object, psym)) = prop_key_sym(module, &inst.op)
+                {
+                    let prop = sym_str(module, psym);
+                    let obj_tags = lookup_val_tags(&val_tags, object);
+                    let mut changed = false;
+
+                    if prop == "default" {
+                        changed |= merge_val_tags(&mut val_tags, res, obj_tags);
+                        changed |= forward_sat_set(&mut req_targets, object, res);
+                    } else if let Some(tag) = tag_for_rn_prop(prop)
+                        && (global_obj_vals.contains(&object)
+                            || obj_tags.contains(RnCarrierTag::ReactNativePkg))
                     {
-                        let prop_sym = const_string_sym(module, *key);
-                        changed |= propagate_prop_load(
-                            module,
-                            fd,
-                            f_cid,
-                            is_metro,
-                            *object,
-                            prop,
-                            prop_sym,
-                            res,
-                            cjs_exports,
-                            &class_prop_tags,
-                            &mut val_tags,
-                            &mut req_targets,
-                        );
+                        changed |= insert_val_tag(&mut val_tags, res, tag);
                     }
-                }
-                Op::StoreProp {
-                    object,
-                    name,
-                    value,
-                }
-                | Op::StoreOwnPropName {
-                    object,
-                    name,
-                    value,
-                    ..
-                } => {
-                    if is_this_param(module, fd, peel_movs(module, *object)) {
-                        let pv = peel_movs(module, *value);
-                        if let Some(ts) = val_tags.get(value).or_else(|| val_tags.get(&pv)).cloned()
-                        {
-                            changed |=
-                                insert_all(class_prop_tags.entry((f_cid, *name)).or_default(), &ts);
-                        }
+
+                    if let Some(rset) = req_targets.get(&object) {
+                        rset.for_each_func(&req_groups, &cjs_entry_funcs, |efid| {
+                            if subscribed_cjs.insert((ci, efid)) {
+                                cjs_readers.entry(efid).or_default().push(ci);
+                            }
+                            if let Some(ex) = cjs_exports.get(&efid) {
+                                if let Some(&ntags) = ex.named_tags.get(&psym) {
+                                    changed |= merge_val_tags(&mut val_tags, res, ntags);
+                                }
+                                if prop == "default" {
+                                    changed |= merge_val_tags(&mut val_tags, res, ex.direct_tags);
+                                }
+                            }
+                        });
                     }
-                }
-                Op::Call {
-                    callee,
-                    args,
-                    kind: CallKind::Direct | CallKind::Dynamic,
-                    ..
-                } if args.len() == 1 => {
-                    if let Some(res) = inst.result {
-                        let arg0 = args[0];
-                        let pa0 = peel_movs(module, arg0);
-                        if let Some(ts) =
-                            val_tags.get(&arg0).or_else(|| val_tags.get(&pa0)).cloned()
-                        {
-                            changed |= insert_all(val_tags.entry(res).or_default(), &ts);
-                        }
-                        if let Some(rs) = req_targets
-                            .get(&arg0)
-                            .or_else(|| req_targets.get(&pa0))
-                            .cloned()
-                        {
-                            changed |= extend_funcs(req_targets.entry(res).or_default(), &rs);
-                        }
-                        let _ = callee;
-                    }
-                }
-                Op::Call {
-                    callee,
-                    kind: CallKind::New | CallKind::NewSpread,
-                    ..
-                } => {
-                    if let Some(res) = inst.result {
-                        let pc = peel_movs(module, *callee);
-                        if val_tags
-                            .get(callee)
-                            .or_else(|| val_tags.get(&pc))
-                            .is_some_and(|s| s.contains(&RnCarrierTag::NativeEventEmitter))
-                        {
-                            changed |= val_tags
-                                .entry(res)
-                                .or_default()
-                                .insert(RnCarrierTag::NativeEventEmitter);
-                        }
-                    }
-                }
-                Op::PutLexVar {
-                    slot, value, kind, ..
-                } if *kind != LexEnvKind::Patch => {
-                    let pv = peel_movs(module, *value);
-                    if let Some(ts) = val_tags.get(value).or_else(|| val_tags.get(&pv)).cloned() {
-                        for &eid in lex_env.env_ids_at(iid) {
-                            changed |= insert_all(lex_tags.entry((eid, *slot)).or_default(), &ts);
-                        }
-                    }
-                    if let Some(rs) = req_targets
-                        .get(value)
-                        .or_else(|| req_targets.get(&pv))
-                        .cloned()
+
+                    if this_obj_vals.contains(&object)
+                        && let Some(&ctags) = class_prop_tags.get(&(f_cid, psym))
                     {
-                        for &eid in lex_env.env_ids_at(iid) {
-                            changed |= extend_funcs(lex_reqs.entry((eid, *slot)).or_default(), &rs);
+                        changed |= merge_val_tags(&mut val_tags, res, ctags);
+                    }
+
+                    if changed {
+                        wake_readers(readers.val.get(&res), &mut worklist);
+                    }
+                }
+            }
+            Op::StoreProp { .. }
+            | Op::StoreOwnPropName { .. }
+            | Op::StorePropDyn { .. }
+            | Op::StoreOwnPropDyn { .. }
+            | Op::Return { value: Some(_) } => {
+                let mut direct_export_val = None;
+                if let Op::Return { value: Some(rv) } = &inst.op {
+                    if cjs_shapes.contains_key(&fid) {
+                        direct_export_val = Some(*rv);
+                    }
+                } else if let Some(st) = cjs_store_parts(module, &inst.op) {
+                    let ts = lookup_val_tags(&val_tags, st.value);
+                    if this_obj_vals.contains(&st.object)
+                        && !ts.is_empty()
+                        && class_prop_tags
+                            .entry((f_cid, st.prop))
+                            .or_default()
+                            .union_with(ts)
+                    {
+                        wake_readers(class_prop_readers.get(&(f_cid, st.prop)), &mut worklist);
+                    }
+                    if let Some(shape) = cjs_shapes.get(&fid) {
+                        if shape.is_direct_export(module, st.object, st.prop) {
+                            direct_export_val = Some(st.value);
+                        } else if shape.is_named_export(module, st.object, st.prop)
+                            && !ts.is_empty()
+                        {
+                            let dst = cjs_exports.entry(fid).or_default();
+                            let mut changed =
+                                dst.named_tags.entry(st.prop).or_default().union_with(ts);
+                            if sym_str(module, st.prop) == "default" {
+                                changed |= dst.direct_tags.union_with(ts);
+                            }
+                            if changed {
+                                wake_readers(cjs_readers.get(&fid), &mut worklist);
+                            }
                         }
                     }
                 }
-                Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
-                    if let Some(res) = inst.result {
-                        for &eid in lex_env.env_ids_at(iid) {
-                            if let Some(ts) = lex_tags.get(&(eid, *slot)).cloned() {
-                                changed |= insert_all(val_tags.entry(res).or_default(), &ts);
-                            }
-                            if let Some(rs) = lex_reqs.get(&(eid, *slot)).cloned() {
-                                changed |= extend_funcs(req_targets.entry(res).or_default(), &rs);
-                            }
+                if let Some(ev) = direct_export_val
+                    && merge_cjs_direct_export(
+                        fid,
+                        ci,
+                        lookup_val_tags(&val_tags, ev),
+                        req_targets.get(&ev),
+                        &req_groups,
+                        &cjs_entry_funcs,
+                        &mut cjs_exports,
+                        &mut subscribed_cjs,
+                        &mut cjs_readers,
+                    )
+                {
+                    wake_readers(cjs_readers.get(&fid), &mut worklist);
+                }
+            }
+            Op::Call {
+                callee,
+                kind: CallKind::New | CallKind::NewSpread,
+                ..
+            } => {
+                if let Some(res) = inst.result
+                    && lookup_val_tags(&val_tags, *callee)
+                        .contains(RnCarrierTag::NativeEventEmitter)
+                    && insert_val_tag(&mut val_tags, res, RnCarrierTag::NativeEventEmitter)
+                {
+                    wake_readers(readers.val.get(&res), &mut worklist);
+                }
+            }
+            Op::PutLexVar {
+                slot, value, kind, ..
+            } if *kind != LexEnvKind::Patch => {
+                let ts = lookup_val_tags(&val_tags, *value);
+                let rs = req_targets.get(value).filter(|s| !s.is_empty());
+                if !ts.is_empty() || rs.is_some() {
+                    for &eid in lex_env.env_ids_at(iid) {
+                        let dst = lex_slots.entry((eid, *slot)).or_default();
+                        if dst.tags.union_with(ts) | rs.is_some_and(|s| dst.reqs.merge_set(s)) {
+                            wake_readers(readers.lex.get(&(eid, *slot)), &mut worklist);
                         }
                     }
                 }
-                Op::StoreModuleVar { index, value } => {
-                    let pv = peel_movs(module, *value);
+            }
+            Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
+                if let Some(res) = inst.result {
+                    let mut changed = false;
+                    for &eid in lex_env.env_ids_at(iid) {
+                        if let Some(st) = lex_slots.get(&(eid, *slot)) {
+                            changed |= merge_val_tags(&mut val_tags, res, st.tags)
+                                | merge_val_sat_set(&mut req_targets, res, &st.reqs);
+                        }
+                    }
+                    if changed {
+                        wake_readers(readers.val.get(&res), &mut worklist);
+                    }
+                }
+            }
+            Op::StoreModuleVar { index, value } => {
+                let ts = lookup_val_tags(&val_tags, *value);
+                let rs = req_targets.get(value).filter(|s| !s.is_empty());
+                if !ts.is_empty() || rs.is_some() {
                     let sr = ModuleSlotRef {
                         class_id: f_cid,
                         slot: *index,
                     };
-                    if let Some(ts) = val_tags.get(value).or_else(|| val_tags.get(&pv)).cloned() {
-                        changed |= insert_all(mod_tags.entry(sr).or_default(), &ts);
-                    }
-                    if let Some(rs) = req_targets
-                        .get(value)
-                        .or_else(|| req_targets.get(&pv))
-                        .cloned()
-                    {
-                        changed |= extend_funcs(mod_reqs.entry(sr).or_default(), &rs);
+                    let dst = mod_slots.entry(sr).or_default();
+                    if dst.tags.union_with(ts) | rs.is_some_and(|s| dst.reqs.merge_set(s)) {
+                        wake_readers(readers.module.get(&sr), &mut worklist);
                     }
                 }
-                Op::LoadModuleVar { index, kind } => {
-                    if let Some(res) = inst.result {
-                        if kind.is_local() {
-                            let sr = ModuleSlotRef {
-                                class_id: f_cid,
-                                slot: *index,
-                            };
-                            if let Some(ts) = mod_tags.get(&sr).cloned() {
-                                changed |= insert_all(val_tags.entry(res).or_default(), &ts);
-                            }
-                            if let Some(rs) = mod_reqs.get(&sr).cloned() {
-                                changed |= extend_funcs(req_targets.entry(res).or_default(), &rs);
-                            }
-                        } else if let Some(ext) = links.external_load(f_cid, *index) {
-                            for &sr in &ext.slots {
-                                if let Some(ts) = mod_tags.get(&sr).cloned() {
-                                    changed |= insert_all(val_tags.entry(res).or_default(), &ts);
-                                }
-                                if let Some(rs) = mod_reqs.get(&sr).cloned() {
-                                    changed |=
-                                        extend_funcs(req_targets.entry(res).or_default(), &rs);
-                                }
-                            }
+            }
+            Op::LoadModuleVar { index, kind } => {
+                if let Some(res) = inst.result {
+                    let mut changed = false;
+                    for_each_loaded_mod_slot(links, f_cid, *index, kind.is_local(), |sr| {
+                        if let Some(st) = mod_slots.get(&sr) {
+                            changed |= merge_val_tags(&mut val_tags, res, st.tags)
+                                | merge_val_sat_set(&mut req_targets, res, &st.reqs);
+                        }
+                    });
+                    if changed {
+                        wake_readers(readers.val.get(&res), &mut worklist);
+                    }
+                }
+            }
+            Op::RequireModule { specifier } => {
+                if let Some(res) = inst.result {
+                    let mut changed = false;
+                    for efid in links.resolve_require_module(module, Some(fid), *specifier) {
+                        if let Some(ex) = cjs_exports.get(&efid) {
+                            changed |= merge_val_tags(&mut val_tags, res, ex.direct_tags);
                         }
                     }
+                    if changed {
+                        wake_readers(readers.val.get(&res), &mut worklist);
+                    }
                 }
-                _ => {}
             }
-        }
-        if !changed {
-            break;
+            _ => {}
         }
     }
 
@@ -1115,75 +1084,46 @@ fn propagate_rn_carriers(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "property carrier propagation combines global/package, CJS export, and class-property sources"
+    reason = "CJS re-export merger expands interned require groups and updates subscriptions in place"
 )]
-fn propagate_prop_load(
-    module: &Module,
-    fd: &FunctionData,
-    f_cid: ClassId,
-    is_metro_factory: bool,
-    object: ValueId,
-    prop: &str,
-    prop_sym: Option<Sym>,
-    res: ValueId,
-    cjs_exports: &BTreeMap<FuncId, CjsCarrierExports>,
-    class_prop_tags: &BTreeMap<(ClassId, Sym), BTreeSet<RnCarrierTag>>,
-    val_tags: &mut BTreeMap<ValueId, BTreeSet<RnCarrierTag>>,
-    req_targets: &mut BTreeMap<ValueId, Vec<FuncId>>,
+fn merge_cjs_direct_export(
+    entry_func: FuncId,
+    ci: u32,
+    tags: RnCarrierTagSet,
+    reexport_reqs: Option<&GroupIdSet>,
+    req_groups: &FuncGroupTable,
+    all_cjs_entries: &[FuncId],
+    cjs_exports: &mut DetHashMap<FuncId, CjsCarrierExports>,
+    subscribed_cjs: &mut DetHashSet<(u32, FuncId)>,
+    cjs_readers: &mut DetHashMap<FuncId, Vec<u32>>,
 ) -> bool {
-    let mut changed = false;
-    let obj_root = peel_movs(module, object);
-
-    if prop == "default" {
-        if let Some(ts) = val_tags
-            .get(&object)
-            .or_else(|| val_tags.get(&obj_root))
-            .cloned()
-        {
-            changed |= insert_all(val_tags.entry(res).or_default(), &ts);
-        }
-        if let Some(rs) = req_targets
-            .get(&object)
-            .or_else(|| req_targets.get(&obj_root))
-            .cloned()
-        {
-            changed |= extend_funcs(req_targets.entry(res).or_default(), &rs);
-        }
-    } else if let Some(tag) = tag_for_rn_prop(prop) {
-        let is_rn_or_global = is_global_like_obj(module, fd, is_metro_factory, obj_root)
-            || val_tags
-                .get(&object)
-                .or_else(|| val_tags.get(&obj_root))
-                .is_some_and(|s| s.contains(&RnCarrierTag::ReactNativePkg));
-        if is_rn_or_global {
-            changed |= val_tags.entry(res).or_default().insert(tag);
-        }
-    }
-
-    if let Some(targets) = req_targets
-        .get(&object)
-        .or_else(|| req_targets.get(&obj_root))
-        .cloned()
-    {
-        for efid in targets {
-            if let Some(ex) = cjs_exports.get(&efid) {
-                if let Some(ntags) = ex.named_tags.get(prop) {
-                    changed |= insert_all(val_tags.entry(res).or_default(), ntags);
+    let mut changed = !tags.is_empty()
+        && cjs_exports
+            .entry(entry_func)
+            .or_default()
+            .direct_tags
+            .union_with(tags);
+    if let Some(rset) = reexport_reqs {
+        rset.for_each_func(req_groups, all_cjs_entries, |target_efid| {
+            if target_efid == entry_func {
+                return;
+            }
+            if subscribed_cjs.insert((ci, target_efid)) {
+                cjs_readers.entry(target_efid).or_default().push(ci);
+            }
+            if let Some(src_ex) = cjs_exports.get(&target_efid).cloned() {
+                let dst = cjs_exports.entry(entry_func).or_default();
+                if !src_ex.direct_tags.is_empty() {
+                    changed |= dst.direct_tags.union_with(src_ex.direct_tags);
                 }
-                if prop == "default" {
-                    changed |= insert_all(val_tags.entry(res).or_default(), &ex.direct_tags);
+                for (psym, ptags) in src_ex.named_tags {
+                    if !ptags.is_empty() {
+                        changed |= dst.named_tags.entry(psym).or_default().union_with(ptags);
+                    }
                 }
             }
-        }
+        });
     }
-
-    if let Some(psym) = prop_sym
-        && is_this_param(module, fd, obj_root)
-        && let Some(ts) = class_prop_tags.get(&(f_cid, psym))
-    {
-        changed |= insert_all(val_tags.entry(res).or_default(), ts);
-    }
-
     changed
 }
 
@@ -1192,15 +1132,10 @@ fn is_native_modules_object(
     links: &ModuleLinkTable,
     interop_idx: &mut InteropCalleeIndex<'_>,
     caller: FuncId,
-    object: ValueId,
-    val_tags: &BTreeMap<ValueId, BTreeSet<RnCarrierTag>>,
+    root: ValueId,
+    val_tags: &DetHashMap<ValueId, RnCarrierTagSet>,
 ) -> bool {
-    let root = peel_movs(module, object);
-    if val_tags
-        .get(&object)
-        .or_else(|| val_tags.get(&root))
-        .is_some_and(|s| s.contains(&RnCarrierTag::NativeModules))
-    {
+    if lookup_val_tags(val_tags, root).contains(RnCarrierTag::NativeModules) {
         return true;
     }
     resolve_rn_callee_name_indexed(module, links, interop_idx, caller, root).is_some_and(|c| {
@@ -1257,8 +1192,7 @@ fn is_interop_wrapper_name(name: &str) -> bool {
         || name.ends_with(".importAll")
 }
 
-fn inst_prop_load(module: &Module, val: ValueId) -> Option<(ValueId, &str)> {
-    let root = peel_movs(module, val);
+fn inst_prop_load(module: &Module, root: ValueId) -> Option<(ValueId, &str)> {
     let ValueDef::Inst(iid) = module.value(root)?.def else {
         return None;
     };
@@ -1271,16 +1205,12 @@ fn inst_prop_load(module: &Module, val: ValueId) -> Option<(ValueId, &str)> {
 
 fn is_turbo_lookup_call(
     module: &Module,
-    callee: ValueId,
+    callee_root: ValueId,
+    movs: &FuncMovRoots,
     cname: Option<&str>,
-    val_tags: &BTreeMap<ValueId, BTreeSet<RnCarrierTag>>,
+    val_tags: &DetHashMap<ValueId, RnCarrierTagSet>,
 ) -> bool {
-    let root = peel_movs(module, callee);
-    if val_tags
-        .get(&callee)
-        .or_else(|| val_tags.get(&root))
-        .is_some_and(|s| s.contains(&RnCarrierTag::TurboModuleProxyFn))
-    {
+    if lookup_val_tags(val_tags, callee_root).contains(RnCarrierTag::TurboModuleProxyFn) {
         return true;
     }
     if cname.is_some_and(|c| {
@@ -1298,20 +1228,16 @@ fn is_turbo_lookup_call(
         return true;
     }
 
-    let Some((object, prop)) = inst_prop_load(module, callee) else {
+    let Some((object, prop)) = inst_prop_load(module, callee_root) else {
         return false;
     };
     if !matches!(prop, "get" | "getEnforcing") {
         return false;
     }
-    let obj_root = peel_movs(module, object);
-    if val_tags
-        .get(&object)
-        .or_else(|| val_tags.get(&obj_root))
-        .is_some_and(|s| s.contains(&RnCarrierTag::TurboModuleRegistry))
-    {
+    if lookup_val_tags(val_tags, object).contains(RnCarrierTag::TurboModuleRegistry) {
         return true;
     }
+    let obj_root = movs.peel(object);
     matches!(
         module
             .value(obj_root)
@@ -1326,10 +1252,10 @@ fn is_turbo_lookup_call(
 
 fn classify_event_listener_call(
     module: &Module,
-    callee: ValueId,
+    callee_root: ValueId,
     cname: Option<&str>,
-    val_tags: &BTreeMap<ValueId, BTreeSet<RnCarrierTag>>,
-) -> Option<bool> {
+    val_tags: &DetHashMap<ValueId, RnCarrierTagSet>,
+) -> Option<EventEmitterKind> {
     if cname.is_some_and(|c| {
         matches!(
             c,
@@ -1340,24 +1266,23 @@ fn classify_event_listener_call(
         ) || c.ends_with(".DeviceEventEmitter.addListener")
             || c.ends_with(".RCTDeviceEventEmitter.addListener")
     }) {
-        return Some(true);
+        return Some(EventEmitterKind::Device);
     }
     if cname.is_some_and(|c| {
         c == "NativeEventEmitter.addListener" || c.ends_with(".NativeEventEmitter.addListener")
     }) {
-        return Some(false);
+        return Some(EventEmitterKind::Native);
     }
 
-    let (object, prop) = inst_prop_load(module, callee)?;
+    let (object, prop) = inst_prop_load(module, callee_root)?;
     if prop != "addListener" {
         return None;
     }
-    let obj_root = peel_movs(module, object);
-    let tags = val_tags.get(&object).or_else(|| val_tags.get(&obj_root))?;
-    if tags.contains(&RnCarrierTag::DeviceEventEmitter) {
-        Some(true)
-    } else if tags.contains(&RnCarrierTag::NativeEventEmitter) {
-        Some(false)
+    let tags = lookup_val_tags(val_tags, object);
+    if tags.contains(RnCarrierTag::DeviceEventEmitter) {
+        Some(EventEmitterKind::Device)
+    } else if tags.contains(RnCarrierTag::NativeEventEmitter) {
+        Some(EventEmitterKind::Native)
     } else {
         None
     }
@@ -1365,9 +1290,9 @@ fn classify_event_listener_call(
 
 fn is_event_emit_call(
     module: &Module,
-    callee: ValueId,
+    callee_root: ValueId,
     cname: Option<&str>,
-    val_tags: &BTreeMap<ValueId, BTreeSet<RnCarrierTag>>,
+    val_tags: &DetHashMap<ValueId, RnCarrierTagSet>,
 ) -> bool {
     if cname.is_some_and(|c| {
         matches!(
@@ -1382,17 +1307,13 @@ fn is_event_emit_call(
         return true;
     }
 
-    let Some((object, prop)) = inst_prop_load(module, callee) else {
+    let Some((object, prop)) = inst_prop_load(module, callee_root) else {
         return false;
     };
     if prop != "emit" {
         return false;
     }
-    let obj_root = peel_movs(module, object);
-    val_tags
-        .get(&object)
-        .or_else(|| val_tags.get(&obj_root))
-        .is_some_and(|s| s.contains(&RnCarrierTag::DeviceEventEmitter))
+    lookup_val_tags(val_tags, object).contains(RnCarrierTag::DeviceEventEmitter)
 }
 
 fn tag_for_external_import(module: &Module, spec_sym: Sym, imp_sym: Sym) -> Option<RnCarrierTag> {
@@ -1489,26 +1410,6 @@ fn is_valid_native_module_prop(prop: &str) -> bool {
             prop,
             "default" | "__esModule" | "prototype" | "constructor" | "toString" | "valueOf"
         )
-}
-
-fn insert_all(dst: &mut BTreeSet<RnCarrierTag>, src: &BTreeSet<RnCarrierTag>) -> bool {
-    let before = dst.len();
-    dst.extend(src.iter().copied());
-    dst.len() != before
-}
-
-fn extend_funcs(dst: &mut Vec<FuncId>, src: &[FuncId]) -> bool {
-    let mut added = false;
-    for &f in src {
-        if !dst.contains(&f) && dst.len() < 32 {
-            dst.push(f);
-            added = true;
-        }
-    }
-    if added {
-        dst.sort_unstable();
-    }
-    added
 }
 
 #[cfg(test)]

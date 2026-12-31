@@ -8,13 +8,13 @@
 
 use erek_ir::consts::{Const, LitMethodKind};
 use erek_ir::frame::FrameAbi;
-use erek_ir::function::{Block, FunctionData, Inst, Value, ValueDef};
+use erek_ir::function::{Block, Edge, EdgeKind, FunctionData, Inst, Value, ValueDef};
 use erek_ir::id::{BlockId, ClassId, ConstId, FuncId, InstId, Sym, ValueId};
 use erek_ir::module::{
     ClassData, ClassRole, EsModule, ExportDecl, FuncRole, FunctionKind, ImportDecl, Module,
     ModuleRecord, ModuleRecordKind, ModuleRequest,
 };
-use erek_ir::op::{CallKind, DefineClassData, EnvBase, LexEnvKind, ModuleVarKind, Op};
+use erek_ir::op::{CallKind, DefineClassData, EnvBase, LexEnvKind, ModuleVarKind, Op, PhiInput};
 use erek_ir::ty::Ty;
 
 pub struct IrTestBuilder {
@@ -47,6 +47,35 @@ impl IrTestBuilder {
         let cid = ClassId::new(self.module.classes.len() as u32);
         self.module.classes.push(cls);
         cid
+    }
+
+    pub fn add_normal_class(&mut self, class_name: &str) -> ClassId {
+        let desc = self.module.sym.intern(&format!("L{class_name};"));
+        let name = self.module.sym.intern(class_name);
+        let cid = ClassId::new(self.module.classes.len() as u32);
+        self.module.classes.push(ClassData::new(desc, name));
+        cid
+    }
+
+    pub fn add_fn(&mut self, c: ClassId, s: &str, n: usize) -> (FuncId, BlockId, Vec<ValueId>) {
+        let k = FunctionKind::Function;
+        let a = FrameAbi::HERMES_DEFAULT;
+        self.add_func(c, s, k, FuncRole::Normal, a, n)
+    }
+
+    pub fn add_cjs_fn(&mut self, rel: &str, id: u32) -> (FuncId, BlockId, Vec<ValueId>) {
+        let cid = self.add_esm_class(rel);
+        let (f, b, p) = self.add_fn(cid, rel, 7);
+        let (name, module_id) = (self.intern(rel), Some(id));
+        let (owner_class, entry_func) = (Some(cid), Some(f));
+        let kind = ModuleRecordKind::Cjs { module_id };
+        self.module.add_module_record(ModuleRecord {
+            name,
+            owner_class,
+            entry_func,
+            kind,
+        });
+        (f, b, p)
     }
 
     pub fn attach_esm_record(
@@ -351,6 +380,164 @@ impl IrTestBuilder {
         self.emit_void(block, Op::StoreModuleVar { index, value: val });
     }
 
+    pub fn mov(&mut self, block: BlockId, src: ValueId) -> ValueId {
+        self.emit_val(block, Op::Mov { src }).1
+    }
+
+    pub fn load_prop_dyn_str(&mut self, b: BlockId, object: ValueId, prop: &str) -> ValueId {
+        let key = self.const_str(b, prop);
+        self.load_prop_dyn(b, object, key)
+    }
+
+    pub fn store_prop_dyn_str(&mut self, b: BlockId, object: ValueId, prop: &str, value: ValueId) {
+        let key = self.const_str(b, prop);
+        self.emit_void(b, Op::StorePropDyn { object, key, value });
+    }
+
+    pub fn require_id(&mut self, b: BlockId, id: u32) -> ValueId {
+        let specifier = self.const_i32(b, id);
+        self.emit_val(b, Op::RequireModule { specifier }).1
+    }
+
+    pub fn add_block(&mut self, fid: FuncId) -> BlockId {
+        let bid = BlockId::new(self.module.blocks.len() as u32);
+        let (preds, insts) = (Vec::new(), Vec::new());
+        self.module.blocks.push(Block { preds, insts });
+        self.module.functions[fid.index()].blocks.push(bid);
+        bid
+    }
+
+    pub fn branch(&mut self, from: BlockId, dest: BlockId) {
+        self.emit_void(from, Op::Branch { dest });
+        let kind = EdgeKind::Normal;
+        self.module.blocks[dest.index()]
+            .preds
+            .push(Edge { from, kind });
+    }
+
+    pub fn cond_branch(&mut self, from: BlockId, cond: ValueId, t: BlockId, f: BlockId) {
+        let (true_dest, false_dest, kind) = (t, f, EdgeKind::Normal);
+        self.emit_void(
+            from,
+            Op::CondBranch {
+                cond,
+                true_dest,
+                false_dest,
+            },
+        );
+        for d in [t, f] {
+            self.module.blocks[d.index()]
+                .preds
+                .push(Edge { from, kind });
+        }
+    }
+
+    pub fn next_cond_arm(&mut self, f: FuncId, cur: &mut BlockId, split: bool) -> BlockId {
+        if !split {
+            return *cur;
+        }
+        let cid = self.module.consts.intern(Const::Bool(false));
+        let cond = self.emit_val(*cur, Op::LoadConst(cid)).1;
+        let (arm, next) = (self.add_block(f), self.add_block(f));
+        self.cond_branch(*cur, cond, arm, next);
+        *cur = next;
+        arm
+    }
+
+    pub fn cyclic_phi_hop(&mut self, f: FuncId, b0: BlockId, v0: ValueId) -> (BlockId, ValueId) {
+        let cid = self.module.consts.intern(Const::Bool(false));
+        let cond = self.emit_val(b0, Op::LoadConst(cid)).1;
+        let [b_exit, b_latch, b_hdr] = std::array::from_fn(|_| self.add_block(f));
+        self.branch(b0, b_hdr);
+        let (phi_iid, phi_v) = self.emit_val(b_hdr, Op::Phi { entries: vec![] });
+        self.cond_branch(b_hdr, cond, b_latch, b_exit);
+        let back_v = self.mov(b_latch, phi_v);
+        self.branch(b_latch, b_hdr);
+        let entries = vec![PhiInput::normal(b0, v0), PhiInput::normal(b_latch, back_v)];
+        self.module.insts[phi_iid.index()].op = Op::Phi { entries };
+        (b_exit, self.mov(b_exit, phi_v))
+    }
+
+    pub fn add_reverse_cjs_reexport_chain(&mut self, prefix: &str, start_id: u32, count: u32) {
+        for mid in start_id..(start_id + count) {
+            let (f, b, p) = self.add_cjs_fn(&format!("src/{prefix}_{mid}.js"), mid);
+            let next_mod = self.require_id(b, mid + 1);
+            let (b_exit, cyc_mod) = self.cyclic_phi_hop(f, b, next_mod);
+            self.store_prop(b_exit, p[5], "exports", cyc_mod);
+            self.ret(b_exit, Some(cyc_mod));
+        }
+    }
+
+    pub fn build_reverse_esm_chain(
+        &mut self,
+        prefix: &str,
+        stages: usize,
+        tail_imports: &[(&str, &str, &str)],
+        consume_fn: impl FnOnce(&mut Self, BlockId, ValueId),
+        produce_fn: impl FnOnce(&mut Self, FuncId, BlockId) -> (BlockId, ValueId),
+    ) {
+        let cids: Vec<_> = (0..stages)
+            .map(|k| self.add_esm_class(&format!("src/{prefix}_{k}.js")))
+            .collect();
+        let mut consumer = Some(consume_fn);
+        let exports = [("out_slot", "v"), ("scratch", "scratch")];
+        for (k, &cid) in cids.iter().enumerate().take(stages - 1) {
+            let use_lex = k % 2 == 0;
+            let (f_h, b_h, _) = self.add_fn(cid, "stage_helper", 0);
+            let (f_e, b_e, _) = self.add_fn(cid, "func_main_0", 0);
+            self.module.functions[f_e.index()].role = FuncRole::ModuleInit;
+            let (rel, next_req) = (
+                format!("src/{prefix}_{k}.js"),
+                format!("./{prefix}_{}.js", k + 1),
+            );
+            self.attach_esm_record(cid, &rel, f_e, &[("in_slot", "v", &next_req)], &exports);
+            let v_in = if use_lex {
+                self.get_lex(b_h, 0, 0)
+            } else {
+                let kind = ModuleVarKind::Local;
+                self.emit_val(b_h, Op::LoadModuleVar { index: 1, kind }).1
+            };
+            let (b_end, v_cyc) = self.cyclic_phi_hop(f_h, b_h, v_in);
+            if use_lex {
+                self.put_lex(b_end, 0, 0, v_cyc);
+            } else {
+                self.store_local_var(b_end, 1, v_cyc);
+            }
+            if let Some(consume) = consumer.take() {
+                consume(self, b_end, v_cyc);
+            } else {
+                let v_out = self.mov(b_end, v_cyc);
+                self.store_local_var(b_end, 0, v_out);
+                self.ret(b_end, None);
+            }
+            let ext_v = self.load_external_var(b_e, 0);
+            let ext_mov = self.mov(b_e, ext_v);
+            if use_lex {
+                let _ = self.new_lex_env(b_e, 1);
+                self.put_lex(b_e, 0, 0, ext_mov);
+            } else {
+                self.store_local_var(b_e, 1, ext_mov);
+            }
+            let (h_cls, undef) = (self.define_func(b_e, f_h, 0), self.const_undef(b_e));
+            let _ = self.call(b_e, h_cls, Some(undef), Vec::new());
+            self.ret(b_e, None);
+        }
+        let last = stages - 1;
+        let (f_last, b_last, _) = self.add_fn(cids[last], "func_main_0", 0);
+        self.module.functions[f_last.index()].role = FuncRole::ModuleInit;
+        let (last_rel, out) = (format!("src/{prefix}_{last}.js"), [("out_slot", "v")]);
+        self.attach_esm_record(cids[last], &last_rel, f_last, tail_imports, &out);
+        let (b_end, seed_val) = produce_fn(self, f_last, b_last);
+        self.store_local_var(b_end, 0, seed_val);
+        self.ret(b_end, None);
+    }
+
+    pub fn call_global(&mut self, block: BlockId, name: &str, args: Vec<ValueId>) -> ValueId {
+        let f = self.get_global(block, name);
+        let undef = self.const_undef(block);
+        self.call(block, f, Some(undef), args)
+    }
+
     pub fn call(
         &mut self,
         block: BlockId,
@@ -370,6 +557,22 @@ impl IrTestBuilder {
         .1
     }
 
+    pub fn call_m(&mut self, b: BlockId, r: ValueId, m: &str, a: &[ValueId]) -> (InstId, ValueId) {
+        let f = self.load_prop(b, r, m);
+        let v = self.call(b, f, Some(r), a.to_vec());
+        (InstId::new(self.module.insts.len() as u32 - 1), v)
+    }
+
+    pub fn call_m_s(&mut self, b: BlockId, r: ValueId, m: &str, k: &str) -> (InstId, ValueId) {
+        let kv = self.const_str(b, k);
+        self.call_m(b, r, m, &[kv])
+    }
+
+    pub fn call_m_kv(&mut self, b: BlockId, r: ValueId, m: &str, k: &str, v: ValueId) -> ValueId {
+        let kv = self.const_str(b, k);
+        self.call_m(b, r, m, &[kv, v]).1
+    }
+
     pub fn call_method(
         &mut self,
         block: BlockId,
@@ -377,8 +580,7 @@ impl IrTestBuilder {
         method: &str,
         args: Vec<ValueId>,
     ) -> ValueId {
-        let fn_v = self.load_prop(block, recv, method);
-        self.call(block, fn_v, Some(recv), args)
+        self.call_m(block, recv, method, &args).1
     }
 
     pub fn call_new(&mut self, block: BlockId, callee: ValueId, args: Vec<ValueId>) -> ValueId {

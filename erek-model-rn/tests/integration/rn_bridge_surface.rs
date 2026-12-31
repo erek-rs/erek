@@ -9,7 +9,7 @@ use erek_analysis::bridge::{
     AnalysisPlatform, BridgeEventEmitSite, BridgeEventPayload, BridgeModuleExport, BridgeSurface,
     link_bridge_modules,
 };
-use erek_analysis::callgraph::{CallGraph, ChannelDomain, ChannelRegistry};
+use erek_analysis::callgraph::{CallGraph, ChannelApiCall, ChannelDomain, ChannelRegistry};
 use erek_analysis::dataflow::pta::{PtaConfig, PtaParts, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::frame::FrameAbi;
@@ -19,7 +19,7 @@ use erek_ir::op::Op;
 use erek_ir::verify_module;
 use erek_model_rn::{
     RN_SPECIFIER_POLICY, RnAnalysisModel, RnChannelDomains, RnChannels, RnSymbols,
-    extract_rn_bridge_surface, recover_metro_modules,
+    build_rn_reactive_index, extract_rn_bridge_surface, recover_metro_modules,
 };
 
 #[test]
@@ -432,4 +432,156 @@ fn rn_analysis_model_links_guest_bridge_with_synthetic_host_exports() {
     assert_eq!(report.linked_bridge_modules, vec!["BridgeLauncher"]);
     assert_eq!(report.rewritten_import_sites, 1);
     assert_eq!(report.linked_event_channels, vec!["onPushSecret"]);
+}
+
+#[test]
+fn rn_bridge_surface_propagates_past_20_reverse_and_cyclic_carrier_hops() {
+    let mut b = IrTestBuilder::new();
+    let holder_cid = b.add_normal_class("BridgeHolder");
+    let (f_con, b_con, p_con) = b.add_fn(holder_cid, "consumeBridge", 0);
+    let (f_cb_dev, b_cb_dev, _) = b.add_fn(b.global_cid, "onDev", 1);
+    b.ret(b_cb_dev, None);
+    let (f_cb_nat, b_cb_nat, _) = b.add_fn(b.global_cid, "onNat", 1);
+    b.ret(b_cb_nat, None);
+    {
+        let this_v = p_con[0];
+        let tmr0 = b.load_prop(b_con, this_v, "tmr");
+        let nm0 = b.load_prop_dyn_str(b_con, this_v, "nm");
+        let dee = b.load_prop(b_con, this_v, "dee");
+        let nee = b.load_prop(b_con, this_v, "nee");
+        let (b1, tmr) = b.cyclic_phi_hop(f_con, b_con, tmr0);
+        let (b2, nm) = b.cyclic_phi_hop(f_con, b1, nm0);
+        b.store_prop(b2, this_v, "tmr", tmr);
+
+        let _ = b.call_m_s(b2, tmr, "getEnforcing", "DeepChainTurbo");
+        let _ = b.load_prop(b2, nm, "DeepChainNative");
+        let _ = b.load_prop_dyn_str(b2, nm, "DeepChainDynNative");
+        let cb_dev = b.define_func(b2, f_cb_dev, 1);
+        let _ = b.call_m_kv(b2, dee, "addListener", "deepDeviceEvent", cb_dev);
+        let cb_nat = b.define_func(b2, f_cb_nat, 1);
+        let _ = b.call_m_kv(b2, nee, "addListener", "deepNativeEvent", cb_nat);
+        let payload = b.const_str(b2, "payload");
+        let _ = b.call_m_kv(b2, dee, "emit", "deepGuestEmit", payload);
+        b.ret(b2, None);
+    }
+
+    let (f_seed, b_seed, p_seed) = b.add_fn(holder_cid, "seedBridge", 0);
+    {
+        let (this_v, bag) = (p_seed[0], b.get_lex(b_seed, 0, 0));
+        let wrapped = b.call_global(b_seed, "_interopRequireDefault", vec![bag]);
+        let def_bag = b.load_prop(b_seed, wrapped, "default");
+        let tmr = b.load_prop(b_seed, def_bag, "TurboModuleRegistry");
+        let nm = b.load_prop_dyn_str(b_seed, bag, "NativeModules");
+        let dee = b.load_prop(b_seed, bag, "DeviceEventEmitter");
+        let nee_ctor = b.load_prop(b_seed, bag, "NativeEventEmitter");
+        let seed_bridge = b.load_prop(b_seed, nm, "SeedBridge");
+        let nee = b.call_new(b_seed, nee_ctor, vec![seed_bridge]);
+        b.store_prop(b_seed, this_v, "tmr", tmr);
+        b.store_prop_dyn_str(b_seed, this_v, "nm", nm);
+        b.store_prop(b_seed, this_v, "dee", dee);
+        b.store_prop(b_seed, this_v, "nee", nee);
+        b.ret(b_seed, None);
+    }
+
+    b.build_reverse_esm_chain(
+        "bridge_hop",
+        22,
+        &[],
+        |b, b_leaf, bag| {
+            let _ = b.new_lex_env(b_leaf, 1);
+            b.put_lex(b_leaf, 0, 0, bag);
+            let holder = b.empty_object(b_leaf);
+            let seed_fn = b.define_func(b_leaf, f_seed, 0);
+            let con_fn = b.define_func(b_leaf, f_con, 0);
+            let _ = b.call(b_leaf, seed_fn, Some(holder), Vec::new());
+            let _ = b.call(b_leaf, con_fn, Some(holder), Vec::new());
+            b.ret(b_leaf, None);
+        },
+        |b, f_last, b_last| {
+            let req_bag = b.require_id(b_last, 500);
+            b.cyclic_phi_hop(f_last, b_last, req_bag)
+        },
+    );
+
+    b.add_reverse_cjs_reexport_chain("cjs_reexport", 500, 3);
+    let (f_leaf, b_leaf, p_leaf) = b.add_cjs_fn("src/cjs_leaf_503.js", 503);
+    let glob_obj = b.emit_val(b_leaf, Op::LoadGlobalObject).1;
+    let tmr0 = b.load_prop(b_leaf, glob_obj, "TurboModuleRegistry");
+    let nm0 = b.load_prop_dyn_str(b_leaf, glob_obj, "NativeModules");
+    let dee0 = b.get_global(b_leaf, "DeviceEventEmitter");
+    let nee0 = b.get_global(b_leaf, "NativeEventEmitter");
+    let (b_after, tmr) = b.cyclic_phi_hop(f_leaf, b_leaf, tmr0);
+    let ex_obj = b.load_prop(b_after, p_leaf[5], "exports");
+    b.store_prop(b_after, ex_obj, "TurboModuleRegistry", tmr);
+    b.store_prop_dyn_str(b_after, ex_obj, "NativeModules", nm0);
+    b.store_prop(b_after, p_leaf[6], "DeviceEventEmitter", dee0);
+    b.store_prop(b_after, p_leaf[6], "NativeEventEmitter", nee0);
+    b.ret(b_after, Some(p_leaf[6]));
+
+    assert!(verify_module(&b.module).is_ok());
+
+    let s = extract_rn_bridge_surface(&b.module);
+    let names: Vec<_> = s.module_imports.iter().map(|i| &*i.module_name).collect();
+    assert_eq!(names[..2], ["DeepChainTurbo", "DeepChainNative"]);
+    assert_eq!(names[2..], ["DeepChainDynNative", "SeedBridge"]);
+    assert!(s.module_imports[..3].iter().all(|i| i.func == f_con));
+    assert_eq!([s.event_listeners.len(), s.event_emits.len()], [2, 1]);
+    let (l0, l1) = (&s.event_listeners[0], &s.event_listeners[1]);
+    let e0 = &s.event_emits[0];
+    assert_eq!([l0.func, l1.func, e0.func], [f_con, f_con, f_con]);
+    assert_eq!(l0.event_name.as_deref(), Some("deepDeviceEvent"));
+    let bg = Some(RnSymbols::BRIDGE_PAYLOAD_GLOBAL);
+    assert_eq!(
+        [l0.unwired_payload_global, l1.unwired_payload_global],
+        [bg, None]
+    );
+    assert_eq!(l1.event_name.as_deref(), Some("deepNativeEvent"));
+    assert_eq!(e0.event_name.as_deref(), Some("deepGuestEmit"));
+}
+
+#[test]
+fn rn_reactive_index_mmkv_handle_propagates_past_20_reverse_and_cyclic_carrier_hops() {
+    let mut b = IrTestBuilder::new();
+    let (mut noop_iid, mut read_iid, mut write_iid) = (None, None, None);
+    b.build_reverse_esm_chain(
+        "mmkv_hop",
+        25,
+        &[],
+        |b, b_leaf, h_cyc| {
+            noop_iid = Some(b.call_m_s(b_leaf, h_cyc, "contains", "session_jwt").0);
+            let (riid, val) = b.call_m_s(b_leaf, h_cyc, "getString", "session_jwt");
+            read_iid = Some(riid);
+            b.ret(b_leaf, Some(val));
+        },
+        |b, f_last, b_last| {
+            let mmkv_ctor = b.get_global(b_last, "MMKV");
+            let s0 = b.call_new(b_last, mmkv_ctor, Vec::new());
+            let (b_end, s_cyc) = b.cyclic_phi_hop(f_last, b_last, s0);
+            let (k_w, secret) = (b.const_str(b_end, "session_jwt"), b.const_str(b_end, "tok"));
+            write_iid = Some(b.call_m(b_end, s_cyc, "set", &[k_w, secret]).0);
+            (b_end, s_cyc)
+        },
+    );
+
+    assert!(verify_module(&b.module).is_ok());
+
+    let links = ModuleLinkTable::build_with_policy(&b.module, None, RN_SPECIFIER_POLICY);
+    let idx = build_rn_reactive_index(&b.module, &links);
+    let (dom, key) = (
+        RnChannelDomains::default().async_storage,
+        b.module.sym.get("session_jwt"),
+    );
+    let (api, jwt) = (&idx.channel_api_calls, key.unwrap());
+    assert!(idx.cand_channel_handle_calls.is_empty());
+    assert_eq!(idx.channel_write_site_count[dom.idx()], 1);
+    assert!(matches!(
+        api.get(&write_iid.unwrap()),
+        Some(ChannelApiCall::Write { domain, key: Some(k), .. }) if *domain == dom && *k == jwt
+    ));
+    let (rd, noop) = (
+        ChannelApiCall::Read { domain: dom, key },
+        ChannelApiCall::PrimitiveNoop,
+    );
+    assert_eq!(api.get(&read_iid.unwrap()), Some(&rd));
+    assert_eq!(api.get(&noop_iid.unwrap()), Some(&noop));
 }

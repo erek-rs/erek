@@ -1428,23 +1428,37 @@ impl<'m> TaintProblem<'m> {
                             if flags == 0 {
                                 continue;
                             }
-                            if (flags & CALL_SPREAD) != 0
-                                && let Some(arr) =
-                                    crate::names::static_interop_varargs_spread(module, inst)
-                                        .map(|(_, a)| a)
-                                        .or_else(|| args.first().copied())
-                            {
-                                let (unk_empty, open_unk) = record_deref_sites(
-                                    arr,
-                                    cand,
-                                    SiteBucket::Unfiltered,
-                                    &mut raw_heap_by_site,
+                            if (flags & CALL_SPREAD) != 0 {
+                                let sp = crate::names::static_interop_varargs_spread(module, inst);
+                                let spread_args = sp.map_or_else(
+                                    || args.get(..1).unwrap_or(&[]),
+                                    |s| s.payload_args,
                                 );
-                                if unk_empty {
+                                let mut any_unk_empty = false;
+                                let mut any_open_unk = false;
+                                for &av in spread_args {
+                                    if sp.is_some()
+                                        && !crate::names::is_static_interop_varargs_array(
+                                            module, av,
+                                        )
+                                    {
+                                        record_operand_sites(av, cand, &mut raw_heap_by_site);
+                                        continue;
+                                    }
+                                    let (unk_empty, open_unk) = record_deref_sites(
+                                        av,
+                                        cand,
+                                        SiteBucket::Unfiltered,
+                                        &mut raw_heap_by_site,
+                                    );
+                                    any_unk_empty |= unk_empty;
+                                    any_open_unk |= open_unk;
+                                }
+                                if any_unk_empty {
                                     raw_all_unk_empty.push(cand);
                                     raw_unk_empty_unfiltered.push(cand);
                                 }
-                                if open_unk {
+                                if any_open_unk {
                                     raw_all_unk_esc.push(cand);
                                     raw_unk_esc_unfiltered.push(cand);
                                 }

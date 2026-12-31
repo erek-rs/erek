@@ -8,6 +8,7 @@ use erek_analysis::dataflow::StaticLexEnvIndex;
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::frame::FrameAbi;
 use erek_ir::module::{FuncRole, FunctionKind};
+use erek_ir::op::{Op, PhiInput};
 use erek_ir::verify_module;
 use erek_model_rn::{
     RN_SPECIFIER_POLICY, RnChannelDomains, RnSymbols, attach_rn_model, build_rn_reactive_index,
@@ -659,4 +660,191 @@ fn merged_ark_func0_is_not_scheduled_while_hermes_func1_module_init_runs() {
         !sinks.is_empty() && sinks.iter().all(|&s| s == "fetch"),
         "expected only fetch hits from Hermes FuncId(1), got: {sinks:?}"
     );
+}
+
+#[test]
+fn mmkv_taint_survives_24_reverse_and_cyclic_carrier_hops_and_isolates_keys() {
+    let run_case = |read_key: &str| -> usize {
+        let mut b = IrTestBuilder::new();
+        b.build_reverse_esm_chain(
+            "mmkv_taint_hop",
+            25,
+            &[],
+            |b, b_leaf, h_cyc| {
+                let loaded = b.call_m_s(b_leaf, h_cyc, "getString", read_key).1;
+                let _ = b.call_global(b_leaf, "fetch", vec![loaded]);
+                b.ret(b_leaf, None);
+            },
+            |b, f_last, b_last| {
+                let s0 = b.call_global(b_last, "createMMKV", Vec::new());
+                let (b_end, s_cyc) = b.cyclic_phi_hop(f_last, b_last, s0);
+                let clip = b.get_global(b_end, "Clipboard");
+                let secret = b.call_method(b_end, clip, "getString", Vec::new());
+                let _ = b.call_m_kv(b_end, s_cyc, "set", "session_jwt", secret);
+                (b_end, s_cyc)
+            },
+        );
+
+        assert!(verify_module(&b.module).is_ok());
+        let links = ModuleLinkTable::build_with_policy(&b.module, None, RN_SPECIFIER_POLICY);
+        let idx = build_rn_reactive_index(&b.module, &links);
+        assert!(idx.cand_channel_handle_calls.is_empty());
+
+        let mut cfg = TaintConfig::default();
+        attach_rn_model(&mut cfg);
+        let (src, sink) = ("Clipboard.getString".to_owned(), "fetch".to_owned());
+        cfg.sources.push(SourceSpec::CallReturn { name: src });
+        cfg.sinks.push(SinkSpec::Call { name: sink });
+        run_taint(&b.module, &cfg).hits.len()
+    };
+
+    assert_eq!(run_case("session_jwt"), 1);
+    assert_eq!(run_case("ui_theme"), 0);
+}
+
+#[test]
+fn cjs_require_callable_taint_survives_24_reverse_and_cyclic_carrier_hops() {
+    let run_case = |tainted_input: bool| -> usize {
+        let mut b = IrTestBuilder::new();
+        b.build_reverse_esm_chain(
+            "cjs_call_fn",
+            13,
+            &[("in_bag", "v", "./cjs_call_bag_0.js")],
+            |b, b_leaf, fn_cyc| {
+                let arg = if tainted_input {
+                    let clip = b.get_global(b_leaf, "Clipboard");
+                    b.call_method(b_leaf, clip, "getString", Vec::new())
+                } else {
+                    b.const_str(b_leaf, "void 0")
+                };
+                let undef = b.const_undef(b_leaf);
+                let _ = b.call(b_leaf, fn_cyc, Some(undef), vec![arg]);
+                b.ret(b_leaf, None);
+            },
+            |b, f_mid, b_mid| {
+                let ext_bag = b.load_external_var(b_mid, 0);
+                let wrapped = b.call_global(b_mid, "_interopRequireDefault", vec![ext_bag]);
+                let (b_end, bag_cyc) = b.cyclic_phi_hop(f_mid, b_mid, wrapped);
+                let def_bag = b.load_prop(b_end, bag_cyc, "default");
+                (b_end, b.load_prop_dyn_str(b_end, def_bag, "forwardToEval"))
+            },
+        );
+        b.build_reverse_esm_chain(
+            "cjs_call_bag",
+            12,
+            &[],
+            |b, b_leaf, bag_cyc| {
+                b.store_local_var(b_leaf, 0, bag_cyc);
+                b.ret(b_leaf, None);
+            },
+            |b, f_last, b_last| {
+                let req_bag = b.require_id(b_last, 700);
+                b.cyclic_phi_hop(f_last, b_last, req_bag)
+            },
+        );
+
+        b.add_reverse_cjs_reexport_chain("cjs_call_wrap", 700, 2);
+        let (f_leaf, b_leaf, p_leaf) = b.add_cjs_fn("src/cjs_call_leaf_702.js", 702);
+        let leaf_cid = b.module.functions[f_leaf.index()].class_id;
+        let (f_sink, b_sink, p_sink) = b.add_fn(leaf_cid, "forwardToEval", 1);
+        let _ = b.call_global(b_sink, "eval", vec![p_sink[1]]);
+        b.ret(b_sink, None);
+
+        let (b_store, b_load_ex) = (b.add_block(f_leaf), b.add_block(f_leaf));
+        b.branch(b_leaf, b_load_ex);
+        let ex_alias = b.load_prop(b_load_ex, p_leaf[5], "exports");
+        let sink_fn = b.define_func(b_load_ex, f_sink, 1);
+        b.branch(b_load_ex, b_store);
+        b.store_prop(b_store, ex_alias, "forwardToEval", sink_fn);
+        b.ret(b_store, Some(ex_alias));
+
+        assert!(verify_module(&b.module).is_ok());
+        let report = run_taint(&b.module, &rn_preset());
+        if tainted_input {
+            assert_eq!(report.hits.len(), 1);
+            assert_eq!(report.hits[0].sink, "eval");
+        }
+        report.hits.len()
+    };
+
+    assert_eq!(run_case(true), 1);
+    assert_eq!(run_case(false), 0);
+}
+
+#[test]
+fn colliding_cjs_module_ids_past_32_preserve_named_and_direct_callable_taint() {
+    let mut b = IrTestBuilder::new();
+    let (f_main, b_main, _) = b.add_fn(b.global_cid, "func_main_0", 0);
+    b.module.functions[f_main.index()].role = FuncRole::ModuleInit;
+    let (req0, clip0) = (b.require_id(b_main, 700), b.get_global(b_main, "Clipboard"));
+    let req1 = b.mov(b_main, req0);
+    let (b_end, req_cyc) = b.cyclic_phi_hop(f_main, b_main, req1);
+    let secret = b.call_m(b_end, clip0, "getString", &[]).1;
+    let prop_fn = b.load_prop(b_end, req_cyc, "forwardToEval");
+    let (named_fn, undef) = (b.mov(b_end, prop_fn), b.const_undef(b_end));
+    let _ = b.call(b_end, named_fn, Some(undef), vec![secret]);
+    let _ = b.call(b_end, req_cyc, Some(undef), vec![secret]);
+    b.ret(b_end, None);
+
+    for idx in 0..35u32 {
+        let (f_cjs, b_cjs, p_cjs) = b.add_cjs_fn(&format!("src/colliding_700_{idx}.js"), 700);
+        let (f_fn, b_fn, p_fn) = b.add_fn(b.module.functions[f_cjs.index()].class_id, "fn", 1);
+        if idx >= 33 {
+            let _ = b.call_global(b_fn, "eval", vec![p_fn[1]]);
+        }
+        b.ret(b_fn, None);
+        let raw_cls = b.define_func(b_cjs, f_fn, 1);
+        let cls = b.mov(b_cjs, raw_cls);
+        let (obj, prop, rv) = if idx == 33 {
+            (p_cjs[5], "exports", cls)
+        } else {
+            (p_cjs[6], "forwardToEval", p_cjs[6])
+        };
+        b.store_prop(b_cjs, obj, prop, cls);
+        b.ret(b_cjs, Some(rv));
+    }
+
+    assert!(verify_module(&b.module).is_ok());
+    let report = run_taint(&b.module, &rn_preset());
+    assert_eq!(report.hits.len(), 2);
+    assert!(report.hits.iter().all(|h| h.sink == "eval"));
+}
+
+#[test]
+fn pairwise_helper_cjs_modules_past_32_phi_arms_preserve_eval_callable_taint() {
+    let mut b = IrTestBuilder::new();
+    let mut fns = Vec::with_capacity(10);
+    for i in 0..10 {
+        let (f, bb, p) = b.add_fn(b.global_cid, &format!("fn_{i}"), 1);
+        let _ = (i == 9).then(|| b.call_global(bb, "eval", vec![p[1]]));
+        b.ret(bb, None);
+        fns.push(f);
+    }
+    let mut pairs = (0..9).flat_map(|i| ((i + 1)..9).map(move |j| (i, j)));
+    for idx in 0..33u32 {
+        let (_, b_cjs, p_cjs) = b.add_cjs_fn(&format!("src/pair_{idx}.js"), 800 + idx);
+        let (a, c) = pairs.next().filter(|_| idx < 32).unwrap_or((9, 9));
+        for k in [a, c].into_iter().take(2 - usize::from(idx == 32)) {
+            let cls = b.define_func(b_cjs, fns[k], 1);
+            b.store_prop(b_cjs, p_cjs[6], "run", cls);
+        }
+        b.ret(b_cjs, Some(p_cjs[6]));
+    }
+    let (f_main, mut cur, _) = b.add_fn(b.global_cid, "func_main_0", 0);
+    b.module.functions[f_main.index()].role = FuncRole::ModuleInit;
+    let (b_join, mut entries) = (b.add_block(f_main), Vec::with_capacity(33));
+    for idx in 0..33u32 {
+        let arm = b.next_cond_arm(f_main, &mut cur, idx < 32);
+        let req = b.require_id(arm, 800 + idx);
+        entries.push(PhiInput::normal(arm, b.load_prop(arm, req, "run")));
+        b.branch(arm, b_join);
+    }
+    let (_, run_fn) = b.emit_val(b_join, Op::Phi { entries });
+    let (clip, undef) = (b.get_global(b_join, "Clipboard"), b.const_undef(b_join));
+    let secret = b.call_m(b_join, clip, "getString", &[]).1;
+    let _ = b.call(b_join, run_fn, Some(undef), vec![secret]);
+    b.ret(b_join, None);
+    assert!(verify_module(&b.module).is_ok());
+    let hits = run_taint(&b.module, &rn_preset()).hits;
+    assert_eq!((hits.len(), hits[0].sink.as_str()), (1, "eval"));
 }

@@ -5262,3 +5262,126 @@ fn escaped_general_fresh_vs_interop_fresh_container_matches_dense_across_rungs()
         }
     }
 }
+
+#[test]
+fn static_interop_gap_edges_preserve_named_fields_writebacks_and_dual_jsruntime_invoke() {
+    use erek_ir::{ClassRole, Dialect, FrameAbi, FuncBuilder, StaticElemTy};
+    let (mut m, dyn_cid) = mk_esm_module("Ltest/InteropGap;");
+    let [s_sec, s_safe, s_tok] = ["secret", "safe", "token"].map(|s| m.sym.intern(s));
+    let [ph, pc, jh, jc] = ["posHit", "posCln", "jsrHit", "jsrCln"].map(|s| m.sym.intern(s));
+    let (s_ts, s_mn) = (m.sym.intern("TOK_SRC"), m.sym.intern("func_main_0"));
+    let (f_pm, b_pm) = add_fn_in(&mut m, dyn_cid, "posAndMut", FunctionKind::Function, 4);
+    let p_pm = m.functions[f_pm.index()].params[3];
+    for (k, sk) in [(s_sec, ph), (s_safe, pc)] {
+        let v = push_op(
+            &mut m,
+            b_pm,
+            Op::LoadProp {
+                object: p_pm,
+                name: k,
+            },
+            true,
+        )
+        .1;
+        call_sink(&mut m, b_pm, sk, v);
+    }
+    let v_tk = get_global(&mut m, b_pm, s_ts);
+    let st_tok = Op::StoreProp {
+        object: p_pm,
+        name: s_tok,
+        value: v_tk,
+    };
+    push_op(&mut m, b_pm, st_tok, false);
+    push_op(&mut m, b_pm, Op::Return { value: None }, false);
+    let (f_jsr, b_jsr) = add_fn_in(&mut m, dyn_cid, "jsrTwo", FunctionKind::Function, 5);
+    for (i, sk) in [(3, jh), (4, jc)] {
+        let pj = m.functions[f_jsr.index()].params[i];
+        call_sink(&mut m, b_jsr, sk, pj);
+    }
+    push_op(&mut m, b_jsr, Op::Return { value: None }, false);
+    let mut scls = |d| {
+        let (cid, s) = (ClassId::new(m.classes.len() as u32), m.sym.intern(d));
+        m.classes.push(ClassData::new(s, s));
+        cid
+    };
+    let (sg, esv) = (scls("Lpkg/ETSGLOBAL;"), scls("Lescompat/ESValue;"));
+    let (arc, jsr) = (
+        scls("[Lescompat/ESValue;"),
+        scls("Lstd/interop/js/JSRuntime;"),
+    );
+    m.classes[sg.index()].role = ClassRole::Global;
+    let (fk, sd) = (FunctionKind::Function, Dialect::StaticArkTS);
+    let mut ext = |c: ClassId, n, stat| {
+        let mut fd = FunctionData::with_dialect(c, m.sym.intern(n), fk, sd);
+        fd.is_external = true;
+        if stat {
+            fd.modifiers = Modifiers::STATIC;
+        }
+        let fid = FuncId::new(m.functions.len() as u32);
+        m.functions.push(fd);
+        m.classes[c.index()].methods.push(fid);
+        fid
+    };
+    let m_emp = ext(esv, "instantiateEmptyObject", true);
+    let (m_jinv, m_ssrc) = (ext(jsr, "invoke", true), ext(sg, "readStatSec", true));
+    let [m_set, m_get, m_inv] =
+        ["setProperty", "getProperty", "invoke"].map(|n| ext(esv, n, false));
+    let [m_oph, m_oah, m_oc] = ["outPosHit", "outArrHit", "outCln"].map(|n| ext(sg, n, true));
+    let abi = FrameAbi::for_static_arkts(true);
+    let mut b = FuncBuilder::in_class(&mut m, sg, s_mn, fk, sd, abi, &[]);
+    b.set_role(erek_ir::FuncRole::ModuleInit);
+    let [k_sec, k_safe, k_tok] = ["secret", "safe", "token"].map(|k| b.const_str(k));
+    let (v0, v1) = (b.const_i32(0), b.const_i32(1));
+    let [v_fn, v_cln, v_in, v_op, v_oa] = [0; 5].map(|_| b.call_static(m_emp, []));
+    let v_sec = b.call_static(m_ssrc, []);
+    b.call_virt(m_set, v_in, [k_sec, v_sec]);
+    let [r_pos, r_mp] = [v_in, v_op].map(|a| b.call_virt(m_inv, v_fn, [a]));
+    let [v_opt, v_ops] = [k_tok, k_safe].map(|k| b.call_virt(m_get, v_op, [k]));
+    b.call_static(m_oph, [v_opt]);
+    b.call_static(m_oc, [v_ops]);
+    let v_arr = b.new_array(arc, v1);
+    b.store_elem(v_arr, v0, v_oa, StaticElemTy::Ref);
+    let r_ma = b.call_virt(m_inv, v_fn, [v_arr]);
+    let v_oat = b.call_virt(m_get, v_oa, [k_tok]);
+    b.call_static(m_oah, [v_oat]);
+    let r_jsr = b.call_static(m_jinv, [v_fn, v_sec, v_cln]);
+    b.ret(None);
+    let _ = b.finish();
+    let iid = |v| InstId::new(m.insts.iter().position(|i| i.result == Some(v)).unwrap() as u32);
+    let [c_pos, c_mp, c_ma, c_jsr] = [r_pos, r_mp, r_ma, r_jsr].map(iid);
+    let platform = crate::platform::test_support::TestHostModel::new()
+        .with_view_edges(move |_, _, g| {
+            for (c, f) in [(c_pos, f_pm), (c_mp, f_pm), (c_ma, f_pm), (c_jsr, f_jsr)] {
+                g.entry(c).or_default().push(f);
+            }
+        })
+        .into_arc();
+    let pos = ["posHit", "jsrHit", "outPosHit", "outArrHit"];
+    let neg = ["posCln", "jsrCln", "outCln"];
+    let (n0, n1) = ("TOK_SRC".into(), "readStatSec".into());
+    let (s0, s1) = (
+        SourceSpec::GlobalLoad { name: n0 },
+        SourceSpec::CallReturn { name: n1 },
+    );
+    let sinks = pos
+        .into_iter()
+        .chain(neg)
+        .map(|s| SinkSpec::Call { name: s.into() })
+        .collect();
+    let mut cfg = TaintConfig {
+        sources: vec![s0, s1],
+        sinks,
+        native_identity: false,
+        platform_model: Some(platform),
+        ..TaintConfig::default()
+    };
+    for rung in [0u8, 1, 2] {
+        cfg.alias_rung = rung;
+        let (_, rep) = assert_dense_vs_sparse_equiv(&m, &cfg);
+        let hits: Vec<&str> = rep.hits.iter().map(|h| h.sink.as_str()).collect();
+        assert!(
+            pos.iter().all(|p| hits.contains(p)) && neg.iter().all(|n| !hits.contains(n)),
+            "rung {rung}: {hits:?}"
+        );
+    }
+}

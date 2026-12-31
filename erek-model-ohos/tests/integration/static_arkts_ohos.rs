@@ -4062,3 +4062,315 @@ fn interop_hygiene_filters_compiler_helpers_ignores_user_esvalue_rejects_ambiguo
         report.hits
     );
 }
+
+#[test]
+fn interop_phi_worklist_preserves_conflict_and_param_taint_and_bridges_deep_reverse_chain() {
+    use erek_ir::{FuncBuilder, frame::FrameAbi};
+
+    fn build_sfn<'a>(m: &'a mut Module, c: ClassId, name: &str, ps: &[Ty]) -> FuncBuilder<'a> {
+        let fk = FunctionKind::Function;
+        let (sym, abi) = (m.sym.intern(name), FrameAbi::for_static_arkts(true));
+        let mut b = FuncBuilder::in_class(m, c, sym, fk, Dialect::StaticArkTS, abi, ps);
+        if name == "<cctor>" {
+            b.set_role(FuncRole::ClassStaticInit);
+        }
+        b.set_modifiers(Modifiers::PUBLIC.union(Modifiers::STATIC));
+        let return_ty = Some(Ty::Static(StaticTy::Void));
+        b.set_sig(Some(Signature {
+            return_ty,
+            param_tys: ps.to_vec(),
+        }));
+        b
+    }
+
+    #[derive(Clone, Copy)]
+    enum Dyn {
+        Clean,
+        Arg0,
+        Sink(&'static str, usize, bool),
+        Mut(&'static str, &'static str),
+        Prop(&'static str, &'static str),
+    }
+    let dyn_specs = [
+        ("safeSanitizer", Dyn::Clean),
+        ("passthroughFn", Dyn::Arg0),
+        ("paramKnownTarget", Dyn::Sink("jsParamKnownSink", 1, true)),
+        ("lazyCacheTarget", Dyn::Sink("jsLazyCacheSink", 1, false)),
+        ("deepChainTarget", Dyn::Sink("jsDeepSink", 1, false)),
+        ("fillToken", Dyn::Mut("token", "jsMutSource")),
+        ("sinkObjProp", Dyn::Prop("secret", "jsPropSink")),
+        ("sinkFirst", Dyn::Sink("jsRtFirstSink", 2, false)),
+    ];
+    let (mut m, fk, mut esm) = (Module::new(), FunctionKind::Function, EsModule::default());
+    for (exp, _) in dyn_specs {
+        let s = m.sym.intern(exp);
+        esm.exports.push(ExportDecl::Local {
+            export_name: s,
+            local_name: s,
+        });
+    }
+    let rec = "&entry/src/main/ets/dyn_phi_targets&";
+    let (dyn_cid, _, dyn_init_b) =
+        add_dynamic_esm_class(&mut m, "L&entry/src/main/ets/dyn_phi_targets&;", rec, esm);
+
+    let call_g = |m: &mut Module, blk: BlockId, g: &str, args: Vec<ValueId>| {
+        let (name, default) = (m.sym.intern(g), None);
+        let callee = emit_val(m, blk, Op::TryGetGlobal { name, default });
+        let op = Op::Call {
+            callee,
+            this: None,
+            args,
+            kind: CallKind::Dynamic,
+        };
+        emit_val(m, blk, op)
+    };
+    let mut deep_fid = FuncId::new(0);
+    for (slot, (fn_name, body)) in dyn_specs.into_iter().enumerate() {
+        let arity = if let Dyn::Sink(_, a, _) = body { a } else { 1 };
+        let (fid, blk, ps) = add_dynamic_fn(&mut m, dyn_cid, fn_name, fk, arity);
+        let object = ps[3];
+        let value = match body {
+            Dyn::Clean => Some(emit_str(&mut m, blk, "clean")),
+            Dyn::Arg0 => Some(object),
+            Dyn::Sink(g, _, clean) => {
+                let _ = call_g(&mut m, blk, g, vec![object]);
+                clean.then(|| emit_str(&mut m, blk, "clean"))
+            }
+            Dyn::Mut(prop, src_g) => {
+                let (name, value) = (m.sym.intern(prop), call_g(&mut m, blk, src_g, Vec::new()));
+                let op = Op::StoreProp {
+                    object,
+                    name,
+                    value,
+                };
+                emit_void(&mut m, blk, op);
+                None
+            }
+            Dyn::Prop(prop, sink_g) => {
+                let name = m.sym.intern(prop);
+                let v = emit_val(&mut m, blk, Op::LoadProp { object, name });
+                let _ = call_g(&mut m, blk, sink_g, vec![v]);
+                None
+            }
+        };
+        emit_void(&mut m, blk, Op::Return { value });
+        let df = Op::DefineFunc {
+            body: fid,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: arity as u16,
+        };
+        let (index, value) = (slot as u32, emit_val(&mut m, dyn_init_b, df));
+        emit_void(&mut m, dyn_init_b, Op::StoreModuleVar { index, value });
+        if fn_name == "deepChainTarget" {
+            deep_fid = fid;
+        }
+    }
+    emit_void(&mut m, dyn_init_b, Op::Return { value: None });
+    let (pub_m, void_ty) = (Modifiers::PUBLIC, Ty::Static(StaticTy::Void));
+    let pub_s = pub_m.union(Modifiers::STATIC);
+    let ext = pub_m.union(Modifiers::EXTERNAL);
+    let (ext_s, nat_s) = (ext.union(Modifiers::STATIC), pub_s.union(Modifiers::NATIVE));
+    let es_cls = add_static_class(&mut m, "Lstd/interop/ESValue;", "ESValue", ext, None);
+    let es_arr_cls = add_static_class(&mut m, "[Lstd/interop/ESValue;", "ESValue[]", ext, None);
+    let jsr_cls = add_static_class(&mut m, "Lstd/interop/js/JSRuntime;", "JSRuntime", ext, None);
+    let es_ty = Ty::Static(StaticTy::Reference(es_cls));
+    let host_cls = add_static_class(&mut m, "Lentry/phi/ETSGLOBAL;", "ETSGLOBAL", pub_m, None);
+    let cached_fld = add_field(&mut m, host_cls, "cachedMod", es_ty.clone(), pub_s);
+    let es_fn = |m: &mut Module, n, md, a, r| add_static_fn(m, es_cls, n, fk, md, a, Some(r)).0;
+    let es1 = |m: &mut Module, n, md| es_fn(m, n, md, 1, es_ty.clone());
+    let host_fn = |m: &mut Module, n, a, r| add_static_fn(m, host_cls, n, fk, nat_s, a, Some(r)).0;
+    let [es_load, es_wrap] = ["load", "wrapString"].map(|n| es1(&mut m, n, ext_s));
+    let [es_prop, es_invoke] = ["getProperty", "invoke"].map(|n| es1(&mut m, n, ext));
+    let es_empty_obj = es_fn(&mut m, "instantiateEmptyObject", ext_s, 0, es_ty.clone());
+    let es_set_prop = es_fn(&mut m, "setProperty", ext, 2, void_ty.clone());
+    let es_inv_method = es_fn(&mut m, "invokeMethod", ext, 2, es_ty.clone());
+    let es_to_str = es_fn(&mut m, "toString", ext, 0, Ty::Any);
+    let jsr_invoke = add_static_fn(&mut m, jsr_cls, "invoke", fk, ext_s, 3, Some(es_ty.clone())).0;
+    let flag_fn = host_fn(&mut m, "flag", 0, Ty::Static(StaticTy::U1));
+    let unknown_cb_fn = host_fn(&mut m, "opaqueCb", 0, es_ty.clone());
+    let srcs_a = ["srcConflict", "srcParam", "srcCache"];
+    let srcs_b = ["srcDeep", "srcPosProp", "srcJsRt"];
+    let [src_conflict, src_param, src_cache] = srcs_a.map(|n| host_fn(&mut m, n, 0, Ty::Any));
+    let [src_deep, src_pos_prop, src_js_rt] = srcs_b.map(|n| host_fn(&mut m, n, 0, Ty::Any));
+    let sk_fns = ["sinkConflict", "sinkParam", "sinkMutArg"];
+    let [sink_conflict, sink_param, sink_mut_arg] =
+        sk_fns.map(|n| host_fn(&mut m, n, 1, void_ty.clone()));
+    let load_split = |b: &mut FuncBuilder<'_>, t: BlockId, f: BlockId| {
+        let sp = b.const_str("./dyn_phi_targets");
+        let mv = b.call_static(es_load, [sp]);
+        let cond = b.call_static(flag_fn, []);
+        b.cond_branch(cond, t, f);
+        mv
+    };
+    let prop_arm = |b: &mut FuncBuilder<'_>, blk: BlockId, mv: ValueId, key: &str, dst: BlockId| {
+        b.switch_to_block(blk);
+        let k = b.const_str(key);
+        let v = b.call_virt(es_prop, mv, [k]);
+        b.branch(dst);
+        v
+    };
+    let mixed_phi = |b: &mut FuncBuilder<'_>, key: Option<&str>| {
+        let (ent, [th, jn]) = (b.entry_block(), std::array::from_fn(|_| b.new_block()));
+        let (p0, mut kv) = (b.param(0).unwrap(), load_split(b, th, jn));
+        if let Some(k) = key {
+            kv = prop_arm(b, th, kv, k, jn);
+        } else {
+            b.switch_to_block(th);
+            b.branch(jn);
+        }
+        b.switch_to_block(jn);
+        b.emit_phi(vec![(th, kv), (ent, p0)], es_ty.clone())
+    };
+    let pack_arr = |b: &mut FuncBuilder<'_>, elem: ValueId| {
+        let (one, zero) = (b.const_i32(1), b.const_i32(0));
+        let arr = b.new_array(es_arr_cls, one);
+        b.store_elem(arr, zero, elem, StaticElemTy::Ref);
+        arr
+    };
+    let wrap_src = |b: &mut FuncBuilder<'_>, src: FuncId| {
+        let sec = b.call_static(src, []);
+        b.call_static(es_wrap, [sec])
+    };
+    let vcall_id = |b: &mut FuncBuilder<'_>, callee, recv, args: &[ValueId]| {
+        let iid = InstId::new(b.module().insts.len() as u32);
+        (iid, b.call_virt(callee, recv, args))
+    };
+    let fin = |mut b: FuncBuilder<'_>, iid: InstId| {
+        b.ret(None);
+        (b.finish(), iid)
+    };
+    let invoke_to_sink = |mut b: FuncBuilder<'_>, recv: ValueId, src: FuncId, sink: FuncId| {
+        let wrap = wrap_src(&mut b, src);
+        let arr = pack_arr(&mut b, wrap);
+        let (iid, ret) = vcall_id(&mut b, es_invoke, recv, &[arr]);
+        let s = b.call_virt(es_to_str, ret, []);
+        let _ = b.call_static(sink, [s]);
+        fin(b, iid)
+    };
+    let p_tys = std::slice::from_ref(&es_ty);
+
+    let (fn_conflict, conflict_invoke_iid) = {
+        let mut b = build_sfn(&mut m, host_cls, "runReverseConflictPhi", &[]);
+        let [c_then, c_join, c_else] = std::array::from_fn(|_| b.new_block());
+        let mv = load_split(&mut b, c_then, c_else);
+        let safe_v = prop_arm(&mut b, c_then, mv, "safeSanitizer", c_join);
+        let pass_v = prop_arm(&mut b, c_else, mv, "passthroughFn", c_join);
+        b.switch_to_block(c_join);
+        let phi_v = b.emit_phi(vec![(c_then, safe_v), (c_else, pass_v)], es_ty.clone());
+        invoke_to_sink(b, phi_v, src_conflict, sink_conflict)
+    };
+    let (fn_param, param_invoke_iid) = {
+        let mut b = build_sfn(&mut m, host_cls, "runUnknownParamPhi", p_tys);
+        let phi_v = mixed_phi(&mut b, Some("paramKnownTarget"));
+        invoke_to_sink(b, phi_v, src_param, sink_param)
+    };
+    let (fn_cache, cache_invoke_iid) = {
+        let mut b = build_sfn(&mut m, host_cls, "runLazyStaticCachePhi", &[]);
+        let (l_entry, [l_init, l_join]) = (b.entry_block(), std::array::from_fn(|_| b.new_block()));
+        let m0 = b.load_static_field(host_cls, cached_fld);
+        let cond = b.call_static(flag_fn, []);
+        b.cond_branch(cond, l_init, l_join);
+        b.switch_to_block(l_init);
+        let sp = b.const_str("./dyn_phi_targets");
+        let m1 = b.call_static(es_load, [sp]);
+        b.store_static_field(host_cls, cached_fld, m1);
+        b.branch(l_join);
+        b.switch_to_block(l_join);
+        let phi_m = b.emit_phi(vec![(l_entry, m0), (l_init, m1)], es_ty.clone());
+        let (mname, w) = (b.const_str("lazyCacheTarget"), wrap_src(&mut b, src_cache));
+        let arr = pack_arr(&mut b, w);
+        let (iid, _) = vcall_id(&mut b, es_inv_method, phi_m, &[mname, arr]);
+        fin(b, iid)
+    };
+    let (fn_deep, deep_invoke_iid) = {
+        let mut b = build_sfn(&mut m, host_cls, "runDeepReverseChain", &[]);
+        let [b6, b5, b4, b3, b2, b1a, b1b] = std::array::from_fn(|_| b.new_block());
+        let mv = load_split(&mut b, b1a, b1b);
+        let h1 = prop_arm(&mut b, b1a, mv, "deepChainTarget", b2);
+        let h1b = prop_arm(&mut b, b1b, mv, "deepChainTarget", b4);
+        b.switch_to_block(b2);
+        let h2 = b.emit_val(Op::Mov { src: h1 }, es_ty.clone());
+        b.branch(b3);
+        b.switch_to_block(b3);
+        let h3 = b.check_cast(h2, es_cls, false);
+        b.ets_null_check(h3);
+        b.branch(b4);
+        b.switch_to_block(b4);
+        let h4 = b.emit_phi(vec![(b3, h3), (b1b, h1b)], es_ty.clone());
+        b.branch(b5);
+        b.switch_to_block(b5);
+        let receiver = b.emit_val(Op::Mov { src: h4 }, es_ty.clone());
+        b.branch(b6);
+        b.switch_to_block(b6);
+        let w = wrap_src(&mut b, src_deep);
+        let arr = pack_arr(&mut b, w);
+        let (iid, _) = vcall_id(&mut b, es_invoke, receiver, &[arr]);
+        fin(b, iid)
+    };
+    let (fn_mut, mut_invoke_iid) = {
+        let mut b = build_sfn(&mut m, host_cls, "runMutateArgPhi", p_tys);
+        let phi_f = mixed_phi(&mut b, Some("fillToken"));
+        let out = b.call_static(es_empty_obj, []);
+        let (arr, k_tok) = (pack_arr(&mut b, out), b.const_str("token"));
+        let (iid, _) = vcall_id(&mut b, es_invoke, phi_f, &[arr]);
+        let tok = b.call_virt(es_prop, out, [k_tok]);
+        let s = b.call_virt(es_to_str, tok, []);
+        let _ = b.call_static(sink_mut_arg, [s]);
+        fin(b, iid)
+    };
+    let (fn_pos, pos_invoke_iid) = {
+        let mut b = build_sfn(&mut m, host_cls, "runPosPropPhi", p_tys);
+        let (phi_m, obj) = (mixed_phi(&mut b, None), b.call_static(es_empty_obj, []));
+        let (k_sec, w_sec) = (b.const_str("secret"), wrap_src(&mut b, src_pos_prop));
+        let _ = b.call_virt(es_set_prop, obj, [k_sec, w_sec]);
+        let mname = b.const_str("sinkObjProp");
+        let (iid, _) = vcall_id(&mut b, es_inv_method, phi_m, &[mname, obj]);
+        fin(b, iid)
+    };
+    let (fn_jsr, jsr_invoke_iid) = {
+        let mut b = build_sfn(&mut m, host_cls, "runJsRtInvokePhi", p_tys);
+        let phi_f = mixed_phi(&mut b, Some("sinkFirst"));
+        let (tainted_v, clean_s) = (wrap_src(&mut b, src_js_rt), b.const_str("clean"));
+        let clean_v = b.call_static(es_wrap, [clean_s]);
+        let iid = InstId::new(b.module().insts.len() as u32);
+        let _ = b.call_static(jsr_invoke, [phi_f, tainted_v, clean_v]);
+        fin(b, iid)
+    };
+    let mut cc = build_sfn(&mut m, host_cls, "<cctor>", &[]);
+    let cb = cc.call_static(unknown_cb_fn, []);
+    for f in [fn_conflict, fn_cache, fn_deep] {
+        let _ = cc.call_static(f, []);
+    }
+    for f in [fn_param, fn_mut, fn_pos, fn_jsr] {
+        let _ = cc.call_static(f, [cb]);
+    }
+    let _ = fin(cc, InstId::new(0));
+
+    assert_verifies_clean(&m, "pre-bridge interop Phi soundness module");
+    let mut lowered = m.clone();
+    OhosAnalysisModel::default().prepare_module(&mut lowered);
+    assert_verifies_clean(&lowered, "post-bridge interop Phi soundness module");
+    let chk_v = |id, exp| matches!(&lowered.inst(id).unwrap().op, Op::CallVirt { callee, .. } if *callee == exp);
+    let chk_s = |id, exp| matches!(&lowered.inst(id).unwrap().op, Op::CallStatic { callee, .. } if *callee == exp);
+    assert!(chk_v(conflict_invoke_iid, es_invoke) && chk_v(param_invoke_iid, es_invoke));
+    assert!(chk_v(mut_invoke_iid, es_invoke) && chk_v(cache_invoke_iid, es_inv_method));
+    assert!(chk_v(pos_invoke_iid, es_inv_method));
+    assert!(chk_s(jsr_invoke_iid, jsr_invoke) && chk_s(deep_invoke_iid, deep_fid));
+
+    let mut cfg = TaintConfig::default();
+    apply_ohos_preset(&mut cfg);
+    for s in srcs_a.into_iter().chain(srcs_b).chain(["jsMutSource"]) {
+        cfg.sources.push(SourceSpec::CallReturn { name: s.into() });
+    }
+    let sk_a = ["sinkConflict", "sinkParam", "jsParamKnownSink"];
+    let sk_b = ["jsLazyCacheSink", "jsDeepSink", "sinkMutArg"];
+    let sk_c = ["jsPropSink", "jsRtFirstSink"];
+    for &s in sk_a.iter().chain(&sk_b).chain(&sk_c) {
+        cfg.sinks.push(SinkSpec::Call { name: s.into() });
+    }
+    let hits = run_taint(&m, &cfg).hits;
+    for &s in sk_a.iter().chain(&sk_b).chain(&sk_c) {
+        assert!(hits.iter().any(|h| h.sink == s && !h.path.is_empty()));
+    }
+}

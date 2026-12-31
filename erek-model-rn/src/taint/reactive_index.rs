@@ -5,12 +5,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use erek_analysis::callgraph::{CandChannelOp, ChannelApiCall, ChannelDomain};
-use erek_analysis::dataflow::{const_string_sym, peel_movs};
+use erek_analysis::dataflow::const_string_sym;
+use erek_analysis::module_link::ModuleSlotRef;
+use erek_ir::collections::{DetHashMap, DetHashSet};
 use erek_ir::consts::ConstView;
-use erek_ir::frame::FrameSlots;
 use erek_ir::function::{Inst, ValueDef};
 use erek_ir::id::{FuncId, InstId, Sym, ValueId};
-use erek_ir::module::{Module, ModuleRecordKind};
+use erek_ir::module::Module;
 use erek_ir::op::{CallKind, LexEnvKind, Op};
 use erek_taint::gap::resolve_callback_funcs;
 use erek_taint::platform::{ReactiveTaintBuildCtx, ReactiveTaintViewCtx};
@@ -20,8 +21,13 @@ use erek_taint::reactive::{
 };
 
 use crate::lifecycle::resolve_rn_callee_name_indexed;
-use crate::metro::{InteropCalleeIndex, const_string_from_val, peel_closure_func, sym_str};
-use crate::reactive::RnChannelDomains;
+use crate::metro::{InteropCalleeIndex, peel_closure_func, sym_str};
+use crate::reactive::{
+    CjsFactoryShape, FuncGroupTable, FuncMovRoots, GroupIdSet, ReaderTables, RnChannelDomains,
+    SatSet, cjs_store_parts, for_each_cjs_factory, for_each_loaded_mod_slot, forward_sat_set,
+    func_movs, merge_val_sat_set, next_carrier_id, prop_key_sym, push_reader,
+    single_passthrough_src, wake_readers,
+};
 
 /// Phase 1: construct the initial React Native [`ReactiveTaintIndex`] covering
 /// `DeviceEventEmitter` / `NativeEventEmitter` (`channels.device_event`) and
@@ -33,6 +39,7 @@ pub(super) fn build_rn_reactive_taint(
 ) -> ReactiveTaintIndex {
     let mut idx = ReactiveTaintIndex::from_reactive_model_bridges(ctx.module, ctx.reactive_model);
     let mut mmkv_new_sites: BTreeSet<InstId> = BTreeSet::new();
+    let mut movs_cache: DetHashMap<FuncId, FuncMovRoots> = DetHashMap::default();
 
     for (&iid, api) in &ctx.reactive_model.channel_api_calls {
         let Some(fid) = ctx.links.inst_func(ctx.module, iid) else {
@@ -55,7 +62,13 @@ pub(super) fn build_rn_reactive_taint(
             }
             ChannelApiCall::Keys | ChannelApiCall::PrimitiveNoop => {
                 idx.bookkeeping_noop_calls.insert(iid);
-                if is_has_like_call(ctx.module, iid) {
+                let movs = movs_cache.entry(fid).or_insert_with(|| {
+                    ctx.module
+                        .func(fid)
+                        .map(|fd| FuncMovRoots::build(ctx.module, fd))
+                        .unwrap_or_default()
+                });
+                if is_has_like_call(ctx.module, movs, iid) {
                     idx.confirmed_channel_has_calls.insert(iid);
                 }
             }
@@ -142,11 +155,11 @@ fn register_channel_read(
     }
 }
 
-fn is_has_like_call(module: &Module, iid: InstId) -> bool {
+fn is_has_like_call(module: &Module, movs: &FuncMovRoots, iid: InstId) -> bool {
     let Some(Op::Call { callee, .. }) = module.inst(iid).map(|i| &i.op) else {
         return false;
     };
-    let root = peel_movs(module, *callee);
+    let root = movs.peel(*callee);
     let Some(ValueDef::Inst(liid)) = module.value(root).map(|v| v.def) else {
         return false;
     };
@@ -201,6 +214,7 @@ fn wire_device_event_emitter_edges(
             continue;
         }
         let fid = FuncId::new(fi as u32);
+        let movs = FuncMovRoots::build(module, fd);
         for &b in &fd.blocks {
             let Some(bb) = module.block(b) else { continue };
             for &iid in &bb.insts {
@@ -217,8 +231,9 @@ fn wire_device_event_emitter_edges(
                 else {
                     continue;
                 };
+                let pc = movs.peel(*callee);
                 let Some(cname) =
-                    resolve_rn_callee_name_indexed(module, links, interop_idx, fid, *callee)
+                    resolve_rn_callee_name_indexed(module, links, interop_idx, fid, pc)
                 else {
                     continue;
                 };
@@ -268,7 +283,7 @@ fn wire_device_event_emitter_edges(
         for &cb_fid in &watch_funcs {
             index.channel_global_readers.push((csym, cb_fid));
         }
-        merge_gap_callees(gap_edges, emit_iid, &watch_funcs);
+        let _ = extend_funcs_uncapped(gap_edges.entry(emit_iid).or_default(), &watch_funcs);
         index.declare_watch_calls.insert(
             emit_iid,
             DeclareWatchInfo {
@@ -282,10 +297,26 @@ fn wire_device_event_emitter_edges(
     index.channel_global_readers.dedup();
 }
 
+type CjsFuncSet = SatSet<FuncId, 64>;
+
+#[derive(Default)]
+struct CjsSlotState {
+    reqs: GroupIdSet,
+    calls: CjsFuncSet,
+}
+
 #[derive(Clone, Default)]
 struct CjsCallableExports {
     direct: Vec<FuncId>,
-    named: BTreeMap<String, Vec<FuncId>>,
+    named: BTreeMap<Sym, Vec<FuncId>>,
+}
+
+#[derive(Default)]
+struct CjsCallableIndex {
+    exports_by_entry: BTreeMap<FuncId, CjsCallableExports>,
+    shapes: DetHashMap<FuncId, CjsFactoryShape>,
+    all_entries: Vec<FuncId>,
+    all_callables: Vec<FuncId>,
 }
 
 fn wire_cjs_require_callable_edges(
@@ -296,299 +327,30 @@ fn wire_cjs_require_callable_edges(
     let module = ctx.module();
     let links = ctx.links();
     let lex_env = ctx.static_lex_env();
-    let exports_by_entry = collect_cjs_callable_exports(module);
-    if exports_by_entry.is_empty() {
+    let mut cjs = collect_cjs_callable_exports(module);
+    if cjs.all_callables.is_empty() {
         return;
     }
 
-    let mut req_vals: BTreeMap<ValueId, Vec<FuncId>> = BTreeMap::new();
-    let mut call_vals: BTreeMap<ValueId, Vec<FuncId>> = BTreeMap::new();
-    let mut lex_reqs: BTreeMap<(u32, u16), Vec<FuncId>> = BTreeMap::new();
-    let mut lex_calls: BTreeMap<(u32, u16), Vec<FuncId>> = BTreeMap::new();
+    let mut func_groups = FuncGroupTable::default();
+    let mut req_vals: DetHashMap<ValueId, GroupIdSet> = DetHashMap::default();
+    let mut call_vals: DetHashMap<ValueId, CjsFuncSet> = DetHashMap::default();
+    let mut seed_vals: Vec<ValueId> = Vec::new();
+    let mut carrier_insts: Vec<(FuncId, InstId)> = Vec::new();
+    let mut unresolved_calls: Vec<(InstId, ValueId)> = Vec::new();
+
+    let mut readers = ReaderTables::default();
+    let mut cjs_readers: DetHashMap<FuncId, Vec<u32>> = DetHashMap::default();
 
     for (fi, fd) in module.functions.iter().enumerate() {
         if fd.is_external || fd.blocks.is_empty() {
             continue;
         }
         let fid = FuncId::new(fi as u32);
-        for &b in &fd.blocks {
-            let Some(bb) = module.block(b) else { continue };
-            for &iid in &bb.insts {
-                if let Some(Inst {
-                    op: Op::RequireModule { specifier },
-                    result: Some(res),
-                    ..
-                }) = module.inst(iid)
-                {
-                    let targets = links.resolve_require_module(module, Some(fid), *specifier);
-                    if !targets.is_empty() {
-                        let mut direct_fns = BTreeSet::new();
-                        for &efid in &targets {
-                            if let Some(ex) = exports_by_entry.get(&efid) {
-                                direct_fns.extend(ex.direct.iter().copied());
-                            }
-                        }
-                        req_vals.insert(*res, targets);
-                        if !direct_fns.is_empty() {
-                            call_vals.insert(*res, direct_fns.into_iter().collect());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if req_vals.is_empty() {
-        return;
-    }
-
-    for _pass in 0..3 {
-        let mut changed = false;
-        for fd in &module.functions {
-            if fd.is_external || fd.blocks.is_empty() {
-                continue;
-            }
-            for &b in &fd.blocks {
-                let Some(bb) = module.block(b) else { continue };
-                for &iid in &bb.insts {
-                    let Some(inst) = module.inst(iid) else {
-                        continue;
-                    };
-                    match &inst.op {
-                        Op::Mov { src } => {
-                            if let Some(res) = inst.result {
-                                if let Some(ts) = req_vals.get(src).cloned() {
-                                    changed |= extend_unique(req_vals.entry(res).or_default(), &ts);
-                                }
-                                if let Some(cs) = call_vals.get(src).cloned() {
-                                    changed |=
-                                        extend_unique(call_vals.entry(res).or_default(), &cs);
-                                }
-                            }
-                        }
-                        Op::Phi { entries } => {
-                            if let Some(res) = inst.result {
-                                for entry in entries {
-                                    if let Some(ts) = req_vals.get(&entry.value).cloned() {
-                                        changed |=
-                                            extend_unique(req_vals.entry(res).or_default(), &ts);
-                                    }
-                                    if let Some(cs) = call_vals.get(&entry.value).cloned() {
-                                        changed |=
-                                            extend_unique(call_vals.entry(res).or_default(), &cs);
-                                    }
-                                }
-                            }
-                        }
-                        Op::PutLexVar {
-                            slot, value, kind, ..
-                        } if *kind != LexEnvKind::Patch => {
-                            let pv = peel_movs(module, *value);
-                            if let Some(ts) =
-                                req_vals.get(value).or_else(|| req_vals.get(&pv)).cloned()
-                            {
-                                for &eid in lex_env.env_ids_at(iid) {
-                                    changed |= extend_unique(
-                                        lex_reqs.entry((eid, *slot)).or_default(),
-                                        &ts,
-                                    );
-                                }
-                            }
-                            if let Some(cs) =
-                                call_vals.get(value).or_else(|| call_vals.get(&pv)).cloned()
-                            {
-                                for &eid in lex_env.env_ids_at(iid) {
-                                    changed |= extend_unique(
-                                        lex_calls.entry((eid, *slot)).or_default(),
-                                        &cs,
-                                    );
-                                }
-                            }
-                        }
-                        Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
-                            if let Some(res) = inst.result {
-                                for &eid in lex_env.env_ids_at(iid) {
-                                    if let Some(ts) = lex_reqs.get(&(eid, *slot)).cloned() {
-                                        changed |=
-                                            extend_unique(req_vals.entry(res).or_default(), &ts);
-                                    }
-                                    if let Some(cs) = lex_calls.get(&(eid, *slot)).cloned() {
-                                        changed |=
-                                            extend_unique(call_vals.entry(res).or_default(), &cs);
-                                    }
-                                }
-                            }
-                        }
-                        Op::LoadProp { object, name } => {
-                            if let Some(res) = inst.result {
-                                let po = peel_movs(module, *object);
-                                if let Some(ts) =
-                                    req_vals.get(object).or_else(|| req_vals.get(&po)).cloned()
-                                {
-                                    let prop = sym_str(module, *name);
-                                    if prop == "default" {
-                                        changed |=
-                                            extend_unique(req_vals.entry(res).or_default(), &ts);
-                                    }
-                                    let mut prop_fns = Vec::new();
-                                    for &efid in &ts {
-                                        if let Some(ex) = exports_by_entry.get(&efid) {
-                                            if let Some(fs) = ex.named.get(prop) {
-                                                prop_fns.extend(fs.iter().copied());
-                                            }
-                                            if prop == "default" {
-                                                prop_fns.extend(ex.direct.iter().copied());
-                                            }
-                                        }
-                                    }
-                                    if !prop_fns.is_empty() {
-                                        changed |= extend_unique(
-                                            call_vals.entry(res).or_default(),
-                                            &prop_fns,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Op::LoadPropDyn { object, key } => {
-                            if let Some(res) = inst.result
-                                && let Some(prop) = const_string_from_val(module, *key)
-                            {
-                                let po = peel_movs(module, *object);
-                                if let Some(ts) =
-                                    req_vals.get(object).or_else(|| req_vals.get(&po)).cloned()
-                                {
-                                    if prop == "default" {
-                                        changed |=
-                                            extend_unique(req_vals.entry(res).or_default(), &ts);
-                                    }
-                                    let mut prop_fns = Vec::new();
-                                    for &efid in &ts {
-                                        if let Some(ex) = exports_by_entry.get(&efid) {
-                                            if let Some(fs) = ex.named.get(&prop) {
-                                                prop_fns.extend(fs.iter().copied());
-                                            }
-                                            if prop == "default" {
-                                                prop_fns.extend(ex.direct.iter().copied());
-                                            }
-                                        }
-                                    }
-                                    if !prop_fns.is_empty() {
-                                        changed |= extend_unique(
-                                            call_vals.entry(res).or_default(),
-                                            &prop_fns,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Op::Call {
-                            callee,
-                            args,
-                            kind: CallKind::Direct | CallKind::Dynamic,
-                            ..
-                        } if args.len() == 1
-                            && interop_idx
-                                .classify_callee(Some(fd.class_id), *callee)
-                                .is_some() =>
-                        {
-                            if let Some(res) = inst.result {
-                                let arg0 = args[0];
-                                let pa0 = peel_movs(module, arg0);
-                                if let Some(ts) =
-                                    req_vals.get(&arg0).or_else(|| req_vals.get(&pa0)).cloned()
-                                {
-                                    changed |= extend_unique(req_vals.entry(res).or_default(), &ts);
-                                }
-                                if let Some(cs) = call_vals
-                                    .get(&arg0)
-                                    .or_else(|| call_vals.get(&pa0))
-                                    .cloned()
-                                {
-                                    changed |=
-                                        extend_unique(call_vals.entry(res).or_default(), &cs);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    for fd in &module.functions {
-        if fd.is_external || fd.blocks.is_empty() {
-            continue;
-        }
-        for &b in &fd.blocks {
-            let Some(bb) = module.block(b) else { continue };
-            for &iid in &bb.insts {
-                if ctx.call_has_body_callee(iid) {
-                    continue;
-                }
-                if let Some(Inst {
-                    op:
-                        Op::Call {
-                            callee,
-                            kind: CallKind::Direct | CallKind::Dynamic,
-                            ..
-                        },
-                    ..
-                }) = module.inst(iid)
-                {
-                    let pc = peel_movs(module, *callee);
-                    if let Some(targets) = call_vals.get(callee).or_else(|| call_vals.get(&pc)) {
-                        merge_gap_callees(gap_edges, iid, targets);
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn collect_cjs_callable_exports(module: &Module) -> BTreeMap<FuncId, CjsCallableExports> {
-    let mut out: BTreeMap<FuncId, CjsCallableExports> = BTreeMap::new();
-    for rec in &module.module_records {
-        if !matches!(
-            rec.kind,
-            ModuleRecordKind::Metro { .. } | ModuleRecordKind::Cjs { .. }
-        ) {
-            continue;
-        }
-        let Some(efid) = rec.entry_func else { continue };
-        let Some(fd) = module.func(efid) else {
-            continue;
-        };
-        if fd.is_external || fd.blocks.is_empty() {
-            continue;
-        }
-
-        let h = FrameSlots::of(module, fd).formal_offset();
-        let formal_count = fd.params.len().saturating_sub(h);
-        let mut module_vals: BTreeSet<ValueId> = BTreeSet::new();
-        let mut exports_vals: BTreeSet<ValueId> = BTreeSet::new();
-        if formal_count >= 6 {
-            if let Some(&mv) = fd.params.get(h + 4) {
-                module_vals.insert(mv);
-            }
-            if let Some(&ev) = fd.params.get(h + 5) {
-                exports_vals.insert(ev);
-            }
-        } else if formal_count >= 3 {
-            if let Some(&ev) = fd.params.get(h) {
-                exports_vals.insert(ev);
-            }
-            if let Some(&mv) = fd.params.get(h + 2) {
-                module_vals.insert(mv);
-            }
-        }
-
-        let mut exp_info = CjsCallableExports::default();
-        let mut export_bag_objs: BTreeSet<ValueId> = BTreeSet::new();
+        let f_cid = links.func_class(fid).unwrap_or(fd.class_id);
+        let cjs_shape = cjs.shapes.get(&fid);
+        let mut tmp_movs = None;
+        let movs = func_movs(module, fd, cjs_shape, &mut tmp_movs);
 
         for &b in &fd.blocks {
             let Some(bb) = module.block(b) else { continue };
@@ -596,133 +358,433 @@ fn collect_cjs_callable_exports(module: &Module) -> BTreeMap<FuncId, CjsCallable
                 let Some(inst) = module.inst(iid) else {
                     continue;
                 };
-                match &inst.op {
-                    Op::LoadProp { object, name } if sym_str(module, *name) == "exports" => {
-                        let po = peel_movs(module, *object);
-                        if (module_vals.contains(object) || module_vals.contains(&po))
-                            && let Some(res) = inst.result
-                        {
-                            exports_vals.insert(res);
+                if let Op::Call {
+                    callee,
+                    kind: CallKind::Direct | CallKind::Dynamic,
+                    ..
+                } = &inst.op
+                    && !ctx.call_has_body_callee(iid)
+                {
+                    unresolved_calls.push((iid, *callee));
+                }
+
+                let Some(ci) = next_carrier_id(carrier_insts.len()) else {
+                    continue;
+                };
+                let watched_val = match &inst.op {
+                    Op::Mov { src } if inst.result.is_some() => Some(*src),
+                    Op::PutLexVar { value, kind, .. }
+                        if *kind != LexEnvKind::Patch && !lex_env.env_ids_at(iid).is_empty() =>
+                    {
+                        Some(*value)
+                    }
+                    Op::StoreModuleVar { value, .. } => Some(*value),
+                    Op::LoadProp { object, .. } if inst.result.is_some() => Some(*object),
+                    Op::LoadPropDyn { object, key }
+                        if inst.result.is_some() && const_string_sym(module, *key).is_some() =>
+                    {
+                        Some(*object)
+                    }
+                    Op::Call {
+                        callee,
+                        args,
+                        kind: CallKind::Direct | CallKind::Dynamic,
+                        ..
+                    } if inst.result.is_some() && args.len() == 1 => {
+                        let pc = movs.peel(*callee);
+                        (interop_idx.classify_callee(Some(f_cid), pc).is_some()
+                            || interop_idx.classify_callee(Some(fd.class_id), pc).is_some())
+                        .then_some(args[0])
+                    }
+                    Op::Return { value: Some(rv) }
+                        if cjs_shape
+                            .is_some_and(|sh| peel_valid_func(module, sh, *rv).is_none()) =>
+                    {
+                        Some(*rv)
+                    }
+                    _ => cjs_shape.and_then(|sh| {
+                        let st = cjs_store_parts(module, &inst.op)?;
+                        (peel_valid_func(module, sh, st.value).is_none()
+                            && (sh.is_direct_export(module, st.object, st.prop)
+                                || sh.is_named_export(module, st.object, st.prop)))
+                        .then_some(st.value)
+                    }),
+                };
+                if let Some(val) = watched_val {
+                    carrier_insts.push((fid, iid));
+                    readers.add_val(val, ci);
+                    continue;
+                }
+                if readers.index_common_op(inst, iid, f_cid, lex_env, links, ci) {
+                    carrier_insts.push((fid, iid));
+                } else if let Op::RequireModule { specifier } = &inst.op
+                    && let Some(res) = inst.result
+                {
+                    let targets = links.resolve_require_module(module, Some(fid), *specifier);
+                    if !targets.is_empty() {
+                        let mut direct_fns = Vec::new();
+                        for &efid in &targets {
+                            push_reader(cjs_readers.entry(efid).or_default(), ci);
+                            if let Some(ex) = cjs.exports_by_entry.get(&efid) {
+                                extend_funcs_uncapped(&mut direct_fns, &ex.direct);
+                            }
+                        }
+                        carrier_insts.push((fid, iid));
+                        let mut seeded = false;
+                        if let Some(rgid) = func_groups.intern(targets) {
+                            seeded |= req_vals.entry(res).or_default().insert(rgid);
+                        }
+                        if !direct_fns.is_empty() {
+                            seeded |= call_vals.entry(res).or_default().merge_slice(&direct_fns);
+                        }
+                        if seeded {
+                            seed_vals.push(res);
                         }
                     }
-                    Op::StoreProp {
-                        object,
-                        name,
-                        value,
-                    }
-                    | Op::StoreOwnPropName {
-                        object,
-                        name,
-                        value,
-                        ..
-                    }
-                    | Op::DefineMethod {
-                        object,
-                        name,
-                        func: value,
-                        ..
-                    } => {
-                        let po = peel_movs(module, *object);
-                        let prop = sym_str(module, *name);
-                        if prop == "exports"
-                            && (module_vals.contains(object) || module_vals.contains(&po))
-                        {
-                            record_exported_bag_or_fn(
-                                module,
-                                *value,
-                                &mut exp_info,
-                                &mut export_bag_objs,
-                            );
-                        } else if (exports_vals.contains(object)
-                            || exports_vals.contains(&po)
-                            || export_bag_objs.contains(&po))
-                            && let Some(fn_fid) = peel_valid_func(module, *value)
-                        {
-                            let _ = extend_unique(
-                                exp_info.named.entry(prop.to_owned()).or_default(),
-                                &[fn_fid],
-                            );
-                        }
-                    }
-                    Op::Return { value: Some(rv) } => {
-                        record_exported_bag_or_fn(module, *rv, &mut exp_info, &mut export_bag_objs);
-                    }
-                    _ => {}
                 }
             }
         }
-
-        if !exp_info.direct.is_empty() || !exp_info.named.is_empty() {
-            out.insert(efid, exp_info);
-        }
     }
-    out
-}
 
-fn record_exported_bag_or_fn(
-    module: &Module,
-    val: ValueId,
-    exp_info: &mut CjsCallableExports,
-    export_bag_objs: &mut BTreeSet<ValueId>,
-) {
-    if let Some(fn_fid) = peel_valid_func(module, val) {
-        let _ = extend_unique(&mut exp_info.direct, &[fn_fid]);
+    if seed_vals.is_empty() || unresolved_calls.is_empty() {
         return;
     }
-    let root = peel_movs(module, val);
-    export_bag_objs.insert(root);
-    if let Some(ValueDef::Inst(iid)) = module.value(root).map(|v| v.def)
-        && let Some(Op::AllocObject { shape }) = module.inst(iid).map(|i| &i.op)
-        && let Some(ConstView::ObjectLiteral(entries)) = module.consts.get(*shape)
-    {
-        for entry in entries {
-            if let (Some(ConstView::String(ks)), Some(ConstView::MethodRef { func, .. })) =
-                (module.consts.get(entry.key), module.consts.get(entry.value))
-                && module
-                    .func(func)
-                    .is_some_and(|f| !f.is_external && !f.blocks.is_empty())
+
+    let mut lex_slots: DetHashMap<(u32, u16), CjsSlotState> = DetHashMap::default();
+    let mut mod_slots: DetHashMap<ModuleSlotRef, CjsSlotState> = DetHashMap::default();
+    let mut subscribed_cjs: DetHashSet<(u32, FuncId)> = DetHashSet::default();
+    let mut worklist = readers.init_worklist(&seed_vals, carrier_insts.len());
+
+    while let Some(ci) = worklist.pop() {
+        let Some(&(fid, iid)) = carrier_insts.get(ci as usize) else {
+            continue;
+        };
+        let Some(fd) = module.func(fid) else { continue };
+        let Some(inst) = module.inst(iid) else {
+            continue;
+        };
+        let f_cid = links.func_class(fid).unwrap_or(fd.class_id);
+        if let Some(src) = single_passthrough_src(&inst.op) {
+            if let Some(res) = inst.result
+                && (forward_sat_set(&mut req_vals, src, res)
+                    | forward_sat_set(&mut call_vals, src, res))
             {
-                let k = sym_str(module, ks);
-                if !k.is_empty() {
-                    let _ = extend_unique(exp_info.named.entry(k.to_owned()).or_default(), &[func]);
+                wake_readers(readers.val.get(&res), &mut worklist);
+            }
+            continue;
+        }
+        match &inst.op {
+            Op::Phi { entries } => {
+                if let Some(res) = inst.result {
+                    let mut changed = false;
+                    for entry in entries {
+                        changed |= forward_sat_set(&mut req_vals, entry.value, res);
+                        changed |= forward_sat_set(&mut call_vals, entry.value, res);
+                    }
+                    if changed {
+                        wake_readers(readers.val.get(&res), &mut worklist);
+                    }
+                }
+            }
+            Op::PutLexVar {
+                slot, value, kind, ..
+            } if *kind != LexEnvKind::Patch => {
+                let (ts, cs) = (req_vals.get(value), call_vals.get(value));
+                if ts.is_some_and(|s| !s.is_empty()) || cs.is_some_and(|s| !s.is_empty()) {
+                    for &eid in lex_env.env_ids_at(iid) {
+                        let dst = lex_slots.entry((eid, *slot)).or_default();
+                        let c = ts.is_some_and(|s| dst.reqs.merge_set(s))
+                            | cs.is_some_and(|s| dst.calls.merge_set(s));
+                        if c {
+                            wake_readers(readers.lex.get(&(eid, *slot)), &mut worklist);
+                        }
+                    }
+                }
+            }
+            Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
+                if let Some(res) = inst.result {
+                    let mut changed = false;
+                    for &eid in lex_env.env_ids_at(iid) {
+                        if let Some(st) = lex_slots.get(&(eid, *slot)) {
+                            changed |= merge_val_sat_set(&mut req_vals, res, &st.reqs)
+                                | merge_val_sat_set(&mut call_vals, res, &st.calls);
+                        }
+                    }
+                    if changed {
+                        wake_readers(readers.val.get(&res), &mut worklist);
+                    }
+                }
+            }
+            Op::StoreModuleVar { index, value } => {
+                let (ts, cs) = (req_vals.get(value), call_vals.get(value));
+                if ts.is_some_and(|s| !s.is_empty()) || cs.is_some_and(|s| !s.is_empty()) {
+                    let sr = ModuleSlotRef {
+                        class_id: f_cid,
+                        slot: *index,
+                    };
+                    let dst = mod_slots.entry(sr).or_default();
+                    if ts.is_some_and(|s| dst.reqs.merge_set(s))
+                        | cs.is_some_and(|s| dst.calls.merge_set(s))
+                    {
+                        wake_readers(readers.module.get(&sr), &mut worklist);
+                    }
+                }
+            }
+            Op::LoadModuleVar { index, kind } => {
+                if let Some(res) = inst.result {
+                    let mut changed = false;
+                    for_each_loaded_mod_slot(links, f_cid, *index, kind.is_local(), |sr| {
+                        if let Some(st) = mod_slots.get(&sr) {
+                            changed |= merge_val_sat_set(&mut req_vals, res, &st.reqs)
+                                | merge_val_sat_set(&mut call_vals, res, &st.calls);
+                        }
+                    });
+                    if changed {
+                        wake_readers(readers.val.get(&res), &mut worklist);
+                    }
+                }
+            }
+            Op::LoadProp { .. } | Op::LoadPropDyn { .. } => {
+                if let Some(res) = inst.result
+                    && let Some((object, psym)) = prop_key_sym(module, &inst.op)
+                    && req_vals.get(&object).is_some_and(|s| !s.is_empty())
+                {
+                    let is_default = sym_str(module, psym) == "default";
+                    let mut changed = is_default && forward_sat_set(&mut req_vals, object, res);
+                    let mut prop_fns = Vec::new();
+                    if let Some(rset) = req_vals.get(&object) {
+                        rset.for_each_func(&func_groups, &cjs.all_entries, |efid| {
+                            if subscribed_cjs.insert((ci, efid)) {
+                                cjs_readers.entry(efid).or_default().push(ci);
+                            }
+                            if let Some(ex) = cjs.exports_by_entry.get(&efid) {
+                                if let Some(fs) = ex.named.get(&psym) {
+                                    extend_funcs_uncapped(&mut prop_fns, fs);
+                                }
+                                if is_default {
+                                    extend_funcs_uncapped(&mut prop_fns, &ex.direct);
+                                }
+                            }
+                        });
+                    }
+                    if !prop_fns.is_empty() {
+                        changed |= call_vals.entry(res).or_default().merge_slice(&prop_fns);
+                    }
+                    if changed {
+                        wake_readers(readers.val.get(&res), &mut worklist);
+                    }
+                }
+            }
+            Op::RequireModule { specifier } => {
+                if let Some(res) = inst.result {
+                    let mut direct_fns = Vec::new();
+                    for efid in links.resolve_require_module(module, Some(fid), *specifier) {
+                        if let Some(ex) = cjs.exports_by_entry.get(&efid) {
+                            extend_funcs_uncapped(&mut direct_fns, &ex.direct);
+                        }
+                    }
+                    if !direct_fns.is_empty()
+                        && call_vals.entry(res).or_default().merge_slice(&direct_fns)
+                    {
+                        wake_readers(readers.val.get(&res), &mut worklist);
+                    }
+                }
+            }
+            _ => {
+                if let Some(shape) = cjs.shapes.get(&fid) {
+                    let direct_val = match &inst.op {
+                        Op::Return { value: Some(rv) } => Some(*rv),
+                        _ => cjs_store_parts(module, &inst.op).and_then(|st| {
+                            if shape.is_direct_export(module, st.object, st.prop) {
+                                Some(st.value)
+                            } else {
+                                let cs = call_slice(&call_vals, st.value, &cjs.all_callables);
+                                if shape.is_named_export(module, st.object, st.prop)
+                                    && !cs.is_empty()
+                                    && extend_funcs_uncapped(
+                                        cjs.exports_by_entry
+                                            .entry(fid)
+                                            .or_default()
+                                            .named
+                                            .entry(st.prop)
+                                            .or_default(),
+                                        cs,
+                                    )
+                                {
+                                    wake_readers(cjs_readers.get(&fid), &mut worklist);
+                                }
+                                None
+                            }
+                        }),
+                    };
+                    if let Some(ev) = direct_val
+                        && merge_cjs_callable_direct(
+                            fid,
+                            ci,
+                            call_slice(&call_vals, ev, &cjs.all_callables).to_vec(),
+                            req_vals.get(&ev),
+                            &func_groups,
+                            &mut cjs,
+                            &mut subscribed_cjs,
+                            &mut cjs_readers,
+                        )
+                    {
+                        wake_readers(cjs_readers.get(&fid), &mut worklist);
+                    }
                 }
             }
         }
     }
+
+    for (call_iid, callee) in unresolved_calls {
+        let is_sat = call_vals.get(&callee).is_some_and(|s| s.saturated);
+        let mut targets = call_slice(&call_vals, callee, &cjs.all_callables).to_vec();
+        if !is_sat && let Some(rset) = req_vals.get(&callee) {
+            rset.for_each_func(&func_groups, &cjs.all_entries, |efid| {
+                if let Some(ex) = cjs.exports_by_entry.get(&efid) {
+                    extend_funcs_uncapped(&mut targets, &ex.direct);
+                }
+            });
+        }
+        if !targets.is_empty() {
+            let _ = extend_funcs_uncapped(gap_edges.entry(call_iid).or_default(), &targets);
+        }
+    }
 }
 
-fn peel_valid_func(module: &Module, val: ValueId) -> Option<FuncId> {
-    let fid = peel_closure_func(module, val)?;
+fn call_slice<'a>(
+    m: &'a DetHashMap<ValueId, CjsFuncSet>,
+    v: ValueId,
+    all: &'a [FuncId],
+) -> &'a [FuncId] {
+    m.get(&v).map_or(&[], |s| s.as_slice(all))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CJS callable re-export merger expands interned require groups and updates subscriptions in place"
+)]
+fn merge_cjs_callable_direct(
+    entry_func: FuncId,
+    ci: u32,
+    callables: Vec<FuncId>,
+    reexport_reqs: Option<&GroupIdSet>,
+    func_groups: &FuncGroupTable,
+    cjs: &mut CjsCallableIndex,
+    subscribed_cjs: &mut DetHashSet<(u32, FuncId)>,
+    cjs_readers: &mut DetHashMap<FuncId, Vec<u32>>,
+) -> bool {
+    let mut changed = !callables.is_empty()
+        && extend_funcs_uncapped(
+            &mut cjs.exports_by_entry.entry(entry_func).or_default().direct,
+            &callables,
+        );
+    if let Some(rset) = reexport_reqs {
+        rset.for_each_func(func_groups, &cjs.all_entries, |target_efid| {
+            if target_efid == entry_func {
+                return;
+            }
+            if subscribed_cjs.insert((ci, target_efid)) {
+                cjs_readers.entry(target_efid).or_default().push(ci);
+            }
+            if let Some(src_ex) = cjs.exports_by_entry.get(&target_efid).cloned() {
+                let dst = cjs.exports_by_entry.entry(entry_func).or_default();
+                changed |= extend_funcs_uncapped(&mut dst.direct, &src_ex.direct);
+                for (psym, pfns) in src_ex.named {
+                    changed |= extend_funcs_uncapped(dst.named.entry(psym).or_default(), &pfns);
+                }
+            }
+        });
+    }
+    changed
+}
+
+fn collect_cjs_callable_exports(module: &Module) -> CjsCallableIndex {
+    let mut cjs = CjsCallableIndex::default();
+    for_each_cjs_factory(module, |efid, fd, shape, bag_roots| {
+        cjs.all_entries.push(efid);
+        let mut exp_info = CjsCallableExports::default();
+        for bag_root in bag_roots {
+            if let Some(fn_fid) = peel_valid_func(module, &shape, bag_root) {
+                let _ = extend_funcs_uncapped(&mut exp_info.direct, &[fn_fid]);
+            } else if let Some(ValueDef::Inst(iid)) = module.value(bag_root).map(|v| v.def)
+                && let Some(Op::AllocObject { shape: obj_shape }) = module.inst(iid).map(|i| &i.op)
+                && let Some(ConstView::ObjectLiteral(entries)) = module.consts.get(*obj_shape)
+            {
+                for entry in entries {
+                    if let (Some(ConstView::String(ks)), Some(ConstView::MethodRef { func, .. })) =
+                        (module.consts.get(entry.key), module.consts.get(entry.value))
+                        && !sym_str(module, ks).is_empty()
+                        && module
+                            .func(func)
+                            .is_some_and(|f| !f.is_external && !f.blocks.is_empty())
+                    {
+                        let _ =
+                            extend_funcs_uncapped(exp_info.named.entry(ks).or_default(), &[func]);
+                    }
+                }
+            }
+        }
+        for &b in &fd.blocks {
+            let Some(bb) = module.block(b) else { continue };
+            for &iid in &bb.insts {
+                let Some(inst) = module.inst(iid) else {
+                    continue;
+                };
+                if let Some(st) = cjs_store_parts(module, &inst.op)
+                    && shape.is_named_export(module, st.object, st.prop)
+                    && let Some(fn_fid) = peel_valid_func(module, &shape, st.value)
+                {
+                    let _ = extend_funcs_uncapped(
+                        exp_info.named.entry(st.prop).or_default(),
+                        &[fn_fid],
+                    );
+                }
+            }
+        }
+        if !exp_info.direct.is_empty() || !exp_info.named.is_empty() {
+            extend_funcs_uncapped(&mut cjs.all_callables, &exp_info.direct);
+            for fs in exp_info.named.values() {
+                extend_funcs_uncapped(&mut cjs.all_callables, fs);
+            }
+            cjs.exports_by_entry.insert(efid, exp_info);
+        }
+        cjs.shapes.insert(efid, shape);
+    });
+    cjs
+}
+
+fn peel_valid_func(module: &Module, shape: &CjsFactoryShape, mut cur: ValueId) -> Option<FuncId> {
+    for _ in 0..4 {
+        cur = shape.movs.peel(cur);
+        if let Some(ValueDef::Inst(iid)) = module.value(cur).map(|v| v.def)
+            && let Some(
+                Op::AllocClosure { func: s }
+                | Op::DefineMethod { func: s, .. }
+                | Op::CheckCast { val: s, .. }
+                | Op::CreateGenerator { func: s }
+                | Op::CreateAsyncGenerator { func: s },
+            ) = module.inst(iid).map(|i| &i.op)
+        {
+            cur = *s;
+            continue;
+        }
+        break;
+    }
+    let fid = peel_closure_func(module, cur)?;
     module
         .func(fid)
         .is_some_and(|fd| !fd.is_external && !fd.blocks.is_empty())
         .then_some(fid)
 }
 
-fn extend_unique(dst: &mut Vec<FuncId>, items: &[FuncId]) -> bool {
-    let mut added = false;
-    for &f in items {
-        if !dst.contains(&f) && dst.len() < 32 {
-            dst.push(f);
-            added = true;
-        }
+fn extend_funcs_uncapped(dst: &mut Vec<FuncId>, items: &[FuncId]) -> bool {
+    if items.is_empty() {
+        return false;
     }
-    if added {
-        dst.sort_unstable();
-    }
-    added
-}
-
-fn merge_gap_callees(
-    gap_edges: &mut BTreeMap<InstId, Vec<FuncId>>,
-    call: InstId,
-    callees: &[FuncId],
-) {
-    let entry = gap_edges.entry(call).or_default();
-    for &f in callees {
-        if !entry.contains(&f) {
-            entry.push(f);
-        }
-    }
-    entry.sort_unstable();
+    let prev = dst.len();
+    dst.extend_from_slice(items);
+    dst.sort_unstable();
+    dst.dedup();
+    dst.len() != prev
 }

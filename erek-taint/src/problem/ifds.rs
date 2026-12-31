@@ -1294,124 +1294,13 @@ impl IfdsProblem for TaintProblem<'_> {
                 return;
             }
 
-            // Static `std.interop` spread-varargs invocation (`ESValue.invokeMethod`, etc.)
-            // resolved to a concrete `Dialect::DynamicEcma` callee (`#67`).
+            // Static `std.interop` invocation (`ESValue.invokeMethod`, `JSRuntime.invoke`, etc.)
+            // resolved to a concrete `Dialect::DynamicEcma` callee (`#67`, `#176`).
             if fd.dialect == erek_ir::Dialect::DynamicEcma
-                && let Some((interop_this, arr_v)) =
-                    crate::names::static_interop_varargs_spread(module, call_inst)
+                && let Some(spread) = crate::names::static_interop_varargs_spread(module, call_inst)
             {
-                let binding = param_binding(module, callee);
-                let unwrap_spread_fields = |fields: &FieldChain| -> Option<FieldChain> {
-                    if fields.is_empty() {
-                        Some(FieldChain::new())
-                    } else if matches!(
-                        fields.elements()[0],
-                        FieldKey::AnyIndex | FieldKey::AnyDynamic
-                    ) {
-                        let mut rest = FieldChain::new();
-                        for &k in &fields.elements()[1..] {
-                            rest = rest.pushed(k, self.cap());
-                        }
-                        Some(rest)
-                    } else {
-                        None
-                    }
-                };
-                match &fact.base {
-                    TaintBase::Local(v) => {
-                        if let Some(t) = interop_this
-                            && (*v == t
-                                || crate::names::peel_movs_fast(module, *v)
-                                    == crate::names::peel_movs_fast(module, t))
-                        {
-                            let allow_this_prop = match fact.fields.elements().first() {
-                                Some(&FieldKey::Named(prop)) => {
-                                    self.can_callee_touch_this_prop(prop, callee)
-                                }
-                                _ => true,
-                            };
-                            if allow_this_prop {
-                                match binding {
-                                    ParamBinding::OverApproxAll => {
-                                        for &p in &fd.params {
-                                            out.emit(Fact::of(fact.rebased(TaintBase::Local(p))));
-                                        }
-                                        self.emit_spread_variadic_arg(callee, &fact.fields, out);
-                                    }
-                                    ParamBinding::Precise {
-                                        this_slot: Some(slot),
-                                        ..
-                                    } => {
-                                        if let Some(&p) = fd.params.get(slot) {
-                                            out.emit(Fact::of(fact.rebased(TaintBase::Local(p))));
-                                        }
-                                    }
-                                    ParamBinding::Precise {
-                                        this_slot: None, ..
-                                    } => {}
-                                }
-                            }
-                        }
-                        if (*v == arr_v
-                            || crate::names::peel_movs_fast(module, *v)
-                                == crate::names::peel_movs_fast(module, arr_v))
-                            && let Some(ef) = unwrap_spread_fields(&fact.fields)
-                        {
-                            match binding {
-                                ParamBinding::OverApproxAll => {
-                                    for &p in &fd.params {
-                                        out.emit(Fact::of(TaintFact {
-                                            base: TaintBase::Local(p),
-                                            fields: ef.clone(),
-                                        }));
-                                    }
-                                }
-                                ParamBinding::Precise { formal_base, .. } => {
-                                    for &p in fd.params.iter().skip(formal_base) {
-                                        out.emit(Fact::of(TaintFact {
-                                            base: TaintBase::Local(p),
-                                            fields: ef.clone(),
-                                        }));
-                                    }
-                                }
-                            }
-                            self.emit_spread_variadic_arg(callee, &ef, out);
-                        }
-                    }
-                    TaintBase::Heap(hk) => {
-                        if self.heap_may_reach(*hk, arr_v, call)
-                            && let Some(ef) = unwrap_spread_fields(&fact.fields)
-                        {
-                            match binding {
-                                ParamBinding::OverApproxAll => {
-                                    for &p in &fd.params {
-                                        out.emit(Fact::of(TaintFact {
-                                            base: TaintBase::Local(p),
-                                            fields: ef.clone(),
-                                        }));
-                                    }
-                                }
-                                ParamBinding::Precise { formal_base, .. } => {
-                                    for &p in fd.params.iter().skip(formal_base) {
-                                        out.emit(Fact::of(TaintFact {
-                                            base: TaintBase::Local(p),
-                                            fields: ef.clone(),
-                                        }));
-                                    }
-                                }
-                            }
-                            self.emit_spread_variadic_arg(callee, &ef, out);
-                        }
-                        if self.allow_state_into_callee_id(call, callee, source_id, fact) {
-                            out.pass_through();
-                        }
-                    }
-                    _ => {
-                        if self.allow_state_into_callee_id(call, callee, source_id, fact) {
-                            out.pass_through();
-                        }
-                    }
-                }
+                let _ = self
+                    .apply_static_interop_call_flow(call, callee, &spread, source_id, fact, out);
                 return;
             }
 
@@ -1873,24 +1762,12 @@ impl IfdsProblem for TaintProblem<'_> {
                                 }
                             }
                         } else if fd.dialect == erek_ir::Dialect::DynamicEcma
-                            && let Some((interop_this, _)) =
+                            && let Some(spread) =
                                 crate::names::static_interop_varargs_spread(module, call_inst)
                         {
-                            if let Some(caller_this) = interop_this {
-                                let matches_this_slot = match param_binding(module, callee) {
-                                    ParamBinding::Precise {
-                                        this_slot: Some(slot),
-                                        ..
-                                    } => fd.params.get(slot) == Some(&v),
-                                    ParamBinding::Precise {
-                                        this_slot: None, ..
-                                    } => false,
-                                    ParamBinding::OverApproxAll => fd.params.contains(&v),
-                                };
-                                if matches_this_slot {
-                                    out.emit(Fact::of(fact.rebased(TaintBase::Local(caller_this))));
-                                }
-                            }
+                            let _ = self.apply_static_interop_return_flow(
+                                call, callee, &spread, v, fact, out,
+                            );
                         } else if let Some(view) = CallSiteView::from_inst(module, call_inst) {
                             let this = view.this_arg;
                             let args = view.explicit_args;
@@ -2711,6 +2588,186 @@ impl IfdsProblem for TaintProblem<'_> {
 }
 
 impl<'m> TaintProblem<'m> {
+    fn apply_static_interop_call_flow(
+        &self,
+        call: InstId,
+        callee: FuncId,
+        spread: &crate::names::StaticInteropSpread<'_>,
+        source_id: FactId,
+        fact: &TaintFact,
+        out: &mut FlowSink<Fact>,
+    ) -> Option<()> {
+        let module = self.module;
+        let fd = module.func(callee)?;
+        let binding = param_binding(module, callee);
+        let peel = |x| erek_ir::query::peel_static_carriers(module, x);
+        let emit_all = |f: &FieldChain, out: &mut FlowSink<Fact>| {
+            for &p in &fd.params {
+                out.emit(Fact::of(TaintFact::local(p).with_fields(f.clone())));
+            }
+            self.emit_spread_variadic_arg(callee, f, out);
+        };
+        let forward_arg = |ai: usize, av: erek_ir::ValueId, out: &mut FlowSink<Fact>| {
+            if crate::names::is_static_interop_varargs_array(module, av) {
+                let ef = match fact.fields.elements().first() {
+                    None => FieldChain::new(),
+                    Some(FieldKey::AnyIndex | FieldKey::AnyDynamic) => fact.fields.elements()[1..]
+                        .iter()
+                        .fold(FieldChain::new(), |acc, &k| acc.pushed(k, self.cap())),
+                    Some(FieldKey::Named(_)) => return,
+                };
+                if let ParamBinding::Precise { formal_base, .. } = binding {
+                    let off = ai.saturating_sub(usize::from(spread.dual_jsruntime_invoke));
+                    for &p in fd.params.iter().skip(formal_base + off) {
+                        out.emit(Fact::of(TaintFact::local(p).with_fields(ef.clone())));
+                    }
+                    self.emit_spread_variadic_arg(callee, &ef, out);
+                } else {
+                    emit_all(&ef, out);
+                }
+            } else if let ParamBinding::Precise { formal_base, .. } = binding {
+                let alt = (spread.dual_jsruntime_invoke && ai >= 1).then(|| ai - 1);
+                for fi in [Some(ai), alt].into_iter().flatten() {
+                    if let Some(&p) = fd.params.get(formal_base + fi)
+                        && !matches!(fact.fields.elements().first(), Some(&FieldKey::Named(prop))
+                            if !self.can_callee_touch_param_prop(prop, callee, fi))
+                    {
+                        out.emit(Fact::of(fact.rebased(TaintBase::Local(p))));
+                    }
+                    self.emit_excess_variadic_arg(callee, fi, &fact.fields, out);
+                }
+            } else {
+                emit_all(&fact.fields, out);
+            }
+        };
+        if let TaintBase::Local(v) = &fact.base {
+            let v_root = peel(*v);
+            if let Some(t) = spread.interop_this
+                && (*v == t || v_root == peel(t))
+                && !matches!(fact.fields.elements().first(), Some(&FieldKey::Named(prop))
+                    if !self.can_callee_touch_this_prop(prop, callee))
+            {
+                if let ParamBinding::Precise { this_slot, .. } = binding {
+                    if let Some(&p) = this_slot.and_then(|s| fd.params.get(s)) {
+                        out.emit(Fact::of(fact.rebased(TaintBase::Local(p))));
+                    }
+                } else {
+                    emit_all(&fact.fields, out);
+                }
+            }
+            for (i, &av) in spread.payload_args.iter().enumerate() {
+                if *v == av || v_root == peel(av) {
+                    forward_arg(i, av, out);
+                }
+            }
+            return Some(());
+        }
+        if let TaintBase::Heap(hk) = &fact.base {
+            for (i, &av) in spread.payload_args.iter().enumerate() {
+                let hit = if crate::names::is_static_interop_varargs_array(module, av) {
+                    self.heap_may_reach(*hk, av, call)
+                } else {
+                    self.operand_matches_fact(av, fact, call)
+                };
+                if hit {
+                    forward_arg(i, av, out);
+                }
+            }
+        }
+        if self.allow_state_into_callee_id(call, callee, source_id, fact) {
+            out.pass_through();
+        }
+        Some(())
+    }
+
+    fn apply_static_interop_return_flow(
+        &self,
+        call: InstId,
+        callee: FuncId,
+        spread: &crate::names::StaticInteropSpread<'_>,
+        v: erek_ir::ValueId,
+        fact: &TaintFact,
+        out: &mut FlowSink<Fact>,
+    ) -> Option<()> {
+        let module = self.module;
+        let fd = module.func(callee)?;
+        let binding = param_binding(module, callee);
+        let peel = |x| erek_ir::query::peel_static_carriers(module, x);
+        let mut emit_root = |t: erek_ir::ValueId, f: &FieldChain| {
+            out.emit(Fact::of(TaintFact::local(t).with_fields(f.clone())));
+            let r = peel(t);
+            if r != t {
+                out.emit(Fact::of(TaintFact::local(r).with_fields(f.clone())));
+            }
+        };
+        let this_hit = match binding {
+            ParamBinding::Precise { this_slot, .. } => {
+                this_slot.and_then(|s| fd.params.get(s)) == Some(&v)
+            }
+            ParamBinding::OverApproxAll => fd.params.contains(&v),
+        };
+        if let Some(ct) = spread.interop_this.filter(|_| this_hit) {
+            emit_root(ct, &fact.fields);
+        }
+        let f_opt = match binding {
+            ParamBinding::OverApproxAll if fd.params.contains(&v) => None,
+            ParamBinding::Precise { formal_base, .. } => {
+                Some(fd.params.iter().skip(formal_base).position(|&p| p == v)?)
+            }
+            _ => return None,
+        };
+        let dual = spread.dual_jsruntime_invoke;
+        let cfd = self
+            .links
+            .inst_func(module, call)
+            .and_then(|cf| module.func(cf));
+        for (ai, &av) in spread.payload_args.iter().enumerate() {
+            let is_arr = crate::names::is_static_interop_varargs_array(module, av);
+            let off = ai.saturating_sub(usize::from(dual));
+            let ok = if is_arr {
+                f_opt.is_none_or(|fi| fi >= off)
+            } else {
+                f_opt.is_none_or(|fi| fi == ai || (dual && ai >= 1 && fi + 1 == ai))
+            };
+            if !ok {
+                continue;
+            }
+            if !is_arr {
+                emit_root(av, &fact.fields);
+                continue;
+            }
+            let arr_root = peel(av);
+            let ciids = cfd
+                .into_iter()
+                .flat_map(|c| &c.blocks)
+                .filter_map(|&b| module.block(b));
+            for &ciid in ciids.flat_map(|bb| &bb.insts) {
+                let Some(Op::StoreElem { arr, idx, val, .. }) = module.inst(ciid).map(|i| &i.op)
+                else {
+                    continue;
+                };
+                let idx_ok = f_opt
+                    .zip(erek_analysis::bridge::const_u32_of(module, *idx))
+                    .is_none_or(|(fi, k)| {
+                        let k = k as usize;
+                        (fi >= ai && k == fi - ai)
+                            || (dual && ai >= 1 && fi + 1 >= ai && k == fi + 1 - ai)
+                    });
+                if peel(*arr) == arr_root && idx_ok {
+                    emit_root(*val, &fact.fields);
+                }
+            }
+            let init = FieldChain::new().pushed(FieldKey::AnyIndex, self.cap());
+            let af = fact
+                .fields
+                .elements()
+                .iter()
+                .fold(init, |a, &k| a.pushed(k, self.cap()));
+            emit_root(av, &af);
+        }
+        Some(())
+    }
+
     pub(super) fn emit_require_module_exports(
         &self,
         module: &Module,
