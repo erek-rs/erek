@@ -690,7 +690,7 @@ impl ModuleVarKind {
 }
 
 /// Lexical environment flavor (`#55` `R3-D1`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LexEnvKind {
     /// Ordinary ECMAScript lexical environment (`newlexenv`, `ldlexvar`, `stlexvar`).
     #[default]

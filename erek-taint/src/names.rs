@@ -2680,14 +2680,30 @@ fn resolve_iterative(
                         }
                     }
                     Some(Op::RequireModule { specifier }) => {
-                        let (spec_sym, _) =
-                            resolve_require_module_record(module, *specifier, name_rules);
-                        if let Some(sym) = spec_sym
-                            && let Some(out) = bufs.last_mut()
-                        {
-                            let raw_spec = module.sym.resolve(sym).unwrap_or("");
-                            let norm = normalize_specifier_with_rules(raw_spec, name_rules);
-                            out.push_unique(norm.into_owned());
+                        if let Some(out) = bufs.last_mut() {
+                            if let Some(links) = links {
+                                for rec_id in links.resolve_require_module_records(
+                                    module,
+                                    Some(func),
+                                    *specifier,
+                                ) {
+                                    if let Some(rec) = module.module_records.get(rec_id.index()) {
+                                        let raw_spec = module.sym.resolve(rec.name).unwrap_or("");
+                                        let norm =
+                                            normalize_specifier_with_rules(raw_spec, name_rules);
+                                        out.push_unique(norm.into_owned());
+                                    }
+                                }
+                            }
+                            if let Some(sym) = erek_ir::query::const_string_sym_with_policy(
+                                module,
+                                *specifier,
+                                erek_ir::query::CarrierPolicy::MOVS,
+                            ) {
+                                let raw_spec = module.sym.resolve(sym).unwrap_or("");
+                                let norm = normalize_specifier_with_rules(raw_spec, name_rules);
+                                out.push_unique(norm.into_owned());
+                            }
                         }
                     }
                     Some(Op::LoadProp { object, name }) => {
@@ -3573,9 +3589,15 @@ fn may_be_module_namespace_object(
             .func_class(caller)
             .and_then(|cid| links.namespace_target(cid, *index))
             .is_some(),
-        Op::RequireModule { specifier } => resolve_require_module_record(module, *specifier, None)
-            .1
-            .is_some(),
+        Op::RequireModule { specifier } => links
+            .resolve_require_module_records(module, Some(caller), *specifier)
+            .into_iter()
+            .any(|rec_id| {
+                module
+                    .module_records
+                    .get(rec_id.index())
+                    .is_some_and(|r| r.owner_class.is_some())
+            }),
         Op::LoadModuleVar { index, kind } => {
             if !links.has_multi_record_esm() {
                 return false;
@@ -3756,11 +3778,18 @@ fn resolve_namespace_classes_inner(
                         }
                     }
                     Op::RequireModule { specifier } => {
-                        if let (_, Some(target_cid)) =
-                            resolve_require_module_record(module, *specifier, None)
-                            && let Some(out) = frames.last_mut()
-                        {
-                            push_cid(out, target_cid);
+                        if let Some(out) = frames.last_mut() {
+                            for rec_id in
+                                links.resolve_require_module_records(module, Some(func), *specifier)
+                            {
+                                if let Some(target_cid) = module
+                                    .module_records
+                                    .get(rec_id.index())
+                                    .and_then(|r| r.owner_class)
+                                {
+                                    push_cid(out, target_cid);
+                                }
+                            }
                         }
                     }
                     Op::LoadModuleVar { index, kind } => {
@@ -3888,72 +3917,6 @@ fn resolve_namespace_classes_inner(
         (NsClasses::Empty, hit_step_cap)
     } else {
         (NsClasses::Owned(root_out), hit_step_cap)
-    }
-}
-
-fn resolve_require_module_record(
-    module: &Module,
-    specifier: ValueId,
-    name_rules: Option<&dyn PlatformNameRules>,
-) -> (Option<Sym>, Option<ClassId>) {
-    let pv = peel_movs_fast(module, specifier);
-    let const_id = match module.value(pv).map(|v| v.def) {
-        Some(ValueDef::Const(c)) => Some(c),
-        Some(ValueDef::Inst(ci)) => match module.inst(ci).map(|i| &i.op) {
-            Some(Op::LoadConst(c)) => Some(*c),
-            _ => None,
-        },
-        _ => None,
-    };
-    let Some(cid) = const_id else {
-        return (None, None);
-    };
-    let find_bundled_module = |mid: u32| -> (Option<Sym>, Option<ClassId>) {
-        let rec = module.module_records.iter().find(|r| {
-            matches!(
-                &r.kind,
-                erek_ir::ModuleRecordKind::Metro { module_id }
-                | erek_ir::ModuleRecordKind::Cjs {
-                    module_id: Some(module_id),
-                } if *module_id == mid
-            )
-        });
-        (rec.map(|r| r.name), rec.and_then(|r| r.owner_class))
-    };
-    match module.consts.get(cid) {
-        Some(ConstView::String(sym)) => {
-            let raw = module.sym.resolve(sym).unwrap_or("");
-            let norm = normalize_specifier_with_rules(raw, name_rules);
-            let owner = module.module_records.iter().find_map(|rec| {
-                let rn = module.sym.resolve(rec.name)?;
-                (rn == raw || normalize_specifier_with_rules(rn, name_rules) == norm)
-                    .then_some(rec.owner_class)
-                    .flatten()
-            });
-            (Some(sym), owner)
-        }
-        Some(ConstView::Int32(n)) => find_bundled_module(n),
-        Some(ConstView::Int64(n)) if n >= 0 && n <= i64::from(u32::MAX) => {
-            find_bundled_module(n as u32)
-        }
-        Some(ConstView::UInt64(n)) if n <= u64::from(u32::MAX) => find_bundled_module(n as u32),
-        Some(ConstView::Float32(bits)) => {
-            let f = f64::from(f32::from_bits(bits));
-            if f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0 {
-                find_bundled_module(f as u32)
-            } else {
-                (None, None)
-            }
-        }
-        Some(ConstView::Number(bits)) => {
-            let f = f64::from_bits(bits);
-            if f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0 {
-                find_bundled_module(f as u32)
-            } else {
-                (None, None)
-            }
-        }
-        _ => (None, None),
     }
 }
 
@@ -9693,6 +9656,244 @@ mod tests {
         assert!(
             cands.contains(&"SdkPayload.read".to_owned()),
             "expected wave-batched `this.data` propagation to resolve `SdkPayload.read`, got {cands:?}"
+        );
+    }
+
+    #[test]
+    fn require_module_resolves_indexed_metro_decimal_relative_and_external_records() {
+        use erek_ir::consts::Const;
+        use erek_ir::function::{Block, FunctionData, Inst, Value};
+        use erek_ir::id::{BlockId, ModuleRecordId};
+        use erek_ir::module::{
+            ClassData, ClassRole, EsModule, ExportDecl, FunctionKind, ModuleRecord,
+            ModuleRecordKind,
+        };
+
+        let mut m = Module::new();
+
+        // Record 0: Numeric bundled module `42` named `"ext-ui-sdk"` (no owner_class needed for prefix).
+        let s_ui_sdk = m.sym.intern("ext-ui-sdk");
+        let bundled_rec_id = m.add_module_record(ModuleRecord {
+            name: s_ui_sdk,
+            owner_class: None,
+            entry_func: None,
+            kind: ModuleRecordKind::Metro { module_id: 42 },
+        });
+        assert_eq!(bundled_rec_id, ModuleRecordId::new(0));
+
+        // Record 1: Internal module `"src/helper"` exporting `sendReq -> NativeHttp.request`.
+        let s_helper_desc = m.sym.intern("Lsrc/helper;");
+        let s_helper_name = m.sym.intern("src/helper");
+        let s_send_req = m.sym.intern("sendReq");
+        let cid_helper = ClassId::new(m.classes.len() as u32);
+        let mut cls_helper = ClassData::new(s_helper_desc, s_helper_name);
+        cls_helper.role = ClassRole::ModuleRecord;
+        m.classes.push(cls_helper);
+        let helper_rec_id = m.add_module_record(ModuleRecord {
+            name: s_helper_name,
+            owner_class: Some(cid_helper),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule {
+                imports: Vec::new(),
+                exports: vec![ExportDecl::Local {
+                    export_name: s_send_req,
+                    local_name: s_send_req,
+                }],
+                module_requests: Vec::new(),
+            }),
+        });
+        m.classes[cid_helper.index()].module_record = Some(helper_rec_id);
+
+        // Record 2: Caller module `"src/app"` requiring `42`, `"42"`, `"./helper"`, and `"@ext/net.http"`.
+        let s_app_desc = m.sym.intern("Lsrc/app;");
+        let s_app_name = m.sym.intern("src/app");
+        let cid_app = ClassId::new(m.classes.len() as u32);
+        let mut cls_app = ClassData::new(s_app_desc, s_app_name);
+        cls_app.role = ClassRole::ModuleRecord;
+        m.classes.push(cls_app);
+        let app_rec_id = m.add_module_record(ModuleRecord {
+            name: s_app_name,
+            owner_class: Some(cid_app),
+            entry_func: None,
+            kind: ModuleRecordKind::Esm(EsModule::default()),
+        });
+        m.classes[cid_app.index()].module_record = Some(app_rec_id);
+
+        let add_fn = |m: &mut Module, cid: ClassId, name: &str| -> (FuncId, BlockId) {
+            let fid = FuncId::new(m.functions.len() as u32);
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            let fn_sym = m.sym.intern(name);
+            let mut fd = FunctionData::new(cid, fn_sym, FunctionKind::Function);
+            fd.blocks.push(bid);
+            m.functions.push(fd);
+            m.classes[cid.index()].methods.push(fid);
+            (fid, bid)
+        };
+        let push_val = |m: &mut Module, bid: BlockId, op: Op| -> ValueId {
+            let iid = InstId::new(m.insts.len() as u32);
+            let vid = ValueId::new(m.values.len() as u32);
+            m.values.push(Value {
+                def: ValueDef::Inst(iid),
+                ty: Ty::Any,
+            });
+            m.insts.push(Inst {
+                op,
+                result: Some(vid),
+                block: bid,
+                loc: None,
+            });
+            m.blocks[bid.index()].insts.push(iid);
+            vid
+        };
+        let push_void = |m: &mut Module, bid: BlockId, op: Op| {
+            let iid = InstId::new(m.insts.len() as u32);
+            m.insts.push(Inst {
+                op,
+                result: None,
+                block: bid,
+                loc: None,
+            });
+            m.blocks[bid.index()].insts.push(iid);
+        };
+
+        // Helper exports `NativeHttp.request` in slot 0.
+        let (f_helper_init, b_helper) = add_fn(&mut m, cid_helper, "func_main_0");
+        m.module_records[helper_rec_id.index()].entry_func = Some(f_helper_init);
+        let s_native_http = m.sym.intern("NativeHttp");
+        let s_request = m.sym.intern("request");
+        let v_native = push_val(
+            &mut m,
+            b_helper,
+            Op::TryGetGlobal {
+                name: s_native_http,
+                default: None,
+            },
+        );
+        let v_req_fn = push_val(
+            &mut m,
+            b_helper,
+            Op::LoadProp {
+                object: v_native,
+                name: s_request,
+            },
+        );
+        push_void(
+            &mut m,
+            b_helper,
+            Op::StoreModuleVar {
+                index: 0,
+                value: v_req_fn,
+            },
+        );
+        push_void(&mut m, b_helper, Op::Return { value: None });
+
+        // Caller `src/app` exercises all 4 `RequireModule` cases.
+        let (f_app, b_app) = add_fn(&mut m, cid_app, "appEntry");
+        let c_num42 = m.consts.intern(Const::Int32(42));
+        let v_num42 = push_val(&mut m, b_app, Op::LoadConst(c_num42));
+        let v_req_num = push_val(&mut m, b_app, Op::RequireModule { specifier: v_num42 });
+        let s_linking = m.sym.intern("Linking");
+        let s_open_url = m.sym.intern("openURL");
+        let v_linking_num = push_val(
+            &mut m,
+            b_app,
+            Op::LoadProp {
+                object: v_req_num,
+                name: s_linking,
+            },
+        );
+        let v_open_num = push_val(
+            &mut m,
+            b_app,
+            Op::LoadProp {
+                object: v_linking_num,
+                name: s_open_url,
+            },
+        );
+
+        let s_str42 = m.sym.intern("42");
+        let c_str42 = m.consts.intern(Const::String(s_str42));
+        let v_str42 = push_val(&mut m, b_app, Op::LoadConst(c_str42));
+        let v_req_dec = push_val(&mut m, b_app, Op::RequireModule { specifier: v_str42 });
+        let v_open_dec = push_val(
+            &mut m,
+            b_app,
+            Op::LoadProp {
+                object: v_req_dec,
+                name: s_open_url,
+            },
+        );
+
+        let s_rel_helper = m.sym.intern("./helper");
+        let c_rel_helper = m.consts.intern(Const::String(s_rel_helper));
+        let v_rel_helper = push_val(&mut m, b_app, Op::LoadConst(c_rel_helper));
+        let v_req_rel = push_val(
+            &mut m,
+            b_app,
+            Op::RequireModule {
+                specifier: v_rel_helper,
+            },
+        );
+        let v_rel_send = push_val(
+            &mut m,
+            b_app,
+            Op::LoadProp {
+                object: v_req_rel,
+                name: s_send_req,
+            },
+        );
+
+        let s_ext_http = m.sym.intern("@ext/net.http");
+        let c_ext_http = m.consts.intern(Const::String(s_ext_http));
+        let v_ext_http = push_val(&mut m, b_app, Op::LoadConst(c_ext_http));
+        let v_req_ext = push_val(
+            &mut m,
+            b_app,
+            Op::RequireModule {
+                specifier: v_ext_http,
+            },
+        );
+        let s_create_http = m.sym.intern("createHttp");
+        let v_ext_create = push_val(
+            &mut m,
+            b_app,
+            Op::LoadProp {
+                object: v_req_ext,
+                name: s_create_http,
+            },
+        );
+        push_void(&mut m, b_app, Op::Return { value: None });
+
+        let links = ModuleLinkTable::build(&m);
+        let ps = ClassPropStores::build_with_links(&m, &links);
+
+        assert_eq!(
+            callee_name_candidates_indexed(&m, &links, Some(&ps), f_app, v_open_num),
+            vec!["ext-ui-sdk.Linking.openURL".to_owned()],
+        );
+        let dec_cands = callee_name_candidates_indexed(&m, &links, Some(&ps), f_app, v_open_dec);
+        assert!(dec_cands.contains(&"ext-ui-sdk.openURL".to_owned()));
+        assert!(dec_cands.contains(&"42.openURL".to_owned()));
+
+        // Caller-relative `require("./helper")` resolves to `cid_helper`'s namespace export!
+        assert_eq!(
+            quick_callee_leaf_sym(&m, &links, &ps, f_app, v_rel_send),
+            None,
+            "internal module namespace LoadProp must force full namespace export resolution"
+        );
+        let rel_cands = callee_name_candidates_indexed(&m, &links, Some(&ps), f_app, v_rel_send);
+        assert!(
+            rel_cands.contains(&"NativeHttp.request".to_owned()),
+            "expected namespace export `NativeHttp.request`, got {rel_cands:?}"
+        );
+        assert!(rel_cands.contains(&"src/helper.sendReq".to_owned()));
+        assert!(rel_cands.contains(&"./helper.sendReq".to_owned()));
+
+        // External require without a `ModuleRecord` still emits its external specifier name.
+        assert_eq!(
+            callee_name_candidates_indexed(&m, &links, Some(&ps), f_app, v_ext_create),
+            vec!["@ext/net.http.createHttp".to_owned()],
         );
     }
 }

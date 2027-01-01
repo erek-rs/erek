@@ -2801,3 +2801,95 @@ fn remap_consts_into_preserves_keys_before_values_forward_ref_and_fallback_order
         ]
     );
 }
+
+#[test]
+fn resolve_require_module_records_by_key_handles_direct_and_pkg_subpath_keys() {
+    fn extract_pkg_sub(norm: &str) -> Option<&str> {
+        let (_, sub) = norm.split_once("vendor_deps/")?;
+        (!sub.is_empty()).then_some(sub)
+    }
+    const POLICY: SpecifierPolicy = SpecifierPolicy {
+        extract_package_subpath: extract_pkg_sub,
+        ..SpecifierPolicy::STANDARD
+    };
+
+    let mut m = Module::new();
+    let g_sym = m.sym.intern("L_GLOBAL;");
+    let mut cls_g = ClassData::new(g_sym, g_sym);
+    cls_g.role = ClassRole::Global;
+    m.classes.push(cls_g);
+
+    let pkg_desc = m.sym.intern("Lapp/vendor_deps/acme/widget;");
+    let pkg_name = m.sym.intern("app/vendor_deps/acme/widget");
+    let cid_pkg = ClassId::new(m.classes.len() as u32);
+    let mut cls_pkg = ClassData::new(pkg_desc, pkg_name);
+    cls_pkg.role = ClassRole::ModuleRecord;
+    m.classes.push(cls_pkg);
+
+    let s_cjs = m.sym.intern("src/cjs/util.js");
+    let s_sdk = m.sym.intern("@ext/sdk_mod");
+    let rid_cjs = m.add_module_record(ModuleRecord {
+        name: s_cjs,
+        owner_class: Some(ClassId::new(0)),
+        entry_func: None,
+        kind: ModuleRecordKind::Cjs {
+            module_id: Some(12),
+        },
+    });
+    let rid_sdk = m.add_module_record(ModuleRecord {
+        name: s_sdk,
+        owner_class: None,
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
+    let rid_pkg = m.add_module_record(ModuleRecord {
+        name: pkg_name,
+        owner_class: Some(cid_pkg),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
+    m.classes[cid_pkg.index()].module_record = Some(rid_pkg);
+
+    let links = ModuleLinkTable::build_with_policy(&m, None, POLICY);
+    // Direct `record_by_key` hits (raw, stripped/normalized, dot-path, external SDK).
+    assert_eq!(
+        links.resolve_require_module_records_by_key("src/cjs/util.js"),
+        &[rid_cjs]
+    );
+    assert_eq!(
+        links.resolve_require_module_records_by_key("src/cjs/util"),
+        &[rid_cjs]
+    );
+    assert_eq!(
+        links.resolve_require_module_records_by_key("src.cjs.util"),
+        &[rid_cjs]
+    );
+    assert_eq!(
+        links.resolve_require_module_records_by_key("@ext/sdk_mod"),
+        &[rid_sdk]
+    );
+    assert_eq!(
+        links.resolve_require_module_records_by_key("Lapp/vendor_deps/acme/widget;"),
+        &[rid_pkg]
+    );
+    // Package-subpath fallback via `key_to_class` -> `record_by_class`.
+    assert_eq!(
+        links.resolve_require_module_records_by_key("acme/widget"),
+        &[rid_pkg]
+    );
+    assert_eq!(
+        links.resolve_require_module_records_by_key("acme.widget"),
+        &[rid_pkg]
+    );
+    // `_GLOBAL` and unknown keys do not match.
+    assert!(
+        links
+            .resolve_require_module_records_by_key("_GLOBAL")
+            .is_empty()
+    );
+    assert!(
+        links
+            .resolve_require_module_records_by_key("missing/mod")
+            .is_empty()
+    );
+}

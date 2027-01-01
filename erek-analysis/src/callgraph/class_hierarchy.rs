@@ -33,10 +33,11 @@ use erek_ir::{
     InstId, Modifiers, Module, Op, SourceLang, Sym, ValueDef, ValueId,
 };
 
-use crate::callgraph::reactive::{ReactiveModelIndex, ReactiveWrapperKind, WrapperMethodOp};
+use crate::callgraph::reactive::{
+    ReactiveModelIndex, ReactiveWrapperKind, SharedAccessorGroup, WrapperMethodOp,
+};
 use crate::callgraph::{CallEdge, CallEdgeKind, CallTargets};
 use crate::control::awaited_values_for_resume;
-use crate::dataflow::const_strings::SharedAccessorGroup;
 use crate::dataflow::heap::{CanonicalEtsNullSite, peel_movs};
 use crate::frame::frame_slots_of;
 use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
@@ -2144,13 +2145,13 @@ impl<'m> ClassHierarchyIndex<'m> {
             }
         }
 
-        let shared_accessor_groups = reactive.const_strings.shared_accessor_groups.clone();
+        let shared_accessor_groups = reactive.member_index.shared_accessor_groups.clone();
         let mut shared_inst_getters: DetHashMap<ClassSymKey, Vec<u32>> = DetHashMap::default();
         let mut shared_static_getters: DetHashMap<ClassSymKey, Vec<u32>> = DetHashMap::default();
         if !shared_accessor_groups.is_empty() {
             let mut group_owners: Vec<ChaGroupOwnerSummary> =
                 vec![ChaGroupOwnerSummary::default(); shared_accessor_groups.len()];
-            for &akey in &reactive.const_strings.shared_accessor_keys_ordered {
+            for &akey in &reactive.member_index.shared_accessor_keys_ordered {
                 let Some(cid) = class_by_inst
                     .get(akey.class_site.index())
                     .copied()
@@ -2158,8 +2159,7 @@ impl<'m> ClassHierarchyIndex<'m> {
                 else {
                     continue;
                 };
-                let Some(gids) = reactive.const_strings.shared_accessor_key_groups.get(&akey)
-                else {
+                let Some(gids) = reactive.member_index.shared_accessor_key_groups.get(&akey) else {
                     continue;
                 };
                 let is_static = akey.placement.is_static();

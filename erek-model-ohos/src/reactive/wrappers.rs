@@ -57,6 +57,7 @@ pub(super) fn scan_wrappers_and_ui_calls(
     global_written_syms: &HashSet<Sym>,
     explicit_global_written_syms: &HashSet<Sym>,
     val_cls: &HashMap<ValueId, Vec<InstId>>,
+    saturated_val_cls: &HashSet<ValueId>,
     may_unknown_cls: &HashSet<ValueId>,
     _view_class_sites: &HashSet<InstId>,
     channels: OhosChannelDomains,
@@ -132,7 +133,10 @@ pub(super) fn scan_wrappers_and_ui_calls(
     // while user `MyClass.create = fn` / `{ create: fn }` does not disable SDK modeling.
     let is_known_user_or_fresh_obj = |v: ValueId| -> bool {
         let pv = peeled.mov(v);
-        ((val_cls.contains_key(&v) || val_cls.contains_key(&pv))
+        ((val_cls.contains_key(&v)
+            || val_cls.contains_key(&pv)
+            || saturated_val_cls.contains(&v)
+            || saturated_val_cls.contains(&pv))
             && !may_unknown_cls.contains(&v)
             && !may_unknown_cls.contains(&pv))
             || proto_to_cls.contains_key(&v)
@@ -479,6 +483,8 @@ pub(super) fn scan_wrappers_and_ui_calls(
                             Some((cls_site, false))
                         } else if !may_unknown_cls.contains(obj)
                             && !may_unknown_cls.contains(&pobj)
+                            && !saturated_val_cls.contains(obj)
+                            && !saturated_val_cls.contains(&pobj)
                             && let Some(cs) = val_cls.get(obj).or_else(|| val_cls.get(&pobj))
                             && let [cls_site] = cs.as_slice()
                         {

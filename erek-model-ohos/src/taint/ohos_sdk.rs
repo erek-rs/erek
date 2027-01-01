@@ -13,7 +13,7 @@ use super::names::normalize_sdk_specifier;
 use crate::ohmurl::OhmUrl;
 
 /// Classification of an unshadowed external SDK base class (`ViewPU` vs OHOS lifecycle).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum SdkBaseKind {
     /// Declarative ArkUI component base (`ViewPU`, `View`, `ViewV2`, `BaseCustomDialog`).
     ArkUiView,

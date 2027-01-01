@@ -76,6 +76,23 @@ fn set_value_answer(
     }
 }
 
+fn mark_value_answer_has_unknown(
+    answer_slot: &mut [u32],
+    answer_entries: &mut [ValueAnswer],
+    vid: ValueId,
+) {
+    let Some(slot) = answer_slot.get_mut(vid.index()) else {
+        return;
+    };
+    if *slot < NON_HEAP_ANSWER_SLOT {
+        if let Some(entry) = answer_entries.get_mut(*slot as usize) {
+            entry.has_unknown = true;
+        }
+    } else {
+        *slot = INCOMPLETE_ANSWER_SLOT;
+    }
+}
+
 /// The precomputed query tables (the oracle's data; built once at the
 /// end of [`analyze`]; `#78`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -295,6 +312,7 @@ impl<'m> Pta<'m> {
             mut const_method_refs,
             call_targets,
             call_unknown,
+            channel_handle_calls,
             hop_cut_calls,
             tainted_calls,
             static_tables,
@@ -458,6 +476,24 @@ impl<'m> Pta<'m> {
             }
         }
 
+        // Fold confirmed external channel-handle call activations into
+        // `base_partial` / `rec_partial` after `compute_externally_invocable`
+        // so mixed `(ChannelHandle ∪ JSBody)` call sites keep
+        // `CallEdge::resolution_complete == false` without marking the wired JS
+        // body `may_run_unrecorded` or host-escaping its return values.
+        let mut base_channel_calls: BTreeSet<InstId> = BTreeSet::new();
+        let mut rec_channel_calls: BTreeSet<InstId> = BTreeSet::new();
+        for (call, ctx) in channel_handle_calls {
+            if ctx.is_none() {
+                base_channel_calls.insert(call);
+                base_partial.insert(call);
+            } else {
+                rec_channel_calls.insert(call);
+                rec_partial.insert(call);
+            }
+        }
+        let mut active_channel_calls: BTreeSet<InstId> = BTreeSet::new();
+
         // Rebuild `graph` stripping unreachable `ctx = None` artifacts on callers
         // that provably execute ONLY through recorded `ctx != None` edges
         // (`!externally_invocable[caller]`, matching `flush_group` below).
@@ -471,6 +507,11 @@ impl<'m> Pta<'m> {
                     .get(base_edge.caller.index())
                     .copied()
                     .unwrap_or(true);
+                if rec_channel_calls.contains(&iid)
+                    || (retain_base && base_channel_calls.contains(&iid))
+                {
+                    active_channel_calls.insert(iid);
+                }
                 let is_static_virt = matches!(
                     module.inst(iid).map(|i| &i.op),
                     Some(Op::CallVirt { .. } | Op::EtsCallByName { .. })
@@ -533,10 +574,15 @@ impl<'m> Pta<'m> {
                 refined_sites.insert(iid, edge);
             }
             graph = CallGraph::from_edges_with_bound_tables(refined_sites, Some(bound_tables));
+        } else {
+            active_channel_calls.extend(base_channel_calls.iter().copied());
+            active_channel_calls.extend(rec_channel_calls.iter().copied());
         }
         drop((
             base_call_targets,
             rec_call_targets,
+            base_channel_calls,
+            rec_channel_calls,
             base_partial,
             rec_partial,
             hop_cut_calls,
@@ -899,6 +945,40 @@ impl<'m> Pta<'m> {
         }
         drop((pts, scanned, lex_writers, unknown_target_mutated_active));
 
+        // On active channel-handle call sites, the loaded method value evaluates
+        // to the external native channel method on the channel-handle arm (not
+        // only to any JS closures from sibling receiver arms), so its stripped
+        // `ValueAnswer` must preserve `has_unknown = true` (preventing
+        // `ClosedDispatchIndex` from re-closing mixed `(ChannelHandle ∪ JSBody)`
+        // call sites while keeping `sites` intact for `known_sites_ignoring_unknown`).
+        if !active_channel_calls.is_empty() {
+            let mut visited_callees: DetHashSet<ValueId> = DetHashSet::default();
+            let mut stack: Vec<ValueId> = Vec::new();
+            for &call_iid in &active_channel_calls {
+                if let Some(Op::Call { callee, .. }) = module.inst(call_iid).map(|i| &i.op) {
+                    stack.push(*callee);
+                }
+                if let Some(load_res) = reactive
+                    .cand_channel_handle_call(call_iid)
+                    .and_then(|cand| module.inst(cand.load_inst))
+                    .and_then(|inst| inst.result)
+                {
+                    stack.push(load_res);
+                }
+                while let Some(vid) = stack.pop() {
+                    if !visited_callees.insert(vid) {
+                        continue;
+                    }
+                    mark_value_answer_has_unknown(&mut answer_slot, &mut answer_entries, vid);
+                    if let Some(ValueDef::Inst(def_iid)) = module.value(vid).map(|v| v.def)
+                        && let Some(Op::Mov { src }) = module.inst(def_iid).map(|i| &i.op)
+                    {
+                        stack.push(*src);
+                    }
+                }
+            }
+        }
+
         let n_vals = module.values.len();
         let val_words = n_vals.div_ceil(64);
         let mut known_sites_valid_bits = vec![0u64; val_words].into_boxed_slice();
@@ -1000,11 +1080,14 @@ impl<'m> Pta<'m> {
                     closed.should_reopen_pta_prop_call(iid)
                 });
             }
+            if !active_channel_calls.is_empty() {
+                graph.mark_edges_incomplete_where(|iid, _edge| active_channel_calls.contains(&iid));
+            }
             (Some(closed), scoped_uses)
         } else {
             (None, None)
         };
-        drop((coroutines, static_lex_env, reactive));
+        drop((coroutines, static_lex_env, reactive, active_channel_calls));
 
         let singletons =
             SingletonSiteClassifier::build_with_links(module, links, &graph, config.harness_func);

@@ -12,12 +12,12 @@
 //!   and storage channel tables directly without introducing framework
 //!   identifiers or virtual dispatch into `erek-analysis`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use erek_ir::collections::{DetHashMap, DetHashSet, DetKey, Worklist};
+use erek_ir::collections::{BitSet, DetHashMap, DetHashSet, Worklist};
 use erek_ir::op::ClassMemberValue;
-use erek_ir::query::{ConstPropKey, resolve_const_prop_key};
+use erek_ir::query::{CarrierPolicy, ConstPropKey, ValueRoots, resolve_const_prop_key};
 use erek_ir::{
     BlockId, CallKind, ClassId, ConstId, ConstView, FuncId, FunctionKind, InstId, LexEnvKind,
     LitMethodKind, Module, Op, Sym, ValueDef, ValueId,
@@ -25,13 +25,13 @@ use erek_ir::{
 
 use crate::dataflow::callable::{ParamBinding, classify_dyn_prop_key, param_binding};
 use crate::dataflow::const_strings::{
-    AccessorKey, AccessorPair, ConstStringAnalysis, EscapedUnknownProtoOverrides,
-    MultiAccessorPair, Placement, SharedAccessorGroup, is_definitely_pure_primitive_val,
-    is_nullish_val, peel_movs_and_hole_checks,
+    AccessorKey, AccessorPair, ConstStringAnalysis, Placement, is_definitely_pure_primitive_val,
+    is_nullish_val,
 };
 use crate::dataflow::heap::{FieldKey, peel_movs};
 use crate::dataflow::lex_env::StaticLexEnvIndex;
-use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
+use crate::dataflow::slot_flow::{May, MayDomain, SlotFlow, SlotFlowBuilder};
+use crate::module_link::ModuleLinkTable;
 
 /// Sentinel [`Sym`] representing dynamic (non-constant-string) context channel
 /// provider aliases in Rung-2 PTA so dynamic providers flow through a dedicated
@@ -513,6 +513,336 @@ pub struct RecognizedReactiveGetter {
     pub unwraps_observed: bool,
 }
 
+/// Factored unknown-constructor prototype override sets across escaped class sites
+/// (`O(|C| + |W|)` storage instead of `O(|C| × |W|)` `(class_site, prop)` pairs).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EscapedUnknownProtoOverrides {
+    pub(crate) escaped_cls_sites: HashSet<InstId>,
+    pub(crate) escaped_unknown_proto_syms: HashSet<Sym>,
+    pub(crate) escaped_unknown_proto_opaque: bool,
+}
+
+impl EscapedUnknownProtoOverrides {
+    pub(crate) fn approx_heap_bytes(&self) -> u64 {
+        let cls_slot = (std::mem::size_of::<InstId>() + 1) as u64;
+        let sym_slot = (std::mem::size_of::<Sym>() + 1) as u64;
+        (std::mem::size_of::<Self>() as u64)
+            .saturating_add((self.escaped_cls_sites.capacity() as u64).saturating_mul(cls_slot))
+            .saturating_add(
+                (self.escaped_unknown_proto_syms.capacity() as u64).saturating_mul(sym_slot),
+            )
+    }
+}
+
+const SMALL_FUNC_SPILL_HASH_THRESHOLD: usize = 16;
+
+/// Compact stack-inline deduplicated [`FuncId`] list storing up to `2` functions
+/// inline (`0` heap allocations for `0`–`2` entries), spilling to a `Vec` at `3`
+/// entries, and lazily indexing a [`DetHashSet`] at `16` entries so large
+/// same-key multi-accessor lists deduplicate in `O(1)` amortized time per insert.
+#[derive(Clone, Debug)]
+pub(crate) struct SmallFuncVec {
+    inline: [FuncId; 2],
+    len: u8,
+    spilled: Vec<FuncId>,
+    seen: Option<Box<DetHashSet<FuncId>>>,
+}
+
+impl Default for SmallFuncVec {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            inline: [FuncId::new(0); 2],
+            len: 0,
+            spilled: Vec::new(),
+            seen: None,
+        }
+    }
+}
+
+impl PartialEq for SmallFuncVec {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for SmallFuncVec {}
+
+impl SmallFuncVec {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[FuncId] {
+        if self.len == u8::MAX {
+            self.spilled.as_slice()
+        } else {
+            &self.inline[..usize::from(self.len)]
+        }
+    }
+
+    pub(crate) fn push_unique(&mut self, func: FuncId) {
+        match self.len {
+            0 => {
+                self.inline[0] = func;
+                self.len = 1;
+            }
+            1 => {
+                if self.inline[0] != func {
+                    self.inline[1] = func;
+                    self.len = 2;
+                }
+            }
+            2 => {
+                if self.inline[0] != func && self.inline[1] != func {
+                    self.spilled = vec![self.inline[0], self.inline[1], func];
+                    self.len = u8::MAX;
+                }
+            }
+            _ => {
+                if let Some(set) = &mut self.seen {
+                    if set.insert(func) {
+                        self.spilled.push(func);
+                    }
+                    return;
+                }
+                if self.spilled.contains(&func) {
+                    return;
+                }
+                if self.spilled.len() >= SMALL_FUNC_SPILL_HASH_THRESHOLD {
+                    let mut set = DetHashSet::default();
+                    set.reserve(self.spilled.len() + 1);
+                    for &prev in &self.spilled {
+                        set.insert(prev);
+                    }
+                    set.insert(func);
+                    self.seen = Some(Box::new(set));
+                }
+                self.spilled.push(func);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn spilled_heap_bytes(&self) -> u64 {
+        let vec_bytes =
+            (self.spilled.capacity() as u64).saturating_mul(std::mem::size_of::<FuncId>() as u64);
+        let set_bytes = match &self.seen {
+            Some(set) => (std::mem::size_of::<DetHashSet<FuncId>>() as u64).saturating_add(
+                (set.capacity() as u64).saturating_mul((std::mem::size_of::<FuncId>() + 1) as u64),
+            ),
+            None => 0,
+        };
+        vec_bytes.saturating_add(set_bytes)
+    }
+}
+
+/// Deduplicated non-bridge getter and setter lists for a single [`AccessorKey`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MultiAccessorPair {
+    pub(crate) getters: SmallFuncVec,
+    pub(crate) setters: SmallFuncVec,
+}
+
+/// Deduplicated getter and setter lists shared across multiple [`AccessorKey`]s
+/// in `O(W + C)` without materializing `W * C` pairs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SharedAccessorGroup {
+    pub(crate) getters: Arc<[FuncId]>,
+    pub(crate) setters: Arc<[FuncId]>,
+}
+
+/// Internal reactive accessor, prototype-escape, and uncertain-call tables owned
+/// by [`ReactiveModelIndex`].
+#[derive(Clone, Debug, Default)]
+pub struct ReactiveMemberIndex {
+    pub(crate) escaped_proto_overrides: Option<Box<EscapedUnknownProtoOverrides>>,
+    pub(crate) may_own_non_bridge_inst_members: HashSet<(InstId, Sym)>,
+    pub(crate) uncertain_view_sdk_calls: HashSet<InstId>,
+    pub(crate) multi_accessor_lookup: DetHashMap<AccessorKey, MultiAccessorPair>,
+    pub(crate) shared_accessor_groups: Vec<SharedAccessorGroup>,
+    pub(crate) shared_accessor_keys_ordered: Vec<AccessorKey>,
+    pub(crate) shared_accessor_classes_ordered: Vec<InstId>,
+    pub(crate) shared_accessor_key_groups: DetHashMap<AccessorKey, Vec<u32>>,
+    pub(crate) shared_accessor_class_groups: DetHashMap<InstId, Vec<u32>>,
+    pub(crate) shared_accessor_inst_props_by_class: DetHashMap<InstId, Vec<Sym>>,
+    pub(crate) shared_accessor_static_props_by_class: DetHashMap<InstId, Vec<Sym>>,
+}
+
+impl ReactiveMemberIndex {
+    pub(crate) fn record_shared_key_group(&mut self, key: AccessorKey, gid: u32) {
+        let key_gids = match self.shared_accessor_key_groups.get_mut(&key) {
+            Some(existing) => existing,
+            None => {
+                self.shared_accessor_keys_ordered.push(key);
+                let props = if key.placement.is_static() {
+                    self.shared_accessor_static_props_by_class
+                        .entry(key.class_site)
+                        .or_default()
+                } else {
+                    self.shared_accessor_inst_props_by_class
+                        .entry(key.class_site)
+                        .or_default()
+                };
+                props.push(key.prop);
+                self.shared_accessor_key_groups.entry(key).or_default()
+            }
+        };
+        if !key_gids.contains(&gid) {
+            key_gids.push(gid);
+        }
+
+        let cls_gids = match self.shared_accessor_class_groups.get_mut(&key.class_site) {
+            Some(existing) => existing,
+            None => {
+                self.shared_accessor_classes_ordered.push(key.class_site);
+                self.shared_accessor_class_groups
+                    .entry(key.class_site)
+                    .or_default()
+            }
+        };
+        if !cls_gids.contains(&gid) {
+            cls_gids.push(gid);
+        }
+    }
+
+    pub(crate) fn extend_from(&mut self, other: Self) {
+        self.may_own_non_bridge_inst_members
+            .extend(other.may_own_non_bridge_inst_members);
+        self.uncertain_view_sdk_calls
+            .extend(other.uncertain_view_sdk_calls);
+        for (k, pair) in other.multi_accessor_lookup {
+            let dst = self.multi_accessor_lookup.entry(k).or_default();
+            for &g in pair.getters.as_slice() {
+                dst.getters.push_unique(g);
+            }
+            for &s in pair.setters.as_slice() {
+                dst.setters.push_unique(s);
+            }
+        }
+        if !other.shared_accessor_groups.is_empty()
+            && let Ok(base) = u32::try_from(self.shared_accessor_groups.len())
+        {
+            for grp in other.shared_accessor_groups {
+                if u32::try_from(self.shared_accessor_groups.len()).is_err() {
+                    break;
+                }
+                self.shared_accessor_groups.push(grp);
+            }
+            let total_groups = self.shared_accessor_groups.len();
+            for key in other.shared_accessor_keys_ordered {
+                if let Some(gids) = other.shared_accessor_key_groups.get(&key) {
+                    for &gid in gids {
+                        let Some(rebased) = base.checked_add(gid) else {
+                            break;
+                        };
+                        if (rebased as usize) >= total_groups {
+                            break;
+                        }
+                        self.record_shared_key_group(key, rebased);
+                    }
+                }
+            }
+        }
+        if let Some(other_ov) = other.escaped_proto_overrides
+            && !other_ov.escaped_cls_sites.is_empty()
+        {
+            match &mut self.escaped_proto_overrides {
+                Some(cur_ov) if !cur_ov.escaped_cls_sites.is_empty() => {
+                    cur_ov.escaped_cls_sites.extend(other_ov.escaped_cls_sites);
+                    cur_ov
+                        .escaped_unknown_proto_syms
+                        .extend(other_ov.escaped_unknown_proto_syms);
+                    cur_ov.escaped_unknown_proto_opaque |= other_ov.escaped_unknown_proto_opaque;
+                }
+                slot => {
+                    *slot = Some(other_ov);
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn approx_heap_bytes(&self) -> u64 {
+        let may_own_slot = (std::mem::size_of::<(InstId, Sym)>() + 1) as u64;
+        let unc_call_slot = (std::mem::size_of::<InstId>() + 1) as u64;
+        let multi_acc_slot = (std::mem::size_of::<(AccessorKey, MultiAccessorPair)>() + 1) as u64;
+        let mut base = (self.may_own_non_bridge_inst_members.capacity() as u64)
+            .saturating_mul(may_own_slot)
+            .saturating_add(
+                (self.uncertain_view_sdk_calls.capacity() as u64).saturating_mul(unc_call_slot),
+            )
+            .saturating_add(
+                (self.multi_accessor_lookup.capacity() as u64).saturating_mul(multi_acc_slot),
+            );
+        for pair in self.multi_accessor_lookup.values() {
+            base = base
+                .saturating_add(pair.getters.spilled_heap_bytes())
+                .saturating_add(pair.setters.spilled_heap_bytes());
+        }
+        let shared_grp_elem = std::mem::size_of::<SharedAccessorGroup>() as u64;
+        let shared_key_elem = std::mem::size_of::<AccessorKey>() as u64;
+        let shared_cls_elem = std::mem::size_of::<InstId>() as u64;
+        let shared_key_map_slot = (std::mem::size_of::<(AccessorKey, Vec<u32>)>() + 1) as u64;
+        let shared_cls_map_slot = (std::mem::size_of::<(InstId, Vec<u32>)>() + 1) as u64;
+        let shared_props_map_slot = (std::mem::size_of::<(InstId, Vec<Sym>)>() + 1) as u64;
+        let u32_bytes = std::mem::size_of::<u32>() as u64;
+        let sym_bytes = std::mem::size_of::<Sym>() as u64;
+        let func_bytes = std::mem::size_of::<FuncId>() as u64;
+        base = base
+            .saturating_add(
+                (self.shared_accessor_groups.capacity() as u64).saturating_mul(shared_grp_elem),
+            )
+            .saturating_add(
+                (self.shared_accessor_keys_ordered.capacity() as u64)
+                    .saturating_mul(shared_key_elem),
+            )
+            .saturating_add(
+                (self.shared_accessor_classes_ordered.capacity() as u64)
+                    .saturating_mul(shared_cls_elem),
+            )
+            .saturating_add(
+                (self.shared_accessor_key_groups.capacity() as u64)
+                    .saturating_mul(shared_key_map_slot),
+            )
+            .saturating_add(
+                (self.shared_accessor_class_groups.capacity() as u64)
+                    .saturating_mul(shared_cls_map_slot),
+            )
+            .saturating_add(
+                (self.shared_accessor_inst_props_by_class.capacity() as u64)
+                    .saturating_mul(shared_props_map_slot),
+            )
+            .saturating_add(
+                (self.shared_accessor_static_props_by_class.capacity() as u64)
+                    .saturating_mul(shared_props_map_slot),
+            );
+        for grp in &self.shared_accessor_groups {
+            base = base
+                .saturating_add((grp.getters.len() as u64).saturating_mul(func_bytes))
+                .saturating_add((grp.setters.len() as u64).saturating_mul(func_bytes));
+        }
+        for key in &self.shared_accessor_keys_ordered {
+            if let Some(v) = self.shared_accessor_key_groups.get(key) {
+                base = base.saturating_add((v.capacity() as u64).saturating_mul(u32_bytes));
+            }
+        }
+        for cls_site in &self.shared_accessor_classes_ordered {
+            if let Some(v) = self.shared_accessor_class_groups.get(cls_site) {
+                base = base.saturating_add((v.capacity() as u64).saturating_mul(u32_bytes));
+            }
+            if let Some(v) = self.shared_accessor_inst_props_by_class.get(cls_site) {
+                base = base.saturating_add((v.capacity() as u64).saturating_mul(sym_bytes));
+            }
+            if let Some(v) = self.shared_accessor_static_props_by_class.get(cls_site) {
+                base = base.saturating_add((v.capacity() as u64).saturating_mul(sym_bytes));
+            }
+        }
+        match &self.escaped_proto_overrides {
+            Some(ov) => base.saturating_add(ov.approx_heap_bytes()),
+            None => base,
+        }
+    }
+}
+
 /// Whole-module pre-indexed reactive model consumed monomorphically (`0` `dyn Trait`)
 /// by call-graph, closed-dispatch, and Rung-2 pointer analysis without
 /// embedding framework-specific dispatch rules in solver hot loops.
@@ -648,127 +978,11 @@ pub struct ReactiveModelIndex {
     pub channel_registry: ChannelRegistry,
     /// Whole-module constant-string carrier table.
     pub const_strings: ConstStringAnalysis,
+    /// Internal reactive accessor, prototype-escape, and uncertain-call tables.
+    pub member_index: ReactiveMemberIndex,
 }
 
 const MAX_CARRIER_CLS_SITES: usize = 32;
-
-#[derive(Clone, Debug, Default)]
-struct ClsFact {
-    /// Up to `MAX_CARRIER_CLS_SITES` (`32`) distinct real `DefineClass` / `DefineSendableClass` sites.
-    sites: Vec<InstId>,
-    /// `true` iff `> 32` distinct real `DefineClass` sites reached this location.
-    saturated: bool,
-    /// `true` iff a non-nullish non-`DefineClass` value (external parameter, call,
-    /// unstored lexical/module read, external ESM import, etc.) may reach this location.
-    may_unknown: bool,
-}
-
-impl ClsFact {
-    fn merge_from(&mut self, src: &Self) -> bool {
-        let mut changed = false;
-        if src.may_unknown && !self.may_unknown {
-            self.may_unknown = true;
-            changed = true;
-        }
-        if src.saturated && !self.saturated {
-            self.saturated = true;
-            changed = true;
-        }
-        if !self.saturated {
-            for &s in &src.sites {
-                if self.sites.contains(&s) {
-                    continue;
-                }
-                if self.sites.len() >= MAX_CARRIER_CLS_SITES {
-                    self.saturated = true;
-                    changed = true;
-                    break;
-                }
-                self.sites.push(s);
-                changed = true;
-            }
-        }
-        changed
-    }
-
-    #[inline]
-    fn mark_unknown(&mut self) -> bool {
-        if self.may_unknown {
-            false
-        } else {
-            self.may_unknown = true;
-            true
-        }
-    }
-
-    #[inline]
-    fn has_any_cls(&self) -> bool {
-        self.saturated || !self.sites.is_empty()
-    }
-
-    /// Exact unpoisoned singleton `DefineClass` site (`!may_unknown && !saturated && sites.len() == 1`).
-    #[inline]
-    fn singleton(&self) -> Option<InstId> {
-        if !self.may_unknown
-            && !self.saturated
-            && let [only] = self.sites.as_slice()
-        {
-            Some(*only)
-        } else {
-            None
-        }
-    }
-}
-
-struct ReaderTable<K> {
-    map: DetHashMap<K, Vec<u32>>,
-}
-
-impl<K: DetKey> ReaderTable<K> {
-    #[inline]
-    fn new() -> Self {
-        Self {
-            map: DetHashMap::default(),
-        }
-    }
-}
-
-impl<K: DetKey + Eq + std::hash::Hash> ReaderTable<K> {
-    #[inline]
-    fn push(&mut self, key: K, node: u32) {
-        let list = self.map.entry(key).or_default();
-        if list.last() != Some(&node) {
-            list.push(node);
-        }
-    }
-
-    fn finalize(&mut self) {
-        for list in self.map.values_mut() {
-            if list.len() > 1 {
-                list.sort_unstable();
-                list.dedup();
-            }
-        }
-    }
-
-    #[inline]
-    fn wake_all(&self, key: &K, wl: &mut Worklist<u32>) {
-        if let Some(readers) = self.map.get(key) {
-            for &n in readers {
-                wl.push(n);
-            }
-        }
-    }
-}
-
-#[inline]
-const fn lex_kind_tag(kind: LexEnvKind) -> u8 {
-    match kind {
-        LexEnvKind::Plain => 0,
-        LexEnvKind::Sendable => 1,
-        LexEnvKind::Patch => 2,
-    }
-}
 
 fn index_inst_props_by_class(set: &HashSet<(InstId, Sym)>) -> DetHashMap<InstId, Box<[Sym]>> {
     if set.is_empty() {
@@ -1124,7 +1338,8 @@ impl ReactiveModelIndex {
             self.channel_registry.names.capacity(),
             std::mem::size_of::<String>(),
         ))
-        .saturating_add(u128::from(self.const_strings.approx_heap_bytes()));
+        .saturating_add(u128::from(self.const_strings.approx_heap_bytes()))
+        .saturating_add(u128::from(self.member_index.approx_heap_bytes()));
 
         for bridges in self.bridges_by_class.values() {
             total = total.saturating_add(vec_bytes(
@@ -1231,11 +1446,10 @@ impl ReactiveModelIndex {
         let mut class_sites_ordered: Vec<(InstId, FuncId, FuncId, Option<ValueId>)> = Vec::new();
         let mut cls_def_block: HashMap<InstId, BlockId> = HashMap::new();
         let mut ctor_to_class_site: HashMap<FuncId, InstId> = HashMap::new();
-        let mut val_cls: DetHashMap<ValueId, ClsFact> = DetHashMap::default();
-        let mut is_tracked_cls_val = vec![false; module.values.len()];
+        let mut cls_seeds: Vec<(ValueId, InstId)> = Vec::new();
         let mut carrier_insts: Vec<(ClassId, InstId)> = Vec::new();
         let mut proto_load_insts: Vec<InstId> = Vec::new();
-        let mut proto_relay_insts: Vec<InstId> = Vec::new();
+        let mut proto_phi_insts: Vec<InstId> = Vec::new();
 
         for (fi, fd) in module.functions.iter().enumerate() {
             if fd.blocks.is_empty() {
@@ -1254,52 +1468,26 @@ impl ReactiveModelIndex {
                             cls_def_block.insert(iid, b);
                             ctor_to_class_site.entry(cls.ctor).or_insert(iid);
                             if let Some(r) = inst.result {
-                                if let Some(flag) = is_tracked_cls_val.get_mut(r.index()) {
-                                    *flag = true;
-                                }
-                                val_cls.insert(
-                                    r,
-                                    ClsFact {
-                                        sites: vec![iid],
-                                        saturated: false,
-                                        may_unknown: false,
-                                    },
-                                );
+                                cls_seeds.push((r, iid));
                             }
                         }
                         Op::Mov { .. }
                         | Op::CheckCast { .. }
                         | Op::ThrowUndefinedIfHole { .. }
-                        | Op::ThrowUndefinedIfHoleWithName { .. }
-                        | Op::Phi { .. } => {
-                            if let Some(r) = inst.result
-                                && let Some(flag) = is_tracked_cls_val.get_mut(r.index())
-                            {
-                                *flag = true;
-                            }
+                        | Op::ThrowUndefinedIfHoleWithName { .. } => {
                             carrier_insts.push((fd.class_id, iid));
-                            proto_relay_insts.push(iid);
+                        }
+                        Op::Phi { .. } => {
+                            carrier_insts.push((fd.class_id, iid));
+                            proto_phi_insts.push(iid);
                         }
                         Op::PutLexVar { kind, .. } if *kind != LexEnvKind::Patch => {
                             carrier_insts.push((fd.class_id, iid));
                         }
                         Op::GetLexVar { kind, .. } if *kind != LexEnvKind::Patch => {
-                            if let Some(r) = inst.result
-                                && let Some(flag) = is_tracked_cls_val.get_mut(r.index())
-                            {
-                                *flag = true;
-                            }
                             carrier_insts.push((fd.class_id, iid));
                         }
-                        Op::StoreModuleVar { .. } => {
-                            carrier_insts.push((fd.class_id, iid));
-                        }
-                        Op::LoadModuleVar { .. } => {
-                            if let Some(r) = inst.result
-                                && let Some(flag) = is_tracked_cls_val.get_mut(r.index())
-                            {
-                                *flag = true;
-                            }
+                        Op::StoreModuleVar { .. } | Op::LoadModuleVar { .. } => {
                             carrier_insts.push((fd.class_id, iid));
                         }
                         Op::LoadProp { name, .. }
@@ -1313,394 +1501,130 @@ impl ReactiveModelIndex {
             }
         }
 
-        if !class_sites_ordered.is_empty() && !carrier_insts.is_empty() {
-            let mut has_lex_put_eid: HashSet<(u32, u16)> = HashSet::new();
-            let mut has_rec_slot_put: HashSet<(ClassId, u8, u16)> = HashSet::new();
-            let mut has_mod_store: HashSet<ModuleSlotRef> = HashSet::new();
-
-            let mut val_readers: ReaderTable<ValueId> = ReaderTable::new();
-            let mut lex_readers: ReaderTable<(u32, u16)> = ReaderTable::new();
-            let mut empty_eid_rec_readers: ReaderTable<(ClassId, u8, u16)> = ReaderTable::new();
-            let mut all_rec_readers: ReaderTable<(ClassId, u8, u16)> = ReaderTable::new();
-            let mut mod_readers: ReaderTable<ModuleSlotRef> = ReaderTable::new();
-
-            for (idx, &(class_id, iid)) in carrier_insts.iter().enumerate() {
-                let cn = idx as u32;
-                let Some(inst) = module.inst(iid) else {
-                    continue;
-                };
-                match &inst.op {
-                    Op::Mov { src }
-                    | Op::CheckCast { val: src, .. }
-                    | Op::ThrowUndefinedIfHole { value: src, .. }
-                    | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
-                        val_readers.push(*src, cn);
-                    }
-                    Op::Phi { entries } => {
-                        for entry in entries {
-                            val_readers.push(entry.value, cn);
-                        }
-                    }
-                    Op::PutLexVar {
-                        slot, value, kind, ..
-                    } if *kind != LexEnvKind::Patch => {
-                        val_readers.push(*value, cn);
-                        let rec_key = (class_id, lex_kind_tag(*kind), *slot);
-                        has_rec_slot_put.insert(rec_key);
-                        for &eid in lex_env.env_ids_at(iid) {
-                            has_lex_put_eid.insert((eid, *slot));
-                        }
-                    }
-                    Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
-                        let rec_key = (class_id, lex_kind_tag(*kind), *slot);
-                        all_rec_readers.push(rec_key, cn);
-                        let eids = lex_env.env_ids_at(iid);
-                        if eids.is_empty() {
-                            empty_eid_rec_readers.push(rec_key, cn);
-                        } else {
-                            for &eid in eids {
-                                lex_readers.push((eid, *slot), cn);
-                            }
-                        }
-                    }
-                    Op::StoreModuleVar { index, value } => {
-                        val_readers.push(*value, cn);
-                        has_mod_store.insert(ModuleSlotRef {
-                            class_id,
-                            slot: *index,
-                        });
-                    }
-                    Op::LoadModuleVar { index, kind } => {
-                        if kind.is_local() {
-                            mod_readers.push(
-                                ModuleSlotRef {
-                                    class_id,
-                                    slot: *index,
-                                },
-                                cn,
-                            );
-                        } else if let Some(t) = links.external_load(class_id, *index) {
-                            for &sr in &t.slots {
-                                mod_readers.push(sr, cn);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            val_readers.finalize();
-            lex_readers.finalize();
-            empty_eid_rec_readers.finalize();
-            all_rec_readers.finalize();
-            mod_readers.finalize();
-
-            let eval_cls_val = |v: ValueId, val_map: &DetHashMap<ValueId, ClsFact>| -> ClsFact {
-                if is_tracked_cls_val.get(v.index()).copied().unwrap_or(false) {
-                    val_map.get(&v).cloned().unwrap_or_default()
-                } else if is_nullish_val(module, v) {
-                    ClsFact::default()
-                } else {
-                    ClsFact {
-                        sites: Vec::new(),
-                        saturated: false,
-                        may_unknown: true,
-                    }
-                }
-            };
-
-            let mut lex_cls: DetHashMap<(u32, u16), ClsFact> = DetHashMap::default();
-            let mut rec_slot_cls: DetHashMap<(ClassId, u8, u16), ClsFact> = DetHashMap::default();
-            let mut unknown_put_rec_cls: DetHashMap<(ClassId, u8, u16), ClsFact> =
-                DetHashMap::default();
-            let mut mod_cls: DetHashMap<ModuleSlotRef, ClsFact> = DetHashMap::default();
-
-            let mut cls_wl: Worklist<u32> = Worklist::with_domain(carrier_insts.len());
-            for cn in 0..carrier_insts.len() {
-                cls_wl.push(cn as u32);
-            }
-
-            while let Some(cn) = cls_wl.pop() {
-                let (class_id, iid) = carrier_insts[cn as usize];
-                let Some(inst) = module.inst(iid) else {
-                    continue;
-                };
-                match &inst.op {
-                    Op::Mov { src }
-                    | Op::CheckCast { val: src, .. }
-                    | Op::ThrowUndefinedIfHole { value: src, .. }
-                    | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
-                        if let Some(r) = inst.result {
-                            let inc = eval_cls_val(*src, &val_cls);
-                            if val_cls.entry(r).or_default().merge_from(&inc) {
-                                val_readers.wake_all(&r, &mut cls_wl);
-                            }
-                        }
-                    }
-                    Op::Phi { entries } => {
-                        if let Some(r) = inst.result {
-                            let mut acc = ClsFact::default();
-                            if entries.is_empty() {
-                                let _ = acc.mark_unknown();
-                            } else {
-                                for entry in entries {
-                                    let inc = eval_cls_val(entry.value, &val_cls);
-                                    let _ = acc.merge_from(&inc);
-                                }
-                            }
-                            if val_cls.entry(r).or_default().merge_from(&acc) {
-                                val_readers.wake_all(&r, &mut cls_wl);
-                            }
-                        }
-                    }
-                    Op::PutLexVar {
-                        slot, value, kind, ..
-                    } if *kind != LexEnvKind::Patch => {
-                        let inc = eval_cls_val(*value, &val_cls);
-                        let rec_key = (class_id, lex_kind_tag(*kind), *slot);
-                        if rec_slot_cls.entry(rec_key).or_default().merge_from(&inc) {
-                            empty_eid_rec_readers.wake_all(&rec_key, &mut cls_wl);
-                        }
-                        let eids = lex_env.env_ids_at(iid);
-                        if eids.is_empty() {
-                            if unknown_put_rec_cls
-                                .entry(rec_key)
-                                .or_default()
-                                .merge_from(&inc)
-                            {
-                                all_rec_readers.wake_all(&rec_key, &mut cls_wl);
-                            }
-                        } else {
-                            for &eid in eids {
-                                let key = (eid, *slot);
-                                if lex_cls.entry(key).or_default().merge_from(&inc) {
-                                    lex_readers.wake_all(&key, &mut cls_wl);
-                                }
-                            }
-                        }
-                    }
-                    Op::GetLexVar {
-                        env, slot, kind, ..
-                    } if *kind != LexEnvKind::Patch => {
-                        if let Some(r) = inst.result {
-                            let rec_key = (class_id, lex_kind_tag(*kind), *slot);
-                            let eids = lex_env.env_ids_at(iid);
-                            let mut acc = ClsFact::default();
-                            if eids.is_empty() {
-                                if let Some(f) = rec_slot_cls.get(&rec_key) {
-                                    let _ = acc.merge_from(f);
-                                }
-                                if !has_rec_slot_put.contains(&rec_key)
-                                    || matches!(env, erek_ir::EnvBase::Value(_))
-                                {
-                                    let _ = acc.mark_unknown();
-                                }
-                            } else {
-                                for &eid in eids {
-                                    if let Some(f) = lex_cls.get(&(eid, *slot)) {
-                                        let _ = acc.merge_from(f);
-                                    }
-                                    if !has_lex_put_eid.contains(&(eid, *slot)) {
-                                        let _ = acc.mark_unknown();
-                                    }
-                                }
-                                if let Some(unk_f) = unknown_put_rec_cls.get(&rec_key) {
-                                    let _ = acc.merge_from(unk_f);
-                                }
-                            }
-                            if val_cls.entry(r).or_default().merge_from(&acc) {
-                                val_readers.wake_all(&r, &mut cls_wl);
-                            }
-                        }
-                    }
-                    Op::StoreModuleVar { index, value } => {
-                        let inc = eval_cls_val(*value, &val_cls);
-                        let sr = ModuleSlotRef {
-                            class_id,
-                            slot: *index,
-                        };
-                        if mod_cls.entry(sr).or_default().merge_from(&inc) {
-                            mod_readers.wake_all(&sr, &mut cls_wl);
-                        }
-                    }
-                    Op::LoadModuleVar { index, kind } => {
-                        if let Some(r) = inst.result {
-                            let mut acc = ClsFact::default();
-                            if kind.is_local() {
-                                let sr = ModuleSlotRef {
-                                    class_id,
-                                    slot: *index,
-                                };
-                                if let Some(f) = mod_cls.get(&sr) {
-                                    let _ = acc.merge_from(f);
-                                }
-                                if !has_mod_store.contains(&sr) {
-                                    let _ = acc.mark_unknown();
-                                }
-                            } else if let Some(t) = links.external_load(class_id, *index) {
-                                if t.unresolved_external
-                                    || !t.namespace_classes.is_empty()
-                                    || t.slots.is_empty()
-                                {
-                                    let _ = acc.mark_unknown();
-                                }
-                                for &sr in &t.slots {
-                                    if let Some(f) = mod_cls.get(&sr) {
-                                        let _ = acc.merge_from(f);
-                                    }
-                                    if !has_mod_store.contains(&sr) {
-                                        let _ = acc.mark_unknown();
-                                    }
-                                }
-                            } else {
-                                let _ = acc.mark_unknown();
-                            }
-                            if val_cls.entry(r).or_default().merge_from(&acc) {
-                                val_readers.wake_all(&r, &mut cls_wl);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let lookup_cls_fact = |v: ValueId| -> Option<&ClsFact> {
-            let pv = peel_movs_and_hole_checks(module, v);
-            val_cls.get(&v).or_else(|| val_cls.get(&pv))
+        let roots = if class_sites_ordered.is_empty() {
+            ValueRoots::build(&Module::new(), CarrierPolicy::CHECK_CAST_AND_HOLE_GUARDS)
+        } else {
+            ValueRoots::build(module, CarrierPolicy::CHECK_CAST_AND_HOLE_GUARDS)
         };
+        let cls_domain: MayDomain<InstId> = MayDomain::closed_world(MAX_CARRIER_CLS_SITES);
+
+        let val_cls: SlotFlow<May<InstId>> = if class_sites_ordered.is_empty() {
+            SlotFlow::default()
+        } else {
+            let mut cls_builder = SlotFlowBuilder::new();
+            for &(r, cls_site) in &cls_seeds {
+                cls_builder.seed_base_value(r, May::singleton(cls_site));
+            }
+            for &(class_id, iid) in &carrier_insts {
+                if let Some(inst) = module.inst(iid) {
+                    let _ = cls_builder.add_standard_inst(
+                        module, links, lex_env, &roots, class_id, iid, inst, false,
+                    );
+                }
+            }
+            cls_builder.solve(module, &roots, &cls_domain)
+        };
+
+        let lookup_cls_fact =
+            |v: ValueId| -> Option<&May<InstId>> { val_cls.value_peeled(&roots, v) };
 
         let mut class_super_site: HashMap<InstId, InstId> = HashMap::new();
         for &(cls_site, _enc_fid, _ctor, heritage) in &class_sites_ordered {
             let Some(hv) = heritage else { continue };
-            if let Some(sup_site) = lookup_cls_fact(hv).and_then(ClsFact::singleton)
+            if let Some(sup_site) = val_cls.exact_value(&roots, hv)
                 && sup_site != cls_site
             {
                 class_super_site.insert(cls_site, sup_site);
             }
         }
 
-        // Worklist-driven `proto_to_cls` propagation across `Mov` / `CheckCast` /
-        // `ThrowUndefinedIfHole*` / `Phi`, preserving `sites`, `saturated`, and `may_unknown`.
-        let mut proto_to_cls: DetHashMap<ValueId, ClsFact> = DetHashMap::default();
-        if !class_sites_ordered.is_empty() && !proto_load_insts.is_empty() {
-            let mut is_proto_reachable = vec![false; module.values.len()];
-            let mut reach_queue: VecDeque<ValueId> = VecDeque::new();
-            for &iid in &proto_load_insts {
-                let Some(inst) = module.inst(iid) else {
-                    continue;
-                };
-                if let (Some(r), Op::LoadProp { object, .. }) = (inst.result, &inst.op)
-                    && let Some(obj_fact) = lookup_cls_fact(*object)
-                    && obj_fact.has_any_cls()
-                {
-                    proto_to_cls.insert(r, obj_fact.clone());
-                    if let Some(flag) = is_proto_reachable.get_mut(r.index())
-                        && !*flag
+        // `SlotFlow`-driven `proto_to_cls` propagation across peeled `Mov` /
+        // `CheckCast` / `ThrowUndefinedIfHole*` carriers and forward-reachable
+        // `Phi`s, preserving finite candidates and open flags.
+        let proto_to_cls: SlotFlow<May<InstId>> =
+            if class_sites_ordered.is_empty() || proto_load_insts.is_empty() {
+                SlotFlow::default()
+            } else {
+                let mut proto_builder = SlotFlowBuilder::new();
+                let mut proto_seed_roots: Vec<ValueId> = Vec::new();
+                for &iid in &proto_load_insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    if let (Some(r), Op::LoadProp { object, .. }) = (inst.result, &inst.op)
+                        && let Some(obj_fact) = lookup_cls_fact(*object)
+                        && obj_fact.has_any_candidate()
                     {
-                        *flag = true;
-                        reach_queue.push_back(r);
+                        proto_builder.seed_base_value(r, obj_fact.clone());
+                        proto_seed_roots.push(roots.peel(r));
                     }
                 }
-            }
-
-            if !proto_to_cls.is_empty() && !proto_relay_insts.is_empty() {
-                let mut proto_readers: ReaderTable<ValueId> = ReaderTable::new();
-                for (idx, &iid) in proto_relay_insts.iter().enumerate() {
-                    let pn = idx as u32;
-                    let Some(inst) = module.inst(iid) else {
-                        continue;
-                    };
-                    match &inst.op {
-                        Op::Mov { src }
-                        | Op::CheckCast { val: src, .. }
-                        | Op::ThrowUndefinedIfHole { value: src, .. }
-                        | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
-                            proto_readers.push(*src, pn);
-                        }
-                        Op::Phi { entries } => {
-                            for entry in entries {
-                                proto_readers.push(entry.value, pn);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                proto_readers.finalize();
-
-                let mut proto_wl: Worklist<u32> = Worklist::with_domain(proto_relay_insts.len());
-                while let Some(v) = reach_queue.pop_front() {
-                    if let Some(readers) = proto_readers.map.get(&v) {
-                        for &pn in readers {
-                            proto_wl.push(pn);
-                            if let Some(r) = module
-                                .inst(proto_relay_insts[pn as usize])
-                                .and_then(|i| i.result)
-                                && let Some(flag) = is_proto_reachable.get_mut(r.index())
-                                && !*flag
-                            {
-                                *flag = true;
-                                reach_queue.push_back(r);
-                            }
-                        }
-                    }
-                }
-
-                let eval_proto_val = |v: ValueId, pmap: &DetHashMap<ValueId, ClsFact>| -> ClsFact {
-                    if is_proto_reachable.get(v.index()).copied().unwrap_or(false) {
-                        pmap.get(&v).cloned().unwrap_or_default()
-                    } else if is_nullish_val(module, v) {
-                        ClsFact::default()
-                    } else {
-                        ClsFact {
-                            sites: Vec::new(),
-                            saturated: false,
-                            may_unknown: true,
-                        }
-                    }
-                };
-
-                while let Some(pn) = proto_wl.pop() {
-                    let iid = proto_relay_insts[pn as usize];
-                    let Some(inst) = module.inst(iid) else {
-                        continue;
-                    };
-                    let Some(r) = inst.result else {
-                        continue;
-                    };
-                    let next_fact = match &inst.op {
-                        Op::Mov { src }
-                        | Op::CheckCast { val: src, .. }
-                        | Op::ThrowUndefinedIfHole { value: src, .. }
-                        | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
-                            eval_proto_val(*src, &proto_to_cls)
-                        }
-                        Op::Phi { entries } => {
-                            let mut acc = ClsFact::default();
-                            if entries.is_empty() {
-                                let _ = acc.mark_unknown();
-                            } else {
+                if proto_seed_roots.is_empty() {
+                    SlotFlow::default()
+                } else {
+                    if !proto_phi_insts.is_empty() {
+                        let num_values = module.values.len();
+                        let mut readers: DetHashMap<ValueId, Vec<u32>> = DetHashMap::default();
+                        for (phi_idx, &iid) in proto_phi_insts.iter().enumerate() {
+                            let Ok(phi_u32) = u32::try_from(phi_idx) else {
+                                break;
+                            };
+                            let Some(inst) = module.inst(iid) else {
+                                continue;
+                            };
+                            if let (Some(_r), Op::Phi { entries }) = (inst.result, &inst.op) {
                                 for entry in entries {
-                                    let inc = eval_proto_val(entry.value, &proto_to_cls);
-                                    let _ = acc.merge_from(&inc);
+                                    readers
+                                        .entry(roots.peel(entry.value))
+                                        .or_default()
+                                        .push(phi_u32);
                                 }
                             }
-                            acc
                         }
-                        _ => continue,
-                    };
-                    if proto_to_cls.entry(r).or_default().merge_from(&next_fact) {
-                        proto_readers.wake_all(&r, &mut proto_wl);
+                        let mut val_wl = Worklist::with_domain(num_values);
+                        for r_root in proto_seed_roots {
+                            if r_root.index() < num_values {
+                                val_wl.push(r_root.raw());
+                            }
+                        }
+                        let mut reachable_phis = BitSet::new(proto_phi_insts.len());
+                        while let Some(v_raw) = val_wl.pop() {
+                            if let Some(phi_indices) = readers.get(&ValueId::new(v_raw)) {
+                                for &phi_u32 in phi_indices {
+                                    let phi_idx = phi_u32 as usize;
+                                    if reachable_phis.set(phi_idx)
+                                        && let Some(&phi_iid) = proto_phi_insts.get(phi_idx)
+                                        && let Some(inst) = module.inst(phi_iid)
+                                        && let Some(r) = inst.result
+                                    {
+                                        let r_root = roots.peel(r);
+                                        if r_root.index() < num_values {
+                                            val_wl.push(r_root.raw());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for (phi_idx, &iid) in proto_phi_insts.iter().enumerate() {
+                            if !reachable_phis.contains(phi_idx) {
+                                continue;
+                            }
+                            let Some(inst) = module.inst(iid) else {
+                                continue;
+                            };
+                            if let (Some(r), Op::Phi { entries }) = (inst.result, &inst.op) {
+                                proto_builder.add_phi(entries, r);
+                            }
+                        }
                     }
+                    proto_builder.solve(module, &roots, &cls_domain)
                 }
-            }
-        }
+            };
 
-        let lookup_proto_fact = |v: ValueId| -> Option<&ClsFact> {
-            let pv = peel_movs_and_hole_checks(module, v);
+        let lookup_proto_fact = |v: ValueId| -> Option<&May<InstId>> {
             proto_to_cls
-                .get(&v)
-                .or_else(|| proto_to_cls.get(&pv))
-                .filter(|f| f.has_any_cls())
+                .value_peeled(&roots, v)
+                .filter(|f| f.has_any_candidate())
         };
 
         let mut class_accessors: Vec<AttachedClassAccessor> = Vec::new();
@@ -1790,20 +1714,20 @@ impl ReactiveModelIndex {
         let mut uninterrupted_same_block_classes: HashSet<InstId> = HashSet::new();
 
         let record_cls_accessor_unsealing =
-            |fact: &ClsFact,
+            |fact: &May<InstId>,
              is_static: bool,
              unsealed_all_accessors: &mut [bool; 2],
              unsealed_cls_accessors: &mut HashSet<(InstId, bool)>,
              global_opaque_inst_members: &mut bool,
              opaque_inst_member_classes: &mut HashSet<InstId>| {
-                let uncertain_all = fact.saturated || fact.may_unknown;
+                let uncertain_all = fact.has_overflow() || fact.has_escaped();
                 if uncertain_all {
                     unsealed_all_accessors[usize::from(is_static)] = true;
                     if !is_static {
                         *global_opaque_inst_members = true;
                     }
                 } else {
-                    for &cls_site in &fact.sites {
+                    for &cls_site in fact.known.as_slice() {
                         unsealed_cls_accessors.insert((cls_site, is_static));
                         if !is_static {
                             opaque_inst_member_classes.insert(cls_site);
@@ -1862,7 +1786,7 @@ impl ReactiveModelIndex {
                                 _ => true,
                             };
                                 if let Some(pf) = lookup_proto_fact(*object) {
-                                    if let Some(cls_site) = pf.singleton()
+                                    if let Some(cls_site) = pf.exact_copied()
                                         && is_non_accessor_own
                                         && cls_def_block.get(&cls_site) == Some(&b)
                                         && uninterrupted_same_block_classes.contains(&cls_site)
@@ -1872,11 +1796,11 @@ impl ReactiveModelIndex {
                                         unsealed_cls_named_accessors
                                             .insert((cls_site, false, *name));
                                     } else {
-                                        if pf.saturated || pf.may_unknown {
+                                        if pf.has_overflow() || pf.has_escaped() {
                                             global_own_non_bridge_inst_member_syms.insert(*name);
                                             unsealed_all_named_accessors[0].insert(*name);
                                         }
-                                        for &cls_site in &pf.sites {
+                                        for &cls_site in pf.known.as_slice() {
                                             may_own_non_bridge_inst_members
                                                 .insert((cls_site, *name));
                                             unsealed_cls_named_accessors
@@ -1885,12 +1809,12 @@ impl ReactiveModelIndex {
                                     }
                                 }
                                 if let Some(vf) =
-                                    lookup_cls_fact(*object).filter(|f| f.has_any_cls())
+                                    lookup_cls_fact(*object).filter(|f| f.has_any_candidate())
                                 {
-                                    if vf.saturated || vf.may_unknown {
+                                    if vf.has_overflow() || vf.has_escaped() {
                                         unsealed_all_named_accessors[1].insert(*name);
                                     }
-                                    for &cls_site in &vf.sites {
+                                    for &cls_site in vf.known.as_slice() {
                                         unsealed_cls_named_accessors
                                             .insert((cls_site, true, *name));
                                     }
@@ -1898,23 +1822,23 @@ impl ReactiveModelIndex {
                             }
                             Op::StoreProp { object, name, .. } => {
                                 if let Some(pf) = lookup_proto_fact(*object) {
-                                    if pf.saturated || pf.may_unknown {
+                                    if pf.has_overflow() || pf.has_escaped() {
                                         global_own_non_bridge_inst_member_syms.insert(*name);
                                         unsealed_all_named_accessors[0].insert(*name);
                                     }
-                                    for &cls_site in &pf.sites {
+                                    for &cls_site in pf.known.as_slice() {
                                         may_own_non_bridge_inst_members.insert((cls_site, *name));
                                         unsealed_cls_named_accessors
                                             .insert((cls_site, false, *name));
                                     }
                                 }
                                 if let Some(vf) =
-                                    lookup_cls_fact(*object).filter(|f| f.has_any_cls())
+                                    lookup_cls_fact(*object).filter(|f| f.has_any_candidate())
                                 {
-                                    if vf.saturated || vf.may_unknown {
+                                    if vf.has_overflow() || vf.has_escaped() {
                                         unsealed_all_named_accessors[1].insert(*name);
                                     }
-                                    for &cls_site in &vf.sites {
+                                    for &cls_site in vf.known.as_slice() {
                                         unsealed_cls_named_accessors
                                             .insert((cls_site, true, *name));
                                     }
@@ -1937,7 +1861,7 @@ impl ReactiveModelIndex {
                                     );
                                 }
                                 if let Some(vf) =
-                                    lookup_cls_fact(*object).filter(|f| f.has_any_cls())
+                                    lookup_cls_fact(*object).filter(|f| f.has_any_candidate())
                                 {
                                     record_cls_accessor_unsealing(
                                         vf,
@@ -1957,7 +1881,8 @@ impl ReactiveModelIndex {
                                 ..
                             } => {
                                 let pf_opt = lookup_proto_fact(*obj);
-                                let vf_opt = lookup_cls_fact(*obj).filter(|f| f.has_any_cls());
+                                let vf_opt =
+                                    lookup_cls_fact(*obj).filter(|f| f.has_any_candidate());
                                 if pf_opt.is_none() && vf_opt.is_none() {
                                     continue;
                                 }
@@ -1992,17 +1917,17 @@ impl ReactiveModelIndex {
                                     continue;
                                 }
                                 let target_singleton = match (pf_opt, vf_opt) {
-                                    (Some(pf), None) => pf.singleton().map(|cs| (cs, false)),
-                                    (None, Some(vf)) => vf.singleton().map(|cs| (cs, true)),
+                                    (Some(pf), None) => pf.exact_copied().map(|cs| (cs, false)),
+                                    (None, Some(vf)) => vf.exact_copied().map(|cs| (cs, true)),
                                     _ => None,
                                 };
                                 let Some((cls_site, is_static)) = target_singleton else {
                                     if let Some(pf) = pf_opt {
-                                        if pf.saturated || pf.may_unknown {
+                                        if pf.has_overflow() || pf.has_escaped() {
                                             global_own_non_bridge_inst_member_syms.insert(prop);
                                             unsealed_all_named_accessors[0].insert(prop);
                                         }
-                                        for &cls_site in &pf.sites {
+                                        for &cls_site in pf.known.as_slice() {
                                             may_own_non_bridge_inst_members
                                                 .insert((cls_site, prop));
                                             unsealed_cls_named_accessors
@@ -2010,10 +1935,10 @@ impl ReactiveModelIndex {
                                         }
                                     }
                                     if let Some(vf) = vf_opt {
-                                        if vf.saturated || vf.may_unknown {
+                                        if vf.has_overflow() || vf.has_escaped() {
                                             unsealed_all_named_accessors[1].insert(prop);
                                         }
-                                        for &cls_site in &vf.sites {
+                                        for &cls_site in vf.known.as_slice() {
                                             unsealed_cls_named_accessors
                                                 .insert((cls_site, true, prop));
                                         }
@@ -2105,8 +2030,10 @@ impl ReactiveModelIndex {
             }
         }
 
-        let mut const_strings = ConstStringAnalysis::default();
-        const_strings.may_own_non_bridge_inst_members = may_own_non_bridge_inst_members;
+        let member_index = ReactiveMemberIndex {
+            may_own_non_bridge_inst_members,
+            ..ReactiveMemberIndex::default()
+        };
 
         let mut model = Self {
             ctor_to_class_site,
@@ -2118,7 +2045,7 @@ impl ReactiveModelIndex {
             class_accessors,
             sealed_accessor_attach_insts,
             channel_registry: ChannelRegistry::new(),
-            const_strings,
+            member_index,
             ..Self::default()
         };
         model.rebuild_derived_tables();
@@ -2151,7 +2078,7 @@ impl ReactiveModelIndex {
 
         let mut by_cls_tmp: BTreeMap<InstId, Vec<AttachedClassAccessor>> = BTreeMap::new();
         let pre_accessor_lookup = std::mem::take(&mut self.accessor_lookup);
-        let pre_multi_lookup = std::mem::take(&mut self.const_strings.multi_accessor_lookup);
+        let pre_multi_lookup = std::mem::take(&mut self.member_index.multi_accessor_lookup);
         let has_extra_lookup = !pre_multi_lookup.is_empty() || !pre_accessor_lookup.is_empty();
         let mut in_by_cls: DetHashSet<(AccessorKey, bool, FuncId)> = DetHashSet::default();
         if has_extra_lookup {
@@ -2195,7 +2122,7 @@ impl ReactiveModelIndex {
             if !acc.is_static
                 && (acc.attach_inst.is_none()
                     || !self
-                        .const_strings
+                        .member_index
                         .may_own_non_bridge_inst_members
                         .contains(&(acc.class_site, acc.prop)))
             {
@@ -2226,10 +2153,9 @@ impl ReactiveModelIndex {
                 pre_accessor_lookup.into_iter().collect();
             sorted_pre_single.sort_unstable_by_key(|(k, _)| *k);
 
-            let shared_sets =
-                SharedGroupFuncSets::build(&self.const_strings.shared_accessor_groups);
-            let shared_key_groups = &self.const_strings.shared_accessor_key_groups;
-            let may_own = &self.const_strings.may_own_non_bridge_inst_members;
+            let shared_sets = SharedGroupFuncSets::build(&self.member_index.shared_accessor_groups);
+            let shared_key_groups = &self.member_index.shared_accessor_key_groups;
+            let may_own = &self.member_index.may_own_non_bridge_inst_members;
             let bridges = &self.bridges_by_class_prop;
             let own_non_bridge = &mut self.own_non_bridge_inst_members;
             let acc_lookup = &mut self.accessor_lookup;
@@ -2287,7 +2213,7 @@ impl ReactiveModelIndex {
                 &multi_lookup,
             );
         }
-        self.const_strings.multi_accessor_lookup = multi_lookup;
+        self.member_index.multi_accessor_lookup = multi_lookup;
         self.accessors_by_class = by_cls_tmp
             .into_iter()
             .map(|(k, v)| (k, v.into_boxed_slice()))
@@ -2609,6 +2535,7 @@ impl ReactiveModelIndex {
             lifecycle_entry_funcs,
             channel_registry,
             const_strings,
+            member_index,
         } = other;
 
         self.reactive_view_classes.extend(reactive_view_classes);
@@ -2670,10 +2597,11 @@ impl ReactiveModelIndex {
             }
         }
         let self_pre_accessor_lookup = std::mem::take(&mut self.accessor_lookup);
-        let self_pre_multi = std::mem::take(&mut self.const_strings.multi_accessor_lookup);
-        let mut other_const_strings = const_strings;
-        let other_pre_multi = std::mem::take(&mut other_const_strings.multi_accessor_lookup);
-        self.const_strings.extend_from(other_const_strings);
+        let self_pre_multi = std::mem::take(&mut self.member_index.multi_accessor_lookup);
+        let mut other_member_index = member_index;
+        let other_pre_multi = std::mem::take(&mut other_member_index.multi_accessor_lookup);
+        self.member_index.extend_from(other_member_index);
+        self.const_strings.extend_from(const_strings);
         self.ensure_shared_may_own_inst_members();
         for &(cls_site, prop) in sorted_bridges.keys() {
             self.own_non_bridge_inst_members.remove(&(cls_site, prop));
@@ -2729,7 +2657,7 @@ impl ReactiveModelIndex {
             if !acc.is_static
                 && (acc.attach_inst.is_none()
                     || !self
-                        .const_strings
+                        .member_index
                         .may_own_non_bridge_inst_members
                         .contains(&(acc.class_site, acc.prop)))
             {
@@ -2772,10 +2700,9 @@ impl ReactiveModelIndex {
                 accessor_lookup.into_iter().collect();
             o_pre_single.sort_unstable_by_key(|(k, _)| *k);
 
-            let shared_sets =
-                SharedGroupFuncSets::build(&self.const_strings.shared_accessor_groups);
-            let shared_key_groups = &self.const_strings.shared_accessor_key_groups;
-            let may_own = &self.const_strings.may_own_non_bridge_inst_members;
+            let shared_sets = SharedGroupFuncSets::build(&self.member_index.shared_accessor_groups);
+            let shared_key_groups = &self.member_index.shared_accessor_key_groups;
+            let may_own = &self.member_index.may_own_non_bridge_inst_members;
             let own_non_bridge = &mut self.own_non_bridge_inst_members;
             let acc_lookup = &mut self.accessor_lookup;
             let mut push_filtered_multi = |key: AccessorKey, gs: &[FuncId], ss: &[FuncId]| {
@@ -2838,7 +2765,7 @@ impl ReactiveModelIndex {
                 &multi_lookup,
             );
         }
-        self.const_strings.multi_accessor_lookup = multi_lookup;
+        self.member_index.multi_accessor_lookup = multi_lookup;
         self.accessors_by_class = by_cls_tmp
             .into_iter()
             .map(|(k, v)| (k, v.into_boxed_slice()))
@@ -3299,10 +3226,10 @@ impl ReactiveModelIndex {
         if getters.is_empty() && setters.is_empty() {
             return;
         }
-        let Ok(gid) = u32::try_from(self.const_strings.shared_accessor_groups.len()) else {
+        let Ok(gid) = u32::try_from(self.member_index.shared_accessor_groups.len()) else {
             return;
         };
-        self.const_strings
+        self.member_index
             .shared_accessor_groups
             .push(SharedAccessorGroup {
                 getters: Arc::clone(&getters),
@@ -3320,9 +3247,9 @@ impl ReactiveModelIndex {
             {
                 continue;
             }
-            self.const_strings.record_shared_key_group(key, gid);
+            self.member_index.record_shared_key_group(key, gid);
             if !key.placement.is_static() {
-                self.const_strings
+                self.member_index
                     .may_own_non_bridge_inst_members
                     .insert((key.class_site, key.prop));
             }
@@ -3344,9 +3271,9 @@ impl ReactiveModelIndex {
     }
 
     fn ensure_shared_may_own_inst_members(&mut self) {
-        for &key in &self.const_strings.shared_accessor_keys_ordered {
+        for &key in &self.member_index.shared_accessor_keys_ordered {
             if !key.placement.is_static() {
-                self.const_strings
+                self.member_index
                     .may_own_non_bridge_inst_members
                     .insert((key.class_site, key.prop));
             }
@@ -3354,11 +3281,11 @@ impl ReactiveModelIndex {
     }
 
     fn repopulate_shared_accessor_lookup(&mut self) {
-        if self.const_strings.shared_accessor_keys_ordered.is_empty() {
+        if self.member_index.shared_accessor_keys_ordered.is_empty() {
             return;
         }
-        for &key in &self.const_strings.shared_accessor_keys_ordered {
-            let Some(gids) = self.const_strings.shared_accessor_key_groups.get(&key) else {
+        for &key in &self.member_index.shared_accessor_keys_ordered {
+            let Some(gids) = self.member_index.shared_accessor_key_groups.get(&key) else {
                 continue;
             };
             let bridge = (!key.placement.is_static())
@@ -3369,7 +3296,7 @@ impl ReactiveModelIndex {
             let mut rep_g = None;
             let mut rep_s = None;
             for &gid in gids {
-                if let Some(grp) = self.const_strings.shared_accessor_groups.get(gid as usize) {
+                if let Some(grp) = self.member_index.shared_accessor_groups.get(gid as usize) {
                     if rep_g.is_none() {
                         rep_g = first_distinct_func(&grp.getters, excluded_g);
                     }
@@ -3409,14 +3336,14 @@ impl ReactiveModelIndex {
             prop,
         };
         if let Some(&[gid]) = self
-            .const_strings
+            .member_index
             .shared_accessor_key_groups
             .get(&key)
             .map(Vec::as_slice)
-            && let Some(grp) = self.const_strings.shared_accessor_groups.get(gid as usize)
+            && let Some(grp) = self.member_index.shared_accessor_groups.get(gid as usize)
             && (is_static || !self.bridges_by_class_prop.contains_key(&(class_site, prop)))
         {
-            let covered = match self.const_strings.multi_accessor_lookup.get(&key) {
+            let covered = match self.member_index.multi_accessor_lookup.get(&key) {
                 None => self.accessor_lookup.get(&key).is_none_or(|pair| {
                     pair.getter.is_none_or(|pg| grp.getters.contains(&pg))
                         && pair.setter.is_none_or(|ps| grp.setters.contains(&ps))
@@ -3438,7 +3365,7 @@ impl ReactiveModelIndex {
                 return (&grp.getters, &grp.setters);
             }
         }
-        if let Some(multi) = self.const_strings.multi_accessor_lookup.get(&key) {
+        if let Some(multi) = self.member_index.multi_accessor_lookup.get(&key) {
             return (multi.getters.as_slice(), multi.setters.as_slice());
         }
         if let Some(pair) = self.accessor_lookup.get(&key) {
@@ -3480,11 +3407,11 @@ impl ReactiveModelIndex {
         let excluded_g = bridge.map(|b| b.getter);
         let excluded_s = bridge.and_then(|b| b.setter);
         let shared_gids = self
-            .const_strings
+            .member_index
             .shared_accessor_key_groups
             .get(&key)
             .map_or(&[][..], Vec::as_slice);
-        let multi_opt = self.const_strings.multi_accessor_lookup.get(&key);
+        let multi_opt = self.member_index.multi_accessor_lookup.get(&key);
 
         if shared_gids.is_empty() {
             let (gs, ss) = self.non_bridge_multi_accessors_on(class_site, is_static, prop);
@@ -3503,7 +3430,7 @@ impl ReactiveModelIndex {
 
         if let &[gid] = shared_gids
             && multi_opt.is_none()
-            && let Some(grp) = self.const_strings.shared_accessor_groups.get(gid as usize)
+            && let Some(grp) = self.member_index.shared_accessor_groups.get(gid as usize)
         {
             let rep_covered = self.accessor_lookup.get(&key).is_none_or(|pair| {
                 pair.getter.is_none_or(|pg| grp.getters.contains(&pg))
@@ -3557,7 +3484,7 @@ impl ReactiveModelIndex {
             }
         }
         for &gid in shared_gids {
-            let Some(grp) = self.const_strings.shared_accessor_groups.get(gid as usize) else {
+            let Some(grp) = self.member_index.shared_accessor_groups.get(gid as usize) else {
                 continue;
             };
             for &g in grp.getters.iter() {
@@ -3576,12 +3503,12 @@ impl ReactiveModelIndex {
     #[must_use]
     #[inline]
     pub(crate) fn shared_accessor_group_count(&self) -> usize {
-        self.const_strings.shared_accessor_groups.len()
+        self.member_index.shared_accessor_groups.len()
     }
 
     #[inline]
     pub(crate) fn shared_inst_accessor_props_of_class(&self, class_site: InstId) -> &[Sym] {
-        self.const_strings
+        self.member_index
             .shared_accessor_inst_props_by_class
             .get(&class_site)
             .map_or(&[], Vec::as_slice)
@@ -3589,7 +3516,7 @@ impl ReactiveModelIndex {
 
     #[inline]
     pub(crate) fn shared_static_accessor_props_of_class(&self, class_site: InstId) -> &[Sym] {
-        self.const_strings
+        self.member_index
             .shared_accessor_static_props_by_class
             .get(&class_site)
             .map_or(&[], Vec::as_slice)
@@ -3602,7 +3529,7 @@ impl ReactiveModelIndex {
         is_static: bool,
         prop: Sym,
     ) -> &[u32] {
-        self.const_strings
+        self.member_index
             .shared_accessor_key_groups
             .get(&AccessorKey {
                 class_site,
@@ -3614,7 +3541,7 @@ impl ReactiveModelIndex {
 
     #[inline]
     pub(crate) fn shared_accessor_group_getters(&self, gid: u32) -> &[FuncId] {
-        self.const_strings
+        self.member_index
             .shared_accessor_groups
             .get(gid as usize)
             .map_or(&[], |grp| &grp.getters)
@@ -3626,14 +3553,14 @@ impl ReactiveModelIndex {
         mut on_group: impl FnMut(u32, &[FuncId], &[FuncId]),
     ) {
         let Some(gids) = self
-            .const_strings
+            .member_index
             .shared_accessor_class_groups
             .get(&class_site)
         else {
             return;
         };
         for &gid in gids {
-            if let Some(grp) = self.const_strings.shared_accessor_groups.get(gid as usize) {
+            if let Some(grp) = self.member_index.shared_accessor_groups.get(gid as usize) {
                 on_group(gid, &grp.getters, &grp.setters);
             }
         }
@@ -3650,7 +3577,7 @@ impl ReactiveModelIndex {
     /// instance/prototype member named `prop` (for example via `Op::StoreProp`
     /// on `Cls.prototype` or a write to a multi-class uncertain prototype).
     pub fn add_may_own_non_bridge_inst_member(&mut self, class_site: InstId, prop: Sym) {
-        self.const_strings
+        self.member_index
             .may_own_non_bridge_inst_members
             .insert((class_site, prop));
     }
@@ -3661,7 +3588,7 @@ impl ReactiveModelIndex {
         &mut self,
         iter: I,
     ) {
-        self.const_strings
+        self.member_index
             .may_own_non_bridge_inst_members
             .extend(iter);
     }
@@ -3670,7 +3597,7 @@ impl ReactiveModelIndex {
     /// `view_render_calls`, `view_param_sync_calls`, or `bookkeeping_calls`)
     /// whose receiver may also dispatch to a user-defined method override.
     pub fn mark_uncertain_view_sdk_call(&mut self, call: InstId) {
-        self.const_strings.uncertain_view_sdk_calls.insert(call);
+        self.member_index.uncertain_view_sdk_calls.insert(call);
     }
 
     /// Whether `call` is a modeled reactive view SDK call whose receiver may
@@ -3678,7 +3605,7 @@ impl ReactiveModelIndex {
     #[must_use]
     #[inline]
     pub fn is_uncertain_view_sdk_call(&self, call: InstId) -> bool {
-        self.const_strings.uncertain_view_sdk_calls.contains(&call)
+        self.member_index.uncertain_view_sdk_calls.contains(&call)
     }
 
     /// Whether `class_site` defines (or may define via named prototype writes)
@@ -3688,7 +3615,7 @@ impl ReactiveModelIndex {
     pub fn has_own_non_bridge_inst_member(&self, class_site: InstId, prop: Sym) -> bool {
         self.has_definite_own_non_bridge_inst_member(class_site, prop)
             || self
-                .const_strings
+                .member_index
                 .may_own_non_bridge_inst_members
                 .contains(&(class_site, prop))
             || self.global_own_non_bridge_inst_member_syms.contains(&prop)
@@ -3713,7 +3640,7 @@ impl ReactiveModelIndex {
             || self.global_opaque_inst_members
             || self.opaque_inst_member_classes.contains(&class_site)
             || self
-                .const_strings
+                .member_index
                 .may_own_non_bridge_inst_members
                 .contains(&(class_site, prop))
             || (self.is_escaped_cls_site(class_site)
@@ -3733,13 +3660,13 @@ impl ReactiveModelIndex {
     }
 
     /// Build a deterministic (`N20`) per-class index of may-overridden non-bridge
-    /// instance member [`Sym`]s from `const_strings.may_own_non_bridge_inst_members`
+    /// instance member [`Sym`]s from `member_index.may_own_non_bridge_inst_members`
     /// so single-pass superclass walks maintain `may_shadowed` in `O(1)` per getter.
     #[must_use]
     pub(crate) fn build_may_own_non_bridge_inst_props_by_class(
         &self,
     ) -> DetHashMap<InstId, Box<[Sym]>> {
-        index_inst_props_by_class(&self.const_strings.may_own_non_bridge_inst_members)
+        index_inst_props_by_class(&self.member_index.may_own_non_bridge_inst_members)
     }
 
     /// Whether `call_inst` is an identity class-decorator call.
@@ -4132,9 +4059,9 @@ impl ReactiveModelIndex {
         opaque: bool,
     ) {
         if escaped_cls_sites.is_empty() && syms.is_empty() && !opaque {
-            self.const_strings.escaped_proto_overrides = None;
+            self.member_index.escaped_proto_overrides = None;
         } else {
-            self.const_strings.escaped_proto_overrides =
+            self.member_index.escaped_proto_overrides =
                 Some(Box::new(EscapedUnknownProtoOverrides {
                     escaped_cls_sites,
                     escaped_unknown_proto_syms: syms,
@@ -4147,7 +4074,7 @@ impl ReactiveModelIndex {
     #[must_use]
     #[inline]
     pub fn is_escaped_cls_site(&self, class_site: InstId) -> bool {
-        self.const_strings
+        self.member_index
             .escaped_proto_overrides
             .as_deref()
             .is_some_and(|ov| ov.escaped_cls_sites.contains(&class_site))
@@ -4157,7 +4084,7 @@ impl ReactiveModelIndex {
     #[must_use]
     #[inline]
     pub fn is_escaped_unknown_proto_sym(&self, prop: Sym) -> bool {
-        self.const_strings
+        self.member_index
             .escaped_proto_overrides
             .as_deref()
             .is_some_and(|ov| ov.escaped_unknown_proto_syms.contains(&prop))
@@ -4167,7 +4094,7 @@ impl ReactiveModelIndex {
     #[must_use]
     #[inline]
     pub fn has_escaped_unknown_proto_opaque(&self) -> bool {
-        self.const_strings
+        self.member_index
             .escaped_proto_overrides
             .as_deref()
             .is_some_and(|ov| ov.escaped_unknown_proto_opaque && !ov.escaped_cls_sites.is_empty())
@@ -4180,7 +4107,7 @@ impl ReactiveModelIndex {
         self.global_opaque_inst_members
             || self.opaque_inst_member_classes.contains(&class_site)
             || self
-                .const_strings
+                .member_index
                 .escaped_proto_overrides
                 .as_deref()
                 .is_some_and(|ov| {
@@ -4355,7 +4282,7 @@ impl EsDominanceFacts {
     fn is_definite_class_val(
         &self,
         module: &Module,
-        val_cls: &DetHashMap<ValueId, ClsFact>,
+        val_cls: &SlotFlow<May<InstId>>,
         v: ValueId,
     ) -> bool {
         let pv = self.peel(v);
@@ -4369,9 +4296,9 @@ impl EsDominanceFacts {
             return true;
         }
         val_cls
-            .get(&v)
-            .or_else(|| val_cls.get(&pv))
-            .is_some_and(|f| !f.saturated && !f.may_unknown && !f.sites.is_empty())
+            .value(v)
+            .or_else(|| val_cls.value(pv))
+            .is_some_and(|f| f.is_closed() && !f.known.is_empty())
     }
 
     #[inline]
@@ -4389,8 +4316,8 @@ impl EsDominanceFacts {
 
     fn build(
         module: &Module,
-        val_cls: &DetHashMap<ValueId, ClsFact>,
-        proto_to_cls: &DetHashMap<ValueId, ClsFact>,
+        val_cls: &SlotFlow<May<InstId>>,
+        proto_to_cls: &SlotFlow<May<InstId>>,
     ) -> Self {
         let num_values = module.values.len();
 
@@ -4520,9 +4447,9 @@ impl EsDominanceFacts {
                 return true;
             }
             val_cls
-                .get(&v)
-                .or_else(|| val_cls.get(&pv))
-                .is_some_and(|f| !f.saturated && !f.may_unknown && !f.sites.is_empty())
+                .value(v)
+                .or_else(|| val_cls.value(pv))
+                .is_some_and(|f| f.is_closed() && !f.known.is_empty())
         };
 
         // 2. Monotone forward boolean propagation (`O(|V| + |E|)` each, zero resets):
@@ -4687,9 +4614,9 @@ impl EsDominanceFacts {
             // Known non-`Object.prototype` target seeding:
             let pv = peel_fast(v);
             let known_cls_or_proto = proto_to_cls
-                .get(&v)
-                .or_else(|| proto_to_cls.get(&pv))
-                .is_some_and(|pf| !pf.saturated && !pf.may_unknown && !pf.sites.is_empty())
+                .value(v)
+                .or_else(|| proto_to_cls.value(pv))
+                .is_some_and(|pf| !pf.has_overflow() && !pf.has_escaped() && !pf.known.is_empty())
                 || is_def_cls_fast(v);
             if known_cls_or_proto {
                 has_non_obj_proto_seed[vi] = true;
@@ -5097,7 +5024,7 @@ impl EsDominanceFacts {
 fn es_op_interrupts_proto_dominance(
     module: &Module,
     op: &Op,
-    val_cls: &DetHashMap<ValueId, ClsFact>,
+    val_cls: &SlotFlow<May<InstId>>,
     dom_facts: &EsDominanceFacts,
 ) -> bool {
     match op {
@@ -6672,5 +6599,189 @@ mod tests {
             assert!(model.has_definite_own_non_bridge_inst_member(sub_b_iid, prop_x));
             assert_eq!(model.bridge_on(sub_b_iid, prop_x), None);
         }
+    }
+
+    #[test]
+    fn unmapped_put_lex_var_does_not_fabricate_exact_heritage_on_unrelated_uninitialized_env() {
+        use crate::testutil::{add_func_named, emit, emit_void, entry_of, mk_module};
+        use erek_ir::op::{DefineClassData, OwnStoreKind};
+
+        let mut m = mk_module();
+        let a_ctor = add_func_named(&mut m, "ClsACtor");
+        let ba = entry_of(&m, a_ctor);
+        emit_void(&mut m, ba, Op::Return { value: None });
+
+        let first_ctor = add_func_named(&mut m, "FirstClsCtor");
+        let bf = entry_of(&m, first_ctor);
+        emit_void(&mut m, bf, Op::Return { value: None });
+
+        let b_ctor = add_func_named(&mut m, "ClsBCtor");
+        let bb = entry_of(&m, b_ctor);
+        emit_void(&mut m, bb, Op::Return { value: None });
+
+        let empty_members = m.consts.push_array([]);
+        let proto_sym = m.sym.intern("prototype");
+        let prop_p = m.sym.intern("definiteCandidate");
+        let prop_x = m.sym.intern("mayCandidate");
+
+        // `f_deep` pushes 34 lexical frames (`> MAX_ENV_CHAIN_DEPTH = 32`) and writes
+        // `PutLexVar(Plain, level=33, slot=0, ClsA)`, which resolves to `eids = &[]` (unmapped).
+        let f_deep = add_func_named(&mut m, "f_deep");
+        let b_deep = entry_of(&m, f_deep);
+        let mut depth = 0usize;
+        while depth < 34 {
+            let _ = emit(
+                &mut m,
+                b_deep,
+                Op::NewLexEnv {
+                    num_vars: 1,
+                    parent: erek_ir::EnvBase::Current,
+                    kind: LexEnvKind::Plain,
+                },
+            );
+            depth += 1;
+        }
+        let cls_a_iid = InstId::new(m.insts.len() as u32);
+        let cls_a = emit(
+            &mut m,
+            b_deep,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: a_ctor,
+                heritage: None,
+                members: empty_members,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        let put_iid = InstId::new(m.insts.len() as u32);
+        emit_void(
+            &mut m,
+            b_deep,
+            Op::PutLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 33,
+                slot: 0,
+                value: cls_a,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        emit_void(&mut m, b_deep, Op::Return { value: None });
+
+        // Unrelated `f_other` in the same record allocates a fresh `NewLexEnv` (`eid`),
+        // never stores to `slot = 0`, reads `hv = GetLexVar(Plain, slot=0)`, and
+        // evaluates `ClsB extends hv`.
+        let f_other = add_func_named(&mut m, "f_other");
+        let b_other = entry_of(&m, f_other);
+        let _env = emit(
+            &mut m,
+            b_other,
+            Op::NewLexEnv {
+                num_vars: 1,
+                parent: erek_ir::EnvBase::Current,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let first_cls_iid = InstId::new(m.insts.len() as u32);
+        let first_cls = emit(
+            &mut m,
+            b_other,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: first_ctor,
+                heritage: None,
+                members: empty_members,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        let first_proto_raw = emit(
+            &mut m,
+            b_other,
+            Op::LoadProp {
+                object: first_cls,
+                name: proto_sym,
+            },
+        );
+        let first_proto = emit(
+            &mut m,
+            b_other,
+            Op::Mov {
+                src: first_proto_raw,
+            },
+        );
+        let get_iid = InstId::new(m.insts.len() as u32);
+        let hv = emit(
+            &mut m,
+            b_other,
+            Op::GetLexVar {
+                env: erek_ir::EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let cls_b_iid = InstId::new(m.insts.len() as u32);
+        let _cls_b = emit(
+            &mut m,
+            b_other,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: b_ctor,
+                heritage: Some(hv),
+                members: empty_members,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+        );
+        // Because `hv` is NOT a definite class value (`is_definite_class_val == false`),
+        // `DefineClass(ClsB extends hv)` may throw `TypeError` before this `StoreOwnPropName`
+        // executes, so `FirstCls` must NOT record `prop_p` as a definite own member!
+        emit_void(
+            &mut m,
+            b_other,
+            Op::StoreOwnPropName {
+                object: first_proto,
+                name: prop_p,
+                value: first_cls,
+                kind: OwnStoreKind::OwnProp,
+            },
+        );
+        // Meanwhile `May` candidate `[cls_a_iid]` IS preserved on `hv` alongside `Open(ESCAPED)`.
+        let hv_proto = emit(
+            &mut m,
+            b_other,
+            Op::LoadProp {
+                object: hv,
+                name: proto_sym,
+            },
+        );
+        emit_void(
+            &mut m,
+            b_other,
+            Op::StoreProp {
+                object: hv_proto,
+                name: prop_x,
+                value: first_cls,
+            },
+        );
+        emit_void(&mut m, b_other, Op::Return { value: None });
+
+        let links = ModuleLinkTable::build(&m);
+        let lex_env = StaticLexEnvIndex::build(&m, &links);
+        assert!(lex_env.env_ids_at(put_iid).is_empty());
+        assert!(!lex_env.env_ids_at(get_iid).is_empty());
+
+        let model =
+            ReactiveModelIndex::from_es_accessors_with_links_and_lex_env(&m, &links, &lex_env);
+        // `class_super_site` must NOT link `ClsB` to `ClsA`.
+        assert_eq!(model.class_super_of(cls_b_iid), None);
+        // `is_definite_class_val(hv)` is `false`, so `ClsB extends hv` interrupted `FirstCls` dominance.
+        assert!(!model.has_definite_own_non_bridge_inst_member(first_cls_iid, prop_p));
+        assert!(model.may_override_inst_member(first_cls_iid, prop_p));
+        // `May` candidate `[cls_a_iid]` is preserved alongside `Open(ESCAPED)` on `hv.prototype`.
+        assert!(model.may_override_inst_member(cls_a_iid, prop_x));
+        assert!(
+            model
+                .global_own_non_bridge_inst_member_syms
+                .contains(&prop_x)
+        );
     }
 }

@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 pub(super) use erek_ir::query::const_string_sym;
 use erek_ir::query::peel_closure_func;
-use erek_ir::{BlockId, CallKind, ConstView, FuncId, Module, Op, Sym, UnOp, ValueDef, ValueId};
+use erek_ir::{
+    BlockId, CallKind, ConstView, FuncId, LexEnvKind, Module, Op, Sym, UnOp, ValueDef, ValueId,
+};
 
 use crate::callgraph::reactive::ChannelApiCall;
 use crate::callgraph::{CallGraph, ReactiveModelIndex};
@@ -17,10 +19,7 @@ use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 
 use super::env::EnvState;
 use super::solver::Pta;
-use super::{
-    Handler, LexKindKey, MAX_SLICED_EXTRA_FUNCS, Obj, ObjLoc, PackedCtx, PackedFunc, Ptr, Read,
-    Slot,
-};
+use super::{Handler, MAX_SLICED_EXTRA_FUNCS, Obj, ObjLoc, PackedCtx, PackedFunc, Ptr, Read, Slot};
 
 pub(super) fn is_super_call_kind(kind: CallKind) -> bool {
     matches!(
@@ -2134,7 +2133,6 @@ impl<'m> Pta<'m> {
                         kind,
                         ..
                     } => {
-                        let lkey = LexKindKey::from(*kind);
                         let env_entry = self
                             .env_stack_at
                             .get(iid.index())
@@ -2167,11 +2165,11 @@ impl<'m> Pta<'m> {
                         if unknown_put {
                             self.add_edge(
                                 local(*value),
-                                Ptr::UnknownLexVar(func_class_id, lkey, *slot),
+                                Ptr::UnknownLexVar(func_class_id, *kind, *slot),
                             );
-                            if *kind != erek_ir::LexEnvKind::Patch
+                            if *kind != LexEnvKind::Patch
                                 && let Some(esc_sites) =
-                                    self.ssa_escaped_env_sites_by_kind.get(&lkey).cloned()
+                                    self.ssa_escaped_env_sites_by_kind.get(kind).cloned()
                             {
                                 for &esc_env_site in esc_sites.iter() {
                                     self.unknown_target_mutated_active
@@ -2192,7 +2190,6 @@ impl<'m> Pta<'m> {
                         level, slot, kind, ..
                     } => {
                         if let Some(r) = inst.result {
-                            let lkey = LexKindKey::from(*kind);
                             let env_entry = self
                                 .env_stack_at
                                 .get(iid.index())
@@ -2232,7 +2229,7 @@ impl<'m> Pta<'m> {
                                     }
                                     if entry.unknown || entry.sites.is_empty() {
                                         self.add_edge(
-                                            Ptr::UnknownLexVar(func_class_id, lkey, *slot),
+                                            Ptr::UnknownLexVar(func_class_id, *kind, *slot),
                                             local(r),
                                         );
                                         self.add_fact(local(r), Obj::Unknown);
@@ -2240,7 +2237,7 @@ impl<'m> Pta<'m> {
                                 }
                                 None => {
                                     self.add_edge(
-                                        Ptr::UnknownLexVar(func_class_id, lkey, *slot),
+                                        Ptr::UnknownLexVar(func_class_id, *kind, *slot),
                                         local(r),
                                     );
                                     self.add_fact(local(r), Obj::Unknown);

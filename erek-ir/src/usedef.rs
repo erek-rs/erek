@@ -162,79 +162,13 @@ pub struct PhiEdgeUse {
 pub struct ModuleUses {
     inst_owners: Vec<u32>,
     block_owners: Vec<u32>,
-    mov_roots: Vec<ValueId>,
+    mov_roots: crate::query::ValueRoots,
     non_phi_offs: Vec<u32>,
     non_phi_data: Vec<InstId>,
     phi_offs: Vec<u32>,
     phi_data: Vec<PhiEdgeUse>,
     all_offs: Vec<u32>,
     all_data: Vec<InstId>,
-}
-
-#[inline]
-fn step_mov(module: &Module, val: ValueId) -> Option<ValueId> {
-    let ValueDef::Inst(iid) = module.value(val)?.def else {
-        return None;
-    };
-    match &module.inst(iid)?.op {
-        Op::Mov { src } => Some(*src),
-        _ => None,
-    }
-}
-
-fn compute_mov_roots(module: &Module) -> Vec<ValueId> {
-    let n = module.values.len();
-    let mut roots: Vec<ValueId> = (0..n).map(|i| ValueId::new(i as u32)).collect();
-    // 0 = unvisited, 1 = on active path, 2 = resolved
-    let mut state = vec![0u8; n];
-    let mut path: Vec<usize> = Vec::new();
-
-    for start in 0..n {
-        if state[start] != 0 {
-            continue;
-        }
-        let mut cur = start;
-        let root = loop {
-            state[cur] = 1;
-            path.push(cur);
-            let Some(src) = step_mov(module, ValueId::new(cur as u32)) else {
-                break ValueId::new(cur as u32);
-            };
-            let si = src.index();
-            if si >= n {
-                // Out-of-arena `Mov` source: peel stops at `src`.
-                break src;
-            }
-            match state[si] {
-                0 => {
-                    cur = si;
-                }
-                1 => {
-                    // Malformed cyclic `Op::Mov` chain: stop deterministically at
-                    // the canonical minimum `ValueId` on the cycle (`N20`).
-                    let mut min_idx = si;
-                    for &p in path.iter().rev() {
-                        if p < min_idx {
-                            min_idx = p;
-                        }
-                        if p == si {
-                            break;
-                        }
-                    }
-                    break ValueId::new(min_idx as u32);
-                }
-                _ => {
-                    break roots[si];
-                }
-            }
-        };
-        for &idx in &path {
-            roots[idx] = root;
-            state[idx] = 2;
-        }
-        path.clear();
-    }
-    roots
 }
 
 #[inline]
@@ -421,7 +355,7 @@ impl ModuleUses {
             csr_restore_offsets(&mut all_offs, num_values);
         }
 
-        let mov_roots = compute_mov_roots(module);
+        let mov_roots = crate::query::ValueRoots::build(module, crate::query::CarrierPolicy::MOVS);
 
         Self {
             inst_owners,
@@ -458,7 +392,7 @@ impl ModuleUses {
     #[must_use]
     #[inline]
     pub fn mov_root(&self, val: ValueId) -> ValueId {
-        self.mov_roots.get(val.index()).copied().unwrap_or(val)
+        self.mov_roots.peel(val)
     }
 
     /// Non-[`Op::Phi`] instructions directly consuming `val` in deterministic
@@ -491,9 +425,11 @@ impl ModuleUses {
     /// saturating arithmetic).
     #[must_use]
     pub fn approx_heap_bytes(&self) -> u64 {
+        let mov_roots_bytes = (self.mov_roots.as_slice().len() as u64)
+            .saturating_mul(core::mem::size_of::<ValueId>() as u64);
         vec_cap_bytes(&self.inst_owners)
             .saturating_add(vec_cap_bytes(&self.block_owners))
-            .saturating_add(vec_cap_bytes(&self.mov_roots))
+            .saturating_add(mov_roots_bytes)
             .saturating_add(vec_cap_bytes(&self.non_phi_offs))
             .saturating_add(vec_cap_bytes(&self.non_phi_data))
             .saturating_add(vec_cap_bytes(&self.phi_offs))

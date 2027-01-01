@@ -16,7 +16,9 @@ use erek_ir::module::{
     StaticNominalRole,
 };
 use erek_ir::op::{CmpOp, EtsAsyncKind, Op, StaticElemTy, StaticScalarTy, UnOp};
-use erek_ir::query::{NullSentinelKind, classify_null_sentinel};
+use erek_ir::query::{
+    CarrierPolicy, FuncValueRoots, NullSentinelKind, ValueRoots, classify_null_sentinel,
+};
 use erek_ir::ty::{ArrayVariance, DynPrim, StaticTy, StaticTypeIndex, Ty};
 
 use crate::consts::sym_str;
@@ -5599,7 +5601,7 @@ pub(crate) fn is_pooled_undefined_sentinel_value(module: &Module, v: ValueId) ->
 #[must_use]
 pub(crate) fn is_pooled_undefined_sentinel_value_with_roots(
     module: &Module,
-    mov_roots: Option<&HashMap<ValueId, ValueId>>,
+    mov_roots: Option<&FuncValueRoots>,
     v: ValueId,
 ) -> bool {
     let root = match mov_roots {
@@ -5962,7 +5964,7 @@ pub fn is_lambda_carrier_class_candidate(module: &Module, cls: &ClassData) -> bo
 
 fn chase_param_through_casts(
     module: &Module,
-    mov_roots: Option<&HashMap<ValueId, ValueId>>,
+    mov_roots: Option<&FuncValueRoots>,
     mut v: ValueId,
 ) -> Option<u16> {
     for _ in 0..16 {
@@ -6024,7 +6026,7 @@ pub(crate) fn is_identity_or_safe_upcast_step(
     module: &Module,
     type_index: &StaticTypeIndex,
     callable_anc: &ExtStdlibCallableIndex,
-    mov_roots: Option<&HashMap<ValueId, ValueId>>,
+    mov_roots: Option<&FuncValueRoots>,
     this_val_and_cid: Option<(ValueId, ClassId)>,
     inst: &erek_ir::function::Inst,
 ) -> Option<ValueId> {
@@ -6065,7 +6067,7 @@ fn chase_identity_val(
     module: &Module,
     type_index: &StaticTypeIndex,
     callable_anc: &ExtStdlibCallableIndex,
-    mov_roots: Option<&HashMap<ValueId, ValueId>>,
+    mov_roots: Option<&FuncValueRoots>,
     this_val_and_cid: Option<(ValueId, ClassId)>,
     start: ValueId,
 ) -> ValueId {
@@ -6264,66 +6266,18 @@ fn analyze_lambda_ctor_captures(
 
 /// Precompute path-compressed `Op::Mov` roots for every `Op::Mov` definition
 /// and `Op::Mov`-produced operand in `fd` in a single cycle-safe `O(|Insts|)` pass.
+#[inline]
 pub(crate) fn precompute_func_mov_roots(
     module: &Module,
     fd: &erek_ir::function::FunctionData,
-) -> HashMap<ValueId, ValueId> {
-    let mut mov_srcs: Vec<ValueId> = Vec::new();
-    for &bid in &fd.blocks {
-        let Some(bl) = module.block(bid) else {
-            continue;
-        };
-        for &iid in &bl.insts {
-            let Some(inst) = module.inst(iid) else {
-                continue;
-            };
-            if let Op::Mov { .. } = inst.op
-                && let Some(res) = inst.result
-            {
-                mov_srcs.push(res);
-            }
-            inst.op.for_each_operand(|op_v| {
-                if let Some(ValueDef::Inst(diid)) = module.value(op_v).map(|v| v.def)
-                    && module
-                        .inst(diid)
-                        .is_some_and(|i| matches!(i.op, Op::Mov { .. }))
-                {
-                    mov_srcs.push(op_v);
-                }
-            });
-        }
-    }
-    if mov_srcs.is_empty() {
-        return HashMap::new();
-    }
-    let mut memo: HashMap<ValueId, ValueId> = HashMap::with_capacity(mov_srcs.len());
-    let mut path: Vec<ValueId> = Vec::new();
-    for start in mov_srcs {
-        let _ = chase_mov_cached(module, start, &mut memo, &mut path);
-    }
-    memo
+) -> FuncValueRoots {
+    FuncValueRoots::build(module, fd, CarrierPolicy::MOVS)
 }
 
 /// Look up the cycle-safe `Op::Mov` root of `v` in `O(1)` time from `mov_roots`.
 #[inline]
-pub(crate) fn mov_root_of(
-    mov_roots: &HashMap<ValueId, ValueId>,
-    module: &Module,
-    v: ValueId,
-) -> ValueId {
-    if let Some(&r) = mov_roots.get(&v) {
-        return r;
-    }
-    match module.value(v).map(|val| val.def) {
-        Some(ValueDef::Inst(iid))
-            if module
-                .inst(iid)
-                .is_some_and(|i| matches!(i.op, Op::Mov { .. })) =>
-        {
-            crate::recover::chase_mov(module, v)
-        }
-        _ => v,
-    }
+pub(crate) fn mov_root_of(mov_roots: &FuncValueRoots, module: &Module, v: ValueId) -> ValueId {
+    mov_roots.peel_in(module, v)
 }
 
 #[derive(Clone, Debug)]
@@ -6348,7 +6302,7 @@ pub(crate) fn precompute_func_static_new_ctor_pairs(
     module: &Module,
     func_id: FuncId,
     fd: &erek_ir::function::FunctionData,
-    mov_roots: &HashMap<ValueId, ValueId>,
+    mov_roots: &FuncValueRoots,
     is_ctorless_zero_cap_lambda: impl Fn(ClassId) -> bool,
 ) -> FuncStaticNewCtorPairs {
     let has_any_new_obj = fd.blocks.iter().any(|&bid| {
@@ -7333,7 +7287,7 @@ fn is_primitive_value_of_box_call(
     module: &Module,
     type_index: &StaticTypeIndex,
     callable_anc: &ExtStdlibCallableIndex,
-    mov_roots: Option<&HashMap<ValueId, ValueId>>,
+    mov_roots: Option<&FuncValueRoots>,
     this_ctx: Option<(ValueId, ClassId)>,
     callee: FuncId,
     args: &[ValueId],
@@ -7424,7 +7378,7 @@ fn extract_primary_raw_helper_for_sibling(
     module: &Module,
     type_index: &StaticTypeIndex,
     callable_anc: &ExtStdlibCallableIndex,
-    prim_mov_roots: &HashMap<ValueId, ValueId>,
+    prim_mov_roots: &FuncValueRoots,
     class_id: ClassId,
     cls: &ClassData,
     primary_invoke: FuncId,
@@ -8054,7 +8008,7 @@ pub(crate) fn build_bridge_target_slot_guards(
     type_index: &StaticTypeIndex,
     callable_anc: &ExtStdlibCallableIndex,
     prim_fd: &erek_ir::function::FunctionData,
-    prim_mov_roots: &HashMap<ValueId, ValueId>,
+    prim_mov_roots: &FuncValueRoots,
     class_id: ClassId,
     prim_arity: usize,
     captured_len: usize,
@@ -10330,7 +10284,7 @@ fn compute_module_declares_local_promise_class(module: &Module) -> bool {
 fn capture_arg_requires_recover_coercion(
     module: &Module,
     type_index: &StaticTypeIndex,
-    mov_roots: &HashMap<ValueId, ValueId>,
+    mov_roots: &FuncValueRoots,
     caller_fid: FuncId,
     caller_fd: &erek_ir::function::FunctionData,
     in_lambda_cls: bool,
@@ -10881,8 +10835,9 @@ impl StaticLambdaRegistry {
                 module_declares_local_promise_class,
                 ..Self::default()
             };
-            populate_static_nullability_hints(&mut reg, module, &nom_reach);
-            populate_static_functional_refinements(&mut reg, module);
+            let module_mov_roots = ValueRoots::build(module, CarrierPolicy::MOVS);
+            populate_static_nullability_hints(&mut reg, module, &nom_reach, &module_mov_roots);
+            populate_static_functional_refinements(&mut reg, module, &module_mov_roots);
             return reg;
         }
 
@@ -11275,8 +11230,9 @@ impl StaticLambdaRegistry {
             module_declares_string_ident,
             module_declares_local_promise_class,
         };
-        populate_static_nullability_hints(&mut reg, module, &nom_reach);
-        populate_static_functional_refinements(&mut reg, module);
+        let module_mov_roots = ValueRoots::build(module, CarrierPolicy::MOVS);
+        populate_static_nullability_hints(&mut reg, module, &nom_reach, &module_mov_roots);
+        populate_static_functional_refinements(&mut reg, module, &module_mov_roots);
         reg
     }
 
@@ -11316,7 +11272,7 @@ impl StaticLambdaRegistry {
         class_id: ClassId,
         cap_exprs: Vec<Expr>,
         module: &Module,
-        mov_roots: &HashMap<ValueId, ValueId>,
+        mov_roots: &FuncValueRoots,
         mutated_names: &HashSet<String>,
         scalar_param_names: &HashSet<String>,
         in_enclosing_lambda_cls: bool,
@@ -12026,7 +11982,7 @@ impl LambdaNullFlowGraph {
         }
     }
 
-    fn build(module: &Module, reg: &StaticLambdaRegistry) -> Self {
+    fn build(module: &Module, reg: &StaticLambdaRegistry, mov_roots: &ValueRoots) -> Self {
         if reg.plans.is_empty() {
             return Self::default();
         }
@@ -12055,24 +12011,11 @@ impl LambdaNullFlowGraph {
             g.plan_infos.push((plan.body_func, off, max_slots));
         }
         let mut field_gnode: HashMap<(ClassId, FieldId), u32> = HashMap::new();
-        let mut mmemo: HashMap<ValueId, ValueId> = HashMap::new();
-        let mut pbuf: Vec<ValueId> = Vec::new();
         for fd in &module.functions {
             if module.func_dialect(fd) != Dialect::StaticArkTS {
                 continue;
             }
-            if mmemo.capacity() > 0 {
-                mmemo = HashMap::new();
-            }
-            pbuf.clear();
-            g.scan_func_edges(
-                module,
-                fd,
-                &plan_gnode,
-                &mut field_gnode,
-                &mut mmemo,
-                &mut pbuf,
-            );
+            g.scan_func_edges(module, fd, &plan_gnode, &mut field_gnode, mov_roots);
         }
         for adj in &mut g.fwd_edges {
             adj.sort_unstable();
@@ -12109,8 +12052,7 @@ impl LambdaNullFlowGraph {
         fd: &erek_ir::function::FunctionData,
         plan_gnode: &HashMap<ClassId, u32>,
         field_gnode: &mut HashMap<(ClassId, FieldId), u32>,
-        mmemo: &mut HashMap<ValueId, ValueId>,
-        pbuf: &mut Vec<ValueId>,
+        mov_roots: &ValueRoots,
     ) {
         let non_prim = |v: ValueId| {
             module
@@ -12138,7 +12080,7 @@ impl LambdaNullFlowGraph {
                         | Op::EtsNullCheck { val: inner },
                         Some(res),
                     ) if non_prim(res) => {
-                        let cv_in = chase_mov_cached(module, *inner, mmemo, pbuf);
+                        let cv_in = mov_roots.peel_in(module, *inner);
                         let ig = self.ensure_val_node(module, plan_gnode, cv_in);
                         let rg = self.ensure_val_node(module, plan_gnode, res);
                         self.add_edge(ig, rg);
@@ -12146,7 +12088,7 @@ impl LambdaNullFlowGraph {
                     (Op::Phi { entries }, Some(res)) if !entries.is_empty() && non_prim(res) => {
                         let rg = self.ensure_val_node(module, plan_gnode, res);
                         for e in entries {
-                            let cv_e = chase_mov_cached(module, e.value, mmemo, pbuf);
+                            let cv_e = mov_roots.peel_in(module, e.value);
                             let eg = self.ensure_val_node(module, plan_gnode, cv_e);
                             self.add_edge(eg, rg);
                         }
@@ -12158,7 +12100,7 @@ impl LambdaNullFlowGraph {
                         | Op::StoreStaticField { class, field, val },
                         _,
                     ) if non_prim(*val) => {
-                        let cv_v = chase_mov_cached(module, *val, mmemo, pbuf);
+                        let cv_v = mov_roots.peel_in(module, *val);
                         let vg = self.ensure_val_node(module, plan_gnode, cv_v);
                         let fg = self.ensure_field_node(field_gnode, (*class, *field));
                         self.add_edge(vg, fg);
@@ -12177,7 +12119,7 @@ impl LambdaNullFlowGraph {
                         },
                         _,
                     ) if is_functional_invoke_callee(module, *callee) => {
-                        let cv_r = chase_mov_cached(module, *receiver, mmemo, pbuf);
+                        let cv_r = mov_roots.peel_in(module, *receiver);
                         let _ = self.ensure_val_node(module, plan_gnode, cv_r);
                     }
                     (Op::CallStatic { callee, args }, _)
@@ -12187,7 +12129,7 @@ impl LambdaNullFlowGraph {
                                 .is_some_and(|cfd| !cfd.modifiers.contains(Modifiers::STATIC))
                             && is_functional_invoke_callee(module, *callee) =>
                     {
-                        let cv_r = chase_mov_cached(module, args[0], mmemo, pbuf);
+                        let cv_r = mov_roots.peel_in(module, args[0]);
                         let _ = self.ensure_val_node(module, plan_gnode, cv_r);
                     }
                     _ => {}
@@ -14182,54 +14124,13 @@ fn lookup_null_equiv_slot(
     resolved
 }
 
-/// Per-function path-compressing memoized wrapper around [`erek_ir::peel_movs`]
-/// (`AGENTS.md` §3.6; identical on valid SSA and cycle-safe on malformed `Mov` cycles).
-pub(crate) fn chase_mov_cached(
-    module: &Module,
-    start: ValueId,
-    mmemo: &mut HashMap<ValueId, ValueId>,
-    pbuf: &mut Vec<ValueId>,
-) -> ValueId {
-    if let Some(&cached) = mmemo.get(&start) {
-        return cached;
-    }
-    pbuf.clear();
-    let mut cur = start;
-    let resolved = loop {
-        if let Some(&cached) = mmemo.get(&cur) {
-            break cached;
-        }
-        let next_opt = module.value(cur).and_then(|val| match val.def {
-            ValueDef::Inst(iid) => match module.inst(iid).map(|i| &i.op) {
-                Some(Op::Mov { src }) if *src != cur => Some(*src),
-                _ => None,
-            },
-            _ => None,
-        });
-        if let Some(next_v) = next_opt {
-            mmemo.insert(cur, cur);
-            pbuf.push(cur);
-            cur = next_v;
-        } else {
-            break cur;
-        }
-    };
-    for &p in pbuf.iter() {
-        mmemo.insert(p, resolved);
-    }
-    pbuf.clear();
-    mmemo.insert(start, resolved);
-    resolved
-}
-
 #[inline]
 fn classify_null_sentinel_cached(
     module: &Module,
+    mov_roots: &ValueRoots,
     v: ValueId,
-    mmemo: &mut HashMap<ValueId, ValueId>,
-    pbuf: &mut Vec<ValueId>,
 ) -> Option<NullSentinelKind> {
-    classify_null_sentinel(module, chase_mov_cached(module, v, mmemo, pbuf))
+    classify_null_sentinel(module, mov_roots.peel_in(module, v))
 }
 
 fn chase_param_through_casts_cached(
@@ -14275,16 +14176,15 @@ fn chase_param_through_casts_cached(
 
 fn extract_cond_branch_nonnull_edge_masks(
     module: &Module,
+    mov_roots: &ValueRoots,
     cond_raw: ValueId,
     true_dest: BlockId,
     false_dest: BlockId,
-    mmemo: &mut HashMap<ValueId, ValueId>,
-    pbuf: &mut Vec<ValueId>,
 ) -> Option<(BlockId, ValueId, bool, bool)> {
     if true_dest == false_dest {
         return None;
     }
-    let mut cur = chase_mov_cached(module, cond_raw, mmemo, pbuf);
+    let mut cur = mov_roots.peel_in(module, cond_raw);
     let mut invert = false;
     for _ in 0..8 {
         let val = module.value(cur)?;
@@ -14307,28 +14207,28 @@ fn extract_cond_branch_nonnull_edge_masks(
                     crate::recover::const_id_of(module, *lhs).and_then(|c| module.consts.get(c)),
                     Some(ConstView::Int32(0) | ConstView::Int64(0) | ConstView::Bool(false))
                 );
-                if rhs_zero && classify_null_sentinel_cached(module, *rhs, mmemo, pbuf).is_none() {
+                if rhs_zero && classify_null_sentinel_cached(module, mov_roots, *rhs).is_none() {
                     if *cop == erek_ir::StaticCmpOp::Eq {
                         invert = !invert;
                     }
-                    cur = chase_mov_cached(module, *lhs, mmemo, pbuf);
+                    cur = mov_roots.peel_in(module, *lhs);
                     continue;
                 }
-                if lhs_zero && classify_null_sentinel_cached(module, *lhs, mmemo, pbuf).is_none() {
+                if lhs_zero && classify_null_sentinel_cached(module, mov_roots, *lhs).is_none() {
                     if *cop == erek_ir::StaticCmpOp::Eq {
                         invert = !invert;
                     }
-                    cur = chase_mov_cached(module, *rhs, mmemo, pbuf);
+                    cur = mov_roots.peel_in(module, *rhs);
                     continue;
                 }
                 let is_eq = (*cop == erek_ir::StaticCmpOp::Eq) ^ invert;
                 let (target_v, kind) =
-                    if let Some(k) = classify_null_sentinel_cached(module, *rhs, mmemo, pbuf) {
+                    if let Some(k) = classify_null_sentinel_cached(module, mov_roots, *rhs) {
                         (*lhs, k)
                     } else {
                         (
                             *rhs,
-                            classify_null_sentinel_cached(module, *lhs, mmemo, pbuf)?,
+                            classify_null_sentinel_cached(module, mov_roots, *lhs)?,
                         )
                     };
                 let non_nullish_dest = if is_eq { false_dest } else { true_dest };
@@ -14346,12 +14246,12 @@ fn extract_cond_branch_nonnull_edge_masks(
             } => {
                 let is_eq = matches!(cop, CmpOp::Eq | CmpOp::StrictEq) ^ invert;
                 let (target_v, kind) =
-                    if let Some(k) = classify_null_sentinel_cached(module, *rhs, mmemo, pbuf) {
+                    if let Some(k) = classify_null_sentinel_cached(module, mov_roots, *rhs) {
                         (*lhs, k)
                     } else {
                         (
                             *rhs,
-                            classify_null_sentinel_cached(module, *lhs, mmemo, pbuf)?,
+                            classify_null_sentinel_cached(module, mov_roots, *lhs)?,
                         )
                     };
                 let non_nullish_dest = if is_eq { false_dest } else { true_dest };
@@ -14365,12 +14265,12 @@ fn extract_cond_branch_nonnull_edge_masks(
             Op::EtsEquals { lhs, rhs, .. } => {
                 let is_eq = !invert;
                 let (target_v, kind) =
-                    if let Some(k) = classify_null_sentinel_cached(module, *rhs, mmemo, pbuf) {
+                    if let Some(k) = classify_null_sentinel_cached(module, mov_roots, *rhs) {
                         (*lhs, k)
                     } else {
                         (
                             *rhs,
-                            classify_null_sentinel_cached(module, *lhs, mmemo, pbuf)?,
+                            classify_null_sentinel_cached(module, mov_roots, *lhs)?,
                         )
                     };
                 let non_nullish_dest = if is_eq { false_dest } else { true_dest };
@@ -14608,6 +14508,7 @@ impl StampedBlockNullBits {
 fn compute_dense_func_nonnull_masks(
     module: &Module,
     type_index: &StaticTypeIndex,
+    mov_roots: &ValueRoots,
     fd: &erek_ir::function::FunctionData,
     remaining_module_cells: &mut usize,
 ) -> DenseFuncNonNullMasks {
@@ -14619,7 +14520,6 @@ fn compute_dense_func_nonnull_masks(
 
     let mut val_to_slot: HashMap<ValueId, usize> = HashMap::new();
     let mut next_slot: usize = 0;
-    let mut mov_memo: HashMap<ValueId, ValueId> = HashMap::new();
     let mut path_buf: Vec<ValueId> = Vec::new();
     let mut raw_block_gen: Vec<(usize, usize, u8)> = Vec::new();
     let mut branch_edge_gen: HashMap<(usize, usize), BTreeMap<usize, u8>> = HashMap::new();
@@ -14673,11 +14573,10 @@ fn compute_dense_func_nonnull_masks(
                 } if n_blocks > 1 => {
                     if let Some((dest, target_v, mu, mn)) = extract_cond_branch_nonnull_edge_masks(
                         module,
+                        mov_roots,
                         *cond,
                         *true_dest,
                         *false_dest,
-                        &mut mov_memo,
-                        &mut path_buf,
                     ) {
                         let nullish_dest = if dest == *true_dest {
                             *false_dest
@@ -15098,13 +14997,13 @@ impl NullPropGraph {
 fn compute_operand_null_bits(
     module: &Module,
     masks: &DenseFuncNonNullMasks,
+    mov_roots: &ValueRoots,
     v: ValueId,
     slot_memo: &mut HashMap<ValueId, Option<usize>>,
-    mov_memo: &mut HashMap<ValueId, ValueId>,
     path_buf: &mut Vec<ValueId>,
     lookup_bits: impl FnOnce(usize) -> u8,
 ) -> (ValueId, u8, u8) {
-    let cv = chase_mov_cached(module, v, mov_memo, path_buf);
+    let cv = mov_roots.peel_in(module, v);
     let mut seed_bits = match classify_null_sentinel(module, cv) {
         Some(NullSentinelKind::NullOrUndefinedConst) => NB_UNDEF,
         Some(NullSentinelKind::EtsNullValue) => NB_NULL,
@@ -15184,6 +15083,7 @@ fn populate_static_nullability_hints(
     reg: &mut StaticLambdaRegistry,
     module: &Module,
     nom_reach: &NominalMultiTargetReach,
+    mov_roots: &ValueRoots,
 ) {
     if module.dialect != Dialect::StaticArkTS
         && !module
@@ -15260,7 +15160,6 @@ fn populate_static_nullability_hints(
     //    zero-init `mov.null` stores in `ctor_default_undef_stores` and routing
     //    required `@InterfaceObjectLiteral` fields to `definite_assign_fields`.
     let mut ctor_default_undef_stores: HashSet<InstId> = HashSet::new();
-    let mut mov_memo: HashMap<ValueId, ValueId> = HashMap::new();
     let mut param_cast_memo: HashMap<ValueId, Option<u16>> = HashMap::new();
     let mut slot_path_buf: Vec<ValueId> = Vec::new();
     {
@@ -15332,9 +15231,6 @@ fn populate_static_nullability_hints(
                 let Some(cfd) = module.func(cfid) else {
                     continue;
                 };
-                if mov_memo.capacity() > 0 {
-                    mov_memo = HashMap::new();
-                }
                 if param_cast_memo.capacity() > 0 {
                     param_cast_memo = HashMap::new();
                 }
@@ -15833,12 +15729,9 @@ fn populate_static_nullability_hints(
                                 {
                                     break;
                                 }
-                                let is_undef = classify_null_sentinel_cached(
-                                    module,
-                                    *val,
-                                    &mut mov_memo,
-                                    &mut slot_path_buf,
-                                ) == Some(NullSentinelKind::NullOrUndefinedConst);
+                                let is_undef =
+                                    classify_null_sentinel_cached(module, mov_roots, *val)
+                                        == Some(NullSentinelKind::NullOrUndefinedConst);
                                 if is_undef {
                                     if seen_prologue_fields.insert(*field) {
                                         ctor_default_undef_stores.insert(iid);
@@ -15871,12 +15764,8 @@ fn populate_static_nullability_hints(
                                 &mut param_cast_memo,
                                 &mut slot_path_buf,
                             ) == Some(0)
-                            && classify_null_sentinel_cached(
-                                module,
-                                *val,
-                                &mut mov_memo,
-                                &mut slot_path_buf,
-                            ) != Some(NullSentinelKind::NullOrUndefinedConst)
+                            && classify_null_sentinel_cached(module, mov_roots, *val)
+                                != Some(NullSentinelKind::NullOrUndefinedConst)
                         {
                             non_undef_assigned.insert(*field);
                         }
@@ -15959,7 +15848,7 @@ fn populate_static_nullability_hints(
         }
     }
 
-    let mut lam_flow = LambdaNullFlowGraph::build(module, reg);
+    let mut lam_flow = LambdaNullFlowGraph::build(module, reg, mov_roots);
     for (fi, fd) in module.functions.iter().enumerate() {
         if module.func_dialect(fd) != Dialect::StaticArkTS {
             continue;
@@ -15968,9 +15857,6 @@ fn populate_static_nullability_hints(
             continue;
         };
         let fid = FuncId::new(fi_u32);
-        if mov_memo.capacity() > 0 {
-            mov_memo = HashMap::new();
-        }
         if param_cast_memo.capacity() > 0 {
             param_cast_memo = HashMap::new();
         }
@@ -16010,12 +15896,7 @@ fn populate_static_nullability_hints(
                                 fid,
                                 slot,
                             ) {
-                                match classify_null_sentinel_cached(
-                                    module,
-                                    *rhs,
-                                    &mut mov_memo,
-                                    &mut slot_path_buf,
-                                ) {
+                                match classify_null_sentinel_cached(module, mov_roots, *rhs) {
                                     Some(NullSentinelKind::NullOrUndefinedConst) => {
                                         reg.optional_undef_params.insert((fid, slot));
                                     }
@@ -16040,12 +15921,7 @@ fn populate_static_nullability_hints(
                                 fid,
                                 slot,
                             ) {
-                                match classify_null_sentinel_cached(
-                                    module,
-                                    *lhs,
-                                    &mut mov_memo,
-                                    &mut slot_path_buf,
-                                ) {
+                                match classify_null_sentinel_cached(module, mov_roots, *lhs) {
                                     Some(NullSentinelKind::NullOrUndefinedConst) => {
                                         reg.optional_undef_params.insert((fid, slot));
                                     }
@@ -16175,13 +16051,11 @@ fn populate_static_nullability_hints(
         if slot_query_memo.capacity() > 0 {
             slot_query_memo = HashMap::new();
         }
-        if mov_memo.capacity() > 0 {
-            mov_memo = HashMap::new();
-        }
         slot_path_buf.clear();
         let masks = compute_dense_func_nonnull_masks(
             module,
             &reg.type_index,
+            mov_roots,
             fd,
             &mut remaining_nonnull_cells,
         );
@@ -16226,9 +16100,9 @@ fn populate_static_nullability_hints(
                             let (cv, sd, pm) = compute_operand_null_bits(
                                 module,
                                 &masks,
+                                mov_roots,
                                 *src,
                                 &mut slot_query_memo,
-                                &mut mov_memo,
                                 &mut slot_path_buf,
                                 |s| cur_bits.get(s),
                             );
@@ -16244,9 +16118,9 @@ fn populate_static_nullability_hints(
                             let (cv, sd, pm) = compute_operand_null_bits(
                                 module,
                                 &masks,
+                                mov_roots,
                                 *src,
                                 &mut slot_query_memo,
-                                &mut mov_memo,
                                 &mut slot_path_buf,
                                 |s| cur_bits.get(s),
                             );
@@ -16272,9 +16146,9 @@ fn populate_static_nullability_hints(
                                 let (cv, sd, pm) = compute_operand_null_bits(
                                     module,
                                     &masks,
+                                    mov_roots,
                                     *src,
                                     &mut slot_query_memo,
-                                    &mut mov_memo,
                                     &mut slot_path_buf,
                                     |s| cur_bits.get(s),
                                 );
@@ -16282,12 +16156,7 @@ fn populate_static_nullability_hints(
                             }
                         }
                         Op::LoadConst(_) | Op::EtsNullValue => {
-                            match classify_null_sentinel_cached(
-                                module,
-                                res,
-                                &mut mov_memo,
-                                &mut slot_path_buf,
-                            ) {
+                            match classify_null_sentinel_cached(module, mov_roots, res) {
                                 Some(NullSentinelKind::NullOrUndefinedConst) => {
                                     graph.seed_node(rnode, NB_UNDEF);
                                 }
@@ -16307,9 +16176,9 @@ fn populate_static_nullability_hints(
                                 let (cv, sd, pm) = compute_operand_null_bits(
                                     module,
                                     &masks,
+                                    mov_roots,
                                     entry.value,
                                     &mut slot_query_memo,
-                                    &mut mov_memo,
                                     &mut slot_path_buf,
                                     |s| {
                                         masks.edge_bits_for_slot(
@@ -16336,12 +16205,7 @@ fn populate_static_nullability_hints(
                                 .is_some_and(|cfd| !cfd.modifiers.contains(Modifiers::STATIC))
                             && is_functional_invoke_callee(module, *callee)
                         {
-                            let cv_r = chase_mov_cached(
-                                module,
-                                args[0],
-                                &mut mov_memo,
-                                &mut slot_path_buf,
-                            );
+                            let cv_r = mov_roots.peel_in(module, args[0]);
                             lam_flow.val_gnode.get(&cv_r).copied()
                         } else {
                             None
@@ -16361,9 +16225,9 @@ fn populate_static_nullability_hints(
                             let (cv, sd, pm) = compute_operand_null_bits(
                                 module,
                                 &masks,
+                                mov_roots,
                                 a,
                                 &mut slot_query_memo,
-                                &mut mov_memo,
                                 &mut slot_path_buf,
                                 |s| cur_bits.get(s),
                             );
@@ -16414,12 +16278,7 @@ fn populate_static_nullability_hints(
                         let invoke_rg = if !reg.plans.is_empty()
                             && is_functional_invoke_callee(module, *callee)
                         {
-                            let cv_r = chase_mov_cached(
-                                module,
-                                *receiver,
-                                &mut mov_memo,
-                                &mut slot_path_buf,
-                            );
+                            let cv_r = mov_roots.peel_in(module, *receiver);
                             lam_flow.val_gnode.get(&cv_r).copied()
                         } else {
                             None
@@ -16439,9 +16298,9 @@ fn populate_static_nullability_hints(
                             let (cv, sd, pm) = compute_operand_null_bits(
                                 module,
                                 &masks,
+                                mov_roots,
                                 a,
                                 &mut slot_query_memo,
-                                &mut mov_memo,
                                 &mut slot_path_buf,
                                 |s| cur_bits.get(s),
                             );
@@ -16489,9 +16348,9 @@ fn populate_static_nullability_hints(
                         let (cv, sd, pm) = compute_operand_null_bits(
                             module,
                             &masks,
+                            mov_roots,
                             *val,
                             &mut slot_query_memo,
-                            &mut mov_memo,
                             &mut slot_path_buf,
                             |s| cur_bits.get(s),
                         );
@@ -16507,9 +16366,9 @@ fn populate_static_nullability_hints(
                         let (cv, sd, pm) = compute_operand_null_bits(
                             module,
                             &masks,
+                            mov_roots,
                             *val,
                             &mut slot_query_memo,
-                            &mut mov_memo,
                             &mut slot_path_buf,
                             |s| cur_bits.get(s),
                         );
@@ -16525,9 +16384,9 @@ fn populate_static_nullability_hints(
                         let (cv, sd, pm) = compute_operand_null_bits(
                             module,
                             &masks,
+                            mov_roots,
                             *v,
                             &mut slot_query_memo,
-                            &mut mov_memo,
                             &mut slot_path_buf,
                             |s| cur_bits.get(s),
                         );
@@ -16817,10 +16676,9 @@ fn classify_lambda_tarjan_node(
 #[inline]
 fn lambda_tarjan_succ_at(
     module: &Module,
+    mov_roots: &ValueRoots,
     cv: ValueId,
     idx: usize,
-    mmemo: &mut HashMap<ValueId, ValueId>,
-    pbuf: &mut Vec<ValueId>,
 ) -> Option<ValueId> {
     let ValueDef::Inst(diid) = module.value(cv)?.def else {
         return None;
@@ -16831,10 +16689,10 @@ fn lambda_tarjan_succ_at(
         | Op::EtsNullCheck { val: inner }
             if idx == 0 =>
         {
-            Some(chase_mov_cached(module, *inner, mmemo, pbuf))
+            Some(mov_roots.peel_in(module, *inner))
         }
         Op::Phi { entries } if idx < entries.len() => {
-            Some(chase_mov_cached(module, entries[idx].value, mmemo, pbuf))
+            Some(mov_roots.peel_in(module, entries[idx].value))
         }
         _ => None,
     }
@@ -16842,18 +16700,17 @@ fn lambda_tarjan_succ_at(
 
 fn resolve_lambda_summary_cached(
     module: &Module,
+    mov_roots: &ValueRoots,
     plan_summaries: &HashMap<ClassId, LambdaValSummary>,
     static_field_summaries: Option<&BTreeMap<(ClassId, FieldId), LambdaValSummary>>,
     raw_root: ValueId,
-    mmemo: &mut HashMap<ValueId, ValueId>,
     lmemo: &mut HashMap<ValueId, LambdaValSummary>,
-    pbuf: &mut Vec<ValueId>,
 ) -> LambdaValSummary {
     struct TarjanFrame {
         u: ValueId,
         next_idx: usize,
     }
-    let root_cv = chase_mov_cached(module, raw_root, mmemo, pbuf);
+    let root_cv = mov_roots.peel_in(module, raw_root);
     if let Some(&cached) = lmemo.get(&root_cv) {
         return cached;
     }
@@ -16874,7 +16731,7 @@ fn resolve_lambda_summary_cached(
     }];
     while let Some(top) = call_stack.last_mut() {
         let u = top.u;
-        if let Some(w) = lambda_tarjan_succ_at(module, u, top.next_idx, mmemo, pbuf) {
+        if let Some(w) = lambda_tarjan_succ_at(module, mov_roots, u, top.next_idx) {
             top.next_idx += 1;
             if lmemo.contains_key(&w) {
                 continue;
@@ -16925,7 +16782,7 @@ fn resolve_lambda_summary_cached(
         if u_low != disc.get(&u).copied().unwrap_or(0) {
             continue;
         }
-        finalize_lambda_tarjan_scc(module, u, &mut scc_stack, &mut on_stack, mmemo, lmemo, pbuf);
+        finalize_lambda_tarjan_scc(module, mov_roots, u, &mut scc_stack, &mut on_stack, lmemo);
     }
     lmemo
         .get(&root_cv)
@@ -16935,12 +16792,11 @@ fn resolve_lambda_summary_cached(
 
 fn finalize_lambda_tarjan_scc(
     module: &Module,
+    mov_roots: &ValueRoots,
     root_u: ValueId,
     scc_stack: &mut Vec<ValueId>,
     on_stack: &mut HashSet<ValueId>,
-    mmemo: &mut HashMap<ValueId, ValueId>,
     lmemo: &mut HashMap<ValueId, LambdaValSummary>,
-    pbuf: &mut Vec<ValueId>,
 ) {
     if scc_stack.last() == Some(&root_u) {
         scc_stack.pop();
@@ -16948,7 +16804,7 @@ fn finalize_lambda_tarjan_scc(
         let mut is_cyclic = false;
         let mut acc = LambdaValSummary::Empty;
         let mut idx = 0usize;
-        while let Some(w) = lambda_tarjan_succ_at(module, root_u, idx, mmemo, pbuf) {
+        while let Some(w) = lambda_tarjan_succ_at(module, mov_roots, root_u, idx) {
             idx += 1;
             if w == root_u {
                 is_cyclic = true;
@@ -16977,7 +16833,7 @@ fn finalize_lambda_tarjan_scc(
     let mut acc = LambdaValSummary::Empty;
     'fold_scc: for &v in &scc_nodes {
         let mut idx = 0usize;
-        while let Some(w) = lambda_tarjan_succ_at(module, v, idx, mmemo, pbuf) {
+        while let Some(w) = lambda_tarjan_succ_at(module, mov_roots, v, idx) {
             idx += 1;
             if !cur_scc.contains(&w) {
                 acc = acc.merge(lmemo.get(&w).copied().unwrap_or(LambdaValSummary::Poison));
@@ -17240,14 +17096,13 @@ fn canonical_folded_lambda_arrow_sig_key(
 
 fn concrete_call_arg_ty_in_func(
     module: &Module,
+    mov_roots: &ValueRoots,
     reg: &StaticLambdaRegistry,
     func_id: FuncId,
     fd: &erek_ir::function::FunctionData,
     raw_arg: ValueId,
-    mmemo: &mut HashMap<ValueId, ValueId>,
-    pbuf: &mut Vec<ValueId>,
 ) -> Option<(Ty, String)> {
-    let cv = chase_mov_cached(module, raw_arg, mmemo, pbuf);
+    let cv = mov_roots.peel_in(module, raw_arg);
     if classify_null_sentinel(module, cv).is_some() {
         return None;
     }
@@ -17324,7 +17179,11 @@ fn is_external_stdlib_lambda_base_class(
         || parse_exact_stdlib_rest_lambda_class_arity(&desc).is_some()
 }
 
-fn populate_static_functional_refinements(reg: &mut StaticLambdaRegistry, module: &Module) {
+fn populate_static_functional_refinements(
+    reg: &mut StaticLambdaRegistry,
+    module: &Module,
+    mov_roots: &ValueRoots,
+) {
     if module.dialect != Dialect::StaticArkTS
         && !module
             .functions
@@ -17426,7 +17285,6 @@ fn populate_static_functional_refinements(reg: &mut StaticLambdaRegistry, module
         }
     }
 
-    let mut mov_memo: HashMap<ValueId, ValueId> = HashMap::new();
     let mut param_cast_memo: HashMap<ValueId, Option<u16>> = HashMap::new();
     let mut lambda_val_memo: HashMap<ValueId, LambdaValSummary> = HashMap::new();
     let mut path_buf: Vec<ValueId> = Vec::new();
@@ -17515,13 +17373,9 @@ fn populate_static_functional_refinements(reg: &mut StaticLambdaRegistry, module
                     is_static_global_class(module, fd.class_id),
                 ) == StaticMethodRole::StaticInit;
             let entry_bid = fd.blocks.first().copied();
-            if mov_memo.capacity() > 0 {
-                mov_memo = HashMap::new();
-            }
             if lambda_val_memo.capacity() > 0 {
                 lambda_val_memo = HashMap::new();
             }
-            path_buf.clear();
             for &bid in &fd.blocks {
                 let Some(bl) = module.block(bid) else {
                     continue;
@@ -17543,12 +17397,11 @@ fn populate_static_functional_refinements(reg: &mut StaticLambdaRegistry, module
                         }
                         match resolve_lambda_summary_cached(
                             module,
+                            mov_roots,
                             &plan_summaries,
                             None,
                             *val,
-                            &mut mov_memo,
                             &mut lambda_val_memo,
-                            &mut path_buf,
                         ) {
                             LambdaValSummary::PureNull => {
                                 saw_null_store_fields.insert(key);
@@ -17739,12 +17592,11 @@ fn populate_static_functional_refinements(reg: &mut StaticLambdaRegistry, module
 
     let build_arg_fact = |caller_fid: FuncId,
                           arg_v: ValueId,
-                          mmemo: &mut HashMap<ValueId, ValueId>,
                           pmemo: &mut HashMap<ValueId, Option<u16>>,
                           lmemo: &mut HashMap<ValueId, LambdaValSummary>,
                           pbuf: &mut Vec<ValueId>|
      -> CallSiteArgFact {
-        let is_null_sentinel = classify_null_sentinel_cached(module, arg_v, mmemo, pbuf).is_some();
+        let is_null_sentinel = classify_null_sentinel_cached(module, mov_roots, arg_v).is_some();
         let forwarded_param = if is_null_sentinel {
             None
         } else {
@@ -17755,12 +17607,11 @@ fn populate_static_functional_refinements(reg: &mut StaticLambdaRegistry, module
         } else {
             match resolve_lambda_summary_cached(
                 module,
+                mov_roots,
                 &plan_summaries,
                 Some(&static_field_summaries),
                 arg_v,
-                mmemo,
                 lmemo,
-                pbuf,
             ) {
                 s @ (LambdaValSummary::Carriers { .. } | LambdaValSummary::PureNull) => Some(s),
                 LambdaValSummary::Empty | LambdaValSummary::Poison => None,
@@ -17780,9 +17631,6 @@ fn populate_static_functional_refinements(reg: &mut StaticLambdaRegistry, module
         };
         let caller_fid = FuncId::new(fi_u32);
         let is_static_fn = module.func_dialect(fd) == Dialect::StaticArkTS;
-        if mov_memo.capacity() > 0 {
-            mov_memo = HashMap::new();
-        }
         if param_cast_memo.capacity() > 0 {
             param_cast_memo = HashMap::new();
         }
@@ -17817,7 +17665,6 @@ fn populate_static_functional_refinements(reg: &mut StaticLambdaRegistry, module
                                 let fact = build_arg_fact(
                                     caller_fid,
                                     a,
-                                    &mut mov_memo,
                                     &mut param_cast_memo,
                                     &mut lambda_val_memo,
                                     &mut path_buf,
@@ -17833,7 +17680,6 @@ fn populate_static_functional_refinements(reg: &mut StaticLambdaRegistry, module
                                 let fact = build_arg_fact(
                                     caller_fid,
                                     a,
-                                    &mut mov_memo,
                                     &mut param_cast_memo,
                                     &mut lambda_val_memo,
                                     &mut path_buf,
@@ -18147,9 +17993,6 @@ fn populate_static_functional_refinements(reg: &mut StaticLambdaRegistry, module
         let mut escaped = vec![false; cands.len()];
         let mut live_cands = cands.len();
         let mut invoke_calls: Vec<Vec<&[ValueId]>> = vec![Vec::new(); cands.len()];
-        if mov_memo.capacity() > 0 {
-            mov_memo = HashMap::new();
-        }
         if param_cast_memo.capacity() > 0 {
             param_cast_memo = HashMap::new();
         }
@@ -18276,15 +18119,9 @@ fn populate_static_functional_refinements(reg: &mut StaticLambdaRegistry, module
                 let mut uniform: Option<(Ty, String)> = None;
                 let mut ok = true;
                 for call_args in &invoke_calls[ci] {
-                    let Some((arg_ty, arg_ty_s)) = concrete_call_arg_ty_in_func(
-                        module,
-                        reg,
-                        fid,
-                        fd,
-                        call_args[j],
-                        &mut mov_memo,
-                        &mut path_buf,
-                    ) else {
+                    let Some((arg_ty, arg_ty_s)) =
+                        concrete_call_arg_ty_in_func(module, mov_roots, reg, fid, fd, call_args[j])
+                    else {
                         ok = false;
                         break;
                     };
@@ -18359,7 +18196,7 @@ fn invoke_mutates_own_fields(module: &Module, class_id: ClassId, cls: &ClassData
         if fd.kind == FunctionKind::Constructor || sym_str(module, fd.name) == "<ctor>" {
             continue;
         }
-        let mut mov_roots: Option<HashMap<ValueId, ValueId>> = None;
+        let mut mov_roots: Option<FuncValueRoots> = None;
         for &bid in &fd.blocks {
             let Some(bl) = module.block(bid) else {
                 continue;
@@ -18948,7 +18785,7 @@ fn precompute_func_capture_invariance(
 )]
 fn is_eval_invariant_capture_value(
     module: &Module,
-    mov_roots: &HashMap<ValueId, ValueId>,
+    mov_roots: &FuncValueRoots,
     func_id: FuncId,
     owner_lambda_cid: Option<ClassId>,
     ctor_block: BlockId,
@@ -19041,7 +18878,7 @@ fn is_scalar_coercion_method(name: &str) -> bool {
 fn is_valid_scalar_coercion_capture_receiver(
     obj: &Expr,
     module: &Module,
-    mov_roots: &HashMap<ValueId, ValueId>,
+    mov_roots: &FuncValueRoots,
     scalar_param_names: &HashSet<String>,
 ) -> bool {
     match obj {
@@ -19078,7 +18915,7 @@ fn is_valid_scalar_coercion_capture_receiver(
 pub(crate) fn is_eval_invariant_capture_expr(
     expr: &Expr,
     module: &Module,
-    mov_roots: &HashMap<ValueId, ValueId>,
+    mov_roots: &FuncValueRoots,
     mutated_names: &HashSet<String>,
     scalar_param_names: &HashSet<String>,
     in_enclosing_lambda_cls: bool,
@@ -33058,8 +32895,7 @@ fn collect_local_base_static_tys(
         }
     }
 
-    let mut mov_memo: HashMap<ValueId, ValueId> = HashMap::new();
-    let mut path_buf: Vec<ValueId> = Vec::new();
+    let mut mov_roots: Option<FuncValueRoots> = None;
     let mut stack: Vec<&[SNode]> = vec![body];
     while let Some(slice) = stack.pop() {
         for n in slice {
@@ -33139,14 +32975,15 @@ fn collect_local_base_static_tys(
                                         && let Some(Op::Phi { entries }) =
                                             module.inst(piid).map(|i| &i.op)
                                     {
+                                        let roots = mov_roots.get_or_insert_with(|| {
+                                            module
+                                                .func(func_id)
+                                                .map(|fd| precompute_func_mov_roots(module, fd))
+                                                .unwrap_or_default()
+                                        });
                                         let mut arms = Vec::new();
                                         for entry in entries {
-                                            let cv = chase_mov_cached(
-                                                module,
-                                                entry.value,
-                                                &mut mov_memo,
-                                                &mut path_buf,
-                                            );
+                                            let cv = mov_root_of(roots, module, entry.value);
                                             match classify_null_sentinel(module, cv) {
                                                 Some(NullSentinelKind::NullOrUndefinedConst) => {
                                                     arms.push("undefined".to_string());
@@ -33679,7 +33516,8 @@ mod tests {
         // while keeping sparse `in_block_gen[0]` accurate on normal outgoing edges!
         let mut zero_budget = 0usize;
         let m_types = StaticTypeIndex::build(&m);
-        let masks = compute_dense_func_nonnull_masks(&m, &m_types, &fd, &mut zero_budget);
+        let m_roots = ValueRoots::build(&m, CarrierPolicy::MOVS);
+        let masks = compute_dense_func_nonnull_masks(&m, &m_types, &m_roots, &fd, &mut zero_budget);
         assert!(masks.entry_bits.is_empty());
         assert_eq!(masks.in_block_gen.len(), 2);
         assert_eq!(
@@ -33728,8 +33566,14 @@ mod tests {
         }
         let mut full_budget = MAX_MODULE_NONNULL_ENTRY_CELLS;
         let big_types = StaticTypeIndex::build(&m_big);
-        let big_masks =
-            compute_dense_func_nonnull_masks(&m_big, &big_types, &fd_big, &mut full_budget);
+        let big_roots = ValueRoots::build(&m_big, CarrierPolicy::MOVS);
+        let big_masks = compute_dense_func_nonnull_masks(
+            &m_big,
+            &big_types,
+            &big_roots,
+            &fd_big,
+            &mut full_budget,
+        );
         assert_eq!(big_masks.num_vals, 300);
         assert!(big_masks.entry_bits.is_empty());
         assert_eq!(full_budget, MAX_MODULE_NONNULL_ENTRY_CELLS);
@@ -33790,8 +33634,14 @@ mod tests {
         }
         let mut chain_budget = MAX_MODULE_NONNULL_ENTRY_CELLS;
         let chain_types = StaticTypeIndex::build(&m_chain);
-        let chain_masks =
-            compute_dense_func_nonnull_masks(&m_chain, &chain_types, &fd_chain, &mut chain_budget);
+        let chain_roots = ValueRoots::build(&m_chain, CarrierPolicy::MOVS);
+        let chain_masks = compute_dense_func_nonnull_masks(
+            &m_chain,
+            &chain_types,
+            &chain_roots,
+            &fd_chain,
+            &mut chain_budget,
+        );
         assert_eq!(chain_masks.num_vals, 1);
         assert_eq!(chain_masks.in_block_gen[0].len(), 1);
         assert_eq!(

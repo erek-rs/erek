@@ -29,12 +29,12 @@
       "pub_ext_reexports": 0
     },
     "erek-analysis": {
-      "pub_mods": 20,
-      "pub_types": 118,
-      "pub_traits": 5,
-      "pub_fns": 486,
+      "pub_mods": 21,
+      "pub_types": 128,
+      "pub_traits": 7,
+      "pub_fns": 577,
       "pub_type_aliases": 1,
-      "pub_values": 21,
+      "pub_values": 25,
       "pub_ext_reexports": 35
     },
     "erek-cli": {
@@ -75,11 +75,11 @@
     },
     "erek-ir": {
       "pub_mods": 35,
-      "pub_types": 160,
+      "pub_types": 162,
       "pub_traits": 7,
-      "pub_fns": 735,
+      "pub_fns": 749,
       "pub_type_aliases": 6,
-      "pub_values": 43,
+      "pub_values": 44,
       "pub_ext_reexports": 0
     },
     "erek-model-ohos": {
@@ -649,7 +649,6 @@
     "erek-model-ohos/src/reactive/arkui_v2.rs :: fn reactive::arkui_v2::scan_arkui_v2": 2,
     "erek-model-rn/src/metro/rewrite.rs :: fn metro::rewrite::InteropLookupTables::classify_callee": 1,
     "erek-model-rn/src/metro/rewrite.rs :: fn metro::rewrite::InteropLookupTables::peel_interop_wrapper_val": 1,
-    "erek-model-rn/src/taint/reactive_index.rs :: fn taint::reactive_index::peel_valid_func": 1,
     "erek-opt/src/const_eval.rs :: fn const_eval::eval_ets_is_null_value": 1,
     "erek-opt/src/const_eval.rs :: fn const_eval::resolve_subst": 1,
     "erek-opt/src/const_eval.rs :: fn const_eval::value_known_static_non_null": 1,

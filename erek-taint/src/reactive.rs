@@ -12,9 +12,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 pub use erek_analysis::callgraph::ChannelDomain;
 use erek_analysis::callgraph::ReactiveModelIndex;
 use erek_analysis::dataflow::heap::{AllocSiteSet, FieldKey};
-use erek_analysis::dataflow::{FuncBitSet, StaticLexEnvIndex};
-use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::query::peel_movs;
+use erek_analysis::dataflow::{
+    FuncBitSet, May, MayDomain, OpenFlags, SlotFlowBuilder, SlotKey, StaticLexEnvIndex,
+};
+use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
+use erek_ir::collections::BitSet;
+use erek_ir::query::{CarrierPolicy, ValueRoots, peel_movs};
 use erek_ir::{CallKind, ClassId, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueId};
 
 /// Scoped class property key `(record_class, class_site, prop)`.
@@ -611,72 +614,8 @@ pub struct WrapperReadPruneCtx<'a> {
 }
 
 #[inline]
-fn peel_from_table(module: &Module, peeled: &[ValueId], v: ValueId) -> ValueId {
-    peeled
-        .get(v.index())
-        .copied()
-        .unwrap_or_else(|| peel_movs(module, v))
-}
-
-fn build_peeled_mov_table(module: &Module) -> Vec<ValueId> {
-    const UNCOMPUTED: ValueId = ValueId::new(u32::MAX);
-    const IN_STACK: ValueId = ValueId::new(u32::MAX - 1);
-
-    let n_vals = module.values.len().min((u32::MAX - 1) as usize);
-    let mut peeled = vec![UNCOMPUTED; n_vals];
-    let mut chain: Vec<ValueId> = Vec::new();
-    for vi in 0..n_vals {
-        if peeled[vi] != UNCOMPUTED {
-            continue;
-        }
-        let mut cur = ValueId::new(vi as u32);
-        let root = loop {
-            let ci = cur.index();
-            if ci >= n_vals {
-                break peel_movs(module, cur);
-            }
-            let st = peeled[ci];
-            if st == IN_STACK {
-                let mut min_v = cur;
-                let mut seen = false;
-                for &cv in &chain {
-                    if cv == cur {
-                        seen = true;
-                    }
-                    if seen && cv < min_v {
-                        min_v = cv;
-                    }
-                }
-                break min_v;
-            }
-            if st != UNCOMPUTED {
-                break st;
-            }
-            let next_opt = match module.value(cur).map(|val| val.def) {
-                Some(erek_ir::ValueDef::Inst(iid)) => match module.inst(iid).map(|i| &i.op) {
-                    Some(Op::Mov { src }) => Some(*src),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let Some(next) = next_opt else {
-                peeled[ci] = cur;
-                break cur;
-            };
-            peeled[ci] = IN_STACK;
-            chain.push(cur);
-            cur = next;
-        };
-        for cv in chain.drain(..) {
-            peeled[cv.index()] = root;
-        }
-    }
-    peeled
-}
-
-#[inline]
-fn is_plausible_component_this_recv(module: &Module, peeled: &[ValueId], recv: ValueId) -> bool {
-    let pv = peel_from_table(module, peeled, recv);
+fn is_plausible_component_this_recv(module: &Module, roots: &ValueRoots, recv: ValueId) -> bool {
+    let pv = roots.peel_in(module, recv);
     match module.value(pv).map(|v| v.def) {
         Some(erek_ir::ValueDef::Param(_)) => true,
         Some(erek_ir::ValueDef::Inst(iid)) => matches!(
@@ -710,7 +649,7 @@ pub fn prune_pure_wrapper_channel_reads(
         return;
     }
     let module = ctx.module;
-    let peeled_vals = build_peeled_mov_table(module);
+    let roots = ValueRoots::build(module, CarrierPolicy::MOVS);
     let mut start = 0usize;
     while start < candidates.len() {
         let fid = candidates[start].func;
@@ -752,7 +691,7 @@ pub fn prune_pure_wrapper_channel_reads(
             let res_opt = cand.result;
             let mut pure = true;
             if let Some(v_wrap) = res_opt {
-                let v_root = peel_from_table(module, &peeled_vals, v_wrap);
+                let v_root = roots.peel_in(module, v_wrap);
                 let mut aliases: Vec<ValueId> = vec![v_wrap];
                 let mut alias_set: HashSet<ValueId> = HashSet::from([v_wrap]);
                 let mut q_idx = 0usize;
@@ -769,7 +708,7 @@ pub fn prune_pure_wrapper_channel_reads(
                 }
 
                 let is_wrap_val = |v: ValueId| -> bool {
-                    alias_set.contains(&v) || peel_from_table(module, &peeled_vals, v) == v_root
+                    alias_set.contains(&v) || roots.peel_in(module, v) == v_root
                 };
 
                 'uses: for &av in &aliases {
@@ -796,11 +735,7 @@ pub fn prune_pure_wrapper_channel_reads(
                             } => {
                                 is_wrap_val(*value)
                                     && !is_wrap_val(*object)
-                                    && is_plausible_component_this_recv(
-                                        module,
-                                        &peeled_vals,
-                                        *object,
-                                    )
+                                    && is_plausible_component_this_recv(module, &roots, *object)
                                     && ctx
                                         .readable_channel_props
                                         .contains_key(&ScopedPropKey::new(f_cid, cls_site, *name))
@@ -1087,7 +1022,7 @@ impl ReactiveTaintIndex {
     }
 
     /// Propagate reactive `channel_handles` `InstId`s across `Mov`, `Phi`, `LexVar`,
-    /// `ModuleVar`, and class properties via an exact deterministic sparse worklist
+    /// `ModuleVar`, and class properties via [`SlotFlowBuilder`] and [`ValueRoots`]
     /// so `.get()` / `.set(nv)` resolve cleanly across arbitrary hop depths (`N20`).
     ///
     /// Any carrier receiving more than `16` distinct handle sites (or an upstream
@@ -1106,228 +1041,86 @@ impl ReactiveTaintIndex {
         const MAX_HANDLES_PER_CARRIER: usize = 16;
 
         #[derive(Clone, Copy)]
-        struct UserNode {
-            inst: InstId,
-            next: u32,
+        struct HandleSeed {
+            res: ValueId,
+            site: InstId,
         }
 
         #[derive(Clone, Copy)]
-        enum CopiedHandles {
-            Exact([InstId; MAX_HANDLES_PER_CARRIER], usize),
-            Saturated,
+        struct CarrierInst {
+            class_id: ClassId,
+            inst: InstId,
+        }
+
+        #[derive(Clone, Copy)]
+        struct PropStoreSite {
+            store_inst: InstId,
+            owner_object: ValueId,
+            value: ValueId,
+        }
+
+        #[derive(Clone, Copy)]
+        struct PropLoadSite {
+            key: ScopedPropKey,
+            result: ValueId,
         }
 
         #[inline]
-        fn is_saturated_handles(hs: &[InstId]) -> bool {
-            hs.first().copied() == Some(SATURATED_CHANNEL_HANDLE)
-        }
-
-        #[inline]
-        fn saturate_handles(dst: &mut Vec<InstId>) -> bool {
-            if is_saturated_handles(dst) {
-                false
+        fn may_to_handle_vec(fact: &May<InstId, OpenFlags>) -> Vec<InstId> {
+            if fact.has_overflow() || fact.known.contains(&SATURATED_CHANNEL_HANDLE) {
+                vec![SATURATED_CHANNEL_HANDLE]
             } else {
-                *dst = vec![SATURATED_CHANNEL_HANDLE];
-                true
+                fact.known.as_slice().to_vec()
             }
         }
 
-        #[inline]
-        fn merge_handle_site(dst: &mut Vec<InstId>, s: InstId) -> bool {
-            if is_saturated_handles(dst) {
-                return false;
-            }
-            if s == SATURATED_CHANNEL_HANDLE {
-                *dst = vec![SATURATED_CHANNEL_HANDLE];
-                return true;
-            }
-            if dst.contains(&s) {
-                return false;
-            }
-            if dst.len() >= MAX_HANDLES_PER_CARRIER {
-                *dst = vec![SATURATED_CHANNEL_HANDLE];
-                return true;
-            }
-            dst.push(s);
-            true
-        }
-
-        #[inline]
-        fn apply_copied_handles(dst: &mut Vec<InstId>, copied: &CopiedHandles) -> bool {
-            match copied {
-                CopiedHandles::Saturated => saturate_handles(dst),
-                CopiedHandles::Exact(buf, n) => {
-                    let mut changed = false;
-                    for &s in &buf[..*n] {
-                        changed |= merge_handle_site(dst, s);
-                    }
-                    changed
-                }
-            }
-        }
-
-        #[inline]
-        fn copy_slice_handles(src: &[InstId]) -> CopiedHandles {
-            if is_saturated_handles(src) || src.len() > MAX_HANDLES_PER_CARRIER {
-                return CopiedHandles::Saturated;
-            }
-            let mut buf = [InstId::new(0); MAX_HANDLES_PER_CARRIER];
-            let n = src.len();
-            buf[..n].copy_from_slice(src);
-            CopiedHandles::Exact(buf, n)
-        }
-
-        #[inline]
-        fn accum_slice_into(
-            acc: &mut [InstId; MAX_HANDLES_PER_CARRIER],
-            acc_len: &mut usize,
-            acc_sat: &mut bool,
-            src: &[InstId],
-        ) {
-            if *acc_sat {
-                return;
-            }
-            if is_saturated_handles(src) {
-                *acc_sat = true;
-                return;
-            }
-            for &s in src {
-                if s == SATURATED_CHANNEL_HANDLE {
-                    *acc_sat = true;
-                    return;
-                }
-                if acc[..*acc_len].contains(&s) {
-                    continue;
-                }
-                if *acc_len >= MAX_HANDLES_PER_CARRIER {
-                    *acc_sat = true;
-                    return;
-                }
-                acc[*acc_len] = s;
-                *acc_len += 1;
-            }
-        }
-
-        #[inline]
-        fn enqueue_val_users(
-            v: ValueId,
-            val_head: &[u32],
-            val_nodes: &[UserNode],
-            worklist: &mut erek_ir::collections::Worklist<InstId>,
-        ) {
-            let Some(&first) = val_head.get(v.index()) else {
-                return;
-            };
-            let mut cur = first;
-            while cur != u32::MAX {
-                let node = val_nodes[cur as usize];
-                worklist.push(node.inst);
-                cur = node.next;
-            }
-        }
-
-        let mut val_handles: HashMap<ValueId, Vec<InstId>> = HashMap::new();
         if self.channel_handles.is_empty() {
-            return (val_handles, Vec::new());
+            return (HashMap::new(), Vec::new());
         }
         let mut sorted_hs: Vec<InstId> = self.channel_handles.keys().copied().collect();
         sorted_hs.sort_unstable();
-        if sorted_hs.is_empty() {
-            return (val_handles, Vec::new());
-        }
+
+        let mut handle_seeds: Vec<HandleSeed> = Vec::with_capacity(sorted_hs.len());
         for hs in sorted_hs {
             if let Some(res) = module.inst(hs).and_then(|i| i.result) {
-                let _ = merge_handle_site(val_handles.entry(res).or_default(), hs);
+                handle_seeds.push(HandleSeed { res, site: hs });
             }
         }
-        if val_handles.is_empty() {
-            return (val_handles, Vec::new());
+        if handle_seeds.is_empty() {
+            return (HashMap::new(), Vec::new());
         }
 
-        let n_funcs = module.functions.len();
-        let n_insts = module.insts.len();
-        let n_vals = module.values.len();
-        let peeled_vals = build_peeled_mov_table(module);
-        let peel_fast = |v: ValueId| -> ValueId { peel_from_table(module, &peeled_vals, v) };
-
-        let mut func_cids: Vec<ClassId> = Vec::with_capacity(n_funcs);
-        let mut inst_func: Vec<u32> = vec![u32::MAX; n_insts];
-        let mut val_head: Vec<u32> = vec![u32::MAX; n_vals];
-        let mut val_tail: Vec<u32> = vec![u32::MAX; n_vals];
-        let mut val_nodes: Vec<UserNode> = Vec::new();
-
-        let mut add_val_user = |v: ValueId, iid: InstId| {
-            let vi = v.index();
-            if vi < n_vals {
-                let prev = val_tail[vi];
-                if prev == u32::MAX || val_nodes[prev as usize].inst != iid {
-                    let idx = val_nodes.len() as u32;
-                    val_nodes.push(UserNode {
-                        inst: iid,
-                        next: u32::MAX,
-                    });
-                    if prev == u32::MAX {
-                        val_head[vi] = idx;
-                    } else {
-                        val_nodes[prev as usize].next = idx;
-                    }
-                    val_tail[vi] = idx;
-                }
-            }
-        };
-
-        let mut lex_readers: HashMap<(u32, u16), Vec<InstId>> = HashMap::new();
-        type RecordLexSlotKey = (ClassId, u8, u16);
-
-        #[inline]
-        const fn lex_kind_tag(kind: LexEnvKind) -> u8 {
-            match kind {
-                LexEnvKind::Plain => 0,
-                LexEnvKind::Sendable => 1,
-                LexEnvKind::Patch => 2,
-            }
-        }
-
-        let is_nullish_val = |v: ValueId| -> bool {
-            let pv = peel_fast(v);
-            let cid_opt = match module.value(pv).map(|val| val.def) {
-                Some(erek_ir::ValueDef::Const(cid)) => Some(cid),
-                Some(erek_ir::ValueDef::Inst(diid)) => match module.inst(diid).map(|i| &i.op) {
-                    Some(Op::LoadConst(cid)) => Some(*cid),
-                    _ => None,
-                },
-                _ => None,
+        let roots = ValueRoots::build(module, CarrierPolicy::MOVS);
+        let mut handle_builder: SlotFlowBuilder<May<InstId>> = SlotFlowBuilder::new();
+        for &seed in &handle_seeds {
+            let fact = if seed.site == SATURATED_CHANNEL_HANDLE {
+                May::open(OpenFlags::OVERFLOW)
+            } else {
+                May::singleton(seed.site)
             };
-            matches!(
-                cid_opt.and_then(|cid| module.consts.get(cid)),
-                Some(
-                    erek_ir::ConstView::Undefined
-                        | erek_ir::ConstView::Null
-                        | erek_ir::ConstView::Hole
-                )
-            )
+            handle_builder.seed(SlotKey::Value(seed.res), fact);
+        }
+
+        let mut prop_slots: HashMap<ScopedPropKey, u32> = HashMap::new();
+        let mut intern_prop_slot = |key: ScopedPropKey| -> SlotKey {
+            let next_id = u32::try_from(prop_slots.len()).unwrap_or(u32::MAX);
+            let id = *prop_slots.entry(key).or_insert(next_id);
+            SlotKey::Custom(id)
         };
 
-        let mut all_lex_gets: Vec<(RecordLexSlotKey, InstId)> = Vec::new();
-        let mut lex_unknown_readers_by_record_slot: HashMap<RecordLexSlotKey, Vec<InstId>> =
-            HashMap::new();
-        let mut has_empty_eid_record_slots: HashSet<RecordLexSlotKey> = HashSet::new();
-        let mut has_empty_eid_put_record_slots: HashSet<RecordLexSlotKey> = HashSet::new();
-        let mut mod_readers: HashMap<(ClassId, u32), Vec<InstId>> = HashMap::new();
-        let mut prop_readers: HashMap<ScopedPropKey, Vec<InstId>> = HashMap::new();
-        let mut worklist = erek_ir::collections::Worklist::<InstId>::with_domain(n_insts);
+        let mut carrier_insts: Vec<CarrierInst> = Vec::new();
+        let mut prop_store_sites: Vec<PropStoreSite> = Vec::new();
+        let mut prop_loads: Vec<PropLoadSite> = Vec::new();
 
-        // Single linear pass (executed only when `!val_handles.is_empty()`) indexing
-        // compact SSA value-consumer lists and lexical/module/property reader postings
-        // in deterministic `(FuncId, block, inst)` program order (`N20`).
+        // Single linear pass (executed only when `!handle_seeds.is_empty()`) wiring
+        // SSA, lexical, module, and class-property carrier edges in deterministic
+        // `(FuncId, block, inst)` program order (`N20`).
         for (fi, fd) in module.functions.iter().enumerate() {
-            let fid = FuncId::new(fi as u32);
-            let f_cid = links.func_class(fid).unwrap_or(fd.class_id);
-            func_cids.push(f_cid);
             if fd.blocks.is_empty() {
                 continue;
             }
-            let fi_u32 = u32::try_from(fi).unwrap_or(u32::MAX);
+            let fid = FuncId::new(u32::try_from(fi).unwrap_or(u32::MAX));
+            let f_cid = links.func_class(fid).unwrap_or(fd.class_id);
             let cls_site = self.func_class_sites.get(fi).copied().flatten();
             for &b in &fd.blocks {
                 let Some(bb) = module.block(b) else { continue };
@@ -1335,121 +1128,113 @@ impl ReactiveTaintIndex {
                     let Some(inst) = module.inst(iid) else {
                         continue;
                     };
-                    let ii = iid.index();
-                    if ii < n_insts && inst_func[ii] == u32::MAX {
-                        inst_func[ii] = fi_u32;
-                    }
                     match &inst.op {
-                        Op::Mov { src } if inst.result.is_some() => {
-                            let pv = peel_fast(*src);
-                            add_val_user(*src, iid);
-                            if pv != *src {
-                                add_val_user(pv, iid);
-                            }
-                            if val_handles.contains_key(src) || val_handles.contains_key(&pv) {
-                                worklist.push(iid);
+                        Op::Mov { src } => {
+                            if let Some(res) = inst.result {
+                                handle_builder.add_copy(*src, res);
+                                carrier_insts.push(CarrierInst {
+                                    class_id: f_cid,
+                                    inst: iid,
+                                });
                             }
                         }
-                        Op::Phi { entries } if inst.result.is_some() => {
-                            let mut seeded = false;
-                            for entry in entries {
-                                let pv = peel_fast(entry.value);
-                                add_val_user(entry.value, iid);
-                                if pv != entry.value {
-                                    add_val_user(pv, iid);
-                                }
-                                if !seeded
-                                    && (val_handles.contains_key(&entry.value)
-                                        || val_handles.contains_key(&pv))
-                                {
-                                    seeded = true;
-                                }
-                            }
-                            if seeded {
-                                worklist.push(iid);
+                        Op::Phi { entries } => {
+                            if let Some(res) = inst.result {
+                                handle_builder.add_phi(entries, res);
+                                carrier_insts.push(CarrierInst {
+                                    class_id: f_cid,
+                                    inst: iid,
+                                });
                             }
                         }
                         Op::PutLexVar {
                             slot, value, kind, ..
                         } if *kind != LexEnvKind::Patch => {
-                            let pv = peel_fast(*value);
-                            add_val_user(*value, iid);
-                            if pv != *value {
-                                add_val_user(pv, iid);
-                            }
-                            if static_lex_env.env_ids_at(iid).is_empty() {
-                                let rkey = (f_cid, lex_kind_tag(*kind), *slot);
-                                has_empty_eid_record_slots.insert(rkey);
-                                has_empty_eid_put_record_slots.insert(rkey);
-                            }
-                            if val_handles.contains_key(value) || val_handles.contains_key(&pv) {
-                                worklist.push(iid);
+                            handle_builder.add_lex_put_eids(
+                                module,
+                                &roots,
+                                f_cid,
+                                *kind,
+                                *slot,
+                                *value,
+                                static_lex_env.env_ids_at(iid),
+                            );
+                            carrier_insts.push(CarrierInst {
+                                class_id: f_cid,
+                                inst: iid,
+                            });
+                        }
+                        Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
+                            if let Some(res) = inst.result {
+                                handle_builder.add_lex_get_eids(
+                                    f_cid,
+                                    *kind,
+                                    *slot,
+                                    false,
+                                    res,
+                                    static_lex_env.env_ids_at(iid),
+                                );
+                                carrier_insts.push(CarrierInst {
+                                    class_id: f_cid,
+                                    inst: iid,
+                                });
                             }
                         }
-                        Op::GetLexVar { slot, kind, .. }
-                            if *kind != LexEnvKind::Patch && inst.result.is_some() =>
-                        {
-                            let rkey = (f_cid, lex_kind_tag(*kind), *slot);
-                            all_lex_gets.push((rkey, iid));
-                            let eids = static_lex_env.env_ids_at(iid);
-                            if eids.is_empty() {
-                                has_empty_eid_record_slots.insert(rkey);
-                                let unk_list =
-                                    lex_unknown_readers_by_record_slot.entry(rkey).or_default();
-                                if unk_list.last() != Some(&iid) {
-                                    unk_list.push(iid);
+                        Op::StoreModuleVar { index, value } => {
+                            handle_builder.add_module_store(module, &roots, f_cid, *index, *value);
+                            carrier_insts.push(CarrierInst {
+                                class_id: f_cid,
+                                inst: iid,
+                            });
+                        }
+                        Op::LoadModuleVar { index, kind } => {
+                            if let Some(res) = inst.result {
+                                handle_builder.add_module_load(
+                                    links,
+                                    f_cid,
+                                    *index,
+                                    kind.is_local(),
+                                    res,
+                                );
+                                carrier_insts.push(CarrierInst {
+                                    class_id: f_cid,
+                                    inst: iid,
+                                });
+                            }
+                        }
+                        Op::StoreProp {
+                            object,
+                            name,
+                            value,
+                        }
+                        | Op::StoreOwnPropName {
+                            object,
+                            name,
+                            value,
+                            ..
+                        } => {
+                            prop_store_sites.push(PropStoreSite {
+                                store_inst: iid,
+                                owner_object: *object,
+                                value: *value,
+                            });
+                            let key_slot =
+                                intern_prop_slot(ScopedPropKey::new(f_cid, cls_site, *name));
+                            handle_builder.add_value_flow(*value, key_slot);
+                            if let Some(peers) = self.bridged_peers.get(name) {
+                                for &peer in peers {
+                                    let peer_slot =
+                                        intern_prop_slot(ScopedPropKey::new(f_cid, cls_site, peer));
+                                    handle_builder.add_value_flow(*value, peer_slot);
                                 }
-                            } else {
-                                for &eid in eids {
-                                    let list = lex_readers.entry((eid, *slot)).or_default();
-                                    if list.last() != Some(&iid) {
-                                        list.push(iid);
-                                    }
-                                }
                             }
                         }
-                        Op::StoreModuleVar { value, .. } => {
-                            let pv = peel_fast(*value);
-                            add_val_user(*value, iid);
-                            if pv != *value {
-                                add_val_user(pv, iid);
-                            }
-                            if val_handles.contains_key(value) || val_handles.contains_key(&pv) {
-                                worklist.push(iid);
-                            }
-                        }
-                        Op::LoadModuleVar { index, kind } if inst.result.is_some() => {
-                            if kind.is_local() {
-                                let list = mod_readers.entry((f_cid, *index)).or_default();
-                                if list.last() != Some(&iid) {
-                                    list.push(iid);
-                                }
-                            } else if let Some(ext) = links.external_load(f_cid, *index) {
-                                for sr in &ext.slots {
-                                    let list =
-                                        mod_readers.entry((sr.class_id, sr.slot)).or_default();
-                                    if list.last() != Some(&iid) {
-                                        list.push(iid);
-                                    }
-                                }
-                            }
-                        }
-                        Op::StoreProp { value, .. } | Op::StoreOwnPropName { value, .. } => {
-                            let pv = peel_fast(*value);
-                            add_val_user(*value, iid);
-                            if pv != *value {
-                                add_val_user(pv, iid);
-                            }
-                            if val_handles.contains_key(value) || val_handles.contains_key(&pv) {
-                                worklist.push(iid);
-                            }
-                        }
-                        Op::LoadProp { name, .. } if inst.result.is_some() => {
-                            let list = prop_readers
-                                .entry(ScopedPropKey::new(f_cid, cls_site, *name))
-                                .or_default();
-                            if list.last() != Some(&iid) {
-                                list.push(iid);
+                        Op::LoadProp { name, .. } => {
+                            if let Some(res) = inst.result {
+                                prop_loads.push(PropLoadSite {
+                                    key: ScopedPropKey::new(f_cid, cls_site, *name),
+                                    result: res,
+                                });
                             }
                         }
                         _ => {}
@@ -1457,561 +1242,197 @@ impl ReactiveTaintIndex {
                 }
             }
         }
-        drop(val_tail);
 
-        let mut lex_all_readers_by_record_slot: HashMap<RecordLexSlotKey, Vec<InstId>> =
-            HashMap::new();
-        if !has_empty_eid_put_record_slots.is_empty() {
-            for (rkey, iid) in all_lex_gets {
-                if has_empty_eid_put_record_slots.contains(&rkey) {
-                    lex_all_readers_by_record_slot
-                        .entry(rkey)
-                        .or_default()
-                        .push(iid);
-                }
-            }
-        } else {
-            drop(all_lex_gets);
-        }
-
-        let mut lex_handles: HashMap<(u32, u16), Vec<InstId>> = HashMap::new();
-        let mut all_handles_by_record_slot: HashMap<RecordLexSlotKey, Vec<InstId>> = HashMap::new();
-        let mut unknown_put_handles_by_record_slot: HashMap<RecordLexSlotKey, Vec<InstId>> =
-            HashMap::new();
-        let mut mod_handles: HashMap<(ClassId, u32), Vec<InstId>> = HashMap::new();
-        let mut prop_handles: HashMap<ScopedPropKey, Vec<InstId>> = HashMap::new();
-        let mut matched_store_bits = erek_ir::collections::BitSet::new(n_insts);
-        let mut touched_store_funcs = erek_ir::collections::BitSet::new(n_funcs);
-        let mut any_prop_store_matched = false;
-
-        while let Some(iid) = worklist.pop() {
-            let Some(inst) = module.inst(iid) else {
-                continue;
-            };
-            let fi = inst_func.get(iid.index()).copied().unwrap_or(u32::MAX) as usize;
-            match &inst.op {
-                Op::Mov { src } => {
-                    let Some(r) = inst.result else {
-                        continue;
-                    };
-                    let copied = match val_handles
-                        .get(src)
-                        .or_else(|| val_handles.get(&peel_fast(*src)))
-                    {
-                        Some(hs) => copy_slice_handles(hs),
-                        None => continue,
-                    };
-                    let dst = val_handles.entry(r).or_default();
-                    if apply_copied_handles(dst, &copied) {
-                        enqueue_val_users(r, &val_head, &val_nodes, &mut worklist);
-                    }
-                }
-                Op::Phi { entries } => {
-                    let Some(r) = inst.result else {
-                        continue;
-                    };
-                    let mut acc = [InstId::new(0); MAX_HANDLES_PER_CARRIER];
-                    let mut acc_len = 0usize;
-                    let mut acc_sat = false;
-                    for entry in entries {
-                        if let Some(hs) = val_handles.get(&entry.value) {
-                            accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, hs);
-                        }
-                    }
-                    if acc_sat || acc_len > 0 {
-                        let copied = if acc_sat {
-                            CopiedHandles::Saturated
-                        } else {
-                            CopiedHandles::Exact(acc, acc_len)
-                        };
-                        let dst = val_handles.entry(r).or_default();
-                        if apply_copied_handles(dst, &copied) {
-                            enqueue_val_users(r, &val_head, &val_nodes, &mut worklist);
-                        }
-                    }
-                }
-                Op::PutLexVar {
-                    slot, value, kind, ..
-                } if *kind != LexEnvKind::Patch => {
-                    let Some(&f_cid) = func_cids.get(fi) else {
-                        continue;
-                    };
-                    let pv = peel_fast(*value);
-                    let copied = match (val_handles.get(value), val_handles.get(&pv)) {
-                        (Some(hs), _) if is_saturated_handles(hs) => CopiedHandles::Saturated,
-                        (_, Some(phs)) if is_saturated_handles(phs) => CopiedHandles::Saturated,
-                        (Some(hs), Some(phs)) if *value != pv => {
-                            let mut acc = [InstId::new(0); MAX_HANDLES_PER_CARRIER];
-                            let mut acc_len = 0usize;
-                            let mut acc_sat = false;
-                            accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, hs);
-                            accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, phs);
-                            if acc_sat {
-                                CopiedHandles::Saturated
-                            } else {
-                                CopiedHandles::Exact(acc, acc_len)
-                            }
-                        }
-                        (Some(hs), _) => copy_slice_handles(hs),
-                        (None, Some(phs)) => copy_slice_handles(phs),
-                        (None, None) => continue,
-                    };
-                    let rkey = (f_cid, lex_kind_tag(*kind), *slot);
-                    let allow_fallback = has_empty_eid_record_slots.contains(&rkey);
-                    if allow_fallback {
-                        let all_dst = all_handles_by_record_slot.entry(rkey).or_default();
-                        if apply_copied_handles(all_dst, &copied)
-                            && let Some(unk_readers) = lex_unknown_readers_by_record_slot.get(&rkey)
-                        {
-                            worklist.extend(unk_readers.iter().copied());
-                        }
-                    }
-                    let eids = static_lex_env.env_ids_at(iid);
-                    if eids.is_empty() {
-                        if allow_fallback {
-                            let unk_dst =
-                                unknown_put_handles_by_record_slot.entry(rkey).or_default();
-                            if apply_copied_handles(unk_dst, &copied)
-                                && let Some(all_readers) = lex_all_readers_by_record_slot.get(&rkey)
-                            {
-                                worklist.extend(all_readers.iter().copied());
-                            }
-                        }
-                    } else {
-                        for &eid in eids {
-                            let dst = lex_handles.entry((eid, *slot)).or_default();
-                            if apply_copied_handles(dst, &copied)
-                                && let Some(readers) = lex_readers.get(&(eid, *slot))
-                            {
-                                worklist.extend(readers.iter().copied());
-                            }
-                        }
-                    }
-                }
-                Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
-                    let Some(r) = inst.result else {
-                        continue;
-                    };
-                    let Some(&f_cid) = func_cids.get(fi) else {
-                        continue;
-                    };
-                    let rkey = (f_cid, lex_kind_tag(*kind), *slot);
-                    let allow_fallback = has_empty_eid_record_slots.contains(&rkey);
-                    let mut acc = [InstId::new(0); MAX_HANDLES_PER_CARRIER];
-                    let mut acc_len = 0usize;
-                    let mut acc_sat = false;
-                    let eids = static_lex_env.env_ids_at(iid);
-                    if eids.is_empty() {
-                        if allow_fallback && let Some(hs) = all_handles_by_record_slot.get(&rkey) {
-                            accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, hs);
-                        }
-                    } else {
-                        for &eid in eids {
-                            if let Some(hs) = lex_handles.get(&(eid, *slot)) {
-                                accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, hs);
-                            }
-                        }
-                        if allow_fallback
-                            && let Some(unk_hs) = unknown_put_handles_by_record_slot.get(&rkey)
-                        {
-                            accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, unk_hs);
-                        }
-                    }
-                    if acc_sat || acc_len > 0 {
-                        let copied = if acc_sat {
-                            CopiedHandles::Saturated
-                        } else {
-                            CopiedHandles::Exact(acc, acc_len)
-                        };
-                        let dst = val_handles.entry(r).or_default();
-                        if apply_copied_handles(dst, &copied) {
-                            enqueue_val_users(r, &val_head, &val_nodes, &mut worklist);
-                        }
-                    }
-                }
-                Op::StoreModuleVar { index, value } => {
-                    let Some(&f_cid) = func_cids.get(fi) else {
-                        continue;
-                    };
-                    let pv = peel_fast(*value);
-                    let copied = match (val_handles.get(value), val_handles.get(&pv)) {
-                        (Some(hs), _) if is_saturated_handles(hs) => CopiedHandles::Saturated,
-                        (_, Some(phs)) if is_saturated_handles(phs) => CopiedHandles::Saturated,
-                        (Some(hs), Some(phs)) if *value != pv => {
-                            let mut acc = [InstId::new(0); MAX_HANDLES_PER_CARRIER];
-                            let mut acc_len = 0usize;
-                            let mut acc_sat = false;
-                            accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, hs);
-                            accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, phs);
-                            if acc_sat {
-                                CopiedHandles::Saturated
-                            } else {
-                                CopiedHandles::Exact(acc, acc_len)
-                            }
-                        }
-                        (Some(hs), _) => copy_slice_handles(hs),
-                        (None, Some(phs)) => copy_slice_handles(phs),
-                        (None, None) => continue,
-                    };
-                    let dst = mod_handles.entry((f_cid, *index)).or_default();
-                    if apply_copied_handles(dst, &copied)
-                        && let Some(readers) = mod_readers.get(&(f_cid, *index))
-                    {
-                        worklist.extend(readers.iter().copied());
-                    }
-                }
-                Op::LoadModuleVar { index, kind } => {
-                    let Some(r) = inst.result else {
-                        continue;
-                    };
-                    let Some(&f_cid) = func_cids.get(fi) else {
-                        continue;
-                    };
-                    let mut acc = [InstId::new(0); MAX_HANDLES_PER_CARRIER];
-                    let mut acc_len = 0usize;
-                    let mut acc_sat = false;
-                    if kind.is_local() {
-                        if let Some(hs) = mod_handles.get(&(f_cid, *index)) {
-                            accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, hs);
-                        }
-                    } else if let Some(ext) = links.external_load(f_cid, *index) {
-                        for sr in &ext.slots {
-                            if let Some(hs) = mod_handles.get(&(sr.class_id, sr.slot)) {
-                                accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, hs);
-                            }
-                        }
-                    }
-                    if acc_sat || acc_len > 0 {
-                        let copied = if acc_sat {
-                            CopiedHandles::Saturated
-                        } else {
-                            CopiedHandles::Exact(acc, acc_len)
-                        };
-                        let dst = val_handles.entry(r).or_default();
-                        if apply_copied_handles(dst, &copied) {
-                            enqueue_val_users(r, &val_head, &val_nodes, &mut worklist);
-                        }
-                    }
-                }
-                Op::StoreProp { name, value, .. } | Op::StoreOwnPropName { name, value, .. } => {
-                    let Some(&f_cid) = func_cids.get(fi) else {
-                        continue;
-                    };
-                    let cls_site = self.func_class_sites.get(fi).copied().flatten();
-                    let pv = peel_fast(*value);
-                    let copied = match (val_handles.get(value), val_handles.get(&pv)) {
-                        (Some(hs), _) if is_saturated_handles(hs) => CopiedHandles::Saturated,
-                        (_, Some(phs)) if is_saturated_handles(phs) => CopiedHandles::Saturated,
-                        (Some(hs), Some(phs)) if *value != pv => {
-                            let mut acc = [InstId::new(0); MAX_HANDLES_PER_CARRIER];
-                            let mut acc_len = 0usize;
-                            let mut acc_sat = false;
-                            accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, hs);
-                            accum_slice_into(&mut acc, &mut acc_len, &mut acc_sat, phs);
-                            if acc_sat {
-                                CopiedHandles::Saturated
-                            } else {
-                                CopiedHandles::Exact(acc, acc_len)
-                            }
-                        }
-                        (Some(hs), _) => copy_slice_handles(hs),
-                        (None, Some(phs)) => copy_slice_handles(phs),
-                        (None, None) => continue,
-                    };
-                    matched_store_bits.set(iid.index());
-                    touched_store_funcs.set(fi);
-                    any_prop_store_matched = true;
-
-                    let key = ScopedPropKey::new(f_cid, cls_site, *name);
-                    let dst = prop_handles.entry(key).or_default();
-                    if apply_copied_handles(dst, &copied)
-                        && let Some(readers) = prop_readers.get(&key)
-                    {
-                        worklist.extend(readers.iter().copied());
-                    }
-                    if let Some(peers) = self.bridged_peers.get(name) {
-                        for &peer in peers {
-                            let pkey = ScopedPropKey::new(f_cid, cls_site, peer);
-                            let pdst = prop_handles.entry(pkey).or_default();
-                            if apply_copied_handles(pdst, &copied)
-                                && let Some(readers) = prop_readers.get(&pkey)
-                            {
-                                worklist.extend(readers.iter().copied());
-                            }
-                        }
-                    }
-                }
-                Op::LoadProp { name, .. } => {
-                    let Some(r) = inst.result else {
-                        continue;
-                    };
-                    let Some(&f_cid) = func_cids.get(fi) else {
-                        continue;
-                    };
-                    let cls_site = self.func_class_sites.get(fi).copied().flatten();
-                    let copied = match prop_handles.get(&ScopedPropKey::new(f_cid, cls_site, *name))
-                    {
-                        Some(hs) => copy_slice_handles(hs),
-                        None => continue,
-                    };
-                    let dst = val_handles.entry(r).or_default();
-                    if apply_copied_handles(dst, &copied) {
-                        enqueue_val_users(r, &val_head, &val_nodes, &mut worklist);
-                    }
-                }
-                _ => {}
+        for load in prop_loads {
+            if let Some(&slot_id) = prop_slots.get(&load.key) {
+                handle_builder.mark_derived_value(load.result);
+                handle_builder.add_edge(SlotKey::Custom(slot_id), SlotKey::Value(load.result));
             }
         }
 
-        // Single module-wide linear forward pass computing `val_may_non_handle` across
-        // all carrier edges (`O(V + I + E)`), separating positive handle reachability
-        // (`val_handles`) from non-handle alias uncertainty (`uncertain_handle_carriers`).
-        let mut val_may_non_handle = erek_ir::collections::BitSet::new(n_vals);
-        let mut may_worklist = erek_ir::collections::Worklist::<InstId>::with_domain(n_insts);
-        for (vi, val) in module.values.iter().enumerate() {
-            let v = ValueId::new(vi as u32);
-            let preseeded_uncertain = self.uncertain_handle_carriers.contains(&v)
-                || self.uncertain_handle_carriers.contains(&peel_fast(v));
-            if !preseeded_uncertain && is_nullish_val(v) {
-                continue;
-            }
-            let starts_clean = if preseeded_uncertain {
-                false
-            } else {
-                match val.def {
-                    erek_ir::ValueDef::Param(_)
-                    | erek_ir::ValueDef::ExceptionParam(_)
-                    | erek_ir::ValueDef::Const(_) => false,
-                    erek_ir::ValueDef::Inst(diid) => {
-                        if self.channel_handles.contains_key(&diid) {
-                            !self.uncertain_handle_carriers.contains(&v)
-                                && !self.uncertain_reactive_calls.contains(&diid)
-                        } else {
-                            let dfi =
-                                inst_func.get(diid.index()).copied().unwrap_or(u32::MAX) as usize;
-                            match (module.inst(diid).map(|i| &i.op), func_cids.get(dfi)) {
-                                (Some(Op::Mov { .. }), _) => true,
-                                (Some(Op::Phi { entries }), Some(_)) => !entries.is_empty(),
-                                (Some(Op::GetLexVar { slot, kind, .. }), Some(&dcid))
-                                    if *kind != LexEnvKind::Patch =>
-                                {
-                                    let rkey = (dcid, lex_kind_tag(*kind), *slot);
-                                    let eids = static_lex_env.env_ids_at(diid);
-                                    if eids.is_empty() {
-                                        false
-                                    } else {
-                                        eids.iter()
-                                            .any(|&eid| lex_handles.contains_key(&(eid, *slot)))
-                                            || (has_empty_eid_record_slots.contains(&rkey)
-                                                && unknown_put_handles_by_record_slot
-                                                    .contains_key(&rkey))
-                                    }
-                                }
-                                (Some(Op::LoadModuleVar { index, kind }), Some(&dcid)) => {
-                                    if kind.is_local() {
-                                        mod_handles.contains_key(&(dcid, *index))
-                                    } else {
-                                        links.external_load(dcid, *index).is_some_and(|ext| {
-                                            !ext.unresolved_external
-                                                && ext.external_imports.is_empty()
-                                                && ext.namespace_classes.is_empty()
-                                                && ext.json_consts.is_empty()
-                                                && ext.slots.iter().any(|sr| {
-                                                    mod_handles
-                                                        .contains_key(&(sr.class_id, sr.slot))
-                                                })
-                                        })
-                                    }
-                                }
-                                // `Op::LoadProp` reads a mutable heap object property whose
-                                // receiver may be an external argument, unsealed instance, or
-                                // dynamically mutated object, so property-loaded handle carriers
-                                // are always marked uncertain (`starts_clean = false`).
-                                (Some(Op::LoadProp { .. }), _) => false,
-                                _ => false,
-                            }
-                        }
-                    }
-                }
-            };
-            if !starts_clean {
-                val_may_non_handle.set(vi);
-                enqueue_val_users(v, &val_head, &val_nodes, &mut may_worklist);
-            }
+        let handle_domain: MayDomain<InstId> = MayDomain::forward_only(MAX_HANDLES_PER_CARRIER);
+        let handle_flow = handle_builder.solve(module, &roots, &handle_domain);
+
+        let mut val_handles: HashMap<ValueId, Vec<InstId>> = HashMap::new();
+        for (val, fact) in handle_flow.iter_values() {
+            val_handles.insert(val, may_to_handle_vec(fact));
         }
-
-        let is_val_non_handle = |ov: ValueId, bits: &erek_ir::collections::BitSet| -> bool {
-            if is_nullish_val(ov) {
-                return false;
-            }
-            let pov = peel_fast(ov);
-            bits.contains(ov.index()) || bits.contains(pov.index())
-        };
-        let mut lex_may_non_handle: HashSet<(u32, u16)> = HashSet::new();
-        let mut unk_put_may_non_handle: HashSet<RecordLexSlotKey> = HashSet::new();
-        let mut mod_may_non_handle: HashSet<(ClassId, u32)> = HashSet::new();
-
-        while let Some(iid) = may_worklist.pop() {
-            let Some(inst) = module.inst(iid) else {
-                continue;
-            };
-            let fi = inst_func.get(iid.index()).copied().unwrap_or(u32::MAX) as usize;
-            match &inst.op {
-                Op::Mov { src } => {
-                    let Some(r) = inst.result else { continue };
-                    if !val_may_non_handle.contains(r.index())
-                        && is_val_non_handle(*src, &val_may_non_handle)
-                    {
-                        val_may_non_handle.set(r.index());
-                        enqueue_val_users(r, &val_head, &val_nodes, &mut may_worklist);
-                    }
-                }
-                Op::Phi { entries } => {
-                    let Some(r) = inst.result else { continue };
-                    if !val_may_non_handle.contains(r.index())
-                        && entries
-                            .iter()
-                            .any(|entry| is_val_non_handle(entry.value, &val_may_non_handle))
-                    {
-                        val_may_non_handle.set(r.index());
-                        enqueue_val_users(r, &val_head, &val_nodes, &mut may_worklist);
-                    }
-                }
-                Op::PutLexVar {
-                    slot, value, kind, ..
-                } if *kind != LexEnvKind::Patch => {
-                    let Some(&f_cid) = func_cids.get(fi) else {
-                        continue;
-                    };
-                    if !is_val_non_handle(*value, &val_may_non_handle) {
-                        continue;
-                    }
-                    let rkey = (f_cid, lex_kind_tag(*kind), *slot);
-                    let eids = static_lex_env.env_ids_at(iid);
-                    if eids.is_empty() {
-                        if unk_put_may_non_handle.insert(rkey)
-                            && let Some(all_readers) = lex_all_readers_by_record_slot.get(&rkey)
-                        {
-                            may_worklist.extend(all_readers.iter().copied());
-                        }
-                    } else {
-                        for &eid in eids {
-                            if lex_may_non_handle.insert((eid, *slot))
-                                && let Some(readers) = lex_readers.get(&(eid, *slot))
-                            {
-                                may_worklist.extend(readers.iter().copied());
-                            }
-                        }
-                    }
-                }
-                Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
-                    let Some(r) = inst.result else { continue };
-                    if val_may_non_handle.contains(r.index()) {
-                        continue;
-                    }
-                    let Some(&f_cid) = func_cids.get(fi) else {
-                        continue;
-                    };
-                    let rkey = (f_cid, lex_kind_tag(*kind), *slot);
-                    let eids = static_lex_env.env_ids_at(iid);
-                    let is_non_h = eids.is_empty()
-                        || unk_put_may_non_handle.contains(&rkey)
-                        || eids
-                            .iter()
-                            .any(|&eid| lex_may_non_handle.contains(&(eid, *slot)));
-                    if is_non_h {
-                        val_may_non_handle.set(r.index());
-                        enqueue_val_users(r, &val_head, &val_nodes, &mut may_worklist);
-                    }
-                }
-                Op::StoreModuleVar { index, value } => {
-                    let Some(&f_cid) = func_cids.get(fi) else {
-                        continue;
-                    };
-                    if is_val_non_handle(*value, &val_may_non_handle)
-                        && mod_may_non_handle.insert((f_cid, *index))
-                        && let Some(readers) = mod_readers.get(&(f_cid, *index))
-                    {
-                        may_worklist.extend(readers.iter().copied());
-                    }
-                }
-                Op::LoadModuleVar { index, kind } => {
-                    let Some(r) = inst.result else { continue };
-                    if val_may_non_handle.contains(r.index()) {
-                        continue;
-                    }
-                    let Some(&f_cid) = func_cids.get(fi) else {
-                        continue;
-                    };
-                    let is_non_h = if kind.is_local() {
-                        mod_may_non_handle.contains(&(f_cid, *index))
-                    } else {
-                        links.external_load(f_cid, *index).is_none_or(|ext| {
-                            ext.slots
-                                .iter()
-                                .any(|sr| mod_may_non_handle.contains(&(sr.class_id, sr.slot)))
-                        })
-                    };
-                    if is_non_h {
-                        val_may_non_handle.set(r.index());
-                        enqueue_val_users(r, &val_head, &val_nodes, &mut may_worklist);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        for &v in val_handles.keys() {
-            if is_val_non_handle(v, &val_may_non_handle) {
-                self.uncertain_handle_carriers.insert(v);
-                let pv = peel_fast(v);
-                if val_handles.contains_key(&pv) {
-                    self.uncertain_handle_carriers.insert(pv);
-                }
-            }
+        if val_handles.is_empty() {
+            return (val_handles, Vec::new());
         }
 
         let mut handle_prop_stores: Vec<HandlePropStore> = Vec::new();
-        if any_prop_store_matched {
-            for fi in touched_store_funcs.iter_ones() {
-                let Some(fd) = module.functions.get(fi) else {
-                    continue;
-                };
-                for &b in &fd.blocks {
-                    let Some(bb) = module.block(b) else { continue };
-                    for &iid in &bb.insts {
-                        if !matched_store_bits.contains(iid.index()) {
-                            continue;
+        for site in prop_store_sites {
+            let pv = roots.peel_in(module, site.value);
+            let peeled_fact = (site.value != pv).then(|| handle_flow.value(pv)).flatten();
+            let store_hs = match (handle_flow.value(site.value), peeled_fact) {
+                (Some(f1), Some(f2)) => {
+                    let mut merged = f1.clone();
+                    let _ = merged.join_capped(f2, MAX_HANDLES_PER_CARRIER, OpenFlags::OVERFLOW);
+                    Some(may_to_handle_vec(&merged))
+                }
+                (Some(f), None) | (None, Some(f)) => Some(may_to_handle_vec(f)),
+                (None, None) => None,
+            };
+            if let Some(hs) = store_hs {
+                handle_prop_stores.push(HandlePropStore::new(
+                    site.store_inst,
+                    site.owner_object,
+                    hs,
+                ));
+            }
+        }
+
+        // Secondary carrier pass via `SlotFlowBuilder` computing non-handle alias
+        // uncertainty (`uncertain_handle_carriers`) across all carrier edges without
+        // conflating positive handle reachability (`val_handles`) with open receivers.
+        let mut may_builder: SlotFlowBuilder<May<u8>> = SlotFlowBuilder::new();
+        if !self.uncertain_handle_carriers.is_empty() {
+            let mut preseeded: Vec<ValueId> =
+                self.uncertain_handle_carriers.iter().copied().collect();
+            preseeded.sort_unstable();
+            for uv in preseeded {
+                if !roots.is_nullish(module, uv) {
+                    may_builder.seed_base_value(uv, May::open(OpenFlags::ESCAPED));
+                }
+            }
+        }
+
+        let is_preseeded_uncertain = |v: ValueId, uncertain: &HashSet<ValueId>| -> bool {
+            uncertain.contains(&v) || uncertain.contains(&roots.peel_in(module, v))
+        };
+
+        let mut clean_registered = BitSet::new(module.values.len());
+        for &seed in &handle_seeds {
+            if !is_preseeded_uncertain(seed.res, &self.uncertain_handle_carriers)
+                && !self.uncertain_reactive_calls.contains(&seed.site)
+                && module
+                    .value(seed.res)
+                    .is_some_and(|val| val.def == erek_ir::ValueDef::Inst(seed.site))
+            {
+                clean_registered.set(seed.res.index());
+                may_builder.mark_derived_value(seed.res);
+            }
+        }
+
+        for &ci in &carrier_insts {
+            let Some(inst) = module.inst(ci.inst) else {
+                continue;
+            };
+            let f_cid = ci.class_id;
+            let iid = ci.inst;
+            let can_be_clean = inst.result.is_some_and(|res| {
+                !self.channel_handles.contains_key(&iid)
+                    && !is_preseeded_uncertain(res, &self.uncertain_handle_carriers)
+                    && module
+                        .value(res)
+                        .is_some_and(|val| val.def == erek_ir::ValueDef::Inst(iid))
+            });
+            match &inst.op {
+                Op::Mov { src } => {
+                    if can_be_clean && let Some(res) = inst.result {
+                        clean_registered.set(res.index());
+                        may_builder.add_copy(*src, res);
+                    }
+                }
+                Op::Phi { entries } => {
+                    if can_be_clean
+                        && !entries.is_empty()
+                        && let Some(res) = inst.result
+                    {
+                        clean_registered.set(res.index());
+                        may_builder.add_phi(entries, res);
+                    }
+                }
+                Op::PutLexVar {
+                    slot, value, kind, ..
+                } if *kind != LexEnvKind::Patch => {
+                    may_builder.add_lex_put_eids(
+                        module,
+                        &roots,
+                        f_cid,
+                        *kind,
+                        *slot,
+                        *value,
+                        static_lex_env.env_ids_at(iid),
+                    );
+                }
+                Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
+                    if can_be_clean && let Some(res) = inst.result {
+                        let eids = static_lex_env.env_ids_at(iid);
+                        let has_lex_handle = !eids.is_empty()
+                            && (eids.iter().any(|&eid| {
+                                handle_flow
+                                    .get(SlotKey::Env {
+                                        env_id: eid,
+                                        slot: *slot,
+                                    })
+                                    .is_some()
+                            }) || handle_flow
+                                .get(SlotKey::UnmappedRecordPut {
+                                    class_id: f_cid,
+                                    kind: *kind,
+                                    slot: *slot,
+                                })
+                                .is_some());
+                        if has_lex_handle {
+                            clean_registered.set(res.index());
+                            may_builder.add_lex_get_eids(f_cid, *kind, *slot, false, res, eids);
                         }
-                        if let Some(
-                            Op::StoreProp { object, value, .. }
-                            | Op::StoreOwnPropName { object, value, .. },
-                        ) = module.inst(iid).map(|i| &i.op)
-                        {
-                            let pv = peel_fast(*value);
-                            let store_hs = match (val_handles.get(value), val_handles.get(&pv)) {
-                                (Some(hs), _) if is_saturated_handles(hs) => {
-                                    Some(vec![SATURATED_CHANNEL_HANDLE])
-                                }
-                                (_, Some(phs)) if is_saturated_handles(phs) => {
-                                    Some(vec![SATURATED_CHANNEL_HANDLE])
-                                }
-                                (Some(hs), Some(phs)) if *value != pv => {
-                                    let mut merged =
-                                        Vec::with_capacity(hs.len().min(MAX_HANDLES_PER_CARRIER));
-                                    for &s in hs.iter().chain(phs.iter()) {
-                                        let _ = merge_handle_site(&mut merged, s);
-                                    }
-                                    Some(merged)
-                                }
-                                (Some(hs), _) => Some(hs.clone()),
-                                (None, Some(phs)) => Some(phs.clone()),
-                                (None, None) => None,
-                            };
-                            if let Some(hs) = store_hs {
-                                handle_prop_stores.push(HandlePropStore::new(iid, *object, hs));
-                            }
+                    }
+                }
+                Op::StoreModuleVar { index, value } => {
+                    may_builder.add_module_store(module, &roots, f_cid, *index, *value);
+                }
+                Op::LoadModuleVar { index, kind } => {
+                    // `Op::LoadProp` is intentionally excluded from `clean_registered`: it
+                    // reads a mutable heap object property whose receiver may be an external
+                    // argument, unsealed instance, or dynamically mutated object, so
+                    // property-loaded handle carriers remain uncertain.
+                    if can_be_clean && let Some(res) = inst.result {
+                        let has_mod_handle = if kind.is_local() {
+                            handle_flow
+                                .get(SlotKey::Module(ModuleSlotRef {
+                                    class_id: f_cid,
+                                    slot: *index,
+                                }))
+                                .is_some()
+                        } else {
+                            links.external_load(f_cid, *index).is_some_and(|ext| {
+                                !ext.unresolved_external
+                                    && ext.external_imports.is_empty()
+                                    && ext.namespace_classes.is_empty()
+                                    && ext.json_consts.is_empty()
+                                    && ext
+                                        .slots
+                                        .iter()
+                                        .any(|&sr| handle_flow.get(SlotKey::Module(sr)).is_some())
+                            })
+                        };
+                        if has_mod_handle {
+                            clean_registered.set(res.index());
+                            may_builder.add_module_load(links, f_cid, *index, kind.is_local(), res);
                         }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let may_domain: MayDomain<u8> =
+            MayDomain::forward_only(1).with_untracked_flags(OpenFlags::ESCAPED);
+        let may_flow = may_builder.solve(module, &roots, &may_domain);
+
+        for (v, _) in handle_flow.iter_values() {
+            if !roots.is_nullish(module, v) {
+                let pv = roots.peel_in(module, v);
+                let v_dirty = !clean_registered.contains(v.index()) || may_flow.value(v).is_some();
+                let pv_dirty = !roots.is_nullish(module, pv)
+                    && (!clean_registered.contains(pv.index()) || may_flow.value(pv).is_some());
+                if v_dirty || pv_dirty {
+                    self.uncertain_handle_carriers.insert(v);
+                    if val_handles.contains_key(&pv) {
+                        self.uncertain_handle_carriers.insert(pv);
                     }
                 }
             }
@@ -2542,6 +1963,18 @@ impl ReactiveTaintIndex {
         reactive_model: Option<&ReactiveModelIndex>,
         has_body_callee: impl Fn(InstId) -> bool,
     ) {
+        self.prune_body_resolved_calls_with_completeness(reactive_model, has_body_callee, |_| true);
+    }
+
+    /// Prune modeled storage/channel/bookkeeping entries whose call site resolved
+    /// to an internal user function body, preserving uncertain reactive/handle calls
+    /// unless body resolution at `iid` is complete (`is_body_resolution_complete(iid)`).
+    pub(crate) fn prune_body_resolved_calls_with_completeness(
+        &mut self,
+        reactive_model: Option<&ReactiveModelIndex>,
+        has_body_callee: impl Fn(InstId) -> bool,
+        is_body_resolution_complete: impl Fn(InstId) -> bool,
+    ) {
         let mut to_drop: Vec<InstId> = Vec::new();
         for &iid in self
             .domain_handle_new_calls
@@ -2551,20 +1984,28 @@ impl ReactiveTaintIndex {
             .chain(self.handle_get_calls.keys())
             .chain(self.handle_set_calls.keys())
         {
-            if has_body_callee(iid) {
+            let uncertain =
+                self.uncertain_reactive_calls.contains(&iid) || self.is_uncertain_handle_call(iid);
+            if has_body_callee(iid) && (!uncertain || is_body_resolution_complete(iid)) {
                 to_drop.push(iid);
             }
         }
         for &iid in self.channel_read_calls.keys() {
+            let uncertain =
+                self.uncertain_reactive_calls.contains(&iid) || self.is_uncertain_handle_call(iid);
             if reactive_model.is_none_or(|rm| rm.wrapper_kind(iid).is_none())
                 && has_body_callee(iid)
+                && (!uncertain || is_body_resolution_complete(iid))
             {
                 to_drop.push(iid);
             }
         }
         for &iid in self.channel_write_calls.keys() {
+            let uncertain =
+                self.uncertain_reactive_calls.contains(&iid) || self.is_uncertain_handle_call(iid);
             if reactive_model.is_none_or(|rm| rm.wrapper_kind(iid).is_none())
                 && has_body_callee(iid)
+                && (!uncertain || is_body_resolution_complete(iid))
             {
                 to_drop.push(iid);
             }
@@ -2597,8 +2038,13 @@ impl ReactiveTaintIndex {
                 .retain(|&(iid, _)| !drop_set.contains(&iid));
             self.rebuild_saturated_handle_caches();
         }
-        self.bookkeeping_noop_calls
-            .retain(|&iid| !has_body_callee(iid));
+        let mut bookkeeping_noop_calls = std::mem::take(&mut self.bookkeeping_noop_calls);
+        bookkeeping_noop_calls.retain(|&iid| {
+            let uncertain =
+                self.uncertain_reactive_calls.contains(&iid) || self.is_uncertain_handle_call(iid);
+            !(has_body_callee(iid) && (!uncertain || is_body_resolution_complete(iid)))
+        });
+        self.bookkeeping_noop_calls = bookkeeping_noop_calls;
     }
 
     pub(crate) fn shrink_for_path_replay(&mut self) {
@@ -4912,5 +4358,76 @@ mod tests {
                 "confirmed handle carrier {cv:?} must remain definite"
             );
         }
+    }
+
+    #[test]
+    fn prune_body_resolved_calls_with_completeness_preserves_incomplete_uncertain_calls() {
+        let csym = channel_sym(ChannelDomain::DOMAIN_0, Sym::new(1));
+        let hs = InstId::new(100);
+        let v_uncertain = ValueId::new(1);
+        let v_clean = ValueId::new(2);
+        let v_written = ValueId::new(3);
+
+        let unc_read = InstId::new(1);
+        let unc_write = InstId::new(2);
+        let unc_noop = InstId::new(3);
+        let unc_hget = InstId::new(4);
+        let unc_hset = InstId::new(5);
+        let def_read = InstId::new(6);
+        let def_hget = InstId::new(7);
+        let def_noop = InstId::new(8);
+
+        let mut idx = ReactiveTaintIndex::default();
+        idx.channel_read_calls.insert(unc_read, csym);
+        idx.mark_uncertain_reactive_call(unc_read);
+
+        idx.channel_write_calls
+            .insert(unc_write, vec![ChannelValueOperand::new(csym, v_written)]);
+        idx.channel_value_operands
+            .push(ChannelValueWrite::new(csym, unc_write, v_written));
+        idx.mark_uncertain_reactive_call(unc_write);
+
+        idx.bookkeeping_noop_calls.insert(unc_noop);
+        idx.mark_uncertain_reactive_call(unc_noop);
+
+        idx.mark_uncertain_handle_carrier(v_uncertain);
+        idx.handle_get_calls.insert(unc_hget, vec![hs]);
+        idx.wrapper_get_calls.insert(unc_hget, v_uncertain);
+        idx.handle_set_calls
+            .insert(unc_hset, HandleSetCall::new(vec![hs], v_written));
+        idx.wrapper_set_calls
+            .insert(unc_hset, WrapperSetCall::new(v_uncertain, v_written));
+
+        idx.channel_read_calls.insert(def_read, csym);
+        idx.handle_get_calls.insert(def_hget, vec![hs]);
+        idx.wrapper_get_calls.insert(def_hget, v_clean);
+        idx.bookkeeping_noop_calls.insert(def_noop);
+
+        // Incomplete body resolution: definite calls prune, uncertain calls survive.
+        idx.prune_body_resolved_calls_with_completeness(None, |_| true, |_| false);
+        assert!(!idx.channel_read_calls.contains_key(&def_read));
+        assert!(!idx.handle_get_calls.contains_key(&def_hget));
+        assert!(!idx.wrapper_get_calls.contains_key(&def_hget));
+        assert!(!idx.bookkeeping_noop_calls.contains(&def_noop));
+
+        assert!(idx.channel_read_calls.contains_key(&unc_read));
+        assert!(idx.channel_write_calls.contains_key(&unc_write));
+        assert_eq!(idx.channel_value_operands.len(), 1);
+        assert!(idx.bookkeeping_noop_calls.contains(&unc_noop));
+        assert!(idx.handle_get_calls.contains_key(&unc_hget));
+        assert!(idx.wrapper_get_calls.contains_key(&unc_hget));
+        assert!(idx.handle_set_calls.contains_key(&unc_hset));
+        assert!(idx.wrapper_set_calls.contains_key(&unc_hset));
+
+        // Complete body resolution: uncertain calls also prune.
+        idx.prune_body_resolved_calls_with_completeness(None, |_| true, |_| true);
+        assert!(!idx.channel_read_calls.contains_key(&unc_read));
+        assert!(!idx.channel_write_calls.contains_key(&unc_write));
+        assert!(idx.channel_value_operands.is_empty());
+        assert!(!idx.bookkeeping_noop_calls.contains(&unc_noop));
+        assert!(!idx.handle_get_calls.contains_key(&unc_hget));
+        assert!(!idx.wrapper_get_calls.contains_key(&unc_hget));
+        assert!(!idx.handle_set_calls.contains_key(&unc_hset));
+        assert!(!idx.wrapper_set_calls.contains_key(&unc_hset));
     }
 }

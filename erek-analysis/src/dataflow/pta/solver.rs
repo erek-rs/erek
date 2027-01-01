@@ -29,8 +29,8 @@ use super::scan::{
 };
 use super::this_filter::ThisFilterIndex;
 use super::{
-    Handler, LexKindKey, MAX_SLICED_DYN_HOP, Obj, ObjLoc, PackedCtx, PtaConfig, PtaStats, Ptr,
-    Read, Slot, WHOLE_MODULE_0CFA_FUNC_THRESHOLD,
+    Handler, MAX_SLICED_DYN_HOP, Obj, ObjLoc, PackedCtx, PtaConfig, PtaStats, Ptr, Read, Slot,
+    WHOLE_MODULE_0CFA_FUNC_THRESHOLD,
 };
 
 /// Deferred step on the iterative handler-firing stack.
@@ -248,9 +248,9 @@ pub(super) struct Pta<'m> {
     /// `(NewLexEnv InstId, slot)` pairs written by at least one child closure (`func != owner_fn`)
     /// or conservatively marked due to an unknown-target `PutLexVar` (`P3-9`).
     pub(super) lex_captured_mutated: DetHashSet<(InstId, u16)>,
-    /// Sorted `NewLexEnv*` sites per [`LexKindKey`] whose environment value may escape as an
+    /// Sorted `NewLexEnv*` sites per [`LexEnvKind`] whose environment value may escape as an
     /// arbitrary SSA value or exceed `max_env_depth` (`P3-9`).
-    pub(super) ssa_escaped_env_sites_by_kind: DetHashMap<LexKindKey, Box<[InstId]>>,
+    pub(super) ssa_escaped_env_sites_by_kind: DetHashMap<LexEnvKind, Box<[InstId]>>,
     /// `(NewLexEnv InstId, slot)` pairs hit by at least one scanned unknown-target `PutLexVar` (`P3-9`).
     pub(super) unknown_target_mutated_active: DetHashSet<(InstId, u16)>,
     /// Instance methods `(method_sym, mfid)` per constructor `FuncId`.
@@ -276,6 +276,9 @@ pub(super) struct Pta<'m> {
     pub(super) call_targets: BTreeMap<(InstId, PackedCtx), BTreeSet<FuncId>>,
     /// Call-site activations whose callee set contained `Unknown`.
     pub(super) call_unknown: BTreeSet<(InstId, PackedCtx)>,
+    /// Call-site activations where `Handler::DynamicChannelHandleCall` confirmed
+    /// an untainted external channel-handle receiver (`locs.channel_handle`).
+    pub(super) channel_handle_calls: DetHashSet<(InstId, PackedCtx)>,
     /// Call sites where root-slicing / dynamic-hop caps skipped wiring a target.
     pub(super) hop_cut_calls: BTreeSet<InstId>,
     /// Non-call function activations `(caller_func, target_func, target_ctx)` skipped by sliced hop cap.
@@ -627,6 +630,7 @@ impl<'m> Pta<'m> {
             wired_news_by_ctor: DetHashMap::default(),
             call_targets: BTreeMap::new(),
             call_unknown: BTreeSet::new(),
+            channel_handle_calls: DetHashSet::default(),
             hop_cut_calls: BTreeSet::new(),
             hop_cut_activations: BTreeSet::new(),
             hop_cut_fires: BTreeSet::new(),
@@ -663,12 +667,12 @@ impl<'m> Pta<'m> {
         }
         self.length_syms = length_syms.into_boxed_slice();
 
-        let mut env_sites_by_kind: Vec<(InstId, LexKindKey)> = Vec::new();
-        let mut env_site_kind_map: DetHashMap<InstId, LexKindKey> = DetHashMap::default();
+        let mut env_sites_by_kind: Vec<(InstId, LexEnvKind)> = Vec::new();
+        let mut env_site_kind_map: DetHashMap<InstId, LexEnvKind> = DetHashMap::default();
         let mut val_env_sites: DetHashMap<ValueId, BTreeSet<InstId>> = DetHashMap::default();
         let mut env_copy_outs: DetHashMap<ValueId, Vec<ValueId>> = DetHashMap::default();
-        let mut unknown_mutated_lex_slots: DetHashSet<(LexKindKey, u16)> = DetHashSet::default();
-        let mut depth_overflow_env_sites: BTreeSet<(InstId, LexKindKey)> = BTreeSet::new();
+        let mut unknown_mutated_lex_slots: DetHashSet<(LexEnvKind, u16)> = DetHashSet::default();
+        let mut depth_overflow_env_sites: BTreeSet<(InstId, LexEnvKind)> = BTreeSet::new();
         let mut written_globals: BTreeSet<Sym> = BTreeSet::new();
         let mut raw_class_defs: Vec<(InstId, FuncId, FuncId, Option<ValueId>)> = Vec::new();
 
@@ -680,7 +684,7 @@ impl<'m> Pta<'m> {
                 continue;
             }
             let fid = FuncId::new(fi as u32);
-            let mut func_env_sites: Vec<(InstId, LexKindKey)> = Vec::new();
+            let mut func_env_sites: Vec<(InstId, LexEnvKind)> = Vec::new();
             for &b in &fd.blocks {
                 let Some(bb) = module.block(b) else { continue };
                 for &iid in &bb.insts {
@@ -760,7 +764,7 @@ impl<'m> Pta<'m> {
                                 .push((iid, *start_index as usize));
                         }
                         Op::NewLexEnv { kind, .. } if *kind != LexEnvKind::Patch => {
-                            let lkey = LexKindKey::from(*kind);
+                            let lkey = *kind;
                             env_sites_by_kind.push((iid, lkey));
                             env_site_kind_map.insert(iid, lkey);
                             func_env_sites.push((iid, lkey));
@@ -769,7 +773,7 @@ impl<'m> Pta<'m> {
                             }
                         }
                         Op::NewLexEnvWithName { .. } => {
-                            let lkey = LexKindKey::Plain;
+                            let lkey = LexEnvKind::Plain;
                             env_sites_by_kind.push((iid, lkey));
                             env_site_kind_map.insert(iid, lkey);
                             func_env_sites.push((iid, lkey));
@@ -827,7 +831,7 @@ impl<'m> Pta<'m> {
                                 None => true,
                             };
                             if is_unknown_target && *kind != LexEnvKind::Patch {
-                                unknown_mutated_lex_slots.insert((LexKindKey::from(*kind), *slot));
+                                unknown_mutated_lex_slots.insert((*kind, *slot));
                             }
                         }
                         _ => {}
@@ -847,7 +851,7 @@ impl<'m> Pta<'m> {
                     }
                 }
             }
-            let mut escaped_by_kind: DetHashMap<LexKindKey, BTreeSet<InstId>> =
+            let mut escaped_by_kind: DetHashMap<LexEnvKind, BTreeSet<InstId>> =
                 DetHashMap::default();
             for (env_site, lkey) in depth_overflow_env_sites {
                 escaped_by_kind.entry(lkey).or_default().insert(env_site);

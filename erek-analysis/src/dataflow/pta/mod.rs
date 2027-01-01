@@ -33,7 +33,7 @@
 
 #[cfg(doc)]
 use erek_ir::Op;
-use erek_ir::{ClassId, FuncId, InstId, Module, Sym, ValueId};
+use erek_ir::{ClassId, FuncId, InstId, LexEnvKind, Module, Sym, ValueId};
 
 use crate::callgraph::CallGraph;
 use crate::callgraph::{ChannelCanaryPolicy, ChannelDomain, ReactiveModelIndex};
@@ -259,27 +259,6 @@ impl Obj {
     }
 }
 
-/// Ordered lexical-environment flavor for `Ptr` keys (`erek_ir::LexEnvKind`
-/// does not implement `Ord`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum LexKindKey {
-    Plain,
-    Sendable,
-    Patch,
-}
-
-impl erek_ir::collections::DetKey for LexKindKey {}
-
-impl From<erek_ir::LexEnvKind> for LexKindKey {
-    fn from(k: erek_ir::LexEnvKind) -> Self {
-        match k {
-            erek_ir::LexEnvKind::Plain => Self::Plain,
-            erek_ir::LexEnvKind::Sendable => Self::Sendable,
-            erek_ir::LexEnvKind::Patch => Self::Patch,
-        }
-    }
-}
-
 /// A field bucket of an abstract object (the
 /// [`super::heap::FieldKey`] vocabulary, per object, plus private fields).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -330,7 +309,7 @@ enum Ptr {
     LexVarLocal(InstId, PackedCtx, u16),
     /// Conservative fallback slot for `PutLexVar`/`GetLexVar` on an `Unknown`
     /// or `truncated_outer` lexical frame, partitioned by `(record ClassId, kind, slot)`.
-    UnknownLexVar(ClassId, LexKindKey, u16),
+    UnknownLexVar(ClassId, LexEnvKind, u16),
     /// Element-spread bridge pointer `(inst, ctx)` for `ArraySpread` and
     /// `CallKind::{Apply, NewSpread, SuperSpread}`.
     SpreadElem(InstId, PackedCtx),

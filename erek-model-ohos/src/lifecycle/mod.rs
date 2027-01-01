@@ -713,8 +713,10 @@ fn collect_member_methods(module: &Module, op: &Op) -> BTreeMap<String, Vec<Func
     map
 }
 
-type UniqueRecLexPuts =
-    erek_ir::collections::DetHashMap<(ClassId, u8, u16), Option<(FuncId, ValueId)>>;
+type UniqueRecLexPuts = erek_ir::collections::DetHashMap<
+    (ClassId, erek_ir::LexEnvKind, u16),
+    Option<(FuncId, ValueId)>,
+>;
 
 fn build_unique_rec_lex_puts(
     peeled: Option<&crate::reactive::PeeledVals>,
@@ -744,7 +746,7 @@ fn build_unique_rec_lex_puts(
                         Some(p) => p.get(*value),
                         None => erek_ir::query::peel_movs_and_hole_checks(module, *value),
                     };
-                    let key = (cid, crate::reactive::lex_kind_tag(*kind), *slot);
+                    let key = (cid, *kind, *slot);
                     match map.get_mut(&key) {
                         None => {
                             map.insert(key, Some((fid, pv)));
@@ -1056,7 +1058,7 @@ fn resolve_heritage_rope_inner(
                         let map = lazy_lex_puts.get_or_insert_with(|| {
                             build_unique_rec_lex_puts(peeled, module, links)
                         });
-                        map.get(&(cid, crate::reactive::lex_kind_tag(*kind), *slot))
+                        map.get(&(cid, *kind, *slot))
                             .and_then(Option::as_ref)
                             .copied()
                     });

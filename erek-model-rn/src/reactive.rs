@@ -12,12 +12,15 @@
 //!   listener management calls (`removeAllListeners`, `listenerCount`,
 //!   `removeSubscription`) as [`ChannelApiCall::PrimitiveNoop`].
 //! - [`RnChannels::ASYNC_STORAGE`] (`"rn.async_storage"`) — tracks `new MMKV(...)`
-//!   and `createMMKV(...)` handle allocations across `Mov`, `Phi`,
-//!   [`StaticLexEnvIndex`] lexical slots, and [`ModuleLinkTable`] module slots,
-//!   classifying direct `set` / `getString` / `getNumber` / `getBoolean` /
-//!   `getBuffer` / `getAllKeys` calls and registering unresolved receiver calls in
-//!   [`ReactiveModelIndex::cand_channel_handle_calls`] for Rung-2 pointer-analysis
-//!   resolution.
+//!   and `createMMKV(...)` handle allocations across `Mov`, 1-argument interop
+//!   wrapper `Call`, `Phi`, mapped [`StaticLexEnvIndex`] lexical slots, and
+//!   [`ModuleLinkTable`] module slots via [`SlotFlowBuilder`] under
+//!   [`MayDomain::closed_world`], classifying direct `set` / `getString` /
+//!   `getNumber` / `getBoolean` / `getBuffer` / `getAllKeys` calls and
+//!   registering unresolved receiver calls (including `this.<field>`, unmapped
+//!   lexical loads, and mixed `Phi`s) in
+//!   [`ReactiveModelIndex::cand_channel_handle_calls`] for Rung-2
+//!   pointer-analysis resolution.
 //! - Marks React class component instance properties (`props`, `state`, `context`,
 //!   `refs`) as host-injected lifecycle properties on [`ReactiveModelIndex`].
 
@@ -27,16 +30,20 @@ use erek_analysis::callgraph::reactive::{
     CandChannelHandleCall, CandChannelOp, ChannelApiCall, ChannelCanaryPolicy, ChannelDomain,
     ChannelRegistry, ReactiveModelIndex,
 };
-use erek_analysis::dataflow::{StaticLexEnvIndex, const_string_sym};
-use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
-use erek_ir::collections::{DetHashMap, DetHashSet, Worklist};
+use erek_analysis::dataflow::{
+    May, MayDomain, OpenFlags, SlotFlowBuilder, SlotKey, StaticLexEnvIndex, const_string_sym,
+};
+use erek_analysis::module_link::ModuleLinkTable;
+use erek_ir::collections::{DenseId, DetHashMap, DetHashSet};
+use erek_ir::frame::FrameSlots;
 use erek_ir::function::{FunctionData, Inst, ValueDef};
 use erek_ir::id::{ClassId, FuncId, InstId, Sym, ValueId};
 use erek_ir::module::{Module, ModuleRecordKind};
-use erek_ir::op::{CallKind, LexEnvKind, Op};
+use erek_ir::op::{CallKind, EnvBase, LexEnvKind, Op};
+use erek_ir::query::{CarrierPolicy, FuncValueRoots, ValueRoots};
 
 use crate::lifecycle::{discover_rn_entries, resolve_rn_callee_name_indexed};
-use crate::metro::{InteropCalleeIndex, sym_str};
+use crate::metro::{InteropCalleeIndex, peel_closure_func, sym_str};
 
 /// Logical [`ChannelRegistry`] identifiers and Rung-2 pointer-analysis canary
 /// thresholds for React Native event and synchronous storage channels.
@@ -169,7 +176,7 @@ pub fn build_rn_reactive_index_with_lex_env_and_channels(
         lex_env,
         &mut interop_idx,
         channels.async_storage,
-        &mut model.channel_api_calls,
+        Some(&mut model.channel_api_calls),
     );
 
     // 3. Classify `DeviceEventEmitter` / `NativeEventEmitter` (`channels.device_event`)
@@ -189,7 +196,7 @@ pub fn build_rn_reactive_index_with_lex_env_and_channels(
             continue;
         }
         let fid = FuncId::new(fi as u32);
-        let movs = FuncMovRoots::build(module, fd);
+        let movs = FuncValueRoots::build(module, fd, CarrierPolicy::MOVS);
         for &b in &fd.blocks {
             let Some(bb) = module.block(b) else { continue };
             for &iid in &bb.insts {
@@ -319,7 +326,7 @@ pub fn build_rn_reactive_index_with_lex_env_and_channels(
                 }
                 let recv = movs.peel(*object);
 
-                if mmkv_vals.contains(&recv) || mmkv_vals.contains(object) {
+                if mmkv_vals.definite.contains(&recv) || mmkv_vals.definite.contains(object) {
                     match mname {
                         "set" => {
                             if let (Some(&kv), Some(&val)) = (args.first(), args.get(1)) {
@@ -462,81 +469,21 @@ fn record_write(
     api_calls.insert(iid, ChannelApiCall::Write { domain, key, value });
 }
 
-#[derive(Default)]
-pub(crate) struct FuncMovRoots {
-    roots: DetHashMap<ValueId, ValueId>,
-}
-
-impl FuncMovRoots {
-    pub(crate) fn build(module: &Module, fd: &FunctionData) -> Self {
-        let mut mov_list: Vec<ValueId> = Vec::new();
-        let mut raw: DetHashMap<ValueId, ValueId> = DetHashMap::default();
-        for &b in &fd.blocks {
-            let Some(bb) = module.block(b) else { continue };
-            for &iid in &bb.insts {
-                if let Some(Inst {
-                    op: Op::Mov { src },
-                    result: Some(res),
-                    ..
-                }) = module.inst(iid)
-                {
-                    mov_list.push(*res);
-                    raw.insert(*res, *src);
-                }
-            }
-        }
-        if mov_list.is_empty() {
-            return Self::default();
-        }
-        let mut roots: DetHashMap<ValueId, ValueId> = DetHashMap::default();
-        let (mut chain, mut visiting) = (Vec::new(), DetHashSet::default());
-        for start in mov_list {
-            if roots.contains_key(&start) {
-                continue;
-            }
-            chain.clear();
-            visiting.clear();
-            let mut cur = start;
-            while let Some(&next) = raw.get(&cur) {
-                if let Some(&cached) = roots.get(&cur) {
-                    cur = cached;
-                    break;
-                }
-                if !visiting.insert(cur) {
-                    if let Some(pos) = chain.iter().position(|&v| v == cur)
-                        && let Some(&min_v) = chain[pos..].iter().min()
-                    {
-                        cur = min_v;
-                    }
-                    break;
-                }
-                chain.push(cur);
-                cur = next;
-            }
-            for &u in &chain {
-                roots.insert(u, cur);
-            }
-        }
-        Self { roots }
-    }
-
-    pub(crate) fn peel(&self, v: ValueId) -> ValueId {
-        self.roots.get(&v).copied().unwrap_or(v)
-    }
-}
-
 pub(crate) fn func_movs<'a>(
     m: &Module,
     fd: &FunctionData,
     sh: Option<&'a CjsFactoryShape>,
-    slot: &'a mut Option<FuncMovRoots>,
-) -> &'a FuncMovRoots {
-    sh.map_or_else(|| &*slot.insert(FuncMovRoots::build(m, fd)), |s| &s.movs)
+    slot: &'a mut Option<FuncValueRoots>,
+) -> &'a FuncValueRoots {
+    sh.map_or_else(
+        || &*slot.insert(FuncValueRoots::build(m, fd, CarrierPolicy::MOVS)),
+        |s| &s.movs,
+    )
 }
 
 #[derive(Default)]
 pub(crate) struct CjsFactoryShape {
-    pub(crate) movs: FuncMovRoots,
+    pub(crate) movs: FuncValueRoots,
     pub(crate) module_vals: DetHashSet<ValueId>,
     pub(crate) exports_vals: DetHashSet<ValueId>,
     pub(crate) export_bag_objs: DetHashSet<ValueId>,
@@ -544,10 +491,10 @@ pub(crate) struct CjsFactoryShape {
 
 impl CjsFactoryShape {
     pub(crate) fn scan(module: &Module, fd: &FunctionData) -> (Self, Vec<ValueId>) {
-        let h = erek_ir::frame::FrameSlots::of(module, fd).formal_offset();
+        let h = FrameSlots::of(module, fd).formal_offset();
         let formal_count = fd.params.len().saturating_sub(h);
         let mut shape = Self {
-            movs: FuncMovRoots::build(module, fd),
+            movs: FuncValueRoots::build(module, fd, CarrierPolicy::MOVS),
             ..Self::default()
         };
         let slots = if formal_count >= 6 {
@@ -678,109 +625,107 @@ pub(crate) fn cjs_store_parts(module: &Module, op: &Op) -> Option<PropStore> {
     })
 }
 
-pub(crate) fn for_each_loaded_mod_slot(
+pub(crate) fn is_this_param(module: &Module, fd: &FunctionData, val: ValueId) -> bool {
+    match module.value(val).map(|v| v.def) {
+        Some(ValueDef::Param(slot)) => {
+            FrameSlots::of(module, fd).this_index() == Some(slot as usize)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn is_interop_callee(
+    module: &Module,
     links: &ModuleLinkTable,
-    class_id: ClassId,
-    slot: u32,
-    is_local: bool,
-    mut visit: impl FnMut(ModuleSlotRef),
+    interop_idx: &mut InteropCalleeIndex<'_>,
+    caller: FuncId,
+    owner_cid: ClassId,
+    fd_cid: ClassId,
+    callee: ValueId,
 ) -> bool {
-    if is_local {
-        visit(ModuleSlotRef { class_id, slot });
-        true
-    } else if let Some(ext) = links.external_load(class_id, slot)
-        && !ext.slots.is_empty()
+    if interop_idx
+        .classify_callee(Some(owner_cid), callee)
+        .is_some()
+        || (fd_cid != owner_cid && interop_idx.classify_callee(Some(fd_cid), callee).is_some())
     {
-        ext.slots.iter().copied().for_each(visit);
-        true
-    } else {
-        false
+        return true;
     }
+    if let Some(target_fid) = peel_closure_func(module, callee)
+        && let Some(fd) = module.func(target_fid)
+        && is_interop_wrapper_name(sym_str(module, fd.name))
+    {
+        return true;
+    }
+    resolve_rn_callee_name_indexed(module, links, interop_idx, caller, callee)
+        .is_some_and(|c| is_interop_wrapper_name(&c))
 }
 
-pub(crate) fn single_passthrough_src(op: &Op) -> Option<ValueId> {
-    match op {
-        Op::Mov { src } => Some(*src),
-        Op::Call {
-            args,
-            kind: CallKind::Direct | CallKind::Dynamic,
-            ..
-        } if args.len() == 1 => Some(args[0]),
-        _ => None,
-    }
-}
-
-pub(crate) fn next_carrier_id(len: usize) -> Option<u32> {
-    u32::try_from(len).ok().filter(|&id| id < u32::MAX)
-}
-
-pub(crate) fn push_reader(list: &mut Vec<u32>, ci: u32) {
-    if list.last() != Some(&ci) {
-        list.push(ci);
-    }
-}
-
-pub(crate) fn wake_readers(readers: Option<&Vec<u32>>, worklist: &mut Worklist<u32>) {
-    if let Some(list) = readers {
-        worklist.extend(list.iter().copied());
-    }
+fn is_interop_wrapper_name(name: &str) -> bool {
+    matches!(
+        name,
+        "_interopRequireDefault"
+            | "_interopRequireWildcard"
+            | "interopRequireDefault"
+            | "interopRequireWildcard"
+            | "importDefault"
+            | "importAll"
+            | "_$$_IMPORT_DEFAULT"
+            | "_$$_IMPORT_ALL"
+    ) || name.ends_with("._interopRequireDefault")
+        || name.ends_with("._interopRequireWildcard")
+        || name.ends_with(".interopRequireDefault")
+        || name.ends_with(".interopRequireWildcard")
+        || name.ends_with(".importDefault")
+        || name.ends_with(".importAll")
 }
 
 #[derive(Default)]
-pub(crate) struct ReaderTables {
-    pub(crate) val: DetHashMap<ValueId, Vec<u32>>,
-    pub(crate) lex: DetHashMap<(u32, u16), Vec<u32>>,
-    pub(crate) module: DetHashMap<ModuleSlotRef, Vec<u32>>,
+pub(crate) struct CustomSlotInterner {
+    next_id: u32,
+    class_props: DetHashMap<(ClassId, Sym), u32>,
+    cjs_direct: DetHashMap<FuncId, u32>,
+    cjs_named: DetHashMap<(FuncId, Sym), u32>,
 }
 
-impl ReaderTables {
-    pub(crate) fn add_val(&mut self, v: ValueId, ci: u32) {
-        push_reader(self.val.entry(v).or_default(), ci);
+impl CustomSlotInterner {
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = DenseId::from_index((id as usize) + 1);
+        id
     }
 
-    pub(crate) fn index_common_op(
-        &mut self,
-        inst: &Inst,
-        iid: InstId,
-        f_cid: ClassId,
-        lex_env: &StaticLexEnvIndex,
-        links: &ModuleLinkTable,
-        ci: u32,
-    ) -> bool {
-        if inst.result.is_none() {
-            return false;
+    #[inline]
+    pub(crate) fn class_prop(&mut self, class_id: ClassId, prop: Sym) -> SlotKey {
+        if let Some(&id) = self.class_props.get(&(class_id, prop)) {
+            return SlotKey::Custom(id);
         }
-        match &inst.op {
-            Op::Phi { entries } if !entries.is_empty() => {
-                for entry in entries {
-                    self.add_val(entry.value, ci);
-                }
-                true
-            }
-            Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
-                let eids = lex_env.env_ids_at(iid);
-                for &eid in eids {
-                    push_reader(self.lex.entry((eid, *slot)).or_default(), ci);
-                }
-                !eids.is_empty()
-            }
-            Op::LoadModuleVar { index, kind } => {
-                for_each_loaded_mod_slot(links, f_cid, *index, kind.is_local(), |sr| {
-                    push_reader(self.module.entry(sr).or_default(), ci);
-                })
-            }
-            _ => false,
-        }
+        let id = self.alloc_id();
+        self.class_props.insert((class_id, prop), id);
+        SlotKey::Custom(id)
     }
 
-    pub(crate) fn init_worklist(&self, seeds: &[ValueId], domain: usize) -> Worklist<u32> {
-        let mut worklist = Worklist::<u32>::with_domain(domain);
-        for seed in seeds {
-            wake_readers(self.val.get(seed), &mut worklist);
+    #[inline]
+    pub(crate) fn cjs_direct(&mut self, entry_func: FuncId) -> SlotKey {
+        if let Some(&id) = self.cjs_direct.get(&entry_func) {
+            return SlotKey::Custom(id);
         }
-        worklist
+        let id = self.alloc_id();
+        self.cjs_direct.insert(entry_func, id);
+        SlotKey::Custom(id)
+    }
+
+    #[inline]
+    pub(crate) fn cjs_named(&mut self, entry_func: FuncId, prop: Sym) -> SlotKey {
+        if let Some(&id) = self.cjs_named.get(&(entry_func, prop)) {
+            return SlotKey::Custom(id);
+        }
+        let id = self.alloc_id();
+        self.cjs_named.insert((entry_func, prop), id);
+        SlotKey::Custom(id)
     }
 }
+
+pub(crate) const REQ_GROUP_CAP: usize = 32;
 
 #[derive(Default)]
 pub(crate) struct FuncGroupTable {
@@ -809,109 +754,31 @@ impl FuncGroupTable {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct SatSet<T, const CAP: usize> {
-    items: Vec<T>,
-    pub(crate) saturated: bool,
-}
-
-impl<T, const CAP: usize> Default for SatSet<T, CAP> {
-    fn default() -> Self {
-        let (items, saturated) = (Vec::new(), false);
-        Self { items, saturated }
-    }
-}
-
-pub(crate) type GroupIdSet = SatSet<u32, 32>;
-
-impl<T: Copy + Ord, const CAP: usize> SatSet<T, CAP> {
-    pub(crate) fn is_empty(&self) -> bool {
-        !self.saturated && self.items.is_empty()
-    }
-
-    #[cfg(feature = "taint")]
-    pub(crate) fn as_slice<'a>(&'a self, all: &'a [T]) -> &'a [T] {
-        if self.saturated { all } else { &self.items }
-    }
-
-    pub(crate) fn saturate(&mut self) -> bool {
-        !std::mem::replace(&mut self.saturated, true) && {
-            self.items.clear();
-            true
+pub(crate) fn for_each_req_func(
+    reqs: &May<u32, OpenFlags>,
+    groups: &FuncGroupTable,
+    all_entries: &[FuncId],
+    mut visit: impl FnMut(FuncId),
+) {
+    if reqs.has_overflow() {
+        for &efid in all_entries {
+            visit(efid);
         }
-    }
-
-    pub(crate) fn insert(&mut self, item: T) -> bool {
-        self.merge_slice(std::slice::from_ref(&item))
-    }
-
-    pub(crate) fn merge_slice(&mut self, slice: &[T]) -> bool {
-        if self.saturated || slice.is_empty() {
-            return false;
-        }
-        let prev = self.items.len();
-        for &x in slice {
-            if let Err(pos) = self.items.binary_search(&x) {
-                if self.items.len() >= CAP {
-                    return self.saturate();
-                }
-                self.items.insert(pos, x);
-            }
-        }
-        self.items.len() != prev
-    }
-
-    pub(crate) fn merge_set(&mut self, other: &Self) -> bool {
-        if other.saturated {
-            self.saturate()
-        } else {
-            self.merge_slice(&other.items)
-        }
-    }
-}
-
-impl GroupIdSet {
-    pub(crate) fn for_each_func(
-        &self,
-        groups: &FuncGroupTable,
-        all: &[FuncId],
-        mut visit: impl FnMut(FuncId),
-    ) {
-        if self.saturated {
-            all.iter().copied().for_each(visit);
-        } else {
-            for &gid in &self.items {
-                groups.members(gid).iter().copied().for_each(&mut visit);
+    } else {
+        for &gid in reqs.known.as_slice() {
+            for &efid in groups.members(gid) {
+                visit(efid);
             }
         }
     }
 }
 
-pub(crate) fn merge_val_sat_set<T: Copy + Ord, const N: usize>(
-    m: &mut DetHashMap<ValueId, SatSet<T, N>>,
-    v: ValueId,
-    s: &SatSet<T, N>,
-) -> bool {
-    !s.is_empty() && m.entry(v).or_default().merge_set(s)
-}
+const MMKV_HANDLE_SITE_CAP: usize = 16;
 
-pub(crate) fn forward_sat_set<T: Copy + Ord, const N: usize>(
-    m: &mut DetHashMap<ValueId, SatSet<T, N>>,
-    src: ValueId,
-    dst: ValueId,
-) -> bool {
-    let Some(s) = m.get(&src).filter(|_| src != dst) else {
-        return false;
-    };
-    if s.saturated {
-        return m.entry(dst).or_default().saturate();
-    }
-    let Some(&first) = s.items.first() else {
-        return false;
-    };
-    let (mut buf, n) = ([first; N], s.items.len().min(N));
-    buf[..n].copy_from_slice(&s.items[..n]);
-    m.entry(dst).or_default().merge_slice(&buf[..n])
+#[derive(Default)]
+pub(crate) struct MmkvHandleValues {
+    pub(crate) definite: DetHashSet<ValueId>,
+    pub(crate) may_only: DetHashSet<ValueId>,
 }
 
 pub(crate) fn collect_mmkv_handle_values(
@@ -920,12 +787,11 @@ pub(crate) fn collect_mmkv_handle_values(
     lex_env: &StaticLexEnvIndex,
     interop_idx: &mut InteropCalleeIndex<'_>,
     storage_domain: ChannelDomain,
-    channel_api_calls: &mut BTreeMap<InstId, ChannelApiCall>,
-) -> DetHashSet<ValueId> {
-    let mut handle_vals: DetHashSet<ValueId> = DetHashSet::default();
-    let mut seed_vals: Vec<ValueId> = Vec::new();
-    let mut carrier_insts: Vec<(ClassId, InstId)> = Vec::new();
-    let mut readers = ReaderTables::default();
+    mut channel_api_calls: Option<&mut BTreeMap<InstId, ChannelApiCall>>,
+) -> MmkvHandleValues {
+    let roots = ValueRoots::build(module, CarrierPolicy::MOVS);
+    let mut builder = SlotFlowBuilder::<May<InstId, OpenFlags>>::new();
+    let mut has_seed = false;
 
     for (fi, fd) in module.functions.iter().enumerate() {
         if fd.is_external || fd.blocks.is_empty() {
@@ -933,131 +799,133 @@ pub(crate) fn collect_mmkv_handle_values(
         }
         let fid = FuncId::new(fi as u32);
         let f_cid = links.func_class(fid).unwrap_or(fd.class_id);
-        let movs = FuncMovRoots::build(module, fd);
         for &b in &fd.blocks {
             let Some(bb) = module.block(b) else { continue };
             for &iid in &bb.insts {
                 let Some(inst) = module.inst(iid) else {
                     continue;
                 };
-                if let Op::Call { callee, kind, .. } = &inst.op {
-                    let pc = movs.peel(*callee);
-                    let cname = resolve_rn_callee_name_indexed(module, links, interop_idx, fid, pc);
-                    let is_alloc = match kind {
-                        CallKind::New | CallKind::NewSpread => matches!(
-                            cname.as_deref(),
-                            Some("MMKV" | "react-native-mmkv" | "react-native-mmkv.MMKV")
-                        ),
-                        CallKind::Direct | CallKind::Dynamic => matches!(
-                            cname.as_deref(),
-                            Some("createMMKV" | "MMKV.createMMKV" | "react-native-mmkv.createMMKV")
-                        ),
-                        _ => false,
-                    };
-                    if is_alloc {
-                        channel_api_calls.insert(
-                            iid,
-                            ChannelApiCall::NewHandle {
-                                domain: storage_domain,
-                                init_obj: None,
-                            },
-                        );
-                        if let Some(res) = inst.result
-                            && handle_vals.insert(res)
+                match &inst.op {
+                    Op::Call {
+                        callee, args, kind, ..
+                    } => {
+                        let pc = roots.peel(*callee);
+                        let cname =
+                            resolve_rn_callee_name_indexed(module, links, interop_idx, fid, pc);
+                        let is_alloc = match kind {
+                            CallKind::New | CallKind::NewSpread => matches!(
+                                cname.as_deref(),
+                                Some("MMKV" | "react-native-mmkv" | "react-native-mmkv.MMKV")
+                            ),
+                            CallKind::Direct | CallKind::Dynamic => matches!(
+                                cname.as_deref(),
+                                Some(
+                                    "createMMKV"
+                                        | "MMKV.createMMKV"
+                                        | "react-native-mmkv.createMMKV"
+                                )
+                            ),
+                            _ => false,
+                        };
+                        if is_alloc {
+                            if let Some(calls) = channel_api_calls.as_deref_mut() {
+                                calls.insert(
+                                    iid,
+                                    ChannelApiCall::NewHandle {
+                                        domain: storage_domain,
+                                        init_obj: None,
+                                    },
+                                );
+                            }
+                            if let Some(res) = inst.result {
+                                builder.seed_base_value(res, May::singleton(iid));
+                                has_seed = true;
+                            }
+                        } else if let Some(res) = inst.result
+                            && matches!(kind, CallKind::Direct | CallKind::Dynamic)
+                            && args.len() == 1
+                            && is_interop_callee(
+                                module,
+                                links,
+                                interop_idx,
+                                fid,
+                                f_cid,
+                                fd.class_id,
+                                pc,
+                            )
                         {
-                            seed_vals.push(res);
+                            builder.add_copy(args[0], res);
                         }
                     }
-                    continue;
-                }
-                let Some(ci) = next_carrier_id(carrier_insts.len()) else {
-                    continue;
-                };
-                let watched = match &inst.op {
-                    Op::Mov { src } if inst.result.is_some() => Some(*src),
-                    Op::StoreModuleVar { value, .. } => Some(*value),
-                    Op::PutLexVar { value, kind, .. }
-                        if *kind != LexEnvKind::Patch && !lex_env.env_ids_at(iid).is_empty() =>
-                    {
-                        Some(*value)
+                    Op::Mov { src }
+                    | Op::ThrowUndefinedIfHole { value: src, .. }
+                    | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                        if let Some(res) = inst.result {
+                            builder.add_copy(*src, res);
+                        }
                     }
-                    _ => None,
-                };
-                if let Some(val) = watched {
-                    carrier_insts.push((f_cid, iid));
-                    readers.add_val(val, ci);
-                } else if readers.index_common_op(inst, iid, f_cid, lex_env, links, ci) {
-                    carrier_insts.push((f_cid, iid));
+                    Op::Phi { entries } => {
+                        if let Some(res) = inst.result {
+                            builder.add_phi(entries, res);
+                        }
+                    }
+                    Op::PutLexVar {
+                        slot, value, kind, ..
+                    } if *kind != LexEnvKind::Patch => {
+                        let eids = lex_env.env_ids_at(iid);
+                        if !eids.is_empty() {
+                            builder.add_lex_put_eids(
+                                module, &roots, f_cid, *kind, *slot, *value, eids,
+                            );
+                        }
+                    }
+                    Op::GetLexVar {
+                        env, slot, kind, ..
+                    } if *kind != LexEnvKind::Patch => {
+                        if let Some(res) = inst.result {
+                            let eids = lex_env.env_ids_at(iid);
+                            if !eids.is_empty() {
+                                builder.add_lex_get_eids(
+                                    f_cid,
+                                    *kind,
+                                    *slot,
+                                    matches!(env, EnvBase::Value(_)),
+                                    res,
+                                    eids,
+                                );
+                            }
+                        }
+                    }
+                    Op::StoreModuleVar { index, value } => {
+                        builder.add_module_store(module, &roots, f_cid, *index, *value);
+                    }
+                    Op::LoadModuleVar { index, kind } => {
+                        if let Some(res) = inst.result {
+                            builder.add_module_load(links, f_cid, *index, kind.is_local(), res);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     }
 
-    if seed_vals.is_empty() {
-        return handle_vals;
+    if !has_seed {
+        return MmkvHandleValues::default();
     }
 
-    let mut lex_slots: DetHashSet<(u32, u16)> = DetHashSet::default();
-    let mut mod_slots: DetHashSet<ModuleSlotRef> = DetHashSet::default();
-    let mut worklist = readers.init_worklist(&seed_vals, carrier_insts.len());
-
-    while let Some(ci) = worklist.pop() {
-        let Some(&(f_cid, iid)) = carrier_insts.get(ci as usize) else {
-            continue;
-        };
-        let Some(inst) = module.inst(iid) else {
-            continue;
-        };
-        match &inst.op {
-            Op::PutLexVar {
-                slot, value, kind, ..
-            } if *kind != LexEnvKind::Patch => {
-                if handle_vals.contains(value) {
-                    for &eid in lex_env.env_ids_at(iid) {
-                        if lex_slots.insert((eid, *slot)) {
-                            wake_readers(readers.lex.get(&(eid, *slot)), &mut worklist);
-                        }
-                    }
-                }
-            }
-            Op::StoreModuleVar { index, value } => {
-                let sr = ModuleSlotRef {
-                    class_id: f_cid,
-                    slot: *index,
-                };
-                if handle_vals.contains(value) && mod_slots.insert(sr) {
-                    wake_readers(readers.module.get(&sr), &mut worklist);
-                }
-            }
-            op => {
-                let hit = inst.result.is_some_and(|r| !handle_vals.contains(&r))
-                    && match op {
-                        Op::Mov { src } => handle_vals.contains(src),
-                        Op::Phi { entries } => {
-                            entries.iter().any(|e| handle_vals.contains(&e.value))
-                        }
-                        Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => lex_env
-                            .env_ids_at(iid)
-                            .iter()
-                            .any(|&eid| lex_slots.contains(&(eid, *slot))),
-                        Op::LoadModuleVar { index, kind } => {
-                            let mut h = false;
-                            for_each_loaded_mod_slot(links, f_cid, *index, kind.is_local(), |sr| {
-                                h |= mod_slots.contains(&sr);
-                            });
-                            h
-                        }
-                        _ => false,
-                    };
-                if hit
-                    && let Some(res) = inst.result
-                    && handle_vals.insert(res)
-                {
-                    wake_readers(readers.val.get(&res), &mut worklist);
-                }
+    let domain = MayDomain::<InstId>::closed_world(MMKV_HANDLE_SITE_CAP)
+        .with_unstored_flags(OpenFlags::NULLISH);
+    let flow = builder.solve(module, &roots, &domain);
+    let mut out = MmkvHandleValues::default();
+    for (val, fact) in flow.iter_values() {
+        if fact.has_any_candidate() {
+            if !fact.has_escaped() && !fact.has_external() {
+                out.definite.insert(val);
+            } else {
+                out.may_only.insert(val);
             }
         }
     }
-
-    handle_vals
+    out
 }

@@ -2506,6 +2506,350 @@ fn require_module_propagates_exports_and_summary_and_tainted_specifier() {
     }
 }
 
+/// Indexed `resolve_require_module_info` (`ModuleLinkTable::resolve_require_module_records`
+/// and `resolve_require_module_records_by_key`) resolves relative `./` specifiers and
+/// `PlatformNameRules::normalize_specifier`-normalized keys in `O(1)` while rejecting
+/// negative signed `Const::Int32` values (`-1`) in `const_uint_specifier`.
+#[test]
+fn require_module_indexed_resolution_handles_relative_name_rules_and_rejects_neg_int32() {
+    use crate::driver::{SinkSpec, SourceSpec, TaintConfig, run_taint};
+    use crate::platform::{PlatformNameRules, test_support::TestHostModel};
+    use crate::problem::indexes::{const_uint_specifier, resolve_require_module_info};
+    use erek_analysis::module_link::ModuleLinkTable;
+    use erek_ir::module::{EsModule, ExportDecl};
+    use erek_ir::{ClassRole, FuncRole, ModuleRecord, ModuleRecordKind};
+    use std::borrow::Cow;
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct ColonExtRules;
+    impl PlatformNameRules for ColonExtRules {
+        fn normalize_specifier<'a>(&self, raw: &'a str) -> Cow<'a, str> {
+            if let Some(rest) = raw.strip_prefix("@ext:") {
+                Cow::Owned(format!("@ext.{rest}"))
+            } else {
+                Cow::Borrowed(raw)
+            }
+        }
+    }
+
+    let mut m = Module::new();
+    let add_rec_cls = |m: &mut Module, desc: &str, name: &str| -> (ClassId, Sym) {
+        let d = m.sym.intern(desc);
+        let n = m.sym.intern(name);
+        let mut cls = ClassData::new(d, n);
+        cls.role = ClassRole::ModuleRecord;
+        let cid = ClassId::new(m.classes.len() as u32);
+        m.classes.push(cls);
+        (cid, n)
+    };
+    let add_fn = |m: &mut Module, cid: ClassId, name: &str, role: FuncRole| -> (FuncId, BlockId) {
+        let sym = m.sym.intern(name);
+        let fid = FuncId::new(m.functions.len() as u32);
+        let mut fd = FunctionData::new(cid, sym, FunctionKind::Function);
+        fd.modifiers = Modifiers::PUBLIC.union(Modifiers::STATIC);
+        fd.role = role;
+        let bid = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        fd.blocks.push(bid);
+        m.functions.push(fd);
+        m.classes[cid.index()].methods.push(fid);
+        (fid, bid)
+    };
+    let emit_val = |m: &mut Module, bid: BlockId, op: Op| -> (InstId, ValueId) {
+        let iid = InstId::new(m.insts.len() as u32);
+        let vid = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::Inst(iid),
+            ty: Ty::Any,
+        });
+        m.insts.push(Inst {
+            op,
+            result: Some(vid),
+            block: bid,
+            loc: None,
+        });
+        m.blocks[bid.index()].insts.push(iid);
+        (iid, vid)
+    };
+    let emit_void = |m: &mut Module, bid: BlockId, op: Op| -> InstId {
+        let iid = InstId::new(m.insts.len() as u32);
+        m.insts.push(Inst {
+            op,
+            result: None,
+            block: bid,
+            loc: None,
+        });
+        m.blocks[bid.index()].insts.push(iid);
+        iid
+    };
+
+    // 0: `src/helper` (ESM exporting `default`), resolved relatively via `./helper` from `src/app`.
+    let (cid_rel, n_rel) = add_rec_cls(&mut m, "Lsrc/helper;", "src/helper");
+    let (f_rel, b_rel) = add_fn(&mut m, cid_rel, "func_main_0", FuncRole::ModuleInit);
+    let sym_default = m.sym.intern("default");
+    m.add_module_record(ModuleRecord {
+        name: n_rel,
+        owner_class: Some(cid_rel),
+        entry_func: Some(f_rel),
+        kind: ModuleRecordKind::Esm(EsModule {
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
+                export_name: sym_default,
+                local_name: sym_default,
+            }],
+            module_requests: Vec::new(),
+        }),
+    });
+
+    // 1: `@ext.secret` (ESM exporting `default`), resolved via `PlatformNameRules` from `@ext:secret`.
+    let (cid_norm, n_norm) = add_rec_cls(&mut m, "L@ext.secret;", "@ext.secret");
+    let (f_norm, b_norm) = add_fn(&mut m, cid_norm, "func_main_0", FuncRole::ModuleInit);
+    m.add_module_record(ModuleRecord {
+        name: n_norm,
+        owner_class: Some(cid_norm),
+        entry_func: Some(f_norm),
+        kind: ModuleRecordKind::Esm(EsModule {
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
+                export_name: sym_default,
+                local_name: sym_default,
+            }],
+            module_requests: Vec::new(),
+        }),
+    });
+
+    // 2: CJS record with `module_id: u32::MAX` — must NEVER match `Const::Int32((-1i32) as u32)`!
+    let (cid_max, n_max) = add_rec_cls(&mut m, "Lmax_id;", "max_id");
+    let (f_max, b_max) = add_fn(&mut m, cid_max, "func_main_0", FuncRole::ModuleInit);
+    m.add_module_record(ModuleRecord {
+        name: n_max,
+        owner_class: Some(cid_max),
+        entry_func: Some(f_max),
+        kind: ModuleRecordKind::Cjs {
+            module_id: Some(u32::MAX),
+        },
+    });
+
+    // 3: `src/app` caller.
+    let (cid_app, n_app) = add_rec_cls(&mut m, "Lsrc/app;", "src/app");
+    let (f_app, b_app) = add_fn(&mut m, cid_app, "func_main_0", FuncRole::ModuleInit);
+    m.add_module_record(ModuleRecord {
+        name: n_app,
+        owner_class: Some(cid_app),
+        entry_func: Some(f_app),
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
+
+    let s_rel_src = m.sym.intern("REL_SECRET");
+    let s_norm_src = m.sym.intern("NORM_SECRET");
+    let s_max_src = m.sym.intern("MAX_SECRET");
+    let (_, v_rel_taint) = emit_val(
+        &mut m,
+        b_rel,
+        Op::TryGetGlobal {
+            name: s_rel_src,
+            default: None,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_rel,
+        Op::StoreModuleVar {
+            index: 0,
+            value: v_rel_taint,
+        },
+    );
+    emit_void(&mut m, b_rel, Op::Return { value: None });
+
+    let (_, v_norm_taint) = emit_val(
+        &mut m,
+        b_norm,
+        Op::TryGetGlobal {
+            name: s_norm_src,
+            default: None,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_norm,
+        Op::StoreModuleVar {
+            index: 0,
+            value: v_norm_taint,
+        },
+    );
+    emit_void(&mut m, b_norm, Op::Return { value: None });
+
+    let (_, v_max_taint) = emit_val(
+        &mut m,
+        b_max,
+        Op::TryGetGlobal {
+            name: s_max_src,
+            default: None,
+        },
+    );
+    emit_void(
+        &mut m,
+        b_max,
+        Op::Return {
+            value: Some(v_max_taint),
+        },
+    );
+
+    let sym_rel_spec = m.sym.intern("./helper");
+    let c_rel_spec = m.consts.push(Const::String(sym_rel_spec));
+    let (_, v_rel_spec) = emit_val(&mut m, b_app, Op::LoadConst(c_rel_spec));
+    let (iid_req_rel, v_req_rel) = emit_val(
+        &mut m,
+        b_app,
+        Op::RequireModule {
+            specifier: v_rel_spec,
+        },
+    );
+    let s_sink_rel = m.sym.intern("sink_rel");
+    let (_, fn_s_rel) = emit_val(
+        &mut m,
+        b_app,
+        Op::TryGetGlobal {
+            name: s_sink_rel,
+            default: None,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b_app,
+        Op::Call {
+            callee: fn_s_rel,
+            this: None,
+            args: vec![v_req_rel],
+            kind: CallKind::Direct,
+        },
+    );
+
+    let sym_norm_spec = m.sym.intern("@ext:secret");
+    let c_norm_spec = m.consts.push(Const::String(sym_norm_spec));
+    let (_, v_norm_spec) = emit_val(&mut m, b_app, Op::LoadConst(c_norm_spec));
+    let (iid_req_norm, v_req_norm) = emit_val(
+        &mut m,
+        b_app,
+        Op::RequireModule {
+            specifier: v_norm_spec,
+        },
+    );
+    let s_sink_norm = m.sym.intern("sink_norm");
+    let (_, fn_s_norm) = emit_val(
+        &mut m,
+        b_app,
+        Op::TryGetGlobal {
+            name: s_sink_norm,
+            default: None,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b_app,
+        Op::Call {
+            callee: fn_s_norm,
+            this: None,
+            args: vec![v_req_norm],
+            kind: CallKind::Direct,
+        },
+    );
+
+    let c_neg1 = m.consts.push(Const::Int32((-1i32) as u32));
+    let (_, v_neg1) = emit_val(&mut m, b_app, Op::LoadConst(c_neg1));
+    let (iid_req_neg1, v_req_neg1) =
+        emit_val(&mut m, b_app, Op::RequireModule { specifier: v_neg1 });
+    let s_sink_neg1 = m.sym.intern("sink_neg1");
+    let (_, fn_s_neg1) = emit_val(
+        &mut m,
+        b_app,
+        Op::TryGetGlobal {
+            name: s_sink_neg1,
+            default: None,
+        },
+    );
+    let _ = emit_val(
+        &mut m,
+        b_app,
+        Op::Call {
+            callee: fn_s_neg1,
+            this: None,
+            args: vec![v_req_neg1],
+            kind: CallKind::Direct,
+        },
+    );
+    emit_void(&mut m, b_app, Op::Return { value: None });
+
+    let vrep = erek_ir::verify_module(&m);
+    assert!(vrep.is_ok(), "invalid IR: {:?}", vrep.errors);
+
+    assert_eq!(const_uint_specifier(&m, v_neg1), None);
+    let links = ModuleLinkTable::build(&m);
+    let rules = ColonExtRules;
+    let info_rel = resolve_require_module_info(&m, &links, None, iid_req_rel, v_rel_spec, None);
+    assert_eq!(info_rel.owner_classes, vec![cid_rel]);
+    assert_eq!(info_rel.entry_funcs, vec![f_rel]);
+
+    let info_norm =
+        resolve_require_module_info(&m, &links, None, iid_req_norm, v_norm_spec, Some(&rules));
+    assert_eq!(info_norm.owner_classes, vec![cid_norm]);
+    assert_eq!(info_norm.entry_funcs, vec![f_norm]);
+
+    let info_neg1 =
+        resolve_require_module_info(&m, &links, None, iid_req_neg1, v_neg1, Some(&rules));
+    assert!(info_neg1.owner_classes.is_empty());
+    assert!(info_neg1.entry_funcs.is_empty());
+    assert_eq!(info_neg1.spec_str, None);
+
+    let cfg = TaintConfig {
+        sources: vec![
+            SourceSpec::GlobalLoad {
+                name: "REL_SECRET".to_owned(),
+            },
+            SourceSpec::GlobalLoad {
+                name: "NORM_SECRET".to_owned(),
+            },
+            SourceSpec::GlobalLoad {
+                name: "MAX_SECRET".to_owned(),
+            },
+        ],
+        sinks: vec![
+            SinkSpec::Call {
+                name: "sink_rel".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "sink_norm".to_owned(),
+            },
+            SinkSpec::Call {
+                name: "sink_neg1".to_owned(),
+            },
+        ],
+        platform_model: Some(
+            TestHostModel::new()
+                .with_name_rules(Arc::new(ColonExtRules))
+                .into_arc(),
+        ),
+        ..TaintConfig::default()
+    };
+    let rep = run_taint(&m, &cfg);
+    assert!(
+        rep.hits.iter().any(|h| h.sink == "sink_rel"),
+        "relative RequireModule must propagate taint: {:?}",
+        rep.hits
+    );
+    assert!(
+        rep.hits.iter().any(|h| h.sink == "sink_norm"),
+        "PlatformNameRules-normalized RequireModule must propagate taint: {:?}",
+        rep.hits
+    );
+    assert!(
+        !rep.hits.iter().any(|h| h.sink == "sink_neg1"),
+        "negative Const::Int32(-1) RequireModule must not match module_id u32::MAX: {:?}",
+        rep.hits
+    );
+}
+
 /// Stage 0 (`#107`, `P2-2(a)`): Implicit function frame (`ExplicitScopeKey::ImplicitFunc`)
 /// resolves `PutLexVar { env: Current, level: 0 }` and `ie = GetEnv { env: Current, level: 0 };
 /// GetLexVar { env: Value(ie), level: 0 }` to the exact same `ExplicitLexEnvIndex` scope ID,

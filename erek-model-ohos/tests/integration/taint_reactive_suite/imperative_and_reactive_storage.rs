@@ -703,3 +703,268 @@ fn closed_caller_walk_cap_256_preserves_numeric_dyn_key_and_closed_param_sites()
         rep.hits
     );
 }
+
+#[test]
+fn local_storage_handle_reexported_through_partly_external_barrel_propagates_taint() {
+    let mut m = Module::new();
+    let d_store = m.sym.intern("Lstore;");
+    let d_barrel = m.sym.intern("Lbarrel;");
+    let d_a = m.sym.intern("La;");
+    let d_b = m.sym.intern("Lb;");
+    let cid_store = ClassId::new(0);
+    let cid_barrel = ClassId::new(1);
+    let cid_a = ClassId::new(2);
+    let cid_b = ClassId::new(3);
+    for d in [d_store, d_barrel, d_a, d_b] {
+        let mut cd = ClassData::new(d, d);
+        cd.role = ClassRole::ModuleRecord;
+        m.classes.push(cd);
+    }
+
+    let s_storage = m.sym.intern("storage");
+    let s_ext_x = m.sym.intern("x");
+    let s_req_store = m.sym.intern("./store");
+    let s_req_barrel = m.sym.intern("./barrel");
+    let s_req_http = m.sym.intern("@ohos.net.http");
+
+    // `store.ets`: `export const storage = new LocalStorage();`
+    m.add_module_record(ModuleRecord {
+        name: d_store,
+        owner_class: Some(cid_store),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: Vec::new(),
+            imports: Vec::new(),
+            exports: vec![ExportDecl::Local {
+                local_name: s_storage,
+                export_name: s_storage,
+            }],
+        }),
+    });
+
+    // `barrel.ets`: `export * from './store'; export * from '@ohos.net.http';`
+    m.add_module_record(ModuleRecord {
+        name: d_barrel,
+        owner_class: Some(cid_barrel),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: s_req_store,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: s_req_http,
+                    lazy: false,
+                },
+            ],
+            imports: Vec::new(),
+            exports: vec![
+                ExportDecl::Star {
+                    module_request: s_req_store,
+                },
+                ExportDecl::Star {
+                    module_request: s_req_http,
+                },
+            ],
+        }),
+    });
+
+    // `a.ets`: `import { storage } from './barrel';`
+    m.add_module_record(ModuleRecord {
+        name: d_a,
+        owner_class: Some(cid_a),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![ModuleRequest {
+                specifier: s_req_barrel,
+                lazy: false,
+            }],
+            imports: vec![ImportDecl::Regular {
+                local_name: s_storage,
+                import_name: s_storage,
+                module_request: s_req_barrel,
+            }],
+            exports: Vec::new(),
+        }),
+    });
+
+    // `b.ets`: `import { storage } from './barrel'; import { x } from '@ohos.net.http';`
+    m.add_module_record(ModuleRecord {
+        name: d_b,
+        owner_class: Some(cid_b),
+        entry_func: None,
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![
+                ModuleRequest {
+                    specifier: s_req_barrel,
+                    lazy: false,
+                },
+                ModuleRequest {
+                    specifier: s_req_http,
+                    lazy: false,
+                },
+            ],
+            imports: vec![
+                ImportDecl::Regular {
+                    local_name: s_storage,
+                    import_name: s_storage,
+                    module_request: s_req_barrel,
+                },
+                ImportDecl::Regular {
+                    local_name: s_ext_x,
+                    import_name: s_ext_x,
+                    module_request: s_req_http,
+                },
+            ],
+            exports: Vec::new(),
+        }),
+    });
+
+    let s_local_storage = m.sym.intern("LocalStorage");
+    let s_set_or_create = m.sym.intern("setOrCreate");
+    let s_get = m.sym.intern("get");
+    let s_taint = m.sym.intern("TAINT_BARREL_LS");
+    let s_sink_tok = m.sym.intern("sink_barrel_tok");
+    let s_sink_clean = m.sym.intern("sink_barrel_clean");
+    let s_tok = m.sym.intern("tok");
+    let s_clean = m.sym.intern("clean");
+    let c_tok = m.consts.push(Const::String(s_tok));
+    let c_clean = m.consts.push(Const::String(s_clean));
+    let c_zero = m.consts.push(Const::Int32(0));
+
+    // `store.ets` `func_main_0`: `const storage = new LocalStorage();` -> slot 0
+    let (_, b_store) = add_fn_in(&mut m, cid_store, "func_main_0", FunctionKind::Function, 3);
+    let v_ls_ctor = get_global(&mut m, b_store, s_local_storage);
+    let (_, v_ls) = push_op(
+        &mut m,
+        b_store,
+        Op::Call {
+            callee: v_ls_ctor,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+        true,
+    );
+    let _ = push_op(
+        &mut m,
+        b_store,
+        Op::StoreModuleVar {
+            index: 0,
+            value: v_ls,
+        },
+        false,
+    );
+    ret_none(&mut m, b_store);
+
+    // `barrel.ets` `func_main_0`
+    let (_, b_barrel) = add_fn_in(&mut m, cid_barrel, "func_main_0", FunctionKind::Function, 3);
+    ret_none(&mut m, b_barrel);
+
+    // `a.ets` `func_main_0`: `storage.setOrCreate('tok', TAINT); storage.setOrCreate('clean', 0);`
+    let (_, b_a) = add_fn_in(&mut m, cid_a, "func_main_0", FunctionKind::Function, 3);
+    let (_, v_ls_a) = push_op(
+        &mut m,
+        b_a,
+        Op::LoadModuleVar {
+            index: 0,
+            kind: ModuleVarKind::External,
+        },
+        true,
+    );
+    let v_tok_a = load_const(&mut m, b_a, c_tok);
+    let v_taint = get_global(&mut m, b_a, s_taint);
+    let _ = call_method(
+        &mut m,
+        b_a,
+        v_ls_a,
+        s_set_or_create,
+        vec![v_tok_a, v_taint],
+        true,
+    );
+    let v_clean_a = load_const(&mut m, b_a, c_clean);
+    let v_zero = load_const(&mut m, b_a, c_zero);
+    let _ = call_method(
+        &mut m,
+        b_a,
+        v_ls_a,
+        s_set_or_create,
+        vec![v_clean_a, v_zero],
+        true,
+    );
+    ret_none(&mut m, b_a);
+
+    // `b.ets` `func_main_0`: `sink_barrel_tok(storage.get('tok'));` + pure external `x.setOrCreate = 0`
+    // (must NOT trigger `local_storage_shadowed`).
+    let (_, b_b) = add_fn_in(&mut m, cid_b, "func_main_0", FunctionKind::Function, 3);
+    let (_, v_ext_x) = push_op(
+        &mut m,
+        b_b,
+        Op::LoadModuleVar {
+            index: 1,
+            kind: ModuleVarKind::External,
+        },
+        true,
+    );
+    let v_zero_b = load_const(&mut m, b_b, c_zero);
+    store_prop(&mut m, b_b, v_ext_x, s_set_or_create, v_zero_b);
+
+    let (_, v_ls_b) = push_op(
+        &mut m,
+        b_b,
+        Op::LoadModuleVar {
+            index: 0,
+            kind: ModuleVarKind::External,
+        },
+        true,
+    );
+    let v_tok_b = load_const(&mut m, b_b, c_tok);
+    let v_got_tok = call_method(&mut m, b_b, v_ls_b, s_get, vec![v_tok_b], true);
+    call_sink(&mut m, b_b, s_sink_tok, v_got_tok);
+
+    let v_clean_b = load_const(&mut m, b_b, c_clean);
+    let v_got_clean = call_method(&mut m, b_b, v_ls_b, s_get, vec![v_clean_b], true);
+    call_sink(&mut m, b_b, s_sink_clean, v_got_clean);
+    ret_none(&mut m, b_b);
+
+    let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+    let ext_a = links
+        .external_load(cid_a, 0)
+        .expect("barrel import slot 0 must resolve");
+    assert_eq!(ext_a.slots.len(), 1);
+    assert!(
+        ext_a.unresolved_external,
+        "barrel with `export * from '@ohos.net.http'` must set `unresolved_external = true`"
+    );
+
+    for rung in [0u8, 2u8] {
+        let cfg = TaintConfig {
+            alias_rung: rung,
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "TAINT_BARREL_LS".to_owned(),
+            }],
+            sinks: vec![
+                SinkSpec::Call {
+                    name: "sink_barrel_tok".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "sink_barrel_clean".to_owned(),
+                },
+            ],
+            platform_model: Some(ohos_platform_model()),
+            ..TaintConfig::default()
+        };
+        let rep = run_taint(&m, &cfg);
+        assert!(
+            rep.hits.iter().any(|h| h.sink == "sink_barrel_tok"),
+            "alias_rung={rung}: LocalStorage handle imported through partly external barrel must propagate taint: {:?}",
+            rep.hits
+        );
+        assert!(
+            !rep.hits.iter().any(|h| h.sink == "sink_barrel_clean"),
+            "alias_rung={rung}: clean key on LocalStorage handle must stay untainted: {:?}",
+            rep.hits
+        );
+    }
+}

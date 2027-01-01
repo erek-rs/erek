@@ -201,15 +201,6 @@ fn is_const_prototype_key(module: &Module, key: ValueId) -> bool {
         .is_some_and(|sym| module.sym.as_str(sym) == Some("prototype"))
 }
 
-#[inline]
-fn lex_kind_tag(kind: erek_ir::LexEnvKind) -> u8 {
-    match kind {
-        erek_ir::LexEnvKind::Plain => 0,
-        erek_ir::LexEnvKind::Sendable => 1,
-        erek_ir::LexEnvKind::Patch => 2,
-    }
-}
-
 /// Module-wide forward reachability set of SSA values carrying a module
 /// namespace or external module binding (`Op::GetModuleNamespace` or external
 /// `Op::LoadModuleVar`), propagated in `O(|Module|)` across `Mov`, TDZ hole
@@ -231,8 +222,10 @@ impl NamespaceCarriers {
         let mut oob_val_edges: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
         let mut val_to_mod_stores: HashMap<ValueId, Vec<(ClassId, u32)>> = HashMap::new();
         let mut mod_loads: HashMap<(ClassId, u32), Vec<ValueId>> = HashMap::new();
-        let mut val_to_lex_stores: HashMap<ValueId, Vec<(ClassId, u8, u16)>> = HashMap::new();
-        let mut lex_loads: HashMap<(ClassId, u8, u16), Vec<ValueId>> = HashMap::new();
+        let mut val_to_lex_stores: HashMap<ValueId, Vec<(ClassId, erek_ir::LexEnvKind, u16)>> =
+            HashMap::new();
+        let mut lex_loads: HashMap<(ClassId, erek_ir::LexEnvKind, u16), Vec<ValueId>> =
+            HashMap::new();
 
         let mark = |v: ValueId,
                     dense: &mut [bool],
@@ -315,16 +308,15 @@ impl NamespaceCarriers {
                         Op::PutLexVar {
                             slot, value, kind, ..
                         } if *kind != erek_ir::LexEnvKind::Patch => {
-                            val_to_lex_stores.entry(*value).or_default().push((
-                                owner_cid,
-                                lex_kind_tag(*kind),
-                                *slot,
-                            ));
+                            val_to_lex_stores
+                                .entry(*value)
+                                .or_default()
+                                .push((owner_cid, *kind, *slot));
                         }
                         Op::GetLexVar { slot, kind, .. } if *kind != erek_ir::LexEnvKind::Patch => {
                             if let Some(res) = inst.result {
                                 lex_loads
-                                    .entry((owner_cid, lex_kind_tag(*kind), *slot))
+                                    .entry((owner_cid, *kind, *slot))
                                     .or_default()
                                     .push(res);
                             }
@@ -336,7 +328,7 @@ impl NamespaceCarriers {
         }
 
         let mut ns_mod_slots: HashSet<(ClassId, u32)> = HashSet::new();
-        let mut ns_lex_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
+        let mut ns_lex_slots: HashSet<(ClassId, erek_ir::LexEnvKind, u16)> = HashSet::new();
         while let Some(v) = work.pop() {
             if let Some(&head_idx) = val_head.get(v.index()) {
                 let mut cur = head_idx;

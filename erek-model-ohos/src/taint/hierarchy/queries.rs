@@ -613,7 +613,7 @@ impl LocalViewHierarchy {
                 .func_class(fid)
                 .or_else(|| ctx.module().func(fid).map(|f| f.class_id))
                 .unwrap_or(erek_ir::ClassId::new(0));
-            let slot_key = (f_cid, crate::reactive::lex_kind_tag(*kind), *slot);
+            let slot_key = (f_cid, *kind, *slot);
             if !eids.is_empty()
                 && !self.unmapped_non_this_slots.contains(&slot_key)
                 && eids.iter().all(|&eid| {
@@ -763,7 +763,7 @@ impl LocalViewHierarchy {
                     .func_class(fid)
                     .or_else(|| module.func(fid).map(|f| f.class_id))
                     .unwrap_or(erek_ir::ClassId::new(0));
-                let slot_key = (f_cid, crate::reactive::lex_kind_tag(*kind), *slot);
+                let slot_key = (f_cid, *kind, *slot);
                 if !eids.is_empty()
                     && !self.unmapped_non_this_slots.contains(&slot_key)
                     && eids.iter().all(|&eid| {
@@ -809,7 +809,7 @@ impl LocalViewHierarchy {
                 .func_class(fid)
                 .or_else(|| module.func(fid).map(|f| f.class_id))
                 .unwrap_or(erek_ir::ClassId::new(0));
-            let slot_key = (f_cid, crate::reactive::lex_kind_tag(*kind), *slot);
+            let slot_key = (f_cid, *kind, *slot);
             self.unmapped_conflicting_non_this_slots.contains(&slot_key)
                 || (!eids.is_empty()
                     && eids

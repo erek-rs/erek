@@ -9,13 +9,15 @@ use erek_analysis::bridge::{
     AnalysisPlatform, BridgeEventEmitSite, BridgeEventPayload, BridgeModuleExport, BridgeSurface,
     link_bridge_modules,
 };
-use erek_analysis::callgraph::{CallGraph, ChannelApiCall, ChannelDomain, ChannelRegistry};
+use erek_analysis::callgraph::{
+    CallGraph, CandChannelOp, ChannelApiCall, ChannelDomain, ChannelRegistry,
+};
 use erek_analysis::dataflow::pta::{PtaConfig, PtaParts, analyze_with_links_and_roots};
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::frame::FrameAbi;
 use erek_ir::id::FuncId;
 use erek_ir::module::{FuncRole, FunctionKind, Module};
-use erek_ir::op::Op;
+use erek_ir::op::{Op, PhiInput};
 use erek_ir::verify_module;
 use erek_model_rn::{
     RN_SPECIFIER_POLICY, RnAnalysisModel, RnChannelDomains, RnChannels, RnSymbols,
@@ -584,4 +586,139 @@ fn rn_reactive_index_mmkv_handle_propagates_past_20_reverse_and_cyclic_carrier_h
     );
     assert_eq!(api.get(&read_iid.unwrap()), Some(&rd));
     assert_eq!(api.get(&noop_iid.unwrap()), Some(&noop));
+}
+
+#[test]
+fn rn_reactive_index_mmkv_handle_propagates_across_interop_wrapper_and_this_prop() {
+    let mut b = IrTestBuilder::new();
+    let svc_cid = b.add_normal_class("MmkvService");
+
+    let (f_init, b_init, p_init) = b.add_fn(svc_cid, "initStorage", 0);
+    let (alloc_iid, direct_write_iid);
+    {
+        let this_v = p_init[0];
+        let mmkv_ctor = b.get_global(b_init, "MMKV");
+        let s0 = b.call_new(b_init, mmkv_ctor, Vec::new());
+        alloc_iid = match b.module.value(s0).expect("mmkv val").def {
+            erek_ir::ValueDef::Inst(iid) => iid,
+            other => panic!("expected inst value, got {other:?}"),
+        };
+        let s_wrapped = b.call_global(b_init, "_interopRequireDefault", vec![s0]);
+
+        // Grounded `Phi([_interopRequireDefault(new MMKV()), undefined])` must still
+        // confirm as a definite MMKV handle in `channel_api_calls`.
+        let cond = b.get_global(b_init, "__cond__");
+        let (b_null_arm, b_join) = (b.add_block(f_init), b.add_block(f_init));
+        b.cond_branch(b_init, cond, b_join, b_null_arm);
+        let undef_arm = b.const_undef(b_null_arm);
+        b.branch(b_null_arm, b_join);
+        let (_, s_phi) = b.emit_val(
+            b_join,
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(b_init, s_wrapped),
+                    PhiInput::normal(b_null_arm, undef_arm),
+                ],
+            },
+        );
+        let k_init = b.const_str(b_join, "init_key");
+        let v_init = b.const_str(b_join, "init_tok");
+        direct_write_iid = b.call_m(b_join, s_phi, "set", &[k_init, v_init]).0;
+
+        b.store_prop(b_join, this_v, "storage", s_wrapped);
+        b.store_prop_dyn_str(b_join, this_v, "backup", s_wrapped);
+        b.ret(b_join, None);
+    }
+
+    let (f_use, b_use, p_use) = b.add_fn(svc_cid, "useStorage", 0);
+    let (write_iid, read_iid, unmapped_read_iid, mixed_read_iid, alloc2_iid);
+    {
+        let this_v = p_use[0];
+        let h0 = b.load_prop(b_use, this_v, "storage");
+        let h1 = b.load_prop_dyn_str(b_use, this_v, "backup");
+        let (b_after, h_cyc) = b.cyclic_phi_hop(f_use, b_use, h0);
+        let k_w = b.const_str(b_after, "auth_key");
+        let secret = b.const_str(b_after, "tok");
+        write_iid = b.call_m(b_after, h_cyc, "set", &[k_w, secret]).0;
+        let (riid, _) = b.call_m_s(b_after, h1, "getString", "auth_key");
+        read_iid = riid;
+
+        // Unmapped `GetLexVar` (`eids.is_empty()`) must stay out of `channel_api_calls`
+        // and register in `cand_channel_handle_calls`.
+        let unmapped_lex = b.get_lex(b_after, 2, 0);
+        unmapped_read_iid = b.call_m_s(b_after, unmapped_lex, "getString", "auth_key").0;
+
+        // Mixed `Phi([createMMKV(), customObj])` must also stay out of `channel_api_calls`
+        // and register in `cand_channel_handle_calls`.
+        let cond = b.get_global(b_after, "__mix_cond__");
+        let (b_mmkv_arm, b_obj_arm, b_mix_join) =
+            (b.add_block(f_use), b.add_block(f_use), b.add_block(f_use));
+        b.cond_branch(b_after, cond, b_mmkv_arm, b_obj_arm);
+        let s_create = b.call_global(b_mmkv_arm, "createMMKV", Vec::new());
+        alloc2_iid = match b.module.value(s_create).expect("createMMKV val").def {
+            erek_ir::ValueDef::Inst(iid) => iid,
+            other => panic!("expected inst value, got {other:?}"),
+        };
+        b.branch(b_mmkv_arm, b_mix_join);
+        let custom_obj = b.empty_object(b_obj_arm);
+        b.branch(b_obj_arm, b_mix_join);
+        let (_, mixed_phi) = b.emit_val(
+            b_mix_join,
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(b_mmkv_arm, s_create),
+                    PhiInput::normal(b_obj_arm, custom_obj),
+                ],
+            },
+        );
+        let (mriid, loaded) = b.call_m_s(b_mix_join, mixed_phi, "getString", "auth_key");
+        mixed_read_iid = mriid;
+        b.ret(b_mix_join, Some(loaded));
+    }
+
+    assert!(verify_module(&b.module).is_ok());
+
+    let links = ModuleLinkTable::build_with_policy(&b.module, None, RN_SPECIFIER_POLICY);
+    let idx = build_rn_reactive_index(&b.module, &links);
+    let dom = RnChannelDomains::default().async_storage;
+    let init_key = b.module.sym.get("init_key");
+    let auth_key = b.module.sym.get("auth_key");
+
+    for aid in [alloc_iid, alloc2_iid] {
+        assert_eq!(
+            idx.channel_api_calls.get(&aid),
+            Some(&ChannelApiCall::NewHandle {
+                domain: dom,
+                init_obj: None,
+            })
+        );
+    }
+    assert!(matches!(
+        idx.channel_api_calls.get(&direct_write_iid),
+        Some(ChannelApiCall::Write { domain, key: k, .. }) if *domain == dom && *k == init_key
+    ));
+    assert!(
+        !idx.cand_channel_handle_calls
+            .contains_key(&direct_write_iid)
+    );
+
+    // `this.<prop>`, unmapped `GetLexVar`, and mixed `Phi([createMMKV(), customObj])`
+    // must NOT be pre-confirmed in `channel_api_calls`; they must register as
+    // candidate handle calls for per-allocation Rung-2 PTA resolution.
+    for cand_iid in [write_iid, read_iid, unmapped_read_iid, mixed_read_iid] {
+        assert!(
+            !idx.channel_api_calls.contains_key(&cand_iid),
+            "site {cand_iid:?} must not be pre-confirmed in channel_api_calls"
+        );
+    }
+    assert!(matches!(
+        idx.cand_channel_handle_calls.get(&write_iid),
+        Some(c) if c.domain == dom && matches!(c.op, CandChannelOp::Write { key, .. } if key == auth_key)
+    ));
+    for read_cand_iid in [read_iid, unmapped_read_iid, mixed_read_iid] {
+        assert!(matches!(
+            idx.cand_channel_handle_calls.get(&read_cand_iid),
+            Some(c) if c.domain == dom && c.op == CandChannelOp::Read { key: auth_key }
+        ));
+    }
 }

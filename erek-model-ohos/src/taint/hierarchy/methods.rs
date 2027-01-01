@@ -20,7 +20,7 @@ use erek_ir::{
 };
 
 use crate::reactive::{
-    PeeledVals, ProtoMayFact, is_confirmed_non_class_ctor, lex_kind_tag, resolve_class_member_key,
+    PeeledVals, ProtoMayFact, is_confirmed_non_class_ctor, resolve_class_member_key,
 };
 
 const MAX_VIEW_FUNC_OWNERS: usize = 32;
@@ -38,6 +38,7 @@ impl LocalViewHierarchy {
         class_sites_ordered: &[(InstId, FuncId, FuncId, Option<ValueId>)],
         val_cls: &HashMap<ValueId, Vec<InstId>>,
         saturated_val_cls: &HashSet<ValueId>,
+        overflow_cls_sites: &[InstId],
         may_unknown_cls: &HashSet<ValueId>,
         proto_to_cls: &HashMap<ValueId, InstId>,
         proto_may_cls: &DetHashMap<ValueId, ProtoMayFact>,
@@ -115,6 +116,8 @@ impl LocalViewHierarchy {
                     proto_to_cls,
                     proto_may_cls,
                     val_cls,
+                    saturated_val_cls,
+                    overflow_cls_sites,
                     v2_scan: inputs.v2_scan,
                     skip_func: harness_func,
                 },
@@ -1519,8 +1522,8 @@ impl LocalViewHierarchy {
         let mut valid_sdk_this: HashMap<FuncId, HashSet<ValueId>> = HashMap::new();
         let mut this_lex_slots: HashSet<(u32, u16)> = HashSet::new();
         let mut non_this_lex_slots: HashSet<(u32, u16)> = HashSet::new();
-        let mut unmapped_any_this_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
-        let mut unmapped_non_this_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
+        let mut unmapped_any_this_slots: HashSet<(ClassId, LexEnvKind, u16)> = HashSet::new();
+        let mut unmapped_non_this_slots: HashSet<(ClassId, LexEnvKind, u16)> = HashSet::new();
 
         let mut tracked_this_fns_sorted: Vec<FuncId> = sdk_func_class_site
             .keys()
@@ -1614,7 +1617,8 @@ impl LocalViewHierarchy {
 
         let mut sdk_fn_set: HashSet<FuncId> = tracked_this_fns_sorted.iter().copied().collect();
         let mut conflicting_non_this_lex_slots: HashSet<(u32, u16)> = HashSet::new();
-        let mut unmapped_conflicting_non_this_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
+        let mut unmapped_conflicting_non_this_slots: HashSet<(ClassId, LexEnvKind, u16)> =
+            HashSet::new();
         for (fi, fd) in module.functions.iter().enumerate() {
             let fid = FuncId::new(fi as u32);
             if Some(fid) == harness_func
@@ -1639,7 +1643,7 @@ impl LocalViewHierarchy {
                     {
                         let eids = lex_env.env_ids_at(iid);
                         if eids.is_empty() {
-                            let sk = (f_cid, lex_kind_tag(*kind), *slot);
+                            let sk = (f_cid, *kind, *slot);
                             unmapped_non_this_slots.insert(sk);
                             unmapped_conflicting_non_this_slots.insert(sk);
                         } else {
@@ -1659,7 +1663,8 @@ impl LocalViewHierarchy {
         let mut stored_lex_slots: HashSet<(u32, u16)> = HashSet::new();
         let mut val_readers: DetHashMap<(FuncId, ValueId), Vec<u32>> = DetHashMap::default();
         let mut lex_readers: DetHashMap<(u32, u16), Vec<u32>> = DetHashMap::default();
-        let mut slot_get_readers: DetHashMap<(ClassId, u8, u16), Vec<u32>> = DetHashMap::default();
+        let mut slot_get_readers: DetHashMap<(ClassId, LexEnvKind, u16), Vec<u32>> =
+            DetHashMap::default();
 
         let push_reader = |list: &mut Vec<u32>, ci: u32| {
             if list.last() != Some(&ci) {
@@ -1733,7 +1738,7 @@ impl LocalViewHierarchy {
                             {
                                 this_carriers.push((sf, sf_cid, iid));
                                 let eids = lex_env.env_ids_at(iid);
-                                let slot_key = (sf_cid, lex_kind_tag(*kind), *slot);
+                                let slot_key = (sf_cid, *kind, *slot);
                                 push_reader(slot_get_readers.entry(slot_key).or_default(), ci);
                                 if eids.is_empty() {
                                     empty_eids_get_seeds.push((sf, r));
@@ -1760,7 +1765,7 @@ impl LocalViewHierarchy {
         let mut any_may_this: HashSet<(FuncId, ValueId)> = seed_this.clone();
         any_may_this.extend(mixed_view_this_seeds.iter().copied());
         let mut any_this_lex_slots: HashSet<(u32, u16)> = HashSet::new();
-        let mut any_record_this_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
+        let mut any_record_this_slots: HashSet<(ClassId, LexEnvKind, u16)> = HashSet::new();
         let mut may_non_this: HashSet<(FuncId, ValueId)> = mixed_view_this_seeds;
         let mut empty_eids_get_set: HashSet<(FuncId, ValueId)> = HashSet::new();
         for (sf, r) in empty_eids_get_seeds {
@@ -1860,7 +1865,7 @@ impl LocalViewHierarchy {
                     let is_any_t = val_is_in_set(&any_may_this, sf, *value);
                     let is_non_t = val_is_may_non_this(&may_non_this, sf, *value);
                     if is_t || is_any_t || is_non_t {
-                        let slot_key = (sf_cid, lex_kind_tag(*kind), *slot);
+                        let slot_key = (sf_cid, *kind, *slot);
                         if (is_t || is_any_t)
                             && any_record_this_slots.insert(slot_key)
                             && let Some(readers) = slot_get_readers.get(&slot_key)
@@ -1909,7 +1914,7 @@ impl LocalViewHierarchy {
                 Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
                     if let Some(r) = inst.result {
                         let eids = lex_env.env_ids_at(iid);
-                        let slot_key = (sf_cid, lex_kind_tag(*kind), *slot);
+                        let slot_key = (sf_cid, *kind, *slot);
                         let mut val_changed = false;
                         if eids.is_empty() {
                             if any_record_this_slots.contains(&slot_key) {
@@ -1968,11 +1973,7 @@ impl LocalViewHierarchy {
             {
                 let eids = lex_env.env_ids_at(iid);
                 if eids.is_empty() {
-                    unmapped_conflicting_non_this_slots.insert((
-                        sf_cid,
-                        lex_kind_tag(*kind),
-                        *slot,
-                    ));
+                    unmapped_conflicting_non_this_slots.insert((sf_cid, *kind, *slot));
                 } else {
                     for &eid in eids {
                         conflicting_non_this_lex_slots.insert((eid, *slot));
@@ -2006,8 +2007,8 @@ impl LocalViewHierarchy {
                 }
             }
             let mut p_lex: HashSet<(u32, u16)> = HashSet::new();
-            let mut p_rec: HashSet<(ClassId, u8, u16)> = HashSet::new();
-            let mut p_unmap: HashSet<(ClassId, u8, u16)> = HashSet::new();
+            let mut p_rec: HashSet<(ClassId, LexEnvKind, u16)> = HashSet::new();
+            let mut p_unmap: HashSet<(ClassId, LexEnvKind, u16)> = HashSet::new();
             for idx_u in 0..this_carriers.len() {
                 if let Ok(ci) = u32::try_from(idx_u) {
                     worklist.push(ci);
@@ -2047,7 +2048,7 @@ impl LocalViewHierarchy {
                         if !val_is_in_set(&p_may, sf, *value) {
                             continue;
                         }
-                        let slot_key = (sf_cid, lex_kind_tag(*kind), *slot);
+                        let slot_key = (sf_cid, *kind, *slot);
                         if !unmapped_conflicting_non_this_slots.contains(&slot_key)
                             && p_rec.insert(slot_key)
                             && let Some(readers) = slot_get_readers.get(&slot_key)
@@ -2076,7 +2077,7 @@ impl LocalViewHierarchy {
                     }
                     Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
                         if let Some(r) = inst.result {
-                            let slot_key = (sf_cid, lex_kind_tag(*kind), *slot);
+                            let slot_key = (sf_cid, *kind, *slot);
                             if unmapped_conflicting_non_this_slots.contains(&slot_key) {
                                 continue;
                             }
