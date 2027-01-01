@@ -781,6 +781,7 @@ impl<'m> Pta<'m> {
                 let Some(ch) = self.locs.channel_handle(loc) else {
                     return;
                 };
+                self.channel_handle_calls.insert((call_site, caller_ctx));
                 if let CandChannelOp::Read { key } | CandChannelOp::Wrapper { key, .. } = cand.op {
                     if key.is_none() {
                         self.ensure_dyn_storage_read_active_deferred(ch);

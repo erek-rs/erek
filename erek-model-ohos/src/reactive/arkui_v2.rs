@@ -9,11 +9,11 @@ use erek_analysis::dataflow::const_strings::{
     AccessorKey, ConstStringAnalysis, Placement, peel_movs_and_hole_checks,
 };
 use erek_analysis::dataflow::{
-    FieldKey, ParamBinding, StaticLexEnvIndex, classify_dyn_prop_key, const_string_sym,
-    param_binding, peel_movs,
+    FieldKey, May, OpenFlags, ParamBinding, SlotFlowBuilder, SlotKey, StaticLexEnvIndex,
+    classify_dyn_prop_key, const_string_sym, param_binding, peel_movs,
 };
 use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
-use erek_ir::collections::{DetHashMap, DetHashSet, Worklist};
+use erek_ir::collections::{DetHashMap, DetHashSet};
 use erek_ir::function::{Inst, Value};
 use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy, peel_value};
 use erek_ir::ty::Ty;
@@ -27,8 +27,6 @@ use crate::generated::arkui_tables::{
     is_arkui_state_mgmt_v2_global,
 };
 use crate::ohmurl::OhmUrl;
-
-use super::lex_kind_tag;
 
 /// Synthetic global marker emitted by [`prepare_ohos_module`] to seed singleton
 /// `AppStorageV2.connect` / `PersistenceV2.{connect, globalConnect}` store objects
@@ -363,6 +361,7 @@ pub(crate) struct ArkUiV2Scan {
     pub(crate) val_cls: HashMap<ValueId, Vec<InstId>>,
     pub(crate) saturated_val_cls: HashSet<ValueId>,
     pub(crate) may_unknown_cls: HashSet<ValueId>,
+    pub(crate) overflow_cls_sites: Vec<InstId>,
     pub(crate) proto_to_cls: HashMap<ValueId, InstId>,
     /// Pre-indexed non-accessor prototype method attachments (`DefineMethod` /
     /// `StoreProp` / `StoreOwnPropName` on `Cls.prototype`) grouped by `cls_site`.
@@ -512,6 +511,7 @@ impl ArkUiV2Scan {
         self.val_cls == other.val_cls
             && self.saturated_val_cls == other.saturated_val_cls
             && self.may_unknown_cls == other.may_unknown_cls
+            && self.overflow_cls_sites == other.overflow_cls_sites
             && self.proto_to_cls == other.proto_to_cls
             && self.proto_method_stores == other.proto_method_stores
             && self.class_decorator_1arg_calls == other.class_decorator_1arg_calls
@@ -565,6 +565,10 @@ impl ArkUiV2Scan {
         .saturating_add(hash_bytes(
             self.may_unknown_cls.capacity(),
             std::mem::size_of::<ValueId>(),
+        ))
+        .saturating_add(vec_bytes(
+            self.overflow_cls_sites.capacity(),
+            std::mem::size_of::<InstId>(),
         ))
         .saturating_add(hash_bytes(
             self.proto_to_cls.capacity(),
@@ -1058,9 +1062,9 @@ pub(crate) fn scan_arkui_v2(
     let mut explicit_global_written: HashSet<Sym> = HashSet::new();
     let mut global_func_defs: HashMap<Sym, FuncId> = HashMap::new();
     let mut lex_single_val: HashMap<(u32, u16), Option<ValueId>> = HashMap::new();
-    let mut invalid_rec_lex_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
+    let mut invalid_rec_lex_slots: HashSet<(ClassId, LexEnvKind, u16)> = HashSet::new();
     let mut invalid_patch_rec_slots: HashSet<(ClassId, u16)> = HashSet::new();
-    let mut unsafe_get_lex_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
+    let mut unsafe_get_lex_slots: HashSet<(ClassId, LexEnvKind, u16)> = HashSet::new();
     let mut global_this_dyn_mutated = false;
 
     for (fi, fd) in module.functions.iter().enumerate() {
@@ -1122,7 +1126,7 @@ pub(crate) fn scan_arkui_v2(
                     }
                     Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
                         if lex_env.env_ids_at(iid).len() != 1 {
-                            unsafe_get_lex_slots.insert((f_cid, lex_kind_tag(*kind), *slot));
+                            unsafe_get_lex_slots.insert((f_cid, *kind, *slot));
                         }
                     }
                     Op::PutLexVar {
@@ -1133,7 +1137,7 @@ pub(crate) fn scan_arkui_v2(
                             if *kind == LexEnvKind::Patch {
                                 invalid_patch_rec_slots.insert((f_cid, *slot));
                             } else {
-                                invalid_rec_lex_slots.insert((f_cid, lex_kind_tag(*kind), *slot));
+                                invalid_rec_lex_slots.insert((f_cid, *kind, *slot));
                             }
                         } else {
                             for &eid in eids {
@@ -1176,7 +1180,7 @@ pub(crate) fn scan_arkui_v2(
                 && *kind != LexEnvKind::Patch
             {
                 let g_cid = links.inst_class(module, giid).unwrap_or(ClassId::new(0));
-                if invalid_rec_lex_slots.contains(&(g_cid, lex_kind_tag(*kind), *slot))
+                if invalid_rec_lex_slots.contains(&(g_cid, *kind, *slot))
                     || invalid_patch_rec_slots.contains(&(g_cid, *slot))
                 {
                     return pv;
@@ -1199,21 +1203,10 @@ pub(crate) fn scan_arkui_v2(
     // (for `__decorate([d1, d2], target, ...)`), object-literal property bags (for
     // `Object.defineProperty` descriptors and `PersistenceV2.globalConnect(cfg)`),
     // and class decorator calls.
-    let mut val_cls: HashMap<ValueId, Vec<InstId>> = HashMap::new();
-    let mut class_seeds: HashSet<ValueId> = HashSet::new();
-    let mut saturated_val_cls: HashSet<ValueId> = HashSet::new();
-    let mut may_unknown_cls: HashSet<ValueId> = HashSet::new();
-    let mut lex_cls: HashMap<(u32, u16), Vec<InstId>> = HashMap::new();
-    let mut saturated_lex_cls: HashSet<(u32, u16)> = HashSet::new();
-    let mut lex_may_unknown_cls: HashSet<(u32, u16)> = HashSet::new();
-    let mut mod_cls: HashMap<ModuleSlotRef, Vec<InstId>> = HashMap::new();
-    let mut saturated_mod_cls: HashSet<ModuleSlotRef> = HashSet::new();
-    let mut mod_may_unknown_cls: HashSet<ModuleSlotRef> = HashSet::new();
-    let mut global_cls: HashMap<Sym, Vec<InstId>> = HashMap::new();
-    let mut saturated_global_cls: HashSet<Sym> = HashSet::new();
-    let mut global_may_unknown_cls: HashSet<Sym> = HashSet::new();
+    let mut cls_seeds: Vec<(ValueId, InstId)> = Vec::new();
+    let mut global_may_unknown_syms: Vec<Sym> = Vec::new();
     let mut has_dyn_global_store = false;
-    let mut carrier_insts: Vec<(FuncId, ClassId, InstId)> = Vec::new();
+    let mut carrier_insts: Vec<(ClassId, InstId)> = Vec::new();
 
     let mut factory_call_results: HashMap<ValueId, (InstId, AppliedDecorator)> = HashMap::new();
     let mut array_elems: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
@@ -1514,17 +1507,9 @@ pub(crate) fn scan_arkui_v2(
                                 } if *value == ov && *kind != LexEnvKind::Patch => {
                                     let eids = lex_env.env_ids_at(iid);
                                     eids.len() == 1
-                                        && !invalid_rec_lex_slots.contains(&(
-                                            f_cid,
-                                            lex_kind_tag(*kind),
-                                            *slot,
-                                        ))
+                                        && !invalid_rec_lex_slots.contains(&(f_cid, *kind, *slot))
                                         && !invalid_patch_rec_slots.contains(&(f_cid, *slot))
-                                        && !unsafe_get_lex_slots.contains(&(
-                                            f_cid,
-                                            lex_kind_tag(*kind),
-                                            *slot,
-                                        ))
+                                        && !unsafe_get_lex_slots.contains(&(f_cid, *kind, *slot))
                                         && lex_single_val.get(&(eids[0], *slot)) == Some(&Some(pov))
                                 }
                                 Op::LoadProp { object, .. } => *object == ov,
@@ -1601,8 +1586,7 @@ pub(crate) fn scan_arkui_v2(
                 match &inst.op {
                     Op::DefineClass(_) | Op::DefineSendableClass(_) => {
                         if let Some(r) = inst.result {
-                            class_seeds.insert(r);
-                            val_cls.entry(r).or_default().push(iid);
+                            cls_seeds.push((r, iid));
                         }
                     }
                     Op::AllocArray { shape: _ } => {
@@ -1694,7 +1678,7 @@ pub(crate) fn scan_arkui_v2(
                             props.insert(*name, *value);
                         }
                         if is_global_obj_val(module, po) {
-                            carrier_insts.push((fid, f_cid, iid));
+                            carrier_insts.push((f_cid, iid));
                         }
                     }
                     Op::StorePropDyn { object, key, value }
@@ -1727,7 +1711,7 @@ pub(crate) fn scan_arkui_v2(
                         if is_global_obj_val(module, po) {
                             if let Some(ksym) = const_string_sym(module, pkey) {
                                 if !peeled.is_nullish(module, *value) {
-                                    global_may_unknown_cls.insert(ksym);
+                                    global_may_unknown_syms.push(ksym);
                                 }
                             } else {
                                 has_dyn_global_store = true;
@@ -1766,7 +1750,7 @@ pub(crate) fn scan_arkui_v2(
                     | Op::Phi { .. }
                     | Op::LoadModuleVar { .. }
                     | Op::StoreModuleVar { .. } => {
-                        carrier_insts.push((fid, f_cid, iid));
+                        carrier_insts.push((f_cid, iid));
                     }
                     Op::LoadProp { .. } | Op::LoadPropDyn { .. } => {
                         if inst.result.is_some()
@@ -1774,13 +1758,13 @@ pub(crate) fn scan_arkui_v2(
                                 .resolve_export_lookup(&peeled, module, links, &inst.op)
                                 .is_some()
                         {
-                            carrier_insts.push((fid, f_cid, iid));
+                            carrier_insts.push((f_cid, iid));
                         }
                     }
                     Op::PutLexVar { kind, .. } | Op::GetLexVar { kind, .. }
                         if *kind != LexEnvKind::Patch =>
                     {
-                        carrier_insts.push((fid, f_cid, iid));
+                        carrier_insts.push((f_cid, iid));
                     }
                     Op::Call {
                         callee,
@@ -1803,7 +1787,7 @@ pub(crate) fn scan_arkui_v2(
                                 if args.len() == 2 {
                                     tslib_class_decorate_2arg_calls.insert(iid, args[1]);
                                     tslib_class_decorate_2arg_arrays.insert(iid, args[0]);
-                                    carrier_insts.push((fid, f_cid, iid));
+                                    carrier_insts.push((f_cid, iid));
                                 } else if args.len() >= 3 {
                                     decorator_bookkeeping_calls.insert(iid);
                                 }
@@ -1851,7 +1835,7 @@ pub(crate) fn scan_arkui_v2(
                                     } else {
                                         class_decorator_1arg_calls.insert(iid);
                                         class_decorator_1arg_kinds.insert(iid, dkind);
-                                        carrier_insts.push((fid, f_cid, iid));
+                                        carrier_insts.push((f_cid, iid));
                                     }
                                     if let Some(r) = inst.result {
                                         factory_call_results.insert(
@@ -1896,7 +1880,7 @@ pub(crate) fn scan_arkui_v2(
                             if is_class_decorator_kind(app_dec.kind) && args.len() == 1 {
                                 class_decorator_1arg_calls.insert(iid);
                                 class_decorator_1arg_kinds.insert(iid, app_dec.kind);
-                                carrier_insts.push((fid, f_cid, iid));
+                                carrier_insts.push((f_cid, iid));
                             } else {
                                 decorator_bookkeeping_calls.insert(iid);
                             }
@@ -1922,90 +1906,36 @@ pub(crate) fn scan_arkui_v2(
         }
     }
 
-    const MAX_V2_CARRIER_CLASS_SITES: usize = 32;
-
-    fn merge_v2_class_sites<K: Copy + Eq + std::hash::Hash>(
-        map: &mut HashMap<K, Vec<InstId>>,
-        saturated: &mut HashSet<K>,
-        key: K,
-        src_sites: &[InstId],
-        src_sat: bool,
-    ) -> bool {
-        if src_sites.is_empty() && !src_sat {
-            return false;
-        }
-        let dst = map.entry(key).or_default();
-        let mut is_sat = saturated.contains(&key);
-        let mut changed = false;
-        for &s in src_sites {
-            if dst.contains(&s) {
-                continue;
-            }
-            if dst.len() < MAX_V2_CARRIER_CLASS_SITES {
-                dst.push(s);
-                changed = true;
-            } else if !is_sat {
-                is_sat = true;
-                saturated.insert(key);
-                changed = true;
-            }
-        }
-        if src_sat && !is_sat {
-            saturated.insert(key);
-            changed = true;
-        }
-        changed
-    }
-
     let mut callable_carriers_opt: Option<super::accessors::CallableCarrierIndex> = None;
 
-    if !val_cls.is_empty() {
-        let mut unknown_put_lex_cls: HashMap<(ClassId, u8, u16), Vec<InstId>> = HashMap::new();
-        let mut saturated_unknown_put_lex_cls: HashSet<(ClassId, u8, u16)> = HashSet::new();
-        let mut unknown_put_may_unknown_cls: HashSet<(ClassId, u8, u16)> = HashSet::new();
-        let mut rec_slot_lex_cls: HashMap<(ClassId, u8, u16), Vec<InstId>> = HashMap::new();
-        let mut saturated_rec_slot_lex_cls: HashSet<(ClassId, u8, u16)> = HashSet::new();
-        let mut rec_slot_may_unknown_cls: HashSet<(ClassId, u8, u16)> = HashSet::new();
-
-        let mut stored_lex_slots: HashSet<(u32, u16)> = HashSet::new();
-        let mut stored_rec_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
-        let mut unknown_put_rec_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
-        let mut stored_mod_slots: HashSet<ModuleSlotRef> = HashSet::new();
-        let mut stored_global_syms: HashSet<Sym> = HashSet::new();
-        let mut derived_cls_vals: HashSet<ValueId> = HashSet::new();
-
-        for &(_fid, class_id, iid) in &carrier_insts {
+    let super::accessors::SolvedClassCarriers {
+        val_cls,
+        saturated_val_cls,
+        may_unknown_cls,
+        overflow_cls_sites,
+    } = if !cls_seeds.is_empty() {
+        let roots = peeled.guard_roots();
+        let mut cls_builder: SlotFlowBuilder<May<InstId>> = SlotFlowBuilder::new();
+        cls_builder.set_has_dynamic_global_store(has_dyn_global_store);
+        for &(r, cls_site) in &cls_seeds {
+            cls_builder.seed_base_value(r, May::singleton(cls_site));
+        }
+        for &ksym in &global_may_unknown_syms {
+            cls_builder.seed(SlotKey::Global(ksym), May::open(OpenFlags::ESCAPED));
+        }
+        for &(class_id, iid) in &carrier_insts {
             let Some(inst) = module.inst(iid) else {
                 continue;
             };
+            if matches!(inst.op, Op::CheckCast { .. } | Op::EtsNullCheck { .. }) {
+                continue;
+            }
+            if cls_builder
+                .add_standard_inst(module, links, lex_env, roots, class_id, iid, inst, true)
+            {
+                continue;
+            }
             match &inst.op {
-                Op::PutLexVar {
-                    slot, value, kind, ..
-                } if *kind != LexEnvKind::Patch && !peeled.is_nullish(module, *value) => {
-                    let slot_key = (class_id, lex_kind_tag(*kind), *slot);
-                    stored_rec_slots.insert(slot_key);
-                    let eids = lex_env.env_ids_at(iid);
-                    if eids.is_empty() {
-                        unknown_put_rec_slots.insert(slot_key);
-                    } else {
-                        for &eid in eids {
-                            stored_lex_slots.insert((eid, *slot));
-                        }
-                    }
-                }
-                Op::StoreModuleVar { index, value } if !peeled.is_nullish(module, *value) => {
-                    stored_mod_slots.insert(ModuleSlotRef {
-                        class_id,
-                        slot: *index,
-                    });
-                }
-                Op::StoreGlobal { name, value }
-                | Op::StoreGlobalRecord { name, value, .. }
-                | Op::TryStoreGlobal { name, value }
-                    if !peeled.is_nullish(module, *value) =>
-                {
-                    stored_global_syms.insert(*name);
-                }
                 Op::StoreProp {
                     object,
                     name,
@@ -2016,202 +1946,32 @@ pub(crate) fn scan_arkui_v2(
                     name,
                     value,
                     ..
-                } if is_global_obj_val(module, peeled.get(*object))
-                    && !peeled.is_nullish(module, *value) =>
-                {
-                    stored_global_syms.insert(*name);
-                }
-                _ => {}
-            }
-        }
-
-        let mut val_readers: DetHashMap<ValueId, Vec<u32>> = DetHashMap::default();
-        let mut lex_readers: DetHashMap<(u32, u16), Vec<u32>> = DetHashMap::default();
-        let mut empty_eids_get_readers: DetHashMap<(ClassId, u8, u16), Vec<u32>> =
-            DetHashMap::default();
-        let mut known_eids_get_readers: DetHashMap<(ClassId, u8, u16), Vec<u32>> =
-            DetHashMap::default();
-        let mut mod_readers: DetHashMap<ModuleSlotRef, Vec<u32>> = DetHashMap::default();
-        let mut global_readers: DetHashMap<Sym, Vec<u32>> = DetHashMap::default();
-
-        let push_reader = |list: &mut Vec<u32>, ci: u32| {
-            if list.last() != Some(&ci) {
-                list.push(ci);
-            }
-        };
-        let add_val_reader_with_peel =
-            |val_readers: &mut DetHashMap<ValueId, Vec<u32>>, v: ValueId, ci: u32| {
-                push_reader(val_readers.entry(v).or_default(), ci);
-                let pv = peel_with_lex(v);
-                if pv != v {
-                    push_reader(val_readers.entry(pv).or_default(), ci);
-                }
-            };
-
-        for (idx_u, &(_fid, class_id, iid)) in carrier_insts.iter().enumerate() {
-            let Some(inst) = module.inst(iid) else {
-                continue;
-            };
-            let Ok(ci) = u32::try_from(idx_u) else {
-                continue;
-            };
-            match &inst.op {
-                Op::Mov { src }
-                | Op::ThrowUndefinedIfHole { value: src, .. }
-                | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
-                    push_reader(val_readers.entry(*src).or_default(), ci);
-                    if let Some(r) = inst.result
-                        && !class_seeds.contains(&r)
-                    {
-                        derived_cls_vals.insert(r);
-                    }
-                }
-                Op::Phi { entries } => {
-                    if let Some(r) = inst.result {
-                        for entry in entries {
-                            if entry.value != r {
-                                push_reader(val_readers.entry(entry.value).or_default(), ci);
-                            }
-                        }
-                        if !class_seeds.contains(&r) {
-                            if entries.is_empty() {
-                                may_unknown_cls.insert(r);
-                            } else {
-                                derived_cls_vals.insert(r);
-                            }
-                        }
-                    }
-                }
-                Op::PutLexVar { value, kind, .. } if *kind != LexEnvKind::Patch => {
-                    add_val_reader_with_peel(&mut val_readers, *value, ci);
-                }
-                Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
-                    let eids = lex_env.env_ids_at(iid);
-                    let slot_key = (class_id, lex_kind_tag(*kind), *slot);
-                    if eids.is_empty() {
-                        push_reader(empty_eids_get_readers.entry(slot_key).or_default(), ci);
-                        if let Some(r) = inst.result
-                            && !class_seeds.contains(&r)
-                        {
-                            derived_cls_vals.insert(r);
-                            if !stored_rec_slots.contains(&slot_key) {
-                                may_unknown_cls.insert(r);
-                            }
-                        }
-                    } else {
-                        for &eid in eids {
-                            push_reader(lex_readers.entry((eid, *slot)).or_default(), ci);
-                        }
-                        push_reader(known_eids_get_readers.entry(slot_key).or_default(), ci);
-                        if let Some(r) = inst.result
-                            && !class_seeds.contains(&r)
-                        {
-                            derived_cls_vals.insert(r);
-                            if eids
-                                .iter()
-                                .any(|&eid| !stored_lex_slots.contains(&(eid, *slot)))
-                                && !unknown_put_rec_slots.contains(&slot_key)
-                            {
-                                may_unknown_cls.insert(r);
-                            }
-                        }
-                    }
-                }
-                Op::StoreModuleVar { value, .. } => {
-                    add_val_reader_with_peel(&mut val_readers, *value, ci);
-                }
-                Op::LoadModuleVar { index, kind } => {
-                    if kind.is_local() {
-                        let sr = ModuleSlotRef {
-                            class_id,
-                            slot: *index,
-                        };
-                        push_reader(mod_readers.entry(sr).or_default(), ci);
-                        if let Some(r) = inst.result
-                            && !class_seeds.contains(&r)
-                        {
-                            derived_cls_vals.insert(r);
-                            if !stored_mod_slots.contains(&sr) {
-                                may_unknown_cls.insert(r);
-                            }
-                        }
-                    } else if let Some(t) = links.external_load(class_id, *index) {
-                        for &sr in &t.slots {
-                            push_reader(mod_readers.entry(sr).or_default(), ci);
-                        }
-                        if let Some(r) = inst.result
-                            && !class_seeds.contains(&r)
-                        {
-                            if t.unresolved_external
-                                || !t.external_imports.is_empty()
-                                || !t.namespace_classes.is_empty()
-                                || t.slots.is_empty()
-                                || t.slots.iter().any(|sr| !stored_mod_slots.contains(sr))
-                            {
-                                may_unknown_cls.insert(r);
-                            }
-                            derived_cls_vals.insert(r);
-                        }
-                    } else if let Some(r) = inst.result
-                        && !class_seeds.contains(&r)
-                    {
-                        may_unknown_cls.insert(r);
-                    }
+                } if is_global_obj_val(module, peeled.get(*object)) => {
+                    cls_builder.add_global_store(module, roots, *name, *value);
                 }
                 Op::LoadProp { .. } | Op::LoadPropDyn { .. } => {
                     if let Some(r) = inst.result {
                         if let Some(lu) =
                             ns_carriers.resolve_export_lookup(&peeled, module, links, &inst.op)
                         {
-                            for &sr in lu.slots.as_slice() {
-                                push_reader(mod_readers.entry(sr).or_default(), ci);
-                            }
-                            if !class_seeds.contains(&r) {
-                                derived_cls_vals.insert(r);
-                                if lu.ext_unresolved
-                                    || lu.slots.iter().any(|sr| !stored_mod_slots.contains(sr))
-                                {
-                                    may_unknown_cls.insert(r);
-                                }
-                            }
-                        } else if !class_seeds.contains(&r) {
-                            may_unknown_cls.insert(r);
-                        }
-                    }
-                }
-                Op::StoreGlobal { value, .. }
-                | Op::StoreGlobalRecord { value, .. }
-                | Op::TryStoreGlobal { value, .. } => {
-                    add_val_reader_with_peel(&mut val_readers, *value, ci);
-                }
-                Op::StoreProp { object, value, .. }
-                | Op::StoreOwnPropName { object, value, .. }
-                    if is_global_obj_val(module, peeled.get(*object)) =>
-                {
-                    add_val_reader_with_peel(&mut val_readers, *value, ci);
-                }
-                Op::TryGetGlobal { name, .. } => {
-                    push_reader(global_readers.entry(*name).or_default(), ci);
-                    if let Some(r) = inst.result
-                        && !class_seeds.contains(&r)
-                    {
-                        derived_cls_vals.insert(r);
-                        if has_dyn_global_store
-                            || global_may_unknown_cls.contains(name)
-                            || !stored_global_syms.contains(name)
-                        {
-                            may_unknown_cls.insert(r);
+                            cls_builder.add_export_slots_load(
+                                lu.slots.as_slice(),
+                                lu.ext_unresolved,
+                                r,
+                            );
+                        } else {
+                            cls_builder.mark_derived_value(r);
+                            cls_builder.seed(SlotKey::Value(r), May::open(OpenFlags::ESCAPED));
                         }
                     }
                 }
                 Op::Call { args, .. } if class_decorator_1arg_calls.contains(&iid) => {
-                    if let [arg0] = args.as_slice() {
-                        add_val_reader_with_peel(&mut val_readers, *arg0, ci);
-                    }
-                    if let Some(r) = inst.result
-                        && !class_seeds.contains(&r)
-                    {
-                        derived_cls_vals.insert(r);
+                    if let Some(r) = inst.result {
+                        if let [arg0] = args.as_slice() {
+                            cls_builder.add_copy(*arg0, r);
+                        } else {
+                            cls_builder.mark_derived_value(r);
+                        }
                     }
                 }
                 Op::Call { args, .. } => {
@@ -2225,19 +1985,15 @@ pub(crate) fn scan_arkui_v2(
                                     .then(|| args.first().copied())
                                     .flatten()
                             });
-                    if let Some(cls_arg) = dec_src {
-                        add_val_reader_with_peel(&mut val_readers, cls_arg, ci);
-                        if let Some(r) = inst.result
-                            && !class_seeds.contains(&r)
-                        {
-                            derived_cls_vals.insert(r);
-                        }
+                    if let Some(cls_arg) = dec_src
+                        && let Some(r) = inst.result
+                    {
+                        cls_builder.add_copy(cls_arg, r);
                     }
                 }
                 _ => {}
             }
         }
-
         let callable_carriers = super::accessors::CallableCarrierIndex::build(
             &peeled,
             module,
@@ -2247,7 +2003,7 @@ pub(crate) fn scan_arkui_v2(
             None,
             true,
         );
-        let mut ret_hub = super::accessors::CallReturnClassHub::build(
+        let ret_hub = super::accessors::CallReturnClassHub::build(
             &peeled,
             module,
             &callable_carriers,
@@ -2258,815 +2014,12 @@ pub(crate) fn scan_arkui_v2(
             None,
             true,
         );
-        ret_hub.register_derived_calls(
-            &class_seeds,
-            &mut derived_cls_vals,
-            None,
-            &mut may_unknown_cls,
-        );
-        let mut call_wl = Worklist::<u32>::with_domain(ret_hub.call_nodes.len());
-
-        let val_is_may_unknown_cls = |may_unk: &HashSet<ValueId>, v: ValueId| -> bool {
-            if peeled.is_nullish(module, v) || class_seeds.contains(&v) {
-                return false;
-            }
-            let pv = peeled.get(v);
-            if peeled.is_nullish(module, pv) || class_seeds.contains(&pv) {
-                return false;
-            }
-            if may_unk.contains(&v) || may_unk.contains(&pv) {
-                return true;
-            }
-            !derived_cls_vals.contains(&v) && !derived_cls_vals.contains(&pv)
-        };
-
-        if !ret_hub.is_empty() {
-            ret_hub.seed_initial_returns(
-                &peeled,
-                module,
-                &val_cls,
-                &saturated_val_cls,
-                &|v| val_is_may_unknown_cls(&may_unknown_cls, v),
-                &mut call_wl,
-            );
-        }
-
-        let mut worklist = Worklist::<u32>::with_domain(carrier_insts.len());
-        for idx_u in 0..carrier_insts.len() {
-            if let Ok(ci) = u32::try_from(idx_u) {
-                worklist.push(ci);
-            }
-        }
-
-        let notify_val_changed =
-            |v: ValueId,
-             val_readers: &DetHashMap<ValueId, Vec<u32>>,
-             wl: &mut Worklist<u32>,
-             ret_hub: &mut super::accessors::CallReturnClassHub,
-             call_wl: &mut Worklist<u32>,
-             val_cls: &HashMap<ValueId, Vec<InstId>>,
-             saturated_val_cls: &HashSet<ValueId>,
-             may_unknown_cls: &HashSet<ValueId>| {
-                if let Some(readers) = val_readers.get(&v) {
-                    wl.extend(readers.iter().copied());
-                }
-                if !ret_hub.is_empty() {
-                    ret_hub.on_val_changed(
-                        &peeled,
-                        module,
-                        v,
-                        val_cls,
-                        saturated_val_cls,
-                        &|u| val_is_may_unknown_cls(may_unknown_cls, u),
-                        call_wl,
-                    );
-                }
-            };
-
-        for pass in 0..2u8 {
-            if pass == 1 {
-                let mut ungrounded: Vec<ValueId> = derived_cls_vals
-                    .iter()
-                    .copied()
-                    .filter(|v| {
-                        !val_cls.contains_key(v)
-                            && !saturated_val_cls.contains(v)
-                            && !may_unknown_cls.contains(v)
-                    })
-                    .collect();
-                if ungrounded.is_empty() {
-                    break;
-                }
-                ungrounded.sort_unstable_by_key(|v| v.raw());
-                for v in ungrounded {
-                    may_unknown_cls.insert(v);
-                    notify_val_changed(
-                        v,
-                        &val_readers,
-                        &mut worklist,
-                        &mut ret_hub,
-                        &mut call_wl,
-                        &val_cls,
-                        &saturated_val_cls,
-                        &may_unknown_cls,
-                    );
-                }
-                if worklist.is_empty() && call_wl.is_empty() {
-                    break;
-                }
-            }
-            loop {
-                while let Some(ci) = worklist.pop() {
-                    let Some(&(_fid, class_id, iid)) = carrier_insts.get(ci as usize) else {
-                        continue;
-                    };
-                    let Some(inst) = module.inst(iid) else {
-                        continue;
-                    };
-                    match &inst.op {
-                        Op::Mov { src }
-                        | Op::ThrowUndefinedIfHole { value: src, .. }
-                        | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
-                            if let Some(r) = inst.result {
-                                let src_sat = saturated_val_cls.contains(src);
-                                let mut changed = if let Some(cs) = val_cls.get(src).cloned() {
-                                    merge_v2_class_sites(
-                                        &mut val_cls,
-                                        &mut saturated_val_cls,
-                                        r,
-                                        &cs,
-                                        src_sat,
-                                    )
-                                } else if src_sat {
-                                    merge_v2_class_sites(
-                                        &mut val_cls,
-                                        &mut saturated_val_cls,
-                                        r,
-                                        &[],
-                                        true,
-                                    )
-                                } else {
-                                    false
-                                };
-                                if !class_seeds.contains(&r)
-                                    && val_is_may_unknown_cls(&may_unknown_cls, *src)
-                                {
-                                    changed |= may_unknown_cls.insert(r);
-                                }
-                                if changed {
-                                    notify_val_changed(
-                                        r,
-                                        &val_readers,
-                                        &mut worklist,
-                                        &mut ret_hub,
-                                        &mut call_wl,
-                                        &val_cls,
-                                        &saturated_val_cls,
-                                        &may_unknown_cls,
-                                    );
-                                }
-                            }
-                        }
-                        Op::Phi { entries } => {
-                            if let Some(r) = inst.result {
-                                let mut acc = Vec::new();
-                                let mut acc_sat = false;
-                                let mut acc_unk = entries.is_empty();
-                                for entry in entries {
-                                    if entry.value == r {
-                                        continue;
-                                    }
-                                    acc_sat |= saturated_val_cls.contains(&entry.value);
-                                    acc_unk |=
-                                        val_is_may_unknown_cls(&may_unknown_cls, entry.value);
-                                    if let Some(cs) = val_cls.get(&entry.value) {
-                                        for &c in cs {
-                                            if acc.contains(&c) {
-                                                continue;
-                                            }
-                                            if acc.len() < MAX_V2_CARRIER_CLASS_SITES {
-                                                acc.push(c);
-                                            } else {
-                                                acc_sat = true;
-                                            }
-                                        }
-                                    }
-                                }
-                                let mut changed = false;
-                                if !acc.is_empty() || acc_sat {
-                                    changed |= merge_v2_class_sites(
-                                        &mut val_cls,
-                                        &mut saturated_val_cls,
-                                        r,
-                                        &acc,
-                                        acc_sat,
-                                    );
-                                }
-                                if !class_seeds.contains(&r) && acc_unk {
-                                    changed |= may_unknown_cls.insert(r);
-                                }
-                                if changed {
-                                    notify_val_changed(
-                                        r,
-                                        &val_readers,
-                                        &mut worklist,
-                                        &mut ret_hub,
-                                        &mut call_wl,
-                                        &val_cls,
-                                        &saturated_val_cls,
-                                        &may_unknown_cls,
-                                    );
-                                }
-                            }
-                        }
-                        Op::PutLexVar {
-                            slot, value, kind, ..
-                        } if *kind != LexEnvKind::Patch => {
-                            if peeled.is_nullish(module, *value) {
-                                continue;
-                            }
-                            let pv = peel_with_lex(*value);
-                            let v_sat = saturated_val_cls.contains(value)
-                                || saturated_val_cls.contains(&pv);
-                            let v_unk = val_is_may_unknown_cls(&may_unknown_cls, *value)
-                                || val_is_may_unknown_cls(&may_unknown_cls, pv);
-                            let cs_opt = val_cls.get(value).or_else(|| val_cls.get(&pv)).cloned();
-                            let eids = lex_env.env_ids_at(iid);
-                            let slot_key = (class_id, lex_kind_tag(*kind), *slot);
-
-                            let mut rec_changed = false;
-                            if cs_opt.is_some() || v_sat {
-                                rec_changed |= merge_v2_class_sites(
-                                    &mut rec_slot_lex_cls,
-                                    &mut saturated_rec_slot_lex_cls,
-                                    slot_key,
-                                    cs_opt.as_deref().unwrap_or(&[]),
-                                    v_sat,
-                                );
-                            }
-                            if v_unk {
-                                rec_changed |= rec_slot_may_unknown_cls.insert(slot_key);
-                            }
-                            if rec_changed
-                                && let Some(readers) = empty_eids_get_readers.get(&slot_key)
-                            {
-                                worklist.extend(readers.iter().copied());
-                            }
-
-                            if eids.is_empty() {
-                                let mut u_changed = false;
-                                if cs_opt.is_some() || v_sat {
-                                    u_changed |= merge_v2_class_sites(
-                                        &mut unknown_put_lex_cls,
-                                        &mut saturated_unknown_put_lex_cls,
-                                        slot_key,
-                                        cs_opt.as_deref().unwrap_or(&[]),
-                                        v_sat,
-                                    );
-                                }
-                                if v_unk {
-                                    u_changed |= unknown_put_may_unknown_cls.insert(slot_key);
-                                }
-                                if u_changed
-                                    && let Some(readers) = known_eids_get_readers.get(&slot_key)
-                                {
-                                    worklist.extend(readers.iter().copied());
-                                }
-                            } else {
-                                for &eid in eids {
-                                    let key = (eid, *slot);
-                                    let mut s_changed = false;
-                                    if cs_opt.is_some() || v_sat {
-                                        s_changed |= merge_v2_class_sites(
-                                            &mut lex_cls,
-                                            &mut saturated_lex_cls,
-                                            key,
-                                            cs_opt.as_deref().unwrap_or(&[]),
-                                            v_sat,
-                                        );
-                                    }
-                                    if v_unk {
-                                        s_changed |= lex_may_unknown_cls.insert(key);
-                                    }
-                                    if s_changed && let Some(readers) = lex_readers.get(&key) {
-                                        worklist.extend(readers.iter().copied());
-                                    }
-                                }
-                            }
-                        }
-                        Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
-                            if let Some(r) = inst.result {
-                                let eids = lex_env.env_ids_at(iid);
-                                let slot_key = (class_id, lex_kind_tag(*kind), *slot);
-                                let mut changed = false;
-                                if eids.is_empty() {
-                                    let a_sat = saturated_rec_slot_lex_cls.contains(&slot_key);
-                                    if let Some(cs) = rec_slot_lex_cls.get(&slot_key).cloned() {
-                                        changed |= merge_v2_class_sites(
-                                            &mut val_cls,
-                                            &mut saturated_val_cls,
-                                            r,
-                                            &cs,
-                                            a_sat,
-                                        );
-                                    } else if a_sat {
-                                        changed |= merge_v2_class_sites(
-                                            &mut val_cls,
-                                            &mut saturated_val_cls,
-                                            r,
-                                            &[],
-                                            true,
-                                        );
-                                    }
-                                    if !class_seeds.contains(&r)
-                                        && (rec_slot_may_unknown_cls.contains(&slot_key)
-                                            || !stored_rec_slots.contains(&slot_key))
-                                    {
-                                        changed |= may_unknown_cls.insert(r);
-                                    }
-                                } else {
-                                    for &eid in eids {
-                                        let key = (eid, *slot);
-                                        let l_sat = saturated_lex_cls.contains(&key);
-                                        if let Some(cs) = lex_cls.get(&key).cloned() {
-                                            changed |= merge_v2_class_sites(
-                                                &mut val_cls,
-                                                &mut saturated_val_cls,
-                                                r,
-                                                &cs,
-                                                l_sat,
-                                            );
-                                        } else if l_sat {
-                                            changed |= merge_v2_class_sites(
-                                                &mut val_cls,
-                                                &mut saturated_val_cls,
-                                                r,
-                                                &[],
-                                                true,
-                                            );
-                                        }
-                                    }
-                                    let u_sat = saturated_unknown_put_lex_cls.contains(&slot_key);
-                                    if let Some(cs) = unknown_put_lex_cls.get(&slot_key).cloned() {
-                                        changed |= merge_v2_class_sites(
-                                            &mut val_cls,
-                                            &mut saturated_val_cls,
-                                            r,
-                                            &cs,
-                                            u_sat,
-                                        );
-                                    } else if u_sat {
-                                        changed |= merge_v2_class_sites(
-                                            &mut val_cls,
-                                            &mut saturated_val_cls,
-                                            r,
-                                            &[],
-                                            true,
-                                        );
-                                    }
-                                    let unk_has_put = unknown_put_rec_slots.contains(&slot_key);
-                                    if !class_seeds.contains(&r)
-                                        && (unknown_put_may_unknown_cls.contains(&slot_key)
-                                            || eids.iter().any(|&eid| {
-                                                lex_may_unknown_cls.contains(&(eid, *slot))
-                                                    || (!stored_lex_slots.contains(&(eid, *slot))
-                                                        && !unk_has_put)
-                                            }))
-                                    {
-                                        changed |= may_unknown_cls.insert(r);
-                                    }
-                                }
-                                if changed {
-                                    notify_val_changed(
-                                        r,
-                                        &val_readers,
-                                        &mut worklist,
-                                        &mut ret_hub,
-                                        &mut call_wl,
-                                        &val_cls,
-                                        &saturated_val_cls,
-                                        &may_unknown_cls,
-                                    );
-                                }
-                            }
-                        }
-                        Op::StoreModuleVar { index, value } => {
-                            if peeled.is_nullish(module, *value) {
-                                continue;
-                            }
-                            let pv = peel_with_lex(*value);
-                            let v_sat = saturated_val_cls.contains(value)
-                                || saturated_val_cls.contains(&pv);
-                            let v_unk = val_is_may_unknown_cls(&may_unknown_cls, *value)
-                                || val_is_may_unknown_cls(&may_unknown_cls, pv);
-                            let sr = ModuleSlotRef {
-                                class_id,
-                                slot: *index,
-                            };
-                            let mut changed = if let Some(cs) =
-                                val_cls.get(value).or_else(|| val_cls.get(&pv)).cloned()
-                            {
-                                merge_v2_class_sites(
-                                    &mut mod_cls,
-                                    &mut saturated_mod_cls,
-                                    sr,
-                                    &cs,
-                                    v_sat,
-                                )
-                            } else if v_sat {
-                                merge_v2_class_sites(
-                                    &mut mod_cls,
-                                    &mut saturated_mod_cls,
-                                    sr,
-                                    &[],
-                                    true,
-                                )
-                            } else {
-                                false
-                            };
-                            if v_unk {
-                                changed |= mod_may_unknown_cls.insert(sr);
-                            }
-                            if changed && let Some(readers) = mod_readers.get(&sr) {
-                                worklist.extend(readers.iter().copied());
-                            }
-                        }
-                        Op::LoadModuleVar { index, kind } => {
-                            if let Some(r) = inst.result {
-                                let mut changed = false;
-                                if kind.is_local() {
-                                    let sr = ModuleSlotRef {
-                                        class_id,
-                                        slot: *index,
-                                    };
-                                    let m_sat = saturated_mod_cls.contains(&sr);
-                                    if let Some(cs) = mod_cls.get(&sr).cloned() {
-                                        changed |= merge_v2_class_sites(
-                                            &mut val_cls,
-                                            &mut saturated_val_cls,
-                                            r,
-                                            &cs,
-                                            m_sat,
-                                        );
-                                    } else if m_sat {
-                                        changed |= merge_v2_class_sites(
-                                            &mut val_cls,
-                                            &mut saturated_val_cls,
-                                            r,
-                                            &[],
-                                            true,
-                                        );
-                                    }
-                                    if !class_seeds.contains(&r)
-                                        && (mod_may_unknown_cls.contains(&sr)
-                                            || !stored_mod_slots.contains(&sr))
-                                    {
-                                        changed |= may_unknown_cls.insert(r);
-                                    }
-                                } else if let Some(t) = links.external_load(class_id, *index) {
-                                    for sr in &t.slots {
-                                        let m_sat = saturated_mod_cls.contains(sr);
-                                        if let Some(cs) = mod_cls.get(sr).cloned() {
-                                            changed |= merge_v2_class_sites(
-                                                &mut val_cls,
-                                                &mut saturated_val_cls,
-                                                r,
-                                                &cs,
-                                                m_sat,
-                                            );
-                                        } else if m_sat {
-                                            changed |= merge_v2_class_sites(
-                                                &mut val_cls,
-                                                &mut saturated_val_cls,
-                                                r,
-                                                &[],
-                                                true,
-                                            );
-                                        }
-                                    }
-                                    if !class_seeds.contains(&r)
-                                        && (t.unresolved_external
-                                            || !t.external_imports.is_empty()
-                                            || !t.namespace_classes.is_empty()
-                                            || t.slots.is_empty()
-                                            || t.slots.iter().any(|sr| {
-                                                mod_may_unknown_cls.contains(sr)
-                                                    || !stored_mod_slots.contains(sr)
-                                            }))
-                                    {
-                                        changed |= may_unknown_cls.insert(r);
-                                    }
-                                } else if !class_seeds.contains(&r) {
-                                    changed |= may_unknown_cls.insert(r);
-                                }
-                                if changed {
-                                    notify_val_changed(
-                                        r,
-                                        &val_readers,
-                                        &mut worklist,
-                                        &mut ret_hub,
-                                        &mut call_wl,
-                                        &val_cls,
-                                        &saturated_val_cls,
-                                        &may_unknown_cls,
-                                    );
-                                }
-                            }
-                        }
-                        Op::LoadProp { .. } | Op::LoadPropDyn { .. } => {
-                            if let Some(r) = inst.result {
-                                let mut changed = false;
-                                if let Some(lu) = ns_carriers
-                                    .resolve_export_lookup(&peeled, module, links, &inst.op)
-                                {
-                                    for sr in lu.slots.as_slice() {
-                                        let m_sat = saturated_mod_cls.contains(sr);
-                                        if let Some(cs) = mod_cls.get(sr).cloned() {
-                                            changed |= merge_v2_class_sites(
-                                                &mut val_cls,
-                                                &mut saturated_val_cls,
-                                                r,
-                                                &cs,
-                                                m_sat,
-                                            );
-                                        } else if m_sat {
-                                            changed |= merge_v2_class_sites(
-                                                &mut val_cls,
-                                                &mut saturated_val_cls,
-                                                r,
-                                                &[],
-                                                true,
-                                            );
-                                        }
-                                    }
-                                    if !class_seeds.contains(&r)
-                                        && (lu.ext_unresolved
-                                            || lu.slots.iter().any(|sr| {
-                                                mod_may_unknown_cls.contains(sr)
-                                                    || !stored_mod_slots.contains(sr)
-                                            }))
-                                    {
-                                        changed |= may_unknown_cls.insert(r);
-                                    }
-                                } else if !class_seeds.contains(&r) {
-                                    changed |= may_unknown_cls.insert(r);
-                                }
-                                if changed {
-                                    notify_val_changed(
-                                        r,
-                                        &val_readers,
-                                        &mut worklist,
-                                        &mut ret_hub,
-                                        &mut call_wl,
-                                        &val_cls,
-                                        &saturated_val_cls,
-                                        &may_unknown_cls,
-                                    );
-                                }
-                            }
-                        }
-                        Op::StoreGlobal { name, value }
-                        | Op::StoreGlobalRecord { name, value, .. }
-                        | Op::TryStoreGlobal { name, value } => {
-                            if peeled.is_nullish(module, *value) {
-                                continue;
-                            }
-                            let pv = peel_with_lex(*value);
-                            let v_sat = saturated_val_cls.contains(value)
-                                || saturated_val_cls.contains(&pv);
-                            let v_unk = val_is_may_unknown_cls(&may_unknown_cls, *value)
-                                || val_is_may_unknown_cls(&may_unknown_cls, pv);
-                            let mut changed = if let Some(cs) =
-                                val_cls.get(value).or_else(|| val_cls.get(&pv)).cloned()
-                            {
-                                merge_v2_class_sites(
-                                    &mut global_cls,
-                                    &mut saturated_global_cls,
-                                    *name,
-                                    &cs,
-                                    v_sat,
-                                )
-                            } else if v_sat {
-                                merge_v2_class_sites(
-                                    &mut global_cls,
-                                    &mut saturated_global_cls,
-                                    *name,
-                                    &[],
-                                    true,
-                                )
-                            } else {
-                                false
-                            };
-                            if v_unk {
-                                changed |= global_may_unknown_cls.insert(*name);
-                            }
-                            if changed && let Some(readers) = global_readers.get(name) {
-                                worklist.extend(readers.iter().copied());
-                            }
-                        }
-                        Op::StoreProp {
-                            object,
-                            name,
-                            value,
-                        }
-                        | Op::StoreOwnPropName {
-                            object,
-                            name,
-                            value,
-                            ..
-                        } if is_global_obj_val(module, peeled.get(*object)) => {
-                            if peeled.is_nullish(module, *value) {
-                                continue;
-                            }
-                            let pv = peel_with_lex(*value);
-                            let v_sat = saturated_val_cls.contains(value)
-                                || saturated_val_cls.contains(&pv);
-                            let v_unk = val_is_may_unknown_cls(&may_unknown_cls, *value)
-                                || val_is_may_unknown_cls(&may_unknown_cls, pv);
-                            let mut changed = if let Some(cs) =
-                                val_cls.get(value).or_else(|| val_cls.get(&pv)).cloned()
-                            {
-                                merge_v2_class_sites(
-                                    &mut global_cls,
-                                    &mut saturated_global_cls,
-                                    *name,
-                                    &cs,
-                                    v_sat,
-                                )
-                            } else if v_sat {
-                                merge_v2_class_sites(
-                                    &mut global_cls,
-                                    &mut saturated_global_cls,
-                                    *name,
-                                    &[],
-                                    true,
-                                )
-                            } else {
-                                false
-                            };
-                            if v_unk {
-                                changed |= global_may_unknown_cls.insert(*name);
-                            }
-                            if changed && let Some(readers) = global_readers.get(name) {
-                                worklist.extend(readers.iter().copied());
-                            }
-                        }
-                        Op::TryGetGlobal { name, .. } => {
-                            if let Some(r) = inst.result {
-                                let g_sat = saturated_global_cls.contains(name);
-                                let mut changed = if let Some(cs) = global_cls.get(name).cloned() {
-                                    merge_v2_class_sites(
-                                        &mut val_cls,
-                                        &mut saturated_val_cls,
-                                        r,
-                                        &cs,
-                                        g_sat,
-                                    )
-                                } else if g_sat {
-                                    merge_v2_class_sites(
-                                        &mut val_cls,
-                                        &mut saturated_val_cls,
-                                        r,
-                                        &[],
-                                        true,
-                                    )
-                                } else {
-                                    false
-                                };
-                                if !class_seeds.contains(&r)
-                                    && (has_dyn_global_store
-                                        || global_may_unknown_cls.contains(name)
-                                        || !stored_global_syms.contains(name))
-                                {
-                                    changed |= may_unknown_cls.insert(r);
-                                }
-                                if changed {
-                                    notify_val_changed(
-                                        r,
-                                        &val_readers,
-                                        &mut worklist,
-                                        &mut ret_hub,
-                                        &mut call_wl,
-                                        &val_cls,
-                                        &saturated_val_cls,
-                                        &may_unknown_cls,
-                                    );
-                                }
-                            }
-                        }
-                        Op::Call { args, .. } if class_decorator_1arg_calls.contains(&iid) => {
-                            if let Some(r) = inst.result
-                                && let [arg0] = args.as_slice()
-                            {
-                                let pa0 = peel_with_lex(*arg0);
-                                let a_sat = saturated_val_cls.contains(arg0)
-                                    || saturated_val_cls.contains(&pa0);
-                                let mut changed = if let Some(cs) =
-                                    val_cls.get(arg0).or_else(|| val_cls.get(&pa0)).cloned()
-                                {
-                                    merge_v2_class_sites(
-                                        &mut val_cls,
-                                        &mut saturated_val_cls,
-                                        r,
-                                        &cs,
-                                        a_sat,
-                                    )
-                                } else if a_sat {
-                                    merge_v2_class_sites(
-                                        &mut val_cls,
-                                        &mut saturated_val_cls,
-                                        r,
-                                        &[],
-                                        true,
-                                    )
-                                } else {
-                                    false
-                                };
-                                if !class_seeds.contains(&r)
-                                    && (val_is_may_unknown_cls(&may_unknown_cls, *arg0)
-                                        || val_is_may_unknown_cls(&may_unknown_cls, pa0))
-                                {
-                                    changed |= may_unknown_cls.insert(r);
-                                }
-                                if changed {
-                                    notify_val_changed(
-                                        r,
-                                        &val_readers,
-                                        &mut worklist,
-                                        &mut ret_hub,
-                                        &mut call_wl,
-                                        &val_cls,
-                                        &saturated_val_cls,
-                                        &may_unknown_cls,
-                                    );
-                                }
-                            }
-                        }
-                        Op::Call { args, .. } => {
-                            let dec_src = tslib_class_decorate_2arg_calls
-                                .get(&iid)
-                                .copied()
-                                .or_else(|| {
-                                    class_decorator_1arg_calls
-                                        .contains(&iid)
-                                        .then(|| args.first().copied())
-                                        .flatten()
-                                });
-                            if let Some(cls_arg) = dec_src
-                                && let Some(r) = inst.result
-                            {
-                                let pca = peel_with_lex(cls_arg);
-                                let a_sat = saturated_val_cls.contains(&cls_arg)
-                                    || saturated_val_cls.contains(&pca);
-                                let mut changed = if let Some(cs) =
-                                    val_cls.get(&cls_arg).or_else(|| val_cls.get(&pca)).cloned()
-                                {
-                                    merge_v2_class_sites(
-                                        &mut val_cls,
-                                        &mut saturated_val_cls,
-                                        r,
-                                        &cs,
-                                        a_sat,
-                                    )
-                                } else if a_sat {
-                                    merge_v2_class_sites(
-                                        &mut val_cls,
-                                        &mut saturated_val_cls,
-                                        r,
-                                        &[],
-                                        true,
-                                    )
-                                } else {
-                                    false
-                                };
-                                if !class_seeds.contains(&r)
-                                    && (val_is_may_unknown_cls(&may_unknown_cls, cls_arg)
-                                        || val_is_may_unknown_cls(&may_unknown_cls, pca))
-                                {
-                                    changed |= may_unknown_cls.insert(r);
-                                }
-                                if changed {
-                                    notify_val_changed(
-                                        r,
-                                        &val_readers,
-                                        &mut worklist,
-                                        &mut ret_hub,
-                                        &mut call_wl,
-                                        &val_cls,
-                                        &saturated_val_cls,
-                                        &may_unknown_cls,
-                                    );
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let Some(call_idx) = call_wl.pop() else {
-                    break;
-                };
-                if let Some(call_res) = ret_hub.eval_call(
-                    call_idx,
-                    &class_seeds,
-                    &mut val_cls,
-                    &mut saturated_val_cls,
-                    &mut may_unknown_cls,
-                ) {
-                    notify_val_changed(
-                        call_res,
-                        &val_readers,
-                        &mut worklist,
-                        &mut ret_hub,
-                        &mut call_wl,
-                        &val_cls,
-                        &saturated_val_cls,
-                        &may_unknown_cls,
-                    );
-                }
-            }
-        }
+        let cls_flow = ret_hub.solve_slot_flow(&peeled, module, cls_builder);
         callable_carriers_opt = Some(callable_carriers);
-    }
+        super::accessors::SolvedClassCarriers::from_flow(&cls_flow)
+    } else {
+        super::accessors::SolvedClassCarriers::default()
+    };
 
     let is_v2_cls_uncertain = |v: ValueId, pv: ValueId| -> bool {
         saturated_val_cls.contains(&v)
@@ -3226,17 +2179,25 @@ pub(crate) fn scan_arkui_v2(
             && let [arg0] = args.as_slice()
         {
             let pa0 = peel_with_lex(*arg0);
-            if let Some(cs) = val_cls.get(arg0).or_else(|| val_cls.get(&pa0)) {
-                for &c in cs {
-                    if matches!(
-                        dkind,
-                        ArkUiDecoratorKind::Observed | ArkUiDecoratorKind::ObservedV2
-                    ) {
-                        observed_model_classes.insert(c);
-                    }
-                    if is_view_decorator_kind(dkind) {
-                        view_decorated_classes.insert(c);
-                    }
+            let is_sat = saturated_val_cls.contains(arg0) || saturated_val_cls.contains(&pa0);
+            let known_cs = val_cls
+                .get(arg0)
+                .or_else(|| val_cls.get(&pa0))
+                .map_or(&[][..], Vec::as_slice);
+            let ov_cs = if is_sat {
+                overflow_cls_sites.as_slice()
+            } else {
+                &[][..]
+            };
+            for &c in known_cs.iter().chain(ov_cs.iter()) {
+                if matches!(
+                    dkind,
+                    ArkUiDecoratorKind::Observed | ArkUiDecoratorKind::ObservedV2
+                ) {
+                    observed_model_classes.insert(c);
+                }
+                if is_view_decorator_kind(dkind) {
+                    view_decorated_classes.insert(c);
                 }
             }
         }
@@ -3257,14 +2218,25 @@ pub(crate) fn scan_arkui_v2(
                 };
                 let p_arr = peel_with_lex(arr_v);
                 let p_cls = peel_with_lex(cls_v);
-                let Some(cs) = val_cls.get(&cls_v).or_else(|| val_cls.get(&p_cls)) else {
+                let is_sat =
+                    saturated_val_cls.contains(&cls_v) || saturated_val_cls.contains(&p_cls);
+                let known_cs = val_cls
+                    .get(&cls_v)
+                    .or_else(|| val_cls.get(&p_cls))
+                    .map_or(&[][..], Vec::as_slice);
+                if known_cs.is_empty() && !is_sat {
                     continue;
+                }
+                let ov_cs = if is_sat {
+                    overflow_cls_sites.as_slice()
+                } else {
+                    &[][..]
                 };
                 if let Some(elems) = array_elems.get(&p_arr) {
                     let mut all_elems_recognized = !array_has_dyn_write.contains(&p_arr);
                     for &ev in elems {
                         if let Some(dec) = resolve_decorator_elem(fid, ev) {
-                            for &c in cs {
+                            for &c in known_cs.iter().chain(ov_cs.iter()) {
                                 if matches!(
                                     dec.kind,
                                     ArkUiDecoratorKind::Observed | ArkUiDecoratorKind::ObservedV2
@@ -3758,9 +2730,13 @@ pub(crate) fn scan_arkui_v2(
                         ui_utils_identity_calls.insert(iid, args[0]);
                     }
                     ("Object", "getOwnPropertyDescriptor") if args.len() >= 2 => {
+                        let pa0 = peel_with_lex(args[0]);
                         if object_builtin_unmutated
                             && (resolve_proto_cls(args[0]).is_some()
-                                || val_cls.contains_key(&peel_with_lex(args[0])))
+                                || val_cls.contains_key(&args[0])
+                                || val_cls.contains_key(&pa0)
+                                || saturated_val_cls.contains(&args[0])
+                                || saturated_val_cls.contains(&pa0))
                         {
                             decorator_bookkeeping_calls.insert(iid);
                         }
@@ -4167,17 +3143,9 @@ pub(crate) fn scan_arkui_v2(
                             } if *value == ov && *kind != LexEnvKind::Patch => {
                                 let eids = lex_env.env_ids_at(iid);
                                 eids.len() == 1
-                                    && !invalid_rec_lex_slots.contains(&(
-                                        f_cid,
-                                        lex_kind_tag(*kind),
-                                        *slot,
-                                    ))
+                                    && !invalid_rec_lex_slots.contains(&(f_cid, *kind, *slot))
                                     && !invalid_patch_rec_slots.contains(&(f_cid, *slot))
-                                    && !unsafe_get_lex_slots.contains(&(
-                                        f_cid,
-                                        lex_kind_tag(*kind),
-                                        *slot,
-                                    ))
+                                    && !unsafe_get_lex_slots.contains(&(f_cid, *kind, *slot))
                                     && lex_single_val.get(&(eids[0], *slot)) == Some(&Some(pov))
                             }
                             Op::LoadProp { object, .. } => *object == ov,
@@ -5156,6 +4124,7 @@ pub(crate) fn scan_arkui_v2(
         val_cls,
         saturated_val_cls,
         may_unknown_cls,
+        overflow_cls_sites,
         proto_to_cls,
         proto_method_stores,
         class_decorator_1arg_calls,
@@ -6208,13 +5177,7 @@ impl ArkUiV2Scan {
                             }) = module.inst(iid).map(|i| &i.op)
                             {
                                 let pcal = peel_movs_and_hole_checks(module, *callee);
-                                if let Some(cs) =
-                                    self.val_cls.get(callee).or_else(|| self.val_cls.get(&pcal))
-                                {
-                                    for &c in cs {
-                                        mark_global_cls(c);
-                                    }
-                                }
+                                self.for_each_carrier_cls_site(*callee, pcal, &mut mark_global_cls);
                             }
                         }
                     }
@@ -6780,6 +5743,19 @@ impl ArkUiV2Scan {
         }
     }
 
+    fn for_each_carrier_cls_site(&self, v: ValueId, pv: ValueId, mut f: impl FnMut(InstId)) {
+        if let Some(cs) = self.val_cls.get(&v).or_else(|| self.val_cls.get(&pv)) {
+            for &c in cs {
+                f(c);
+            }
+        }
+        if self.saturated_val_cls.contains(&v) || self.saturated_val_cls.contains(&pv) {
+            for &c in &self.overflow_cls_sites {
+                f(c);
+            }
+        }
+    }
+
     fn mark_global_stored_classes(
         &self,
         module: &Module,
@@ -6787,15 +5763,7 @@ impl ArkUiV2Scan {
         mark: &mut impl FnMut(InstId),
     ) {
         let pv = peel_movs_and_hole_checks(module, stored_val);
-        if let Some(cs) = self
-            .val_cls
-            .get(&stored_val)
-            .or_else(|| self.val_cls.get(&pv))
-        {
-            for &c in cs {
-                mark(c);
-            }
-        }
+        self.for_each_carrier_cls_site(stored_val, pv, &mut *mark);
         if let Some(ValueDef::Inst(def_iid)) = module.value(pv).map(|v| v.def)
             && let Some(Op::Call {
                 callee,
@@ -6804,11 +5772,7 @@ impl ArkUiV2Scan {
             }) = module.inst(def_iid).map(|i| &i.op)
         {
             let pcal = peel_movs_and_hole_checks(module, *callee);
-            if let Some(cs) = self.val_cls.get(callee).or_else(|| self.val_cls.get(&pcal)) {
-                for &c in cs {
-                    mark(c);
-                }
-            }
+            self.for_each_carrier_cls_site(*callee, pcal, &mut *mark);
         }
     }
 
@@ -6837,10 +5801,14 @@ impl ArkUiV2Scan {
                             push_owner(&mut func_owners, cls.ctor, iid);
                             if let Some(hv) = cls.heritage {
                                 let phv = peel_movs_and_hole_checks(module, hv);
-                                if let Some(sups) =
-                                    self.val_cls.get(&hv).or_else(|| self.val_cls.get(&phv))
-                                {
-                                    super_map.insert(iid, sups.clone());
+                                let mut sups: Vec<InstId> = Vec::new();
+                                self.for_each_carrier_cls_site(hv, phv, |c| {
+                                    sups.push(c);
+                                });
+                                if !sups.is_empty() {
+                                    sups.sort_unstable_by_key(|id| id.raw());
+                                    sups.dedup();
+                                    super_map.insert(iid, sups);
                                 }
                             }
                             inst.op.for_each_class_method(module, |m| {
@@ -6958,7 +5926,12 @@ impl ArkUiV2Scan {
                     ..
                 }) => {
                     let pcal = peel_movs_and_hole_checks(module, *callee);
-                    if let Some(cs) = self.val_cls.get(callee).or_else(|| self.val_cls.get(&pcal))
+                    if !self.saturated_val_cls.contains(callee)
+                        && !self.saturated_val_cls.contains(&pcal)
+                        && !self.may_unknown_cls.contains(callee)
+                        && !self.may_unknown_cls.contains(&pcal)
+                        && let Some(cs) =
+                            self.val_cls.get(callee).or_else(|| self.val_cls.get(&pcal))
                         && !cs.is_empty()
                     {
                         !cs.iter()

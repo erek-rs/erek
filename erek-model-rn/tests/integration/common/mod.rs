@@ -198,6 +198,20 @@ impl IrTestBuilder {
         self.emit_val(block, Op::LoadConst(cid)).1
     }
 
+    pub fn intern_u32_const(&mut self, n: u32) -> ConstId {
+        let c = if i32::try_from(n).is_ok() {
+            Const::Int32(n)
+        } else {
+            Const::Number(f64::from(n).to_bits())
+        };
+        self.module.consts.intern(c)
+    }
+
+    pub fn const_u32(&mut self, block: BlockId, n: u32) -> ValueId {
+        let cid = self.intern_u32_const(n);
+        self.emit_val(block, Op::LoadConst(cid)).1
+    }
+
     pub fn const_str(&mut self, block: BlockId, s: &str) -> ValueId {
         let sym = self.module.sym.intern(s);
         let cid = self.module.consts.intern(Const::String(sym));
@@ -205,10 +219,7 @@ impl IrTestBuilder {
     }
 
     pub fn const_u32_array(&mut self, block: BlockId, elems: &[u32]) -> ValueId {
-        let items: Vec<ConstId> = elems
-            .iter()
-            .map(|&n| self.module.consts.intern(Const::Int32(n)))
-            .collect();
+        let items: Vec<ConstId> = elems.iter().map(|&n| self.intern_u32_const(n)).collect();
         let shape = self.module.consts.push_array(items);
         self.emit_val(block, Op::AllocArray { shape: Some(shape) })
             .1
@@ -395,7 +406,7 @@ impl IrTestBuilder {
     }
 
     pub fn require_id(&mut self, b: BlockId, id: u32) -> ValueId {
-        let specifier = self.const_i32(b, id);
+        let specifier = self.const_u32(b, id);
         self.emit_val(b, Op::RequireModule { specifier }).1
     }
 

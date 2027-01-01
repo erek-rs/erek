@@ -443,7 +443,6 @@ const APPROVED_CROSS_MODULE_DET_KEY_IMPLS: &[(&str, &str)] = &[
     ("erek-analysis/src/dataflow/ifds/summaries.rs", "ExitKey"),
     ("erek-analysis/src/dataflow/lex_env.rs", "ChainId"),
     ("erek-analysis/src/dataflow/lex_env.rs", "StaticEnvKey"),
-    ("erek-analysis/src/dataflow/pta/mod.rs", "LexKindKey"),
     ("erek-analysis/src/dataflow/pta/mod.rs", "Obj"),
     ("erek-analysis/src/dataflow/pta/mod.rs", "ObjLoc"),
     ("erek-analysis/src/dataflow/pta/mod.rs", "PackedCtx"),

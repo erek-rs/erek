@@ -7,7 +7,7 @@
 //! `_$$_REQUIRE` CommonJS exports (including numeric Metro IDs), 1-argument Babel
 //! interop wrappers, [`StaticLexEnvIndex`] closure slots, and `this.<field>` class
 //! properties to extract:
-//! - Static [`BridgeModuleImportSite`]s and dynamic module-lookup [`InstId`]s from
+//! - Static [`BridgeModuleImportSite`]s and dynamic module-lookup [`erek_ir::InstId`]s from
 //!   `TurboModuleRegistry.get` / `getEnforcing`, `global.__turboModuleProxy`, and
 //!   `NativeModules.<Mod>` / `NativeModules["<Mod>"]`;
 //! - [`BridgeEventListenerSite`]s from `DeviceEventEmitter` /
@@ -35,27 +35,30 @@ use erek_analysis::bridge::{
     BridgeModuleImportSite, BridgeSurface, PrepareCtx, PrepareStatus,
 };
 use erek_analysis::callgraph::{ChannelCanaryPolicy, ChannelDomain, ReactiveModelIndex};
-use erek_analysis::dataflow::{StaticLexEnvIndex, const_string_sym};
+use erek_analysis::dataflow::{
+    May, OpenFlags, SlotDomain, SlotFlowBuilder, SlotKey, StaticLexEnvIndex, const_string_sym,
+};
 use erek_analysis::lifecycle::EntryPlan;
-use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef, SpecifierPolicy};
-use erek_ir::collections::{DetHashMap, DetHashSet};
+use erek_analysis::module_link::{ModuleLinkTable, SpecifierPolicy};
+use erek_ir::collections::{DenseId, DetHashMap};
 use erek_ir::consts::ConstView;
 use erek_ir::frame::FrameSlots;
 use erek_ir::function::{FunctionData, ValueDef};
-use erek_ir::id::{ClassId, FuncId, InstId, Sym, ValueId};
+use erek_ir::id::{ClassId, FuncId, Sym, ValueId};
 use erek_ir::module::{Module, ModuleRecordKind};
-use erek_ir::op::{CallKind, LexEnvKind, Op};
+use erek_ir::op::{CallKind, Op};
+use erek_ir::query::{CarrierPolicy, FuncValueRoots, ValueRoots};
 
 use crate::lifecycle::{RnSymbols, plan_rn_entry_model, resolve_rn_callee_name_indexed};
 use crate::metro::{
     InteropCalleeIndex, const_string_from_val, const_string_sym_str, has_unrecovered_metro_work,
-    peel_closure_func, recover_metro_modules, recover_metro_modules_cow, sym_str,
+    recover_metro_modules, recover_metro_modules_cow, sym_str,
 };
 use crate::reactive::{
-    CjsFactoryShape, FuncGroupTable, FuncMovRoots, GroupIdSet, ReaderTables, RnChannelDomains,
+    CjsFactoryShape, CustomSlotInterner, FuncGroupTable, REQ_GROUP_CAP, RnChannelDomains,
     RnChannels, build_rn_reactive_index_with_lex_env_and_channels, cjs_store_parts,
-    for_each_cjs_factory, for_each_loaded_mod_slot, forward_sat_set, func_movs, merge_val_sat_set,
-    next_carrier_id, prop_key_sym, push_reader, single_passthrough_src, wake_readers,
+    for_each_cjs_factory, for_each_req_func, func_movs, is_interop_callee, is_this_param,
+    prop_key_sym,
 };
 use crate::specifier::{RN_SPECIFIER_POLICY, normalize_rn_specifier, rn_canonical_import_alias};
 
@@ -86,6 +89,11 @@ impl RnCarrierTagSet {
     }
 
     #[inline]
+    const fn singleton(tag: RnCarrierTag) -> Self {
+        Self(Self::bit(tag))
+    }
+
+    #[inline]
     const fn is_empty(self) -> bool {
         self.0 == 0
     }
@@ -109,11 +117,6 @@ impl RnCarrierTagSet {
         let changed = next != self.0;
         self.0 = next;
         changed
-    }
-
-    #[inline]
-    const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
     }
 }
 
@@ -301,7 +304,7 @@ pub fn extract_rn_bridge_surface_in_range_with_domain(
         if fd.is_external || fd.blocks.is_empty() {
             continue;
         }
-        let movs = FuncMovRoots::build(module, fd);
+        let movs = FuncValueRoots::build(module, fd, CarrierPolicy::MOVS);
         for &b in &fd.blocks {
             let Some(bb) = module.block(b) else { continue };
             for &iid in &bb.insts {
@@ -479,30 +482,6 @@ fn lookup_val_tags(
     val_tags.get(&val).copied().unwrap_or_default()
 }
 
-fn merge_val_tags(
-    val_tags: &mut DetHashMap<ValueId, RnCarrierTagSet>,
-    val: ValueId,
-    tags: RnCarrierTagSet,
-) -> bool {
-    !tags.is_empty() && val_tags.entry(val).or_default().union_with(tags)
-}
-
-fn forward_val_tags(
-    val_tags: &mut DetHashMap<ValueId, RnCarrierTagSet>,
-    src: ValueId,
-    dst: ValueId,
-) -> bool {
-    merge_val_tags(val_tags, dst, lookup_val_tags(val_tags, src))
-}
-
-fn insert_val_tag(
-    val_tags: &mut DetHashMap<ValueId, RnCarrierTagSet>,
-    val: ValueId,
-    tag: RnCarrierTag,
-) -> bool {
-    val_tags.entry(val).or_default().insert(tag)
-}
-
 fn collect_cjs_factory_shapes(
     module: &Module,
     cjs_exports: &mut DetHashMap<FuncId, CjsCarrierExports>,
@@ -552,7 +531,7 @@ fn static_inst_carrier_tags(
     fid: FuncId,
     f_cid: ClassId,
     fd: &FunctionData,
-    movs: &FuncMovRoots,
+    movs: &FuncValueRoots,
     is_metro_factory: bool,
     op: &Op,
     res: ValueId,
@@ -624,10 +603,6 @@ fn static_inst_carrier_tags(
     tags
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "export seeder resolves peeled root once and seeds the exported SSA operand directly"
-)]
 fn seed_resolved_export_val(
     module: &Module,
     links: &ModuleLinkTable,
@@ -635,22 +610,69 @@ fn seed_resolved_export_val(
     efid: FuncId,
     val: ValueId,
     peeled_val: ValueId,
-    val_tags: &mut DetHashMap<ValueId, RnCarrierTagSet>,
-    seed_vals: &mut Vec<ValueId>,
-) {
+    builder: &mut SlotFlowBuilder<BridgeSlotState>,
+) -> bool {
     if let Some(cname) =
         resolve_rn_callee_name_indexed(module, links, interop_idx, efid, peeled_val)
         && let Some(tag) = tag_for_resolved_name(&cname)
-        && insert_val_tag(val_tags, val, tag)
     {
-        seed_vals.push(val);
+        builder.seed(
+            SlotKey::Value(val),
+            BridgeSlotState::from_tags(RnCarrierTagSet::singleton(tag)),
+        );
+        true
+    } else {
+        false
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct BridgeSlotState {
     tags: RnCarrierTagSet,
-    reqs: GroupIdSet,
+    reqs: May<u32, OpenFlags>,
+}
+
+impl BridgeSlotState {
+    #[inline]
+    const fn from_tags(tags: RnCarrierTagSet) -> Self {
+        Self {
+            tags,
+            reqs: May::empty(),
+        }
+    }
+
+    #[inline]
+    const fn is_bottom(&self) -> bool {
+        self.tags.is_empty() && self.reqs.is_bottom()
+    }
+}
+
+struct BridgeSlotDomain;
+
+impl SlotDomain for BridgeSlotDomain {
+    type Fact = BridgeSlotState;
+
+    #[inline]
+    fn is_bottom(&self, fact: &Self::Fact) -> bool {
+        fact.is_bottom()
+    }
+
+    #[inline]
+    fn join_from(&self, dst: &mut Self::Fact, src: &Self::Fact) -> bool {
+        let c_tags = dst.tags.union_with(src.tags);
+        let c_reqs = dst
+            .reqs
+            .join_capped(&src.reqs, REQ_GROUP_CAP, OpenFlags::OVERFLOW);
+        c_tags || c_reqs
+    }
+}
+
+struct WatchedPropLoad {
+    psym: Sym,
+    rn_prop_tag: Option<RnCarrierTag>,
+    is_default: bool,
+    wired_overflow: bool,
+    res: ValueId,
 }
 
 fn propagate_rn_carriers(
@@ -674,17 +696,33 @@ fn propagate_rn_carriers(
         }
     }
 
+    let roots = ValueRoots::build(module, CarrierPolicy::MOVS);
+    let mut builder = SlotFlowBuilder::<BridgeSlotState>::new();
+    let mut slots = CustomSlotInterner::default();
     let mut req_groups = FuncGroupTable::default();
-    let mut val_tags: DetHashMap<ValueId, RnCarrierTagSet> = DetHashMap::default();
-    let mut req_targets: DetHashMap<ValueId, GroupIdSet> = DetHashMap::default();
-    let mut seed_vals: Vec<ValueId> = Vec::new();
-    let mut carrier_insts: Vec<(FuncId, InstId)> = Vec::new();
-    let mut this_obj_vals: DetHashSet<ValueId> = DetHashSet::default();
-    let mut global_obj_vals: DetHashSet<ValueId> = DetHashSet::default();
+    let mut prop_loads: Vec<WatchedPropLoad> = Vec::new();
+    let mut prop_loads_by_obj: DetHashMap<ValueId, Vec<u32>> = DetHashMap::default();
+    let mut new_emitters_by_callee: DetHashMap<ValueId, Vec<ValueId>> = DetHashMap::default();
+    let mut default_named_to_direct: DetHashMap<u32, FuncId> = DetHashMap::default();
+    let mut has_seed = false;
 
-    let mut readers = ReaderTables::default();
-    let mut class_prop_readers: DetHashMap<(ClassId, Sym), Vec<u32>> = DetHashMap::default();
-    let mut cjs_readers: DetHashMap<FuncId, Vec<u32>> = DetHashMap::default();
+    for &efid in &cjs_entry_funcs {
+        if let Some(static_exp) = cjs_exports.get(&efid) {
+            if !static_exp.direct_tags.is_empty() {
+                builder.seed(
+                    slots.cjs_direct(efid),
+                    BridgeSlotState::from_tags(static_exp.direct_tags),
+                );
+                has_seed = true;
+            }
+            for (&ks, &ntags) in &static_exp.named_tags {
+                if !ntags.is_empty() {
+                    builder.seed(slots.cjs_named(efid, ks), BridgeSlotState::from_tags(ntags));
+                    has_seed = true;
+                }
+            }
+        }
+    }
 
     for fid in scan_funcs {
         let Some(fd) = module.func(fid) else { continue };
@@ -716,72 +754,74 @@ fn propagate_rn_carriers(
                         &inst.op,
                         res,
                     );
-                    if merge_val_tags(&mut val_tags, res, init_tags) {
-                        seed_vals.push(res);
+                    if !init_tags.is_empty() {
+                        builder.seed(SlotKey::Value(res), BridgeSlotState::from_tags(init_tags));
+                        has_seed = true;
                     }
                 }
 
-                let Some(ci) = next_carrier_id(carrier_insts.len()) else {
+                if builder
+                    .add_standard_inst(module, links, lex_env, &roots, f_cid, iid, inst, false)
+                {
                     continue;
-                };
-                let watched = match &inst.op {
-                    Op::Mov { src } if inst.result.is_some() => Some(*src),
-                    Op::StoreModuleVar { value, .. } => Some(*value),
-                    Op::Call {
-                        callee,
-                        kind: CallKind::New | CallKind::NewSpread,
-                        ..
-                    } if inst.result.is_some() => Some(*callee),
-                    Op::PutLexVar { value, kind, .. }
-                        if *kind != LexEnvKind::Patch && !lex_env.env_ids_at(iid).is_empty() =>
-                    {
-                        Some(*value)
-                    }
+                }
+
+                match &inst.op {
                     Op::Call {
                         callee,
                         args,
                         kind: CallKind::Direct | CallKind::Dynamic,
                         ..
-                    } if inst.result.is_some()
-                        && args.len() == 1
-                        && is_interop_callee(
-                            module,
-                            links,
-                            interop_idx,
-                            fid,
-                            f_cid,
-                            movs.peel(*callee),
-                        ) =>
-                    {
-                        Some(args[0])
+                    } => {
+                        if let Some(res) = inst.result
+                            && args.len() == 1
+                            && is_interop_callee(
+                                module,
+                                links,
+                                interop_idx,
+                                fid,
+                                f_cid,
+                                fd.class_id,
+                                movs.peel(*callee),
+                            )
+                        {
+                            builder.add_copy(args[0], res);
+                        }
                     }
-                    _ => None,
-                };
-                if let Some(val) = watched {
-                    carrier_insts.push((fid, iid));
-                    readers.add_val(val, ci);
-                    continue;
-                }
-                if readers.index_common_op(inst, iid, f_cid, lex_env, links, ci) {
-                    carrier_insts.push((fid, iid));
-                    continue;
-                }
-                match &inst.op {
-                    Op::LoadProp { .. } | Op::LoadPropDyn { .. } if inst.result.is_some() => {
-                        if let Some((object, psym)) = prop_key_sym(module, &inst.op) {
-                            carrier_insts.push((fid, iid));
-                            readers.add_val(object, ci);
+                    Op::Call {
+                        callee,
+                        kind: CallKind::New | CallKind::NewSpread,
+                        ..
+                    } => {
+                        if let Some(res) = inst.result {
+                            builder.mark_derived_value(res);
+                            new_emitters_by_callee.entry(*callee).or_default().push(res);
+                        }
+                    }
+                    Op::LoadProp { .. } | Op::LoadPropDyn { .. } => {
+                        if let Some(res) = inst.result
+                            && let Some((object, psym)) = prop_key_sym(module, &inst.op)
+                        {
+                            builder.mark_derived_value(res);
                             let po = movs.peel(object);
                             if is_this_param(module, fd, po) {
-                                this_obj_vals.insert(object);
-                                push_reader(
-                                    class_prop_readers.entry((f_cid, psym)).or_default(),
-                                    ci,
-                                );
+                                builder
+                                    .add_edge(slots.class_prop(f_cid, psym), SlotKey::Value(res));
                             }
-                            if is_global_like_obj(module, fd, is_metro, po) {
-                                global_obj_vals.insert(object);
+                            let prop = sym_str(module, psym);
+                            let is_default = prop == "default";
+                            if is_default {
+                                builder.add_value_flow(object, SlotKey::Value(res));
                             }
+                            let load_idx = <u32 as DenseId>::from_index(prop_loads.len());
+                            prop_loads.push(WatchedPropLoad {
+                                psym,
+                                rn_prop_tag: (!is_default).then(|| tag_for_rn_prop(prop)).flatten(),
+                                is_default,
+                                wired_overflow: false,
+                                res,
+                            });
+                            prop_loads_by_obj.entry(object).or_default().push(load_idx);
                         }
                     }
                     Op::StoreProp { .. }
@@ -789,37 +829,53 @@ fn propagate_rn_carriers(
                     | Op::StorePropDyn { .. }
                     | Op::StoreOwnPropDyn { .. }
                     | Op::Return { value: Some(_) } => {
-                        let export_and_watch = if let Op::Return { value: Some(rv) } = &inst.op {
-                            cjs_shape.map(|_| (*rv, true, false))
-                        } else {
-                            cjs_store_parts(module, &inst.op).map(|st| {
-                                let is_this = is_this_param(module, fd, movs.peel(st.object));
-                                if is_this {
-                                    this_obj_vals.insert(st.object);
-                                }
-                                let is_cjs = cjs_shape.is_some_and(|sh| {
-                                    sh.is_direct_export(module, st.object, st.prop)
-                                        || sh.is_named_export(module, st.object, st.prop)
-                                });
-                                (st.value, is_cjs, is_this)
-                            })
-                        };
-                        if let Some((val, is_cjs, is_this)) = export_and_watch {
-                            if is_cjs {
-                                seed_resolved_export_val(
+                        if let Op::Return { value: Some(rv) } = &inst.op {
+                            if let Some(sh) = cjs_shape {
+                                has_seed |= seed_resolved_export_val(
                                     module,
                                     links,
                                     interop_idx,
                                     fid,
-                                    val,
-                                    movs.peel(val),
-                                    &mut val_tags,
-                                    &mut seed_vals,
+                                    *rv,
+                                    sh.movs.peel(*rv),
+                                    &mut builder,
                                 );
+                                builder.add_value_flow(*rv, slots.cjs_direct(fid));
                             }
-                            if is_this || is_cjs {
-                                carrier_insts.push((fid, iid));
-                                readers.add_val(val, ci);
+                        } else if let Some(st) = cjs_store_parts(module, &inst.op) {
+                            if is_this_param(module, fd, movs.peel(st.object)) {
+                                builder.add_value_flow(st.value, slots.class_prop(f_cid, st.prop));
+                            }
+                            if let Some(sh) = cjs_shape {
+                                if sh.is_direct_export(module, st.object, st.prop) {
+                                    has_seed |= seed_resolved_export_val(
+                                        module,
+                                        links,
+                                        interop_idx,
+                                        fid,
+                                        st.value,
+                                        sh.movs.peel(st.value),
+                                        &mut builder,
+                                    );
+                                    builder.add_value_flow(st.value, slots.cjs_direct(fid));
+                                } else if sh.is_named_export(module, st.object, st.prop) {
+                                    has_seed |= seed_resolved_export_val(
+                                        module,
+                                        links,
+                                        interop_idx,
+                                        fid,
+                                        st.value,
+                                        sh.movs.peel(st.value),
+                                        &mut builder,
+                                    );
+                                    let named_slot = slots.cjs_named(fid, st.prop);
+                                    builder.add_value_flow(st.value, named_slot);
+                                    if sym_str(module, st.prop) == "default"
+                                        && let SlotKey::Custom(cid) = named_slot
+                                    {
+                                        default_named_to_direct.insert(cid, fid);
+                                    }
+                                }
                             }
                         }
                     }
@@ -828,20 +884,19 @@ fn propagate_rn_carriers(
                             let targets =
                                 links.resolve_require_module(module, Some(fid), *specifier);
                             if !targets.is_empty() {
-                                let mut direct_seed = RnCarrierTagSet::default();
+                                builder.mark_derived_value(res);
                                 for &efid in &targets {
-                                    push_reader(cjs_readers.entry(efid).or_default(), ci);
-                                    if let Some(ex) = cjs_exports.get(&efid) {
-                                        direct_seed = direct_seed.union(ex.direct_tags);
-                                    }
+                                    builder.add_edge(slots.cjs_direct(efid), SlotKey::Value(res));
                                 }
-                                carrier_insts.push((fid, iid));
-                                let mut seeded = merge_val_tags(&mut val_tags, res, direct_seed);
                                 if let Some(gid) = req_groups.intern(targets) {
-                                    seeded |= req_targets.entry(res).or_default().insert(gid);
-                                }
-                                if seeded {
-                                    seed_vals.push(res);
+                                    builder.seed(
+                                        SlotKey::Value(res),
+                                        BridgeSlotState {
+                                            tags: RnCarrierTagSet::default(),
+                                            reqs: May::singleton(gid),
+                                        },
+                                    );
+                                    has_seed = true;
                                 }
                             }
                         }
@@ -852,279 +907,96 @@ fn propagate_rn_carriers(
         }
     }
 
-    if seed_vals.is_empty() {
-        return CarrierMaps { val_tags };
+    if !has_seed {
+        return CarrierMaps {
+            val_tags: DetHashMap::default(),
+        };
     }
 
-    let mut lex_slots: DetHashMap<(u32, u16), BridgeSlotState> = DetHashMap::default();
-    let mut mod_slots: DetHashMap<ModuleSlotRef, BridgeSlotState> = DetHashMap::default();
-    let mut class_prop_tags: DetHashMap<(ClassId, Sym), RnCarrierTagSet> = DetHashMap::default();
-    let mut subscribed_cjs: DetHashSet<(u32, FuncId)> = DetHashSet::default();
-    let mut worklist = readers.init_worklist(&seed_vals, carrier_insts.len());
-
-    while let Some(ci) = worklist.pop() {
-        let Some(&(fid, iid)) = carrier_insts.get(ci as usize) else {
-            continue;
-        };
-        let Some(fd) = module.func(fid) else { continue };
-        let Some(inst) = module.inst(iid) else {
-            continue;
-        };
-        let f_cid = links.func_class(fid).unwrap_or(fd.class_id);
-        if let Some(src) = single_passthrough_src(&inst.op) {
-            if let Some(res) = inst.result
-                && (forward_val_tags(&mut val_tags, src, res)
-                    | forward_sat_set(&mut req_targets, src, res))
-            {
-                wake_readers(readers.val.get(&res), &mut worklist);
+    let domain = BridgeSlotDomain;
+    let mut req_targets_buf: Vec<FuncId> = Vec::new();
+    let flow = builder.solve_with_hook(module, &roots, &domain, |slot_key, runtime| {
+        if let SlotKey::Custom(cid) = slot_key {
+            if let Some(&efid) = default_named_to_direct.get(&cid) {
+                let tags = runtime.get(slot_key).tags;
+                if !tags.is_empty() {
+                    runtime.join_into(slots.cjs_direct(efid), &BridgeSlotState::from_tags(tags));
+                }
             }
-            continue;
+            return;
         }
-        match &inst.op {
-            Op::Phi { entries } => {
-                if let Some(res) = inst.result {
-                    let mut changed = false;
-                    for entry in entries {
-                        changed |= forward_val_tags(&mut val_tags, entry.value, res);
-                        changed |= forward_sat_set(&mut req_targets, entry.value, res);
-                    }
-                    if changed {
-                        wake_readers(readers.val.get(&res), &mut worklist);
-                    }
-                }
+        let SlotKey::Value(val) = slot_key else {
+            return;
+        };
+        if let Some(load_indices) = prop_loads_by_obj.get(&val) {
+            let (obj_tags, is_overflow, has_reqs) = {
+                let st = runtime.get(slot_key);
+                (st.tags, st.reqs.has_overflow(), st.reqs.has_any_candidate())
+            };
+            let any_unwired = has_reqs
+                && load_indices.iter().any(|&i| {
+                    prop_loads
+                        .get(i as usize)
+                        .is_some_and(|l| !l.wired_overflow)
+                });
+            req_targets_buf.clear();
+            if any_unwired {
+                for_each_req_func(
+                    &runtime.get(slot_key).reqs,
+                    &req_groups,
+                    &cjs_entry_funcs,
+                    |efid| req_targets_buf.push(efid),
+                );
             }
-            Op::LoadProp { .. } | Op::LoadPropDyn { .. } => {
-                if let Some(res) = inst.result
-                    && let Some((object, psym)) = prop_key_sym(module, &inst.op)
+            for &lidx in load_indices {
+                let Some(load) = prop_loads.get_mut(lidx as usize) else {
+                    continue;
+                };
+                if let Some(tag) = load.rn_prop_tag
+                    && obj_tags.contains(RnCarrierTag::ReactNativePkg)
                 {
-                    let prop = sym_str(module, psym);
-                    let obj_tags = lookup_val_tags(&val_tags, object);
-                    let mut changed = false;
+                    runtime.join_into(
+                        SlotKey::Value(load.res),
+                        &BridgeSlotState::from_tags(RnCarrierTagSet::singleton(tag)),
+                    );
+                }
+                if has_reqs && !load.wired_overflow {
+                    if is_overflow {
+                        load.wired_overflow = true;
+                    }
+                    let dst = SlotKey::Value(load.res);
+                    for &efid in &req_targets_buf {
+                        runtime.add_edge(slots.cjs_named(efid, load.psym), dst);
+                        if load.is_default {
+                            runtime.add_edge(slots.cjs_direct(efid), dst);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(emitter_results) = new_emitters_by_callee.get(&val)
+            && runtime
+                .get(slot_key)
+                .tags
+                .contains(RnCarrierTag::NativeEventEmitter)
+        {
+            let nee_fact = BridgeSlotState::from_tags(RnCarrierTagSet::singleton(
+                RnCarrierTag::NativeEventEmitter,
+            ));
+            for &res in emitter_results {
+                runtime.join_into(SlotKey::Value(res), &nee_fact);
+            }
+        }
+    });
 
-                    if prop == "default" {
-                        changed |= merge_val_tags(&mut val_tags, res, obj_tags);
-                        changed |= forward_sat_set(&mut req_targets, object, res);
-                    } else if let Some(tag) = tag_for_rn_prop(prop)
-                        && (global_obj_vals.contains(&object)
-                            || obj_tags.contains(RnCarrierTag::ReactNativePkg))
-                    {
-                        changed |= insert_val_tag(&mut val_tags, res, tag);
-                    }
-
-                    if let Some(rset) = req_targets.get(&object) {
-                        rset.for_each_func(&req_groups, &cjs_entry_funcs, |efid| {
-                            if subscribed_cjs.insert((ci, efid)) {
-                                cjs_readers.entry(efid).or_default().push(ci);
-                            }
-                            if let Some(ex) = cjs_exports.get(&efid) {
-                                if let Some(&ntags) = ex.named_tags.get(&psym) {
-                                    changed |= merge_val_tags(&mut val_tags, res, ntags);
-                                }
-                                if prop == "default" {
-                                    changed |= merge_val_tags(&mut val_tags, res, ex.direct_tags);
-                                }
-                            }
-                        });
-                    }
-
-                    if this_obj_vals.contains(&object)
-                        && let Some(&ctags) = class_prop_tags.get(&(f_cid, psym))
-                    {
-                        changed |= merge_val_tags(&mut val_tags, res, ctags);
-                    }
-
-                    if changed {
-                        wake_readers(readers.val.get(&res), &mut worklist);
-                    }
-                }
-            }
-            Op::StoreProp { .. }
-            | Op::StoreOwnPropName { .. }
-            | Op::StorePropDyn { .. }
-            | Op::StoreOwnPropDyn { .. }
-            | Op::Return { value: Some(_) } => {
-                let mut direct_export_val = None;
-                if let Op::Return { value: Some(rv) } = &inst.op {
-                    if cjs_shapes.contains_key(&fid) {
-                        direct_export_val = Some(*rv);
-                    }
-                } else if let Some(st) = cjs_store_parts(module, &inst.op) {
-                    let ts = lookup_val_tags(&val_tags, st.value);
-                    if this_obj_vals.contains(&st.object)
-                        && !ts.is_empty()
-                        && class_prop_tags
-                            .entry((f_cid, st.prop))
-                            .or_default()
-                            .union_with(ts)
-                    {
-                        wake_readers(class_prop_readers.get(&(f_cid, st.prop)), &mut worklist);
-                    }
-                    if let Some(shape) = cjs_shapes.get(&fid) {
-                        if shape.is_direct_export(module, st.object, st.prop) {
-                            direct_export_val = Some(st.value);
-                        } else if shape.is_named_export(module, st.object, st.prop)
-                            && !ts.is_empty()
-                        {
-                            let dst = cjs_exports.entry(fid).or_default();
-                            let mut changed =
-                                dst.named_tags.entry(st.prop).or_default().union_with(ts);
-                            if sym_str(module, st.prop) == "default" {
-                                changed |= dst.direct_tags.union_with(ts);
-                            }
-                            if changed {
-                                wake_readers(cjs_readers.get(&fid), &mut worklist);
-                            }
-                        }
-                    }
-                }
-                if let Some(ev) = direct_export_val
-                    && merge_cjs_direct_export(
-                        fid,
-                        ci,
-                        lookup_val_tags(&val_tags, ev),
-                        req_targets.get(&ev),
-                        &req_groups,
-                        &cjs_entry_funcs,
-                        &mut cjs_exports,
-                        &mut subscribed_cjs,
-                        &mut cjs_readers,
-                    )
-                {
-                    wake_readers(cjs_readers.get(&fid), &mut worklist);
-                }
-            }
-            Op::Call {
-                callee,
-                kind: CallKind::New | CallKind::NewSpread,
-                ..
-            } => {
-                if let Some(res) = inst.result
-                    && lookup_val_tags(&val_tags, *callee)
-                        .contains(RnCarrierTag::NativeEventEmitter)
-                    && insert_val_tag(&mut val_tags, res, RnCarrierTag::NativeEventEmitter)
-                {
-                    wake_readers(readers.val.get(&res), &mut worklist);
-                }
-            }
-            Op::PutLexVar {
-                slot, value, kind, ..
-            } if *kind != LexEnvKind::Patch => {
-                let ts = lookup_val_tags(&val_tags, *value);
-                let rs = req_targets.get(value).filter(|s| !s.is_empty());
-                if !ts.is_empty() || rs.is_some() {
-                    for &eid in lex_env.env_ids_at(iid) {
-                        let dst = lex_slots.entry((eid, *slot)).or_default();
-                        if dst.tags.union_with(ts) | rs.is_some_and(|s| dst.reqs.merge_set(s)) {
-                            wake_readers(readers.lex.get(&(eid, *slot)), &mut worklist);
-                        }
-                    }
-                }
-            }
-            Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
-                if let Some(res) = inst.result {
-                    let mut changed = false;
-                    for &eid in lex_env.env_ids_at(iid) {
-                        if let Some(st) = lex_slots.get(&(eid, *slot)) {
-                            changed |= merge_val_tags(&mut val_tags, res, st.tags)
-                                | merge_val_sat_set(&mut req_targets, res, &st.reqs);
-                        }
-                    }
-                    if changed {
-                        wake_readers(readers.val.get(&res), &mut worklist);
-                    }
-                }
-            }
-            Op::StoreModuleVar { index, value } => {
-                let ts = lookup_val_tags(&val_tags, *value);
-                let rs = req_targets.get(value).filter(|s| !s.is_empty());
-                if !ts.is_empty() || rs.is_some() {
-                    let sr = ModuleSlotRef {
-                        class_id: f_cid,
-                        slot: *index,
-                    };
-                    let dst = mod_slots.entry(sr).or_default();
-                    if dst.tags.union_with(ts) | rs.is_some_and(|s| dst.reqs.merge_set(s)) {
-                        wake_readers(readers.module.get(&sr), &mut worklist);
-                    }
-                }
-            }
-            Op::LoadModuleVar { index, kind } => {
-                if let Some(res) = inst.result {
-                    let mut changed = false;
-                    for_each_loaded_mod_slot(links, f_cid, *index, kind.is_local(), |sr| {
-                        if let Some(st) = mod_slots.get(&sr) {
-                            changed |= merge_val_tags(&mut val_tags, res, st.tags)
-                                | merge_val_sat_set(&mut req_targets, res, &st.reqs);
-                        }
-                    });
-                    if changed {
-                        wake_readers(readers.val.get(&res), &mut worklist);
-                    }
-                }
-            }
-            Op::RequireModule { specifier } => {
-                if let Some(res) = inst.result {
-                    let mut changed = false;
-                    for efid in links.resolve_require_module(module, Some(fid), *specifier) {
-                        if let Some(ex) = cjs_exports.get(&efid) {
-                            changed |= merge_val_tags(&mut val_tags, res, ex.direct_tags);
-                        }
-                    }
-                    if changed {
-                        wake_readers(readers.val.get(&res), &mut worklist);
-                    }
-                }
-            }
-            _ => {}
+    let mut val_tags: DetHashMap<ValueId, RnCarrierTagSet> = DetHashMap::default();
+    for (val, state) in flow.iter_values() {
+        if !state.tags.is_empty() {
+            val_tags.insert(val, state.tags);
         }
     }
 
     CarrierMaps { val_tags }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "CJS re-export merger expands interned require groups and updates subscriptions in place"
-)]
-fn merge_cjs_direct_export(
-    entry_func: FuncId,
-    ci: u32,
-    tags: RnCarrierTagSet,
-    reexport_reqs: Option<&GroupIdSet>,
-    req_groups: &FuncGroupTable,
-    all_cjs_entries: &[FuncId],
-    cjs_exports: &mut DetHashMap<FuncId, CjsCarrierExports>,
-    subscribed_cjs: &mut DetHashSet<(u32, FuncId)>,
-    cjs_readers: &mut DetHashMap<FuncId, Vec<u32>>,
-) -> bool {
-    let mut changed = !tags.is_empty()
-        && cjs_exports
-            .entry(entry_func)
-            .or_default()
-            .direct_tags
-            .union_with(tags);
-    if let Some(rset) = reexport_reqs {
-        rset.for_each_func(req_groups, all_cjs_entries, |target_efid| {
-            if target_efid == entry_func {
-                return;
-            }
-            if subscribed_cjs.insert((ci, target_efid)) {
-                cjs_readers.entry(target_efid).or_default().push(ci);
-            }
-            if let Some(src_ex) = cjs_exports.get(&target_efid).cloned() {
-                let dst = cjs_exports.entry(entry_func).or_default();
-                if !src_ex.direct_tags.is_empty() {
-                    changed |= dst.direct_tags.union_with(src_ex.direct_tags);
-                }
-                for (psym, ptags) in src_ex.named_tags {
-                    if !ptags.is_empty() {
-                        changed |= dst.named_tags.entry(psym).or_default().union_with(ptags);
-                    }
-                }
-            }
-        });
-    }
-    changed
 }
 
 fn is_native_modules_object(
@@ -1149,49 +1021,6 @@ fn is_native_modules_object(
     })
 }
 
-fn is_interop_callee(
-    module: &Module,
-    links: &ModuleLinkTable,
-    interop_idx: &mut InteropCalleeIndex<'_>,
-    caller: FuncId,
-    owner_cid: ClassId,
-    callee: ValueId,
-) -> bool {
-    if interop_idx
-        .classify_callee(Some(owner_cid), callee)
-        .is_some()
-    {
-        return true;
-    }
-    if let Some(target_fid) = peel_closure_func(module, callee)
-        && let Some(fd) = module.func(target_fid)
-        && is_interop_wrapper_name(sym_str(module, fd.name))
-    {
-        return true;
-    }
-    resolve_rn_callee_name_indexed(module, links, interop_idx, caller, callee)
-        .is_some_and(|c| is_interop_wrapper_name(&c))
-}
-
-fn is_interop_wrapper_name(name: &str) -> bool {
-    matches!(
-        name,
-        "_interopRequireDefault"
-            | "_interopRequireWildcard"
-            | "interopRequireDefault"
-            | "interopRequireWildcard"
-            | "importDefault"
-            | "importAll"
-            | "_$$_IMPORT_DEFAULT"
-            | "_$$_IMPORT_ALL"
-    ) || name.ends_with("._interopRequireDefault")
-        || name.ends_with("._interopRequireWildcard")
-        || name.ends_with(".interopRequireDefault")
-        || name.ends_with(".interopRequireWildcard")
-        || name.ends_with(".importDefault")
-        || name.ends_with(".importAll")
-}
-
 fn inst_prop_load(module: &Module, root: ValueId) -> Option<(ValueId, &str)> {
     let ValueDef::Inst(iid) = module.value(root)?.def else {
         return None;
@@ -1206,7 +1035,7 @@ fn inst_prop_load(module: &Module, root: ValueId) -> Option<(ValueId, &str)> {
 fn is_turbo_lookup_call(
     module: &Module,
     callee_root: ValueId,
-    movs: &FuncMovRoots,
+    movs: &FuncValueRoots,
     cname: Option<&str>,
     val_tags: &DetHashMap<ValueId, RnCarrierTagSet>,
 ) -> bool {
@@ -1391,15 +1220,6 @@ fn is_global_like_obj(
             }
             _ => false,
         },
-        _ => false,
-    }
-}
-
-fn is_this_param(module: &Module, fd: &FunctionData, val: ValueId) -> bool {
-    match module.value(val).map(|v| v.def) {
-        Some(ValueDef::Param(slot)) => {
-            FrameSlots::of(module, fd).this_index() == Some(slot as usize)
-        }
         _ => false,
     }
 }

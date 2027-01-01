@@ -5,14 +5,15 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use erek_analysis::callgraph::reactive::{ChannelApiCall, peel_callable_func};
-use erek_analysis::dataflow::{const_string_sym, is_definitely_pure_primitive_val};
-use erek_analysis::module_link::ModuleSlotRef;
-use erek_ir::collections::{DetHashMap, Worklist};
+use erek_analysis::dataflow::{
+    May, MayDomain, OpenFlags, SlotFlowBuilder, SlotKey, const_string_sym,
+    is_definitely_pure_primitive_val,
+};
+use erek_ir::collections::{DetHashMap, DetHashSet, Worklist};
 use erek_ir::{
-    CallKind, ClassId, FuncId, FunctionKind, InstId, LexEnvKind, Op, Sym, ValueDef, ValueId,
+    CallKind, EnvBase, FuncId, FunctionKind, InstId, LexEnvKind, Op, Sym, ValueDef, ValueId,
 };
 
-use super::lex_kind_tag;
 use super::sdk::{SdkStorageCtx, SdkSuperResult};
 use super::view_methods::{
     ViewFamilyMemberIndex, ViewThisCarriers, build_class_sub_sites, compute_view_this_vals,
@@ -824,85 +825,17 @@ pub(super) fn propagate_storage_handles(
     }
 
     if !confirmed_ls_vals.is_empty() {
-        // Exact sparse worklist solver over the finite monotone `(may_ls, may_non_ls)` lattice
-        // with unified `O(|Module|)` complete-writer-poisoned `(ClassId, kind_tag, slot)`
-        // record-slot summaries (`#166`).
-        let mut may_ls_vals: HashSet<ValueId> = ls_base_seeds.clone();
-        let mut may_non_ls_vals: HashSet<ValueId> = HashSet::new();
-        let mut derived_vals: HashSet<ValueId> = HashSet::new();
-        let mut stored_lex_slots: HashSet<(u32, u16)> = HashSet::new();
-        let mut stored_rec_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
-        let mut unknown_put_rec_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
-        let mut has_non_null_mod_store: HashSet<ModuleSlotRef> = HashSet::new();
-        let mut has_sdk_fam_prop_store: HashSet<(u32, Sym)> = HashSet::new();
-
-        // Pass A: Complete the full store pre-index over ALL functions/carriers BEFORE
-        // computing unstored-read `may_non_ls` seeds so child-before-parent `FuncId` order
-        // never spuriously seeds `may_non_ls = true`.
-        for &(class_id, iid) in carrier_insts {
-            let Some(inst) = module.inst(iid) else {
-                continue;
-            };
-            match &inst.op {
-                Op::PutLexVar {
-                    slot, value, kind, ..
-                } if *kind != LexEnvKind::Patch => {
-                    if !peeled.is_nullish(module, *value) {
-                        let slot_key = (class_id, lex_kind_tag(*kind), *slot);
-                        stored_rec_slots.insert(slot_key);
-                        let eids = lex_env.env_ids_at(iid);
-                        if eids.is_empty() {
-                            unknown_put_rec_slots.insert(slot_key);
-                        } else {
-                            for &eid in eids {
-                                stored_lex_slots.insert((eid, *slot));
-                            }
-                        }
-                    }
-                }
-                Op::StoreModuleVar { index, value }
-                    if links.has_multi_record_esm() && !peeled.is_nullish(module, *value) =>
-                {
-                    has_non_null_mod_store.insert(ModuleSlotRef {
-                        class_id,
-                        slot: *index,
-                    });
-                }
-                _ => {}
-            }
+        let roots = peeled.guard_roots();
+        let mut builder: SlotFlowBuilder<May<u8>> = SlotFlowBuilder::new();
+        let mut sorted_seeds: Vec<ValueId> = ls_base_seeds.iter().copied().collect();
+        sorted_seeds.sort_unstable_by_key(|v| v.raw());
+        for v in sorted_seeds {
+            builder.seed_base_value(v, May::singleton(1u8));
         }
 
-        let mut val_readers: DetHashMap<ValueId, Vec<u32>> = DetHashMap::default();
-        let mut lex_readers: DetHashMap<(u32, u16), Vec<u32>> = DetHashMap::default();
-        let mut empty_eids_get_readers: DetHashMap<(ClassId, u8, u16), Vec<u32>> =
-            DetHashMap::default();
-        let mut known_eids_get_readers: DetHashMap<(ClassId, u8, u16), Vec<u32>> =
-            DetHashMap::default();
-        let mut mod_readers: DetHashMap<ModuleSlotRef, Vec<u32>> = DetHashMap::default();
-        let mut sdk_fam_prop_readers: DetHashMap<(u32, Sym), Vec<u32>> = DetHashMap::default();
-
-        let push_reader = |list: &mut Vec<u32>, ci: u32| {
-            if list.last() != Some(&ci) {
-                list.push(ci);
-            }
-        };
-        let mut add_val_reader = |v: ValueId, ci: u32| {
-            push_reader(val_readers.entry(v).or_default(), ci);
-            let pv = peeled.get(v);
-            if pv != v {
-                push_reader(val_readers.entry(pv).or_default(), ci);
-            }
-        };
-
-        let n_carriers = carrier_insts.len();
-        let n_prop_stores = sdk_prop_stores.len();
-        let n_prop_loads = cand_sdk_prop_loads.len();
-
-        for (idx_u, &(class_id, iid)) in carrier_insts.iter().enumerate() {
+        let multi_esm = links.has_multi_record_esm();
+        for &(class_id, iid) in carrier_insts {
             let Some(inst) = module.inst(iid) else {
-                continue;
-            };
-            let Ok(ci) = u32::try_from(idx_u) else {
                 continue;
             };
             match &inst.op {
@@ -910,109 +843,93 @@ pub(super) fn propagate_storage_handles(
                 | Op::ThrowUndefinedIfHole { value: src, .. }
                 | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
                     if let Some(r) = inst.result {
-                        add_val_reader(*src, ci);
-                        if !ls_base_seeds.contains(&r) {
-                            derived_vals.insert(r);
-                        }
+                        builder.add_copy(*src, r);
                     }
                 }
                 Op::Phi { entries } => {
                     if let Some(r) = inst.result {
-                        for e in entries {
-                            if e.value != r {
-                                add_val_reader(e.value, ci);
-                            }
-                        }
-                        if !ls_base_seeds.contains(&r) {
-                            if entries.is_empty() {
-                                may_non_ls_vals.insert(r);
-                            } else {
-                                derived_vals.insert(r);
-                            }
-                        }
+                        builder.add_phi(entries, r);
                     }
                 }
-                Op::PutLexVar { value, kind, .. } if *kind != LexEnvKind::Patch => {
-                    add_val_reader(*value, ci);
+                Op::PutLexVar {
+                    slot, value, kind, ..
+                } if *kind != LexEnvKind::Patch => {
+                    builder.add_lex_put_eids(
+                        module,
+                        roots,
+                        class_id,
+                        *kind,
+                        *slot,
+                        *value,
+                        lex_env.env_ids_at(iid),
+                    );
                 }
-                Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
+                Op::GetLexVar {
+                    env, slot, kind, ..
+                } if *kind != LexEnvKind::Patch => {
                     if let Some(r) = inst.result {
                         let eids = lex_env.env_ids_at(iid);
-                        let slot_key = (class_id, lex_kind_tag(*kind), *slot);
-                        if eids.is_empty() {
-                            push_reader(empty_eids_get_readers.entry(slot_key).or_default(), ci);
-                            if !ls_base_seeds.contains(&r) {
-                                may_non_ls_vals.insert(r);
-                            }
-                        } else {
-                            for &eid in eids {
-                                push_reader(lex_readers.entry((eid, *slot)).or_default(), ci);
-                            }
-                            push_reader(known_eids_get_readers.entry(slot_key).or_default(), ci);
-                        }
-                        if !ls_base_seeds.contains(&r) {
-                            derived_vals.insert(r);
+                        builder.add_lex_get_eids(
+                            class_id,
+                            *kind,
+                            *slot,
+                            matches!(env, EnvBase::Value(_)),
+                            r,
+                            eids,
+                        );
+                        if eids.is_empty() && !ls_base_seeds.contains(&r) {
+                            builder.seed(SlotKey::Value(r), May::open(OpenFlags::ESCAPED));
                         }
                     }
                 }
-                Op::StoreModuleVar { value, .. } if links.has_multi_record_esm() => {
-                    add_val_reader(*value, ci);
+                Op::StoreModuleVar { index, value } if multi_esm => {
+                    builder.add_module_store(module, roots, class_id, *index, *value);
                 }
-                Op::LoadModuleVar { index, kind } if links.has_multi_record_esm() => {
+                Op::LoadModuleVar { index, kind } if multi_esm => {
                     if let Some(r) = inst.result {
-                        let eligible = if kind.is_local() {
-                            push_reader(
-                                mod_readers
-                                    .entry(ModuleSlotRef {
-                                        class_id,
-                                        slot: *index,
-                                    })
-                                    .or_default(),
-                                ci,
-                            );
-                            true
-                        } else if let Some(t) = links.external_load(class_id, *index)
-                            && !t.unresolved_external
-                            && t.namespace_classes.is_empty()
-                            && !t.slots.is_empty()
-                        {
-                            for &sr in &t.slots {
-                                push_reader(mod_readers.entry(sr).or_default(), ci);
-                            }
-                            true
-                        } else {
-                            false
-                        };
-                        if !ls_base_seeds.contains(&r) {
-                            if eligible {
-                                derived_vals.insert(r);
-                            } else {
-                                may_non_ls_vals.insert(r);
-                            }
-                        }
+                        builder.add_module_load(links, class_id, *index, kind.is_local(), r);
                     }
                 }
                 _ => {}
             }
         }
 
-        for (si, &(ref owners, prop, val, _force_bad)) in sdk_prop_stores.iter().enumerate() {
-            if let Ok(ci) = u32::try_from(n_carriers + si) {
-                add_val_reader(val, ci);
-                for &cs in owners {
-                    if let Some(&fam_id) = cls_family.get(&cs) {
-                        has_sdk_fam_prop_store.insert((fam_id, prop));
-                    }
+        let mut fam_prop_intern: DetHashMap<(u32, Sym), u32> = DetHashMap::default();
+        let mut next_fam_prop_id: u32 = 0;
+        let mut intern_fam_prop = |fam_id: u32, prop: Sym| -> Option<u32> {
+            if let Some(&id) = fam_prop_intern.get(&(fam_id, prop)) {
+                return Some(id);
+            }
+            let id = next_fam_prop_id;
+            next_fam_prop_id = next_fam_prop_id.checked_add(1)?;
+            fam_prop_intern.insert((fam_id, prop), id);
+            Some(id)
+        };
+
+        let mut stored_fam_props: DetHashSet<u32> = DetHashSet::default();
+        for &(ref owners, prop, val, force_bad) in &sdk_prop_stores {
+            for &cs in owners {
+                let Some(&fam_id) = cls_family.get(&cs) else {
+                    continue;
+                };
+                let Some(cid) = intern_fam_prop(fam_id, prop) else {
+                    continue;
+                };
+                let slot = SlotKey::Custom(cid);
+                stored_fam_props.insert(cid);
+                if force_bad {
+                    builder.seed(slot, May::open(OpenFlags::ESCAPED));
+                } else {
+                    builder.mark_derived_slot(slot);
+                    builder.add_value_flow(val, slot);
                 }
             }
         }
 
-        let mut prop_load_family_ids: Vec<(bool, Vec<u32>)> = Vec::with_capacity(n_prop_loads);
-        for (li, &(_load_iid, r, prop, ref owners)) in cand_sdk_prop_loads.iter().enumerate() {
-            let Ok(ci) = u32::try_from(n_carriers + n_prop_stores + li) else {
-                prop_load_family_ids.push((false, Vec::new()));
+        for &(_load_iid, r, prop, ref owners) in &cand_sdk_prop_loads {
+            if ls_base_seeds.contains(&r) {
                 continue;
-            };
+            }
             let mut static_ok = !owners.is_empty();
             let mut fam_ids: Vec<u32> = Vec::with_capacity(owners.len());
             for &cs in owners {
@@ -1027,343 +944,40 @@ pub(super) fn propagate_storage_handles(
                 }
                 if !fam_ids.contains(&fam_id) {
                     debug_assert!(!family_members[fam_id as usize].is_empty());
-                    push_reader(sdk_fam_prop_readers.entry((fam_id, prop)).or_default(), ci);
                     fam_ids.push(fam_id);
                 }
             }
-            if !ls_base_seeds.contains(&r) {
-                if static_ok {
-                    derived_vals.insert(r);
-                } else {
-                    may_non_ls_vals.insert(r);
-                }
+            builder.mark_derived_value(r);
+            if !static_ok {
+                builder.seed(SlotKey::Value(r), May::open(OpenFlags::ESCAPED));
+                continue;
             }
-            prop_load_family_ids.push((static_ok, fam_ids));
-        }
-
-        let val_is_may_ls = |may_ls: &HashSet<ValueId>, v: ValueId| -> bool {
-            let pv = peeled.get(v);
-            may_ls.contains(&v) || may_ls.contains(&pv)
-        };
-        let val_is_may_non_ls = |may_non_ls: &HashSet<ValueId>, v: ValueId| -> bool {
-            let pv = peeled.get(v);
-            if ls_base_seeds.contains(&v)
-                || ls_base_seeds.contains(&pv)
-                || peeled.is_nullish(module, v)
-                || peeled.is_nullish(module, pv)
-            {
-                return false;
-            }
-            if may_non_ls.contains(&v) || may_non_ls.contains(&pv) {
-                return true;
-            }
-            !derived_vals.contains(&v) && !derived_vals.contains(&pv)
-        };
-
-        let mut ls_lex_slots: HashSet<(u32, u16)> = HashSet::new();
-        let mut non_ls_lex_slots: HashSet<(u32, u16)> = HashSet::new();
-        let mut rec_ls_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
-        let mut rec_non_ls_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
-        let mut unknown_put_ls_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
-        let mut unknown_put_non_ls_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
-        let mut ls_mod_slots: HashSet<ModuleSlotRef> = HashSet::new();
-        let mut non_ls_mod_slots: HashSet<ModuleSlotRef> = HashSet::new();
-        let mut ls_sdk_fam_prop: HashSet<(u32, Sym)> = HashSet::new();
-        let mut non_ls_sdk_fam_prop: HashSet<(u32, Sym)> = HashSet::new();
-
-        let total_nodes = n_carriers + n_prop_stores + n_prop_loads;
-        let mut worklist = Worklist::<u32>::with_domain(total_nodes);
-        for idx_u in 0..total_nodes {
-            if let Ok(ci) = u32::try_from(idx_u) {
-                worklist.push(ci);
-            }
-        }
-
-        let wake_val =
-            |v: ValueId, val_readers: &DetHashMap<ValueId, Vec<u32>>, wl: &mut Worklist<u32>| {
-                if let Some(readers) = val_readers.get(&v) {
-                    wl.extend(readers.iter().copied());
-                }
-            };
-
-        for pass in 0..2u8 {
-            if pass == 1 {
-                let mut ungrounded: Vec<ValueId> = derived_vals
-                    .iter()
-                    .copied()
-                    .filter(|v| !may_ls_vals.contains(v) && !may_non_ls_vals.contains(v))
-                    .collect();
-                if ungrounded.is_empty() {
-                    break;
-                }
-                ungrounded.sort_unstable_by_key(|v| v.raw());
-                for v in ungrounded {
-                    may_non_ls_vals.insert(v);
-                    wake_val(v, &val_readers, &mut worklist);
-                }
-            }
-            while let Some(ci) = worklist.pop() {
-                let idx_u = ci as usize;
-                if idx_u < n_carriers {
-                    let Some(&(class_id, iid)) = carrier_insts.get(idx_u) else {
-                        continue;
-                    };
-                    let Some(inst) = module.inst(iid) else {
-                        continue;
-                    };
-                    match &inst.op {
-                        Op::Mov { src }
-                        | Op::ThrowUndefinedIfHole { value: src, .. }
-                        | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
-                            if let Some(r) = inst.result
-                                && !ls_base_seeds.contains(&r)
-                            {
-                                let mut val_changed = false;
-                                if val_is_may_ls(&may_ls_vals, *src) {
-                                    val_changed |= may_ls_vals.insert(r);
-                                }
-                                if val_is_may_non_ls(&may_non_ls_vals, *src) {
-                                    val_changed |= may_non_ls_vals.insert(r);
-                                }
-                                if val_changed {
-                                    wake_val(r, &val_readers, &mut worklist);
-                                }
-                            }
-                        }
-                        Op::Phi { entries } => {
-                            if let Some(r) = inst.result
-                                && !ls_base_seeds.contains(&r)
-                                && !entries.is_empty()
-                            {
-                                let mut val_changed = false;
-                                for e in entries {
-                                    if e.value == r {
-                                        continue;
-                                    }
-                                    if val_is_may_ls(&may_ls_vals, e.value) {
-                                        val_changed |= may_ls_vals.insert(r);
-                                    }
-                                    if val_is_may_non_ls(&may_non_ls_vals, e.value) {
-                                        val_changed |= may_non_ls_vals.insert(r);
-                                    }
-                                }
-                                if val_changed {
-                                    wake_val(r, &val_readers, &mut worklist);
-                                }
-                            }
-                        }
-                        Op::PutLexVar {
-                            slot, value, kind, ..
-                        } if *kind != LexEnvKind::Patch => {
-                            if peeled.is_nullish(module, *value) {
-                                continue;
-                            }
-                            let is_ls = val_is_may_ls(&may_ls_vals, *value);
-                            let is_non_ls = val_is_may_non_ls(&may_non_ls_vals, *value);
-                            if is_ls || is_non_ls {
-                                let eids = lex_env.env_ids_at(iid);
-                                let slot_key = (class_id, lex_kind_tag(*kind), *slot);
-                                let mut rec_changed = false;
-                                if is_ls {
-                                    rec_changed |= rec_ls_slots.insert(slot_key);
-                                }
-                                if is_non_ls {
-                                    rec_changed |= rec_non_ls_slots.insert(slot_key);
-                                }
-                                if rec_changed
-                                    && let Some(readers) = empty_eids_get_readers.get(&slot_key)
-                                {
-                                    worklist.extend(readers.iter().copied());
-                                }
-                                if eids.is_empty() {
-                                    let mut unk_changed = false;
-                                    if is_ls {
-                                        unk_changed |= unknown_put_ls_slots.insert(slot_key);
-                                    }
-                                    if is_non_ls {
-                                        unk_changed |= unknown_put_non_ls_slots.insert(slot_key);
-                                    }
-                                    if unk_changed
-                                        && let Some(readers) = known_eids_get_readers.get(&slot_key)
-                                    {
-                                        worklist.extend(readers.iter().copied());
-                                    }
-                                } else {
-                                    for &eid in eids {
-                                        let key = (eid, *slot);
-                                        let mut slot_changed = false;
-                                        if is_ls {
-                                            slot_changed |= ls_lex_slots.insert(key);
-                                        }
-                                        if is_non_ls {
-                                            slot_changed |= non_ls_lex_slots.insert(key);
-                                        }
-                                        if slot_changed && let Some(readers) = lex_readers.get(&key)
-                                        {
-                                            worklist.extend(readers.iter().copied());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
-                            if let Some(r) = inst.result
-                                && !ls_base_seeds.contains(&r)
-                            {
-                                let eids = lex_env.env_ids_at(iid);
-                                let slot_key = (class_id, lex_kind_tag(*kind), *slot);
-                                let mut val_changed = false;
-                                if eids.is_empty() {
-                                    if rec_ls_slots.contains(&slot_key) {
-                                        val_changed |= may_ls_vals.insert(r);
-                                    }
-                                    val_changed |= may_non_ls_vals.insert(r);
-                                } else {
-                                    let unk_stored = unknown_put_rec_slots.contains(&slot_key);
-                                    let unk_ls = unknown_put_ls_slots.contains(&slot_key);
-                                    let unk_non_ls = unknown_put_non_ls_slots.contains(&slot_key);
-                                    if eids.iter().all(|&eid| {
-                                        ls_lex_slots.contains(&(eid, *slot))
-                                            || (!stored_lex_slots.contains(&(eid, *slot)) && unk_ls)
-                                    }) {
-                                        val_changed |= may_ls_vals.insert(r);
-                                    }
-                                    if unk_non_ls
-                                        || eids.iter().any(|&eid| {
-                                            non_ls_lex_slots.contains(&(eid, *slot))
-                                                || (!stored_lex_slots.contains(&(eid, *slot))
-                                                    && !unk_stored)
-                                        })
-                                    {
-                                        val_changed |= may_non_ls_vals.insert(r);
-                                    }
-                                }
-                                if val_changed {
-                                    wake_val(r, &val_readers, &mut worklist);
-                                }
-                            }
-                        }
-                        Op::StoreModuleVar { index, value } if links.has_multi_record_esm() => {
-                            if peeled.is_nullish(module, *value) {
-                                continue;
-                            }
-                            let sr = ModuleSlotRef {
-                                class_id,
-                                slot: *index,
-                            };
-                            let mut slot_changed = false;
-                            if val_is_may_ls(&may_ls_vals, *value) {
-                                slot_changed |= ls_mod_slots.insert(sr);
-                            }
-                            if val_is_may_non_ls(&may_non_ls_vals, *value) {
-                                slot_changed |= non_ls_mod_slots.insert(sr);
-                            }
-                            if slot_changed && let Some(readers) = mod_readers.get(&sr) {
-                                worklist.extend(readers.iter().copied());
-                            }
-                        }
-                        Op::LoadModuleVar { index, kind } if links.has_multi_record_esm() => {
-                            if let Some(r) = inst.result
-                                && !ls_base_seeds.contains(&r)
-                            {
-                                let mut val_changed = false;
-                                if kind.is_local() {
-                                    let sr = ModuleSlotRef {
-                                        class_id,
-                                        slot: *index,
-                                    };
-                                    if ls_mod_slots.contains(&sr) {
-                                        val_changed |= may_ls_vals.insert(r);
-                                    }
-                                    if non_ls_mod_slots.contains(&sr)
-                                        || !has_non_null_mod_store.contains(&sr)
-                                    {
-                                        val_changed |= may_non_ls_vals.insert(r);
-                                    }
-                                } else if let Some(t) = links.external_load(class_id, *index)
-                                    && !t.unresolved_external
-                                    && t.namespace_classes.is_empty()
-                                    && !t.slots.is_empty()
-                                {
-                                    if t.slots.iter().all(|sr| ls_mod_slots.contains(sr)) {
-                                        val_changed |= may_ls_vals.insert(r);
-                                    }
-                                    if t.slots.iter().any(|sr| {
-                                        non_ls_mod_slots.contains(sr)
-                                            || !has_non_null_mod_store.contains(sr)
-                                    }) {
-                                        val_changed |= may_non_ls_vals.insert(r);
-                                    }
-                                }
-                                if val_changed {
-                                    wake_val(r, &val_readers, &mut worklist);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                } else if idx_u < n_carriers + n_prop_stores {
-                    let si = idx_u - n_carriers;
-                    let Some(&(ref owners, prop, val, force_bad)) = sdk_prop_stores.get(si) else {
-                        continue;
-                    };
-                    let is_ls = !force_bad && val_is_may_ls(&may_ls_vals, val);
-                    let is_non_ls = force_bad || val_is_may_non_ls(&may_non_ls_vals, val);
-                    if is_ls || is_non_ls {
-                        for &cs in owners {
-                            let Some(&fam_id) = cls_family.get(&cs) else {
-                                continue;
-                            };
-                            let key = (fam_id, prop);
-                            let mut p_changed = false;
-                            if is_ls {
-                                p_changed |= ls_sdk_fam_prop.insert(key);
-                            }
-                            if is_non_ls {
-                                p_changed |= non_ls_sdk_fam_prop.insert(key);
-                            }
-                            if p_changed && let Some(readers) = sdk_fam_prop_readers.get(&key) {
-                                worklist.extend(readers.iter().copied());
-                            }
-                        }
+            for fam_id in fam_ids {
+                if let Some(cid) = intern_fam_prop(fam_id, prop) {
+                    builder.add_edge(SlotKey::Custom(cid), SlotKey::Value(r));
+                    if !stored_fam_props.contains(&cid) {
+                        builder.seed(SlotKey::Value(r), May::open(OpenFlags::ESCAPED));
                     }
                 } else {
-                    let li = idx_u - n_carriers - n_prop_stores;
-                    let Some(&(_load_iid, r, prop, _)) = cand_sdk_prop_loads.get(li) else {
-                        continue;
-                    };
-                    if ls_base_seeds.contains(&r) {
-                        continue;
-                    }
-                    let Some(&(static_ok, ref fam_ids)) = prop_load_family_ids.get(li) else {
-                        continue;
-                    };
-                    if !static_ok {
-                        continue;
-                    }
-                    let mut val_changed = false;
-                    if fam_ids
-                        .iter()
-                        .all(|&fam_id| ls_sdk_fam_prop.contains(&(fam_id, prop)))
-                    {
-                        val_changed |= may_ls_vals.insert(r);
-                    }
-                    if fam_ids.iter().any(|&fam_id| {
-                        non_ls_sdk_fam_prop.contains(&(fam_id, prop))
-                            || !has_sdk_fam_prop_store.contains(&(fam_id, prop))
-                    }) {
-                        val_changed |= may_non_ls_vals.insert(r);
-                    }
-                    if val_changed {
-                        wake_val(r, &val_readers, &mut worklist);
-                    }
+                    builder.seed(SlotKey::Value(r), May::open(OpenFlags::ESCAPED));
                 }
             }
         }
 
-        confirmed_ls_vals = may_ls_vals
-            .into_iter()
-            .filter(|v| !may_non_ls_vals.contains(v))
+        let domain: MayDomain<u8> = MayDomain::closed_world(1)
+            .with_unstored_flags(OpenFlags::NULLISH)
+            .with_external_flags(OpenFlags::ESCAPED)
+            .with_ungrounded_flags(OpenFlags::ESCAPED);
+        let flow = builder.solve(module, roots, &domain);
+        confirmed_ls_vals = flow
+            .iter_values()
+            .filter_map(|(v, fact)| {
+                (fact.known.singleton() == Some(&1u8)
+                    && !fact.has_escaped()
+                    && !fact.has_external()
+                    && !fact.has_overflow())
+                .then_some(v)
+            })
             .collect();
     }
 

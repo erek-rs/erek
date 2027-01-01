@@ -7,9 +7,8 @@ mod init_cfg;
 mod ns_imports;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
-use erek_ir::collections::{DetHashMap, DetHashSet, DetKey, Worklist};
+use erek_ir::collections::{DetHashMap, DetKey, Worklist};
 use erek_ir::query::resolve_const_prop_key;
 use erek_ir::{
     BlockId, CallKind, ClassId, ConstId, ConstView, FuncId, InstId, LexEnvKind, Module, Op, Sym,
@@ -166,214 +165,17 @@ pub fn peel_movs_and_hole_checks(module: &Module, cur: ValueId) -> ValueId {
     )
 }
 
-/// Factored unknown-constructor prototype override sets across escaped class sites
-/// (`O(|C| + |W|)` storage instead of `O(|C| × |W|)` `(class_site, prop)` pairs).
-#[derive(Clone, Debug, Default)]
-pub(crate) struct EscapedUnknownProtoOverrides {
-    pub(crate) escaped_cls_sites: HashSet<InstId>,
-    pub(crate) escaped_unknown_proto_syms: HashSet<Sym>,
-    pub(crate) escaped_unknown_proto_opaque: bool,
-}
-
-impl EscapedUnknownProtoOverrides {
-    pub(crate) fn approx_heap_bytes(&self) -> u64 {
-        let cls_slot = (std::mem::size_of::<InstId>() + 1) as u64;
-        let sym_slot = (std::mem::size_of::<Sym>() + 1) as u64;
-        (std::mem::size_of::<Self>() as u64)
-            .saturating_add((self.escaped_cls_sites.capacity() as u64).saturating_mul(cls_slot))
-            .saturating_add(
-                (self.escaped_unknown_proto_syms.capacity() as u64).saturating_mul(sym_slot),
-            )
-    }
-}
-
-const SMALL_FUNC_SPILL_HASH_THRESHOLD: usize = 16;
-
-/// Compact stack-inline deduplicated [`FuncId`] list storing up to `2` functions
-/// inline (`0` heap allocations for `0`–`2` entries), spilling to a `Vec` at `3`
-/// entries, and lazily indexing a [`DetHashSet`] at `16` entries so large
-/// same-key multi-accessor lists deduplicate in `O(1)` amortized time per insert.
-#[derive(Clone, Debug)]
-pub(crate) struct SmallFuncVec {
-    inline: [FuncId; 2],
-    len: u8,
-    spilled: Vec<FuncId>,
-    seen: Option<Box<DetHashSet<FuncId>>>,
-}
-
-impl Default for SmallFuncVec {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            inline: [FuncId::new(0); 2],
-            len: 0,
-            spilled: Vec::new(),
-            seen: None,
-        }
-    }
-}
-
-impl PartialEq for SmallFuncVec {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl Eq for SmallFuncVec {}
-
-impl SmallFuncVec {
-    #[inline]
-    pub(crate) fn as_slice(&self) -> &[FuncId] {
-        if self.len == u8::MAX {
-            self.spilled.as_slice()
-        } else {
-            &self.inline[..usize::from(self.len)]
-        }
-    }
-
-    pub(crate) fn push_unique(&mut self, func: FuncId) {
-        match self.len {
-            0 => {
-                self.inline[0] = func;
-                self.len = 1;
-            }
-            1 => {
-                if self.inline[0] != func {
-                    self.inline[1] = func;
-                    self.len = 2;
-                }
-            }
-            2 => {
-                if self.inline[0] != func && self.inline[1] != func {
-                    self.spilled = vec![self.inline[0], self.inline[1], func];
-                    self.len = u8::MAX;
-                }
-            }
-            _ => {
-                if let Some(set) = &mut self.seen {
-                    if set.insert(func) {
-                        self.spilled.push(func);
-                    }
-                    return;
-                }
-                if self.spilled.contains(&func) {
-                    return;
-                }
-                if self.spilled.len() >= SMALL_FUNC_SPILL_HASH_THRESHOLD {
-                    let mut set = DetHashSet::default();
-                    set.reserve(self.spilled.len() + 1);
-                    for &prev in &self.spilled {
-                        set.insert(prev);
-                    }
-                    set.insert(func);
-                    self.seen = Some(Box::new(set));
-                }
-                self.spilled.push(func);
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn spilled_heap_bytes(&self) -> u64 {
-        let vec_bytes =
-            (self.spilled.capacity() as u64).saturating_mul(std::mem::size_of::<FuncId>() as u64);
-        let set_bytes = match &self.seen {
-            Some(set) => (std::mem::size_of::<DetHashSet<FuncId>>() as u64).saturating_add(
-                (set.capacity() as u64).saturating_mul((std::mem::size_of::<FuncId>() + 1) as u64),
-            ),
-            None => 0,
-        };
-        vec_bytes.saturating_add(set_bytes)
-    }
-}
-
-/// Deduplicated non-bridge getter and setter lists for a single [`AccessorKey`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct MultiAccessorPair {
-    pub(crate) getters: SmallFuncVec,
-    pub(crate) setters: SmallFuncVec,
-}
-
-/// Deduplicated getter and setter lists shared across multiple [`AccessorKey`]s
-/// in `O(W + C)` without materializing `W * C` pairs.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SharedAccessorGroup {
-    pub(crate) getters: Arc<[FuncId]>,
-    pub(crate) setters: Arc<[FuncId]>,
-}
-
 /// Whole-module constant-string carrier resolution table (`ValueId -> Sym`).
 #[derive(Clone, Debug, Default)]
 pub struct ConstStringAnalysis {
     const_str_vals: HashMap<ValueId, Sym>,
-    pub(crate) escaped_proto_overrides: Option<Box<EscapedUnknownProtoOverrides>>,
-    pub(crate) may_own_non_bridge_inst_members: HashSet<(InstId, Sym)>,
-    pub(crate) uncertain_view_sdk_calls: HashSet<InstId>,
-    pub(crate) multi_accessor_lookup: DetHashMap<AccessorKey, MultiAccessorPair>,
-    pub(crate) shared_accessor_groups: Vec<SharedAccessorGroup>,
-    pub(crate) shared_accessor_keys_ordered: Vec<AccessorKey>,
-    pub(crate) shared_accessor_classes_ordered: Vec<InstId>,
-    pub(crate) shared_accessor_key_groups: DetHashMap<AccessorKey, Vec<u32>>,
-    pub(crate) shared_accessor_class_groups: DetHashMap<InstId, Vec<u32>>,
-    pub(crate) shared_accessor_inst_props_by_class: DetHashMap<InstId, Vec<Sym>>,
-    pub(crate) shared_accessor_static_props_by_class: DetHashMap<InstId, Vec<Sym>>,
 }
 
 impl ConstStringAnalysis {
     /// Wrap a precomputed `ValueId -> Sym` constant-string map.
     #[must_use]
     pub fn from_map(const_str_vals: HashMap<ValueId, Sym>) -> Self {
-        Self {
-            const_str_vals,
-            escaped_proto_overrides: None,
-            may_own_non_bridge_inst_members: HashSet::new(),
-            uncertain_view_sdk_calls: HashSet::new(),
-            multi_accessor_lookup: DetHashMap::default(),
-            shared_accessor_groups: Vec::new(),
-            shared_accessor_keys_ordered: Vec::new(),
-            shared_accessor_classes_ordered: Vec::new(),
-            shared_accessor_key_groups: DetHashMap::default(),
-            shared_accessor_class_groups: DetHashMap::default(),
-            shared_accessor_inst_props_by_class: DetHashMap::default(),
-            shared_accessor_static_props_by_class: DetHashMap::default(),
-        }
-    }
-
-    pub(crate) fn record_shared_key_group(&mut self, key: AccessorKey, gid: u32) {
-        let key_gids = match self.shared_accessor_key_groups.get_mut(&key) {
-            Some(existing) => existing,
-            None => {
-                self.shared_accessor_keys_ordered.push(key);
-                let props = if key.placement.is_static() {
-                    self.shared_accessor_static_props_by_class
-                        .entry(key.class_site)
-                        .or_default()
-                } else {
-                    self.shared_accessor_inst_props_by_class
-                        .entry(key.class_site)
-                        .or_default()
-                };
-                props.push(key.prop);
-                self.shared_accessor_key_groups.entry(key).or_default()
-            }
-        };
-        if !key_gids.contains(&gid) {
-            key_gids.push(gid);
-        }
-
-        let cls_gids = match self.shared_accessor_class_groups.get_mut(&key.class_site) {
-            Some(existing) => existing,
-            None => {
-                self.shared_accessor_classes_ordered.push(key.class_site);
-                self.shared_accessor_class_groups
-                    .entry(key.class_site)
-                    .or_default()
-            }
-        };
-        if !cls_gids.contains(&gid) {
-            cls_gids.push(gid);
-        }
+        Self { const_str_vals }
     }
 
     /// Borrow the underlying `ValueId -> Sym` map of proven constant-string values.
@@ -387,59 +189,6 @@ impl ConstStringAnalysis {
     pub(crate) fn extend_from(&mut self, other: Self) {
         for (k, v) in other.const_str_vals {
             self.const_str_vals.entry(k).or_insert(v);
-        }
-        self.may_own_non_bridge_inst_members
-            .extend(other.may_own_non_bridge_inst_members);
-        self.uncertain_view_sdk_calls
-            .extend(other.uncertain_view_sdk_calls);
-        for (k, pair) in other.multi_accessor_lookup {
-            let dst = self.multi_accessor_lookup.entry(k).or_default();
-            for &g in pair.getters.as_slice() {
-                dst.getters.push_unique(g);
-            }
-            for &s in pair.setters.as_slice() {
-                dst.setters.push_unique(s);
-            }
-        }
-        if !other.shared_accessor_groups.is_empty()
-            && let Ok(base) = u32::try_from(self.shared_accessor_groups.len())
-        {
-            for grp in other.shared_accessor_groups {
-                if u32::try_from(self.shared_accessor_groups.len()).is_err() {
-                    break;
-                }
-                self.shared_accessor_groups.push(grp);
-            }
-            let total_groups = self.shared_accessor_groups.len();
-            for key in other.shared_accessor_keys_ordered {
-                if let Some(gids) = other.shared_accessor_key_groups.get(&key) {
-                    for &gid in gids {
-                        let Some(rebased) = base.checked_add(gid) else {
-                            break;
-                        };
-                        if (rebased as usize) >= total_groups {
-                            break;
-                        }
-                        self.record_shared_key_group(key, rebased);
-                    }
-                }
-            }
-        }
-        if let Some(other_ov) = other.escaped_proto_overrides
-            && !other_ov.escaped_cls_sites.is_empty()
-        {
-            match &mut self.escaped_proto_overrides {
-                Some(cur_ov) if !cur_ov.escaped_cls_sites.is_empty() => {
-                    cur_ov.escaped_cls_sites.extend(other_ov.escaped_cls_sites);
-                    cur_ov
-                        .escaped_unknown_proto_syms
-                        .extend(other_ov.escaped_unknown_proto_syms);
-                    cur_ov.escaped_unknown_proto_opaque |= other_ov.escaped_unknown_proto_opaque;
-                }
-                slot => {
-                    *slot = Some(other_ov);
-                }
-            }
         }
     }
 
@@ -505,88 +254,7 @@ impl ConstStringAnalysis {
     #[must_use]
     pub fn approx_heap_bytes(&self) -> u64 {
         let slot = (std::mem::size_of::<(ValueId, Sym)>() + 1) as u64;
-        let may_own_slot = (std::mem::size_of::<(InstId, Sym)>() + 1) as u64;
-        let unc_call_slot = (std::mem::size_of::<InstId>() + 1) as u64;
-        let multi_acc_slot = (std::mem::size_of::<(AccessorKey, MultiAccessorPair)>() + 1) as u64;
-        let mut base = (self.const_str_vals.capacity() as u64)
-            .saturating_mul(slot)
-            .saturating_add(
-                (self.may_own_non_bridge_inst_members.capacity() as u64)
-                    .saturating_mul(may_own_slot),
-            )
-            .saturating_add(
-                (self.uncertain_view_sdk_calls.capacity() as u64).saturating_mul(unc_call_slot),
-            )
-            .saturating_add(
-                (self.multi_accessor_lookup.capacity() as u64).saturating_mul(multi_acc_slot),
-            );
-        for pair in self.multi_accessor_lookup.values() {
-            base = base
-                .saturating_add(pair.getters.spilled_heap_bytes())
-                .saturating_add(pair.setters.spilled_heap_bytes());
-        }
-        let shared_grp_elem = std::mem::size_of::<SharedAccessorGroup>() as u64;
-        let shared_key_elem = std::mem::size_of::<AccessorKey>() as u64;
-        let shared_cls_elem = std::mem::size_of::<InstId>() as u64;
-        let shared_key_map_slot = (std::mem::size_of::<(AccessorKey, Vec<u32>)>() + 1) as u64;
-        let shared_cls_map_slot = (std::mem::size_of::<(InstId, Vec<u32>)>() + 1) as u64;
-        let shared_props_map_slot = (std::mem::size_of::<(InstId, Vec<Sym>)>() + 1) as u64;
-        let u32_bytes = std::mem::size_of::<u32>() as u64;
-        let sym_bytes = std::mem::size_of::<Sym>() as u64;
-        let func_bytes = std::mem::size_of::<FuncId>() as u64;
-        base = base
-            .saturating_add(
-                (self.shared_accessor_groups.capacity() as u64).saturating_mul(shared_grp_elem),
-            )
-            .saturating_add(
-                (self.shared_accessor_keys_ordered.capacity() as u64)
-                    .saturating_mul(shared_key_elem),
-            )
-            .saturating_add(
-                (self.shared_accessor_classes_ordered.capacity() as u64)
-                    .saturating_mul(shared_cls_elem),
-            )
-            .saturating_add(
-                (self.shared_accessor_key_groups.capacity() as u64)
-                    .saturating_mul(shared_key_map_slot),
-            )
-            .saturating_add(
-                (self.shared_accessor_class_groups.capacity() as u64)
-                    .saturating_mul(shared_cls_map_slot),
-            )
-            .saturating_add(
-                (self.shared_accessor_inst_props_by_class.capacity() as u64)
-                    .saturating_mul(shared_props_map_slot),
-            )
-            .saturating_add(
-                (self.shared_accessor_static_props_by_class.capacity() as u64)
-                    .saturating_mul(shared_props_map_slot),
-            );
-        for grp in &self.shared_accessor_groups {
-            base = base
-                .saturating_add((grp.getters.len() as u64).saturating_mul(func_bytes))
-                .saturating_add((grp.setters.len() as u64).saturating_mul(func_bytes));
-        }
-        for key in &self.shared_accessor_keys_ordered {
-            if let Some(v) = self.shared_accessor_key_groups.get(key) {
-                base = base.saturating_add((v.capacity() as u64).saturating_mul(u32_bytes));
-            }
-        }
-        for cls_site in &self.shared_accessor_classes_ordered {
-            if let Some(v) = self.shared_accessor_class_groups.get(cls_site) {
-                base = base.saturating_add((v.capacity() as u64).saturating_mul(u32_bytes));
-            }
-            if let Some(v) = self.shared_accessor_inst_props_by_class.get(cls_site) {
-                base = base.saturating_add((v.capacity() as u64).saturating_mul(sym_bytes));
-            }
-            if let Some(v) = self.shared_accessor_static_props_by_class.get(cls_site) {
-                base = base.saturating_add((v.capacity() as u64).saturating_mul(sym_bytes));
-            }
-        }
-        match &self.escaped_proto_overrides {
-            Some(ov) => base.saturating_add(ov.approx_heap_bytes()),
-            None => base,
-        }
+        (self.const_str_vals.capacity() as u64).saturating_mul(slot)
     }
 }
 
@@ -744,14 +412,6 @@ pub fn is_definitely_pure_primitive_val(module: &Module, val: ValueId) -> bool {
     saw_leaf
 }
 
-fn lex_kind_tag(kind: LexEnvKind) -> u8 {
-    match kind {
-        LexEnvKind::Plain => 0,
-        LexEnvKind::Sendable => 1,
-        LexEnvKind::Patch => 2,
-    }
-}
-
 fn extract_class_static_methods(module: &Module, op: &Op) -> Vec<(Sym, FuncId, bool)> {
     let mut out = Vec::new();
     op.for_each_class_method(module, |m| {
@@ -814,7 +474,7 @@ fn build_const_string_carriers(
     let mut init_func_ids: Vec<FuncId> = Vec::new();
     let mut inst_pos: Vec<Option<(FuncId, BlockId, u32, bool)>> = vec![None; module.insts.len()];
     let mut tdz_guarded: HashSet<ValueId> = HashSet::new();
-    let mut unmapped_lex_puts: HashSet<(ClassId, u8, u16)> = HashSet::new();
+    let mut unmapped_lex_puts: HashSet<(ClassId, LexEnvKind, u16)> = HashSet::new();
     let mut init_lex_slots: HashSet<(u32, u16)> = HashSet::new();
     let mut same_block_lex_init: HashSet<InstId> = HashSet::new();
     let mut init_mod_slots: HashSet<ModuleSlotRef> = HashSet::new();
@@ -955,7 +615,7 @@ fn build_const_string_carriers(
                     Op::PutLexVar { slot, kind, .. } => {
                         let eids = lex_env.env_ids_at(iid);
                         if *kind == LexEnvKind::Patch || eids.is_empty() {
-                            unmapped_lex_puts.insert((fd.class_id, lex_kind_tag(*kind), *slot));
+                            unmapped_lex_puts.insert((fd.class_id, *kind, *slot));
                         } else {
                             for &eid in eids {
                                 has_lex_put.insert((eid, *slot));
@@ -1450,11 +1110,7 @@ fn build_const_string_carriers(
                             let eids = lex_env.env_ids_at(iid);
                             let mut r_changed = false;
                             if *kind == LexEnvKind::Patch
-                                || unmapped_lex_puts.contains(&(
-                                    class_id,
-                                    lex_kind_tag(*kind),
-                                    *slot,
-                                ))
+                                || unmapped_lex_puts.contains(&(class_id, *kind, *slot))
                                 || eids.is_empty()
                                 || eids.iter().any(|&eid| !has_lex_put.contains(&(eid, *slot)))
                             {
@@ -1758,7 +1414,7 @@ fn build_const_string_carriers(
                                         && *kind != LexEnvKind::Patch
                                         && !unmapped_lex_puts.contains(&(
                                             ifd.class_id,
-                                            lex_kind_tag(*kind),
+                                            *kind,
                                             *slot,
                                         ))
                                         && !lex_env.env_ids_at(iid).is_empty()
@@ -2106,11 +1762,7 @@ fn build_const_string_carriers(
                                 slot, value, kind, ..
                             } if *value == ov => {
                                 *kind != LexEnvKind::Patch
-                                    && !unmapped_lex_puts.contains(&(
-                                        fd.class_id,
-                                        lex_kind_tag(*kind),
-                                        *slot,
-                                    ))
+                                    && !unmapped_lex_puts.contains(&(fd.class_id, *kind, *slot))
                                     && !lex_env.env_ids_at(iid).is_empty()
                             }
                             Op::StoreModuleVar { index, value } if *value == ov => {
@@ -2729,7 +2381,7 @@ fn build_const_string_carriers(
                                 .all(|&eid| init_lex_slots.contains(&(eid, *slot)));
                         let mut r_changed = false;
                         if *kind == LexEnvKind::Patch
-                            || unmapped_lex_puts.contains(&(class_id, lex_kind_tag(*kind), *slot))
+                            || unmapped_lex_puts.contains(&(class_id, *kind, *slot))
                             || eids.is_empty()
                             || !init_ok
                             || eids.iter().any(|&eid| !has_lex_put.contains(&(eid, *slot)))

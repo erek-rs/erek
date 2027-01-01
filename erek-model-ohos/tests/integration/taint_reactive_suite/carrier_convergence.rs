@@ -23670,3 +23670,717 @@ fn overflow_shared_define_property_widens_and_phi_descriptor_retains_all_closure
         }
     }
 }
+
+#[test]
+fn overflowed_callable_phi_assigned_to_view_proto_and_plain_receiver_stays_non_view_owned() {
+    use super::reactive_helpers::{add_block, link_normal};
+
+    let mut m = Module::new();
+    let cid = ClassId::new(0);
+    let d_rec = m.sym.intern("Lentry/src/main/ets/OverflowValFnsNonView;");
+    let mut cd = ClassData::new(d_rec, d_rec);
+    cd.role = ClassRole::ModuleRecord;
+    m.classes.push(cd);
+
+    let s_vpu = m.sym.intern("ViewPU");
+    let s_proto = m.sym.intern("prototype");
+    let s_run = m.sym.intern("run");
+    let s_ir = m.sym.intern("initialRender");
+    let s_dw = m.sym.intern("declareWatch");
+    let s_call = m.sym.intern("call");
+    let s_p = m.sym.intern("p");
+    let s_tag = m.sym.intern("BRANCH_TAG");
+    let s_src = m.sym.intern("TAINT_OVERFLOW_PHI_FN");
+    let s_sink_plain = m.sym.intern("sink_overflow_phi_plain_dw");
+
+    let c_prop_p = m.consts.push(Const::String(s_p));
+    let empty_shape = m.consts.push_object([]);
+
+    // 17 standalone `DefineFunc` callables (> `MAX_CALLABLE_TARGETS = 16`):
+    // `fn_0` invokes `this.declareWatch("p", TAINT_OVERFLOW_PHI_FN)`.
+    let mut fn_ids = Vec::with_capacity(17);
+    for idx in 0..17usize {
+        let (fid, bid) = add_fn_in(
+            &mut m,
+            cid,
+            &format!("ov_standalone_fn_{idx}"),
+            FunctionKind::Function,
+            3,
+        );
+        if idx == 0 {
+            let p_this = m.functions[fid.index()].params[2];
+            let v_p_str = load_const(&mut m, bid, c_prop_p);
+            let v_taint = get_global(&mut m, bid, s_src);
+            let _ = call_method(&mut m, bid, p_this, s_dw, vec![v_p_str, v_taint], true);
+        }
+        ret_none(&mut m, bid);
+        fn_ids.push(fid);
+    }
+
+    let (f_view_ctor, b_vctor) = add_fn_in(&mut m, cid, "OvPhiView", FunctionKind::Constructor, 3);
+    let p_vthis = m.functions[f_view_ctor.index()].params[2];
+    let _ = push_op(
+        &mut m,
+        b_vctor,
+        Op::Return {
+            value: Some(p_vthis),
+        },
+        false,
+    );
+    let (f_view_ir, b_vir) = add_fn_in(&mut m, cid, "initialRender", FunctionKind::Function, 3);
+    ret_none(&mut m, b_vir);
+
+    let (f_plain_ctor, b_pctor) =
+        add_fn_in(&mut m, cid, "PlainWidget", FunctionKind::Constructor, 3);
+    let p_pthis = m.functions[f_plain_ctor.index()].params[2];
+    let _ = push_op(
+        &mut m,
+        b_pctor,
+        Op::Return {
+            value: Some(p_pthis),
+        },
+        false,
+    );
+    let (f_plain_dw, b_pdw) = add_fn_in(&mut m, cid, "declareWatch", FunctionKind::Function, 5);
+    let p_pdw_b = m.functions[f_plain_dw.index()].params[4];
+    call_sink(&mut m, b_pdw, s_sink_plain, p_pdw_b);
+    ret_none(&mut m, b_pdw);
+
+    let ck_ir = m.consts.push(Const::String(s_ir));
+    let cm_ir = m.consts.push(Const::method_ref(f_view_ir));
+    let cc_1 = m.consts.push(Const::Int32(1));
+    let view_mems = m.consts.push_array(vec![ck_ir, cm_ir, cc_1]);
+
+    let ck_dw = m.consts.push(Const::String(s_dw));
+    let cm_dw = m.consts.push(Const::method_ref(f_plain_dw));
+    let ck_run = m.consts.push(Const::String(s_run));
+    let cm_run0 = m.consts.push(Const::method_ref(fn_ids[0]));
+    let cc_2 = m.consts.push(Const::Int32(2));
+    let plain_mems = m
+        .consts
+        .push_array(vec![ck_run, cm_run0, ck_dw, cm_dw, cc_2]);
+
+    let (f_main, b_entry) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: Some(f_main),
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
+
+    let v_vpu = get_global(&mut m, b_entry, s_vpu);
+    let (_, v_view_cls) = push_op(
+        &mut m,
+        b_entry,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: f_view_ctor,
+            heritage: Some(v_vpu),
+            members: view_mems,
+            member_attrs: vec![MemberAttrs {
+                is_static: false,
+                kind: FunctionKind::Function,
+            }],
+            count: 1,
+        })),
+        true,
+    );
+
+    let mut arm_blocks = Vec::with_capacity(17);
+    let mut phi_entries = Vec::with_capacity(17);
+    for &fid in &fn_ids {
+        let b_arm = add_block(&mut m, f_main);
+        let (_, v_fn) = push_op(
+            &mut m,
+            b_arm,
+            Op::DefineFunc {
+                body: fid,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+            true,
+        );
+        arm_blocks.push(b_arm);
+        phi_entries.push(erek_ir::PhiInput::new(
+            Edge {
+                from: b_arm,
+                kind: EdgeKind::Normal,
+            },
+            v_fn,
+        ));
+    }
+    let b_join = add_block(&mut m, f_main);
+    let mut switch_cases = Vec::with_capacity(16);
+    for (idx, &b_arm) in arm_blocks.iter().enumerate() {
+        link_normal(&mut m, b_entry, b_arm);
+        link_normal(&mut m, b_arm, b_join);
+        let _ = push_op(&mut m, b_arm, Op::Branch { dest: b_join }, false);
+        if idx < 16 {
+            let c_case = m.consts.push(Const::Int32(idx as u32));
+            switch_cases.push(erek_ir::SwitchCase {
+                value: c_case,
+                target: b_arm,
+            });
+        }
+    }
+    let v_tag = get_global(&mut m, b_entry, s_tag);
+    let _ = push_op(
+        &mut m,
+        b_entry,
+        Op::Switch(Box::new(erek_ir::op::SwitchData {
+            discriminant: v_tag,
+            cases: switch_cases,
+            default_dest: arm_blocks[16],
+        })),
+        false,
+    );
+
+    let _ = (s_call, empty_shape);
+    let f_view_ir_this = m.functions[f_view_ir.index()].params[2];
+    let ret_vir = m.blocks[b_vir.index()].insts.pop().unwrap();
+    let _ = call_method(&mut m, b_vir, f_view_ir_this, s_run, Vec::new(), true);
+    m.blocks[b_vir.index()].insts.push(ret_vir);
+
+    let (_, v_fn_phi) = push_op(
+        &mut m,
+        b_join,
+        Op::Phi {
+            entries: phi_entries,
+        },
+        true,
+    );
+    let v_view_proto = load_prop(&mut m, b_join, v_view_cls, s_proto);
+    store_prop(&mut m, b_join, v_view_proto, s_run, v_fn_phi);
+
+    let s_create = m.sym.intern("create");
+    let (_, v_view_inst) = push_op(
+        &mut m,
+        b_join,
+        Op::Call {
+            callee: v_view_cls,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+        true,
+    );
+    let v_vpu_join = get_global(&mut m, b_join, s_vpu);
+    let _ = call_method(
+        &mut m,
+        b_join,
+        v_vpu_join,
+        s_create,
+        vec![v_view_inst],
+        false,
+    );
+
+    let (_, v_plain_cls) = push_op(
+        &mut m,
+        b_join,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: f_plain_ctor,
+            heritage: None,
+            members: plain_mems,
+            member_attrs: Vec::new(),
+            count: 2,
+        })),
+        true,
+    );
+    let (_, v_plain_inst) = push_op(
+        &mut m,
+        b_join,
+        Op::Call {
+            callee: v_plain_cls,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+        true,
+    );
+    let _ = call_method(&mut m, b_join, v_plain_inst, s_run, Vec::new(), true);
+    let _ = push_op(
+        &mut m,
+        b_join,
+        Op::Call {
+            callee: v_fn_phi,
+            this: Some(v_plain_inst),
+            args: Vec::new(),
+            kind: CallKind::Dynamic,
+        },
+        true,
+    );
+    ret_none(&mut m, b_join);
+
+    for rung in [0u8, 2u8] {
+        let cfg = TaintConfig {
+            alias_rung: rung,
+            lifecycle_harness: true,
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "TAINT_OVERFLOW_PHI_FN".to_owned(),
+            }],
+            sinks: vec![SinkSpec::Call {
+                name: "sink_overflow_phi_plain_dw".to_owned(),
+            }],
+            platform_model: Some(ohos_platform_model()),
+            ..TaintConfig::default()
+        };
+        let rep = run_taint(&m, &cfg);
+        assert!(
+            rep.hits
+                .iter()
+                .any(|h| h.sink == "sink_overflow_phi_plain_dw"),
+            "alias_rung={rung}: `this.declareWatch` inside overflowed shared function must dispatch to plain receiver: {:?}",
+            rep.hits
+        );
+    }
+}
+
+#[test]
+fn overflowed_class_carriers_through_shared_decorator_preserve_models_views_and_sdk_calls() {
+    use super::reactive_helpers::{add_block, link_normal};
+
+    let mut m = Module::new();
+    let cid = ClassId::new(0);
+    let d_rec = m.sym.intern("Lentry/src/main/ets/OverflowClassCarriers;");
+    let mut cd = ClassData::new(d_rec, d_rec);
+    cd.role = ClassRole::ModuleRecord;
+    m.classes.push(cd);
+
+    let s_obs_v2 = m.sym.intern("ObservedV2");
+    let s_comp_v2 = m.sym.intern("ComponentV2");
+    let s_decorate = m.sym.intern("__decorate");
+    let s_object = m.sym.intern("Object");
+    let s_gopd = m.sym.intern("getOwnPropertyDescriptor");
+    let s_context = m.sym.intern("Context");
+    let s_animate_to = m.sym.intern("animateTo");
+    let s_create = m.sym.intern("create");
+    let s_static_run = m.sym.intern("staticRun");
+    let s_dw = m.sym.intern("declareWatch");
+    let s_call = m.sym.intern("call");
+    let s_p = m.sym.intern("p");
+    let s_tag = m.sym.intern("CLS_BRANCH_TAG");
+    let s_src_anim = m.sym.intern("TAINT_AFTER_SAT_CLS_ANIMATE");
+    let s_src_static = m.sym.intern("TAINT_SAT_VIEW_CLS_STATIC");
+    let s_sink_anim = m.sym.intern("sink_after_sat_cls_animate");
+    let s_sink_static = m.sym.intern("sink_sat_view_cls_static_dw");
+
+    let c_zero = m.consts.push(Const::Int32(0));
+    let c_prop_p = m.consts.push(Const::String(s_p));
+    let empty_mems = m.consts.push_array([c_zero]);
+    let empty_arr_shape = m.consts.push_array([]);
+    let empty_obj_shape = m.consts.push_object([]);
+
+    let (f_noop, b_noop) = add_fn_in(&mut m, cid, "noopStatic", FunctionKind::Function, 3);
+    ret_none(&mut m, b_noop);
+
+    let (f_shared_static, b_sstat) =
+        add_fn_in(&mut m, cid, "sharedStaticFn", FunctionKind::Function, 3);
+    let p_ss_this = m.functions[f_shared_static.index()].params[2];
+    let v_p_ss = load_const(&mut m, b_sstat, c_prop_p);
+    let v_taint_ss = get_global(&mut m, b_sstat, s_src_static);
+    let _ = call_method(
+        &mut m,
+        b_sstat,
+        p_ss_this,
+        s_dw,
+        vec![v_p_ss, v_taint_ss],
+        true,
+    );
+    ret_none(&mut m, b_sstat);
+
+    let _ = s_call;
+    let (f_plain_ctor, b_pctor) =
+        add_fn_in(&mut m, cid, "PlainStaticRecv", FunctionKind::Constructor, 3);
+    let p_pthis = m.functions[f_plain_ctor.index()].params[2];
+    let _ = push_op(
+        &mut m,
+        b_pctor,
+        Op::Return {
+            value: Some(p_pthis),
+        },
+        false,
+    );
+    let (f_plain_dw, b_pdw) = add_fn_in(&mut m, cid, "declareWatch", FunctionKind::Function, 5);
+    let p_pdw_b = m.functions[f_plain_dw.index()].params[4];
+    call_sink(&mut m, b_pdw, s_sink_static, p_pdw_b);
+    ret_none(&mut m, b_pdw);
+    let ck_dw = m.consts.push(Const::String(s_dw));
+    let cm_dw = m.consts.push(Const::method_ref(f_plain_dw));
+    let ck_srun = m.consts.push(Const::String(s_static_run));
+    let cm_srun = m.consts.push(Const::method_ref(f_shared_static));
+    let cc_2 = m.consts.push(Const::Int32(2));
+    let plain_mems = m
+        .consts
+        .push_array(vec![ck_srun, cm_srun, ck_dw, cm_dw, cc_2]);
+
+    let (f_anim_cb, b_acb) = add_fn_in(&mut m, cid, "animCb", FunctionKind::Arrow, 3);
+    let v_taint_anim = get_global(&mut m, b_acb, s_src_anim);
+    call_sink(&mut m, b_acb, s_sink_anim, v_taint_anim);
+    ret_none(&mut m, b_acb);
+
+    let mut model_ctors = Vec::with_capacity(33);
+    let mut view_ctors = Vec::with_capacity(33);
+    for idx in 0..33usize {
+        let (mc, mb) = add_fn_in(
+            &mut m,
+            cid,
+            &format!("SatModel_{idx}"),
+            FunctionKind::Constructor,
+            3,
+        );
+        let mp_this = m.functions[mc.index()].params[2];
+        let _ = push_op(
+            &mut m,
+            mb,
+            Op::Return {
+                value: Some(mp_this),
+            },
+            false,
+        );
+        model_ctors.push(mc);
+
+        let (vc, vb) = add_fn_in(
+            &mut m,
+            cid,
+            &format!("SatView_{idx}"),
+            FunctionKind::Constructor,
+            3,
+        );
+        let vp_this = m.functions[vc.index()].params[2];
+        let _ = push_op(
+            &mut m,
+            vb,
+            Op::Return {
+                value: Some(vp_this),
+            },
+            false,
+        );
+        view_ctors.push(vc);
+    }
+
+    let (f_main, b_entry) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: Some(f_main),
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
+
+    // Define 33 model classes and 33 view classes (> `MAX_RETURN_CLS_SITES = 32`), merging each
+    // family into a saturated 33-way `Phi`.
+    let mut model_sites = Vec::with_capacity(33);
+    let mut model_vals = Vec::with_capacity(33);
+    let mut view_sites = Vec::with_capacity(33);
+    let mut view_vals = Vec::with_capacity(33);
+    for idx in 0..33usize {
+        let (msite, mval) = push_op(
+            &mut m,
+            b_entry,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: model_ctors[idx],
+                heritage: None,
+                members: empty_mems,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+            true,
+        );
+        model_sites.push(msite);
+        model_vals.push(mval);
+
+        let (vsite, vval) = push_op(
+            &mut m,
+            b_entry,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: view_ctors[idx],
+                heritage: None,
+                members: empty_mems,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+            true,
+        );
+        view_sites.push(vsite);
+        view_vals.push(vval);
+    }
+
+    let mut arm_blocks = Vec::with_capacity(33);
+    let mut m_phi_entries = Vec::with_capacity(33);
+    let mut v_phi_entries = Vec::with_capacity(33);
+    for idx in 0..33usize {
+        let b_arm = add_block(&mut m, f_main);
+        arm_blocks.push(b_arm);
+        m_phi_entries.push(erek_ir::PhiInput::new(
+            Edge {
+                from: b_arm,
+                kind: EdgeKind::Normal,
+            },
+            model_vals[idx],
+        ));
+        v_phi_entries.push(erek_ir::PhiInput::new(
+            Edge {
+                from: b_arm,
+                kind: EdgeKind::Normal,
+            },
+            view_vals[idx],
+        ));
+    }
+    let b_join = add_block(&mut m, f_main);
+    let mut switch_cases = Vec::with_capacity(32);
+    for (idx, &b_arm) in arm_blocks.iter().enumerate() {
+        link_normal(&mut m, b_entry, b_arm);
+        link_normal(&mut m, b_arm, b_join);
+        let _ = push_op(&mut m, b_arm, Op::Branch { dest: b_join }, false);
+        if idx < 32 {
+            let c_case = m.consts.push(Const::Int32(idx as u32));
+            switch_cases.push(erek_ir::SwitchCase {
+                value: c_case,
+                target: b_arm,
+            });
+        }
+    }
+    let v_tag = get_global(&mut m, b_entry, s_tag);
+    let _ = push_op(
+        &mut m,
+        b_entry,
+        Op::Switch(Box::new(erek_ir::op::SwitchData {
+            discriminant: v_tag,
+            cases: switch_cases,
+            default_dest: arm_blocks[32],
+        })),
+        false,
+    );
+
+    let (_, v_m_phi) = push_op(
+        &mut m,
+        b_join,
+        Op::Phi {
+            entries: m_phi_entries,
+        },
+        true,
+    );
+    let (_, v_v_phi) = push_op(
+        &mut m,
+        b_join,
+        Op::Phi {
+            entries: v_phi_entries,
+        },
+        true,
+    );
+
+    // 1) 1-arg decorator `ObservedV2(v_m_phi)` on saturated class carrier (`arkui_v2.rs:2179`).
+    let v_obs_v2 = get_global(&mut m, b_join, s_obs_v2);
+    let _ = push_op(
+        &mut m,
+        b_join,
+        Op::Call {
+            callee: v_obs_v2,
+            this: None,
+            args: vec![v_m_phi],
+            kind: CallKind::Direct,
+        },
+        true,
+    );
+
+    // 2) 2-arg `__decorate([ComponentV2], v_v_phi)` on saturated class carrier (`arkui_v2.rs:2210`).
+    let (_, v_dec_arr) = push_op(
+        &mut m,
+        b_join,
+        Op::AllocArray {
+            shape: Some(empty_arr_shape),
+        },
+        true,
+    );
+    let v_idx0 = load_const(&mut m, b_join, c_zero);
+    let v_comp_v2 = get_global(&mut m, b_join, s_comp_v2);
+    let _ = push_op(
+        &mut m,
+        b_join,
+        Op::StorePropIdx {
+            object: v_dec_arr,
+            index: v_idx0,
+            value: v_comp_v2,
+        },
+        false,
+    );
+    let v_decorate = get_global(&mut m, b_join, s_decorate);
+    let _ = push_op(
+        &mut m,
+        b_join,
+        Op::Call {
+            callee: v_decorate,
+            this: None,
+            args: vec![v_dec_arr, v_v_phi],
+            kind: CallKind::Direct,
+        },
+        true,
+    );
+
+    // 3) `Object.getOwnPropertyDescriptor(v_v_phi, "p")` (`arkui_v2.rs:2713` — must stay clean bookkeeping).
+    let v_object = get_global(&mut m, b_join, s_object);
+    let v_p_key = load_const(&mut m, b_join, c_prop_p);
+    let _ = call_method(
+        &mut m,
+        b_join,
+        v_object,
+        s_gopd,
+        vec![v_v_phi, v_p_key],
+        true,
+    );
+
+    // 4) Static `.animateTo` / `.create` assignment on saturated user class carrier (`wrappers.rs:135` —
+    // must NOT disable `Context.animateTo` SDK modeling).
+    let (_, v_noop_fn) = push_op(
+        &mut m,
+        b_join,
+        Op::DefineFunc {
+            body: f_noop,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+        true,
+    );
+    store_prop(&mut m, b_join, v_v_phi, s_animate_to, v_noop_fn);
+    store_prop(&mut m, b_join, v_v_phi, s_create, v_noop_fn);
+
+    // 5) Store `v_v_phi.staticRun = v_shared_static` (`accessors.rs:4347` `may_touch_view_proto` on
+    // saturated class carrier) + call on plain receiver `{ declareWatch: plainStaticDw }`.
+    let (_, v_sstat_fn) = push_op(
+        &mut m,
+        b_join,
+        Op::DefineFunc {
+            body: f_shared_static,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+        true,
+    );
+    store_prop(&mut m, b_join, v_v_phi, s_static_run, v_sstat_fn);
+    let (_, v_plain_cls) = push_op(
+        &mut m,
+        b_join,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: f_plain_ctor,
+            heritage: None,
+            members: plain_mems,
+            member_attrs: Vec::new(),
+            count: 2,
+        })),
+        true,
+    );
+    let (_, v_plain_recv) = push_op(
+        &mut m,
+        b_join,
+        Op::Call {
+            callee: v_plain_cls,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+        true,
+    );
+    let _ = call_method(&mut m, b_join, v_plain_recv, s_static_run, Vec::new(), true);
+    let _ = push_op(
+        &mut m,
+        b_join,
+        Op::Call {
+            callee: v_sstat_fn,
+            this: Some(v_plain_recv),
+            args: Vec::new(),
+            kind: CallKind::Dynamic,
+        },
+        true,
+    );
+
+    // Invoke `Context.animateTo({}, animCb)`.
+    let v_ctx = get_global(&mut m, b_join, s_context);
+    let (_, v_anim_param) = push_op(
+        &mut m,
+        b_join,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        true,
+    );
+    let (_, v_anim_cb) = push_op(
+        &mut m,
+        b_join,
+        Op::DefineFunc {
+            body: f_anim_cb,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+        true,
+    );
+    let _ = call_method(
+        &mut m,
+        b_join,
+        v_ctx,
+        s_animate_to,
+        vec![v_anim_param, v_anim_cb],
+        false,
+    );
+    ret_none(&mut m, b_join);
+
+    let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+    let reactive = build_ohos_reactive_index(&m, &links);
+    for &ms in &model_sites {
+        assert!(
+            reactive.observed_classes.contains(&ms),
+            "all 33 classes decorated through saturated `ObservedV2(v_m_phi)` must register in `observed_classes`"
+        );
+    }
+    for (&vs, &vc) in view_sites.iter().zip(view_ctors.iter()) {
+        assert!(
+            reactive.view_related_funcs.contains(&vc),
+            "all 33 classes decorated through saturated `__decorate([ComponentV2], v_v_phi)` must register as View classes"
+        );
+        assert!(
+            !reactive.escaped_view_classes.contains(&vs),
+            "`Object.getOwnPropertyDescriptor(v_v_phi, ...)` on saturated View class carrier must stay clean bookkeeping"
+        );
+    }
+
+    for rung in [0u8, 2u8] {
+        let cfg = TaintConfig {
+            alias_rung: rung,
+            lifecycle_harness: false,
+            sources: vec![
+                SourceSpec::GlobalLoad {
+                    name: "TAINT_AFTER_SAT_CLS_ANIMATE".to_owned(),
+                },
+                SourceSpec::GlobalLoad {
+                    name: "TAINT_SAT_VIEW_CLS_STATIC".to_owned(),
+                },
+            ],
+            sinks: vec![
+                SinkSpec::Call {
+                    name: "sink_after_sat_cls_animate".to_owned(),
+                },
+                SinkSpec::Call {
+                    name: "sink_sat_view_cls_static_dw".to_owned(),
+                },
+            ],
+            platform_model: Some(ohos_platform_model()),
+            ..TaintConfig::default()
+        };
+        let rep = run_taint(&m, &cfg);
+        assert!(
+            rep.hits
+                .iter()
+                .any(|h| h.sink == "sink_after_sat_cls_animate"),
+            "alias_rung={rung}: `v_v_phi.animateTo = noop` on saturated user class carrier must not disable `Context.animateTo`: {:?}",
+            rep.hits
+        );
+        assert!(
+            rep.hits
+                .iter()
+                .any(|h| h.sink == "sink_sat_view_cls_static_dw"),
+            "alias_rung={rung}: function attached to saturated View class carrier and called on plain receiver must dispatch `declareWatch`: {:?}",
+            rep.hits
+        );
+    }
+}

@@ -625,7 +625,7 @@ pub(crate) fn resolve_namespace_import_sources(
 pub(crate) fn const_uint_specifier(module: &Module, v: ValueId) -> Option<u32> {
     let cid = erek_ir::query::const_id_of(module, v)?;
     match module.consts.get(cid)? {
-        ConstView::Int32(n) => Some(n),
+        ConstView::Int32(n) if (n as i32) >= 0 => Some(n),
         ConstView::Int64(n) => u32::try_from(n).ok(),
         ConstView::UInt64(n) => u32::try_from(n).ok(),
         ConstView::Float32(bits) => {
@@ -661,8 +661,6 @@ pub(crate) fn resolve_require_module_info(
     let mut spec_str = spec_sym
         .and_then(|s| module.sym.resolve(s))
         .map(str::to_owned);
-    let mod_num = const_uint_specifier(module, specifier)
-        .or_else(|| spec_str.as_deref().and_then(|s| s.parse::<u32>().ok()));
 
     let mut owner_classes: Vec<ClassId> = Vec::new();
     let mut entry_funcs: Vec<FuncId> = Vec::new();
@@ -692,31 +690,15 @@ pub(crate) fn resolve_require_module_info(
     let norm_want = spec_str
         .as_deref()
         .map(|s| normalize_specifier_with_rules(s, name_rules).into_owned());
-    for rec in &module.module_records {
-        let rec_name_str = module.sym.resolve(rec.name);
-        let matches_rec = match &rec.kind {
-            erek_ir::ModuleRecordKind::Metro { module_id } => mod_num == Some(*module_id),
-            erek_ir::ModuleRecordKind::Cjs {
-                module_id: Some(id),
-            } => {
-                mod_num == Some(*id)
-                    || (spec_sym.is_some() && spec_sym == Some(rec.name))
-                    || (spec_str.is_some() && rec_name_str == spec_str.as_deref())
-            }
-            erek_ir::ModuleRecordKind::Cjs { module_id: None }
-            | erek_ir::ModuleRecordKind::Esm(_) => {
-                (spec_sym.is_some() && spec_sym == Some(rec.name))
-                    || (spec_str.is_some()
-                        && rec_name_str.is_some_and(|rn| {
-                            Some(rn) == spec_str.as_deref()
-                                || norm_want.as_deref()
-                                    == Some(normalize_specifier_with_rules(rn, name_rules).as_ref())
-                        }))
-            }
-        };
-        if matches_rec {
+    let matched_rids =
+        links.resolve_require_module_records(module, links.inst_func(module, iid), specifier);
+    let norm_rids = norm_want.as_deref().map_or(&[][..], |nw| {
+        links.resolve_require_module_records_by_key(nw)
+    });
+    for rid in matched_rids.into_iter().chain(norm_rids.iter().copied()) {
+        if let Some(rec) = module.module_records.get(rid.index()) {
             if spec_str.is_none()
-                && let Some(rn) = rec_name_str
+                && let Some(rn) = module.sym.resolve(rec.name)
             {
                 spec_str = Some(rn.to_owned());
             }

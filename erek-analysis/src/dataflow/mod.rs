@@ -19,6 +19,9 @@
 //!   ([`pta::Rung2AliasOracle`]).
 //! - [`const_strings`] — whole-module static constant-string carrier and
 //!   pure-primitive value analysis ([`ConstStringAnalysis`]).
+//! - [`slot_flow`] — two-axis [`May`] reachability lattice (`Candidates` ×
+//!   `Coverage`) and deterministic sparse cross-slot carrier propagation
+//!   ([`SlotFlowBuilder`], [`SlotFlow`]).
 
 pub mod alias;
 pub mod callable;
@@ -27,6 +30,7 @@ pub mod heap;
 pub mod ifds;
 pub mod lex_env;
 pub mod pta;
+pub mod slot_flow;
 pub mod usedef;
 
 pub use alias::{AliasEngineStats, QueryAnswer, Rung1AliasOracle};
@@ -48,5 +52,9 @@ pub use lex_env::StaticLexEnvIndex;
 pub use pta::{
     AdaptivePtaStage, EnvAnswer, PtaConfig, PtaOutcome, PtaParts, PtaSession, PtaStats,
     Rung2AliasOracle, Rung2Tables,
+};
+pub use slot_flow::{
+    Candidates, Coverage, May, MayDomain, OpenFlags, OpenReason, SlotDomain, SlotFlow,
+    SlotFlowBuilder, SlotFlowRuntime, SlotKey,
 };
 pub use usedef::UseDefChains;

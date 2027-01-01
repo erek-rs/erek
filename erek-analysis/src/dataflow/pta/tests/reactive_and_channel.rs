@@ -10612,3 +10612,235 @@ fn shared_multi_accessor_group_scales_without_materializing_pairs_and_unions_inl
     assert!(pta2.stringify_shared_groups_tj[0] == solver::StringifySharedGroupState::VisitedAll);
     assert!(pta2.stringify_to_json_getter_funcs.contains(&tj_b0));
 }
+
+#[test]
+fn mixed_channel_handle_and_js_method_call_marks_resolution_incomplete() {
+    let (mut m, cid) = make_esm_module();
+    let s_chan1 = m.sym.intern("ChanDomain1");
+    let s_get = m.sym.intern("get");
+    let s_key = m.sym.intern("sharedKey");
+
+    let (fn_body, fb_b, _) = add_cls_fn(&mut m, cid, "customGet", FunctionKind::Function, 1);
+    let ret_site = InstId::new(m.insts.len() as u32);
+    let ret_obj = alloc_object(&mut m, fb_b);
+    emit_void(
+        &mut m,
+        fb_b,
+        Op::Return {
+            value: Some(ret_obj),
+        },
+    );
+
+    let (main_fn, mb, mp) = add_cls_fn(&mut m, cid, "func_main_0", FunctionKind::Function, 1);
+    let cond = mp[3];
+    let c1_ctor = emit(
+        &mut m,
+        mb,
+        Op::TryGetGlobal {
+            name: s_chan1,
+            default: None,
+        },
+    );
+    let new_h_iid = InstId::new(m.insts.len() as u32);
+    let h1 = emit(
+        &mut m,
+        mb,
+        Op::Call {
+            callee: c1_ctor,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+    );
+    let fn_clos = closure_of(&mut m, mb, fn_body);
+    let js_obj = alloc_object(&mut m, mb);
+    emit_void(
+        &mut m,
+        mb,
+        Op::StoreProp {
+            object: js_obj,
+            name: s_get,
+            value: fn_clos,
+        },
+    );
+
+    let b_left = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    m.func_mut(main_fn).unwrap().blocks.push(b_left);
+    let b_right = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    m.func_mut(main_fn).unwrap().blocks.push(b_right);
+    let b_join = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    m.func_mut(main_fn).unwrap().blocks.push(b_join);
+
+    emit_void(
+        &mut m,
+        mb,
+        Op::CondBranch {
+            cond,
+            true_dest: b_left,
+            false_dest: b_right,
+        },
+    );
+    m.block_mut(b_left).unwrap().preds.push(erek_ir::Edge {
+        from: mb,
+        kind: erek_ir::EdgeKind::Normal,
+    });
+    m.block_mut(b_right).unwrap().preds.push(erek_ir::Edge {
+        from: mb,
+        kind: erek_ir::EdgeKind::Normal,
+    });
+    emit_void(&mut m, b_left, Op::Branch { dest: b_join });
+    m.block_mut(b_join).unwrap().preds.push(erek_ir::Edge {
+        from: b_left,
+        kind: erek_ir::EdgeKind::Normal,
+    });
+    emit_void(&mut m, b_right, Op::Branch { dest: b_join });
+    m.block_mut(b_join).unwrap().preds.push(erek_ir::Edge {
+        from: b_right,
+        kind: erek_ir::EdgeKind::Normal,
+    });
+
+    let mixed_recv = emit(
+        &mut m,
+        b_join,
+        Op::Phi {
+            entries: vec![
+                erek_ir::PhiInput {
+                    edge: erek_ir::Edge {
+                        from: b_left,
+                        kind: erek_ir::EdgeKind::Normal,
+                    },
+                    value: h1,
+                },
+                erek_ir::PhiInput {
+                    edge: erek_ir::Edge {
+                        from: b_right,
+                        kind: erek_ir::EdgeKind::Normal,
+                    },
+                    value: js_obj,
+                },
+            ],
+        },
+    );
+    let k_val = load_string(&mut m, b_join, "sharedKey");
+    let mixed_load_iid = InstId::new(m.insts.len() as u32);
+    let mixed_callee = emit(
+        &mut m,
+        b_join,
+        Op::LoadProp {
+            object: mixed_recv,
+            name: s_get,
+        },
+    );
+    let mixed_call_iid = InstId::new(m.insts.len() as u32);
+    let _ = emit(
+        &mut m,
+        b_join,
+        Op::Call {
+            callee: mixed_callee,
+            this: Some(mixed_recv),
+            args: vec![k_val],
+            kind: CallKind::Dynamic,
+        },
+    );
+
+    let pure_load_iid = InstId::new(m.insts.len() as u32);
+    let pure_callee = emit(
+        &mut m,
+        b_join,
+        Op::LoadProp {
+            object: js_obj,
+            name: s_get,
+        },
+    );
+    let pure_call_iid = InstId::new(m.insts.len() as u32);
+    let _ = emit(
+        &mut m,
+        b_join,
+        Op::Call {
+            callee: pure_callee,
+            this: Some(js_obj),
+            args: vec![k_val],
+            kind: CallKind::Dynamic,
+        },
+    );
+    emit_void(&mut m, b_join, Op::Return { value: None });
+
+    let links = ModuleLinkTable::build(&m);
+    let mut reactive = ReactiveModelIndex::from_es_accessors(&m);
+    reactive.channel_api_calls.insert(
+        new_h_iid,
+        ChannelApiCall::NewHandle {
+            domain: ChannelDomain::DOMAIN_1,
+            init_obj: None,
+        },
+    );
+    reactive
+        .cand_channel_handle_loads
+        .insert(mixed_load_iid, mixed_recv);
+    reactive.cand_channel_handle_calls.insert(
+        mixed_call_iid,
+        CandChannelHandleCall {
+            func: main_fn,
+            domain: ChannelDomain::DOMAIN_1,
+            load_inst: mixed_load_iid,
+            recv: mixed_recv,
+            method_sym: s_get,
+            op: CandChannelOp::Read { key: Some(s_key) },
+        },
+    );
+    reactive
+        .cand_channel_handle_loads
+        .insert(pure_load_iid, js_obj);
+    reactive.cand_channel_handle_calls.insert(
+        pure_call_iid,
+        CandChannelHandleCall {
+            func: main_fn,
+            domain: ChannelDomain::DOMAIN_1,
+            load_inst: pure_load_iid,
+            recv: js_obj,
+            method_sym: s_get,
+            op: CandChannelOp::Read { key: Some(s_key) },
+        },
+    );
+    reactive.rebuild_derived_tables();
+
+    let base = CallGraph::build_with_reactive(&m, &links, &reactive);
+    let cfg = PtaConfig {
+        reactive_model: Some(Arc::new(reactive)),
+        ..PtaConfig::default()
+    };
+    let crate::dataflow::pta::PtaParts {
+        graph: pta_cg,
+        tables,
+        stats,
+    } = analyze(&m, &base, &cfg).into_parts();
+    let oracle = Rung2AliasOracle::new(&m, tables, stats);
+
+    let mixed_edge = pta_cg
+        .edge_at(mixed_call_iid)
+        .expect("mixed call site edge");
+    assert_eq!(mixed_edge.targets, CallTargets::Resolved(vec![fn_body]));
+    assert!(
+        !mixed_edge.resolution_complete,
+        "mixed (ChannelHandle ∪ JSBody) call must have resolution_complete == false"
+    );
+
+    let pure_edge = pta_cg
+        .edge_at(pure_call_iid)
+        .expect("pure JS-body call site edge");
+    assert_eq!(pure_edge.targets, CallTargets::Resolved(vec![fn_body]));
+    assert!(
+        pure_edge.resolution_complete,
+        "pure JS-body call must keep resolution_complete == true"
+    );
+
+    let closed = oracle
+        .closed_dispatch()
+        .expect("whole-module closed dispatch");
+    assert!(!closed.is_call_closed(mixed_call_iid));
+    assert!(closed.is_call_closed(pure_call_iid));
+    assert_eq!(oracle.site_may_escape_to_host(ret_site), Some(false));
+}

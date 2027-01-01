@@ -20,7 +20,6 @@ use erek_ir::collections::{DetHashMap, DetHashSet, Worklist};
 use erek_ir::{CallKind, ClassId, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef, ValueId};
 
 use super::accessors::{EscapedClasses, EscapedProtoMutations, PeeledVals, coalesce_intervals};
-use super::lex_kind_tag;
 
 type AccessorLookup = HashMap<AccessorKey, AccessorPair>;
 
@@ -1308,14 +1307,16 @@ pub(super) fn compute_view_this_vals_with_may(
     }
 
     let mut non_this_lex: HashSet<(u32, u16)> = HashSet::new();
-    let mut unmapped_poisoned_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
+    let mut unmapped_poisoned_slots: HashSet<(ClassId, LexEnvKind, u16)> = HashSet::new();
     let mut stored_lex: HashSet<(u32, u16)> = HashSet::new();
     let mut carriers: Vec<(FuncId, ClassId, InstId)> = Vec::new();
     let mut derived_vals: HashSet<ValueId> = HashSet::new();
     let mut val_readers: DetHashMap<ValueId, Vec<u32>> = DetHashMap::default();
     let mut lex_readers: DetHashMap<(u32, u16), Vec<u32>> = DetHashMap::default();
-    let mut unmapped_get_readers: DetHashMap<(ClassId, u8, u16), Vec<u32>> = DetHashMap::default();
-    let mut all_slot_get_readers: DetHashMap<(ClassId, u8, u16), Vec<u32>> = DetHashMap::default();
+    let mut unmapped_get_readers: DetHashMap<(ClassId, LexEnvKind, u16), Vec<u32>> =
+        DetHashMap::default();
+    let mut all_slot_get_readers: DetHashMap<(ClassId, LexEnvKind, u16), Vec<u32>> =
+        DetHashMap::default();
 
     let push_reader = |list: &mut Vec<u32>, ci: u32| {
         if list.last() != Some(&ci) {
@@ -1353,7 +1354,7 @@ pub(super) fn compute_view_this_vals_with_may(
                     {
                         let eids = lex_env.env_ids_at(iid);
                         if eids.is_empty() {
-                            unmapped_poisoned_slots.insert((f_cid, lex_kind_tag(*kind), *slot));
+                            unmapped_poisoned_slots.insert((f_cid, *kind, *slot));
                         } else {
                             for &eid in eids {
                                 non_this_lex.insert((eid, *slot));
@@ -1419,7 +1420,7 @@ pub(super) fn compute_view_this_vals_with_may(
                         {
                             carriers.push((fid, f_cid, iid));
                             let eids = lex_env.env_ids_at(iid);
-                            let slot_key = (f_cid, lex_kind_tag(*kind), *slot);
+                            let slot_key = (f_cid, *kind, *slot);
                             if eids.is_empty() {
                                 push_reader(unmapped_get_readers.entry(slot_key).or_default(), ci);
                                 if !base_seeds.contains(&r) {
@@ -1467,10 +1468,10 @@ pub(super) fn compute_view_this_vals_with_may(
 
     let mut lex_pos: HashMap<(u32, u16), Vec<InstId>> = HashMap::new();
     let mut sat_lex_pos: HashSet<(u32, u16)> = HashSet::new();
-    let mut any_slot_pos: HashMap<(ClassId, u8, u16), Vec<InstId>> = HashMap::new();
-    let mut sat_any_slot_pos: HashSet<(ClassId, u8, u16)> = HashSet::new();
-    let mut unmapped_slot_pos: HashMap<(ClassId, u8, u16), Vec<InstId>> = HashMap::new();
-    let mut sat_unmapped_slot_pos: HashSet<(ClassId, u8, u16)> = HashSet::new();
+    let mut any_slot_pos: HashMap<(ClassId, LexEnvKind, u16), Vec<InstId>> = HashMap::new();
+    let mut sat_any_slot_pos: HashSet<(ClassId, LexEnvKind, u16)> = HashSet::new();
+    let mut unmapped_slot_pos: HashMap<(ClassId, LexEnvKind, u16), Vec<InstId>> = HashMap::new();
+    let mut sat_unmapped_slot_pos: HashSet<(ClassId, LexEnvKind, u16)> = HashSet::new();
 
     let mut worklist = Worklist::<u32>::with_domain(carriers.len());
     for idx_u in 0..carriers.len() {
@@ -1566,7 +1567,7 @@ pub(super) fn compute_view_this_vals_with_may(
                     .cloned();
                 let is_non_t = val_is_may_non_this(&may_non_this, *value);
                 let eids = lex_env.env_ids_at(iid);
-                let slot_key = (f_cid, lex_kind_tag(*kind), *slot);
+                let slot_key = (f_cid, *kind, *slot);
 
                 if (cs_opt.is_some() || v_sat)
                     && merge_owner_sites(
@@ -1629,7 +1630,7 @@ pub(super) fn compute_view_this_vals_with_may(
                 if let Some(r) = inst.result {
                     let mut changed = false;
                     let eids = lex_env.env_ids_at(iid);
-                    let slot_key = (f_cid, lex_kind_tag(*kind), *slot);
+                    let slot_key = (f_cid, *kind, *slot);
                     if eids.is_empty() {
                         if !base_seeds.contains(&r) {
                             changed |= may_non_this.insert(r);
@@ -1709,7 +1710,8 @@ pub(super) fn compute_view_this_vals_with_may(
     // for negative anti-sealing).
     let mut conflict_lex: HashSet<(u32, u16)> = non_this_lex.clone();
     conflict_lex.retain(|k| !lex_pos.contains_key(k) && !sat_lex_pos.contains(k));
-    let mut conflict_unmapped: HashSet<(ClassId, u8, u16)> = unmapped_poisoned_slots.clone();
+    let mut conflict_unmapped: HashSet<(ClassId, LexEnvKind, u16)> =
+        unmapped_poisoned_slots.clone();
     conflict_unmapped
         .retain(|k| !unmapped_slot_pos.contains_key(k) && !sat_unmapped_slot_pos.contains(k));
     for &(_fid, f_cid, iid) in &carriers {
@@ -1727,7 +1729,7 @@ pub(super) fn compute_view_this_vals_with_may(
             if !has_any_this && val_is_may_non_this(&may_non_this, *value) {
                 let eids = lex_env.env_ids_at(iid);
                 if eids.is_empty() {
-                    conflict_unmapped.insert((f_cid, lex_kind_tag(*kind), *slot));
+                    conflict_unmapped.insert((f_cid, *kind, *slot));
                 } else {
                     for &eid in eids {
                         conflict_lex.insert((eid, *slot));
@@ -1749,10 +1751,10 @@ pub(super) fn compute_view_this_vals_with_may(
         }
         let mut p_lex: HashMap<(u32, u16), Vec<InstId>> = HashMap::new();
         let mut p_sat_lex: HashSet<(u32, u16)> = HashSet::new();
-        let mut p_any_slot: HashMap<(ClassId, u8, u16), Vec<InstId>> = HashMap::new();
-        let mut p_sat_any_slot: HashSet<(ClassId, u8, u16)> = HashSet::new();
-        let mut p_unmap: HashMap<(ClassId, u8, u16), Vec<InstId>> = HashMap::new();
-        let mut p_sat_unmap: HashSet<(ClassId, u8, u16)> = HashSet::new();
+        let mut p_any_slot: HashMap<(ClassId, LexEnvKind, u16), Vec<InstId>> = HashMap::new();
+        let mut p_sat_any_slot: HashSet<(ClassId, LexEnvKind, u16)> = HashSet::new();
+        let mut p_unmap: HashMap<(ClassId, LexEnvKind, u16), Vec<InstId>> = HashMap::new();
+        let mut p_sat_unmap: HashSet<(ClassId, LexEnvKind, u16)> = HashSet::new();
         for idx_u in 0..carriers.len() {
             if let Ok(ci) = u32::try_from(idx_u) {
                 worklist.push(ci);
@@ -1821,7 +1823,7 @@ pub(super) fn compute_view_this_vals_with_may(
                     if cs_opt.is_none() && !v_sat {
                         continue;
                     }
-                    let slot_key = (f_cid, lex_kind_tag(*kind), *slot);
+                    let slot_key = (f_cid, *kind, *slot);
                     if !conflict_unmapped.contains(&slot_key)
                         && merge_owner_sites(
                             &mut p_any_slot,
@@ -1872,7 +1874,7 @@ pub(super) fn compute_view_this_vals_with_may(
                 }
                 Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
                     if let Some(r) = inst.result {
-                        let slot_key = (f_cid, lex_kind_tag(*kind), *slot);
+                        let slot_key = (f_cid, *kind, *slot);
                         if conflict_unmapped.contains(&slot_key) {
                             continue;
                         }

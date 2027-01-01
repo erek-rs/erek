@@ -530,7 +530,12 @@ pub(super) fn rewrite_global_r_calls(module: &mut Module) -> usize {
 }
 
 fn alloc_const_u32_value(module: &mut Module, id: u32) -> ValueId {
-    let cid = module.consts.intern(Const::Int32(id));
+    let c = if i32::try_from(id).is_ok() {
+        Const::Int32(id)
+    } else {
+        Const::Number(f64::from(id).to_bits())
+    };
+    let cid = module.consts.intern(c);
     let vid = ValueId::new(module.values.len() as u32);
     module.values.push(Value {
         def: ValueDef::Const(cid),
@@ -626,7 +631,7 @@ pub(crate) fn const_u32_from_val(module: &Module, val: ValueId) -> Option<u32> {
 
 pub(crate) fn const_u32_from_const(module: &Module, cid: ConstId) -> Option<u32> {
     match module.consts.get(cid)? {
-        ConstView::Int32(n) => Some(n),
+        ConstView::Int32(n) if i32::try_from(n).is_ok() => Some(n),
         ConstView::Int64(n) => u32::try_from(n).ok(),
         ConstView::UInt64(n) => u32::try_from(n).ok(),
         ConstView::Number(bits) => {

@@ -1071,7 +1071,7 @@ pub(super) struct Recover<'m> {
     /// Pre-`<ctor>` `Op::Mov` alias `(mov_res, obj_vid)` pairs inside paired `NewObject..<ctor>` spans.
     pub(super) paired_pre_ctor_mov_aliases: Vec<(ValueId, ValueId)>,
     /// Single-pass path-compressed `Op::Mov` root table for `func` (`O(1)` per lookup).
-    pub(super) mov_roots: HashMap<ValueId, ValueId>,
+    pub(super) mov_roots: erek_ir::query::FuncValueRoots,
     /// Precomputed `SplitValueDom` dominated static cast & non-null proofs for `func` (`#146`).
     pub(super) dom_casts: erek_ir::query::DominatedStaticCasts,
     /// Lazily-cached mutated local/lexical/global/module identifier names in `func` (`#68`).
@@ -1199,9 +1199,11 @@ impl<'m> Recover<'m> {
             paired_ctor_calls: HashMap::new(),
             paired_ctor_has_outside_users: HashSet::new(),
             paired_pre_ctor_mov_aliases: Vec::new(),
-            mov_roots: module.func(func).map_or_else(HashMap::new, |fd| {
-                crate::static_folds::precompute_func_mov_roots(module, fd)
-            }),
+            mov_roots: module
+                .func(func)
+                .map_or_else(erek_ir::query::FuncValueRoots::default, |fd| {
+                    crate::static_folds::precompute_func_mov_roots(module, fd)
+                }),
             dom_casts,
             mutated_ident_names: None,
             static_val_cache: std::cell::RefCell::new(RecoverStaticValCache::default()),

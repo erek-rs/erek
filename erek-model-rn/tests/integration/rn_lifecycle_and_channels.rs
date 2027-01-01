@@ -3,17 +3,20 @@
 //! and `MMKV` (`rn.async_storage`) end-to-end taint & key-isolation tests.
 
 use crate::common::IrTestBuilder;
-use erek_analysis::callgraph::{ChannelDomain, ChannelRegistry};
+use erek_analysis::callgraph::{CallGraph, ChannelDomain, ChannelRegistry};
 use erek_analysis::dataflow::StaticLexEnvIndex;
+use erek_analysis::dataflow::ifds::CallGraphOracle;
 use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::frame::FrameAbi;
-use erek_ir::module::{FuncRole, FunctionKind};
+use erek_ir::module::{
+    EsModule, ExportDecl, FuncRole, FunctionKind, ModuleRecord, ModuleRecordKind, ModuleRequest,
+};
 use erek_ir::op::{Op, PhiInput};
 use erek_ir::verify_module;
 use erek_model_rn::{
     RN_SPECIFIER_POLICY, RnChannelDomains, RnSymbols, attach_rn_model, build_rn_reactive_index,
-    build_rn_reactive_index_with_lex_env_and_channels, recover_metro_modules, rn_preset,
-    synthesize_rn_harness,
+    build_rn_reactive_index_with_lex_env_and_channels, extract_rn_bridge_surface,
+    recover_metro_modules, rn_preset, synthesize_rn_harness,
 };
 use erek_taint::driver::{SinkSpec, SourceSpec, TaintConfig, run_taint};
 
@@ -847,4 +850,830 @@ fn pairwise_helper_cjs_modules_past_32_phi_arms_preserve_eval_callable_taint() {
     assert!(verify_module(&b.module).is_ok());
     let hits = run_taint(&b.module, &rn_preset()).hits;
     assert_eq!((hits.len(), hits[0].sink.as_str()), (1, "eval"));
+}
+
+#[test]
+fn metro_high_u32_module_id_above_i32_max_resolves_links_bridge_and_cjs_callable_taint() {
+    const HIGH_ID: u32 = 3_000_000_000;
+    const NEG_ONE_BITS: u32 = (-1_i32) as u32;
+
+    let mut b = IrTestBuilder::new();
+    let gcid = b.global_cid;
+    let abi = FrameAbi::HERMES_DEFAULT;
+
+    let (f_global, b_global, _) = b.add_func(
+        gcid,
+        "global",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        abi,
+        0,
+    );
+
+    // `__d(f_mod_high, 3_000_000_000, [])`:
+    //   exports.forwardToEval = function(x) { eval(x); };
+    //   exports.TurboModuleRegistry = global.TurboModuleRegistry;
+    let (f_mod_high, b_mod_high, p_mod_high) = b.add_func(
+        gcid,
+        "mod_3b_factory",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        7,
+    );
+    let (f_fwd_eval, b_fwd_eval, p_fwd_eval) = b.add_func(
+        gcid,
+        "forwardToEval",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        1,
+    );
+    {
+        let _ = b.call_global(b_fwd_eval, "eval", vec![p_fwd_eval[1]]);
+        b.ret(b_fwd_eval, None);
+
+        let fwd_cls = b.define_func(b_mod_high, f_fwd_eval, 1);
+        b.store_prop(b_mod_high, p_mod_high[6], "forwardToEval", fwd_cls);
+        let glob_obj = b.emit_val(b_mod_high, Op::LoadGlobalObject).1;
+        let tmr = b.load_prop(b_mod_high, glob_obj, "TurboModuleRegistry");
+        b.store_prop(b_mod_high, p_mod_high[6], "TurboModuleRegistry", tmr);
+        b.ret(b_mod_high, Some(p_mod_high[6]));
+    }
+
+    // `__d(f_mod_u32_max, u32::MAX, [])`: ensures signed `-1` (`Const::Int32(0xFFFF_FFFF)`)
+    // in `_dependencyMap` or `__r(-1)` is NEVER coerced to `u32::MAX`.
+    let (f_mod_max, b_mod_max, p_mod_max) = b.add_func(
+        gcid,
+        "mod_u32_max_factory",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        7,
+    );
+    let (f_never, b_never, p_never) = b.add_func(
+        gcid,
+        "neverCalled",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        1,
+    );
+    {
+        let wv = b.get_global(b_never, "WebView");
+        let _ = b.call_method(b_never, wv, "injectJavaScript", vec![p_never[1]]);
+        b.ret(b_never, None);
+
+        let never_cls = b.define_func(b_mod_max, f_never, 1);
+        b.store_prop(b_mod_max, p_mod_max[6], "neverCalled", never_cls);
+        b.ret(b_mod_max, Some(p_mod_max[6]));
+    }
+
+    // `__d(f_mod_entry, 0, [3_000_000_000, -1])`:
+    //   _$$_REQUIRE(_dependencyMap[0]).TurboModuleRegistry.getEnforcing("HighIdBridge");
+    //   _$$_REQUIRE(_dependencyMap[1]).neverCalled(Clipboard.getString()); // slot 1 = -1 (unmapped)
+    let (f_mod_entry, b_mod_entry, p_mod_entry) = b.add_func(
+        gcid,
+        "mod_0_factory",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        7,
+    );
+    {
+        let undef = b.const_undef(b_mod_entry);
+        let d0 = b.load_idx(b_mod_entry, p_mod_entry[7], 0);
+        let req_high = b.call(b_mod_entry, p_mod_entry[2], Some(undef), vec![d0]);
+        let tmr = b.load_prop(b_mod_entry, req_high, "TurboModuleRegistry");
+        let _ = b.call_m_s(b_mod_entry, tmr, "getEnforcing", "HighIdBridge");
+
+        let d1 = b.load_idx(b_mod_entry, p_mod_entry[7], 1);
+        let req_neg1 = b.call(b_mod_entry, p_mod_entry[2], Some(undef), vec![d1]);
+        let clip = b.get_global(b_mod_entry, "Clipboard");
+        let sec = b.call_method(b_mod_entry, clip, "getString", Vec::new());
+        let _ = b.call_method(b_mod_entry, req_neg1, "neverCalled", vec![sec]);
+        b.ret(b_mod_entry, None);
+    }
+
+    let global_r_high_iid;
+    {
+        let d_fn = b.get_global(b_global, "__d");
+        let undef = b.const_undef(b_global);
+
+        // `depMap0 = [3_000_000_000, -1]` (where `-1` is signed `Const::Int32(0xFFFF_FFFF)`).
+        let c_high = b.intern_u32_const(HIGH_ID);
+        let c_neg1 = b.module.consts.intern(erek_ir::Const::Int32(NEG_ONE_BITS));
+        let dm0_shape = b.module.consts.push_array([c_high, c_neg1]);
+        let dm0 = b
+            .emit_val(
+                b_global,
+                Op::AllocArray {
+                    shape: Some(dm0_shape),
+                },
+            )
+            .1;
+        let c0 = b.define_func(b_global, f_mod_entry, 7);
+        let id0 = b.const_u32(b_global, 0);
+        let _ = b.call(b_global, d_fn, Some(undef), vec![c0, id0, dm0]);
+
+        let c_high_fn = b.define_func(b_global, f_mod_high, 7);
+        let id_high = b.const_u32(b_global, HIGH_ID);
+        let dm_empty1 = b.const_u32_array(b_global, &[]);
+        let _ = b.call(
+            b_global,
+            d_fn,
+            Some(undef),
+            vec![c_high_fn, id_high, dm_empty1],
+        );
+
+        let c_max_fn = b.define_func(b_global, f_mod_max, 7);
+        let id_max = b.const_u32(b_global, u32::MAX);
+        let dm_empty2 = b.const_u32_array(b_global, &[]);
+        let _ = b.call(
+            b_global,
+            d_fn,
+            Some(undef),
+            vec![c_max_fn, id_max, dm_empty2],
+        );
+
+        // `__r(0)` + `__r(-1)` + `__r(3000000000).forwardToEval(Clipboard.getString())`
+        let r_fn = b.get_global(b_global, "__r");
+        let _ = b.call(b_global, r_fn, Some(undef), vec![id0]);
+
+        let v_neg1 = b.const_i32(b_global, NEG_ONE_BITS);
+        let bad_mod = b.call(b_global, r_fn, Some(undef), vec![v_neg1]);
+
+        let id_high_r = b.const_u32(b_global, HIGH_ID);
+        let (riid, high_mod) = b.emit_val(
+            b_global,
+            Op::Call {
+                callee: r_fn,
+                this: Some(undef),
+                args: vec![id_high_r],
+                kind: erek_ir::op::CallKind::Direct,
+            },
+        );
+        global_r_high_iid = riid;
+
+        let clip = b.get_global(b_global, "Clipboard");
+        let secret = b.call_method(b_global, clip, "getString", Vec::new());
+        let _ = b.call_method(b_global, high_mod, "forwardToEval", vec![secret]);
+        let _ = b.call_method(b_global, bad_mod, "neverCalled", vec![secret]);
+        b.ret(b_global, None);
+    }
+
+    let stats = recover_metro_modules(&mut b.module);
+    assert_eq!(stats.modules_recovered, 3);
+    assert_eq!(
+        stats.factory_requires_rewritten, 1,
+        "slot 0 (3_000_000_000) must rewrite while slot 1 (-1) stays unrewritten"
+    );
+    assert_eq!(
+        stats.global_requires_rewritten, 2,
+        "__r(0) and __r(3_000_000_000) must rewrite while __r(-1) stays unrewritten"
+    );
+    assert!(verify_module(&b.module).is_ok());
+
+    // Rewritten `Op::RequireModule` for `3_000_000_000` must carry `ConstView::Number(3e9)`
+    // (NOT a negative `ConstView::Int32`) and resolve through `ModuleLinkTable` and `CallGraph`.
+    let spec_3b = match b.module.inst(global_r_high_iid).map(|i| &i.op) {
+        Some(Op::RequireModule { specifier }) => *specifier,
+        other => panic!("expected rewritten Op::RequireModule, got {other:?}"),
+    };
+    let spec_cid = match b.module.value(spec_3b).map(|v| v.def) {
+        Some(erek_ir::ValueDef::Const(cid)) => cid,
+        other => panic!("expected ValueDef::Const specifier, got {other:?}"),
+    };
+    assert_eq!(
+        b.module.consts.get(spec_cid),
+        Some(erek_ir::ConstView::Number(f64::from(HIGH_ID).to_bits()))
+    );
+
+    let links = ModuleLinkTable::build_with_policy(&b.module, None, RN_SPECIFIER_POLICY);
+    assert_eq!(
+        links.resolve_require_module(&b.module, Some(f_global), spec_3b),
+        vec![f_mod_high]
+    );
+    let cg = CallGraph::build_with_links(&b.module, &links);
+    assert_eq!(cg.callees_of_call_at(global_r_high_iid), &[f_mod_high]);
+
+    let surface = extract_rn_bridge_surface(&b.module);
+    let bridge_mods: Vec<&str> = surface
+        .module_imports
+        .iter()
+        .map(|s| s.module_name.as_str())
+        .collect();
+    assert_eq!(bridge_mods, vec!["HighIdBridge"]);
+
+    let report = run_taint(&b.module, &rn_preset());
+    let sinks: Vec<&str> = report.hits.iter().map(|h| h.sink.as_str()).collect();
+    assert_eq!(
+        sinks,
+        vec!["eval"],
+        "__r(3_000_000_000).forwardToEval(Clipboard.getString()) must hit eval with zero -1/u32::MAX confusion: {:?}",
+        report.hits
+    );
+}
+
+#[test]
+fn shared_record_mmkv_this_storage_does_not_suppress_custom_get_string_method_taint() {
+    // Opus P0-2 counterexample in a single shared module record (`gcid`):
+    //   function A() { this.storage = new MMKV(); }
+    //   A.prototype.roundtrip = function() {
+    //     this.storage.set("mmkv_key", Clipboard.getString());
+    //     WebView.injectJavaScript(this.storage.getString("mmkv_key"));
+    //   };
+    //   function B() { this.storage = { getString: v => v }; }
+    //   B.prototype.run = function() {
+    //     fetch(this.storage.getString(Clipboard.getString()));
+    //   };
+    let mut b = IrTestBuilder::new();
+    let gcid = b.global_cid;
+    let abi = FrameAbi::HERMES_DEFAULT;
+
+    let (_f_main, b_main, _) = b.add_func(
+        gcid,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        abi,
+        0,
+    );
+
+    let (f_a_ctor, b_a_ctor, p_a_ctor) =
+        b.add_func(gcid, "A", FunctionKind::Function, FuncRole::Normal, abi, 0);
+    {
+        let mmkv_ctor = b.get_global(b_a_ctor, "MMKV");
+        let mmkv = b.call_new(b_a_ctor, mmkv_ctor, Vec::new());
+        b.store_prop(b_a_ctor, p_a_ctor[0], "storage", mmkv);
+        b.ret(b_a_ctor, None);
+    }
+
+    let (f_a_rt, b_a_rt, p_a_rt) = b.add_func(
+        gcid,
+        "A_roundtrip",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        0,
+    );
+    let (a_set_iid, a_get_iid);
+    {
+        let clip = b.get_global(b_a_rt, "Clipboard");
+        let secret = b.call_method(b_a_rt, clip, "getString", Vec::new());
+        let st_w = b.load_prop(b_a_rt, p_a_rt[0], "storage");
+        let k_w = b.const_str(b_a_rt, "mmkv_key");
+        a_set_iid = b.call_m(b_a_rt, st_w, "set", &[k_w, secret]).0;
+
+        let st_r = b.load_prop(b_a_rt, p_a_rt[0], "storage");
+        let (giid, loaded) = b.call_m_s(b_a_rt, st_r, "getString", "mmkv_key");
+        a_get_iid = giid;
+        let wv = b.get_global(b_a_rt, "WebView");
+        let _ = b.call_method(b_a_rt, wv, "injectJavaScript", vec![loaded]);
+        b.ret(b_a_rt, None);
+    }
+
+    let (f_id, b_id, p_id) = b.add_func(
+        gcid,
+        "id_getString",
+        FunctionKind::Arrow,
+        FuncRole::Normal,
+        abi,
+        1,
+    );
+    b.ret(b_id, Some(p_id[1]));
+
+    let (f_b_ctor, b_b_ctor, p_b_ctor) =
+        b.add_func(gcid, "B", FunctionKind::Function, FuncRole::Normal, abi, 0);
+    {
+        let custom_storage = b.empty_object(b_b_ctor);
+        let id_fn = b.define_func(b_b_ctor, f_id, 1);
+        b.store_prop(b_b_ctor, custom_storage, "getString", id_fn);
+        b.store_prop(b_b_ctor, p_b_ctor[0], "storage", custom_storage);
+        b.ret(b_b_ctor, None);
+    }
+
+    let (f_b_run, b_b_run, p_b_run) = b.add_func(
+        gcid,
+        "B_run",
+        FunctionKind::Function,
+        FuncRole::Normal,
+        abi,
+        0,
+    );
+    let b_get_iid;
+    {
+        let clip = b.get_global(b_b_run, "Clipboard");
+        let secret = b.call_method(b_b_run, clip, "getString", Vec::new());
+        let st = b.load_prop(b_b_run, p_b_run[0], "storage");
+        let (giid, echoed) = b.call_m(b_b_run, st, "getString", &[secret]);
+        b_get_iid = giid;
+        let _ = b.call_global(b_b_run, "fetch", vec![echoed]);
+        b.ret(b_b_run, None);
+    }
+
+    {
+        let cls_a = b.define_func(b_main, f_a_ctor, 0);
+        let proto_a = b.empty_object(b_main);
+        b.store_prop(b_main, cls_a, "prototype", proto_a);
+        let fn_a_rt = b.define_func(b_main, f_a_rt, 0);
+        b.store_prop(b_main, proto_a, "roundtrip", fn_a_rt);
+
+        let cls_b = b.define_func(b_main, f_b_ctor, 0);
+        let proto_b = b.empty_object(b_main);
+        b.store_prop(b_main, cls_b, "prototype", proto_b);
+        let fn_b_run = b.define_func(b_main, f_b_run, 0);
+        b.store_prop(b_main, proto_b, "run", fn_b_run);
+
+        let inst_a = b.call_new(b_main, cls_a, Vec::new());
+        let _ = b.call_method(b_main, inst_a, "roundtrip", Vec::new());
+
+        let inst_b = b.call_new(b_main, cls_b, Vec::new());
+        let _ = b.call_method(b_main, inst_b, "run", Vec::new());
+        b.ret(b_main, None);
+    }
+
+    assert!(verify_module(&b.module).is_ok());
+
+    let links = ModuleLinkTable::build_with_policy(&b.module, None, RN_SPECIFIER_POLICY);
+    let idx = build_rn_reactive_index(&b.module, &links);
+    for iid in [a_set_iid, a_get_iid, b_get_iid] {
+        assert!(
+            !idx.channel_api_calls.contains_key(&iid),
+            "this.storage call {iid:?} must not be pre-confirmed in channel_api_calls"
+        );
+        assert!(
+            idx.cand_channel_handle_calls.contains_key(&iid),
+            "this.storage call {iid:?} must be registered in cand_channel_handle_calls"
+        );
+    }
+
+    let mut cfg = TaintConfig {
+        native_identity: false,
+        ..TaintConfig::default()
+    };
+    attach_rn_model(&mut cfg);
+    cfg.sources.push(SourceSpec::CallReturn {
+        name: "Clipboard.getString".to_owned(),
+    });
+    cfg.sinks.push(SinkSpec::Call {
+        name: "fetch".to_owned(),
+    });
+    cfg.sinks.push(SinkSpec::Call {
+        name: "WebView.injectJavaScript".to_owned(),
+    });
+    let report = run_taint(&b.module, &cfg);
+    let mut sinks: Vec<&str> = report.hits.iter().map(|h| h.sink.as_str()).collect();
+    sinks.sort_unstable();
+    sinks.dedup();
+    assert_eq!(
+        sinks,
+        vec!["WebView.injectJavaScript", "fetch"],
+        "both A's Rung-2 MMKV channel flow and B's custom getString method flow must survive: {:?}",
+        report.hits
+    );
+}
+
+#[test]
+fn mmkv_create_merged_with_external_handle_propagates_and_isolates_keys_at_rung0_and_rung2() {
+    let run_case = |read_key: &str, alias_rung: u8| -> usize {
+        let mut b = IrTestBuilder::new();
+        let gcid = b.global_cid;
+        let abi = FrameAbi::HERMES_DEFAULT;
+
+        let (f_main, b_main, _) = b.add_func(
+            gcid,
+            "func_main_0",
+            FunctionKind::Function,
+            FuncRole::ModuleInit,
+            abi,
+            0,
+        );
+        // `const s = useShared ? sharedStorage : createMMKV();`
+        let use_shared = b.get_global(b_main, "useShared");
+        let (b_ext, b_mmkv, b_join) = (
+            b.add_block(f_main),
+            b.add_block(f_main),
+            b.add_block(f_main),
+        );
+        b.cond_branch(b_main, use_shared, b_ext, b_mmkv);
+        let shared_storage = b.get_global(b_ext, "sharedStorage");
+        b.branch(b_ext, b_join);
+        let created_mmkv = b.call_global(b_mmkv, "createMMKV", Vec::new());
+        b.branch(b_mmkv, b_join);
+        let (_, s_phi) = b.emit_val(
+            b_join,
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(b_ext, shared_storage),
+                    PhiInput::normal(b_mmkv, created_mmkv),
+                ],
+            },
+        );
+
+        let clip = b.get_global(b_join, "Clipboard");
+        let secret = b.call_method(b_join, clip, "getString", Vec::new());
+        let k_write = b.const_str(b_join, "tok");
+        let (set_iid, _) = b.call_m(b_join, s_phi, "set", &[k_write, secret]);
+        let (get_iid, loaded) = b.call_m_s(b_join, s_phi, "getString", read_key);
+        let _ = b.call_global(b_join, "fetch", vec![loaded]);
+        b.ret(b_join, None);
+
+        assert!(verify_module(&b.module).is_ok());
+        let links = ModuleLinkTable::build_with_policy(&b.module, None, RN_SPECIFIER_POLICY);
+        let idx = build_rn_reactive_index(&b.module, &links);
+        for iid in [set_iid, get_iid] {
+            assert!(
+                !idx.channel_api_calls.contains_key(&iid),
+                "mixed handle call {iid:?} must stay out of definite channel_api_calls"
+            );
+            assert!(
+                idx.cand_channel_handle_calls.contains_key(&iid),
+                "mixed handle call {iid:?} must enter cand_channel_handle_calls"
+            );
+        }
+
+        let mut cfg = TaintConfig {
+            alias_rung,
+            ..TaintConfig::default()
+        };
+        attach_rn_model(&mut cfg);
+        cfg.sources.push(SourceSpec::CallReturn {
+            name: "Clipboard.getString".to_owned(),
+        });
+        cfg.sinks.push(SinkSpec::Call {
+            name: "fetch".to_owned(),
+        });
+        run_taint(&b.module, &cfg).hits.len()
+    };
+
+    for rung in [0u8, 2u8] {
+        assert_eq!(
+            run_case("tok", rung),
+            1,
+            "alias_rung={rung}: matching key 'tok' on useShared ? sharedStorage : createMMKV() must propagate taint"
+        );
+        assert_eq!(
+            run_case("other", rung),
+            0,
+            "alias_rung={rung}: clean key 'other' on useShared ? sharedStorage : createMMKV() must produce 0 hits"
+        );
+    }
+}
+
+#[test]
+fn mixed_class_this_storage_with_external_branch_preserves_native_identity_and_mmkv_channel() {
+    // `(flag ? new A() : new B()).storage.getString(...)` where `B.storage = global.extStore`
+    // (no internal JS body): `mark_uncertain_reactive_call` must keep `native_identity` active
+    // for `B` while preserving `A`'s MMKV channel read.
+    let mut b = IrTestBuilder::new();
+    let gcid = b.global_cid;
+    let abi = FrameAbi::HERMES_DEFAULT;
+
+    let (f_main, b_main, _) = b.add_func(
+        gcid,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        abi,
+        0,
+    );
+
+    let (f_a_ctor, b_a_ctor, p_a_ctor) =
+        b.add_func(gcid, "A", FunctionKind::Function, FuncRole::Normal, abi, 0);
+    {
+        let mmkv_ctor = b.get_global(b_a_ctor, "MMKV");
+        let mmkv = b.call_new(b_a_ctor, mmkv_ctor, Vec::new());
+        b.store_prop(b_a_ctor, p_a_ctor[0], "storage", mmkv);
+        b.ret(b_a_ctor, None);
+    }
+
+    let (f_b_ctor, b_b_ctor, p_b_ctor) =
+        b.add_func(gcid, "B", FunctionKind::Function, FuncRole::Normal, abi, 0);
+    {
+        let ext_storage = b.get_global(b_b_ctor, "extStorage");
+        b.store_prop(b_b_ctor, p_b_ctor[0], "storage", ext_storage);
+        b.ret(b_b_ctor, None);
+    }
+
+    let cls_a = b.define_func(b_main, f_a_ctor, 0);
+    let cls_b = b.define_func(b_main, f_b_ctor, 0);
+
+    let seed_a = b.call_new(b_main, cls_a, Vec::new());
+    let seed_st = b.load_prop(b_main, seed_a, "storage");
+    let clip0 = b.get_global(b_main, "Clipboard");
+    let mmkv_secret = b.call_method(b_main, clip0, "getString", Vec::new());
+    let _ = b.call_m_kv(b_main, seed_st, "set", "tok", mmkv_secret);
+
+    let flag = b.get_global(b_main, "flag");
+    let (b_arm_a, b_arm_b, b_join) = (
+        b.add_block(f_main),
+        b.add_block(f_main),
+        b.add_block(f_main),
+    );
+    b.cond_branch(b_main, flag, b_arm_a, b_arm_b);
+    let inst_a = b.call_new(b_arm_a, cls_a, Vec::new());
+    b.branch(b_arm_a, b_join);
+    let inst_b = b.call_new(b_arm_b, cls_b, Vec::new());
+    b.branch(b_arm_b, b_join);
+    let (_, inst_phi) = b.emit_val(
+        b_join,
+        Op::Phi {
+            entries: vec![
+                PhiInput::normal(b_arm_a, inst_a),
+                PhiInput::normal(b_arm_b, inst_b),
+            ],
+        },
+    );
+    let mixed_storage = b.load_prop(b_join, inst_phi, "storage");
+
+    // 1. Constant clean key `"tok"` -> `WebView.injectJavaScript` strictly witnesses `A`'s MMKV channel read.
+    let (_, mmkv_out) = b.call_m_s(b_join, mixed_storage, "getString", "tok");
+    let wv = b.get_global(b_join, "WebView");
+    let _ = b.call_method(b_join, wv, "injectJavaScript", vec![mmkv_out]);
+
+    // 2. Tainted arg on clean key / non-written key -> `fetch` witnesses `native_identity` on `B`'s external storage.
+    let (_, clean_mmkv_check) = b.call_m_s(b_join, seed_st, "getString", "unwritten");
+    let _ = clean_mmkv_check;
+    let clip1 = b.get_global(b_join, "Clipboard");
+    let arg_secret = b.call_method(b_join, clip1, "getString", Vec::new());
+    let (_, ext_out) = b.call_m(b_join, mixed_storage, "contains", &[arg_secret]);
+    let _ = b.call_global(b_join, "fetch", vec![ext_out]);
+    b.ret(b_join, None);
+
+    assert!(verify_module(&b.module).is_ok());
+
+    let mut cfg = TaintConfig {
+        alias_rung: 2,
+        native_identity: true,
+        ..TaintConfig::default()
+    };
+    attach_rn_model(&mut cfg);
+    cfg.sources.push(SourceSpec::CallReturn {
+        name: "Clipboard.getString".to_owned(),
+    });
+    cfg.sinks.push(SinkSpec::Call {
+        name: "fetch".to_owned(),
+    });
+    cfg.sinks.push(SinkSpec::Call {
+        name: "WebView.injectJavaScript".to_owned(),
+    });
+    let report = run_taint(&b.module, &cfg);
+    let mut sinks: Vec<&str> = report.hits.iter().map(|h| h.sink.as_str()).collect();
+    sinks.sort_unstable();
+    sinks.dedup();
+    assert_eq!(
+        sinks,
+        vec!["WebView.injectJavaScript", "fetch"],
+        "mixed external + MMKV this.storage must preserve both MMKV channel read and un-suppressed native_identity: {:?}",
+        report.hits
+    );
+}
+
+#[test]
+fn mixed_class_this_storage_phi_preserves_both_custom_get_string_and_mmkv_channel_flows() {
+    // `(flag ? new A() : new B()).storage.getString(Clipboard.getString())`:
+    //   - `A`: `this.storage = new MMKV()`, with `new A().storage.set("tok", Clipboard.getString())`
+    //     writing into MMKV channel `"tok"` -> dynamic-key read on `.getString(...)` flows to `fetch`.
+    //   - `B`: `this.storage = { getString: v => { WebView.injectJavaScript(v); return "clean"; } }`,
+    //     passing `Clipboard.getString()` into `B`'s custom `getString` -> hits `WebView.injectJavaScript`
+    //     without flowing to `fetch` (so `fetch` strictly witnesses `A`'s MMKV channel flow!).
+    let mut b = IrTestBuilder::new();
+    let gcid = b.global_cid;
+    let abi = FrameAbi::HERMES_DEFAULT;
+
+    let (f_main, b_main, _) = b.add_func(
+        gcid,
+        "func_main_0",
+        FunctionKind::Function,
+        FuncRole::ModuleInit,
+        abi,
+        0,
+    );
+
+    let (f_a_ctor, b_a_ctor, p_a_ctor) =
+        b.add_func(gcid, "A", FunctionKind::Function, FuncRole::Normal, abi, 0);
+    {
+        let mmkv_ctor = b.get_global(b_a_ctor, "MMKV");
+        let mmkv = b.call_new(b_a_ctor, mmkv_ctor, Vec::new());
+        b.store_prop(b_a_ctor, p_a_ctor[0], "storage", mmkv);
+        b.ret(b_a_ctor, None);
+    }
+
+    let (f_b_get, b_b_get, p_b_get) = b.add_func(
+        gcid,
+        "customGetString",
+        FunctionKind::Arrow,
+        FuncRole::Normal,
+        abi,
+        1,
+    );
+    {
+        let wv = b.get_global(b_b_get, "WebView");
+        let _ = b.call_method(b_b_get, wv, "injectJavaScript", vec![p_b_get[1]]);
+        let clean = b.const_str(b_b_get, "clean");
+        b.ret(b_b_get, Some(clean));
+    }
+
+    let (f_b_ctor, b_b_ctor, p_b_ctor) =
+        b.add_func(gcid, "B", FunctionKind::Function, FuncRole::Normal, abi, 0);
+    {
+        let custom_storage = b.empty_object(b_b_ctor);
+        let custom_fn = b.define_func(b_b_ctor, f_b_get, 1);
+        b.store_prop(b_b_ctor, custom_storage, "getString", custom_fn);
+        b.store_prop(b_b_ctor, p_b_ctor[0], "storage", custom_storage);
+        b.ret(b_b_ctor, None);
+    }
+
+    let cls_a = b.define_func(b_main, f_a_ctor, 0);
+    let cls_b = b.define_func(b_main, f_b_ctor, 0);
+
+    // Seed MMKV channel via `new A().storage.set("tok", Clipboard.getString())`.
+    let seed_a = b.call_new(b_main, cls_a, Vec::new());
+    let seed_st = b.load_prop(b_main, seed_a, "storage");
+    let clip0 = b.get_global(b_main, "Clipboard");
+    let mmkv_secret = b.call_method(b_main, clip0, "getString", Vec::new());
+    let _ = b.call_m_kv(b_main, seed_st, "set", "tok", mmkv_secret);
+
+    // `(flag ? new A() : new B()).storage.getString(Clipboard.getString())`
+    let flag = b.get_global(b_main, "flag");
+    let (b_arm_a, b_arm_b, b_join) = (
+        b.add_block(f_main),
+        b.add_block(f_main),
+        b.add_block(f_main),
+    );
+    b.cond_branch(b_main, flag, b_arm_a, b_arm_b);
+    let inst_a = b.call_new(b_arm_a, cls_a, Vec::new());
+    b.branch(b_arm_a, b_join);
+    let inst_b = b.call_new(b_arm_b, cls_b, Vec::new());
+    b.branch(b_arm_b, b_join);
+    let (_, inst_phi) = b.emit_val(
+        b_join,
+        Op::Phi {
+            entries: vec![
+                PhiInput::normal(b_arm_a, inst_a),
+                PhiInput::normal(b_arm_b, inst_b),
+            ],
+        },
+    );
+    let mixed_storage = b.load_prop(b_join, inst_phi, "storage");
+    let clip = b.get_global(b_join, "Clipboard");
+    let arg_secret = b.call_method(b_join, clip, "getString", Vec::new());
+    let (_, res) = b.call_m(b_join, mixed_storage, "getString", &[arg_secret]);
+    let _ = b.call_global(b_join, "fetch", vec![res]);
+    b.ret(b_join, None);
+
+    assert!(verify_module(&b.module).is_ok());
+
+    let mut cfg = TaintConfig {
+        alias_rung: 2,
+        native_identity: false,
+        ..TaintConfig::default()
+    };
+    attach_rn_model(&mut cfg);
+    cfg.sources.push(SourceSpec::CallReturn {
+        name: "Clipboard.getString".to_owned(),
+    });
+    cfg.sinks.push(SinkSpec::Call {
+        name: "fetch".to_owned(),
+    });
+    cfg.sinks.push(SinkSpec::Call {
+        name: "WebView.injectJavaScript".to_owned(),
+    });
+    let report = run_taint(&b.module, &cfg);
+    let mut sinks: Vec<&str> = report.hits.iter().map(|h| h.sink.as_str()).collect();
+    sinks.sort_unstable();
+    sinks.dedup();
+    assert_eq!(
+        sinks,
+        vec!["WebView.injectJavaScript", "fetch"],
+        "both B's custom getString flow and A's MMKV channel flow must survive on (flag ? new A() : new B()).storage: {:?}",
+        report.hits
+    );
+}
+
+#[test]
+fn mmkv_partly_external_esm_barrel_propagates_and_isolates_keys_at_rung0_and_rung2() {
+    let run_case = |read_key: &str, alias_rung: u8| -> usize {
+        let mut b = IrTestBuilder::new();
+
+        let c_store = b.add_esm_class("src/store.js");
+        let c_barrel = b.add_esm_class("src/barrel.js");
+        let c_writer = b.add_esm_class("src/writer.js");
+        let c_reader = b.add_esm_class("src/reader.js");
+
+        // `store.js`: `export const s = createMMKV();`
+        let (f_store, b_store, _) = b.add_fn(c_store, "func_main_0", 0);
+        b.module.functions[f_store.index()].role = FuncRole::ModuleInit;
+        b.attach_esm_record(c_store, "src/store.js", f_store, &[], &[("s", "s")]);
+        let s_handle = b.call_global(b_store, "createMMKV", Vec::new());
+        b.store_local_var(b_store, 0, s_handle);
+        b.ret(b_store, None);
+
+        // `barrel.js`: `export * from './store.js'; export * from 'unbundled-ext-pkg';`
+        let (f_barrel, b_barrel, _) = b.add_fn(c_barrel, "func_main_0", 0);
+        b.module.functions[f_barrel.index()].role = FuncRole::ModuleInit;
+        let name_barrel = b.intern("src/barrel.js");
+        let req_store = b.intern("./store.js");
+        let req_ext = b.intern("unbundled-ext-pkg");
+        b.module.add_module_record(ModuleRecord {
+            name: name_barrel,
+            owner_class: Some(c_barrel),
+            entry_func: Some(f_barrel),
+            kind: ModuleRecordKind::Esm(EsModule {
+                imports: Vec::new(),
+                exports: vec![
+                    ExportDecl::Star {
+                        module_request: req_store,
+                    },
+                    ExportDecl::Star {
+                        module_request: req_ext,
+                    },
+                ],
+                module_requests: vec![
+                    ModuleRequest {
+                        specifier: req_store,
+                        lazy: false,
+                    },
+                    ModuleRequest {
+                        specifier: req_ext,
+                        lazy: false,
+                    },
+                ],
+            }),
+        });
+        b.ret(b_barrel, None);
+
+        // `writer.js`: `import { s } from './barrel.js'; s.set("tok", Clipboard.getString());`
+        let (f_writer, b_writer, _) = b.add_fn(c_writer, "func_main_0", 0);
+        b.module.functions[f_writer.index()].role = FuncRole::ModuleInit;
+        b.attach_esm_record(
+            c_writer,
+            "src/writer.js",
+            f_writer,
+            &[("s", "s", "./barrel.js")],
+            &[],
+        );
+        let s_w = b.load_external_var(b_writer, 0);
+        let clip = b.get_global(b_writer, "Clipboard");
+        let secret = b.call_method(b_writer, clip, "getString", Vec::new());
+        let k_write = b.const_str(b_writer, "tok");
+        let (set_iid, _) = b.call_m(b_writer, s_w, "set", &[k_write, secret]);
+        b.ret(b_writer, None);
+
+        // `reader.js`: `import { s } from './barrel.js'; fetch(s.getString(read_key));`
+        let (f_reader, b_reader, _) = b.add_fn(c_reader, "func_main_0", 0);
+        b.module.functions[f_reader.index()].role = FuncRole::ModuleInit;
+        b.attach_esm_record(
+            c_reader,
+            "src/reader.js",
+            f_reader,
+            &[("s", "s", "./barrel.js")],
+            &[],
+        );
+        let s_r = b.load_external_var(b_reader, 0);
+        let (get_iid, loaded) = b.call_m_s(b_reader, s_r, "getString", read_key);
+        let _ = b.call_global(b_reader, "fetch", vec![loaded]);
+        b.ret(b_reader, None);
+
+        assert!(verify_module(&b.module).is_ok());
+        let links = ModuleLinkTable::build_with_policy(&b.module, None, RN_SPECIFIER_POLICY);
+        let idx = build_rn_reactive_index(&b.module, &links);
+        for iid in [set_iid, get_iid] {
+            assert!(
+                !idx.channel_api_calls.contains_key(&iid),
+                "partly-external barrel call {iid:?} must stay out of definite channel_api_calls"
+            );
+            assert!(
+                idx.cand_channel_handle_calls.contains_key(&iid),
+                "partly-external barrel call {iid:?} must enter cand_channel_handle_calls"
+            );
+        }
+
+        let mut cfg = TaintConfig {
+            alias_rung,
+            ..TaintConfig::default()
+        };
+        attach_rn_model(&mut cfg);
+        cfg.sources.push(SourceSpec::CallReturn {
+            name: "Clipboard.getString".to_owned(),
+        });
+        cfg.sinks.push(SinkSpec::Call {
+            name: "fetch".to_owned(),
+        });
+        run_taint(&b.module, &cfg).hits.len()
+    };
+
+    for rung in [0u8, 2u8] {
+        assert_eq!(
+            run_case("tok", rung),
+            1,
+            "alias_rung={rung}: matching key 'tok' through partly external ESM barrel must propagate taint"
+        );
+        assert_eq!(
+            run_case("other", rung),
+            0,
+            "alias_rung={rung}: clean key 'other' through partly external ESM barrel must produce 0 hits"
+        );
+    }
 }

@@ -7,20 +7,20 @@ use erek_analysis::callgraph::reactive::{
     AttachedClassAccessor, ViewLifecycleEntry, peel_callable_func,
 };
 use erek_analysis::dataflow::{
-    FieldKey, StaticLexEnvIndex, classify_dyn_prop_key, const_string_sym,
+    FieldKey, May, MayDomain, OpenFlags, SlotFlow, SlotFlowBuilder, SlotKey, StaticLexEnvIndex,
+    classify_dyn_prop_key, const_string_sym,
 };
 use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
 use erek_ir::collections::{BitSet, DetHashMap, DetHashSet, Worklist};
 use erek_ir::op::ClassMemberValue;
 use erek_ir::query::{
-    CarrierPolicy, ConstPropKey, peel_closure_func_with_policy, resolve_const_prop_key,
+    CarrierPolicy, ConstPropKey, ValueRoots, peel_closure_func_with_policy, resolve_const_prop_key,
 };
 use erek_ir::{
-    CallKind, ClassId, ConstId, ConstView, FuncId, FuncRole, FunctionKind, InstId, LexEnvKind,
-    Module, Op, Sym, ValueDef, ValueId,
+    CallKind, ClassId, ConstId, ConstView, EnvBase, FuncId, FuncRole, FunctionKind, InstId,
+    LexEnvKind, Module, Op, Sym, ValueDef, ValueId,
 };
 
-use super::lex_kind_tag;
 use super::view_methods::classify_view_lifecycle_method_name;
 
 /// Resolve a class member key [`ConstId`] (and optional pre-decoded [`Sym`])
@@ -53,11 +53,6 @@ pub(crate) struct ProtoMayFact {
 }
 
 impl ProtoMayFact {
-    #[inline]
-    pub(crate) fn is_active(&self) -> bool {
-        !self.sites.is_empty() || self.saturated_classes || self.may_escaped_or_unknown
-    }
-
     pub(crate) fn merge_from(
         &mut self,
         src_sites: &[InstId],
@@ -96,15 +91,15 @@ pub(crate) struct ProtoMaps {
 
 /// Iterative `O(V)` path-compressed SSA copy/guard peel table (`0` recursion, `N20`).
 pub(crate) struct PeeledVals {
-    movs: Box<[ValueId]>,
-    guards: Box<[ValueId]>,
+    movs: ValueRoots,
+    guards: ValueRoots,
 }
 
 impl PeeledVals {
     #[must_use]
     pub(crate) fn build(module: &Module) -> Self {
-        let movs = build_peel_vec(module, false);
-        let guards = build_peel_vec(module, true);
+        let movs = ValueRoots::build(module, CarrierPolicy::MOVS);
+        let guards = ValueRoots::build(module, CarrierPolicy::CHECK_CAST_AND_HOLE_GUARDS);
         Self { movs, guards }
     }
 
@@ -112,91 +107,40 @@ impl PeeledVals {
     #[must_use]
     #[inline]
     pub(crate) fn get(&self, v: ValueId) -> ValueId {
-        self.guards.get(v.index()).copied().unwrap_or(v)
+        self.guards.peel(v)
     }
 
     /// Peel `Op::Mov` copies only in `O(1)`.
     #[must_use]
     #[inline]
     pub(crate) fn mov(&self, v: ValueId) -> ValueId {
-        self.movs.get(v.index()).copied().unwrap_or(v)
+        self.movs.peel(v)
     }
 
-    /// Check whether `v` (peeled via `Op::Mov`) is `undefined`, `null`, or `hole` in `O(1)`.
+    /// Check whether `v` (peeled via `Op::Mov`) is `undefined`, `null`, `hole`, or `EtsNullValue` in `O(1)`.
     #[must_use]
     #[inline]
     pub(crate) fn is_nullish(&self, module: &Module, v: ValueId) -> bool {
-        let pv = self.mov(v);
-        let cid = match module.value(pv).map(|val| val.def) {
-            Some(ValueDef::Const(c)) => Some(c),
-            Some(ValueDef::Inst(iid)) => match module.inst(iid).map(|i| &i.op) {
-                Some(Op::LoadConst(c)) => Some(*c),
-                Some(Op::EtsNullValue) => return true,
-                _ => None,
-            },
-            _ => None,
-        };
-        cid.is_some_and(|c| {
-            matches!(
-                module.consts.get(c),
-                Some(ConstView::Undefined | ConstView::Null | ConstView::Hole)
-            )
-        })
+        self.movs.is_nullish(module, v)
     }
-}
 
-fn build_peel_vec(module: &Module, include_guards: bool) -> Box<[ValueId]> {
-    let n = module.values.len();
-    let mut out: Vec<ValueId> = (0..n).map(|i| ValueId::new(i as u32)).collect();
-    let mut state: Vec<u8> = vec![0; n];
-    let mut path: Vec<u32> = Vec::new();
-    for start in 0..n {
-        if state[start] == 2 {
-            continue;
-        }
-        path.clear();
-        let mut cur = start as u32;
-        let root = loop {
-            let ci = cur as usize;
-            if state[ci] == 2 {
-                break out[ci];
-            }
-            if state[ci] == 1 {
-                let min_raw = path
-                    .iter()
-                    .position(|&p| p == cur)
-                    .and_then(|pos| path[pos..].iter().copied().min())
-                    .unwrap_or(cur);
-                break ValueId::new(min_raw);
-            }
-            state[ci] = 1;
-            path.push(cur);
-            let next_opt = match module.value(ValueId::new(cur)).map(|val| val.def) {
-                Some(ValueDef::Inst(iid)) => match module.inst(iid).map(|i| &i.op) {
-                    Some(Op::Mov { src }) => Some(*src),
-                    Some(
-                        Op::CheckCast { val: src, .. }
-                        | Op::ThrowUndefinedIfHole { value: src, .. }
-                        | Op::ThrowUndefinedIfHoleWithName { value: src, .. },
-                    ) if include_guards => Some(*src),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some(next) = next_opt
-                && next.index() < n
-            {
-                cur = next.raw();
-            } else {
-                break ValueId::new(cur);
-            }
-        };
-        for &u in &path {
-            out[u as usize] = root;
-            state[u as usize] = 2;
-        }
+    /// Borrow the `Op::Mov`-only [`ValueRoots`] (`CarrierPolicy::MOVS`).
+    #[must_use]
+    #[inline]
+    #[allow(
+        dead_code,
+        reason = "exposes CarrierPolicy::MOVS ValueRoots alongside guard_roots on PeeledVals"
+    )]
+    pub(crate) const fn mov_roots(&self) -> &ValueRoots {
+        &self.movs
     }
-    out.into_boxed_slice()
+
+    /// Borrow the guard-inclusive [`ValueRoots`] (`CarrierPolicy::CHECK_CAST_AND_HOLE_GUARDS`).
+    #[must_use]
+    #[inline]
+    pub(crate) const fn guard_roots(&self) -> &ValueRoots {
+        &self.guards
+    }
 }
 
 /// Factored escaped internal `DefineClass` / `DefineSendableClass` set (`N20`).
@@ -278,23 +222,9 @@ pub(crate) fn is_confirmed_non_class_ctor(
     }
 }
 
-fn merge_proto_exact_slot<K: Copy + Eq + std::hash::Hash>(
-    map: &mut HashMap<K, Option<InstId>>,
-    key: K,
-    inc: Option<InstId>,
-) -> bool {
-    match (map.get_mut(&key), inc) {
-        (None, v) => {
-            map.insert(key, v);
-            true
-        }
-        (Some(Some(prev)), Some(c)) if *prev == c => false,
-        (Some(cur @ Some(_)), _) => {
-            *cur = None;
-            true
-        }
-        (Some(None), _) => false,
-    }
+struct ProtoSeed {
+    val: ValueId,
+    fact: May<InstId>,
 }
 
 #[must_use]
@@ -314,9 +244,8 @@ pub(crate) fn build_proto_maps(
     skip_func: Option<FuncId>,
     skip_harness: bool,
 ) -> ProtoMaps {
-    let mut exact_state: HashMap<ValueId, Option<InstId>> = HashMap::new();
-    let mut proto_seeds: HashSet<ValueId> = HashSet::new();
-    let mut may: DetHashMap<ValueId, ProtoMayFact> = DetHashMap::default();
+    let mut proto_seed_list: Vec<ProtoSeed> = Vec::new();
+    let mut proto_seed_set: DetHashSet<ValueId> = DetHashSet::default();
     let mut proto_carriers: Vec<(ClassId, InstId)> = Vec::new();
 
     let mut seed_proto_load = |r: ValueId, object: ValueId, force_unknown: bool| {
@@ -329,24 +258,32 @@ pub(crate) fn build_proto_maps(
             .or_else(|| val_cls.get(&pobj))
             .filter(|v| !v.is_empty())
         {
-            proto_seeds.insert(r);
-            if !sat
-                && !unk
-                && let [cls_site] = cs.as_slice()
-            {
-                exact_state.insert(r, Some(*cls_site));
-            } else {
-                exact_state.insert(r, None);
+            let mut fact = May::from_items_capped(
+                cs.iter().copied(),
+                MAX_PROTO_MAY_SITES,
+                OpenFlags::OVERFLOW,
+            );
+            if sat {
+                let _ = fact.widen_open(OpenFlags::OVERFLOW);
             }
-            let _ = may.entry(r).or_default().merge_from(cs, sat, unk);
+            if unk {
+                let _ = fact.widen_open(OpenFlags::ESCAPED | OpenFlags::EXTERNAL);
+            }
+            proto_seed_set.insert(r);
+            proto_seed_list.push(ProtoSeed { val: r, fact });
         } else if sat {
-            proto_seeds.insert(r);
-            exact_state.insert(r, None);
-            let _ = may.entry(r).or_default().merge_from(&[], true, unk);
+            let mut fact = May::open(OpenFlags::OVERFLOW);
+            if unk {
+                let _ = fact.widen_open(OpenFlags::ESCAPED | OpenFlags::EXTERNAL);
+            }
+            proto_seed_set.insert(r);
+            proto_seed_list.push(ProtoSeed { val: r, fact });
         } else if force_unknown || !is_confirmed_non_class_ctor(peeled, module, object) {
-            proto_seeds.insert(r);
-            exact_state.insert(r, None);
-            let _ = may.entry(r).or_default().merge_from(&[], false, true);
+            proto_seed_set.insert(r);
+            proto_seed_list.push(ProtoSeed {
+                val: r,
+                fact: May::open(OpenFlags::ESCAPED | OpenFlags::EXTERNAL),
+            });
         }
     };
 
@@ -429,24 +366,95 @@ pub(crate) fn build_proto_maps(
         }
     }
 
-    if !may.is_empty() && !proto_carriers.is_empty() {
-        solve_proto_carriers(
-            peeled,
-            module,
-            links,
-            lex_env,
-            ns_carriers,
-            &proto_seeds,
-            &proto_carriers,
-            &mut exact_state,
-            &mut may,
-        );
+    if proto_seed_list.is_empty() {
+        return ProtoMaps {
+            exact: HashMap::new(),
+            may: DetHashMap::default(),
+        };
     }
 
-    let exact = exact_state
-        .into_iter()
-        .filter_map(|(v, opt)| opt.map(|c| (v, c)))
-        .collect();
+    let roots = peeled.guard_roots();
+    let mut builder: SlotFlowBuilder<May<InstId>> = SlotFlowBuilder::new();
+    for seed in proto_seed_list {
+        builder.seed_base_value(seed.val, seed.fact);
+    }
+
+    for &(f_cid, iid) in &proto_carriers {
+        let Some(inst) = module.inst(iid) else {
+            continue;
+        };
+        match &inst.op {
+            Op::Phi { entries } => {
+                if let Some(r) = inst.result {
+                    builder.add_phi(entries, r);
+                    if !proto_seed_set.contains(&r)
+                        && entries
+                            .iter()
+                            .any(|e| e.value != r && peeled.is_nullish(module, e.value))
+                    {
+                        builder.seed(SlotKey::Value(r), May::open(OpenFlags::NULLISH));
+                    }
+                }
+            }
+            Op::GetLexVar {
+                env, slot, kind, ..
+            } if *kind != LexEnvKind::Patch => {
+                if let Some(r) = inst.result {
+                    let eids = lex_env.env_ids_at(iid);
+                    builder.add_lex_get_eids(
+                        f_cid,
+                        *kind,
+                        *slot,
+                        matches!(env, EnvBase::Value(_)),
+                        r,
+                        eids,
+                    );
+                    if eids.is_empty() && !proto_seed_set.contains(&r) {
+                        builder.seed(SlotKey::Value(r), May::open(OpenFlags::NULLISH));
+                    }
+                }
+            }
+            Op::LoadProp { .. } | Op::LoadPropDyn { .. } => {
+                if let Some(r) = inst.result {
+                    if let Some(lu) =
+                        ns_carriers.resolve_export_lookup(peeled, module, links, &inst.op)
+                    {
+                        builder.add_export_slots_load(lu.slots.as_slice(), lu.ext_unresolved, r);
+                    } else if !proto_seed_set.contains(&r) {
+                        builder.mark_derived_value(r);
+                        builder.seed(SlotKey::Value(r), May::open(OpenFlags::ESCAPED));
+                    }
+                }
+            }
+            _ => {
+                let _ = builder
+                    .add_standard_inst(module, links, lex_env, roots, f_cid, iid, inst, false);
+            }
+        }
+    }
+
+    let domain: MayDomain<InstId> =
+        MayDomain::closed_world(MAX_PROTO_MAY_SITES).with_external_flags(OpenFlags::ESCAPED);
+    let flow = builder.solve(module, roots, &domain);
+
+    let mut exact: HashMap<ValueId, InstId> = HashMap::new();
+    let mut may: DetHashMap<ValueId, ProtoMayFact> = DetHashMap::default();
+    for (v, fact) in flow.iter_values() {
+        if let Some(cs) = fact.exact_copied() {
+            exact.insert(v, cs);
+        }
+        if fact.has_any_candidate() || fact.has_external() {
+            may.insert(
+                v,
+                ProtoMayFact {
+                    sites: fact.known.as_slice().to_vec(),
+                    saturated_classes: fact.has_overflow(),
+                    may_escaped_or_unknown: fact.has_escaped(),
+                },
+            );
+        }
+    }
+
     ProtoMaps { exact, may }
 }
 
@@ -480,132 +488,399 @@ pub(crate) struct NsExportLookup<'a> {
     pub(crate) ext_unresolved: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct NsFact {
-    cids: [Option<ClassId>; 2],
-    saturated: bool,
-    may_non_null_unk: bool,
-    may_nullish_or_unstored: bool,
-    may_ext_ns: bool,
+#[derive(Clone, Copy)]
+struct NsPropLoad {
+    prop: Sym,
+    res: ValueId,
 }
 
-impl NsFact {
+#[derive(Clone, Copy)]
+struct RawNsPropLoad {
+    object: ValueId,
+    prop: Sym,
+    res: ValueId,
+}
+
+#[inline]
+fn ns_fact_is_clean_single_internal(fact: &May<ClassId>, expected: ClassId) -> bool {
+    !fact.has_overflow()
+        && fact.known.singleton() == Some(&expected)
+        && !fact.has_escaped()
+        && !fact.has_external()
+}
+
+#[inline]
+fn ns_fact_has_conflict(fact: &May<ClassId>) -> bool {
+    fact.has_overflow()
+        || fact.known.len() >= 2
+        || (!fact.known.is_empty() && (fact.has_escaped() || fact.has_external()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct NsLexRecSlot {
+    class_id: ClassId,
+    kind: LexEnvKind,
+    slot: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct NsLexEnvSlot {
+    env_id: u32,
+    slot: u16,
+}
+
+#[derive(Clone, Copy)]
+struct NsAdjNode {
+    target: u32,
+    next: u32,
+}
+
+#[derive(Default)]
+struct FlatAdjList {
+    head: Vec<u32>,
+    edges: Vec<NsAdjNode>,
+}
+
+impl FlatAdjList {
     #[inline]
-    fn single_internal(cid: ClassId, may_unk: bool) -> Self {
-        Self {
-            cids: [Some(cid), None],
-            saturated: false,
-            may_non_null_unk: may_unk,
-            may_nullish_or_unstored: false,
-            may_ext_ns: false,
+    fn push(&mut self, src: usize, target: u32) {
+        if src >= self.head.len() {
+            self.head.resize(src + 1, u32::MAX);
         }
+        let Ok(edge_idx) = u32::try_from(self.edges.len()) else {
+            return;
+        };
+        let next = self.head[src];
+        self.head[src] = edge_idx;
+        self.edges.push(NsAdjNode { target, next });
     }
 
     #[inline]
-    fn external_ns() -> Self {
-        Self {
-            cids: [None, None],
-            saturated: false,
-            may_non_null_unk: false,
-            may_nullish_or_unstored: false,
-            may_ext_ns: true,
-        }
+    fn head_at(&self, src: usize) -> u32 {
+        self.head.get(src).copied().unwrap_or(u32::MAX)
     }
+}
 
-    #[inline]
-    fn has_any_ns(&self) -> bool {
-        self.saturated || self.cids[0].is_some() || self.may_ext_ns
-    }
+#[derive(Clone, Copy)]
+struct DeferredEnvPut {
+    iid: InstId,
+    slot: u16,
+}
 
-    #[inline]
-    fn has_any_internal(&self) -> bool {
-        self.saturated || self.cids[0].is_some()
-    }
+#[derive(Clone, Copy)]
+struct DeferredEnvGet {
+    iid: InstId,
+    slot: u16,
+    res: ValueId,
+}
 
-    #[inline]
-    fn is_uncertain(&self) -> bool {
-        self.saturated
-            || self.cids[1].is_some()
-            || self.may_non_null_unk
-            || self.may_nullish_or_unstored
-            || self.may_ext_ns
-    }
+struct LazyEnvReaders {
+    ids: HashMap<NsLexEnvSlot, u32>,
+    readers: FlatAdjList,
+    fired: BitSet,
+}
 
-    #[inline]
-    fn is_clean_single_internal(&self, expected: ClassId) -> bool {
-        !self.saturated
-            && self.cids == [Some(expected), None]
-            && !self.may_non_null_unk
-            && !self.may_ext_ns
-    }
-
-    #[inline]
-    fn has_conflict(&self) -> bool {
-        self.saturated
-            || self.cids[1].is_some()
-            || (self.cids[0].is_some() && (self.may_non_null_unk || self.may_ext_ns))
-    }
-
-    #[inline]
-    fn iter_cids(self) -> impl Iterator<Item = ClassId> {
-        self.cids.into_iter().flatten()
-    }
-
-    fn merge_from(&mut self, src: Self, open_records: &mut HashSet<ClassId>) -> bool {
-        let mut ch = false;
-        for cid in src.iter_cids() {
-            if self.cids[0] == Some(cid) || self.cids[1] == Some(cid) {
-                if self.saturated {
-                    open_records.insert(cid);
-                }
-                continue;
-            }
-            if !self.saturated {
-                if self.cids[0].is_none() {
-                    self.cids[0] = Some(cid);
-                    ch = true;
-                } else if self.cids[1].is_none() {
-                    self.cids[1] = Some(cid);
-                    ch = true;
-                } else {
-                    self.saturated = true;
-                    ch = true;
-                    for existing in self.iter_cids() {
-                        open_records.insert(existing);
+impl LazyEnvReaders {
+    fn build(gets: &[DeferredEnvGet], lex_env: &StaticLexEnvIndex) -> Self {
+        let mut ids: HashMap<NsLexEnvSlot, u32> = HashMap::new();
+        let mut readers = FlatAdjList::default();
+        for get in gets {
+            for &eid in lex_env.env_ids_at(get.iid) {
+                let key = NsLexEnvSlot {
+                    env_id: eid,
+                    slot: get.slot,
+                };
+                let next_id = ids.len();
+                let slot_id = match ids.get(&key) {
+                    Some(&existing) => existing,
+                    None => {
+                        let Ok(fresh) = u32::try_from(next_id) else {
+                            continue;
+                        };
+                        ids.insert(key, fresh);
+                        fresh
                     }
-                    open_records.insert(cid);
+                };
+                readers.push(slot_id as usize, get.res.raw());
+            }
+        }
+        let fired = BitSet::new(ids.len());
+        Self {
+            ids,
+            readers,
+            fired,
+        }
+    }
+}
+
+/// Linear `O(|Module|)` forward namespace-reachability pre-filter computing which
+/// SSA [`ValueId`]s can transitively receive a module namespace object.
+struct NsReachabilityBuilder {
+    num_values: usize,
+    multi_class: bool,
+    seeds: Vec<ValueId>,
+    val_to_val: FlatAdjList,
+    lex_rec_ids: HashMap<NsLexRecSlot, u32>,
+    lex_readers: FlatAdjList,
+    val_to_lex: FlatAdjList,
+    mod_slot_ids: HashMap<ModuleSlotRef, u32>,
+    mod_readers: FlatAdjList,
+    val_to_mod: FlatAdjList,
+    val_to_env_put: FlatAdjList,
+    env_puts: Vec<DeferredEnvPut>,
+    env_gets: Vec<DeferredEnvGet>,
+}
+
+impl NsReachabilityBuilder {
+    fn new(num_values: usize, multi_class: bool) -> Self {
+        Self {
+            num_values,
+            multi_class,
+            seeds: Vec::new(),
+            val_to_val: FlatAdjList::default(),
+            lex_rec_ids: HashMap::new(),
+            lex_readers: FlatAdjList::default(),
+            val_to_lex: FlatAdjList::default(),
+            mod_slot_ids: HashMap::new(),
+            mod_readers: FlatAdjList::default(),
+            val_to_mod: FlatAdjList::default(),
+            val_to_env_put: FlatAdjList::default(),
+            env_puts: Vec::new(),
+            env_gets: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn add_seed(&mut self, peeled: &PeeledVals, r: ValueId) {
+        if r.index() < self.num_values {
+            self.seeds.push(r);
+        }
+        let pr = peeled.get(r);
+        if pr != r && pr.index() < self.num_values {
+            self.seeds.push(pr);
+        }
+    }
+
+    #[inline]
+    fn add_val_edge(&mut self, peeled: &PeeledVals, src: ValueId, dst: ValueId) {
+        if dst.index() >= self.num_values {
+            return;
+        }
+        let dst_raw = dst.raw();
+        if src != dst && src.index() < self.num_values {
+            self.val_to_val.push(src.index(), dst_raw);
+        }
+        let psrc = peeled.get(src);
+        if psrc != src && psrc != dst && psrc.index() < self.num_values {
+            self.val_to_val.push(psrc.index(), dst_raw);
+        }
+    }
+
+    fn intern_lex_rec_slot(&mut self, key: NsLexRecSlot) -> Option<u32> {
+        if let Some(&id) = self.lex_rec_ids.get(&key) {
+            return Some(id);
+        }
+        let id = u32::try_from(self.lex_rec_ids.len()).ok()?;
+        self.lex_rec_ids.insert(key, id);
+        Some(id)
+    }
+
+    fn intern_mod_slot(&mut self, sr: ModuleSlotRef) -> Option<u32> {
+        if let Some(&id) = self.mod_slot_ids.get(&sr) {
+            return Some(id);
+        }
+        let id = u32::try_from(self.mod_slot_ids.len()).ok()?;
+        self.mod_slot_ids.insert(sr, id);
+        Some(id)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "records both record-scoped and cross-class lexical environment writes in one pass"
+    )]
+    fn add_lex_put(
+        &mut self,
+        peeled: &PeeledVals,
+        f_cid: ClassId,
+        iid: InstId,
+        kind: LexEnvKind,
+        slot: u16,
+        value: ValueId,
+        has_eids: bool,
+    ) {
+        let pv = peeled.get(value);
+        if let Some(lex_id) = self.intern_lex_rec_slot(NsLexRecSlot {
+            class_id: f_cid,
+            kind,
+            slot,
+        }) {
+            if value.index() < self.num_values {
+                self.val_to_lex.push(value.index(), lex_id);
+            }
+            if pv != value && pv.index() < self.num_values {
+                self.val_to_lex.push(pv.index(), lex_id);
+            }
+        }
+        if self.multi_class
+            && has_eids
+            && let Ok(put_id) = u32::try_from(self.env_puts.len())
+        {
+            self.env_puts.push(DeferredEnvPut { iid, slot });
+            if value.index() < self.num_values {
+                self.val_to_env_put.push(value.index(), put_id);
+            }
+            if pv != value && pv.index() < self.num_values {
+                self.val_to_env_put.push(pv.index(), put_id);
+            }
+        }
+    }
+
+    fn add_lex_get(
+        &mut self,
+        f_cid: ClassId,
+        iid: InstId,
+        kind: LexEnvKind,
+        slot: u16,
+        res: ValueId,
+    ) {
+        if res.index() >= self.num_values {
+            return;
+        }
+        if let Some(lex_id) = self.intern_lex_rec_slot(NsLexRecSlot {
+            class_id: f_cid,
+            kind,
+            slot,
+        }) {
+            self.lex_readers.push(lex_id as usize, res.raw());
+        }
+        if self.multi_class {
+            self.env_gets.push(DeferredEnvGet { iid, slot, res });
+        }
+    }
+
+    fn add_mod_store(&mut self, peeled: &PeeledVals, sr: ModuleSlotRef, value: ValueId) {
+        let Some(mod_id) = self.intern_mod_slot(sr) else {
+            return;
+        };
+        if value.index() < self.num_values {
+            self.val_to_mod.push(value.index(), mod_id);
+        }
+        let pv = peeled.get(value);
+        if pv != value && pv.index() < self.num_values {
+            self.val_to_mod.push(pv.index(), mod_id);
+        }
+    }
+
+    fn add_mod_load(&mut self, sr: ModuleSlotRef, res: ValueId) {
+        if res.index() >= self.num_values {
+            return;
+        }
+        if let Some(mod_id) = self.intern_mod_slot(sr) {
+            self.mod_readers.push(mod_id as usize, res.raw());
+        }
+    }
+
+    fn finish(self, lex_env: &StaticLexEnvIndex) -> BitSet {
+        let mut possible = BitSet::new(self.num_values);
+        let mut worklist: Worklist<u32> = Worklist::with_domain(self.num_values);
+        for v in self.seeds {
+            let idx = v.index();
+            if idx < self.num_values && possible.set(idx) {
+                worklist.push(v.raw());
+            }
+        }
+
+        let mut lex_fired = BitSet::new(self.lex_rec_ids.len());
+        let mut mod_fired = BitSet::new(self.mod_slot_ids.len());
+        let mut lazy_env: Option<LazyEnvReaders> = None;
+
+        while let Some(v_raw) = worklist.pop() {
+            let v_idx = v_raw as usize;
+
+            let mut cur = self.val_to_val.head_at(v_idx);
+            while cur != u32::MAX {
+                let edge = self.val_to_val.edges[cur as usize];
+                let dst_idx = edge.target as usize;
+                if dst_idx < self.num_values && possible.set(dst_idx) {
+                    worklist.push(edge.target);
                 }
-            } else {
-                open_records.insert(cid);
+                cur = edge.next;
+            }
+
+            let mut lex_cur = self.val_to_lex.head_at(v_idx);
+            while lex_cur != u32::MAX {
+                let edge = self.val_to_lex.edges[lex_cur as usize];
+                let lex_idx = edge.target as usize;
+                if lex_fired.set(lex_idx) {
+                    let mut r_cur = self.lex_readers.head_at(lex_idx);
+                    while r_cur != u32::MAX {
+                        let r_edge = self.lex_readers.edges[r_cur as usize];
+                        let r_idx = r_edge.target as usize;
+                        if r_idx < self.num_values && possible.set(r_idx) {
+                            worklist.push(r_edge.target);
+                        }
+                        r_cur = r_edge.next;
+                    }
+                }
+                lex_cur = edge.next;
+            }
+
+            let mut env_cur = self.val_to_env_put.head_at(v_idx);
+            while env_cur != u32::MAX {
+                let edge = self.val_to_env_put.edges[env_cur as usize];
+                if let Some(put) = self.env_puts.get(edge.target as usize) {
+                    let env_tbl = lazy_env
+                        .get_or_insert_with(|| LazyEnvReaders::build(&self.env_gets, lex_env));
+                    for &eid in lex_env.env_ids_at(put.iid) {
+                        let key = NsLexEnvSlot {
+                            env_id: eid,
+                            slot: put.slot,
+                        };
+                        if let Some(&slot_id) = env_tbl.ids.get(&key)
+                            && env_tbl.fired.set(slot_id as usize)
+                        {
+                            let mut r_cur = env_tbl.readers.head_at(slot_id as usize);
+                            while r_cur != u32::MAX {
+                                let r_edge = env_tbl.readers.edges[r_cur as usize];
+                                let r_idx = r_edge.target as usize;
+                                if r_idx < self.num_values && possible.set(r_idx) {
+                                    worklist.push(r_edge.target);
+                                }
+                                r_cur = r_edge.next;
+                            }
+                        }
+                    }
+                }
+                env_cur = edge.next;
+            }
+
+            let mut mod_cur = self.val_to_mod.head_at(v_idx);
+            while mod_cur != u32::MAX {
+                let edge = self.val_to_mod.edges[mod_cur as usize];
+                let mod_idx = edge.target as usize;
+                if mod_fired.set(mod_idx) {
+                    let mut r_cur = self.mod_readers.head_at(mod_idx);
+                    while r_cur != u32::MAX {
+                        let r_edge = self.mod_readers.edges[r_cur as usize];
+                        let r_idx = r_edge.target as usize;
+                        if r_idx < self.num_values && possible.set(r_idx) {
+                            worklist.push(r_edge.target);
+                        }
+                        r_cur = r_edge.next;
+                    }
+                }
+                mod_cur = edge.next;
             }
         }
-        if src.saturated && !self.saturated {
-            self.saturated = true;
-            ch = true;
-            for existing in self.iter_cids() {
-                open_records.insert(existing);
-            }
-        }
-        if src.may_non_null_unk && !self.may_non_null_unk {
-            self.may_non_null_unk = true;
-            ch = true;
-        }
-        if src.may_nullish_or_unstored && !self.may_nullish_or_unstored {
-            self.may_nullish_or_unstored = true;
-            ch = true;
-        }
-        if src.may_ext_ns && !self.may_ext_ns {
-            self.may_ext_ns = true;
-            ch = true;
-        }
-        ch
+
+        possible
     }
 }
 
 /// Worklist-converged whole-module ESM namespace carrier and open-export escape index (`O(|Module|)`).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NamespaceCarrierIndex {
-    val_ns: DetHashMap<ValueId, NsFact>,
+    val_ns: DetHashMap<ValueId, May<ClassId>>,
     open_namespace_slots: HashSet<ModuleSlotRef>,
 }
 
@@ -664,17 +939,20 @@ impl NamespaceCarrierIndex {
             return Self::default();
         }
 
-        let mut val_ns: DetHashMap<ValueId, NsFact> = DetHashMap::default();
-        let mut open_records: HashSet<ClassId> = HashSet::new();
-        let mut ns_seeds: HashSet<ValueId> = HashSet::new();
-        let mut derived_vals: HashSet<ValueId> = HashSet::new();
-        let mut carriers: Vec<(ClassId, InstId)> = Vec::new();
-        let mut stored_lex: HashSet<(u32, u16)> = HashSet::new();
-        let mut stored_rec: HashSet<(ClassId, u8, u16)> = HashSet::new();
-        let mut unk_put_rec: HashSet<(ClassId, u8, u16)> = HashSet::new();
-        let mut patch_rec: HashSet<(ClassId, u16)> = HashSet::new();
-        let mut patch_lex: HashSet<(u32, u16)> = HashSet::new();
-        let mut stored_mod: HashSet<ModuleSlotRef> = HashSet::new();
+        let roots = peeled.guard_roots();
+        let num_values = module.values.len();
+        let mut builder: SlotFlowBuilder<May<ClassId>> = SlotFlowBuilder::new();
+        let mut ns_seeds: DetHashSet<ValueId> = DetHashSet::default();
+        let mut builder_tracked_vals = BitSet::new(num_values);
+        let mut ns_reach = NsReachabilityBuilder::new(num_values, module.classes.len() > 1);
+        let mut copy_and_phi_carriers: Vec<(ClassId, InstId)> = Vec::new();
+        let mut get_lex_carriers: Vec<(ClassId, InstId)> = Vec::new();
+        let mut mod_load_carriers: Vec<(ClassId, InstId)> = Vec::new();
+        let mut raw_prop_loads: Vec<RawNsPropLoad> = Vec::new();
+        let mut unk_put_rec: DetHashSet<(ClassId, LexEnvKind, u16)> = DetHashSet::default();
+        let mut patch_rec: DetHashSet<(ClassId, u16)> = DetHashSet::default();
+        let mut patch_lex: DetHashSet<(u32, u16)> = DetHashSet::default();
+        let mut stored_mod: DetHashSet<ModuleSlotRef> = DetHashSet::default();
 
         for (fi, fd) in module.functions.iter().enumerate() {
             let fid = FuncId::new(fi as u32);
@@ -695,49 +973,75 @@ impl NamespaceCarrierIndex {
                         Op::GetModuleNamespace { index } => {
                             if let Some(r) = inst.result {
                                 ns_seeds.insert(r);
+                                ns_reach.add_seed(peeled, r);
+                                if r.index() < num_values {
+                                    builder_tracked_vals.set(r.index());
+                                }
                                 let fact = match links.namespace_target(f_cid, *index) {
-                                    Some(ns_cid) => NsFact::single_internal(ns_cid, false),
-                                    None => NsFact::external_ns(),
+                                    Some(ns_cid) => May::singleton(ns_cid),
+                                    None => May::open(OpenFlags::EXTERNAL),
                                 };
-                                val_ns.insert(r, fact);
+                                builder.seed_base_value(r, fact);
                             }
                         }
-                        Op::Mov { .. }
-                        | Op::CheckCast { .. }
-                        | Op::ThrowUndefinedIfHole { .. }
-                        | Op::ThrowUndefinedIfHoleWithName { .. }
-                        | Op::LoadModuleVar { .. } => {
+                        Op::Mov { src }
+                        | Op::CheckCast { val: src, .. }
+                        | Op::ThrowUndefinedIfHole { value: src, .. }
+                        | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
                             if let Some(r) = inst.result {
-                                carriers.push((f_cid, iid));
-                                if !ns_seeds.contains(&r) {
-                                    derived_vals.insert(r);
-                                }
+                                ns_reach.add_val_edge(peeled, *src, r);
+                                copy_and_phi_carriers.push((f_cid, iid));
                             }
                         }
                         Op::Phi { entries } if !entries.is_empty() => {
                             if let Some(r) = inst.result {
-                                carriers.push((f_cid, iid));
-                                if !ns_seeds.contains(&r) {
-                                    derived_vals.insert(r);
+                                for entry in entries {
+                                    ns_reach.add_val_edge(peeled, entry.value, r);
                                 }
+                                copy_and_phi_carriers.push((f_cid, iid));
                             }
                         }
-                        Op::LoadProp { .. } => {
+                        Op::LoadModuleVar { index, kind } => {
                             if let Some(r) = inst.result {
-                                carriers.push((f_cid, iid));
-                                if !ns_seeds.contains(&r) {
-                                    derived_vals.insert(r);
+                                if kind.is_local() {
+                                    ns_reach.add_mod_load(
+                                        ModuleSlotRef {
+                                            class_id: f_cid,
+                                            slot: *index,
+                                        },
+                                        r,
+                                    );
+                                } else if let Some(ext) = links.external_load(f_cid, *index) {
+                                    if !ext.namespace_classes.is_empty() {
+                                        ns_reach.add_seed(peeled, r);
+                                    }
+                                    for &sr in &ext.slots {
+                                        ns_reach.add_mod_load(sr, r);
+                                    }
                                 }
+                                mod_load_carriers.push((f_cid, iid));
                             }
                         }
-                        Op::LoadPropDyn { key, .. } => {
+                        Op::LoadProp { object, name } => {
+                            if let Some(r) = inst.result {
+                                ns_reach.add_val_edge(peeled, *object, r);
+                                raw_prop_loads.push(RawNsPropLoad {
+                                    object: *object,
+                                    prop: *name,
+                                    res: r,
+                                });
+                            }
+                        }
+                        Op::LoadPropDyn { object, key } => {
                             if let Some(r) = inst.result
-                                && const_string_sym(module, peeled.mov(*key)).is_some()
+                                && let Some(prop) = const_string_sym(module, peeled.mov(*key))
                             {
-                                carriers.push((f_cid, iid));
-                                if !ns_seeds.contains(&r) {
-                                    derived_vals.insert(r);
-                                }
+                                ns_reach.add_val_edge(peeled, *object, r);
+                                raw_prop_loads.push(RawNsPropLoad {
+                                    object: *object,
+                                    prop,
+                                    res: r,
+                                });
                             }
                         }
                         Op::PutLexVar {
@@ -752,554 +1056,282 @@ impl NamespaceCarrierIndex {
                                         patch_lex.insert((eid, *slot));
                                     }
                                 }
-                            } else {
-                                carriers.push((f_cid, iid));
-                                if !peeled.is_nullish(module, *value) {
-                                    let sk = (f_cid, lex_kind_tag(*kind), *slot);
-                                    stored_rec.insert(sk);
-                                    if eids.is_empty() {
-                                        unk_put_rec.insert(sk);
-                                    } else {
-                                        for &eid in eids {
-                                            stored_lex.insert((eid, *slot));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Op::GetLexVar { kind, .. } if *kind != LexEnvKind::Patch => {
-                            if let Some(r) = inst.result {
-                                carriers.push((f_cid, iid));
-                                if !ns_seeds.contains(&r) {
-                                    derived_vals.insert(r);
-                                }
-                            }
-                        }
-                        Op::StoreModuleVar { index, value } => {
-                            carriers.push((f_cid, iid));
-                            if !peeled.is_nullish(module, *value) {
-                                stored_mod.insert(ModuleSlotRef {
-                                    class_id: f_cid,
-                                    slot: *index,
-                                });
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        let mut lex_ns: DetHashMap<(u32, u16), NsFact> = DetHashMap::default();
-        let mut rec_ns: DetHashMap<(ClassId, u8, u16), NsFact> = DetHashMap::default();
-        let mut unk_ns: DetHashMap<(ClassId, u8, u16), NsFact> = DetHashMap::default();
-        let mut mod_ns: DetHashMap<ModuleSlotRef, NsFact> = DetHashMap::default();
-
-        if !carriers.is_empty() {
-            let mut val_r: DetHashMap<ValueId, Vec<u32>> = DetHashMap::default();
-            let mut lex_r: DetHashMap<(u32, u16), BTreeSet<u32>> = DetHashMap::default();
-            let mut empty_get_r: DetHashMap<(ClassId, u8, u16), BTreeSet<u32>> =
-                DetHashMap::default();
-            let mut known_get_r: DetHashMap<(ClassId, u8, u16), BTreeSet<u32>> =
-                DetHashMap::default();
-            let mut mod_r: DetHashMap<ModuleSlotRef, BTreeSet<u32>> = DetHashMap::default();
-            let push_r = |l: &mut Vec<u32>, ci: u32| {
-                if l.last() != Some(&ci) {
-                    l.push(ci);
-                }
-            };
-            let mut add_vr = |v: ValueId, ci: u32| {
-                push_r(val_r.entry(v).or_default(), ci);
-                let pv = peeled.get(v);
-                if pv != v {
-                    push_r(val_r.entry(pv).or_default(), ci);
-                }
-            };
-            for (idx_u, &(cid, iid)) in carriers.iter().enumerate() {
-                let (Some(inst), Ok(ci)) = (module.inst(iid), u32::try_from(idx_u)) else {
-                    continue;
-                };
-                match &inst.op {
-                    Op::Mov { src }
-                    | Op::CheckCast { val: src, .. }
-                    | Op::ThrowUndefinedIfHole { value: src, .. }
-                    | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => add_vr(*src, ci),
-                    Op::Phi { entries } => {
-                        for e in entries {
-                            if Some(e.value) != inst.result {
-                                add_vr(e.value, ci);
-                            }
-                        }
-                    }
-                    Op::LoadProp { object, .. } | Op::LoadPropDyn { object, .. } => {
-                        add_vr(*object, ci);
-                    }
-                    Op::PutLexVar { value, .. } | Op::StoreModuleVar { value, .. } => {
-                        add_vr(*value, ci);
-                    }
-                    Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
-                        let eids = lex_env.env_ids_at(iid);
-                        let sk = (cid, lex_kind_tag(*kind), *slot);
-                        if eids.is_empty() {
-                            empty_get_r.entry(sk).or_default().insert(ci);
-                        } else {
-                            for &eid in eids {
-                                lex_r.entry((eid, *slot)).or_default().insert(ci);
-                            }
-                            known_get_r.entry(sk).or_default().insert(ci);
-                        }
-                    }
-                    Op::LoadModuleVar { index, kind } => {
-                        if kind.is_local() {
-                            mod_r
-                                .entry(ModuleSlotRef {
-                                    class_id: cid,
-                                    slot: *index,
-                                })
-                                .or_default()
-                                .insert(ci);
-                        } else if let Some(t) = links.external_load(cid, *index) {
-                            for &sr in &t.slots {
-                                mod_r.entry(sr).or_default().insert(ci);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            let lookup_ns = |m: &DetHashMap<ValueId, NsFact>, v: ValueId| -> Option<NsFact> {
-                let pv = peeled.get(v);
-                m.get(&v)
-                    .or_else(|| m.get(&pv))
-                    .copied()
-                    .filter(NsFact::has_any_ns)
-            };
-            let is_non_ns = |m: &DetHashMap<ValueId, NsFact>, pass: u8, v: ValueId| -> bool {
-                let pv = peeled.get(v);
-                if peeled.is_nullish(module, v)
-                    || peeled.is_nullish(module, pv)
-                    || m.get(&v)
-                        .or_else(|| m.get(&pv))
-                        .is_some_and(NsFact::has_any_ns)
-                {
-                    return false;
-                }
-                !(pass == 0 && (derived_vals.contains(&v) || derived_vals.contains(&pv)))
-            };
-
-            let mut wl = Worklist::<u32>::with_domain(carriers.len());
-            for idx_u in 0..carriers.len() {
-                if let Ok(ci) = u32::try_from(idx_u) {
-                    wl.push(ci);
-                }
-            }
-
-            for pass in 0..2u8 {
-                if pass == 1 {
-                    let mut ungrounded: Vec<ValueId> = derived_vals
-                        .iter()
-                        .copied()
-                        .filter(|v| !val_ns.get(v).is_some_and(NsFact::has_any_ns))
-                        .collect();
-                    if ungrounded.is_empty() {
-                        break;
-                    }
-                    ungrounded.sort_unstable_by_key(|v| v.raw());
-                    for v in ungrounded {
-                        if let Some(rs) = val_r.get(&v) {
-                            wl.extend(rs.iter().copied());
-                        }
-                    }
-                }
-                while let Some(ci) = wl.pop() {
-                    let Some(&(cid, iid)) = carriers.get(ci as usize) else {
-                        continue;
-                    };
-                    let Some(inst) = module.inst(iid) else {
-                        continue;
-                    };
-                    let mut wake: Option<ValueId> = None;
-                    match &inst.op {
-                        Op::Mov { src }
-                        | Op::CheckCast { val: src, .. }
-                        | Op::ThrowUndefinedIfHole { value: src, .. }
-                        | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
-                            if let Some(r) = inst.result.filter(|r| !ns_seeds.contains(r))
-                                && let Some(f) = lookup_ns(&val_ns, *src)
-                                && val_ns
-                                    .entry(r)
-                                    .or_default()
-                                    .merge_from(f, &mut open_records)
-                            {
-                                wake = Some(r);
-                            }
-                        }
-                        Op::Phi { entries } => {
-                            if let Some(r) = inst.result.filter(|r| !ns_seeds.contains(r)) {
-                                let mut acc = NsFact::default();
-                                let mut non_null_unk = false;
-                                let mut saw_nullish = false;
-                                for e in entries {
-                                    if e.value == r {
-                                        continue;
-                                    }
-                                    if peeled.is_nullish(module, e.value) {
-                                        saw_nullish = true;
-                                        continue;
-                                    }
-                                    if let Some(f) = lookup_ns(&val_ns, e.value) {
-                                        let _ = acc.merge_from(f, &mut open_records);
-                                    } else if is_non_ns(&val_ns, pass, e.value) {
-                                        non_null_unk = true;
-                                    }
-                                }
-                                if acc.has_any_ns() {
-                                    acc.may_non_null_unk |= non_null_unk;
-                                    acc.may_nullish_or_unstored |= saw_nullish;
-                                    if val_ns
-                                        .entry(r)
-                                        .or_default()
-                                        .merge_from(acc, &mut open_records)
-                                    {
-                                        wake = Some(r);
-                                    }
-                                }
-                            }
-                        }
-                        Op::PutLexVar {
-                            slot, value, kind, ..
-                        } if *kind != LexEnvKind::Patch && !peeled.is_nullish(module, *value) => {
-                            let inc = lookup_ns(&val_ns, *value);
-                            let bad = is_non_ns(&val_ns, pass, *value);
-                            let sk = (cid, lex_kind_tag(*kind), *slot);
-                            let mut rch = false;
-                            if let Some(f) = inc {
-                                rch |= rec_ns
-                                    .entry(sk)
-                                    .or_default()
-                                    .merge_from(f, &mut open_records);
-                            }
-                            if bad {
-                                let e = rec_ns.entry(sk).or_default();
-                                if !e.may_non_null_unk {
-                                    e.may_non_null_unk = true;
-                                    rch = true;
-                                }
-                            }
-                            if rch && let Some(rs) = empty_get_r.get(&sk) {
-                                wl.extend(rs.iter().copied());
-                            }
-                            let eids = lex_env.env_ids_at(iid);
-                            if eids.is_empty() {
-                                let mut uch = false;
-                                if let Some(f) = inc {
-                                    uch |= unk_ns
-                                        .entry(sk)
-                                        .or_default()
-                                        .merge_from(f, &mut open_records);
-                                }
-                                if bad {
-                                    let e = unk_ns.entry(sk).or_default();
-                                    if !e.may_non_null_unk {
-                                        e.may_non_null_unk = true;
-                                        uch = true;
-                                    }
-                                }
-                                if uch && let Some(rs) = known_get_r.get(&sk) {
-                                    wl.extend(rs.iter().copied());
-                                }
-                            } else {
-                                for &eid in eids {
-                                    let k = (eid, *slot);
-                                    let mut sch = false;
-                                    if let Some(f) = inc {
-                                        sch |= lex_ns
-                                            .entry(k)
-                                            .or_default()
-                                            .merge_from(f, &mut open_records);
-                                    }
-                                    if bad {
-                                        let e = lex_ns.entry(k).or_default();
-                                        if !e.may_non_null_unk {
-                                            e.may_non_null_unk = true;
-                                            sch = true;
-                                        }
-                                    }
-                                    if sch && let Some(rs) = lex_r.get(&k) {
-                                        wl.extend(rs.iter().copied());
-                                    }
+                            } else if !peeled.is_nullish(module, *value) {
+                                ns_reach.add_lex_put(
+                                    peeled,
+                                    f_cid,
+                                    iid,
+                                    *kind,
+                                    *slot,
+                                    *value,
+                                    !eids.is_empty(),
+                                );
+                                builder.add_lex_put_eids(
+                                    module, roots, f_cid, *kind, *slot, *value, eids,
+                                );
+                                if eids.is_empty() {
+                                    unk_put_rec.insert((f_cid, *kind, *slot));
                                 }
                             }
                         }
                         Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
-                            if let Some(r) = inst.result.filter(|r| !ns_seeds.contains(r)) {
-                                let eids = lex_env.env_ids_at(iid);
-                                let sk = (cid, lex_kind_tag(*kind), *slot);
-                                let has_patch_rec = patch_rec.contains(&(cid, *slot));
-                                if eids.is_empty() {
-                                    if let Some(mut f) =
-                                        rec_ns.get(&sk).copied().filter(NsFact::has_any_ns)
-                                    {
-                                        f.may_non_null_unk = true;
-                                        f.may_nullish_or_unstored |= !stored_rec.contains(&sk);
-                                        if val_ns
-                                            .entry(r)
-                                            .or_default()
-                                            .merge_from(f, &mut open_records)
-                                        {
-                                            wake = Some(r);
-                                        }
-                                    }
-                                } else {
-                                    let mut acc = NsFact::default();
-                                    let uput = unk_put_rec.contains(&sk);
-                                    for &eid in eids {
-                                        if let Some(f) = lex_ns.get(&(eid, *slot)).copied() {
-                                            let _ = acc.merge_from(f, &mut open_records);
-                                        }
-                                        if patch_lex.contains(&(eid, *slot)) {
-                                            acc.may_non_null_unk = true;
-                                        }
-                                        if !stored_lex.contains(&(eid, *slot)) && !uput {
-                                            acc.may_nullish_or_unstored = true;
-                                        }
-                                    }
-                                    if uput {
-                                        if let Some(uf) = unk_ns.get(&sk).copied() {
-                                            let _ = acc.merge_from(uf, &mut open_records);
-                                        }
-                                        acc.may_non_null_unk = true;
-                                    }
-                                    if has_patch_rec {
-                                        acc.may_non_null_unk = true;
-                                    }
-                                    if acc.has_any_ns()
-                                        && val_ns
-                                            .entry(r)
-                                            .or_default()
-                                            .merge_from(acc, &mut open_records)
-                                    {
-                                        wake = Some(r);
-                                    }
-                                }
+                            if let Some(r) = inst.result {
+                                ns_reach.add_lex_get(f_cid, iid, *kind, *slot, r);
+                                get_lex_carriers.push((f_cid, iid));
                             }
                         }
                         Op::StoreModuleVar { index, value }
                             if !peeled.is_nullish(module, *value) =>
                         {
                             let sr = ModuleSlotRef {
-                                class_id: cid,
+                                class_id: f_cid,
                                 slot: *index,
                             };
-                            let mut ch = false;
-                            if let Some(f) = lookup_ns(&val_ns, *value) {
-                                ch |= mod_ns
-                                    .entry(sr)
-                                    .or_default()
-                                    .merge_from(f, &mut open_records);
-                            }
-                            if is_non_ns(&val_ns, pass, *value) {
-                                let e = mod_ns.entry(sr).or_default();
-                                if !e.may_non_null_unk {
-                                    e.may_non_null_unk = true;
-                                    ch = true;
-                                }
-                            }
-                            if ch && let Some(rs) = mod_r.get(&sr) {
-                                wl.extend(rs.iter().copied());
-                            }
-                        }
-                        Op::LoadModuleVar { index, kind } => {
-                            if let Some(r) = inst.result.filter(|r| !ns_seeds.contains(r)) {
-                                let mut acc = NsFact::default();
-                                if kind.is_local() {
-                                    let sr = ModuleSlotRef {
-                                        class_id: cid,
-                                        slot: *index,
-                                    };
-                                    if let Some(f) = mod_ns.get(&sr).copied() {
-                                        let _ = acc.merge_from(f, &mut open_records);
-                                    }
-                                    if !stored_mod.contains(&sr) {
-                                        acc.may_nullish_or_unstored = true;
-                                    }
-                                } else if let Some(ext) = links.external_load(cid, *index) {
-                                    for &ns_cid in &ext.namespace_classes {
-                                        let _ = acc.merge_from(
-                                            NsFact::single_internal(ns_cid, false),
-                                            &mut open_records,
-                                        );
-                                    }
-                                    for &sr in &ext.slots {
-                                        if let Some(f) = mod_ns.get(&sr).copied() {
-                                            let _ = acc.merge_from(f, &mut open_records);
-                                        }
-                                        if !stored_mod.contains(&sr) {
-                                            acc.may_nullish_or_unstored = true;
-                                        }
-                                    }
-                                    if ext.unresolved_external
-                                        || !ext.external_imports.is_empty()
-                                        || (ext.namespace_classes.is_empty()
-                                            && ext.slots.is_empty())
-                                        || (!ext.namespace_classes.is_empty()
-                                            && !ext.slots.is_empty())
-                                    {
-                                        acc.may_non_null_unk = true;
-                                    }
-                                } else {
-                                    acc.may_non_null_unk = true;
-                                }
-                                if acc.has_any_ns()
-                                    && val_ns
-                                        .entry(r)
-                                        .or_default()
-                                        .merge_from(acc, &mut open_records)
-                                {
-                                    wake = Some(r);
-                                }
-                            }
-                        }
-                        Op::LoadProp { object, name } => {
-                            if let Some(r) = inst.result.filter(|r| !ns_seeds.contains(r))
-                                && let Some(outer_f) = lookup_ns(&val_ns, *object)
-                                && !outer_f.saturated
-                            {
-                                let mut acc = NsFact::default();
-                                let outer_uncertain = outer_f.is_uncertain();
-                                for outer_ns in outer_f.iter_cids() {
-                                    let has_export = links
-                                        .namespace_exports(outer_ns)
-                                        .is_some_and(|m| m.contains_key(name));
-                                    if let Some(subs) = links
-                                        .namespace_submodules(outer_ns)
-                                        .and_then(|m| m.get(name))
-                                    {
-                                        let ambig = outer_uncertain
-                                            || subs.len() > 1
-                                            || links.has_unresolved_star(outer_ns)
-                                            || has_export;
-                                        for &inner_ns in subs {
-                                            let _ = acc.merge_from(
-                                                NsFact::single_internal(inner_ns, ambig),
-                                                &mut open_records,
-                                            );
-                                        }
-                                    }
-                                    if let Some(slots) =
-                                        links.namespace_exports(outer_ns).and_then(|m| m.get(name))
-                                    {
-                                        for &sr in slots {
-                                            mod_r.entry(sr).or_default().insert(ci);
-                                            if let Some(mut sf) = mod_ns.get(&sr).copied() {
-                                                if outer_uncertain
-                                                    || links.has_unresolved_star(outer_ns)
-                                                {
-                                                    sf.may_non_null_unk = true;
-                                                }
-                                                let _ = acc.merge_from(sf, &mut open_records);
-                                            }
-                                            if !stored_mod.contains(&sr) {
-                                                acc.may_nullish_or_unstored = true;
-                                            }
-                                        }
-                                    }
-                                }
-                                if acc.has_any_ns()
-                                    && val_ns
-                                        .entry(r)
-                                        .or_default()
-                                        .merge_from(acc, &mut open_records)
-                                {
-                                    wake = Some(r);
-                                }
-                            }
-                        }
-                        Op::LoadPropDyn { object, key } => {
-                            if let Some(r) = inst.result.filter(|r| !ns_seeds.contains(r))
-                                && let Some(prop_sym) = const_string_sym(module, peeled.mov(*key))
-                                && let Some(outer_f) = lookup_ns(&val_ns, *object)
-                                && !outer_f.saturated
-                            {
-                                let mut acc = NsFact::default();
-                                let outer_uncertain = outer_f.is_uncertain();
-                                for outer_ns in outer_f.iter_cids() {
-                                    let has_export = links
-                                        .namespace_exports(outer_ns)
-                                        .is_some_and(|m| m.contains_key(&prop_sym));
-                                    if let Some(subs) = links
-                                        .namespace_submodules(outer_ns)
-                                        .and_then(|m| m.get(&prop_sym))
-                                    {
-                                        let ambig = outer_uncertain
-                                            || subs.len() > 1
-                                            || links.has_unresolved_star(outer_ns)
-                                            || has_export;
-                                        for &inner_ns in subs {
-                                            let _ = acc.merge_from(
-                                                NsFact::single_internal(inner_ns, ambig),
-                                                &mut open_records,
-                                            );
-                                        }
-                                    }
-                                    if let Some(slots) = links
-                                        .namespace_exports(outer_ns)
-                                        .and_then(|m| m.get(&prop_sym))
-                                    {
-                                        for &sr in slots {
-                                            mod_r.entry(sr).or_default().insert(ci);
-                                            if let Some(mut sf) = mod_ns.get(&sr).copied() {
-                                                if outer_uncertain
-                                                    || links.has_unresolved_star(outer_ns)
-                                                {
-                                                    sf.may_non_null_unk = true;
-                                                }
-                                                let _ = acc.merge_from(sf, &mut open_records);
-                                            }
-                                            if !stored_mod.contains(&sr) {
-                                                acc.may_nullish_or_unstored = true;
-                                            }
-                                        }
-                                    }
-                                }
-                                if acc.has_any_ns()
-                                    && val_ns
-                                        .entry(r)
-                                        .or_default()
-                                        .merge_from(acc, &mut open_records)
-                                {
-                                    wake = Some(r);
-                                }
-                            }
+                            ns_reach.add_mod_store(peeled, sr, *value);
+                            builder.add_module_store(module, roots, f_cid, *index, *value);
+                            stored_mod.insert(sr);
                         }
                         _ => {}
-                    }
-                    if let Some(r) = wake
-                        && let Some(rs) = val_r.get(&r)
-                    {
-                        wl.extend(rs.iter().copied());
                     }
                 }
             }
         }
 
-        for f in val_ns
-            .values()
-            .chain(lex_ns.values())
-            .chain(rec_ns.values())
-            .chain(unk_ns.values())
-            .chain(mod_ns.values())
-        {
-            if f.has_conflict() {
-                for cid in f.iter_cids() {
+        let possible_ns_vals = ns_reach.finish(lex_env);
+
+        for &(f_cid, iid) in &copy_and_phi_carriers {
+            if let Some(inst) = module.inst(iid) {
+                if let Some(r) = inst.result
+                    && r.index() < num_values
+                {
+                    builder_tracked_vals.set(r.index());
+                }
+                let _ = builder
+                    .add_standard_inst(module, links, lex_env, roots, f_cid, iid, inst, false);
+            }
+        }
+
+        for &(f_cid, iid) in &get_lex_carriers {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            let (
+                Some(r),
+                Op::GetLexVar {
+                    env, slot, kind, ..
+                },
+            ) = (inst.result, &inst.op)
+            else {
+                continue;
+            };
+            if ns_seeds.contains(&r) {
+                continue;
+            }
+            if r.index() < num_values {
+                builder_tracked_vals.set(r.index());
+            }
+            let eids = lex_env.env_ids_at(iid);
+            builder.add_lex_get_eids(
+                f_cid,
+                *kind,
+                *slot,
+                matches!(env, EnvBase::Value(_)),
+                r,
+                eids,
+            );
+            if eids.is_empty()
+                || unk_put_rec.contains(&(f_cid, *kind, *slot))
+                || patch_rec.contains(&(f_cid, *slot))
+                || eids.iter().any(|&eid| patch_lex.contains(&(eid, *slot)))
+            {
+                builder.seed(SlotKey::Value(r), May::open(OpenFlags::ESCAPED));
+            }
+        }
+
+        for &(f_cid, iid) in &mod_load_carriers {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            let (Some(r), Op::LoadModuleVar { index, kind }) = (inst.result, &inst.op) else {
+                continue;
+            };
+            if ns_seeds.contains(&r) {
+                continue;
+            }
+            if r.index() < num_values {
+                builder_tracked_vals.set(r.index());
+            }
+            builder.mark_derived_value(r);
+            if kind.is_local() {
+                let sr = ModuleSlotRef {
+                    class_id: f_cid,
+                    slot: *index,
+                };
+                builder.add_edge(SlotKey::Module(sr), SlotKey::Value(r));
+                if !stored_mod.contains(&sr) {
+                    builder.seed(SlotKey::Value(r), May::open(OpenFlags::NULLISH));
+                }
+            } else if let Some(ext) = links.external_load(f_cid, *index) {
+                for &ns_cid in &ext.namespace_classes {
+                    builder.seed(SlotKey::Value(r), May::singleton(ns_cid));
+                }
+                for &sr in &ext.slots {
+                    builder.add_edge(SlotKey::Module(sr), SlotKey::Value(r));
+                    if !stored_mod.contains(&sr) {
+                        builder.seed(SlotKey::Value(r), May::open(OpenFlags::NULLISH));
+                    }
+                }
+                if ext.unresolved_external
+                    || !ext.external_imports.is_empty()
+                    || (ext.namespace_classes.is_empty() && ext.slots.is_empty())
+                    || (!ext.namespace_classes.is_empty() && !ext.slots.is_empty())
+                {
+                    builder.seed(SlotKey::Value(r), May::open(OpenFlags::ESCAPED));
+                }
+            } else {
+                builder.seed(SlotKey::Value(r), May::open(OpenFlags::ESCAPED));
+            }
+        }
+
+        let mut ns_prop_load_objs: Vec<ValueId> = Vec::new();
+        let mut ns_prop_loads_by_obj: DetHashMap<ValueId, Vec<NsPropLoad>> = DetHashMap::default();
+        for load in raw_prop_loads {
+            if ns_seeds.contains(&load.res) {
+                continue;
+            }
+            let po = peeled.get(load.object);
+            if po.index() < num_values && possible_ns_vals.contains(po.index()) {
+                builder.seed(SlotKey::Value(load.res), May::empty());
+                if load.res.index() < num_values {
+                    builder_tracked_vals.set(load.res.index());
+                }
+                let loads = ns_prop_loads_by_obj.entry(po).or_default();
+                if loads.is_empty() {
+                    ns_prop_load_objs.push(po);
+                }
+                loads.push(NsPropLoad {
+                    prop: load.prop,
+                    res: load.res,
+                });
+            }
+        }
+        for &po in &ns_prop_load_objs {
+            if (po.index() >= num_values || !builder_tracked_vals.contains(po.index()))
+                && let Some(loads) = ns_prop_loads_by_obj.get(&po)
+            {
+                for &load in loads {
+                    builder.seed(SlotKey::Value(load.res), May::open(OpenFlags::ESCAPED));
+                }
+            }
+        }
+        const NS_FALLBACK_SWEEP_SLOT: SlotKey = SlotKey::Custom(0);
+        if !ns_prop_load_objs.is_empty() {
+            builder.mark_derived_slot(NS_FALLBACK_SWEEP_SLOT);
+        }
+
+        let domain: MayDomain<ClassId> = MayDomain::closed_world(2)
+            .with_nullish_flags(OpenFlags::NULLISH)
+            .with_unstored_flags(OpenFlags::NULLISH)
+            .with_ungrounded_flags(OpenFlags::NULLISH)
+            .with_external_flags(OpenFlags::ESCAPED);
+        let flow = builder.solve_with_hook(module, roots, &domain, |key, runtime| {
+            if key == NS_FALLBACK_SWEEP_SLOT {
+                for &po in &ns_prop_load_objs {
+                    if runtime.get(SlotKey::Value(po)).is_bottom()
+                        && let Some(loads) = ns_prop_loads_by_obj.get(&po)
+                    {
+                        for &load in loads {
+                            let _ = runtime.join_into(
+                                SlotKey::Value(load.res),
+                                &May::open(OpenFlags::ESCAPED),
+                            );
+                        }
+                    }
+                }
+                return;
+            }
+            let SlotKey::Value(po) = key else {
+                return;
+            };
+            let Some(loads) = ns_prop_loads_by_obj.get(&po) else {
+                return;
+            };
+            let outer_f = runtime.get(key).clone();
+            let outer_uncertain = outer_f.exact_copied().is_none();
+            for &load in loads {
+                let dst = SlotKey::Value(load.res);
+                if outer_f.has_escaped()
+                    || outer_f.has_external()
+                    || outer_f.has_overflow()
+                    || outer_f.known.is_empty()
+                {
+                    let _ = runtime.join_into(dst, &May::open(OpenFlags::ESCAPED));
+                }
+                if outer_f.has_overflow() {
+                    continue;
+                }
+                for &outer_ns in outer_f.known.as_slice() {
+                    let subs = links
+                        .namespace_submodules(outer_ns)
+                        .and_then(|m| m.get(&load.prop))
+                        .filter(|s| !s.is_empty());
+                    let slots = links
+                        .namespace_exports(outer_ns)
+                        .and_then(|m| m.get(&load.prop))
+                        .filter(|s| !s.is_empty());
+                    let has_export = slots.is_some();
+                    if let Some(sub_list) = subs {
+                        let ambig = outer_uncertain
+                            || sub_list.len() > 1
+                            || links.has_unresolved_star(outer_ns)
+                            || has_export;
+                        for &inner_ns in sub_list {
+                            let _ = runtime.join_into(dst, &May::singleton(inner_ns));
+                        }
+                        if ambig {
+                            let _ = runtime.join_into(dst, &May::open(OpenFlags::ESCAPED));
+                        }
+                    }
+                    if let Some(slot_list) = slots {
+                        for &sr in slot_list {
+                            let _ = runtime.add_edge(SlotKey::Module(sr), dst);
+                            if !stored_mod.contains(&sr) {
+                                let _ = runtime.join_into(dst, &May::open(OpenFlags::NULLISH));
+                            }
+                        }
+                        if outer_uncertain || links.has_unresolved_star(outer_ns) {
+                            let _ = runtime.join_into(dst, &May::open(OpenFlags::ESCAPED));
+                        }
+                    }
+                    if subs.is_none() && slots.is_none() {
+                        let _ = runtime.join_into(dst, &May::open(OpenFlags::ESCAPED));
+                    }
+                }
+            }
+        });
+
+        let mut open_records: HashSet<ClassId> =
+            flow.collect_items_reaching_overflow().into_iter().collect();
+        let mut val_ns: DetHashMap<ValueId, May<ClassId>> = DetHashMap::default();
+        let mut has_any_internal = false;
+        for (slot_key, fact) in flow.iter_slots() {
+            if ns_fact_has_conflict(fact) {
+                for &cid in fact.known.as_slice() {
                     open_records.insert(cid);
                 }
+            }
+            if let SlotKey::Value(v) = slot_key
+                && (fact.has_any_candidate() || fact.has_external())
+            {
+                if fact.has_any_candidate() {
+                    has_any_internal = true;
+                }
+                val_ns.insert(v, fact.clone());
             }
         }
 
         let mut ns_stored_in_slot: DetHashMap<ModuleSlotRef, Vec<ClassId>> = DetHashMap::default();
-        if val_ns.values().any(NsFact::has_any_internal) {
+        if has_any_internal {
             for (fi, fd) in module.functions.iter().enumerate() {
                 let fid = FuncId::new(fi as u32);
                 if Some(fid) == skip_func
@@ -1320,12 +1352,11 @@ impl NamespaceCarrierIndex {
                             let Some(fact) = val_ns
                                 .get(&ov)
                                 .or_else(|| val_ns.get(&pov))
-                                .copied()
-                                .filter(NsFact::has_any_internal)
+                                .filter(|f| f.has_any_candidate())
                             else {
                                 return;
                             };
-                            for ns_cid in fact.iter_cids() {
+                            for &ns_cid in fact.known.as_slice() {
                                 if open_records.contains(&ns_cid) {
                                     continue;
                                 }
@@ -1342,23 +1373,31 @@ impl NamespaceCarrierIndex {
                                     | Op::CondBranch { .. }
                                     | Op::Branch { .. }
                                     | Op::Switch(_) => true,
-                                    Op::Phi { .. } => inst
-                                        .result
-                                        .and_then(|r| val_ns.get(&r))
-                                        .is_some_and(|rf| rf.is_clean_single_internal(ns_cid)),
+                                    Op::Phi { .. } => {
+                                        inst.result.and_then(|r| val_ns.get(&r)).is_some_and(|rf| {
+                                            ns_fact_is_clean_single_internal(rf, ns_cid)
+                                        })
+                                    }
                                     Op::PutLexVar {
                                         slot, value, kind, ..
                                     } if *value == ov && *kind != LexEnvKind::Patch => {
                                         let eids = lex_env.env_ids_at(iid);
-                                        let sk = (f_cid, lex_kind_tag(*kind), *slot);
+                                        let sk = (f_cid, *kind, *slot);
                                         !eids.is_empty()
                                             && !unk_put_rec.contains(&sk)
                                             && !patch_rec.contains(&(f_cid, *slot))
                                             && eids.iter().all(|&eid| {
                                                 !patch_lex.contains(&(eid, *slot))
-                                                    && lex_ns.get(&(eid, *slot)).is_some_and(|lf| {
-                                                        lf.is_clean_single_internal(ns_cid)
-                                                    })
+                                                    && flow
+                                                        .get(SlotKey::Env {
+                                                            env_id: eid,
+                                                            slot: *slot,
+                                                        })
+                                                        .is_some_and(|lf| {
+                                                            ns_fact_is_clean_single_internal(
+                                                                lf, ns_cid,
+                                                            )
+                                                        })
                                             })
                                     }
                                     Op::StoreModuleVar { index, value } if *value == ov => {
@@ -1368,8 +1407,8 @@ impl NamespaceCarrierIndex {
                                         };
                                         let ok = links.has_multi_record_esm()
                                             && !links.is_module_slot_dynamically_imported(sr)
-                                            && mod_ns.get(&sr).is_some_and(|mf| {
-                                                mf.is_clean_single_internal(ns_cid)
+                                            && flow.get(SlotKey::Module(sr)).is_some_and(|mf| {
+                                                ns_fact_is_clean_single_internal(mf, ns_cid)
                                             });
                                         if ok {
                                             let list = ns_stored_in_slot.entry(sr).or_default();
@@ -1461,7 +1500,7 @@ impl NamespaceCarrierIndex {
         self.val_ns
             .get(&object)
             .or_else(|| self.val_ns.get(&po))
-            .is_some_and(|f| f.may_ext_ns && !f.has_any_internal())
+            .is_some_and(|f| f.has_external() && !f.has_any_candidate())
     }
 
     #[must_use]
@@ -1483,19 +1522,17 @@ impl NamespaceCarrierIndex {
             _ => return None,
         };
         let po = peeled.get(object);
-        let fact = self
-            .val_ns
-            .get(&object)
-            .or_else(|| self.val_ns.get(&po))
-            .copied()?;
-        if fact.saturated {
+        let fact = self.val_ns.get(&object).or_else(|| self.val_ns.get(&po))?;
+        if fact.has_overflow() {
             return Some(NsExportLookup {
                 slots: NsExportSlots::Borrowed(&[]),
                 ext_unresolved: true,
             });
         }
-        match fact.cids {
-            [Some(ns_cid), None] => {
+        let ns_unk = fact.has_escaped() || fact.has_nullish() || fact.has_external();
+        match fact.known.as_slice() {
+            [ns_cid] => {
+                let ns_cid = *ns_cid;
                 let slots: &[ModuleSlotRef] = links
                     .namespace_exports(ns_cid)
                     .and_then(|m| m.get(&prop_sym))
@@ -1505,17 +1542,15 @@ impl NamespaceCarrierIndex {
                     .is_some_and(|m| m.contains_key(&prop_sym));
                 let star_ambig = links.has_unresolved_star(ns_cid)
                     && !slots.iter().any(|sr| sr.class_id == ns_cid);
-                let ns_unk =
-                    fact.may_non_null_unk || fact.may_nullish_or_unstored || fact.may_ext_ns;
                 Some(NsExportLookup {
                     slots: NsExportSlots::Borrowed(slots),
                     ext_unresolved: ns_unk || has_sub_ns || star_ambig || slots.is_empty(),
                 })
             }
-            [Some(c0), Some(c1)] => {
+            [c0, c1] => {
                 let mut combined: Vec<ModuleSlotRef> = Vec::new();
                 let mut any_missing = false;
-                for ns_cid in [c0, c1] {
+                for ns_cid in [*c0, *c1] {
                     let s = links
                         .namespace_exports(ns_cid)
                         .and_then(|m| m.get(&prop_sym))
@@ -1535,13 +1570,9 @@ impl NamespaceCarrierIndex {
                         }
                     }
                 }
-                let ns_unk = fact.may_non_null_unk
-                    || fact.may_nullish_or_unstored
-                    || fact.may_ext_ns
-                    || any_missing;
                 Some(NsExportLookup {
                     slots: NsExportSlots::Combined(combined),
-                    ext_unresolved: ns_unk,
+                    ext_unresolved: ns_unk || any_missing,
                 })
             }
             _ => None,
@@ -1549,779 +1580,7 @@ impl NamespaceCarrierIndex {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper solving prototype carrier propagation with precomputed peel table"
-)]
-fn solve_proto_carriers(
-    peeled: &PeeledVals,
-    module: &Module,
-    links: &ModuleLinkTable,
-    lex_env: &StaticLexEnvIndex,
-    ns_carriers: &NamespaceCarrierIndex,
-    proto_seeds: &HashSet<ValueId>,
-    proto_carriers: &[(ClassId, InstId)],
-    exact_state: &mut HashMap<ValueId, Option<InstId>>,
-    may: &mut DetHashMap<ValueId, ProtoMayFact>,
-) {
-    let mut stored_lex_slots: HashSet<(u32, u16)> = HashSet::new();
-    let mut stored_rec_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
-    let mut unknown_put_rec_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
-    let mut stored_mod_slots: HashSet<ModuleSlotRef> = HashSet::new();
-    let mut derived_vals: HashSet<ValueId> = HashSet::new();
-
-    for &(class_id, iid) in proto_carriers {
-        let Some(inst) = module.inst(iid) else {
-            continue;
-        };
-        match &inst.op {
-            Op::PutLexVar {
-                slot, value, kind, ..
-            } if *kind != LexEnvKind::Patch && !peeled.is_nullish(module, *value) => {
-                let sk = (class_id, lex_kind_tag(*kind), *slot);
-                stored_rec_slots.insert(sk);
-                let eids = lex_env.env_ids_at(iid);
-                if eids.is_empty() {
-                    unknown_put_rec_slots.insert(sk);
-                } else {
-                    for &eid in eids {
-                        stored_lex_slots.insert((eid, *slot));
-                    }
-                }
-            }
-            Op::StoreModuleVar { index, value } if !peeled.is_nullish(module, *value) => {
-                stored_mod_slots.insert(ModuleSlotRef {
-                    class_id,
-                    slot: *index,
-                });
-            }
-            _ => {}
-        }
-    }
-
-    let mut val_readers: DetHashMap<ValueId, Vec<u32>> = DetHashMap::default();
-    let mut lex_readers: DetHashMap<(u32, u16), Vec<u32>> = DetHashMap::default();
-    let mut empty_eids_get_readers: DetHashMap<(ClassId, u8, u16), Vec<u32>> =
-        DetHashMap::default();
-    let mut known_eids_get_readers: DetHashMap<(ClassId, u8, u16), Vec<u32>> =
-        DetHashMap::default();
-    let mut mod_readers: DetHashMap<ModuleSlotRef, Vec<u32>> = DetHashMap::default();
-
-    let push_r = |list: &mut Vec<u32>, ci: u32| {
-        if list.last() != Some(&ci) {
-            list.push(ci);
-        }
-    };
-    let mut add_val_r = |v: ValueId, ci: u32| {
-        push_r(val_readers.entry(v).or_default(), ci);
-        let pv = peeled.get(v);
-        if pv != v {
-            push_r(val_readers.entry(pv).or_default(), ci);
-        }
-    };
-
-    for (idx_u, &(class_id, iid)) in proto_carriers.iter().enumerate() {
-        let (Some(inst), Ok(ci)) = (module.inst(iid), u32::try_from(idx_u)) else {
-            continue;
-        };
-        if let Some(r) = inst.result
-            && !proto_seeds.contains(&r)
-        {
-            derived_vals.insert(r);
-        }
-        match &inst.op {
-            Op::Mov { src }
-            | Op::CheckCast { val: src, .. }
-            | Op::ThrowUndefinedIfHole { value: src, .. }
-            | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => add_val_r(*src, ci),
-            Op::Phi { entries } => {
-                for e in entries {
-                    if Some(e.value) != inst.result {
-                        add_val_r(e.value, ci);
-                    }
-                }
-            }
-            Op::PutLexVar { value, kind, .. } if *kind != LexEnvKind::Patch => {
-                add_val_r(*value, ci);
-            }
-            Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
-                let eids = lex_env.env_ids_at(iid);
-                let sk = (class_id, lex_kind_tag(*kind), *slot);
-                if eids.is_empty() {
-                    push_r(empty_eids_get_readers.entry(sk).or_default(), ci);
-                } else {
-                    for &eid in eids {
-                        push_r(lex_readers.entry((eid, *slot)).or_default(), ci);
-                    }
-                    push_r(known_eids_get_readers.entry(sk).or_default(), ci);
-                }
-            }
-            Op::StoreModuleVar { value, .. } => add_val_r(*value, ci),
-            Op::LoadModuleVar { index, kind } => {
-                if kind.is_local() {
-                    push_r(
-                        mod_readers
-                            .entry(ModuleSlotRef {
-                                class_id,
-                                slot: *index,
-                            })
-                            .or_default(),
-                        ci,
-                    );
-                } else if let Some(t) = links.external_load(class_id, *index) {
-                    for &sr in &t.slots {
-                        push_r(mod_readers.entry(sr).or_default(), ci);
-                    }
-                }
-            }
-            Op::LoadProp { .. } | Op::LoadPropDyn { .. } => {
-                if let Some(lu) = ns_carriers.resolve_export_lookup(peeled, module, links, &inst.op)
-                {
-                    for &sr in lu.slots.as_slice() {
-                        push_r(mod_readers.entry(sr).or_default(), ci);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    run_proto_worklist(
-        peeled,
-        module,
-        links,
-        lex_env,
-        ns_carriers,
-        proto_seeds,
-        proto_carriers,
-        &derived_vals,
-        &stored_lex_slots,
-        &stored_rec_slots,
-        &unknown_put_rec_slots,
-        &stored_mod_slots,
-        &val_readers,
-        &lex_readers,
-        &empty_eids_get_readers,
-        &known_eids_get_readers,
-        &mod_readers,
-        exact_state,
-        may,
-    );
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal two-pass monotone fixed-point worklist for prototype carrier propagation"
-)]
-fn run_proto_worklist(
-    peeled: &PeeledVals,
-    module: &Module,
-    links: &ModuleLinkTable,
-    lex_env: &StaticLexEnvIndex,
-    ns_carriers: &NamespaceCarrierIndex,
-    proto_seeds: &HashSet<ValueId>,
-    proto_carriers: &[(ClassId, InstId)],
-    derived_vals: &HashSet<ValueId>,
-    stored_lex_slots: &HashSet<(u32, u16)>,
-    stored_rec_slots: &HashSet<(ClassId, u8, u16)>,
-    unknown_put_rec_slots: &HashSet<(ClassId, u8, u16)>,
-    stored_mod_slots: &HashSet<ModuleSlotRef>,
-    val_readers: &DetHashMap<ValueId, Vec<u32>>,
-    lex_readers: &DetHashMap<(u32, u16), Vec<u32>>,
-    empty_eids_get_readers: &DetHashMap<(ClassId, u8, u16), Vec<u32>>,
-    known_eids_get_readers: &DetHashMap<(ClassId, u8, u16), Vec<u32>>,
-    mod_readers: &DetHashMap<ModuleSlotRef, Vec<u32>>,
-    exact_state: &mut HashMap<ValueId, Option<InstId>>,
-    may: &mut DetHashMap<ValueId, ProtoMayFact>,
-) {
-    let mut lex_exact: HashMap<(u32, u16), Option<InstId>> = HashMap::new();
-    let mut rec_exact: HashMap<(ClassId, u8, u16), Option<InstId>> = HashMap::new();
-    let mut unk_put_exact: HashMap<(ClassId, u8, u16), Option<InstId>> = HashMap::new();
-    let mut mod_exact: HashMap<ModuleSlotRef, Option<InstId>> = HashMap::new();
-    let mut lex_may: DetHashMap<(u32, u16), ProtoMayFact> = DetHashMap::default();
-    let mut rec_may: DetHashMap<(ClassId, u8, u16), ProtoMayFact> = DetHashMap::default();
-    let mut unk_put_may: DetHashMap<(ClassId, u8, u16), ProtoMayFact> = DetHashMap::default();
-    let mut mod_may: DetHashMap<ModuleSlotRef, ProtoMayFact> = DetHashMap::default();
-    let mut lex_non_proto: HashSet<(u32, u16)> = HashSet::new();
-    let mut rec_non_proto: HashSet<(ClassId, u8, u16)> = HashSet::new();
-    let mut unk_put_non_proto: HashSet<(ClassId, u8, u16)> = HashSet::new();
-    let mut mod_non_proto: HashSet<ModuleSlotRef> = HashSet::new();
-
-    let classify_exact =
-        |exact_st: &HashMap<ValueId, Option<InstId>>, v: ValueId| -> Option<Option<InstId>> {
-            let pv = peeled.get(v);
-            if peeled.is_nullish(module, v) || peeled.is_nullish(module, pv) {
-                return None;
-            }
-            if let Some(&st) = exact_st.get(&v).or_else(|| exact_st.get(&pv)) {
-                return Some(st);
-            }
-            (!derived_vals.contains(&v) && !derived_vals.contains(&pv)).then_some(None)
-        };
-    let lookup_may =
-        |may_map: &DetHashMap<ValueId, ProtoMayFact>, v: ValueId| -> Option<ProtoMayFact> {
-            let pv = peeled.get(v);
-            may_map
-                .get(&v)
-                .or_else(|| may_map.get(&pv))
-                .cloned()
-                .filter(ProtoMayFact::is_active)
-        };
-    let is_non_proto =
-        |may_map: &DetHashMap<ValueId, ProtoMayFact>, pass: u8, v: ValueId| -> bool {
-            let pv = peeled.get(v);
-            if peeled.is_nullish(module, v)
-                || peeled.is_nullish(module, pv)
-                || may_map
-                    .get(&v)
-                    .or_else(|| may_map.get(&pv))
-                    .is_some_and(ProtoMayFact::is_active)
-            {
-                return false;
-            }
-            !(pass == 0 && (derived_vals.contains(&v) || derived_vals.contains(&pv)))
-        };
-
-    let mut wl = Worklist::<u32>::with_domain(proto_carriers.len());
-    for idx_u in 0..proto_carriers.len() {
-        if let Ok(ci) = u32::try_from(idx_u) {
-            wl.push(ci);
-        }
-    }
-
-    for pass in 0..2u8 {
-        if pass == 1 {
-            let mut ungrounded: Vec<ValueId> = derived_vals
-                .iter()
-                .copied()
-                .filter(|v| !exact_state.contains_key(v) || !may.contains_key(v))
-                .collect();
-            if ungrounded.is_empty() {
-                break;
-            }
-            ungrounded.sort_unstable_by_key(|v| v.raw());
-            for v in ungrounded {
-                exact_state.entry(v).or_insert(None);
-                if let Some(readers) = val_readers.get(&v) {
-                    wl.extend(readers.iter().copied());
-                }
-            }
-        }
-        while let Some(ci) = wl.pop() {
-            let Some(&(class_id, iid)) = proto_carriers.get(ci as usize) else {
-                continue;
-            };
-            let Some(inst) = module.inst(iid) else {
-                continue;
-            };
-            let mut wake_r = None;
-            match &inst.op {
-                Op::Mov { src }
-                | Op::CheckCast { val: src, .. }
-                | Op::ThrowUndefinedIfHole { value: src, .. }
-                | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
-                    if let Some(r) = inst.result
-                        && !proto_seeds.contains(&r)
-                    {
-                        let mut ch = false;
-                        if let Some(inc) = classify_exact(exact_state, *src) {
-                            ch |= merge_proto_exact_slot(exact_state, r, inc);
-                        }
-                        if let Some(f) = lookup_may(may, *src) {
-                            ch |= may.entry(r).or_default().merge_from(
-                                &f.sites,
-                                f.saturated_classes,
-                                f.may_escaped_or_unknown,
-                            );
-                        }
-                        if ch {
-                            wake_r = Some(r);
-                        }
-                    }
-                }
-                Op::Phi { entries } => {
-                    if let Some(r) = inst.result
-                        && !proto_seeds.contains(&r)
-                    {
-                        let (mut unvis, mut conf, mut agreed) = (false, false, None);
-                        let (mut acc, mut non_p) = (ProtoMayFact::default(), false);
-                        for e in entries {
-                            if e.value == r {
-                                continue;
-                            }
-                            if peeled.is_nullish(module, e.value) {
-                                conf = true;
-                                continue;
-                            }
-                            match classify_exact(exact_state, e.value) {
-                                None => unvis = true,
-                                Some(None) => conf = true,
-                                Some(Some(c)) => match agreed {
-                                    None => agreed = Some(c),
-                                    Some(p) if p == c => {}
-                                    Some(_) => conf = true,
-                                },
-                            }
-                            if let Some(f) = lookup_may(may, e.value) {
-                                let _ = acc.merge_from(
-                                    &f.sites,
-                                    f.saturated_classes,
-                                    f.may_escaped_or_unknown,
-                                );
-                            } else if is_non_proto(may, pass, e.value) {
-                                non_p = true;
-                            }
-                        }
-                        let mut ch = if conf {
-                            merge_proto_exact_slot(exact_state, r, None)
-                        } else if !unvis && let Some(c) = agreed {
-                            merge_proto_exact_slot(exact_state, r, Some(c))
-                        } else {
-                            false
-                        };
-                        if acc.is_active() {
-                            ch |= may.entry(r).or_default().merge_from(
-                                &acc.sites,
-                                acc.saturated_classes,
-                                acc.may_escaped_or_unknown || non_p,
-                            );
-                        }
-                        if ch {
-                            wake_r = Some(r);
-                        }
-                    }
-                }
-                Op::PutLexVar {
-                    slot, value, kind, ..
-                } if *kind != LexEnvKind::Patch && !peeled.is_nullish(module, *value) => {
-                    let inc_ex = classify_exact(exact_state, *value);
-                    let inc_may = lookup_may(may, *value);
-                    let non_p = is_non_proto(may, pass, *value);
-                    let sk = (class_id, lex_kind_tag(*kind), *slot);
-                    let mut rch =
-                        inc_ex.is_some_and(|i| merge_proto_exact_slot(&mut rec_exact, sk, i));
-                    if let Some(ref f) = inc_may {
-                        rch |= rec_may.entry(sk).or_default().merge_from(
-                            &f.sites,
-                            f.saturated_classes,
-                            f.may_escaped_or_unknown,
-                        );
-                    }
-                    if non_p {
-                        rch |= rec_non_proto.insert(sk);
-                    }
-                    if rch && let Some(rs) = empty_eids_get_readers.get(&sk) {
-                        wl.extend(rs.iter().copied());
-                    }
-                    let eids = lex_env.env_ids_at(iid);
-                    if eids.is_empty() {
-                        let mut uch = inc_ex
-                            .is_some_and(|i| merge_proto_exact_slot(&mut unk_put_exact, sk, i));
-                        if let Some(ref f) = inc_may {
-                            uch |= unk_put_may.entry(sk).or_default().merge_from(
-                                &f.sites,
-                                f.saturated_classes,
-                                f.may_escaped_or_unknown,
-                            );
-                        }
-                        if non_p {
-                            uch |= unk_put_non_proto.insert(sk);
-                        }
-                        if uch && let Some(rs) = known_eids_get_readers.get(&sk) {
-                            wl.extend(rs.iter().copied());
-                        }
-                    } else {
-                        for &eid in eids {
-                            let k = (eid, *slot);
-                            let mut sch = inc_ex
-                                .is_some_and(|i| merge_proto_exact_slot(&mut lex_exact, k, i));
-                            if let Some(ref f) = inc_may {
-                                sch |= lex_may.entry(k).or_default().merge_from(
-                                    &f.sites,
-                                    f.saturated_classes,
-                                    f.may_escaped_or_unknown,
-                                );
-                            }
-                            if non_p {
-                                sch |= lex_non_proto.insert(k);
-                            }
-                            if sch && let Some(rs) = lex_readers.get(&k) {
-                                wl.extend(rs.iter().copied());
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    wake_r = eval_proto_slot_load_or_mod_store(
-                        peeled,
-                        module,
-                        links,
-                        lex_env,
-                        ns_carriers,
-                        proto_seeds,
-                        stored_lex_slots,
-                        stored_rec_slots,
-                        unknown_put_rec_slots,
-                        stored_mod_slots,
-                        mod_readers,
-                        &classify_exact,
-                        &lookup_may,
-                        &is_non_proto,
-                        pass,
-                        class_id,
-                        iid,
-                        inst,
-                        &lex_exact,
-                        &unk_put_exact,
-                        &mut mod_exact,
-                        &lex_may,
-                        &rec_may,
-                        &unk_put_may,
-                        &mut mod_may,
-                        &lex_non_proto,
-                        &rec_non_proto,
-                        &unk_put_non_proto,
-                        &mut mod_non_proto,
-                        exact_state,
-                        may,
-                        &mut wl,
-                    );
-                }
-            }
-            if let Some(r) = wake_r
-                && let Some(rs) = val_readers.get(&r)
-            {
-                wl.extend(rs.iter().copied());
-            }
-        }
-    }
-}
-
-type ClassifyProtoExactFn<'a> =
-    &'a dyn Fn(&HashMap<ValueId, Option<InstId>>, ValueId) -> Option<Option<InstId>>;
-type LookupProtoMayFn<'a> =
-    &'a dyn Fn(&DetHashMap<ValueId, ProtoMayFact>, ValueId) -> Option<ProtoMayFact>;
-type IsNonProtoFn<'a> = &'a dyn Fn(&DetHashMap<ValueId, ProtoMayFact>, u8, ValueId) -> bool;
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper evaluating lexical-load and module-slot steps in run_proto_worklist"
-)]
-fn eval_proto_slot_load_or_mod_store(
-    peeled: &PeeledVals,
-    module: &Module,
-    links: &ModuleLinkTable,
-    lex_env: &StaticLexEnvIndex,
-    ns_carriers: &NamespaceCarrierIndex,
-    proto_seeds: &HashSet<ValueId>,
-    stored_lex_slots: &HashSet<(u32, u16)>,
-    stored_rec_slots: &HashSet<(ClassId, u8, u16)>,
-    unknown_put_rec_slots: &HashSet<(ClassId, u8, u16)>,
-    stored_mod_slots: &HashSet<ModuleSlotRef>,
-    mod_readers: &DetHashMap<ModuleSlotRef, Vec<u32>>,
-    classify_exact: ClassifyProtoExactFn<'_>,
-    lookup_may: LookupProtoMayFn<'_>,
-    is_non_proto: IsNonProtoFn<'_>,
-    pass: u8,
-    class_id: ClassId,
-    iid: InstId,
-    inst: &erek_ir::function::Inst,
-    lex_exact: &HashMap<(u32, u16), Option<InstId>>,
-    unk_put_exact: &HashMap<(ClassId, u8, u16), Option<InstId>>,
-    mod_exact: &mut HashMap<ModuleSlotRef, Option<InstId>>,
-    lex_may: &DetHashMap<(u32, u16), ProtoMayFact>,
-    rec_may: &DetHashMap<(ClassId, u8, u16), ProtoMayFact>,
-    unk_put_may: &DetHashMap<(ClassId, u8, u16), ProtoMayFact>,
-    mod_may: &mut DetHashMap<ModuleSlotRef, ProtoMayFact>,
-    lex_non_proto: &HashSet<(u32, u16)>,
-    rec_non_proto: &HashSet<(ClassId, u8, u16)>,
-    unk_put_non_proto: &HashSet<(ClassId, u8, u16)>,
-    mod_non_proto: &mut HashSet<ModuleSlotRef>,
-    exact_state: &mut HashMap<ValueId, Option<InstId>>,
-    may: &mut DetHashMap<ValueId, ProtoMayFact>,
-    wl: &mut Worklist<u32>,
-) -> Option<ValueId> {
-    match &inst.op {
-        Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
-            let r = inst.result.filter(|r| !proto_seeds.contains(r))?;
-            let eids = lex_env.env_ids_at(iid);
-            let sk = (class_id, lex_kind_tag(*kind), *slot);
-            let mut ch = false;
-            if eids.is_empty() {
-                ch |= merge_proto_exact_slot(exact_state, r, None);
-                if let Some(f) = rec_may.get(&sk).filter(|f| f.is_active()) {
-                    let unk = f.may_escaped_or_unknown
-                        || rec_non_proto.contains(&sk)
-                        || !stored_rec_slots.contains(&sk);
-                    ch |= may
-                        .entry(r)
-                        .or_default()
-                        .merge_from(&f.sites, f.saturated_classes, unk);
-                }
-            } else {
-                let unk_put = unknown_put_rec_slots.contains(&sk);
-                if eids
-                    .iter()
-                    .any(|&eid| !stored_lex_slots.contains(&(eid, *slot)) && !unk_put)
-                {
-                    ch |= merge_proto_exact_slot(exact_state, r, None);
-                } else {
-                    for &eid in eids {
-                        if let Some(&inc) = lex_exact.get(&(eid, *slot)) {
-                            ch |= merge_proto_exact_slot(exact_state, r, inc);
-                        }
-                    }
-                    if unk_put && let Some(&inc) = unk_put_exact.get(&sk) {
-                        ch |= merge_proto_exact_slot(exact_state, r, inc);
-                    }
-                }
-                let mut acc = ProtoMayFact::default();
-                for &eid in eids {
-                    if let Some(f) = lex_may.get(&(eid, *slot)) {
-                        let _ =
-                            acc.merge_from(&f.sites, f.saturated_classes, f.may_escaped_or_unknown);
-                    }
-                }
-                if let Some(f) = unk_put_may.get(&sk) {
-                    let _ = acc.merge_from(&f.sites, f.saturated_classes, f.may_escaped_or_unknown);
-                }
-                if acc.is_active() {
-                    let unk = acc.may_escaped_or_unknown
-                        || unk_put_non_proto.contains(&sk)
-                        || eids.iter().any(|&eid| {
-                            lex_non_proto.contains(&(eid, *slot))
-                                || (!stored_lex_slots.contains(&(eid, *slot)) && !unk_put)
-                        });
-                    ch |= may.entry(r).or_default().merge_from(
-                        &acc.sites,
-                        acc.saturated_classes,
-                        unk,
-                    );
-                }
-            }
-            ch.then_some(r)
-        }
-        Op::StoreModuleVar { index, value } if !peeled.is_nullish(module, *value) => {
-            let sr = ModuleSlotRef {
-                class_id,
-                slot: *index,
-            };
-            let mut mch = classify_exact(exact_state, *value)
-                .is_some_and(|i| merge_proto_exact_slot(mod_exact, sr, i));
-            if let Some(f) = lookup_may(may, *value) {
-                mch |= mod_may.entry(sr).or_default().merge_from(
-                    &f.sites,
-                    f.saturated_classes,
-                    f.may_escaped_or_unknown,
-                );
-            }
-            if is_non_proto(may, pass, *value) {
-                mch |= mod_non_proto.insert(sr);
-            }
-            if mch && let Some(rs) = mod_readers.get(&sr) {
-                wl.extend(rs.iter().copied());
-            }
-            None
-        }
-        Op::LoadModuleVar { index, kind } => {
-            let r = inst.result.filter(|r| !proto_seeds.contains(r))?;
-            let local_sr = ModuleSlotRef {
-                class_id,
-                slot: *index,
-            };
-            let (slots, ext_poison): (&[ModuleSlotRef], bool) = if kind.is_local() {
-                (std::slice::from_ref(&local_sr), false)
-            } else if let Some(t) = links.external_load(class_id, *index) {
-                (
-                    t.slots.as_slice(),
-                    t.unresolved_external
-                        || !t.external_imports.is_empty()
-                        || !t.namespace_classes.is_empty(),
-                )
-            } else {
-                (&[], true)
-            };
-            apply_proto_mod_read(
-                r,
-                slots,
-                ext_poison,
-                stored_mod_slots,
-                mod_exact,
-                mod_may,
-                mod_non_proto,
-                exact_state,
-                may,
-            )
-            .then_some(r)
-        }
-        Op::LoadProp { .. } | Op::LoadPropDyn { .. } => {
-            let r = inst.result.filter(|r| !proto_seeds.contains(r))?;
-            let lu_opt = ns_carriers.resolve_export_lookup(peeled, module, links, &inst.op);
-            let (slots, ext_poison) = match lu_opt.as_ref() {
-                Some(lu) => (lu.slots.as_slice(), lu.ext_unresolved),
-                None => (&[][..], true),
-            };
-            apply_proto_mod_read(
-                r,
-                slots,
-                ext_poison,
-                stored_mod_slots,
-                mod_exact,
-                mod_may,
-                mod_non_proto,
-                exact_state,
-                may,
-            )
-            .then_some(r)
-        }
-        _ => None,
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper merging module-slot exact and may prototype facts into a load result"
-)]
-fn apply_proto_mod_read(
-    r: ValueId,
-    slots: &[ModuleSlotRef],
-    ext_poison: bool,
-    stored_mod_slots: &HashSet<ModuleSlotRef>,
-    mod_exact: &HashMap<ModuleSlotRef, Option<InstId>>,
-    mod_may: &DetHashMap<ModuleSlotRef, ProtoMayFact>,
-    mod_non_proto: &HashSet<ModuleSlotRef>,
-    exact_state: &mut HashMap<ValueId, Option<InstId>>,
-    may: &mut DetHashMap<ValueId, ProtoMayFact>,
-) -> bool {
-    let mut ch = false;
-    if ext_poison || slots.is_empty() || slots.iter().any(|sr| !stored_mod_slots.contains(sr)) {
-        ch |= merge_proto_exact_slot(exact_state, r, None);
-    } else {
-        for sr in slots {
-            if let Some(&inc) = mod_exact.get(sr) {
-                ch |= merge_proto_exact_slot(exact_state, r, inc);
-            }
-        }
-    }
-    let mut acc = ProtoMayFact::default();
-    for sr in slots {
-        if let Some(f) = mod_may.get(sr) {
-            let _ = acc.merge_from(&f.sites, f.saturated_classes, f.may_escaped_or_unknown);
-        }
-    }
-    if acc.is_active() {
-        let unk = acc.may_escaped_or_unknown
-            || ext_poison
-            || slots
-                .iter()
-                .any(|sr| mod_non_proto.contains(sr) || !stored_mod_slots.contains(sr));
-        ch |= may
-            .entry(r)
-            .or_default()
-            .merge_from(&acc.sites, acc.saturated_classes, unk);
-    }
-    ch
-}
-
 const MAX_CALLABLE_TARGETS: usize = 16;
-const MAX_OVERFLOW_INST_SYMS: usize = 8;
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct FnCarrierFact {
-    pub(crate) funcs: Vec<FuncId>,
-    pub(crate) overflow_inst_syms: Vec<Sym>,
-    pub(crate) overflow_all_inst_methods: bool,
-    pub(crate) saturated: bool,
-    pub(crate) may_unknown: bool,
-}
-
-impl FnCarrierFact {
-    #[inline]
-    pub(crate) fn has_any_func(&self) -> bool {
-        !self.funcs.is_empty()
-            || !self.overflow_inst_syms.is_empty()
-            || self.overflow_all_inst_methods
-            || self.saturated
-    }
-
-    fn merge_fact(
-        &mut self,
-        src: &Self,
-        extra_unk: bool,
-        sat_out: Option<&mut BTreeSet<FuncId>>,
-    ) -> bool {
-        let mut ch = self.merge_from(
-            &src.funcs,
-            src.saturated,
-            src.may_unknown || extra_unk,
-            sat_out,
-        );
-        if src.overflow_all_inst_methods && !self.overflow_all_inst_methods {
-            self.overflow_all_inst_methods = true;
-            ch = true;
-        }
-        if !self.overflow_all_inst_methods {
-            for &s in &src.overflow_inst_syms {
-                if self.overflow_inst_syms.contains(&s) {
-                    continue;
-                }
-                if self.overflow_inst_syms.len() < MAX_OVERFLOW_INST_SYMS {
-                    self.overflow_inst_syms.push(s);
-                    ch = true;
-                } else {
-                    self.overflow_all_inst_methods = true;
-                    ch = true;
-                    break;
-                }
-            }
-        }
-        ch
-    }
-
-    fn merge_from(
-        &mut self,
-        src_fns: &[FuncId],
-        src_sat: bool,
-        src_unk: bool,
-        sat_out: Option<&mut BTreeSet<FuncId>>,
-    ) -> bool {
-        let was_sat = self.saturated;
-        let mut ch = false;
-        if src_sat && !self.saturated {
-            self.saturated = true;
-            ch = true;
-        }
-        if src_unk && !self.may_unknown {
-            self.may_unknown = true;
-            ch = true;
-        }
-        for &f in src_fns {
-            if self.funcs.contains(&f) {
-                continue;
-            }
-            if self.funcs.len() < MAX_CALLABLE_TARGETS {
-                self.funcs.push(f);
-                ch = true;
-            } else if !self.saturated {
-                self.saturated = true;
-                ch = true;
-            }
-        }
-        if self.saturated
-            && let Some(out) = sat_out
-        {
-            if !was_sat {
-                for &ef in &self.funcs {
-                    out.insert(ef);
-                }
-            }
-            for &sf in src_fns {
-                out.insert(sf);
-            }
-        }
-        ch
-    }
-}
 
 #[inline]
 fn is_definitely_non_class_return_val(peeled: &PeeledVals, module: &Module, rv: ValueId) -> bool {
@@ -2630,6 +1889,76 @@ pub(crate) fn inst_may_interrupt_class_init_dominance(
     }
 }
 
+#[derive(Clone, Copy)]
+struct CarrierEnv<'a> {
+    peeled: &'a PeeledVals,
+    module: &'a Module,
+    links: &'a ModuleLinkTable,
+    lex_env: &'a StaticLexEnvIndex,
+    ns_carriers: &'a NamespaceCarrierIndex,
+}
+
+#[derive(Clone)]
+struct FuncSeed {
+    val: ValueId,
+    fact: May<FuncId>,
+}
+
+#[derive(Clone, Copy)]
+struct CtorSeed {
+    val: ValueId,
+    ctor: FuncId,
+}
+
+fn solve_func_carrier_flow(
+    env: CarrierEnv<'_>,
+    seeds: &[FuncSeed],
+    carriers: &[(ClassId, InstId)],
+    has_dyn_glob: bool,
+) -> SlotFlow<May<FuncId>> {
+    let mut builder: SlotFlowBuilder<May<FuncId>> = SlotFlowBuilder::new();
+    let mut has_cand = false;
+    for seed in seeds {
+        if seed.fact.has_any_candidate() {
+            has_cand = true;
+        }
+        builder.seed_base_value(seed.val, seed.fact.clone());
+    }
+    if !has_cand {
+        return SlotFlow::default();
+    }
+    builder.set_has_dynamic_global_store(has_dyn_glob);
+    let roots = env.peeled.guard_roots();
+    for &(cid, iid) in carriers {
+        let Some(inst) = env.module.inst(iid) else {
+            continue;
+        };
+        if builder.add_standard_inst(
+            env.module,
+            env.links,
+            env.lex_env,
+            roots,
+            cid,
+            iid,
+            inst,
+            true,
+        ) {
+            continue;
+        }
+        if matches!(inst.op, Op::LoadProp { .. } | Op::LoadPropDyn { .. })
+            && let Some(r) = inst.result
+            && let Some(lu) = env
+                .ns_carriers
+                .resolve_export_lookup(env.peeled, env.module, env.links, &inst.op)
+        {
+            builder.add_export_slots_load(lu.slots.as_slice(), lu.ext_unresolved, r);
+        }
+    }
+    let domain: MayDomain<FuncId> =
+        MayDomain::closed_world(MAX_CALLABLE_TARGETS).with_ungrounded_flags(OpenFlags::ESCAPED);
+    builder.solve(env.module, roots, &domain)
+}
+
 /// Resolved synchronous callable targets for an SSA value in [`CallableCarrierIndex`].
 pub(crate) struct ResolvedCallable<'a> {
     pub(crate) funcs: &'a [FuncId],
@@ -2638,9 +1967,9 @@ pub(crate) struct ResolvedCallable<'a> {
 
 /// Module-wide synchronous callable carrier & escaped-function index (`O(|Module|)`).
 pub(crate) struct CallableCarrierIndex {
-    val_fns: DetHashMap<ValueId, FnCarrierFact>,
-    val_ret_fns: DetHashMap<ValueId, FnCarrierFact>,
-    val_new_fns: DetHashMap<ValueId, FnCarrierFact>,
+    val_fns: SlotFlow<May<FuncId>>,
+    val_ret_fns: SlotFlow<May<FuncId>>,
+    val_new_fns: SlotFlow<May<FuncId>>,
     pub(crate) ctor_may_ret_non_self: BitSet,
     pub(crate) can_ret_cls_cand: BitSet,
     saturated_all_carrier_funcs: std::sync::Arc<[FuncId]>,
@@ -2659,15 +1988,13 @@ impl CallableCarrierIndex {
         peeled: &PeeledVals,
         val: ValueId,
     ) -> Option<ResolvedCallable<'_>> {
-        let pval = peeled.get(val);
         let f = self
             .val_fns
-            .get(&val)
-            .or_else(|| self.val_fns.get(&pval))
-            .filter(|f| f.has_any_func())?;
+            .value_peeled(peeled.guard_roots(), val)
+            .filter(|f| f.has_any_candidate())?;
         Some(ResolvedCallable {
-            funcs: &f.funcs,
-            saturated: f.saturated,
+            funcs: f.known.as_slice(),
+            saturated: f.has_overflow(),
         })
     }
 
@@ -2690,18 +2017,16 @@ impl CallableCarrierIndex {
         callee: ValueId,
         kind: CallKind,
     ) -> Option<(&[FuncId], bool, bool)> {
-        let pcal = peeled.get(callee);
-        let map =
+        let flow =
             if self.has_custom_return_ctor && matches!(kind, CallKind::New | CallKind::NewSpread) {
                 &self.val_new_fns
             } else {
                 &self.val_ret_fns
             };
-        let f = map
-            .get(&callee)
-            .or_else(|| map.get(&pcal))
-            .filter(|f| f.has_any_func())?;
-        Some((&f.funcs, f.saturated, f.may_unknown))
+        let f = flow
+            .value_peeled(peeled.guard_roots(), callee)
+            .filter(|f| f.has_any_candidate())?;
+        Some((f.known.as_slice(), f.has_overflow(), f.has_escaped()))
     }
 
     #[must_use]
@@ -2735,21 +2060,13 @@ impl CallableCarrierIndex {
             idx < num_funcs && ctor_may_ret_non_self.contains(idx)
         };
 
-        let mut val_fns: DetHashMap<ValueId, FnCarrierFact> = DetHashMap::default();
-        let mut val_ret_fns: DetHashMap<ValueId, FnCarrierFact> = DetHashMap::default();
-        let mut fn_seeds: HashSet<ValueId> = HashSet::new();
-        let mut ret_seeds: HashSet<ValueId> = HashSet::new();
-        let mut cls_ctor_seeds: Vec<(ValueId, FuncId)> = Vec::new();
+        let mut fn_seeds: Vec<FuncSeed> = Vec::new();
+        let mut ret_seeds: Vec<FuncSeed> = Vec::new();
+        let mut cls_ctor_seeds: Vec<CtorSeed> = Vec::new();
         let mut custom_ret_cls_ctors: Vec<FuncId> = Vec::new();
         let mut seen_custom_ret_ctors = BitSet::new(num_funcs);
         let mut has_custom_return_ctor = false;
         let mut carriers: Vec<(ClassId, InstId)> = Vec::new();
-        let mut derived_vals: HashSet<ValueId> = HashSet::new();
-        let mut stored_lex: HashSet<(u32, u16)> = HashSet::new();
-        let mut stored_rec: HashSet<(ClassId, u8, u16)> = HashSet::new();
-        let mut unk_put_rec: HashSet<(ClassId, u8, u16)> = HashSet::new();
-        let mut stored_mod: HashSet<ModuleSlotRef> = HashSet::new();
-        let mut stored_glob: HashSet<Sym> = HashSet::new();
         let mut has_dyn_glob = false;
 
         for (vi, vdata) in module.values.iter().enumerate() {
@@ -2757,19 +2074,17 @@ impl CallableCarrierIndex {
                 && let Some(ConstView::MethodRef { func, .. }) = module.consts.get(cid)
             {
                 let vid = ValueId::new(vi as u32);
-                fn_seeds.insert(vid);
-                let mut fact = FnCarrierFact::default();
-                if is_sync_body_func(module, func) {
-                    fact.funcs.push(func);
+                let fact = if is_sync_body_func(module, func) {
+                    May::singleton(func)
                 } else {
-                    fact.may_unknown = true;
-                }
-                val_fns.insert(vid, fact);
+                    May::open(OpenFlags::ESCAPED)
+                };
+                fn_seeds.push(FuncSeed { val: vid, fact });
                 if is_cls_cand(func) {
-                    ret_seeds.insert(vid);
-                    let mut rfact = FnCarrierFact::default();
-                    rfact.funcs.push(func);
-                    val_ret_fns.insert(vid, rfact);
+                    ret_seeds.push(FuncSeed {
+                        val: vid,
+                        fact: May::singleton(func),
+                    });
                 }
             }
         }
@@ -2803,57 +2118,54 @@ impl CallableCarrierIndex {
                                 }
                             }
                             if let Some(r) = inst.result {
-                                cls_ctor_seeds.push((r, cls.ctor));
+                                cls_ctor_seeds.push(CtorSeed {
+                                    val: r,
+                                    ctor: cls.ctor,
+                                });
                             }
                         }
                         Op::DefineFunc { body, .. } => {
                             if let Some(r) = inst.result {
-                                fn_seeds.insert(r);
-                                let mut fact = FnCarrierFact::default();
-                                if is_sync_body_func(module, *body) {
-                                    fact.funcs.push(*body);
+                                let fact = if is_sync_body_func(module, *body) {
+                                    May::singleton(*body)
                                 } else {
-                                    fact.may_unknown = true;
-                                }
-                                val_fns.insert(r, fact);
+                                    May::open(OpenFlags::ESCAPED)
+                                };
+                                fn_seeds.push(FuncSeed { val: r, fact });
                                 if is_cls_cand(*body) {
-                                    ret_seeds.insert(r);
-                                    let mut rfact = FnCarrierFact::default();
-                                    rfact.funcs.push(*body);
-                                    val_ret_fns.insert(r, rfact);
+                                    ret_seeds.push(FuncSeed {
+                                        val: r,
+                                        fact: May::singleton(*body),
+                                    });
                                 }
                             }
                         }
                         Op::AllocClosure { func } => {
                             if let Some(r) = inst.result {
-                                fn_seeds.insert(r);
-                                let mut fact = FnCarrierFact::default();
-                                if let Some(bf) = peel_callable_func(module, peeled.get(*func))
+                                let fact = if let Some(bf) =
+                                    peel_callable_func(module, peeled.get(*func))
                                     && is_sync_body_func(module, bf)
                                 {
-                                    fact.funcs.push(bf);
                                     if is_cls_cand(bf) {
-                                        ret_seeds.insert(r);
-                                        let mut rfact = FnCarrierFact::default();
-                                        rfact.funcs.push(bf);
-                                        val_ret_fns.insert(r, rfact);
+                                        ret_seeds.push(FuncSeed {
+                                            val: r,
+                                            fact: May::singleton(bf),
+                                        });
                                     }
+                                    May::singleton(bf)
                                 } else {
-                                    fact.may_unknown = true;
-                                }
-                                val_fns.insert(r, fact);
+                                    May::open(OpenFlags::ESCAPED)
+                                };
+                                fn_seeds.push(FuncSeed { val: r, fact });
                             }
                         }
                         Op::LoadProp { .. } | Op::LoadPropDyn { .. } => {
-                            if let Some(r) = inst.result
+                            if inst.result.is_some()
                                 && ns_carriers
                                     .resolve_export_lookup(peeled, module, links, &inst.op)
                                     .is_some()
                             {
                                 carriers.push((f_cid, iid));
-                                if !fn_seeds.contains(&r) {
-                                    derived_vals.insert(r);
-                                }
                             }
                         }
                         Op::Mov { .. }
@@ -2862,62 +2174,26 @@ impl CallableCarrierIndex {
                         | Op::ThrowUndefinedIfHoleWithName { .. }
                         | Op::LoadModuleVar { .. }
                         | Op::TryGetGlobal { .. } => {
-                            if let Some(r) = inst.result {
+                            if inst.result.is_some() {
                                 carriers.push((f_cid, iid));
-                                if !fn_seeds.contains(&r) {
-                                    derived_vals.insert(r);
-                                }
                             }
                         }
-                        Op::Phi { entries } if !entries.is_empty() => {
-                            if let Some(r) = inst.result {
-                                carriers.push((f_cid, iid));
-                                if !fn_seeds.contains(&r) {
-                                    derived_vals.insert(r);
-                                }
-                            }
-                        }
-                        Op::PutLexVar {
-                            slot, value, kind, ..
-                        } if *kind != LexEnvKind::Patch => {
+                        Op::Phi { entries } if !entries.is_empty() && inst.result.is_some() => {
                             carriers.push((f_cid, iid));
-                            if !peeled.is_nullish(module, *value) {
-                                let sk = (f_cid, lex_kind_tag(*kind), *slot);
-                                stored_rec.insert(sk);
-                                let eids = lex_env.env_ids_at(iid);
-                                if eids.is_empty() {
-                                    unk_put_rec.insert(sk);
-                                } else {
-                                    for &eid in eids {
-                                        stored_lex.insert((eid, *slot));
-                                    }
-                                }
-                            }
                         }
-                        Op::GetLexVar { kind, .. } if *kind != LexEnvKind::Patch => {
-                            if let Some(r) = inst.result {
-                                carriers.push((f_cid, iid));
-                                if !fn_seeds.contains(&r) {
-                                    derived_vals.insert(r);
-                                }
-                            }
-                        }
-                        Op::StoreModuleVar { index, value } => {
+                        Op::PutLexVar { kind, .. } if *kind != LexEnvKind::Patch => {
                             carriers.push((f_cid, iid));
-                            if !peeled.is_nullish(module, *value) {
-                                stored_mod.insert(ModuleSlotRef {
-                                    class_id: f_cid,
-                                    slot: *index,
-                                });
-                            }
                         }
-                        Op::StoreGlobal { name, value }
-                        | Op::StoreGlobalRecord { name, value, .. }
-                        | Op::TryStoreGlobal { name, value } => {
+                        Op::GetLexVar { kind, .. }
+                            if *kind != LexEnvKind::Patch && inst.result.is_some() =>
+                        {
                             carriers.push((f_cid, iid));
-                            if !peeled.is_nullish(module, *value) {
-                                stored_glob.insert(*name);
-                            }
+                        }
+                        Op::StoreModuleVar { .. }
+                        | Op::StoreGlobal { .. }
+                        | Op::StoreGlobalRecord { .. }
+                        | Op::TryStoreGlobal { .. } => {
+                            carriers.push((f_cid, iid));
                         }
                         Op::StorePropDyn { object, key, .. }
                         | Op::StoreOwnPropDyn { object, key, .. }
@@ -2934,35 +2210,19 @@ impl CallableCarrierIndex {
             }
         }
 
-        let mut saturated_all_funcs: BTreeSet<FuncId> = BTreeSet::new();
-        let mut saturated_ret_set: BTreeSet<FuncId> = BTreeSet::new();
-
-        let mut val_new_fns: DetHashMap<ValueId, FnCarrierFact> = if has_custom_return_ctor {
-            val_ret_fns.clone()
-        } else {
-            DetHashMap::default()
+        let env = CarrierEnv {
+            peeled,
+            module,
+            links,
+            lex_env,
+            ns_carriers,
         };
+        let val_fns = solve_func_carrier_flow(env, &fn_seeds, &carriers, has_dyn_glob);
+        let mut saturated_all_funcs: BTreeSet<FuncId> = val_fns
+            .collect_items_reaching_overflow()
+            .into_iter()
+            .collect();
 
-        if !val_fns.is_empty() && !carriers.is_empty() {
-            solve_callable_carriers(
-                peeled,
-                module,
-                links,
-                lex_env,
-                ns_carriers,
-                &fn_seeds,
-                &carriers,
-                &derived_vals,
-                &stored_lex,
-                &stored_rec,
-                &unk_put_rec,
-                &stored_mod,
-                &stored_glob,
-                has_dyn_glob,
-                &mut saturated_all_funcs,
-                &mut val_fns,
-            );
-        }
         let saturated_all_vec: Vec<FuncId> = saturated_all_funcs.iter().copied().collect();
         let saturated_non_acc_vec: Vec<FuncId> = saturated_all_vec
             .iter()
@@ -2979,65 +2239,33 @@ impl CallableCarrierIndex {
         let saturated_non_accessor_carrier_funcs: std::sync::Arc<[FuncId]> =
             std::sync::Arc::from(saturated_non_acc_vec);
 
-        if !val_ret_fns.is_empty() && !carriers.is_empty() {
-            solve_callable_carriers(
-                peeled,
-                module,
-                links,
-                lex_env,
-                ns_carriers,
-                &ret_seeds,
-                &carriers,
-                &derived_vals,
-                &stored_lex,
-                &stored_rec,
-                &unk_put_rec,
-                &stored_mod,
-                &stored_glob,
-                has_dyn_glob,
-                &mut saturated_ret_set,
-                &mut val_ret_fns,
-            );
-        }
+        let val_ret_fns = solve_func_carrier_flow(env, &ret_seeds, &carriers, has_dyn_glob);
+        let mut saturated_ret_set: BTreeSet<FuncId> = val_ret_fns
+            .collect_items_reaching_overflow()
+            .into_iter()
+            .collect();
 
-        if has_custom_return_ctor {
-            let mut new_seeds = ret_seeds.clone();
-            let mut new_derived = derived_vals.clone();
-            for (r, ctor_fid) in cls_ctor_seeds {
-                new_derived.remove(&r);
-                if is_non_self_ctor(ctor_fid) && is_cls_cand(ctor_fid) {
-                    new_seeds.insert(r);
-                    let mut fact = FnCarrierFact::default();
-                    fact.funcs.push(ctor_fid);
-                    val_new_fns.insert(r, fact);
-                }
+        let val_new_fns = if has_custom_return_ctor {
+            let mut new_seeds = ret_seeds;
+            for cs in cls_ctor_seeds {
+                let fact = if is_non_self_ctor(cs.ctor) && is_cls_cand(cs.ctor) {
+                    May::singleton(cs.ctor)
+                } else {
+                    May::open(OpenFlags::ESCAPED)
+                };
+                new_seeds.push(FuncSeed { val: cs.val, fact });
             }
-            if !val_new_fns.is_empty() && !carriers.is_empty() {
-                solve_callable_carriers(
-                    peeled,
-                    module,
-                    links,
-                    lex_env,
-                    ns_carriers,
-                    &new_seeds,
-                    &carriers,
-                    &new_derived,
-                    &stored_lex,
-                    &stored_rec,
-                    &unk_put_rec,
-                    &stored_mod,
-                    &stored_glob,
-                    has_dyn_glob,
-                    &mut saturated_ret_set,
-                    &mut val_new_fns,
-                );
-            }
-        }
+            let flow = solve_func_carrier_flow(env, &new_seeds, &carriers, has_dyn_glob);
+            saturated_ret_set.extend(flow.collect_items_reaching_overflow());
+            flow
+        } else {
+            SlotFlow::default()
+        };
+
         saturated_all_funcs.extend(saturated_ret_set.iter().copied());
-        let mut saturated_ret_carrier_funcs: Vec<FuncId> = saturated_ret_set.into_iter().collect();
-        saturated_ret_carrier_funcs.sort_unstable_by_key(|f| f.raw());
+        let saturated_ret_carrier_funcs: Vec<FuncId> = saturated_ret_set.into_iter().collect();
 
-        let (escaped_funcs, all_funcs_escaped) = collect_escaped_funcs(
+        let escaped = collect_escaped_funcs(
             peeled,
             module,
             lex_env,
@@ -3057,525 +2285,28 @@ impl CallableCarrierIndex {
             saturated_ret_carrier_funcs,
             custom_ret_cls_ctors,
             has_custom_return_ctor,
-            escaped_funcs,
-            all_funcs_escaped,
+            escaped_funcs: escaped.funcs,
+            all_funcs_escaped: escaped.all_escaped,
         }
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal fixed-point worklist propagating synchronous callable carriers across slots"
-)]
-fn solve_callable_carriers(
-    peeled: &PeeledVals,
-    module: &Module,
-    links: &ModuleLinkTable,
-    lex_env: &StaticLexEnvIndex,
-    ns_carriers: &NamespaceCarrierIndex,
-    fn_seeds: &HashSet<ValueId>,
-    carriers: &[(ClassId, InstId)],
-    derived_vals: &HashSet<ValueId>,
-    stored_lex: &HashSet<(u32, u16)>,
-    stored_rec: &HashSet<(ClassId, u8, u16)>,
-    unk_put_rec: &HashSet<(ClassId, u8, u16)>,
-    stored_mod: &HashSet<ModuleSlotRef>,
-    stored_glob: &HashSet<Sym>,
-    has_dyn_glob: bool,
-    sat_out: &mut BTreeSet<FuncId>,
-    val_fns: &mut DetHashMap<ValueId, FnCarrierFact>,
-) {
-    let mut val_r: DetHashMap<ValueId, Vec<u32>> = DetHashMap::default();
-    let mut lex_r: DetHashMap<(u32, u16), Vec<u32>> = DetHashMap::default();
-    let mut empty_get_r: DetHashMap<(ClassId, u8, u16), Vec<u32>> = DetHashMap::default();
-    let mut known_get_r: DetHashMap<(ClassId, u8, u16), Vec<u32>> = DetHashMap::default();
-    let mut mod_r: DetHashMap<ModuleSlotRef, Vec<u32>> = DetHashMap::default();
-    let mut glob_r: DetHashMap<Sym, Vec<u32>> = DetHashMap::default();
-    let push_r = |l: &mut Vec<u32>, ci: u32| {
-        if l.last() != Some(&ci) {
-            l.push(ci);
-        }
-    };
-    let mut add_vr = |v: ValueId, ci: u32| {
-        push_r(val_r.entry(v).or_default(), ci);
-        let pv = peeled.get(v);
-        if pv != v {
-            push_r(val_r.entry(pv).or_default(), ci);
-        }
-    };
-    for (idx_u, &(cid, iid)) in carriers.iter().enumerate() {
-        let (Some(inst), Ok(ci)) = (module.inst(iid), u32::try_from(idx_u)) else {
-            continue;
-        };
-        match &inst.op {
-            Op::Mov { src }
-            | Op::CheckCast { val: src, .. }
-            | Op::ThrowUndefinedIfHole { value: src, .. }
-            | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => add_vr(*src, ci),
-            Op::Phi { entries } => {
-                for e in entries {
-                    if Some(e.value) != inst.result {
-                        add_vr(e.value, ci);
-                    }
-                }
-            }
-            Op::PutLexVar { value, .. }
-            | Op::StoreModuleVar { value, .. }
-            | Op::StoreGlobal { value, .. }
-            | Op::StoreGlobalRecord { value, .. }
-            | Op::TryStoreGlobal { value, .. } => add_vr(*value, ci),
-            Op::GetLexVar { slot, kind, .. } => {
-                let eids = lex_env.env_ids_at(iid);
-                let sk = (cid, lex_kind_tag(*kind), *slot);
-                if eids.is_empty() {
-                    push_r(empty_get_r.entry(sk).or_default(), ci);
-                } else {
-                    for &eid in eids {
-                        push_r(lex_r.entry((eid, *slot)).or_default(), ci);
-                    }
-                    push_r(known_get_r.entry(sk).or_default(), ci);
-                }
-            }
-            Op::LoadModuleVar { index, kind } => {
-                if kind.is_local() {
-                    push_r(
-                        mod_r
-                            .entry(ModuleSlotRef {
-                                class_id: cid,
-                                slot: *index,
-                            })
-                            .or_default(),
-                        ci,
-                    );
-                } else if let Some(t) = links.external_load(cid, *index) {
-                    for &sr in &t.slots {
-                        push_r(mod_r.entry(sr).or_default(), ci);
-                    }
-                }
-            }
-            Op::TryGetGlobal { name, .. } => push_r(glob_r.entry(*name).or_default(), ci),
-            Op::LoadProp { .. } | Op::LoadPropDyn { .. } => {
-                if let Some(lu) = ns_carriers.resolve_export_lookup(peeled, module, links, &inst.op)
-                {
-                    for &sr in lu.slots.as_slice() {
-                        push_r(mod_r.entry(sr).or_default(), ci);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut lex_fn: DetHashMap<(u32, u16), FnCarrierFact> = DetHashMap::default();
-    let mut rec_fn: DetHashMap<(ClassId, u8, u16), FnCarrierFact> = DetHashMap::default();
-    let mut unk_fn: DetHashMap<(ClassId, u8, u16), FnCarrierFact> = DetHashMap::default();
-    let mut mod_fn: DetHashMap<ModuleSlotRef, FnCarrierFact> = DetHashMap::default();
-    let mut glob_fn: DetHashMap<Sym, FnCarrierFact> = DetHashMap::default();
-    let mut lex_bad: HashSet<(u32, u16)> = HashSet::new();
-    let mut rec_bad: HashSet<(ClassId, u8, u16)> = HashSet::new();
-    let mut unk_bad: HashSet<(ClassId, u8, u16)> = HashSet::new();
-    let mut mod_bad: HashSet<ModuleSlotRef> = HashSet::new();
-    let mut glob_bad: HashSet<Sym> = HashSet::new();
-
-    let lookup_fn = |m: &DetHashMap<ValueId, FnCarrierFact>, v: ValueId| -> Option<FnCarrierFact> {
-        let pv = peeled.get(v);
-        m.get(&v)
-            .or_else(|| m.get(&pv))
-            .cloned()
-            .filter(FnCarrierFact::has_any_func)
-    };
-    let is_non_fn = |m: &DetHashMap<ValueId, FnCarrierFact>, pass: u8, v: ValueId| -> bool {
-        let pv = peeled.get(v);
-        if peeled.is_nullish(module, v) || peeled.is_nullish(module, pv) {
-            return false;
-        }
-        if let Some(f) = m.get(&v).or_else(|| m.get(&pv)) {
-            return !f.has_any_func() || f.may_unknown;
-        }
-        !(pass == 0 && (derived_vals.contains(&v) || derived_vals.contains(&pv)))
-    };
-
-    let mut wl = Worklist::<u32>::with_domain(carriers.len());
-    for i in 0..carriers.len() {
-        if let Ok(ci) = u32::try_from(i) {
-            wl.push(ci);
-        }
-    }
-    for pass in 0..2u8 {
-        if pass == 1 {
-            let mut ung: Vec<ValueId> = derived_vals
-                .iter()
-                .copied()
-                .filter(|v| !val_fns.contains_key(v))
-                .collect();
-            if ung.is_empty() {
-                break;
-            }
-            ung.sort_unstable_by_key(|v| v.raw());
-            for v in ung {
-                if let Some(rs) = val_r.get(&v) {
-                    wl.extend(rs.iter().copied());
-                }
-            }
-        }
-        while let Some(ci) = wl.pop() {
-            let Some(&(cid, iid)) = carriers.get(ci as usize) else {
-                continue;
-            };
-            let Some(inst) = module.inst(iid) else {
-                continue;
-            };
-            let mut wake = None;
-            match &inst.op {
-                Op::Mov { src }
-                | Op::CheckCast { val: src, .. }
-                | Op::ThrowUndefinedIfHole { value: src, .. }
-                | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
-                    if let Some(r) = inst.result.filter(|r| !fn_seeds.contains(r))
-                        && let Some(f) = lookup_fn(val_fns, *src)
-                        && val_fns
-                            .entry(r)
-                            .or_default()
-                            .merge_fact(&f, false, Some(sat_out))
-                    {
-                        wake = Some(r);
-                    }
-                }
-                Op::Phi { entries } => {
-                    if let Some(r) = inst.result.filter(|r| !fn_seeds.contains(r)) {
-                        let (mut acc, mut bad) = (FnCarrierFact::default(), false);
-                        for e in entries {
-                            if e.value == r || peeled.is_nullish(module, e.value) {
-                                continue;
-                            }
-                            if let Some(f) = lookup_fn(val_fns, e.value) {
-                                let _ = acc.merge_fact(&f, false, Some(sat_out));
-                            } else if is_non_fn(val_fns, pass, e.value) {
-                                bad = true;
-                            }
-                        }
-                        if acc.has_any_func()
-                            && val_fns
-                                .entry(r)
-                                .or_default()
-                                .merge_fact(&acc, bad, Some(sat_out))
-                        {
-                            wake = Some(r);
-                        }
-                    }
-                }
-                _ => {
-                    wake = eval_callable_slot_step(
-                        peeled,
-                        module,
-                        links,
-                        lex_env,
-                        ns_carriers,
-                        fn_seeds,
-                        stored_lex,
-                        stored_rec,
-                        unk_put_rec,
-                        stored_mod,
-                        stored_glob,
-                        has_dyn_glob,
-                        &lex_r,
-                        &empty_get_r,
-                        &known_get_r,
-                        &mod_r,
-                        &glob_r,
-                        &lookup_fn,
-                        &is_non_fn,
-                        pass,
-                        cid,
-                        iid,
-                        inst,
-                        &mut lex_fn,
-                        &mut rec_fn,
-                        &mut unk_fn,
-                        &mut mod_fn,
-                        &mut glob_fn,
-                        &mut lex_bad,
-                        &mut rec_bad,
-                        &mut unk_bad,
-                        &mut mod_bad,
-                        &mut glob_bad,
-                        sat_out,
-                        val_fns,
-                        &mut wl,
-                    );
-                }
-            }
-            if let Some(r) = wake
-                && let Some(rs) = val_r.get(&r)
-            {
-                wl.extend(rs.iter().copied());
-            }
-        }
-    }
-}
-
-type LookupFnCarrierFn<'a> =
-    &'a dyn Fn(&DetHashMap<ValueId, FnCarrierFact>, ValueId) -> Option<FnCarrierFact>;
-type IsNonFnCarrierFn<'a> = &'a dyn Fn(&DetHashMap<ValueId, FnCarrierFact>, u8, ValueId) -> bool;
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper evaluating lexical, module, and global callable-slot steps"
-)]
-fn eval_callable_slot_step(
-    peeled: &PeeledVals,
-    module: &Module,
-    links: &ModuleLinkTable,
-    lex_env: &StaticLexEnvIndex,
-    ns_carriers: &NamespaceCarrierIndex,
-    fn_seeds: &HashSet<ValueId>,
-    stored_lex: &HashSet<(u32, u16)>,
-    stored_rec: &HashSet<(ClassId, u8, u16)>,
-    unk_put_rec: &HashSet<(ClassId, u8, u16)>,
-    stored_mod: &HashSet<ModuleSlotRef>,
-    stored_glob: &HashSet<Sym>,
-    has_dyn_glob: bool,
-    lex_r: &DetHashMap<(u32, u16), Vec<u32>>,
-    empty_get_r: &DetHashMap<(ClassId, u8, u16), Vec<u32>>,
-    known_get_r: &DetHashMap<(ClassId, u8, u16), Vec<u32>>,
-    mod_r: &DetHashMap<ModuleSlotRef, Vec<u32>>,
-    glob_r: &DetHashMap<Sym, Vec<u32>>,
-    lookup_fn: LookupFnCarrierFn<'_>,
-    is_non_fn: IsNonFnCarrierFn<'_>,
-    pass: u8,
-    cid: ClassId,
-    iid: InstId,
-    inst: &erek_ir::function::Inst,
-    lex_fn: &mut DetHashMap<(u32, u16), FnCarrierFact>,
-    rec_fn: &mut DetHashMap<(ClassId, u8, u16), FnCarrierFact>,
-    unk_fn: &mut DetHashMap<(ClassId, u8, u16), FnCarrierFact>,
-    mod_fn: &mut DetHashMap<ModuleSlotRef, FnCarrierFact>,
-    glob_fn: &mut DetHashMap<Sym, FnCarrierFact>,
-    lex_bad: &mut HashSet<(u32, u16)>,
-    rec_bad: &mut HashSet<(ClassId, u8, u16)>,
-    unk_bad: &mut HashSet<(ClassId, u8, u16)>,
-    mod_bad: &mut HashSet<ModuleSlotRef>,
-    glob_bad: &mut HashSet<Sym>,
-    sat_out: &mut BTreeSet<FuncId>,
-    val_fns: &mut DetHashMap<ValueId, FnCarrierFact>,
-    wl: &mut Worklist<u32>,
-) -> Option<ValueId> {
-    match &inst.op {
-        Op::PutLexVar {
-            slot, value, kind, ..
-        } if *kind != LexEnvKind::Patch && !peeled.is_nullish(module, *value) => {
-            let inc = lookup_fn(val_fns, *value);
-            let bad = is_non_fn(val_fns, pass, *value);
-            let sk = (cid, lex_kind_tag(*kind), *slot);
-            let mut rch = false;
-            if let Some(ref f) = inc {
-                rch |= rec_fn
-                    .entry(sk)
-                    .or_default()
-                    .merge_fact(f, false, Some(sat_out));
-            }
-            if bad {
-                rch |= rec_bad.insert(sk);
-            }
-            if rch && let Some(rs) = empty_get_r.get(&sk) {
-                wl.extend(rs.iter().copied());
-            }
-            let eids = lex_env.env_ids_at(iid);
-            if eids.is_empty() {
-                let mut uch = false;
-                if let Some(ref f) = inc {
-                    uch |= unk_fn
-                        .entry(sk)
-                        .or_default()
-                        .merge_fact(f, false, Some(sat_out));
-                }
-                if bad {
-                    uch |= unk_bad.insert(sk);
-                }
-                if uch && let Some(rs) = known_get_r.get(&sk) {
-                    wl.extend(rs.iter().copied());
-                }
-            } else {
-                for &eid in eids {
-                    let k = (eid, *slot);
-                    let mut sch = false;
-                    if let Some(ref f) = inc {
-                        sch |= lex_fn
-                            .entry(k)
-                            .or_default()
-                            .merge_fact(f, false, Some(sat_out));
-                    }
-                    if bad {
-                        sch |= lex_bad.insert(k);
-                    }
-                    if sch && let Some(rs) = lex_r.get(&k) {
-                        wl.extend(rs.iter().copied());
-                    }
-                }
-            }
-            None
-        }
-        Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
-            let r = inst.result.filter(|r| !fn_seeds.contains(r))?;
-            let eids = lex_env.env_ids_at(iid);
-            let sk = (cid, lex_kind_tag(*kind), *slot);
-            if eids.is_empty() {
-                let f = rec_fn.get(&sk).filter(|f| f.has_any_func())?;
-                let unk = rec_bad.contains(&sk) || !stored_rec.contains(&sk);
-                return val_fns
-                    .entry(r)
-                    .or_default()
-                    .merge_fact(f, unk, Some(sat_out))
-                    .then_some(r);
-            }
-            let mut acc = FnCarrierFact::default();
-            for &eid in eids {
-                if let Some(f) = lex_fn.get(&(eid, *slot)) {
-                    let _ = acc.merge_fact(f, false, Some(sat_out));
-                }
-            }
-            if let Some(f) = unk_fn.get(&sk) {
-                let _ = acc.merge_fact(f, false, Some(sat_out));
-            }
-            if !acc.has_any_func() {
-                return None;
-            }
-            let uput = unk_put_rec.contains(&sk);
-            let unk = unk_bad.contains(&sk)
-                || eids.iter().any(|&eid| {
-                    lex_bad.contains(&(eid, *slot))
-                        || (!stored_lex.contains(&(eid, *slot)) && !uput)
-                });
-            val_fns
-                .entry(r)
-                .or_default()
-                .merge_fact(&acc, unk, Some(sat_out))
-                .then_some(r)
-        }
-        Op::StoreModuleVar { index, value } if !peeled.is_nullish(module, *value) => {
-            let sr = ModuleSlotRef {
-                class_id: cid,
-                slot: *index,
-            };
-            let mut ch = false;
-            if let Some(f) = lookup_fn(val_fns, *value) {
-                ch |= mod_fn
-                    .entry(sr)
-                    .or_default()
-                    .merge_fact(&f, false, Some(sat_out));
-            }
-            if is_non_fn(val_fns, pass, *value) {
-                ch |= mod_bad.insert(sr);
-            }
-            if ch && let Some(rs) = mod_r.get(&sr) {
-                wl.extend(rs.iter().copied());
-            }
-            None
-        }
-        Op::LoadModuleVar { index, kind } => {
-            let r = inst.result.filter(|r| !fn_seeds.contains(r))?;
-            let local_sr = ModuleSlotRef {
-                class_id: cid,
-                slot: *index,
-            };
-            let (slots, ext_p): (&[ModuleSlotRef], bool) = if kind.is_local() {
-                (std::slice::from_ref(&local_sr), false)
-            } else if let Some(t) = links.external_load(cid, *index) {
-                (
-                    t.slots.as_slice(),
-                    t.unresolved_external
-                        || !t.external_imports.is_empty()
-                        || !t.namespace_classes.is_empty(),
-                )
-            } else {
-                (&[], true)
-            };
-            let mut acc = FnCarrierFact::default();
-            for sr in slots {
-                if let Some(f) = mod_fn.get(sr) {
-                    let _ = acc.merge_fact(f, false, Some(sat_out));
-                }
-            }
-            if !acc.has_any_func() {
-                return None;
-            }
-            let unk = ext_p
-                || slots
-                    .iter()
-                    .any(|sr| mod_bad.contains(sr) || !stored_mod.contains(sr));
-            val_fns
-                .entry(r)
-                .or_default()
-                .merge_fact(&acc, unk, Some(sat_out))
-                .then_some(r)
-        }
-        Op::StoreGlobal { name, value }
-        | Op::StoreGlobalRecord { name, value, .. }
-        | Op::TryStoreGlobal { name, value }
-            if !peeled.is_nullish(module, *value) =>
-        {
-            let mut ch = false;
-            if let Some(f) = lookup_fn(val_fns, *value) {
-                ch |= glob_fn
-                    .entry(*name)
-                    .or_default()
-                    .merge_fact(&f, false, Some(sat_out));
-            }
-            if is_non_fn(val_fns, pass, *value) {
-                ch |= glob_bad.insert(*name);
-            }
-            if ch && let Some(rs) = glob_r.get(name) {
-                wl.extend(rs.iter().copied());
-            }
-            None
-        }
-        Op::TryGetGlobal { name, .. } => {
-            let r = inst.result.filter(|r| !fn_seeds.contains(r))?;
-            let f = glob_fn.get(name).filter(|f| f.has_any_func())?;
-            let unk = has_dyn_glob || glob_bad.contains(name) || !stored_glob.contains(name);
-            val_fns
-                .entry(r)
-                .or_default()
-                .merge_fact(f, unk, Some(sat_out))
-                .then_some(r)
-        }
-        Op::LoadProp { .. } | Op::LoadPropDyn { .. } => {
-            let r = inst.result.filter(|r| !fn_seeds.contains(r))?;
-            let lu = ns_carriers.resolve_export_lookup(peeled, module, links, &inst.op)?;
-            let mut acc = FnCarrierFact::default();
-            for sr in lu.slots.as_slice() {
-                if let Some(f) = mod_fn.get(sr) {
-                    let _ = acc.merge_fact(f, false, Some(sat_out));
-                }
-            }
-            if !acc.has_any_func() {
-                return None;
-            }
-            let unk = lu.ext_unresolved
-                || lu
-                    .slots
-                    .iter()
-                    .any(|sr| mod_bad.contains(sr) || !stored_mod.contains(sr));
-            val_fns
-                .entry(r)
-                .or_default()
-                .merge_fact(&acc, unk, Some(sat_out))
-                .then_some(r)
-        }
-        _ => None,
-    }
+struct EscapedFuncs {
+    funcs: HashSet<FuncId>,
+    all_escaped: bool,
 }
 
 fn collect_escaped_funcs(
     peeled: &PeeledVals,
     module: &Module,
     lex_env: &StaticLexEnvIndex,
-    val_fns: &DetHashMap<ValueId, FnCarrierFact>,
+    val_fns: &SlotFlow<May<FuncId>>,
     mut escaped: HashSet<FuncId>,
     skip_func: Option<FuncId>,
     skip_harness: bool,
-) -> (HashSet<FuncId>, bool) {
+) -> EscapedFuncs {
     let mut all_funcs_escaped = false;
+    let roots = peeled.guard_roots();
     for rec in &module.module_records {
         if let Some(ef) = rec.entry_func {
             escaped.insert(ef);
@@ -3621,11 +2352,9 @@ fn collect_escaped_funcs(
                     {
                         expand_const_methods(cid, &mut escaped);
                     }
-                    let pov = peeled.get(ov);
                     let Some(fact) = val_fns
-                        .get(&ov)
-                        .or_else(|| val_fns.get(&pov))
-                        .filter(|f| f.has_any_func())
+                        .value_peeled(roots, ov)
+                        .filter(|f| f.has_any_candidate())
                     else {
                         return;
                     };
@@ -3656,10 +2385,10 @@ fn collect_escaped_funcs(
                         _ => false,
                     };
                     if !safe {
-                        for &f in &fact.funcs {
+                        for &f in fact.known.as_slice() {
                             escaped.insert(f);
                         }
-                        if fact.saturated {
+                        if fact.has_overflow() {
                             all_funcs_escaped = true;
                         }
                     }
@@ -3667,37 +2396,109 @@ fn collect_escaped_funcs(
             }
         }
     }
-    (escaped, all_funcs_escaped)
+    EscapedFuncs {
+        funcs: escaped,
+        all_escaped: all_funcs_escaped,
+    }
 }
 
-const MAX_RETURN_CLS_SITES: usize = 32;
+pub(crate) const MAX_RETURN_CLS_SITES: usize = 32;
 
-pub(crate) struct CallReturnNode {
-    pub(crate) call_res: ValueId,
-    pub(crate) callees: Vec<FuncId>,
-    pub(crate) callee_uncertain: bool,
-    pub(crate) callee_saturated: bool,
-    pub(crate) watches_overflow_pool: bool,
-}
-
+/// Extracted `DefineClass` / `DefineSendableClass` reachability tables from a [`SlotFlow`].
 #[derive(Default)]
-struct FnReturnClsState {
-    sites: Vec<InstId>,
-    saturated: bool,
-    may_unknown: bool,
+pub(crate) struct SolvedClassCarriers {
+    pub(crate) val_cls: HashMap<ValueId, Vec<InstId>>,
+    pub(crate) saturated_val_cls: HashSet<ValueId>,
+    pub(crate) may_unknown_cls: HashSet<ValueId>,
+    pub(crate) overflow_cls_sites: Vec<InstId>,
 }
 
-/// Purely event-driven bipartite `FuncId` return-hub propagating class carriers across
-/// `Op::Return` -> `Op::Call` in `O(active_edges)` with zero full-target rescans.
+impl SolvedClassCarriers {
+    #[must_use]
+    pub(crate) fn from_flow(flow: &SlotFlow<May<InstId>>) -> Self {
+        let mut val_cls: HashMap<ValueId, Vec<InstId>> = HashMap::new();
+        let mut saturated_val_cls: HashSet<ValueId> = HashSet::new();
+        let mut may_unknown_cls: HashSet<ValueId> = HashSet::new();
+        for (v, fact) in flow.iter_values() {
+            if !fact.known.is_empty() {
+                val_cls.insert(v, fact.known.as_slice().to_vec());
+            }
+            if fact.has_overflow() {
+                saturated_val_cls.insert(v);
+            }
+            if fact.has_escaped() {
+                may_unknown_cls.insert(v);
+            }
+        }
+        let overflow_cls_sites = flow.collect_items_reaching_overflow();
+        Self {
+            val_cls,
+            saturated_val_cls,
+            may_unknown_cls,
+            overflow_cls_sites,
+        }
+    }
+
+    pub(crate) fn merge_overflow_sites(&mut self, extra: &[InstId]) {
+        if extra.is_empty() || self.saturated_val_cls.is_empty() {
+            return;
+        }
+        self.overflow_cls_sites.extend_from_slice(extra);
+        self.overflow_cls_sites.sort_unstable_by_key(|s| s.raw());
+        self.overflow_cls_sites.dedup();
+    }
+}
+
+/// Seed pre-solved [`super::arkui_v2::ArkUiV2Scan`] class carriers into `builder` in deterministic
+/// `ValueId` order (`N20`), without marking them as protected base values so downstream carrier
+/// edges still merge monotonically.
+pub(crate) fn seed_v2_scan_class_carriers(
+    builder: &mut SlotFlowBuilder<May<InstId>>,
+    v2_scan: &super::arkui_v2::ArkUiV2Scan,
+) {
+    let mut all_v2_vals: Vec<ValueId> = Vec::with_capacity(
+        v2_scan.val_cls.len() + v2_scan.saturated_val_cls.len() + v2_scan.may_unknown_cls.len(),
+    );
+    all_v2_vals.extend(v2_scan.val_cls.keys().copied());
+    all_v2_vals.extend(v2_scan.saturated_val_cls.iter().copied());
+    all_v2_vals.extend(v2_scan.may_unknown_cls.iter().copied());
+    all_v2_vals.sort_unstable_by_key(|v| v.raw());
+    all_v2_vals.dedup();
+    for v in all_v2_vals {
+        let mut fact = match v2_scan.val_cls.get(&v) {
+            Some(sites) => May::from_items_capped(
+                sites.iter().copied(),
+                MAX_RETURN_CLS_SITES,
+                OpenFlags::OVERFLOW,
+            ),
+            None => May::empty(),
+        };
+        if v2_scan.saturated_val_cls.contains(&v) {
+            let _ = fact.widen_open(OpenFlags::OVERFLOW);
+        }
+        if v2_scan.may_unknown_cls.contains(&v) {
+            let _ = fact.widen_open(OpenFlags::ESCAPED);
+        }
+        if !fact.is_bottom() {
+            builder.seed(SlotKey::Value(v), fact);
+        }
+    }
+}
+
+struct CallReturnNode {
+    call_res: ValueId,
+    callees: Vec<FuncId>,
+    callee_uncertain: bool,
+    watches_overflow_pool: bool,
+}
+
+/// Event-driven bipartite `FuncId` return-hub propagating class carriers across
+/// `Op::Return` -> `Op::Call` via [`SlotFlowBuilder::solve_with_hook`].
 pub(crate) struct CallReturnClassHub {
-    pub(crate) call_nodes: Vec<CallReturnNode>,
-    val_to_return_fns: DetHashMap<ValueId, BTreeSet<FuncId>>,
-    calls_of_fn: DetHashMap<FuncId, Vec<u32>>,
-    new_callee_to_calls: DetHashMap<ValueId, Vec<u32>>,
-    registered_fns: DetHashSet<FuncId>,
-    init_return_vals: Vec<ValueId>,
-    init_return_val_set: DetHashSet<ValueId>,
-    fn_ret: DetHashMap<FuncId, FnReturnClsState>,
+    call_nodes: Vec<CallReturnNode>,
+    target_fns: Vec<FuncId>,
+    watch_callee_vals: Vec<ValueId>,
+    watch_slot_to_calls: Vec<Vec<u32>>,
     ctor_may_ret_non_self: BitSet,
     can_ret_cls_cand: BitSet,
     num_funcs: usize,
@@ -3710,46 +2511,6 @@ pub(crate) struct CallReturnClassHub {
 }
 
 impl CallReturnClassHub {
-    fn ensure_target_fn(&mut self, peeled: &PeeledVals, module: &Module, tf: FuncId) {
-        if !self.registered_fns.insert(tf) {
-            return;
-        }
-        let Some(tfd) = module.func(tf) else {
-            self.fn_ret.entry(tf).or_default().may_unknown = true;
-            return;
-        };
-        let mut has_empty_or_null = false;
-        let mut saw_rv = false;
-        for &b in &tfd.blocks {
-            let Some(bb) = module.block(b) else { continue };
-            for &iid in &bb.insts {
-                let Some(inst) = module.inst(iid) else {
-                    continue;
-                };
-                if let Op::Return { value } = &inst.op {
-                    match value {
-                        None => has_empty_or_null = true,
-                        Some(rv) if peeled.is_nullish(module, *rv) => has_empty_or_null = true,
-                        Some(rv) => {
-                            saw_rv = true;
-                            if self.init_return_val_set.insert(*rv) {
-                                self.init_return_vals.push(*rv);
-                            }
-                            self.val_to_return_fns.entry(*rv).or_default().insert(tf);
-                            let prv = peeled.get(*rv);
-                            if prv != *rv {
-                                self.val_to_return_fns.entry(prv).or_default().insert(tf);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if has_empty_or_null || !saw_rv {
-            self.fn_ret.entry(tf).or_default().may_unknown = true;
-        }
-    }
-
     #[must_use]
     pub(crate) fn build(
         peeled: &PeeledVals,
@@ -3759,31 +2520,40 @@ impl CallReturnClassHub {
         skip_func: Option<FuncId>,
         skip_harness: bool,
     ) -> Self {
-        let mut hub = Self {
-            call_nodes: Vec::new(),
-            val_to_return_fns: DetHashMap::default(),
-            calls_of_fn: DetHashMap::default(),
-            new_callee_to_calls: DetHashMap::default(),
-            registered_fns: DetHashSet::default(),
-            init_return_vals: Vec::new(),
-            init_return_val_set: DetHashSet::default(),
-            fn_ret: DetHashMap::default(),
-            ctor_may_ret_non_self: callable_carriers.ctor_may_ret_non_self.clone(),
-            can_ret_cls_cand: callable_carriers.can_ret_cls_cand.clone(),
-            num_funcs: module.functions.len(),
-            custom_ret_cls_ctors: callable_carriers.custom_ret_cls_ctors.clone(),
-            has_custom_ret_cls_ctors: !callable_carriers.custom_ret_cls_ctors.is_empty(),
-            all_custom_ctors_in_overflow_pool: false,
-            overflow_pool_fns: DetHashSet::default(),
-            overflow_watched_calls: Vec::new(),
-            overflow_pool_has_cls_return: false,
-        };
-
         let mut target_fn_set: BTreeSet<FuncId> = BTreeSet::new();
+        let mut overflow_pool_fns: DetHashSet<FuncId> = DetHashSet::default();
         for &f in &callable_carriers.saturated_ret_carrier_funcs {
-            hub.overflow_pool_fns.insert(f);
+            overflow_pool_fns.insert(f);
             target_fn_set.insert(f);
         }
+        for &f in &callable_carriers.custom_ret_cls_ctors {
+            target_fn_set.insert(f);
+        }
+
+        let mut call_nodes: Vec<CallReturnNode> = Vec::new();
+        let mut overflow_watched_calls: Vec<u32> = Vec::new();
+        let mut watch_callee_vals: Vec<ValueId> = Vec::new();
+        let mut watch_slot_to_calls: Vec<Vec<u32>> = Vec::new();
+        let mut watch_callee_lookup: DetHashMap<ValueId, u32> = DetHashMap::default();
+
+        let mut add_new_callee_watch = |callee: ValueId, cidx: u32| {
+            let pcal = peeled.get(callee);
+            let widx = if let Some(&existing) = watch_callee_lookup.get(&pcal) {
+                existing
+            } else {
+                let Ok(id) = u32::try_from(watch_callee_vals.len()) else {
+                    return;
+                };
+                watch_callee_vals.push(pcal);
+                watch_slot_to_calls.push(Vec::new());
+                watch_callee_lookup.insert(pcal, id);
+                id
+            };
+            let list = &mut watch_slot_to_calls[widx as usize];
+            if list.last() != Some(&cidx) {
+                list.push(cidx);
+            }
+        };
 
         for (fi, fd) in module.functions.iter().enumerate() {
             let fid = FuncId::new(fi as u32);
@@ -3817,190 +2587,165 @@ impl CallReturnClassHub {
                         let watch_new_cls = callable_carriers.has_custom_return_ctor
                             && is_new
                             && !is_confirmed_non_class_ctor(peeled, module, *callee);
+                        let nullish_callee = watch_new_cls && peeled.is_nullish(module, *callee);
                         if let Some((fns, sat, unk)) =
                             callable_carriers.resolve_for_kind(peeled, *callee, *kind)
                             && (!fns.is_empty() || sat)
-                            && let Ok(cidx) = u32::try_from(hub.call_nodes.len())
+                            && let Ok(cidx) = u32::try_from(call_nodes.len())
                         {
                             let mut callees: Vec<FuncId> = Vec::with_capacity(fns.len());
                             for &f in fns {
                                 if !callees.contains(&f) {
                                     callees.push(f);
                                     target_fn_set.insert(f);
-                                    hub.calls_of_fn.entry(f).or_default().push(cidx);
                                 }
                             }
                             if sat {
-                                hub.overflow_watched_calls.push(cidx);
+                                overflow_watched_calls.push(cidx);
                             }
-                            hub.call_nodes.push(CallReturnNode {
+                            call_nodes.push(CallReturnNode {
                                 call_res,
                                 callees,
-                                callee_uncertain: sat || unk,
-                                callee_saturated: false,
+                                callee_uncertain: sat || unk || nullish_callee,
                                 watches_overflow_pool: sat,
                             });
                             if watch_new_cls {
-                                hub.add_new_callee_watch(peeled, *callee, cidx);
+                                add_new_callee_watch(*callee, cidx);
                             }
-                        } else if watch_new_cls
-                            && let Ok(cidx) = u32::try_from(hub.call_nodes.len())
-                        {
-                            hub.call_nodes.push(CallReturnNode {
+                        } else if watch_new_cls && let Ok(cidx) = u32::try_from(call_nodes.len()) {
+                            call_nodes.push(CallReturnNode {
                                 call_res,
                                 callees: Vec::new(),
-                                callee_uncertain: false,
-                                callee_saturated: false,
+                                callee_uncertain: nullish_callee,
                                 watches_overflow_pool: false,
                             });
-                            hub.add_new_callee_watch(peeled, *callee, cidx);
+                            add_new_callee_watch(*callee, cidx);
                         }
                     }
                 }
             }
         }
 
-        for tf in target_fn_set {
-            hub.ensure_target_fn(peeled, module, tf);
+        Self {
+            call_nodes,
+            target_fns: target_fn_set.into_iter().collect(),
+            watch_callee_vals,
+            watch_slot_to_calls,
+            ctor_may_ret_non_self: callable_carriers.ctor_may_ret_non_self.clone(),
+            can_ret_cls_cand: callable_carriers.can_ret_cls_cand.clone(),
+            num_funcs: module.functions.len(),
+            custom_ret_cls_ctors: callable_carriers.custom_ret_cls_ctors.clone(),
+            has_custom_ret_cls_ctors: !callable_carriers.custom_ret_cls_ctors.is_empty(),
+            all_custom_ctors_in_overflow_pool: false,
+            overflow_pool_fns,
+            overflow_watched_calls,
+            overflow_pool_has_cls_return: false,
         }
-        hub
     }
 
-    fn add_new_callee_watch(&mut self, peeled: &PeeledVals, callee: ValueId, cidx: u32) {
-        let list = self.new_callee_to_calls.entry(callee).or_default();
-        if list.last() != Some(&cidx) {
-            list.push(cidx);
+    #[must_use]
+    pub(crate) fn solve_slot_flow(
+        mut self,
+        peeled: &PeeledVals,
+        module: &Module,
+        mut builder: SlotFlowBuilder<May<InstId>>,
+    ) -> SlotFlow<May<InstId>> {
+        let domain: MayDomain<InstId> =
+            MayDomain::closed_world(MAX_RETURN_CLS_SITES).with_ungrounded_flags(OpenFlags::ESCAPED);
+        let roots = peeled.guard_roots();
+        if self.call_nodes.is_empty() {
+            return builder.solve(module, roots, &domain);
         }
-        let pcal = peeled.get(callee);
-        if pcal != callee {
-            let plist = self.new_callee_to_calls.entry(pcal).or_default();
-            if plist.last() != Some(&cidx) {
-                plist.push(cidx);
+
+        for &tf in &self.target_fns {
+            let tf_key = SlotKey::Custom(tf.raw());
+            builder.mark_derived_slot(tf_key);
+            let Some(tfd) = module.func(tf) else {
+                builder.seed(tf_key, May::open(OpenFlags::ESCAPED));
+                continue;
+            };
+            let mut has_empty_or_null = false;
+            let mut saw_rv = false;
+            for &b in &tfd.blocks {
+                let Some(bb) = module.block(b) else { continue };
+                for &iid in &bb.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    if let Op::Return { value } = &inst.op {
+                        match value {
+                            None => has_empty_or_null = true,
+                            Some(rv) if peeled.is_nullish(module, *rv) => has_empty_or_null = true,
+                            Some(rv) => {
+                                saw_rv = true;
+                                builder.add_value_flow(*rv, tf_key);
+                            }
+                        }
+                    }
+                }
+            }
+            if has_empty_or_null || !saw_rv {
+                builder.seed(tf_key, May::open(OpenFlags::ESCAPED));
             }
         }
-    }
 
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.call_nodes.is_empty()
-    }
-
-    pub(crate) fn register_derived_calls(
-        &self,
-        class_seeds: &HashSet<ValueId>,
-        derived_cls_vals: &mut HashSet<ValueId>,
-        mut clean_non_carrier: Option<&mut HashSet<ValueId>>,
-        may_unknown_cls: &mut HashSet<ValueId>,
-    ) {
         for node in &self.call_nodes {
-            if !class_seeds.contains(&node.call_res) {
-                derived_cls_vals.insert(node.call_res);
-                if let Some(clean) = clean_non_carrier.as_deref_mut() {
-                    clean.remove(&node.call_res);
-                }
-                if node.callee_uncertain {
-                    may_unknown_cls.insert(node.call_res);
-                }
+            builder.mark_derived_value(node.call_res);
+            if node.callee_uncertain {
+                builder.seed(SlotKey::Value(node.call_res), May::open(OpenFlags::ESCAPED));
+            }
+            for &f in &node.callees {
+                builder.add_edge(SlotKey::Custom(f.raw()), SlotKey::Value(node.call_res));
             }
         }
-    }
 
-    pub(crate) fn seed_initial_returns(
-        &mut self,
-        peeled: &PeeledVals,
-        module: &Module,
-        val_cls: &HashMap<ValueId, Vec<InstId>>,
-        saturated_val_cls: &HashSet<ValueId>,
-        is_unk: &dyn Fn(ValueId) -> bool,
-        call_wl: &mut Worklist<u32>,
-    ) {
-        if !self.new_callee_to_calls.is_empty() {
-            let mut watched: Vec<ValueId> = self.new_callee_to_calls.keys().copied().collect();
-            watched.sort_unstable_by_key(|v| v.raw());
-            for v in watched {
-                self.update_new_callee(
-                    peeled,
-                    module,
-                    v,
-                    val_cls,
-                    saturated_val_cls,
-                    is_unk,
-                    call_wl,
-                );
-            }
-        }
-        self.drain_init_return_vals(peeled, module, val_cls, saturated_val_cls, is_unk, call_wl);
-    }
-
-    fn drain_init_return_vals(
-        &mut self,
-        peeled: &PeeledVals,
-        module: &Module,
-        val_cls: &HashMap<ValueId, Vec<InstId>>,
-        saturated_val_cls: &HashSet<ValueId>,
-        is_unk: &dyn Fn(ValueId) -> bool,
-        call_wl: &mut Worklist<u32>,
-    ) {
-        while !self.init_return_vals.is_empty() {
-            let batch = std::mem::take(&mut self.init_return_vals);
-            for rv in batch {
-                self.notify_return_val(
-                    peeled,
-                    module,
-                    rv,
-                    val_cls,
-                    saturated_val_cls,
-                    is_unk,
-                    call_wl,
-                );
-            }
-        }
-    }
-
-    fn register_overflow_pool_fn(
-        &mut self,
-        peeled: &PeeledVals,
-        module: &Module,
-        f: FuncId,
-        call_wl: &mut Worklist<u32>,
-    ) {
-        self.ensure_target_fn(peeled, module, f);
-        if self.overflow_pool_fns.insert(f)
-            && !self.overflow_pool_has_cls_return
-            && self
-                .fn_ret
-                .get(&f)
-                .is_some_and(|st| !st.sites.is_empty() || st.saturated)
-        {
-            self.overflow_pool_has_cls_return = true;
-            call_wl.extend(self.overflow_watched_calls.iter().copied());
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "incrementally attaches dynamic DefineClass constructors to watched `new` call nodes"
-    )]
-    fn update_new_callee(
-        &mut self,
-        peeled: &PeeledVals,
-        module: &Module,
-        v: ValueId,
-        val_cls: &HashMap<ValueId, Vec<InstId>>,
-        saturated_val_cls: &HashSet<ValueId>,
-        is_unk: &dyn Fn(ValueId) -> bool,
-        call_wl: &mut Worklist<u32>,
-    ) {
-        let Some(cidxs) = self.new_callee_to_calls.get(&v).cloned() else {
-            return;
+        let Ok(watch_base) = u32::try_from(self.num_funcs) else {
+            return builder.solve(module, roots, &domain);
         };
-        let pv = peeled.get(v);
-        let sat = saturated_val_cls.contains(&v) || saturated_val_cls.contains(&pv);
-        let unk = peeled.is_nullish(module, v) || peeled.is_nullish(module, pv) || is_unk(v);
-        let mut ctors: Vec<FuncId> = Vec::new();
-        let mut non_custom_or_non_sync = false;
-        if let Some(cs_list) = val_cls.get(&v).or_else(|| val_cls.get(&pv)) {
-            for &cs in cs_list {
+        for (widx, &pcal) in self.watch_callee_vals.iter().enumerate() {
+            if let Ok(wu) = u32::try_from(widx)
+                && let Some(cid) = watch_base.checked_add(wu)
+            {
+                let w_key = SlotKey::Custom(cid);
+                builder.mark_derived_slot(w_key);
+                builder.add_value_flow(pcal, w_key);
+            }
+        }
+
+        let sat_open_fact = May::open(OpenFlags::OVERFLOW | OpenFlags::ESCAPED);
+        let esc_open_fact = May::open(OpenFlags::ESCAPED);
+
+        builder.solve_with_hook(module, roots, &domain, |key, runtime| {
+            let SlotKey::Custom(cid) = key else {
+                return;
+            };
+            if cid < watch_base {
+                let tf = FuncId::new(cid);
+                if !self.overflow_pool_has_cls_return
+                    && self.overflow_pool_fns.contains(&tf)
+                    && runtime.get(key).has_any_candidate()
+                {
+                    self.overflow_pool_has_cls_return = true;
+                    for &cidx in &self.overflow_watched_calls {
+                        if let Some(node) = self.call_nodes.get(cidx as usize) {
+                            let _ =
+                                runtime.join_into(SlotKey::Value(node.call_res), &sat_open_fact);
+                        }
+                    }
+                }
+                return;
+            }
+
+            let widx = (cid - watch_base) as usize;
+            let Some(cidxs) = self.watch_slot_to_calls.get(widx).cloned() else {
+                return;
+            };
+            let fact = runtime.get(key).clone();
+            let sat = fact.has_overflow();
+            let unk = fact.has_escaped();
+            let mut ctors: Vec<FuncId> = Vec::new();
+            let mut non_custom_or_non_sync = false;
+            for &cs in fact.known.as_slice() {
                 if let Some(Op::DefineClass(cls) | Op::DefineSendableClass(cls)) =
                     module.inst(cs).map(|i| &i.op)
                 {
@@ -4017,236 +2762,83 @@ impl CallReturnClassHub {
                     }
                 }
             }
-        }
-        for &f in &ctors {
-            self.ensure_target_fn(peeled, module, f);
-        }
-        if sat && !self.all_custom_ctors_in_overflow_pool {
-            self.all_custom_ctors_in_overflow_pool = true;
-            let all_custom = std::mem::take(&mut self.custom_ret_cls_ctors);
-            for f in all_custom {
-                self.register_overflow_pool_fn(peeled, module, f, call_wl);
+
+            if sat && !self.all_custom_ctors_in_overflow_pool {
+                self.all_custom_ctors_in_overflow_pool = true;
+                let all_custom = std::mem::take(&mut self.custom_ret_cls_ctors);
+                for f in all_custom {
+                    if self.overflow_pool_fns.insert(f)
+                        && !self.overflow_pool_has_cls_return
+                        && runtime.get(SlotKey::Custom(f.raw())).has_any_candidate()
+                    {
+                        self.overflow_pool_has_cls_return = true;
+                        for &oc in &self.overflow_watched_calls {
+                            if let Some(node) = self.call_nodes.get(oc as usize) {
+                                let _ = runtime
+                                    .join_into(SlotKey::Value(node.call_res), &sat_open_fact);
+                            }
+                        }
+                    }
+                }
             }
-        }
-        let mut newly_overflowed: Vec<FuncId> = Vec::new();
-        for cidx in cidxs {
-            let Some(node) = self.call_nodes.get_mut(cidx as usize) else {
-                continue;
-            };
-            let mut ch = false;
-            for &f in &ctors {
-                if !node.callees.contains(&f) {
-                    if node.callees.len() < MAX_CALLABLE_TARGETS {
-                        node.callees.push(f);
-                        self.calls_of_fn.entry(f).or_default().push(cidx);
-                        ch = true;
-                    } else {
-                        if !newly_overflowed.contains(&f) {
-                            newly_overflowed.push(f);
-                        }
-                        if !node.watches_overflow_pool {
-                            node.watches_overflow_pool = true;
-                            self.overflow_watched_calls.push(cidx);
-                            ch = true;
-                        }
-                        if !node.callee_uncertain {
+
+            let mut newly_overflowed: Vec<FuncId> = Vec::new();
+            for cidx in cidxs {
+                let Some(node) = self.call_nodes.get_mut(cidx as usize) else {
+                    continue;
+                };
+                let call_res = node.call_res;
+                for &f in &ctors {
+                    if !node.callees.contains(&f) {
+                        if node.callees.len() < MAX_CALLABLE_TARGETS {
+                            node.callees.push(f);
+                            let _ = runtime
+                                .add_edge(SlotKey::Custom(f.raw()), SlotKey::Value(call_res));
+                        } else {
+                            if !newly_overflowed.contains(&f) {
+                                newly_overflowed.push(f);
+                            }
+                            if !node.watches_overflow_pool {
+                                node.watches_overflow_pool = true;
+                                self.overflow_watched_calls.push(cidx);
+                                if self.overflow_pool_has_cls_return {
+                                    let _ =
+                                        runtime.join_into(SlotKey::Value(call_res), &sat_open_fact);
+                                }
+                            }
                             node.callee_uncertain = true;
-                            ch = true;
+                            let _ = runtime.join_into(SlotKey::Value(call_res), &esc_open_fact);
+                        }
+                    }
+                }
+                if sat && self.has_custom_ret_cls_ctors && !node.watches_overflow_pool {
+                    node.watches_overflow_pool = true;
+                    self.overflow_watched_calls.push(cidx);
+                    if self.overflow_pool_has_cls_return {
+                        let _ = runtime.join_into(SlotKey::Value(call_res), &sat_open_fact);
+                    }
+                }
+                if unk || non_custom_or_non_sync || sat {
+                    node.callee_uncertain = true;
+                    let _ = runtime.join_into(SlotKey::Value(call_res), &esc_open_fact);
+                }
+            }
+
+            for f in newly_overflowed {
+                if self.overflow_pool_fns.insert(f)
+                    && !self.overflow_pool_has_cls_return
+                    && runtime.get(SlotKey::Custom(f.raw())).has_any_candidate()
+                {
+                    self.overflow_pool_has_cls_return = true;
+                    for &oc in &self.overflow_watched_calls {
+                        if let Some(node) = self.call_nodes.get(oc as usize) {
+                            let _ =
+                                runtime.join_into(SlotKey::Value(node.call_res), &sat_open_fact);
                         }
                     }
                 }
             }
-            if sat && self.has_custom_ret_cls_ctors && !node.watches_overflow_pool {
-                node.watches_overflow_pool = true;
-                self.overflow_watched_calls.push(cidx);
-                ch = true;
-            }
-            if (unk || non_custom_or_non_sync || sat) && !node.callee_uncertain {
-                node.callee_uncertain = true;
-                ch = true;
-            }
-            if ch {
-                call_wl.push(cidx);
-            }
-        }
-        for f in newly_overflowed {
-            self.register_overflow_pool_fn(peeled, module, f, call_wl);
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "event-driven return-value notification across val_cls, saturation, and uncertainty"
-    )]
-    pub(crate) fn on_val_changed(
-        &mut self,
-        peeled: &PeeledVals,
-        module: &Module,
-        v: ValueId,
-        val_cls: &HashMap<ValueId, Vec<InstId>>,
-        saturated_val_cls: &HashSet<ValueId>,
-        is_unk: &dyn Fn(ValueId) -> bool,
-        call_wl: &mut Worklist<u32>,
-    ) {
-        if self.new_callee_to_calls.contains_key(&v) {
-            self.update_new_callee(
-                peeled,
-                module,
-                v,
-                val_cls,
-                saturated_val_cls,
-                is_unk,
-                call_wl,
-            );
-            self.drain_init_return_vals(
-                peeled,
-                module,
-                val_cls,
-                saturated_val_cls,
-                is_unk,
-                call_wl,
-            );
-        }
-        self.notify_return_val(
-            peeled,
-            module,
-            v,
-            val_cls,
-            saturated_val_cls,
-            is_unk,
-            call_wl,
-        );
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "borrows val_to_return_fns and calls_of_fn immutably while updating fn_ret in O(1) allocs"
-    )]
-    fn notify_return_val(
-        &mut self,
-        peeled: &PeeledVals,
-        module: &Module,
-        v: ValueId,
-        val_cls: &HashMap<ValueId, Vec<InstId>>,
-        saturated_val_cls: &HashSet<ValueId>,
-        is_unk: &dyn Fn(ValueId) -> bool,
-        call_wl: &mut Worklist<u32>,
-    ) {
-        let Self {
-            ref val_to_return_fns,
-            ref calls_of_fn,
-            ref mut fn_ret,
-            ref overflow_pool_fns,
-            ref overflow_watched_calls,
-            ref mut overflow_pool_has_cls_return,
-            ..
-        } = *self;
-        let Some(fids) = val_to_return_fns.get(&v) else {
-            return;
-        };
-        let pv = peeled.get(v);
-        let sat = saturated_val_cls.contains(&v) || saturated_val_cls.contains(&pv);
-        let cs_opt = val_cls.get(&v).or_else(|| val_cls.get(&pv));
-        let unk = peeled.is_nullish(module, v) || peeled.is_nullish(module, pv) || is_unk(v);
-        for &fid in fids {
-            let st = fn_ret.entry(fid).or_default();
-            let mut cls_ch = false;
-            let mut sat_ch = false;
-            if let Some(cs) = cs_opt {
-                for &s in cs {
-                    if st.sites.contains(&s) {
-                        continue;
-                    }
-                    if st.sites.len() < MAX_RETURN_CLS_SITES {
-                        st.sites.push(s);
-                        cls_ch = true;
-                    } else if !st.saturated {
-                        st.saturated = true;
-                        sat_ch = true;
-                    }
-                }
-            }
-            if sat && !st.saturated {
-                st.saturated = true;
-                sat_ch = true;
-            }
-            let unk_ch = unk && !st.may_unknown;
-            if unk_ch {
-                st.may_unknown = true;
-            }
-            if (cls_ch || sat_ch || unk_ch)
-                && let Some(calls) = calls_of_fn.get(&fid)
-            {
-                call_wl.extend(calls.iter().copied());
-            }
-            if (cls_ch || sat_ch)
-                && !*overflow_pool_has_cls_return
-                && (!st.sites.is_empty() || st.saturated)
-                && overflow_pool_fns.contains(&fid)
-            {
-                *overflow_pool_has_cls_return = true;
-                call_wl.extend(overflow_watched_calls.iter().copied());
-            }
-        }
-    }
-
-    pub(crate) fn eval_call(
-        &self,
-        call_idx: u32,
-        class_seeds: &HashSet<ValueId>,
-        val_cls: &mut HashMap<ValueId, Vec<InstId>>,
-        saturated_val_cls: &mut HashSet<ValueId>,
-        may_unknown_cls: &mut HashSet<ValueId>,
-    ) -> Option<ValueId> {
-        let node = self.call_nodes.get(call_idx as usize)?;
-        let r = node.call_res;
-        let mut acc: Vec<InstId> = Vec::new();
-        let mut acc_sat = node.callee_saturated
-            || (node.watches_overflow_pool && self.overflow_pool_has_cls_return);
-        let mut acc_unk = node.callee_uncertain;
-        for &f in &node.callees {
-            if let Some(st) = self.fn_ret.get(&f) {
-                acc_sat |= st.saturated;
-                acc_unk |= st.may_unknown;
-                for &c in &st.sites {
-                    if acc.contains(&c) {
-                        continue;
-                    }
-                    if acc.len() < MAX_RETURN_CLS_SITES {
-                        acc.push(c);
-                    } else {
-                        acc_sat = true;
-                    }
-                }
-            }
-        }
-        if acc.is_empty() && !acc_sat {
-            return None;
-        }
-        let dst = val_cls.entry(r).or_default();
-        let mut r_sat = saturated_val_cls.contains(&r);
-        let mut ch = false;
-        for c in acc {
-            if dst.contains(&c) {
-                continue;
-            }
-            if dst.len() < MAX_RETURN_CLS_SITES {
-                dst.push(c);
-                ch = true;
-            } else if !r_sat {
-                r_sat = true;
-                saturated_val_cls.insert(r);
-                ch = true;
-            }
-        }
-        if acc_sat && !r_sat {
-            saturated_val_cls.insert(r);
-            ch = true;
-        }
-        if !class_seeds.contains(&r) && acc_unk {
-            ch |= may_unknown_cls.insert(r);
-        }
-        ch.then_some(r)
+        })
     }
 }
 
@@ -5697,6 +4289,8 @@ pub(crate) struct NonViewOwnerInputs<'a> {
     pub(crate) proto_to_cls: &'a HashMap<ValueId, InstId>,
     pub(crate) proto_may_cls: &'a DetHashMap<ValueId, ProtoMayFact>,
     pub(crate) val_cls: &'a HashMap<ValueId, Vec<InstId>>,
+    pub(crate) saturated_val_cls: &'a HashSet<ValueId>,
+    pub(crate) overflow_cls_sites: &'a [InstId],
     pub(crate) v2_scan: &'a super::arkui_v2::ArkUiV2Scan,
     pub(crate) skip_func: Option<FuncId>,
 }
@@ -5725,6 +4319,10 @@ pub(crate) fn compute_non_view_owned_funcs(
             .sites
             .iter()
             .any(|cs| view_class_sites.contains(cs));
+    let has_overflow_view_cls = inp
+        .overflow_cls_sites
+        .iter()
+        .any(|s| view_class_sites.contains(s));
 
     let is_dynamic_this_body_func = |fid: FuncId| -> bool {
         module.func(fid).is_some_and(|fd| {
@@ -5762,6 +4360,11 @@ pub(crate) fn compute_non_view_owned_funcs(
             && (pf.saturated_classes
                 || (pf.may_escaped_or_unknown && has_any_escaped_view)
                 || pf.sites.iter().any(|s| view_class_sites.contains(s)))
+        {
+            return true;
+        }
+        if has_overflow_view_cls
+            && (inp.saturated_val_cls.contains(&obj) || inp.saturated_val_cls.contains(&pobj))
         {
             return true;
         }
@@ -6007,15 +4610,15 @@ pub(crate) fn compute_non_view_owned_funcs(
     }
 
     // Seed and propagate all dynamic-`this` callable carriers across the module (`O(|Module|)`).
-    let mut val_fns: DetHashMap<ValueId, FnCarrierFact> = DetHashMap::default();
-    let mut fn_seeds: HashSet<ValueId> = HashSet::new();
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum NonViewCallableItem {
+        Func(FuncId),
+        OverflowInstSym(Sym),
+    }
+
+    let mut fn_builder: SlotFlowBuilder<May<NonViewCallableItem>> = SlotFlowBuilder::new();
+    let mut has_any_fn_seed = false;
     let mut carriers: Vec<(ClassId, InstId)> = Vec::new();
-    let mut derived_vals: HashSet<ValueId> = HashSet::new();
-    let mut stored_lex: HashSet<(u32, u16)> = HashSet::new();
-    let mut stored_rec: HashSet<(ClassId, u8, u16)> = HashSet::new();
-    let mut unk_put_rec: HashSet<(ClassId, u8, u16)> = HashSet::new();
-    let mut stored_mod: HashSet<ModuleSlotRef> = HashSet::new();
-    let mut stored_glob: HashSet<Sym> = HashSet::new();
     let mut has_dyn_glob = false;
 
     for (vi, vdata) in module.values.iter().enumerate() {
@@ -6024,10 +4627,8 @@ pub(crate) fn compute_non_view_owned_funcs(
             && is_dynamic_this_body_func(func)
         {
             let vid = ValueId::new(vi as u32);
-            fn_seeds.insert(vid);
-            let mut fact = FnCarrierFact::default();
-            fact.funcs.push(func);
-            val_fns.insert(vid, fact);
+            has_any_fn_seed = true;
+            fn_builder.seed_base_value(vid, May::singleton(NonViewCallableItem::Func(func)));
         }
     }
 
@@ -6128,6 +4729,28 @@ pub(crate) fn compute_non_view_owned_funcs(
     }
     let mut direct_inst_method_load_recv: DetHashMap<ValueId, ValueId> = DetHashMap::default();
 
+    let build_prop_fn_seed =
+        |funcs: &[FuncId], overflow_sym: Option<Sym>| -> May<NonViewCallableItem> {
+            let mut fact: May<NonViewCallableItem> = May::empty();
+            for &f in funcs {
+                let _ = fact.insert_capped(
+                    NonViewCallableItem::Func(f),
+                    MAX_CALLABLE_TARGETS,
+                    OpenFlags::OVERFLOW,
+                );
+            }
+            if let Some(osym) = overflow_sym {
+                let _ = fact.insert_capped(
+                    NonViewCallableItem::OverflowInstSym(osym),
+                    MAX_CALLABLE_TARGETS,
+                    OpenFlags::OVERFLOW,
+                );
+            }
+            fact
+        };
+
+    const MAX_SEED_FUNCS_PER_PROP_LOAD: usize = MAX_CALLABLE_TARGETS - 1;
+
     for (fi, fd) in module.functions.iter().enumerate() {
         let fid = FuncId::new(fi as u32);
         if Some(fid) == inp.skip_func
@@ -6148,10 +4771,11 @@ pub(crate) fn compute_non_view_owned_funcs(
                         if let Some(r) = inst.result
                             && is_dynamic_this_body_func(*body)
                         {
-                            fn_seeds.insert(r);
-                            let mut fact = FnCarrierFact::default();
-                            fact.funcs.push(*body);
-                            val_fns.insert(r, fact);
+                            has_any_fn_seed = true;
+                            fn_builder.seed_base_value(
+                                r,
+                                May::singleton(NonViewCallableItem::Func(*body)),
+                            );
                         }
                     }
                     Op::AllocClosure { func }
@@ -6161,10 +4785,9 @@ pub(crate) fn compute_non_view_owned_funcs(
                             && let Some(bf) = peel_callable_func(module, peeled.get(*func))
                             && is_dynamic_this_body_func(bf)
                         {
-                            fn_seeds.insert(r);
-                            let mut fact = FnCarrierFact::default();
-                            fact.funcs.push(bf);
-                            val_fns.insert(r, fact);
+                            has_any_fn_seed = true;
+                            fn_builder
+                                .seed_base_value(r, May::singleton(NonViewCallableItem::Func(bf)));
                         }
                     }
                     Op::DefineMethod { func, .. } => {
@@ -6176,10 +4799,9 @@ pub(crate) fn compute_non_view_owned_funcs(
                             )
                             && is_dynamic_this_body_func(bf)
                         {
-                            fn_seeds.insert(r);
-                            let mut fact = FnCarrierFact::default();
-                            fact.funcs.push(bf);
-                            val_fns.insert(r, fact);
+                            has_any_fn_seed = true;
+                            fn_builder
+                                .seed_base_value(r, May::singleton(NonViewCallableItem::Func(bf)));
                         }
                     }
                     Op::LoadProp { object, name } => {
@@ -6191,20 +4813,19 @@ pub(crate) fn compute_non_view_owned_funcs(
                             let ov_gis = ov_view_groups_by_sym
                                 .get(name)
                                 .map_or(&[][..], Vec::as_slice);
-                            let mut fact = FnCarrierFact::default();
+                            let mut funcs: Vec<FuncId> = Vec::new();
+                            let mut overflow_sym: Option<Sym> = None;
                             if let Some(pf) = pf_opt {
                                 'pf_prop_loop: for &cs in &pf.sites {
                                     if let Some(fids) = view_proto_methods.get(&(cs, *name)) {
                                         for &f in fids {
-                                            if fact.funcs.contains(&f) {
+                                            if funcs.contains(&f) {
                                                 continue;
                                             }
-                                            if fact.funcs.len() < MAX_CALLABLE_TARGETS {
-                                                fact.funcs.push(f);
+                                            if funcs.len() < MAX_SEED_FUNCS_PER_PROP_LOAD {
+                                                funcs.push(f);
                                             } else {
-                                                if !fact.overflow_inst_syms.contains(name) {
-                                                    fact.overflow_inst_syms.push(*name);
-                                                }
+                                                overflow_sym = Some(*name);
                                                 break 'pf_prop_loop;
                                             }
                                         }
@@ -6221,15 +4842,13 @@ pub(crate) fn compute_non_view_owned_funcs(
                                                 .is_ok()
                                             {
                                                 for &f in &ov_dyn_methods[gi] {
-                                                    if fact.funcs.contains(&f) {
+                                                    if funcs.contains(&f) {
                                                         continue;
                                                     }
-                                                    if fact.funcs.len() < MAX_CALLABLE_TARGETS {
-                                                        fact.funcs.push(f);
+                                                    if funcs.len() < MAX_SEED_FUNCS_PER_PROP_LOAD {
+                                                        funcs.push(f);
                                                     } else {
-                                                        if !fact.overflow_inst_syms.contains(name) {
-                                                            fact.overflow_inst_syms.push(*name);
-                                                        }
+                                                        overflow_sym = Some(*name);
                                                         break 'pf_prop_loop;
                                                     }
                                                 }
@@ -6247,44 +4866,39 @@ pub(crate) fn compute_non_view_owned_funcs(
                                 .get(name)
                                 .map_or(&[][..], Vec::as_slice);
                             if !is_strict_proto_only
-                                && !fact.has_any_func()
+                                && funcs.is_empty()
+                                && overflow_sym.is_none()
                                 && ns_carriers
                                     .resolve_export_lookup(peeled, module, links, &inst.op)
                                     .is_some()
                             {
                                 carriers.push((f_cid, iid));
-                                if !fn_seeds.contains(&r) {
-                                    derived_vals.insert(r);
-                                }
                             } else if !inst_fids.is_empty() || !ov_gis.is_empty() {
                                 if pf_opt.is_none() {
                                     direct_inst_method_load_recv.insert(r, pobj);
                                 }
-                                if !(fact.funcs.len() >= MAX_CALLABLE_TARGETS
-                                    && fact.overflow_inst_syms.contains(name))
-                                {
+                                if overflow_sym.is_none() {
                                     'inst_prop_loop: for f in inst_fids.iter().copied().chain(
                                         ov_gis
                                             .iter()
                                             .flat_map(|&gi| ov_dyn_methods[gi].iter().copied()),
                                     ) {
-                                        if fact.funcs.contains(&f) {
+                                        if funcs.contains(&f) {
                                             continue;
                                         }
-                                        if fact.funcs.len() < MAX_CALLABLE_TARGETS {
-                                            fact.funcs.push(f);
+                                        if funcs.len() < MAX_SEED_FUNCS_PER_PROP_LOAD {
+                                            funcs.push(f);
                                         } else {
-                                            if !fact.overflow_inst_syms.contains(name) {
-                                                fact.overflow_inst_syms.push(*name);
-                                            }
+                                            overflow_sym = Some(*name);
                                             break 'inst_prop_loop;
                                         }
                                     }
                                 }
                             }
-                            if fact.has_any_func() {
-                                fn_seeds.insert(r);
-                                val_fns.insert(r, fact);
+                            if !funcs.is_empty() || overflow_sym.is_some() {
+                                has_any_fn_seed = true;
+                                fn_builder
+                                    .seed_base_value(r, build_prop_fn_seed(&funcs, overflow_sym));
                             }
                         }
                     }
@@ -6295,7 +4909,8 @@ pub(crate) fn compute_non_view_owned_funcs(
                             let pf_opt = proto_may_cls
                                 .get(object)
                                 .or_else(|| proto_may_cls.get(&pobj));
-                            let mut fact = FnCarrierFact::default();
+                            let mut funcs: Vec<FuncId> = Vec::new();
+                            let mut overflow_sym: Option<Sym> = None;
                             if let (Some(ksym), Some(pf)) = (ksym_opt, pf_opt) {
                                 let ov_gis = ov_view_groups_by_sym
                                     .get(&ksym)
@@ -6303,15 +4918,13 @@ pub(crate) fn compute_non_view_owned_funcs(
                                 'pf_dyn_loop: for &cs in &pf.sites {
                                     if let Some(fids) = view_proto_methods.get(&(cs, ksym)) {
                                         for &f in fids {
-                                            if fact.funcs.contains(&f) {
+                                            if funcs.contains(&f) {
                                                 continue;
                                             }
-                                            if fact.funcs.len() < MAX_CALLABLE_TARGETS {
-                                                fact.funcs.push(f);
+                                            if funcs.len() < MAX_SEED_FUNCS_PER_PROP_LOAD {
+                                                funcs.push(f);
                                             } else {
-                                                if !fact.overflow_inst_syms.contains(&ksym) {
-                                                    fact.overflow_inst_syms.push(ksym);
-                                                }
+                                                overflow_sym = Some(ksym);
                                                 break 'pf_dyn_loop;
                                             }
                                         }
@@ -6328,16 +4941,13 @@ pub(crate) fn compute_non_view_owned_funcs(
                                                 .is_ok()
                                             {
                                                 for &f in &ov_dyn_methods[gi] {
-                                                    if fact.funcs.contains(&f) {
+                                                    if funcs.contains(&f) {
                                                         continue;
                                                     }
-                                                    if fact.funcs.len() < MAX_CALLABLE_TARGETS {
-                                                        fact.funcs.push(f);
+                                                    if funcs.len() < MAX_SEED_FUNCS_PER_PROP_LOAD {
+                                                        funcs.push(f);
                                                     } else {
-                                                        if !fact.overflow_inst_syms.contains(&ksym)
-                                                        {
-                                                            fact.overflow_inst_syms.push(ksym);
-                                                        }
+                                                        overflow_sym = Some(ksym);
                                                         break 'pf_dyn_loop;
                                                     }
                                                 }
@@ -6353,15 +4963,13 @@ pub(crate) fn compute_non_view_owned_funcs(
                                     !pf.may_escaped_or_unknown && !pf.saturated_classes
                                 });
                             if !is_strict_proto_only
-                                && !fact.has_any_func()
+                                && funcs.is_empty()
+                                && overflow_sym.is_none()
                                 && ns_carriers
                                     .resolve_export_lookup(peeled, module, links, &inst.op)
                                     .is_some()
                             {
                                 carriers.push((f_cid, iid));
-                                if !fn_seeds.contains(&r) {
-                                    derived_vals.insert(r);
-                                }
                             } else if let Some(ksym) = ksym_opt {
                                 let inst_fids = view_inst_methods_by_sym
                                     .get(&ksym)
@@ -6373,32 +4981,29 @@ pub(crate) fn compute_non_view_owned_funcs(
                                     if pf_opt.is_none() {
                                         direct_inst_method_load_recv.insert(r, pobj);
                                     }
-                                    if !(fact.funcs.len() >= MAX_CALLABLE_TARGETS
-                                        && fact.overflow_inst_syms.contains(&ksym))
-                                    {
+                                    if overflow_sym.is_none() {
                                         'inst_dyn_loop: for f in inst_fids.iter().copied().chain(
                                             ov_gis
                                                 .iter()
                                                 .flat_map(|&gi| ov_dyn_methods[gi].iter().copied()),
                                         ) {
-                                            if fact.funcs.contains(&f) {
+                                            if funcs.contains(&f) {
                                                 continue;
                                             }
-                                            if fact.funcs.len() < MAX_CALLABLE_TARGETS {
-                                                fact.funcs.push(f);
+                                            if funcs.len() < MAX_SEED_FUNCS_PER_PROP_LOAD {
+                                                funcs.push(f);
                                             } else {
-                                                if !fact.overflow_inst_syms.contains(&ksym) {
-                                                    fact.overflow_inst_syms.push(ksym);
-                                                }
+                                                overflow_sym = Some(ksym);
                                                 break 'inst_dyn_loop;
                                             }
                                         }
                                     }
                                 }
                             }
-                            if fact.has_any_func() {
-                                fn_seeds.insert(r);
-                                val_fns.insert(r, fact);
+                            if !funcs.is_empty() || overflow_sym.is_some() {
+                                has_any_fn_seed = true;
+                                fn_builder
+                                    .seed_base_value(r, build_prop_fn_seed(&funcs, overflow_sym));
                             }
                         }
                     }
@@ -6408,62 +5013,26 @@ pub(crate) fn compute_non_view_owned_funcs(
                     | Op::ThrowUndefinedIfHoleWithName { .. }
                     | Op::LoadModuleVar { .. }
                     | Op::TryGetGlobal { .. } => {
-                        if let Some(r) = inst.result {
+                        if inst.result.is_some() {
                             carriers.push((f_cid, iid));
-                            if !fn_seeds.contains(&r) {
-                                derived_vals.insert(r);
-                            }
                         }
                     }
-                    Op::Phi { entries } if !entries.is_empty() => {
-                        if let Some(r) = inst.result {
-                            carriers.push((f_cid, iid));
-                            if !fn_seeds.contains(&r) {
-                                derived_vals.insert(r);
-                            }
-                        }
-                    }
-                    Op::PutLexVar {
-                        slot, value, kind, ..
-                    } if *kind != LexEnvKind::Patch => {
+                    Op::Phi { entries } if !entries.is_empty() && inst.result.is_some() => {
                         carriers.push((f_cid, iid));
-                        if !peeled.is_nullish(module, *value) {
-                            let sk = (f_cid, lex_kind_tag(*kind), *slot);
-                            stored_rec.insert(sk);
-                            let eids = lex_env.env_ids_at(iid);
-                            if eids.is_empty() {
-                                unk_put_rec.insert(sk);
-                            } else {
-                                for &eid in eids {
-                                    stored_lex.insert((eid, *slot));
-                                }
-                            }
-                        }
                     }
-                    Op::GetLexVar { kind, .. } if *kind != LexEnvKind::Patch => {
-                        if let Some(r) = inst.result {
-                            carriers.push((f_cid, iid));
-                            if !fn_seeds.contains(&r) {
-                                derived_vals.insert(r);
-                            }
-                        }
-                    }
-                    Op::StoreModuleVar { index, value } => {
+                    Op::PutLexVar { kind, .. } if *kind != LexEnvKind::Patch => {
                         carriers.push((f_cid, iid));
-                        if !peeled.is_nullish(module, *value) {
-                            stored_mod.insert(ModuleSlotRef {
-                                class_id: f_cid,
-                                slot: *index,
-                            });
-                        }
                     }
-                    Op::StoreGlobal { name, value }
-                    | Op::StoreGlobalRecord { name, value, .. }
-                    | Op::TryStoreGlobal { name, value } => {
+                    Op::GetLexVar { kind, .. }
+                        if *kind != LexEnvKind::Patch && inst.result.is_some() =>
+                    {
                         carriers.push((f_cid, iid));
-                        if !peeled.is_nullish(module, *value) {
-                            stored_glob.insert(*name);
-                        }
+                    }
+                    Op::StoreModuleVar { .. }
+                    | Op::StoreGlobal { .. }
+                    | Op::StoreGlobalRecord { .. }
+                    | Op::TryStoreGlobal { .. } => {
+                        carriers.push((f_cid, iid));
                     }
                     Op::StorePropDyn { object, key, .. }
                     | Op::StoreOwnPropDyn { object, key, .. }
@@ -6478,28 +5047,70 @@ pub(crate) fn compute_non_view_owned_funcs(
         }
     }
 
-    let mut saturated_all_funcs: BTreeSet<FuncId> = BTreeSet::new();
-    if !val_fns.is_empty() && !carriers.is_empty() {
-        solve_callable_carriers(
-            peeled,
-            module,
-            links,
-            lex_env,
-            ns_carriers,
-            &fn_seeds,
-            &carriers,
-            &derived_vals,
-            &stored_lex,
-            &stored_rec,
-            &unk_put_rec,
-            &stored_mod,
-            &stored_glob,
-            has_dyn_glob,
-            &mut saturated_all_funcs,
-            &mut val_fns,
+    let roots = peeled.guard_roots();
+    let val_fns: SlotFlow<May<NonViewCallableItem>> = if !has_any_fn_seed {
+        SlotFlow::default()
+    } else {
+        fn_builder.set_has_dynamic_global_store(has_dyn_glob);
+        for &(cid, iid) in &carriers {
+            let Some(inst) = module.inst(iid) else {
+                continue;
+            };
+            if fn_builder.add_standard_inst(module, links, lex_env, roots, cid, iid, inst, true) {
+                continue;
+            }
+            if matches!(inst.op, Op::LoadProp { .. } | Op::LoadPropDyn { .. })
+                && let Some(r) = inst.result
+                && let Some(lu) = ns_carriers.resolve_export_lookup(peeled, module, links, &inst.op)
+            {
+                fn_builder.add_export_slots_load(lu.slots.as_slice(), lu.ext_unresolved, r);
+            }
+        }
+        let domain: MayDomain<NonViewCallableItem> =
+            MayDomain::closed_world(MAX_CALLABLE_TARGETS).with_ungrounded_flags(OpenFlags::ESCAPED);
+        fn_builder.solve(module, roots, &domain)
+    };
+
+    let expand_callable_item =
+        |item: NonViewCallableItem,
+         target: &mut HashSet<FuncId>,
+         seen_syms: &mut DetHashSet<Sym>,
+         seen_ov_groups: &mut BitSet| match item {
+            NonViewCallableItem::Func(f) => {
+                target.insert(f);
+            }
+            NonViewCallableItem::OverflowInstSym(osym) => {
+                if seen_syms.insert(osym) {
+                    if let Some(fids) = view_inst_methods_by_sym.get(&osym) {
+                        target.extend(fids.iter().copied());
+                    }
+                    if let Some(gis) = ov_view_groups_by_sym.get(&osym) {
+                        for &gi in gis {
+                            if !seen_ov_groups.contains(gi) {
+                                seen_ov_groups.set(gi);
+                                target.extend(ov_dyn_methods[gi].iter().copied());
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+    let mut expanded_overflow_syms: DetHashSet<Sym> = DetHashSet::default();
+    let mut expanded_ov_groups = BitSet::new(ov_dyn_methods.len());
+    let mut expanded_proto_view_syms: DetHashSet<Sym> = DetHashSet::default();
+    let mut expanded_proto_view_ov_groups = BitSet::new(ov_dyn_methods.len());
+    let mut seeded_overflow_proto_view_funcs = false;
+
+    let overflow_items = val_fns.collect_items_reaching_overflow();
+    for &item in &overflow_items {
+        expand_callable_item(
+            item,
+            &mut raw_non_view_funcs,
+            &mut expanded_overflow_syms,
+            &mut expanded_ov_groups,
         );
     }
-    raw_non_view_funcs.extend(saturated_all_funcs);
 
     let const_methods = erek_ir::consts::ConstMethodIndex::build(&module.consts);
     let mut visited_consts = BitSet::new(module.consts.len());
@@ -6514,10 +5125,6 @@ pub(crate) fn compute_non_view_owned_funcs(
             }
         }
     };
-
-    let mut expanded_overflow_syms: DetHashSet<Sym> = DetHashSet::default();
-    let mut expanded_ov_groups = BitSet::new(ov_dyn_methods.len());
-    let mut expanded_all_overflow_inst_methods = false;
 
     for (fi, fd) in module.functions.iter().enumerate() {
         let fid = FuncId::new(fi as u32);
@@ -6555,13 +5162,12 @@ pub(crate) fn compute_non_view_owned_funcs(
                     }
                     let pov = peeled.get(ov);
                     let Some(fact) = val_fns
-                        .get(&ov)
-                        .or_else(|| val_fns.get(&pov))
-                        .filter(|f| f.has_any_func())
+                        .value_peeled(roots, ov)
+                        .filter(|f| f.has_any_candidate())
                     else {
                         return;
                     };
-                    match &inst.op {
+                    let touches_view_proto = match &inst.op {
                         Op::DefineMethod {
                             object, func: mval, ..
                         }
@@ -6574,11 +5180,7 @@ pub(crate) fn compute_non_view_owned_funcs(
                             object,
                             value: mval,
                             ..
-                        } if *mval == ov && *object != ov && may_touch_view_proto(*object) => {
-                            for &f in &fact.funcs {
-                                direct_or_proto_view_funcs.insert(f);
-                            }
-                        }
+                        } => *mval == ov && *object != ov && may_touch_view_proto(*object),
                         Op::StorePropDyn {
                             object,
                             key,
@@ -6589,14 +5191,11 @@ pub(crate) fn compute_non_view_owned_funcs(
                             key,
                             value: mval,
                             ..
-                        } if *mval == ov
-                            && *object != ov
-                            && *key != ov
-                            && may_touch_view_proto(*object) =>
-                        {
-                            for &f in &fact.funcs {
-                                direct_or_proto_view_funcs.insert(f);
-                            }
+                        } => {
+                            *mval == ov
+                                && *object != ov
+                                && *key != ov
+                                && may_touch_view_proto(*object)
                         }
                         Op::DefineGetterSetterByValue {
                             obj,
@@ -6604,16 +5203,34 @@ pub(crate) fn compute_non_view_owned_funcs(
                             getter,
                             setter,
                             ..
-                        } if *obj != ov
-                            && *key != ov
-                            && (*getter == ov || *setter == ov)
-                            && may_touch_view_proto(*obj) =>
-                        {
-                            for &f in &fact.funcs {
-                                direct_or_proto_view_funcs.insert(f);
+                        } => {
+                            *obj != ov
+                                && *key != ov
+                                && (*getter == ov || *setter == ov)
+                                && may_touch_view_proto(*obj)
+                        }
+                        _ => false,
+                    };
+                    if touches_view_proto {
+                        for &item in fact.known.as_slice() {
+                            expand_callable_item(
+                                item,
+                                &mut direct_or_proto_view_funcs,
+                                &mut expanded_proto_view_syms,
+                                &mut expanded_proto_view_ov_groups,
+                            );
+                        }
+                        if fact.has_overflow() && !seeded_overflow_proto_view_funcs {
+                            seeded_overflow_proto_view_funcs = true;
+                            for &item in &overflow_items {
+                                expand_callable_item(
+                                    item,
+                                    &mut direct_or_proto_view_funcs,
+                                    &mut expanded_proto_view_syms,
+                                    &mut expanded_proto_view_ov_groups,
+                                );
                             }
                         }
-                        _ => {}
                     }
                     let safe =
                         match &inst.op {
@@ -6706,41 +5323,13 @@ pub(crate) fn compute_non_view_owned_funcs(
                             _ => false,
                         };
                     if !safe {
-                        for &f in &fact.funcs {
-                            raw_non_view_funcs.insert(f);
-                        }
-                        if fact.overflow_all_inst_methods {
-                            if !expanded_all_overflow_inst_methods {
-                                expanded_all_overflow_inst_methods = true;
-                                for (&osym, fids) in &view_inst_methods_by_sym {
-                                    if expanded_overflow_syms.insert(osym) {
-                                        raw_non_view_funcs.extend(fids.iter().copied());
-                                    }
-                                }
-                                for (gi, fids) in ov_dyn_methods.iter().enumerate() {
-                                    if !fids.is_empty() && !expanded_ov_groups.contains(gi) {
-                                        expanded_ov_groups.set(gi);
-                                        raw_non_view_funcs.extend(fids.iter().copied());
-                                    }
-                                }
-                            }
-                        } else {
-                            for &osym in &fact.overflow_inst_syms {
-                                if expanded_overflow_syms.insert(osym) {
-                                    if let Some(fids) = view_inst_methods_by_sym.get(&osym) {
-                                        raw_non_view_funcs.extend(fids.iter().copied());
-                                    }
-                                    if let Some(gis) = ov_view_groups_by_sym.get(&osym) {
-                                        for &gi in gis {
-                                            if !expanded_ov_groups.contains(gi) {
-                                                expanded_ov_groups.set(gi);
-                                                raw_non_view_funcs
-                                                    .extend(ov_dyn_methods[gi].iter().copied());
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                        for &item in fact.known.as_slice() {
+                            expand_callable_item(
+                                item,
+                                &mut raw_non_view_funcs,
+                                &mut expanded_overflow_syms,
+                                &mut expanded_ov_groups,
+                            );
                         }
                     }
                 });
@@ -8086,5 +6675,583 @@ mod tests {
         );
         assert_eq!(reactive.accessors_of_class(dyn_cls_site).len(), 1);
         assert!(reactive.has_opaque_inst_member(dyn_cls_site));
+    }
+
+    #[test]
+    fn chained_non_namespace_prop_loads_do_not_suppress_namespace_escape() {
+        use erek_ir::function::{Edge, EdgeKind};
+        use erek_ir::module::{
+            ClassRole, EsModule, ExportDecl, ModuleRecord, ModuleRecordKind, ModuleRequest,
+        };
+        use erek_ir::op::PhiInput;
+
+        fn push_esm_record(
+            m: &mut Module,
+            desc: &str,
+            name: &str,
+            esm: EsModule,
+        ) -> (ClassId, FuncId, BlockId) {
+            let d_sym = m.sym.intern(desc);
+            let n_sym = m.sym.intern(name);
+            let cid = ClassId::new(m.classes.len() as u32);
+            let mut cls = ClassData::new(d_sym, n_sym);
+            cls.role = ClassRole::ModuleRecord;
+            m.classes.push(cls);
+            let (main_fid, main_bid) = add_js_fn(m, cid, "func_main_0", FunctionKind::Function, 3);
+            m.add_module_record(ModuleRecord {
+                name: n_sym,
+                owner_class: Some(cid),
+                entry_func: Some(main_fid),
+                kind: ModuleRecordKind::Esm(esm),
+            });
+            (cid, main_fid, main_bid)
+        }
+
+        fn push_block(m: &mut Module, fid: FuncId) -> BlockId {
+            let bid = BlockId::new(m.blocks.len() as u32);
+            m.blocks.push(Block::default());
+            m.functions[fid.index()].blocks.push(bid);
+            bid
+        }
+
+        fn emit_branch(m: &mut Module, from: BlockId, dest: BlockId) {
+            emit_void(m, from, Op::Branch { dest });
+            m.blocks[dest.index()].preds.push(Edge {
+                from,
+                kind: EdgeKind::Normal,
+            });
+        }
+
+        fn emit_cond_branch(
+            m: &mut Module,
+            from: BlockId,
+            cond: ValueId,
+            true_dest: BlockId,
+            false_dest: BlockId,
+        ) {
+            emit_void(
+                m,
+                from,
+                Op::CondBranch {
+                    cond,
+                    true_dest,
+                    false_dest,
+                },
+            );
+            m.blocks[true_dest.index()].preds.push(Edge {
+                from,
+                kind: EdgeKind::Normal,
+            });
+            m.blocks[false_dest.index()].preds.push(Edge {
+                from,
+                kind: EdgeKind::Normal,
+            });
+        }
+
+        let mut m = Module::new();
+        let s_x = m.sym.intern("x");
+        let s_y = m.sym.intern("y");
+        let s_z = m.sym.intern("z");
+        let s_sub = m.sym.intern("sub");
+        let s_foo = m.sym.intern("foo");
+        let s_bar = m.sym.intern("bar");
+        let s_sub_ns = m.sym.intern("subNs");
+        let s_clean_val = m.sym.intern("cleanVal");
+        let s_leaf = m.sym.intern("leaf");
+        let s_rel_mod_a = m.sym.intern("./modA");
+        let s_rel_mod_b = m.sym.intern("./modB");
+        let s_rel_mod_c = m.sym.intern("./modC");
+        let s_rel_mod_clean = m.sym.intern("./modClean");
+        let s_rel_mod_sub_clean = m.sym.intern("./modSubClean");
+
+        let c_one = m.consts.push(Const::Int32(1));
+
+        // 1. `ModA`: exports slot 0 (`x`).
+        let (c_mod_a, _, b_mod_a) = push_esm_record(
+            &mut m,
+            "L@bundle:com.app/entry/ets/modA;",
+            "@bundle:com.app/entry/ets/modA",
+            EsModule {
+                imports: Vec::new(),
+                exports: vec![ExportDecl::Local {
+                    local_name: s_x,
+                    export_name: s_x,
+                }],
+                module_requests: Vec::new(),
+            },
+        );
+        let v_a_val = emit_val(&mut m, b_mod_a, Op::LoadConst(c_one)).1;
+        emit_void(
+            &mut m,
+            b_mod_a,
+            Op::StoreModuleVar {
+                index: 0,
+                value: v_a_val,
+            },
+        );
+        emit_void(&mut m, b_mod_a, Op::Return { value: None });
+
+        // 2. `ModB`: exports slot 0 (`y`).
+        let (c_mod_b, _, b_mod_b) = push_esm_record(
+            &mut m,
+            "L@bundle:com.app/entry/ets/modB;",
+            "@bundle:com.app/entry/ets/modB",
+            EsModule {
+                imports: Vec::new(),
+                exports: vec![ExportDecl::Local {
+                    local_name: s_y,
+                    export_name: s_y,
+                }],
+                module_requests: Vec::new(),
+            },
+        );
+        let v_b_val = emit_val(&mut m, b_mod_b, Op::LoadConst(c_one)).1;
+        emit_void(
+            &mut m,
+            b_mod_b,
+            Op::StoreModuleVar {
+                index: 0,
+                value: v_b_val,
+            },
+        );
+        emit_void(&mut m, b_mod_b, Op::Return { value: None });
+
+        // 3. `ModC`: exports slot 0 (`z`), testing lexical-slot merge with chained `LoadProp`.
+        let (c_mod_c, _, b_mod_c) = push_esm_record(
+            &mut m,
+            "L@bundle:com.app/entry/ets/modC;",
+            "@bundle:com.app/entry/ets/modC",
+            EsModule {
+                imports: Vec::new(),
+                exports: vec![ExportDecl::Local {
+                    local_name: s_z,
+                    export_name: s_z,
+                }],
+                module_requests: Vec::new(),
+            },
+        );
+        let v_c_val = emit_val(&mut m, b_mod_c, Op::LoadConst(c_one)).1;
+        emit_void(
+            &mut m,
+            b_mod_c,
+            Op::StoreModuleVar {
+                index: 0,
+                value: v_c_val,
+            },
+        );
+        emit_void(&mut m, b_mod_c, Op::Return { value: None });
+
+        // 4. `ModSubClean` & `ModClean`: positive control verifying clean multi-hop
+        //    `GetModuleNamespace -> StoreModuleVar -> PutLexVar -> GetLexVar -> outer.subNs.leaf`
+        //    remains closed and resolves exact exported `ModuleSlotRef`.
+        let (c_mod_sub_clean, _, b_sub_clean) = push_esm_record(
+            &mut m,
+            "L@bundle:com.app/entry/ets/modSubClean;",
+            "@bundle:com.app/entry/ets/modSubClean",
+            EsModule {
+                imports: Vec::new(),
+                exports: vec![ExportDecl::Local {
+                    local_name: s_leaf,
+                    export_name: s_leaf,
+                }],
+                module_requests: Vec::new(),
+            },
+        );
+        let v_leaf_val = emit_val(&mut m, b_sub_clean, Op::LoadConst(c_one)).1;
+        emit_void(
+            &mut m,
+            b_sub_clean,
+            Op::StoreModuleVar {
+                index: 0,
+                value: v_leaf_val,
+            },
+        );
+        emit_void(&mut m, b_sub_clean, Op::Return { value: None });
+
+        let (c_mod_clean, _, b_clean) = push_esm_record(
+            &mut m,
+            "L@bundle:com.app/entry/ets/modClean;",
+            "@bundle:com.app/entry/ets/modClean",
+            EsModule {
+                imports: Vec::new(),
+                exports: vec![
+                    ExportDecl::Local {
+                        local_name: s_sub_ns,
+                        export_name: s_sub_ns,
+                    },
+                    ExportDecl::Local {
+                        local_name: s_clean_val,
+                        export_name: s_clean_val,
+                    },
+                ],
+                module_requests: vec![ModuleRequest {
+                    specifier: s_rel_mod_sub_clean,
+                    lazy: false,
+                }],
+            },
+        );
+        let v_sub_clean_ns = emit_val(&mut m, b_clean, Op::GetModuleNamespace { index: 0 }).1;
+        emit_void(
+            &mut m,
+            b_clean,
+            Op::StoreModuleVar {
+                index: 0,
+                value: v_sub_clean_ns,
+            },
+        );
+        let v_clean_num = emit_val(&mut m, b_clean, Op::LoadConst(c_one)).1;
+        emit_void(
+            &mut m,
+            b_clean,
+            Op::StoreModuleVar {
+                index: 1,
+                value: v_clean_num,
+            },
+        );
+        emit_void(&mut m, b_clean, Op::Return { value: None });
+
+        // 5. `ModMain`: imports `./modA` (0), `./modB` (1), `./modC` (2), `./modClean` (3).
+        let (c_main, _, b_main) = push_esm_record(
+            &mut m,
+            "L@bundle:com.app/entry/ets/main;",
+            "@bundle:com.app/entry/ets/main",
+            EsModule {
+                imports: Vec::new(),
+                exports: Vec::new(),
+                module_requests: vec![
+                    ModuleRequest {
+                        specifier: s_rel_mod_a,
+                        lazy: false,
+                    },
+                    ModuleRequest {
+                        specifier: s_rel_mod_b,
+                        lazy: false,
+                    },
+                    ModuleRequest {
+                        specifier: s_rel_mod_c,
+                        lazy: false,
+                    },
+                    ModuleRequest {
+                        specifier: s_rel_mod_clean,
+                        lazy: false,
+                    },
+                ],
+            },
+        );
+        let _ = emit_val(
+            &mut m,
+            b_main,
+            Op::NewLexEnv {
+                parent: EnvBase::Current,
+                num_vars: 2,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let v_ns_clean = emit_val(&mut m, b_main, Op::GetModuleNamespace { index: 3 }).1;
+        emit_void(
+            &mut m,
+            b_main,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                value: v_ns_clean,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let v_clean_lex = emit_val(
+            &mut m,
+            b_main,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 1,
+                kind: LexEnvKind::Plain,
+            },
+        )
+        .1;
+        let v_nested_sub_ns = emit_val(
+            &mut m,
+            b_main,
+            Op::LoadProp {
+                object: v_clean_lex,
+                name: s_sub_ns,
+            },
+        )
+        .1;
+        let op_clean_leaf = Op::LoadProp {
+            object: v_nested_sub_ns,
+            name: s_leaf,
+        };
+        let _ = emit_val(&mut m, b_main, op_clean_leaf.clone());
+        emit_void(&mut m, b_main, Op::Return { value: None });
+
+        // Counterexample 1 (`ModA`):
+        // `v_ns = GetModuleNamespace(ModA)`, `v_sub = LoadProp(Param(0), "sub")`,
+        // `v_foo = LoadProp(v_sub, "foo")` (chained load on `v_sub`),
+        // `v_phi = Phi([v_ns, v_sub])` followed only by a safe property read `v_phi.x`.
+        let (f_ce1, b_ce1_entry) = add_js_fn(
+            &mut m,
+            c_main,
+            "ce1_chained_param_load",
+            FunctionKind::Function,
+            5,
+        );
+        let p0_ce1 = m.functions[f_ce1.index()].params[3];
+        let p_cond_ce1 = m.functions[f_ce1.index()].params[4];
+        let b_ce1_left = push_block(&mut m, f_ce1);
+        let b_ce1_right = push_block(&mut m, f_ce1);
+        let b_ce1_merge = push_block(&mut m, f_ce1);
+
+        let v_sub = emit_val(
+            &mut m,
+            b_ce1_entry,
+            Op::LoadProp {
+                object: p0_ce1,
+                name: s_sub,
+            },
+        )
+        .1;
+        let _v_foo = emit_val(
+            &mut m,
+            b_ce1_entry,
+            Op::LoadProp {
+                object: v_sub,
+                name: s_foo,
+            },
+        )
+        .1;
+        emit_cond_branch(&mut m, b_ce1_entry, p_cond_ce1, b_ce1_left, b_ce1_right);
+        let v_ns_a = emit_val(&mut m, b_ce1_left, Op::GetModuleNamespace { index: 0 }).1;
+        emit_branch(&mut m, b_ce1_left, b_ce1_merge);
+        emit_branch(&mut m, b_ce1_right, b_ce1_merge);
+        let v_phi_a = emit_val(
+            &mut m,
+            b_ce1_merge,
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(b_ce1_left, v_ns_a),
+                    PhiInput::normal(b_ce1_right, v_sub),
+                ],
+            },
+        )
+        .1;
+        let _ = emit_val(
+            &mut m,
+            b_ce1_merge,
+            Op::LoadProp {
+                object: v_phi_a,
+                name: s_x,
+            },
+        );
+        emit_void(&mut m, b_ce1_merge, Op::Return { value: None });
+
+        // Counterexample 2 (`ModB`):
+        // `v_obj = Phi([Param(0), Param(1)])`, `v_sub2 = LoadProp(v_obj, "sub")`,
+        // `v_phi2 = Phi([v_ns_b, v_sub2])` followed only by a safe property read `v_phi2.y`.
+        let (f_ce2, b_ce2_entry) = add_js_fn(
+            &mut m,
+            c_main,
+            "ce2_phi_param_load",
+            FunctionKind::Function,
+            6,
+        );
+        let p0_ce2 = m.functions[f_ce2.index()].params[3];
+        let p1_ce2 = m.functions[f_ce2.index()].params[4];
+        let p_cond_ce2 = m.functions[f_ce2.index()].params[5];
+        let b_ce2_p0 = push_block(&mut m, f_ce2);
+        let b_ce2_p1 = push_block(&mut m, f_ce2);
+        let b_ce2_mid = push_block(&mut m, f_ce2);
+        let b_ce2_ns = push_block(&mut m, f_ce2);
+        let b_ce2_sub = push_block(&mut m, f_ce2);
+        let b_ce2_merge = push_block(&mut m, f_ce2);
+
+        emit_cond_branch(&mut m, b_ce2_entry, p_cond_ce2, b_ce2_p0, b_ce2_p1);
+        emit_branch(&mut m, b_ce2_p0, b_ce2_mid);
+        emit_branch(&mut m, b_ce2_p1, b_ce2_mid);
+        let v_obj = emit_val(
+            &mut m,
+            b_ce2_mid,
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(b_ce2_p0, p0_ce2),
+                    PhiInput::normal(b_ce2_p1, p1_ce2),
+                ],
+            },
+        )
+        .1;
+        let v_sub2 = emit_val(
+            &mut m,
+            b_ce2_mid,
+            Op::LoadProp {
+                object: v_obj,
+                name: s_sub,
+            },
+        )
+        .1;
+        emit_cond_branch(&mut m, b_ce2_mid, p_cond_ce2, b_ce2_ns, b_ce2_sub);
+        let v_ns_b = emit_val(&mut m, b_ce2_ns, Op::GetModuleNamespace { index: 1 }).1;
+        emit_branch(&mut m, b_ce2_ns, b_ce2_merge);
+        emit_branch(&mut m, b_ce2_sub, b_ce2_merge);
+        let v_phi2 = emit_val(
+            &mut m,
+            b_ce2_merge,
+            Op::Phi {
+                entries: vec![
+                    PhiInput::normal(b_ce2_ns, v_ns_b),
+                    PhiInput::normal(b_ce2_sub, v_sub2),
+                ],
+            },
+        )
+        .1;
+        let _ = emit_val(
+            &mut m,
+            b_ce2_merge,
+            Op::LoadProp {
+                object: v_phi2,
+                name: s_y,
+            },
+        );
+        emit_void(&mut m, b_ce2_merge, Op::Return { value: None });
+
+        // Counterexample 3 (`ModC`):
+        // Lexical-slot merge (`PutLexVar` / `GetLexVar`) of `GetModuleNamespace(ModC)` with
+        // `v_sub_c = LoadProp(Param(0), "sub")` after chained `LoadProp(v_sub_c, "bar")`.
+        let (f_ce3, b_ce3_entry) =
+            add_js_fn(&mut m, c_main, "ce3_lex_merge", FunctionKind::Function, 5);
+        let p0_ce3 = m.functions[f_ce3.index()].params[3];
+        let p_cond_ce3 = m.functions[f_ce3.index()].params[4];
+        let b_ce3_left = push_block(&mut m, f_ce3);
+        let b_ce3_right = push_block(&mut m, f_ce3);
+        let b_ce3_merge = push_block(&mut m, f_ce3);
+
+        let _ = emit_val(
+            &mut m,
+            b_ce3_entry,
+            Op::NewLexEnv {
+                parent: EnvBase::Current,
+                num_vars: 1,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        let v_sub_c = emit_val(
+            &mut m,
+            b_ce3_entry,
+            Op::LoadProp {
+                object: p0_ce3,
+                name: s_sub,
+            },
+        )
+        .1;
+        let _ = emit_val(
+            &mut m,
+            b_ce3_entry,
+            Op::LoadProp {
+                object: v_sub_c,
+                name: s_bar,
+            },
+        );
+        emit_cond_branch(&mut m, b_ce3_entry, p_cond_ce3, b_ce3_left, b_ce3_right);
+        let v_ns_c = emit_val(&mut m, b_ce3_left, Op::GetModuleNamespace { index: 2 }).1;
+        emit_void(
+            &mut m,
+            b_ce3_left,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: v_ns_c,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        emit_branch(&mut m, b_ce3_left, b_ce3_merge);
+        emit_void(
+            &mut m,
+            b_ce3_right,
+            Op::PutLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                value: v_sub_c,
+                kind: LexEnvKind::Plain,
+            },
+        );
+        emit_branch(&mut m, b_ce3_right, b_ce3_merge);
+        let v_get_c = emit_val(
+            &mut m,
+            b_ce3_merge,
+            Op::GetLexVar {
+                env: EnvBase::Current,
+                level: 0,
+                slot: 0,
+                kind: LexEnvKind::Plain,
+            },
+        )
+        .1;
+        let _ = emit_val(
+            &mut m,
+            b_ce3_merge,
+            Op::LoadProp {
+                object: v_get_c,
+                name: s_z,
+            },
+        );
+        emit_void(&mut m, b_ce3_merge, Op::Return { value: None });
+
+        let rep = verify_module(&m);
+        assert!(rep.is_ok(), "{rep:?}");
+
+        let peeled = PeeledVals::build(&m);
+        let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+        let lex_env = StaticLexEnvIndex::build(&m, &links);
+        let ns_carriers = NamespaceCarrierIndex::build(&peeled, &m, &links, &lex_env, None, false);
+
+        assert!(
+            ns_carriers.is_open_exported_slot(ModuleSlotRef {
+                class_id: c_mod_a,
+                slot: 0,
+            }),
+            "ModA slot 0 must be marked open when merged with LoadProp(Param(0), \"sub\") having a chained LoadProp"
+        );
+        assert!(
+            ns_carriers.is_open_exported_slot(ModuleSlotRef {
+                class_id: c_mod_b,
+                slot: 0,
+            }),
+            "ModB slot 0 must be marked open when merged with LoadProp(Phi([Param(0), Param(1)]), \"sub\")"
+        );
+        assert!(
+            ns_carriers.is_open_exported_slot(ModuleSlotRef {
+                class_id: c_mod_c,
+                slot: 0,
+            }),
+            "ModC slot 0 must be marked open when merged in a lexical slot with a chained non-namespace LoadProp"
+        );
+
+        // Clean namespaces (`ModClean` and its re-exported `ModSubClean`) must remain closed
+        // and resolve exact multi-hop exported `ModuleSlotRef`s.
+        assert!(!ns_carriers.is_open_exported_slot(ModuleSlotRef {
+            class_id: c_mod_clean,
+            slot: 0,
+        }));
+        assert!(!ns_carriers.is_open_exported_slot(ModuleSlotRef {
+            class_id: c_mod_clean,
+            slot: 1,
+        }));
+        assert!(!ns_carriers.is_open_exported_slot(ModuleSlotRef {
+            class_id: c_mod_sub_clean,
+            slot: 0,
+        }));
+        let lu = ns_carriers
+            .resolve_export_lookup(&peeled, &m, &links, &op_clean_leaf)
+            .expect("resolve multi-hop clean.subNs.leaf export lookup");
+        assert!(!lu.ext_unresolved);
+        assert_eq!(
+            lu.slots.as_slice(),
+            &[ModuleSlotRef {
+                class_id: c_mod_sub_clean,
+                slot: 0,
+            }]
+        );
     }
 }

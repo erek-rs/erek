@@ -66,9 +66,9 @@ pub use reactive::{
     AttachedClassAccessor, CandChannelHandleCall, CandChannelOp, ChannelApiCall,
     ChannelCanaryPolicy, ChannelDomain, ChannelRegistry, ContextProvideSite,
     DYNAMIC_CONTEXT_CHANNEL_SYM, DataSourceIterCall, DataSourceMethodKind, DeclareWatchCall,
-    LifecycleMethod, ReactiveAccessorBridge, ReactiveModelIndex, ReactiveWrapperKind,
-    RecognizedReactiveGetter, ViewLifecycleEntry, ViewParamSyncCall, ViewRenderCall,
-    WrapperCallSite, WrapperMethodOp, WrapperMethodSite,
+    LifecycleMethod, ReactiveAccessorBridge, ReactiveMemberIndex, ReactiveModelIndex,
+    ReactiveWrapperKind, RecognizedReactiveGetter, ViewLifecycleEntry, ViewParamSyncCall,
+    ViewRenderCall, WrapperCallSite, WrapperMethodOp, WrapperMethodSite,
 };
 
 /// The targets of one call site.

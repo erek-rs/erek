@@ -1400,9 +1400,25 @@ impl<'m> TaintProblem<'m> {
         };
         {
             let mut reactive = std::mem::replace(&mut self.reactive, empty_boxed_reactive());
-            reactive.prune_body_resolved_calls(self.reactive_model.as_deref(), |iid| {
-                self.call_has_body_callee(iid)
-            });
+            reactive.prune_body_resolved_calls_with_completeness(
+                self.reactive_model.as_deref(),
+                |iid| self.call_has_body_callee(iid),
+                |iid| {
+                    self.callgraph.edge_at(iid).is_some_and(|edge| {
+                        edge.resolution_complete
+                            && self
+                                .callgraph
+                                .callees_of_call_at(iid)
+                                .iter()
+                                .chain(self.require_module_edges.get(&iid).into_iter().flatten())
+                                .all(|&f| {
+                                    self.module
+                                        .func(f)
+                                        .is_some_and(|fd| !fd.is_external && !fd.blocks.is_empty())
+                                })
+                    })
+                },
+            );
             reactive.rebuild_derived_channel_tables();
             reactive.rebuild_call_bits(module.insts.len());
             self.reactive = reactive;

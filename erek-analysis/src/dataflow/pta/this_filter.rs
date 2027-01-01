@@ -16,15 +16,17 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use erek_ir::collections::{BitSet, DetKey, Worklist};
+use erek_ir::collections::BitSet;
+use erek_ir::query::{CarrierPolicy, ValueRoots};
 use erek_ir::{
-    BlockId, CallKind, ClassId, ConstView, FuncId, FunctionKind, InstId, Module, Op, Sym, ValueDef,
-    ValueId,
+    BlockId, CallKind, ConstView, FuncId, FunctionKind, InstId, LexEnvKind, Module, Op, Sym,
+    ValueDef, ValueId,
 };
 
 use crate::callgraph::{CallGraph, CallTargets, ReactiveModelIndex};
 use crate::dataflow::callable::{classify_dyn_prop_key, const_string_sym, definitely_not_callable};
 use crate::dataflow::heap::{FieldKey, peel_movs};
+use crate::dataflow::slot_flow::{May, MayDomain, OpenFlags, SlotFlow, SlotFlowBuilder, SlotKey};
 use crate::frame::frame_slots_of;
 use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 
@@ -34,7 +36,7 @@ use super::scan::{
     class_named_methods, is_numeric_prop_sym, is_pure_primitive_op, is_super_call_kind,
 };
 use super::solver::{FireStep, Pta};
-use super::{LexKindKey, Obj, ObjLoc, Ptr};
+use super::{Obj, ObjLoc, Ptr};
 
 /// Precomputed static eligibility and class-dispatch index for [`Handler::FilterThis`].
 #[derive(Default)]
@@ -260,105 +262,10 @@ fn ctor_has_no_custom_return(
     true
 }
 
-/// Grounded 3-point monotone class-carrier lattice (`Unreached < Exact(c) < Poisoned`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum MustClsState {
-    #[default]
-    Unreached,
-    Exact(InstId),
-    Poisoned,
-}
-
-impl MustClsState {
-    #[inline]
-    fn join(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Poisoned, _) | (_, Self::Poisoned) => Self::Poisoned,
-            (Self::Unreached, x) | (x, Self::Unreached) => x,
-            (Self::Exact(a), Self::Exact(b)) if a == b => Self::Exact(a),
-            (Self::Exact(_), Self::Exact(_)) => Self::Poisoned,
-        }
-    }
-
-    #[inline]
-    fn join_from(&mut self, other: Self) -> bool {
-        let merged = self.join(other);
-        if merged != *self {
-            *self = merged;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-struct ConsumerIndex<K> {
-    edges: DetHashMap<K, Vec<u32>>,
-}
-
-impl<K: DetKey + Eq + std::hash::Hash> ConsumerIndex<K> {
-    #[inline]
-    fn new() -> Self {
-        Self {
-            edges: DetHashMap::default(),
-        }
-    }
-
-    /// Record `consumer` in monotonically non-decreasing carrier-index order (`N20`).
-    #[inline]
-    fn add(&mut self, key: K, consumer: u32) {
-        let list = self.edges.entry(key).or_default();
-        if list.last() != Some(&consumer) {
-            debug_assert!(list.last().is_none_or(|&prev| prev < consumer));
-            list.push(consumer);
-        }
-    }
-
-    #[inline]
-    fn wake(&self, key: &K, worklist: &mut Worklist<u32>) {
-        if let Some(consumers) = self.edges.get(key) {
-            for &cn in consumers {
-                worklist.push(cn);
-            }
-        }
-    }
-}
-
-#[inline]
-fn read_must_cls_state(states: &[MustClsState], v: ValueId) -> MustClsState {
-    states
-        .get(v.index())
-        .copied()
-        .unwrap_or(MustClsState::Poisoned)
-}
-
-fn eval_all_slots_exact(states: impl IntoIterator<Item = MustClsState>) -> MustClsState {
-    let mut exact_cls: Option<InstId> = None;
-    let mut saw_any = false;
-    let mut saw_unreached = false;
-    for st in states {
-        saw_any = true;
-        match st {
-            MustClsState::Poisoned => return MustClsState::Poisoned,
-            MustClsState::Unreached => saw_unreached = true,
-            MustClsState::Exact(cs) => match exact_cls {
-                None => exact_cls = Some(cs),
-                Some(prev) if prev == cs => {}
-                Some(_) => return MustClsState::Poisoned,
-            },
-        }
-    }
-    match (saw_any, saw_unreached, exact_cls) {
-        (false, _, _) => MustClsState::Poisoned,
-        (true, false, Some(cs)) => MustClsState::Exact(cs),
-        _ => MustClsState::Unreached,
-    }
-}
-
 pub(super) struct MustClsTables {
     pub(super) must_cls: DetHashMap<ValueId, InstId>,
-    lex_cls: DetHashMap<(InstId, u16), MustClsState>,
-    mod_cls: DetHashMap<ModuleSlotRef, MustClsState>,
+    cls_flow: SlotFlow<May<InstId>>,
+    roots: ValueRoots,
 }
 
 pub(super) fn compute_must_cls(
@@ -368,13 +275,9 @@ pub(super) fn compute_must_cls(
     env_stack_at: &[Arc<EnvState>],
 ) -> MustClsTables {
     let num_values = module.values.len();
-    let mut val_state = vec![MustClsState::Poisoned; num_values];
+    let roots = ValueRoots::build(module, CarrierPolicy::HOLE_GUARDS);
     let mut seen_defs = BitSet::new(num_values);
-    let mut is_base_cls_val = BitSet::new(num_values);
-    let mut is_carrier_val = BitSet::new(num_values);
-    let mut tracked_vals: Vec<ValueId> = Vec::new();
-    let mut carrier_insts: Vec<(ClassId, InstId)> = Vec::new();
-    let mut unknown_lex_puts: DetHashSet<(ClassId, LexKindKey, u16)> = DetHashSet::default();
+    let mut builder: SlotFlowBuilder<May<InstId>> = SlotFlowBuilder::new();
 
     for fd in &module.functions {
         if fd.is_bodyless() || fd.blocks.is_empty() {
@@ -392,9 +295,7 @@ pub(super) fn compute_must_cls(
                     && !seen_defs.set(r.index())
                 {
                     first_def = false;
-                    is_base_cls_val.clear(r.index());
-                    is_carrier_val.clear(r.index());
-                    val_state[r.index()] = MustClsState::Poisoned;
+                    builder.poison_duplicate_value(r, May::open(OpenFlags::ESCAPED));
                 }
                 match &inst.op {
                     Op::DefineClass(_) | Op::DefineSendableClass(_) => {
@@ -402,27 +303,38 @@ pub(super) fn compute_must_cls(
                             && let Some(r) = inst.result
                             && r.index() < num_values
                         {
-                            is_base_cls_val.set(r.index());
-                            val_state[r.index()] = MustClsState::Exact(iid);
-                            tracked_vals.push(r);
+                            builder.seed_base_value(r, May::singleton(iid));
                         }
                     }
-                    Op::Call { .. } if !reactive.is_observed_decorator_call(iid) => {}
-                    Op::Mov { .. }
-                    | Op::ThrowUndefinedIfHole { .. }
-                    | Op::ThrowUndefinedIfHoleWithName { .. }
-                    | Op::Phi { .. }
-                    | Op::GetLexVar { .. }
-                    | Op::LoadModuleVar { .. }
-                    | Op::Call { .. } => {
+                    Op::Call { args, .. } => {
+                        if reactive.is_observed_decorator_call(iid)
+                            && first_def
+                            && let Some(r) = inst.result
+                            && r.index() < num_values
+                        {
+                            if let [arg0] = args.as_slice() {
+                                builder.add_copy(*arg0, r);
+                            } else {
+                                builder.seed(SlotKey::Value(r), May::open(OpenFlags::ESCAPED));
+                            }
+                        }
+                    }
+                    Op::Mov { src }
+                    | Op::ThrowUndefinedIfHole { value: src, .. }
+                    | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
                         if first_def
                             && let Some(r) = inst.result
                             && r.index() < num_values
                         {
-                            is_carrier_val.set(r.index());
-                            val_state[r.index()] = MustClsState::Unreached;
-                            tracked_vals.push(r);
-                            carrier_insts.push((fd.class_id, iid));
+                            builder.add_copy(*src, r);
+                        }
+                    }
+                    Op::Phi { entries } => {
+                        if first_def
+                            && let Some(r) = inst.result
+                            && r.index() < num_values
+                        {
+                            builder.add_phi(entries, r);
                         }
                     }
                     Op::PutLexVar {
@@ -432,20 +344,96 @@ pub(super) fn compute_must_cls(
                         kind,
                         ..
                     } => {
+                        if *kind == LexEnvKind::Patch {
+                            continue;
+                        }
                         let entry_opt = env_stack_at
                             .get(iid.index())
                             .and_then(|es| es.chain(*kind))
                             .and_then(|ch| ch.at_level(*level));
-                        if entry_opt.is_none_or(|e| e.unknown || e.sites.is_empty()) {
-                            unknown_lex_puts.insert((fd.class_id, LexKindKey::from(*kind), *slot));
-                        } else if !is_nullish_const(module, *value) {
-                            carrier_insts.push((fd.class_id, iid));
+                        if let Some(entry) = entry_opt.filter(|e| !e.unknown && !e.sites.is_empty())
+                        {
+                            let eids: Vec<u32> = entry.sites.iter().map(|s| s.raw()).collect();
+                            builder.add_lex_put_eids(
+                                module,
+                                &roots,
+                                fd.class_id,
+                                *kind,
+                                *slot,
+                                *value,
+                                &eids,
+                            );
+                        } else {
+                            builder.add_lex_put_eids(
+                                module,
+                                &roots,
+                                fd.class_id,
+                                *kind,
+                                *slot,
+                                *value,
+                                &[],
+                            );
+                            builder.seed(
+                                SlotKey::UnmappedRecordPut {
+                                    class_id: fd.class_id,
+                                    kind: *kind,
+                                    slot: *slot,
+                                },
+                                May::open(OpenFlags::ESCAPED),
+                            );
                         }
                     }
-                    Op::StoreModuleVar { value, .. }
-                        if links.has_multi_record_esm() && !is_nullish_const(module, *value) =>
-                    {
-                        carrier_insts.push((fd.class_id, iid));
+                    Op::GetLexVar {
+                        level, slot, kind, ..
+                    } => {
+                        if first_def
+                            && let Some(r) = inst.result
+                            && r.index() < num_values
+                        {
+                            let entry_opt = (*kind != LexEnvKind::Patch)
+                                .then(|| {
+                                    env_stack_at
+                                        .get(iid.index())
+                                        .and_then(|es| es.chain(*kind))
+                                        .and_then(|ch| ch.at_level(*level))
+                                })
+                                .flatten()
+                                .filter(|e| !e.unknown && !e.sites.is_empty());
+                            if let Some(entry) = entry_opt {
+                                let eids: Vec<u32> = entry.sites.iter().map(|s| s.raw()).collect();
+                                builder.add_lex_get_eids(
+                                    fd.class_id,
+                                    *kind,
+                                    *slot,
+                                    false,
+                                    r,
+                                    &eids,
+                                );
+                            } else {
+                                builder.seed(SlotKey::Value(r), May::open(OpenFlags::ESCAPED));
+                            }
+                        }
+                    }
+                    Op::StoreModuleVar { index, value } if links.has_multi_record_esm() => {
+                        builder.add_module_store(module, &roots, fd.class_id, *index, *value);
+                    }
+                    Op::LoadModuleVar { index, kind } => {
+                        if first_def
+                            && let Some(r) = inst.result
+                            && r.index() < num_values
+                        {
+                            if links.has_multi_record_esm() {
+                                builder.add_module_load(
+                                    links,
+                                    fd.class_id,
+                                    *index,
+                                    kind.is_local(),
+                                    r,
+                                );
+                            } else {
+                                builder.seed(SlotKey::Value(r), May::open(OpenFlags::ESCAPED));
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -453,310 +441,25 @@ pub(super) fn compute_must_cls(
         }
     }
 
-    let mut val_consumers: ConsumerIndex<ValueId> = ConsumerIndex::new();
-    let mut lex_consumers: ConsumerIndex<(InstId, u16)> = ConsumerIndex::new();
-    let mut mod_consumers: ConsumerIndex<ModuleSlotRef> = ConsumerIndex::new();
-    let mut multi_slot_load_carriers: Vec<u32> = Vec::new();
-    let mut worklist: Worklist<u32> = Worklist::with_domain(carrier_insts.len());
-
-    for (idx, &(class_id, iid)) in carrier_insts.iter().enumerate() {
-        let Ok(cn) = u32::try_from(idx) else {
-            continue;
-        };
-        if cn == u32::MAX {
-            continue;
-        }
-        worklist.push(cn);
-        let Some(inst) = module.inst(iid) else {
-            continue;
-        };
-        match &inst.op {
-            Op::Mov { src }
-            | Op::ThrowUndefinedIfHole { value: src, .. }
-            | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
-                if is_carrier_val.contains(src.index()) {
-                    val_consumers.add(*src, cn);
-                }
-            }
-            Op::Phi { entries } => {
-                for entry in entries {
-                    if !is_nullish_const(module, entry.value)
-                        && is_carrier_val.contains(entry.value.index())
-                    {
-                        val_consumers.add(entry.value, cn);
-                    }
-                }
-            }
-            Op::Call { args, .. } if reactive.is_observed_decorator_call(iid) => {
-                if let [arg0] = args.as_slice()
-                    && is_carrier_val.contains(arg0.index())
-                {
-                    val_consumers.add(*arg0, cn);
-                }
-            }
-            Op::PutLexVar { value, .. } | Op::StoreModuleVar { value, .. } => {
-                if is_carrier_val.contains(value.index()) {
-                    val_consumers.add(*value, cn);
-                }
-            }
-            Op::GetLexVar {
-                level, slot, kind, ..
-            } => {
-                let unk_key = (class_id, LexKindKey::from(*kind), *slot);
-                if !unknown_lex_puts.contains(&unk_key)
-                    && let Some(entry) = env_stack_at
-                        .get(iid.index())
-                        .and_then(|es| es.chain(*kind))
-                        .and_then(|ch| ch.at_level(*level))
-                    && !entry.unknown
-                    && !entry.sites.is_empty()
-                {
-                    for &es in &entry.sites {
-                        lex_consumers.add((es, *slot), cn);
-                    }
-                    if entry.sites.len() > 1 {
-                        multi_slot_load_carriers.push(cn);
-                    }
-                }
-            }
-            Op::LoadModuleVar { index, kind } if links.has_multi_record_esm() => {
-                if kind.is_local() {
-                    mod_consumers.add(
-                        ModuleSlotRef {
-                            class_id,
-                            slot: *index,
-                        },
-                        cn,
-                    );
-                } else if let Some(t) = links.external_load(class_id, *index)
-                    && !t.unresolved_external
-                    && t.namespace_classes.is_empty()
-                    && !t.slots.is_empty()
-                {
-                    for &sr in &t.slots {
-                        mod_consumers.add(sr, cn);
-                    }
-                    if t.slots.len() > 1 {
-                        multi_slot_load_carriers.push(cn);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut lex_cls: DetHashMap<(InstId, u16), MustClsState> = DetHashMap::default();
-    let mut mod_cls: DetHashMap<ModuleSlotRef, MustClsState> = DetHashMap::default();
-
-    loop {
-        while let Some(cn) = worklist.pop() {
-            let (class_id, iid) = carrier_insts[cn as usize];
-            let Some(inst) = module.inst(iid) else {
-                continue;
-            };
-            match &inst.op {
-                Op::PutLexVar {
-                    level,
-                    slot,
-                    value,
-                    kind,
-                    ..
-                } => {
-                    let val_st = read_must_cls_state(&val_state, *value);
-                    if val_st != MustClsState::Unreached
-                        && let Some(entry) = env_stack_at
-                            .get(iid.index())
-                            .and_then(|es| es.chain(*kind))
-                            .and_then(|ch| ch.at_level(*level))
-                        && !entry.unknown
-                    {
-                        for &es in &entry.sites {
-                            let key = (es, *slot);
-                            if lex_cls.entry(key).or_default().join_from(val_st) {
-                                lex_consumers.wake(&key, &mut worklist);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                Op::StoreModuleVar { index, value } if links.has_multi_record_esm() => {
-                    let val_st = read_must_cls_state(&val_state, *value);
-                    if val_st != MustClsState::Unreached {
-                        let sr = ModuleSlotRef {
-                            class_id,
-                            slot: *index,
-                        };
-                        if mod_cls.entry(sr).or_default().join_from(val_st) {
-                            mod_consumers.wake(&sr, &mut worklist);
-                        }
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-            let Some(r) = inst.result else {
-                continue;
-            };
-            if is_base_cls_val.contains(r.index()) {
-                continue;
-            }
-            let next = match &inst.op {
-                Op::Mov { src }
-                | Op::ThrowUndefinedIfHole { value: src, .. }
-                | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
-                    read_must_cls_state(&val_state, *src)
-                }
-                Op::Phi { entries } => {
-                    let mut acc = MustClsState::Unreached;
-                    let mut saw_non_nullish = false;
-                    for entry in entries {
-                        if is_nullish_const(module, entry.value) {
-                            continue;
-                        }
-                        saw_non_nullish = true;
-                        acc = acc.join(read_must_cls_state(&val_state, entry.value));
-                        if acc == MustClsState::Poisoned {
-                            break;
-                        }
-                    }
-                    if saw_non_nullish {
-                        acc
-                    } else {
-                        MustClsState::Poisoned
-                    }
-                }
-                Op::Call { args, .. } if reactive.is_observed_decorator_call(iid) => {
-                    match args.as_slice() {
-                        [arg0] => read_must_cls_state(&val_state, *arg0),
-                        _ => MustClsState::Poisoned,
-                    }
-                }
-                Op::GetLexVar {
-                    level, slot, kind, ..
-                } => {
-                    let unk_key = (class_id, LexKindKey::from(*kind), *slot);
-                    if unknown_lex_puts.contains(&unk_key) {
-                        MustClsState::Poisoned
-                    } else if let Some(entry) = env_stack_at
-                        .get(iid.index())
-                        .and_then(|es| es.chain(*kind))
-                        .and_then(|ch| ch.at_level(*level))
-                        && !entry.unknown
-                        && !entry.sites.is_empty()
-                    {
-                        eval_all_slots_exact(
-                            entry
-                                .sites
-                                .iter()
-                                .map(|&es| lex_cls.get(&(es, *slot)).copied().unwrap_or_default()),
-                        )
-                    } else {
-                        MustClsState::Poisoned
-                    }
-                }
-                Op::LoadModuleVar { index, kind } => {
-                    let slot_st = |sr: ModuleSlotRef| {
-                        if links.stored_values(sr).is_empty() {
-                            MustClsState::Poisoned
-                        } else {
-                            mod_cls.get(&sr).copied().unwrap_or_default()
-                        }
-                    };
-                    if !links.has_multi_record_esm() {
-                        MustClsState::Poisoned
-                    } else if kind.is_local() {
-                        slot_st(ModuleSlotRef {
-                            class_id,
-                            slot: *index,
-                        })
-                    } else if let Some(t) = links.external_load(class_id, *index)
-                        && !t.unresolved_external
-                        && t.namespace_classes.is_empty()
-                        && !t.slots.is_empty()
-                    {
-                        eval_all_slots_exact(t.slots.iter().copied().map(slot_st))
-                    } else {
-                        MustClsState::Poisoned
-                    }
-                }
-                _ => continue,
-            };
-            if let Some(dst) = val_state.get_mut(r.index())
-                && dst.join_from(next)
-            {
-                val_consumers.wake(&r, &mut worklist);
-            }
-        }
-
-        // Promote multi-slot `GetLexVar` / `LoadModuleVar` loads that stay `Unreached`
-        // at fixed point despite at least one `Exact(c)` slot (their remaining `Unreached`
-        // slot(s) have zero grounded writers anywhere in the module).
-        let mut promoted_mixed = false;
-        for &cn in &multi_slot_load_carriers {
-            let (class_id, iid) = carrier_insts[cn as usize];
-            let Some(inst) = module.inst(iid) else {
-                continue;
-            };
-            let Some(r) = inst.result else {
-                continue;
-            };
-            if is_base_cls_val.contains(r.index())
-                || read_must_cls_state(&val_state, r) != MustClsState::Unreached
-            {
-                continue;
-            }
-            let has_any_exact = match &inst.op {
-                Op::GetLexVar {
-                    level, slot, kind, ..
-                } => env_stack_at
-                    .get(iid.index())
-                    .and_then(|es| es.chain(*kind))
-                    .and_then(|ch| ch.at_level(*level))
-                    .is_some_and(|entry| {
-                        entry.sites.iter().any(|&es| {
-                            matches!(lex_cls.get(&(es, *slot)), Some(MustClsState::Exact(_)))
-                        })
-                    }),
-                Op::LoadModuleVar { index, kind }
-                    if links.has_multi_record_esm() && !kind.is_local() =>
-                {
-                    links.external_load(class_id, *index).is_some_and(|t| {
-                        t.slots
-                            .iter()
-                            .any(|sr| matches!(mod_cls.get(sr), Some(MustClsState::Exact(_))))
-                    })
-                }
-                _ => false,
-            };
-            if has_any_exact
-                && let Some(dst) = val_state.get_mut(r.index())
-                && dst.join_from(MustClsState::Poisoned)
-            {
-                promoted_mixed = true;
-                val_consumers.wake(&r, &mut worklist);
-            }
-        }
-        if !promoted_mixed {
-            break;
-        }
-    }
-
+    let domain: MayDomain<InstId> = MayDomain::closed_world(1);
+    let cls_flow = builder.solve(module, &roots, &domain);
     let mut must_cls: DetHashMap<ValueId, InstId> = DetHashMap::default();
-    for &r in &tracked_vals {
-        if let MustClsState::Exact(cs) = read_must_cls_state(&val_state, r) {
+    for (r, fact) in cls_flow.iter_values() {
+        if let Some(cs) = fact.exact_copied() {
             must_cls.insert(r, cs);
         }
     }
 
     MustClsTables {
         must_cls,
-        lex_cls,
-        mod_cls,
+        cls_flow,
+        roots,
     }
 }
 
 fn compute_proto_to_cls(
     module: &Module,
+    roots: &ValueRoots,
     must_cls: &DetHashMap<ValueId, InstId>,
 ) -> DetHashMap<ValueId, InstId> {
     if must_cls.is_empty() {
@@ -764,9 +467,8 @@ fn compute_proto_to_cls(
     }
     let num_values = module.values.len();
     let mut seen_defs = BitSet::new(num_values);
-    let mut dup_defs = BitSet::new(num_values);
-    let mut proto_seeds: Vec<(ValueId, InstId)> = Vec::new();
-    let mut proto_relays: Vec<InstId> = Vec::new();
+    let mut builder: SlotFlowBuilder<May<InstId>> = SlotFlowBuilder::new();
+    let mut has_proto_seed = false;
 
     for fd in &module.functions {
         if fd.is_bodyless() || fd.blocks.is_empty() {
@@ -782,7 +484,7 @@ fn compute_proto_to_cls(
                     && r.index() < num_values
                     && !seen_defs.set(r.index())
                 {
-                    dup_defs.set(r.index());
+                    builder.poison_duplicate_value(r, May::open(OpenFlags::ESCAPED));
                     continue;
                 }
                 match &inst.op {
@@ -795,17 +497,24 @@ fn compute_proto_to_cls(
                             && let Some(&cls_site) =
                                 must_cls.get(object).or_else(|| must_cls.get(&pobj))
                         {
-                            proto_seeds.push((r, cls_site));
+                            builder.seed_base_value(r, May::singleton(cls_site));
+                            has_proto_seed = true;
                         }
                     }
-                    Op::Mov { .. }
-                    | Op::ThrowUndefinedIfHole { .. }
-                    | Op::ThrowUndefinedIfHoleWithName { .. }
-                    | Op::Phi { .. } => {
+                    Op::Mov { src }
+                    | Op::ThrowUndefinedIfHole { value: src, .. }
+                    | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
                         if let Some(r) = inst.result
                             && r.index() < num_values
                         {
-                            proto_relays.push(iid);
+                            builder.add_copy(*src, r);
+                        }
+                    }
+                    Op::Phi { entries } => {
+                        if let Some(r) = inst.result
+                            && r.index() < num_values
+                        {
+                            builder.add_phi(entries, r);
                         }
                     }
                     _ => {}
@@ -814,113 +523,16 @@ fn compute_proto_to_cls(
         }
     }
 
-    if proto_seeds.is_empty() {
+    if !has_proto_seed {
         return DetHashMap::default();
     }
 
-    let mut proto_state = vec![MustClsState::Poisoned; num_values];
-    let mut is_proto_seed = BitSet::new(num_values);
-    let mut is_proto_relay_val = BitSet::new(num_values);
-    let mut tracked_proto_vals: Vec<ValueId> = Vec::new();
-
-    for &(val, cls_site) in &proto_seeds {
-        let idx = val.index();
-        if dup_defs.contains(idx) {
-            is_proto_seed.clear(idx);
-            proto_state[idx] = MustClsState::Poisoned;
-        } else if is_proto_seed.set(idx) {
-            proto_state[idx] = MustClsState::Exact(cls_site);
-            tracked_proto_vals.push(val);
-        }
-    }
-
-    for &iid in &proto_relays {
-        if let Some(r) = module.inst(iid).and_then(|i| i.result)
-            && !dup_defs.contains(r.index())
-            && !is_proto_seed.contains(r.index())
-            && is_proto_relay_val.set(r.index())
-        {
-            proto_state[r.index()] = MustClsState::Unreached;
-            tracked_proto_vals.push(r);
-        }
-    }
-
-    let mut proto_consumers: ConsumerIndex<ValueId> = ConsumerIndex::new();
-    let mut proto_wl: Worklist<u32> = Worklist::with_domain(proto_relays.len());
-
-    for (idx, &iid) in proto_relays.iter().enumerate() {
-        let Ok(rn) = u32::try_from(idx) else {
-            continue;
-        };
-        if rn == u32::MAX {
-            continue;
-        }
-        proto_wl.push(rn);
-        let Some(inst) = module.inst(iid) else {
-            continue;
-        };
-        match &inst.op {
-            Op::Mov { src }
-            | Op::ThrowUndefinedIfHole { value: src, .. }
-            | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
-                if is_proto_relay_val.contains(src.index()) {
-                    proto_consumers.add(*src, rn);
-                }
-            }
-            Op::Phi { entries } => {
-                for entry in entries {
-                    if is_proto_relay_val.contains(entry.value.index()) {
-                        proto_consumers.add(entry.value, rn);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    while let Some(rn) = proto_wl.pop() {
-        let iid = proto_relays[rn as usize];
-        let Some(inst) = module.inst(iid) else {
-            continue;
-        };
-        let Some(r) = inst.result else {
-            continue;
-        };
-        if is_proto_seed.contains(r.index()) {
-            continue;
-        }
-        let next = match &inst.op {
-            Op::Mov { src }
-            | Op::ThrowUndefinedIfHole { value: src, .. }
-            | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
-                read_must_cls_state(&proto_state, *src)
-            }
-            Op::Phi { entries } => {
-                if entries.is_empty() {
-                    MustClsState::Poisoned
-                } else {
-                    let mut acc = MustClsState::Unreached;
-                    for entry in entries {
-                        acc = acc.join(read_must_cls_state(&proto_state, entry.value));
-                        if acc == MustClsState::Poisoned {
-                            break;
-                        }
-                    }
-                    acc
-                }
-            }
-            _ => continue,
-        };
-        if let Some(dst) = proto_state.get_mut(r.index())
-            && dst.join_from(next)
-        {
-            proto_consumers.wake(&r, &mut proto_wl);
-        }
-    }
-
+    let domain: MayDomain<InstId> =
+        MayDomain::closed_world(1).with_nullish_flags(OpenFlags::NULLISH);
+    let proto_flow = builder.solve(module, roots, &domain);
     let mut proto_to_cls: DetHashMap<ValueId, InstId> = DetHashMap::default();
-    for &r in &tracked_proto_vals {
-        if let MustClsState::Exact(cs) = read_must_cls_state(&proto_state, r) {
+    for (r, fact) in proto_flow.iter_values() {
+        if let Some(cs) = fact.exact_copied() {
             proto_to_cls.insert(r, cs);
         }
     }
@@ -951,13 +563,13 @@ impl ThisFilterIndex {
         //    `Phi`, `@Observed(Cls)`, `PutLexVar`->`GetLexVar`, and `StoreModuleVar`->`LoadModuleVar`.
         let MustClsTables {
             must_cls,
-            lex_cls,
-            mod_cls,
+            cls_flow,
+            roots,
         } = compute_must_cls(module, links, reactive, env_stack_at);
 
         // 2. Order-independent worklist tracking of `Cls.prototype` SSA values
         //    (`proto_to_cls`) and static instance methods & accessors per `(cls_site, prop)`.
-        let proto_to_cls = compute_proto_to_cls(module, &must_cls);
+        let proto_to_cls = compute_proto_to_cls(module, &roots, &must_cls);
 
         let mut methods_tmp: HashMap<(InstId, Sym), Vec<FuncId>> = HashMap::new();
         let mut class_inst_has_accessor: HashSet<(InstId, Sym)> = HashSet::new();
@@ -1016,7 +628,7 @@ impl ThisFilterIndex {
                 class_inst_has_accessor.insert((cls_site, prop));
             }
         }
-        for grp in &reactive.const_strings.shared_accessor_groups {
+        for grp in &reactive.member_index.shared_accessor_groups {
             for &gf in grp.getters.iter() {
                 non_exclusive_funcs.insert(gf);
             }
@@ -1084,57 +696,45 @@ impl ThisFilterIndex {
         if (!untracked_fn_proto_vals.is_empty() || !instance_proto_vals.is_empty())
             && !proto_copy_relays.is_empty()
         {
-            let mut copy_consumers: ConsumerIndex<ValueId> = ConsumerIndex::new();
-            let mut copy_wl: Worklist<u32> = Worklist::with_domain(proto_copy_relays.len());
-            for (idx, &iid) in proto_copy_relays.iter().enumerate() {
-                let Ok(rn) = u32::try_from(idx) else { continue };
-                if rn == u32::MAX {
-                    continue;
-                }
+            let mut copy_builder: SlotFlowBuilder<May<u8>> = SlotFlowBuilder::new();
+            let mut sorted_untracked: Vec<ValueId> =
+                untracked_fn_proto_vals.iter().copied().collect();
+            sorted_untracked.sort_unstable();
+            for v in sorted_untracked {
+                copy_builder.seed(SlotKey::Value(v), May::singleton(0u8));
+            }
+            let mut sorted_instance: Vec<ValueId> = instance_proto_vals.iter().copied().collect();
+            sorted_instance.sort_unstable();
+            for v in sorted_instance {
+                copy_builder.seed(SlotKey::Value(v), May::singleton(1u8));
+            }
+            for &iid in &proto_copy_relays {
                 let Some(inst) = module.inst(iid) else {
                     continue;
                 };
-                let mut link_src = |src: ValueId| {
-                    copy_consumers.add(src, rn);
-                    if untracked_fn_proto_vals.contains(&src) || instance_proto_vals.contains(&src)
-                    {
-                        copy_wl.push(rn);
-                    }
+                let Some(r) = inst.result else {
+                    continue;
                 };
                 match &inst.op {
                     Op::Mov { src }
                     | Op::ThrowUndefinedIfHole { value: src, .. }
-                    | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => link_src(*src),
-                    Op::Phi { entries } => entries.iter().for_each(|e| link_src(e.value)),
+                    | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                        copy_builder.add_copy(*src, r);
+                    }
+                    Op::Phi { entries } => {
+                        copy_builder.add_phi(entries, r);
+                    }
                     _ => {}
                 }
             }
-            while let Some(rn) = copy_wl.pop() {
-                let Some(inst) = module.inst(proto_copy_relays[rn as usize]) else {
-                    continue;
-                };
-                let Some(r) = inst.result else { continue };
-                let (add_u, add_i) = match &inst.op {
-                    Op::Mov { src }
-                    | Op::ThrowUndefinedIfHole { value: src, .. }
-                    | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => (
-                        untracked_fn_proto_vals.contains(src),
-                        instance_proto_vals.contains(src),
-                    ),
-                    Op::Phi { entries } => (
-                        entries
-                            .iter()
-                            .any(|e| untracked_fn_proto_vals.contains(&e.value)),
-                        entries
-                            .iter()
-                            .any(|e| instance_proto_vals.contains(&e.value)),
-                    ),
-                    _ => continue,
-                };
-                if (add_u && untracked_fn_proto_vals.insert(r))
-                    | (add_i && instance_proto_vals.insert(r))
-                {
-                    copy_consumers.wake(&r, &mut copy_wl);
+            let copy_domain: MayDomain<u8> = MayDomain::forward_only(2);
+            let copy_flow = copy_builder.solve(module, &roots, &copy_domain);
+            for (val, fact) in copy_flow.iter_values() {
+                if fact.known.contains(&0u8) {
+                    untracked_fn_proto_vals.insert(val);
+                }
+                if fact.known.contains(&1u8) {
+                    instance_proto_vals.insert(val);
                 }
             }
         }
@@ -1488,17 +1088,25 @@ impl ThisFilterIndex {
                                                 !e.unknown
                                                     && !e.sites.is_empty()
                                                     && e.sites.iter().all(|&s| {
-                                                        lex_cls.get(&(s, *slot))
-                                                            == Some(&MustClsState::Exact(cls_site))
+                                                        cls_flow
+                                                            .get(SlotKey::Env {
+                                                                env_id: s.raw(),
+                                                                slot: *slot,
+                                                            })
+                                                            .and_then(May::exact_copied)
+                                                            == Some(cls_site)
                                                     })
                                             })
                                 }
                                 Op::StoreModuleVar { index, value } => {
                                     *value == ov
-                                        && mod_cls.get(&ModuleSlotRef {
-                                            class_id,
-                                            slot: *index,
-                                        }) == Some(&MustClsState::Exact(cls_site))
+                                        && cls_flow
+                                            .get(SlotKey::Module(ModuleSlotRef {
+                                                class_id,
+                                                slot: *index,
+                                            }))
+                                            .and_then(May::exact_copied)
+                                            == Some(cls_site)
                                 }
                                 _ => is_pure_primitive_op(module, &inst.op),
                             };

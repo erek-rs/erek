@@ -759,6 +759,14 @@ pub struct ModuleLinkTable {
     require_by_key: HashMap<String, Vec<FuncId>>,
     /// Owner `ClassId` → target `ModuleRecord::entry_func`.
     require_by_class: BTreeMap<ClassId, FuncId>,
+    /// Numeric `module_id` (`Cjs` / `Metro`) → registered [`ModuleRecordId`]s.
+    record_by_id: BTreeMap<u32, Vec<ModuleRecordId>>,
+    /// Exact `ModuleRecord::name` or owner `ClassData::{name, descriptor}` `Sym` → registered [`ModuleRecordId`]s.
+    record_by_sym: BTreeMap<Sym, Vec<ModuleRecordId>>,
+    /// Normalized specifier lookup keys → registered [`ModuleRecordId`]s.
+    record_by_key: HashMap<String, Vec<ModuleRecordId>>,
+    /// Non-global owner `ClassId` → registered [`ModuleRecordId`]s.
+    record_by_class: BTreeMap<ClassId, Vec<ModuleRecordId>>,
     /// `ModuleRecord::entry_func` → normalized logical path (for relative `require` in CJS/Metro).
     func_rel_path: BTreeMap<FuncId, String>,
     /// Static class descriptor / slash-path / dot-path lookup → `ClassId`
@@ -925,6 +933,22 @@ impl ModuleLinkTable {
                 std::mem::size_of::<(ClassId, FuncId)>(),
             ))
             .saturating_add(btree_bytes(
+                self.record_by_id.len(),
+                std::mem::size_of::<(u32, Vec<ModuleRecordId>)>(),
+            ))
+            .saturating_add(btree_bytes(
+                self.record_by_sym.len(),
+                std::mem::size_of::<(Sym, Vec<ModuleRecordId>)>(),
+            ))
+            .saturating_add(hash_bytes(
+                self.record_by_key.capacity(),
+                std::mem::size_of::<(String, Vec<ModuleRecordId>)>(),
+            ))
+            .saturating_add(btree_bytes(
+                self.record_by_class.len(),
+                std::mem::size_of::<(ClassId, Vec<ModuleRecordId>)>(),
+            ))
+            .saturating_add(btree_bytes(
                 self.func_rel_path.len(),
                 std::mem::size_of::<(FuncId, String)>(),
             ))
@@ -1008,6 +1032,32 @@ impl ModuleLinkTable {
             total = total
                 .saturating_add(key.capacity() as u128)
                 .saturating_add(vec_bytes(fids.capacity(), std::mem::size_of::<FuncId>()));
+        }
+        for rids in self.record_by_id.values() {
+            total = total.saturating_add(vec_bytes(
+                rids.capacity(),
+                std::mem::size_of::<ModuleRecordId>(),
+            ));
+        }
+        for rids in self.record_by_sym.values() {
+            total = total.saturating_add(vec_bytes(
+                rids.capacity(),
+                std::mem::size_of::<ModuleRecordId>(),
+            ));
+        }
+        for (key, rids) in &self.record_by_key {
+            total = total
+                .saturating_add(key.capacity() as u128)
+                .saturating_add(vec_bytes(
+                    rids.capacity(),
+                    std::mem::size_of::<ModuleRecordId>(),
+                ));
+        }
+        for rids in self.record_by_class.values() {
+            total = total.saturating_add(vec_bytes(
+                rids.capacity(),
+                std::mem::size_of::<ModuleRecordId>(),
+            ));
         }
         for path in self.func_rel_path.values() {
             total = total.saturating_add(path.capacity() as u128);
@@ -1681,8 +1731,13 @@ impl ModuleLinkTable {
         let mut require_by_sym: BTreeMap<Sym, Vec<FuncId>> = BTreeMap::new();
         let mut require_by_key: HashMap<String, Vec<FuncId>> = HashMap::new();
         let mut require_by_class: BTreeMap<ClassId, FuncId> = BTreeMap::new();
+        let mut record_by_id: BTreeMap<u32, Vec<ModuleRecordId>> = BTreeMap::new();
+        let mut record_by_sym: BTreeMap<Sym, Vec<ModuleRecordId>> = BTreeMap::new();
+        let mut record_by_key: HashMap<String, Vec<ModuleRecordId>> = HashMap::new();
+        let mut record_by_class: BTreeMap<ClassId, Vec<ModuleRecordId>> = BTreeMap::new();
         let mut func_rel_path: BTreeMap<FuncId, String> = BTreeMap::new();
-        for rec in &module.module_records {
+        for (ri, rec) in module.module_records.iter().enumerate() {
+            let rid_opt = u32::try_from(ri).ok().map(ModuleRecordId::new);
             let entry_fid = rec
                 .entry_func
                 .filter(|&fid| module.func(fid).is_some())
@@ -1690,6 +1745,50 @@ impl ModuleLinkTable {
                     rec.owner_class
                         .and_then(|cid| inits_of_class.get(&cid).and_then(|v| v.first().copied()))
                 });
+
+            if let Some(rid) = rid_opt {
+                match &rec.kind {
+                    ModuleRecordKind::Cjs {
+                        module_id: Some(mid),
+                    }
+                    | ModuleRecordKind::Metro { module_id: mid } => {
+                        push_unique_record(record_by_id.entry(*mid).or_default(), rid);
+                    }
+                    ModuleRecordKind::Cjs { module_id: None } | ModuleRecordKind::Esm(_) => {}
+                }
+                let mut register_record_sym = |sym: Sym| {
+                    let raw_sym_str = sym_str(module, sym);
+                    if raw_sym_str.is_empty() {
+                        return;
+                    }
+                    push_unique_record(record_by_sym.entry(sym).or_default(), rid);
+                    push_unique_record(
+                        record_by_key.entry(raw_sym_str.to_owned()).or_default(),
+                        rid,
+                    );
+                    let raw_clean = chain.strip_descriptor(raw_sym_str);
+                    if !raw_clean.is_empty() {
+                        push_unique_record(
+                            record_by_key.entry(raw_clean.to_owned()).or_default(),
+                            rid,
+                        );
+                        let norm = normalize_logical_path(raw_clean, &chain);
+                        for k in candidate_keys(raw_clean, &norm, &chain) {
+                            push_unique_record(record_by_key.entry(k).or_default(), rid);
+                        }
+                    }
+                };
+                register_record_sym(rec.name);
+                if let Some(cid) = rec.owner_class
+                    && let Some(cls) = module.class(cid)
+                    && !is_global_class(module, cls)
+                {
+                    push_unique_record(record_by_class.entry(cid).or_default(), rid);
+                    register_record_sym(cls.name);
+                    register_record_sym(cls.descriptor);
+                }
+            }
+
             let Some(efid) = entry_fid else {
                 continue;
             };
@@ -1758,6 +1857,10 @@ impl ModuleLinkTable {
             require_by_sym,
             require_by_key,
             require_by_class,
+            record_by_id,
+            record_by_sym,
+            record_by_key,
+            record_by_class,
             func_rel_path,
             static_by_descriptor,
             static_globals_by_key,
@@ -2461,7 +2564,7 @@ impl ModuleLinkTable {
                     if base.contains('/') {
                         push_unique(&mut rel_candidates, stripped.replace('/', "."));
                     }
-                    let hits = lookup_func_candidates_in(&self.require_by_key, &rel_candidates);
+                    let hits = lookup_slice_candidates_in(&self.require_by_key, &rel_candidates);
                     if !hits.is_empty() {
                         return hits;
                     }
@@ -2500,7 +2603,7 @@ impl ModuleLinkTable {
                 push_unique(&mut candidates, c);
             }
         }
-        let hits = lookup_func_candidates_in(&self.require_by_key, &candidates);
+        let hits = lookup_slice_candidates_in(&self.require_by_key, &candidates);
         if !hits.is_empty() {
             return hits;
         }
@@ -2529,6 +2632,150 @@ impl ModuleLinkTable {
             }
         }
         pkg_hits
+    }
+
+    /// Resolve a synchronous [`Op::RequireModule`] specifier (constant numeric or
+    /// decimal-string `module_id`, or constant relative/bare/record `Sym`) from
+    /// `caller_func` to its registered [`ModuleRecordId`] targets in `O(1)` time.
+    #[must_use]
+    pub fn resolve_require_module_records(
+        &self,
+        module: &Module,
+        caller_func: Option<FuncId>,
+        specifier: ValueId,
+    ) -> Vec<ModuleRecordId> {
+        if let Some(mid) = const_module_id_u32(module, specifier)
+            && let Some(rids) = self.record_by_id.get(&mid)
+            && !rids.is_empty()
+        {
+            return rids.clone();
+        }
+        let Some(spec_sym) = crate::dataflow::callable::const_string_sym(module, specifier) else {
+            return Vec::new();
+        };
+        let raw = sym_str(module, spec_sym);
+        if raw.is_empty() {
+            return Vec::new();
+        }
+        if raw.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(mid) = raw.parse::<u32>()
+            && let Some(rids) = self.record_by_id.get(&mid)
+            && !rids.is_empty()
+        {
+            return rids.clone();
+        }
+        let chain = &self.policy_chain;
+        if raw.starts_with("./") || raw.starts_with("../") {
+            let base = caller_func.and_then(|fid| {
+                self.func_rel_path.get(&fid).or_else(|| {
+                    self.func_class(fid).and_then(|cid| {
+                        let is_glob = module
+                            .class(cid)
+                            .is_some_and(|c| is_global_class(module, c));
+                        (!is_glob).then(|| self.class_rel_path.get(&cid)).flatten()
+                    })
+                })
+            });
+            if let Some(base) = base {
+                let resolved_opt = if base.contains('/') {
+                    resolve_posix_relative(base, raw)
+                } else {
+                    resolve_dot_relative(base, raw)
+                };
+                if let Some(resolved) = resolved_opt {
+                    let stripped = strip_known_ext(&resolved);
+                    let mut rel_candidates = Vec::with_capacity(3);
+                    push_unique(&mut rel_candidates, resolved.clone());
+                    push_unique(&mut rel_candidates, stripped.to_owned());
+                    if base.contains('/') {
+                        push_unique(&mut rel_candidates, stripped.replace('/', "."));
+                    }
+                    let hits = lookup_slice_candidates_in(&self.record_by_key, &rel_candidates);
+                    if !hits.is_empty() {
+                        return hits;
+                    }
+                    if let Some(cid) = lookup_candidates_in(&self.key_to_class, &rel_candidates)
+                        && let Some(rids) = self.record_by_class.get(&cid)
+                        && !rids.is_empty()
+                    {
+                        return rids.clone();
+                    }
+                }
+                if let Some(rids) = self.record_by_sym.get(&spec_sym)
+                    && !rids.is_empty()
+                {
+                    return rids.clone();
+                }
+                return Vec::new();
+            }
+            return self
+                .record_by_sym
+                .get(&spec_sym)
+                .cloned()
+                .unwrap_or_default();
+        }
+
+        if let Some(rids) = self.record_by_sym.get(&spec_sym)
+            && !rids.is_empty()
+        {
+            return rids.clone();
+        }
+        let raw_clean = chain.strip_descriptor(raw);
+        let norm_opt = (!raw_clean.is_empty()).then(|| normalize_logical_path(raw_clean, chain));
+        let mut candidates = collect_candidates(raw, norm_opt.as_deref(), chain);
+        if raw_clean != raw {
+            for c in collect_candidates(raw_clean, norm_opt.as_deref(), chain) {
+                push_unique(&mut candidates, c);
+            }
+        }
+        let hits = lookup_slice_candidates_in(&self.record_by_key, &candidates);
+        if !hits.is_empty() {
+            return hits;
+        }
+        if let Some(cid) = lookup_candidates_in(&self.key_to_class, &candidates)
+            && let Some(rids) = self.record_by_class.get(&cid)
+            && !rids.is_empty()
+        {
+            return rids.clone();
+        }
+        let mut pkg_hits = Vec::new();
+        for cand in &candidates {
+            for probe in [
+                Some(cand.as_str()),
+                cand.strip_suffix("/index")
+                    .or_else(|| cand.strip_suffix(".index")),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(cids) = self.pkg_subpath_classes.get(probe) {
+                    for &cid in cids {
+                        if let Some(rids) = self.record_by_class.get(&cid) {
+                            for &rid in rids {
+                                push_unique_record(&mut pkg_hits, rid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pkg_hits
+    }
+
+    /// Look up registered [`ModuleRecordId`]s matching a pre-normalized module
+    /// specifier or logical path key in `O(1)` time.
+    #[must_use]
+    #[inline]
+    pub fn resolve_require_module_records_by_key(&self, key: &str) -> &[ModuleRecordId] {
+        if let Some(rids) = self.record_by_key.get(key)
+            && !rids.is_empty()
+        {
+            return rids.as_slice();
+        }
+        self.key_to_class
+            .get(key)
+            .and_then(|cid| self.record_by_class.get(cid))
+            .map_or(&[], Vec::as_slice)
     }
 }
 
@@ -3006,8 +3253,14 @@ fn push_unique_func(out: &mut Vec<FuncId>, fid: FuncId) {
     }
 }
 
+fn push_unique_record(out: &mut Vec<ModuleRecordId>, rid: ModuleRecordId) {
+    if !out.contains(&rid) {
+        out.push(rid);
+    }
+}
+
 fn const_module_id_u32(module: &Module, specifier: ValueId) -> Option<u32> {
-    let root = crate::dataflow::heap::peel_movs(module, specifier);
+    let root = erek_ir::query::peel_movs(module, specifier);
     let cid = match module.value(root)?.def {
         erek_ir::ValueDef::Const(c) => c,
         erek_ir::ValueDef::Inst(iid) => match &module.inst(iid)?.op {
@@ -3017,12 +3270,12 @@ fn const_module_id_u32(module: &Module, specifier: ValueId) -> Option<u32> {
         erek_ir::ValueDef::Param(_) | erek_ir::ValueDef::ExceptionParam(_) => return None,
     };
     match module.consts.get(cid)? {
-        ConstView::Int32(v) => Some(v),
+        ConstView::Int32(v) if (v as i32) >= 0 => Some(v),
         ConstView::Int64(v) => u32::try_from(v).ok(),
         ConstView::UInt64(v) => u32::try_from(v).ok(),
         ConstView::Float32(bits) => {
-            let f = f32::from_bits(bits);
-            if f.is_finite() && f >= 0.0 && f <= (u32::MAX as f32) && f.fract() == 0.0 {
+            let f = f64::from(f32::from_bits(bits));
+            if f.is_finite() && f >= 0.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0 {
                 Some(f as u32)
             } else {
                 None
@@ -3040,32 +3293,32 @@ fn const_module_id_u32(module: &Module, specifier: ValueId) -> Option<u32> {
     }
 }
 
-fn lookup_func_candidates_in(
-    key_to_funcs: &HashMap<String, Vec<FuncId>>,
+fn lookup_slice_candidates_in<T: Copy>(
+    key_to_items: &HashMap<String, Vec<T>>,
     candidates: &[String],
-) -> Vec<FuncId> {
+) -> Vec<T> {
     for c in candidates {
-        if let Some(fids) = key_to_funcs.get(c)
-            && !fids.is_empty()
+        if let Some(items) = key_to_items.get(c)
+            && !items.is_empty()
         {
-            return fids.clone();
+            return items.clone();
         }
     }
     for c in candidates {
-        if let Some(fids) = key_to_funcs
+        if let Some(items) = key_to_items
             .get(&format!("{c}/index"))
-            .or_else(|| key_to_funcs.get(&format!("{c}.index")))
-            && !fids.is_empty()
+            .or_else(|| key_to_items.get(&format!("{c}.index")))
+            && !items.is_empty()
         {
-            return fids.clone();
+            return items.clone();
         }
         if let Some(stem) = c
             .strip_suffix("/index")
             .or_else(|| c.strip_suffix(".index"))
-            && let Some(fids) = key_to_funcs.get(stem)
-            && !fids.is_empty()
+            && let Some(items) = key_to_items.get(stem)
+            && !items.is_empty()
         {
-            return fids.clone();
+            return items.clone();
         }
     }
     Vec::new()

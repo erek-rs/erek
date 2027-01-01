@@ -10,13 +10,15 @@ use erek_analysis::callgraph::reactive::{
 use erek_analysis::dataflow::const_strings::{
     AccessorKey, AccessorPair, ConstStringAnalysis, Placement,
 };
-use erek_analysis::dataflow::{StaticLexEnvIndex, const_string_sym};
-use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
+use erek_analysis::dataflow::{
+    May, MayDomain, SlotFlowBuilder, StaticLexEnvIndex, const_string_sym,
+};
+use erek_analysis::module_link::ModuleLinkTable;
 use erek_ir::collections::{DetHashMap, Worklist};
 use erek_ir::query::{CarrierPolicy, peel_closure_func_with_policy};
 use erek_ir::{
-    CallKind, ClassId, FuncId, FunctionKind, InstId, LexEnvKind, Module, Op, SuperKey, Sym,
-    ValueDef, ValueId,
+    CallKind, ClassId, EnvBase, FuncId, FunctionKind, InstId, LexEnvKind, Module, Op, SuperKey,
+    Sym, ValueDef, ValueId,
 };
 
 use crate::ohmurl::OhmUrl;
@@ -26,7 +28,6 @@ use super::accessors::{
     EscapedClasses, EscapedProtoMutations, PeeledVals, ProtoMayFact, coalesce_intervals,
     is_confirmed_non_class_ctor,
 };
-use super::lex_kind_tag;
 use super::view_methods::{
     is_arkui_core_global_ident, is_global_obj_val, is_ohos_lifecycle_sdk_base_name,
     resolve_clean_sdk_ident_peeled,
@@ -253,8 +254,7 @@ pub(super) fn build_sdk_ident_carriers(
     explicit_global_written_syms: &HashSet<Sym>,
     carrier_insts: &[(ClassId, InstId)],
 ) -> HashMap<ValueId, String> {
-    let mut val_ident: HashMap<ValueId, String> = HashMap::new();
-    let mut base_seeds: HashSet<ValueId> = HashSet::new();
+    let mut seeds: Vec<(ValueId, String)> = Vec::new();
 
     for (fi, fd) in module.functions.iter().enumerate() {
         if fd.blocks.is_empty() {
@@ -297,90 +297,25 @@ pub(super) fn build_sdk_ident_carriers(
                     })
                 });
                 if let Some(ident) = ident_opt {
-                    base_seeds.insert(res);
-                    val_ident.insert(res, ident);
+                    seeds.push((res, ident));
                 }
             }
         }
     }
 
-    if val_ident.is_empty() {
-        return val_ident;
+    if seeds.is_empty() {
+        return HashMap::new();
     }
 
-    // Exact sparse worklist solver over the finite 3-value monotone lattice
-    // `Unvisited (absent) < Ident(Some(String)) < Conflict(None)` (`#166`).
-    let mut state_val: HashMap<ValueId, Option<String>> =
-        val_ident.into_iter().map(|(v, s)| (v, Some(s))).collect();
-    let mut lex_ident: HashMap<(u32, u16), Option<String>> = HashMap::new();
-    let mut rec_slot_ident: HashMap<(ClassId, u8, u16), Option<String>> = HashMap::new();
-    let mut unknown_put_ident: HashMap<(ClassId, u8, u16), Option<String>> = HashMap::new();
-    let mut mod_ident: HashMap<ModuleSlotRef, Option<String>> = HashMap::new();
-    let mut stored_lex_slots: HashSet<(u32, u16)> = HashSet::new();
-    let mut stored_rec_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
-    let mut unknown_put_rec_slots: HashSet<(ClassId, u8, u16)> = HashSet::new();
-    let mut has_non_null_mod_store: HashSet<ModuleSlotRef> = HashSet::new();
-    let mut derived_carriers: HashSet<ValueId> = HashSet::new();
+    let roots = peeled.guard_roots();
+    let mut builder: SlotFlowBuilder<May<String>> = SlotFlowBuilder::new();
+    for (res, ident) in seeds {
+        builder.seed_base_value(res, May::singleton(ident));
+    }
 
+    let multi_esm = links.has_multi_record_esm();
     for &(class_id, iid) in carrier_insts {
         let Some(inst) = module.inst(iid) else {
-            continue;
-        };
-        match &inst.op {
-            Op::PutLexVar {
-                slot, value, kind, ..
-            } if *kind != LexEnvKind::Patch => {
-                if !peeled.is_nullish(module, *value) {
-                    let slot_key = (class_id, lex_kind_tag(*kind), *slot);
-                    stored_rec_slots.insert(slot_key);
-                    let eids = lex_env.env_ids_at(iid);
-                    if eids.is_empty() {
-                        unknown_put_rec_slots.insert(slot_key);
-                    } else {
-                        for &eid in eids {
-                            stored_lex_slots.insert((eid, *slot));
-                        }
-                    }
-                }
-            }
-            Op::StoreModuleVar { index, value }
-                if links.has_multi_record_esm() && !peeled.is_nullish(module, *value) =>
-            {
-                has_non_null_mod_store.insert(ModuleSlotRef {
-                    class_id,
-                    slot: *index,
-                });
-            }
-            _ => {}
-        }
-    }
-
-    let mut val_readers: DetHashMap<ValueId, Vec<u32>> = DetHashMap::default();
-    let mut lex_readers: DetHashMap<(u32, u16), Vec<u32>> = DetHashMap::default();
-    let mut empty_eids_get_readers: DetHashMap<(ClassId, u8, u16), Vec<u32>> =
-        DetHashMap::default();
-    let mut known_eids_get_readers: DetHashMap<(ClassId, u8, u16), Vec<u32>> =
-        DetHashMap::default();
-    let mut mod_readers: DetHashMap<ModuleSlotRef, Vec<u32>> = DetHashMap::default();
-
-    let push_reader = |list: &mut Vec<u32>, ci: u32| {
-        if list.last() != Some(&ci) {
-            list.push(ci);
-        }
-    };
-    let add_val_reader = |val_readers: &mut DetHashMap<ValueId, Vec<u32>>, v: ValueId, ci: u32| {
-        push_reader(val_readers.entry(v).or_default(), ci);
-        let pv = peeled.get(v);
-        if pv != v {
-            push_reader(val_readers.entry(pv).or_default(), ci);
-        }
-    };
-
-    for (idx_u, &(class_id, iid)) in carrier_insts.iter().enumerate() {
-        let Some(inst) = module.inst(iid) else {
-            continue;
-        };
-        let Ok(ci) = u32::try_from(idx_u) else {
             continue;
         };
         match &inst.op {
@@ -388,332 +323,57 @@ pub(super) fn build_sdk_ident_carriers(
             | Op::ThrowUndefinedIfHole { value: src, .. }
             | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
                 if let Some(r) = inst.result {
-                    add_val_reader(&mut val_readers, *src, ci);
-                    if !base_seeds.contains(&r) {
-                        derived_carriers.insert(r);
-                    }
+                    builder.add_copy(*src, r);
                 }
             }
             Op::Phi { entries } => {
                 if let Some(r) = inst.result {
-                    for entry in entries {
-                        if entry.value != r {
-                            add_val_reader(&mut val_readers, entry.value, ci);
-                        }
-                    }
-                    if !base_seeds.contains(&r) {
-                        derived_carriers.insert(r);
-                    }
+                    builder.add_phi(entries, r);
                 }
             }
-            Op::PutLexVar { value, kind, .. } if *kind != LexEnvKind::Patch => {
-                add_val_reader(&mut val_readers, *value, ci);
+            Op::PutLexVar {
+                slot, value, kind, ..
+            } if *kind != LexEnvKind::Patch => {
+                builder.add_lex_put_eids(
+                    module,
+                    roots,
+                    class_id,
+                    *kind,
+                    *slot,
+                    *value,
+                    lex_env.env_ids_at(iid),
+                );
             }
-            Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
+            Op::GetLexVar {
+                env, slot, kind, ..
+            } if *kind != LexEnvKind::Patch => {
                 if let Some(r) = inst.result {
-                    let eids = lex_env.env_ids_at(iid);
-                    let slot_key = (class_id, lex_kind_tag(*kind), *slot);
-                    if eids.is_empty() {
-                        push_reader(empty_eids_get_readers.entry(slot_key).or_default(), ci);
-                    } else {
-                        for &eid in eids {
-                            push_reader(lex_readers.entry((eid, *slot)).or_default(), ci);
-                        }
-                        push_reader(known_eids_get_readers.entry(slot_key).or_default(), ci);
-                    }
-                    if !base_seeds.contains(&r) {
-                        derived_carriers.insert(r);
-                    }
+                    builder.add_lex_get_eids(
+                        class_id,
+                        *kind,
+                        *slot,
+                        matches!(env, EnvBase::Value(_)),
+                        r,
+                        lex_env.env_ids_at(iid),
+                    );
                 }
             }
-            Op::StoreModuleVar { value, .. } if links.has_multi_record_esm() => {
-                add_val_reader(&mut val_readers, *value, ci);
+            Op::StoreModuleVar { index, value } if multi_esm => {
+                builder.add_module_store(module, roots, class_id, *index, *value);
             }
-            Op::LoadModuleVar { index, kind } if links.has_multi_record_esm() => {
+            Op::LoadModuleVar { index, kind } if multi_esm => {
                 if let Some(r) = inst.result {
-                    if kind.is_local() {
-                        push_reader(
-                            mod_readers
-                                .entry(ModuleSlotRef {
-                                    class_id,
-                                    slot: *index,
-                                })
-                                .or_default(),
-                            ci,
-                        );
-                    } else if let Some(t) = links.external_load(class_id, *index)
-                        && !t.unresolved_external
-                        && t.namespace_classes.is_empty()
-                    {
-                        for &sr in &t.slots {
-                            push_reader(mod_readers.entry(sr).or_default(), ci);
-                        }
-                    }
-                    if !base_seeds.contains(&r) {
-                        derived_carriers.insert(r);
-                    }
+                    builder.add_module_load(links, class_id, *index, kind.is_local(), r);
                 }
             }
             _ => {}
         }
     }
 
-    fn merge_ident_lattice<K: Copy + Eq + std::hash::Hash>(
-        map: &mut HashMap<K, Option<String>>,
-        key: K,
-        incoming: Option<&str>,
-    ) -> bool {
-        match (map.get_mut(&key), incoming) {
-            (None, Some(s)) => {
-                map.insert(key, Some(s.to_owned()));
-                true
-            }
-            (None, None) => {
-                map.insert(key, None);
-                true
-            }
-            (Some(Some(prev)), Some(s)) if prev == s => false,
-            (Some(cur @ Some(_)), _) => {
-                *cur = None;
-                true
-            }
-            (Some(None), _) => false,
-        }
-    }
-
-    let classify_val_ident =
-        |state_val: &HashMap<ValueId, Option<String>>, v: ValueId| -> Option<Option<String>> {
-            if peeled.is_nullish(module, v) {
-                return None;
-            }
-            let pv = peeled.get(v);
-            if peeled.is_nullish(module, pv) {
-                return None;
-            }
-            if let Some(entry) = state_val.get(&v).or_else(|| state_val.get(&pv)) {
-                return Some(entry.clone());
-            }
-            if derived_carriers.contains(&v) || derived_carriers.contains(&pv) {
-                None
-            } else {
-                Some(None)
-            }
-        };
-
-    let mut worklist = Worklist::<u32>::with_domain(carrier_insts.len());
-    for idx_u in 0..carrier_insts.len() {
-        if let Ok(ci) = u32::try_from(idx_u) {
-            worklist.push(ci);
-        }
-    }
-
-    let wake_val =
-        |v: ValueId, val_readers: &DetHashMap<ValueId, Vec<u32>>, wl: &mut Worklist<u32>| {
-            if let Some(readers) = val_readers.get(&v) {
-                wl.extend(readers.iter().copied());
-            }
-        };
-
-    for pass in 0..2u8 {
-        if pass == 1 {
-            let mut ungrounded: Vec<ValueId> = derived_carriers
-                .iter()
-                .copied()
-                .filter(|v| !state_val.contains_key(v))
-                .collect();
-            if ungrounded.is_empty() {
-                break;
-            }
-            ungrounded.sort_unstable_by_key(|v| v.raw());
-            for v in ungrounded {
-                state_val.insert(v, None);
-                wake_val(v, &val_readers, &mut worklist);
-            }
-        }
-        while let Some(ci) = worklist.pop() {
-            let Some(&(class_id, iid)) = carrier_insts.get(ci as usize) else {
-                continue;
-            };
-            let Some(inst) = module.inst(iid) else {
-                continue;
-            };
-            match &inst.op {
-                Op::Mov { src }
-                | Op::ThrowUndefinedIfHole { value: src, .. }
-                | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
-                    if let Some(r) = inst.result
-                        && !base_seeds.contains(&r)
-                        && let Some(inc) = classify_val_ident(&state_val, *src)
-                        && merge_ident_lattice(&mut state_val, r, inc.as_deref())
-                    {
-                        wake_val(r, &val_readers, &mut worklist);
-                    }
-                }
-                Op::Phi { entries } => {
-                    if let Some(r) = inst.result
-                        && !base_seeds.contains(&r)
-                    {
-                        let mut saw_non_null = false;
-                        let mut saw_conflict = false;
-                        let mut agreed: Option<String> = None;
-                        for entry in entries {
-                            let inc = entry.value;
-                            if inc == r || peeled.is_nullish(module, inc) {
-                                continue;
-                            }
-                            saw_non_null = true;
-                            match classify_val_ident(&state_val, inc) {
-                                None => {}
-                                Some(None) => saw_conflict = true,
-                                Some(Some(s)) => match &agreed {
-                                    None => agreed = Some(s),
-                                    Some(prev) if prev == &s => {}
-                                    Some(_) => saw_conflict = true,
-                                },
-                            }
-                        }
-                        let changed = if saw_conflict || !saw_non_null {
-                            merge_ident_lattice(&mut state_val, r, None)
-                        } else if let Some(s) = agreed.as_deref() {
-                            merge_ident_lattice(&mut state_val, r, Some(s))
-                        } else {
-                            false
-                        };
-                        if changed {
-                            wake_val(r, &val_readers, &mut worklist);
-                        }
-                    }
-                }
-                Op::PutLexVar {
-                    slot, value, kind, ..
-                } if *kind != LexEnvKind::Patch => {
-                    if peeled.is_nullish(module, *value) {
-                        continue;
-                    }
-                    if let Some(inc) = classify_val_ident(&state_val, *value) {
-                        let eids = lex_env.env_ids_at(iid);
-                        let slot_key = (class_id, lex_kind_tag(*kind), *slot);
-                        if merge_ident_lattice(&mut rec_slot_ident, slot_key, inc.as_deref())
-                            && let Some(readers) = empty_eids_get_readers.get(&slot_key)
-                        {
-                            worklist.extend(readers.iter().copied());
-                        }
-                        if eids.is_empty() {
-                            if merge_ident_lattice(&mut unknown_put_ident, slot_key, inc.as_deref())
-                                && let Some(readers) = known_eids_get_readers.get(&slot_key)
-                            {
-                                worklist.extend(readers.iter().copied());
-                            }
-                        } else {
-                            for &eid in eids {
-                                let key = (eid, *slot);
-                                if merge_ident_lattice(&mut lex_ident, key, inc.as_deref())
-                                    && let Some(readers) = lex_readers.get(&key)
-                                {
-                                    worklist.extend(readers.iter().copied());
-                                }
-                            }
-                        }
-                    }
-                }
-                Op::GetLexVar { slot, kind, .. } if *kind != LexEnvKind::Patch => {
-                    if let Some(r) = inst.result
-                        && !base_seeds.contains(&r)
-                    {
-                        let eids = lex_env.env_ids_at(iid);
-                        let slot_key = (class_id, lex_kind_tag(*kind), *slot);
-                        let mut changed = false;
-                        if eids.is_empty() {
-                            if !stored_rec_slots.contains(&slot_key) {
-                                changed |= merge_ident_lattice(&mut state_val, r, None);
-                            } else if let Some(inc) = rec_slot_ident.get(&slot_key).cloned() {
-                                changed |= merge_ident_lattice(&mut state_val, r, inc.as_deref());
-                            }
-                        } else {
-                            let unk_has_put = unknown_put_rec_slots.contains(&slot_key);
-                            if eids.iter().any(|&eid| {
-                                !stored_lex_slots.contains(&(eid, *slot)) && !unk_has_put
-                            }) {
-                                changed |= merge_ident_lattice(&mut state_val, r, None);
-                            } else {
-                                for &eid in eids {
-                                    if let Some(inc) = lex_ident.get(&(eid, *slot)).cloned() {
-                                        changed |=
-                                            merge_ident_lattice(&mut state_val, r, inc.as_deref());
-                                    }
-                                }
-                                if unk_has_put
-                                    && let Some(inc) = unknown_put_ident.get(&slot_key).cloned()
-                                {
-                                    changed |=
-                                        merge_ident_lattice(&mut state_val, r, inc.as_deref());
-                                }
-                            }
-                        }
-                        if changed {
-                            wake_val(r, &val_readers, &mut worklist);
-                        }
-                    }
-                }
-                Op::StoreModuleVar { index, value } if links.has_multi_record_esm() => {
-                    if peeled.is_nullish(module, *value) {
-                        continue;
-                    }
-                    if let Some(inc) = classify_val_ident(&state_val, *value) {
-                        let sr = ModuleSlotRef {
-                            class_id,
-                            slot: *index,
-                        };
-                        if merge_ident_lattice(&mut mod_ident, sr, inc.as_deref())
-                            && let Some(readers) = mod_readers.get(&sr)
-                        {
-                            worklist.extend(readers.iter().copied());
-                        }
-                    }
-                }
-                Op::LoadModuleVar { index, kind } if links.has_multi_record_esm() => {
-                    if let Some(r) = inst.result
-                        && !base_seeds.contains(&r)
-                    {
-                        let slots: Vec<ModuleSlotRef> = if kind.is_local() {
-                            vec![ModuleSlotRef {
-                                class_id,
-                                slot: *index,
-                            }]
-                        } else if let Some(t) = links.external_load(class_id, *index)
-                            && !t.unresolved_external
-                            && t.namespace_classes.is_empty()
-                        {
-                            t.slots.clone()
-                        } else {
-                            Vec::new()
-                        };
-                        let mut changed = false;
-                        if slots.is_empty()
-                            || slots.iter().any(|sr| !has_non_null_mod_store.contains(sr))
-                        {
-                            changed |= merge_ident_lattice(&mut state_val, r, None);
-                        } else {
-                            for sr in slots {
-                                if let Some(inc) = mod_ident.get(&sr).cloned() {
-                                    changed |=
-                                        merge_ident_lattice(&mut state_val, r, inc.as_deref());
-                                }
-                            }
-                        }
-                        if changed {
-                            wake_val(r, &val_readers, &mut worklist);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    state_val
-        .into_iter()
-        .filter_map(|(v, opt)| opt.map(|s| (v, s)))
+    let domain: MayDomain<String> = MayDomain::closed_world(1);
+    let flow = builder.solve(module, roots, &domain);
+    flow.iter_values()
+        .filter_map(|(v, fact)| fact.exact().map(|s| (v, s.clone())))
         .collect()
 }
 
