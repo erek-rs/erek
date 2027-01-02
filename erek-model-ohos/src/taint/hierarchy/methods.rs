@@ -6,6 +6,7 @@ use super::{
     HierarchyBuildInputs, LocalViewHierarchy, MAX_CARRIER_CLASS_SITES,
     is_modeled_sdk_view_method_name,
 };
+use erek_analysis::dataflow::const_strings::{AccessorKey, Placement};
 use erek_analysis::dataflow::{
     ParamBinding, const_string_sym, definitely_not_callable, param_binding,
 };
@@ -19,35 +20,29 @@ use erek_ir::{
     ValueDef, ValueId,
 };
 
-use crate::reactive::{
-    PeeledVals, ProtoMayFact, is_confirmed_non_class_ctor, resolve_class_member_key,
-};
+use crate::reactive::{PeeledVals, is_confirmed_non_class_ctor, resolve_class_member_key};
 
 const MAX_VIEW_FUNC_OWNERS: usize = 32;
 
 impl LocalViewHierarchy {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "populates method/this tables from pre-indexed class, carrier, and prototype maps"
-    )]
     pub(super) fn populate_methods_and_this(
         &mut self,
         peeled: &PeeledVals,
         inputs: &HierarchyBuildInputs<'_, '_>,
-        ns_carriers: &crate::reactive::TaintNamespaceCarrierIndex,
-        class_sites_ordered: &[(InstId, FuncId, FuncId, Option<ValueId>)],
-        val_cls: &HashMap<ValueId, Vec<InstId>>,
-        saturated_val_cls: &HashSet<ValueId>,
-        overflow_cls_sites: &[InstId],
-        may_unknown_cls: &HashSet<ValueId>,
-        proto_to_cls: &HashMap<ValueId, InstId>,
-        proto_may_cls: &DetHashMap<ValueId, ProtoMayFact>,
-        sdk_view_protos: &HashSet<ValueId>,
     ) {
         let module = inputs.module;
         let links = inputs.links;
         let lex_env = inputs.static_lex_env;
         let harness_func = inputs.harness_func;
+        let v2_scan = inputs.v2_scan;
+        let prepared = &v2_scan.view_hierarchy;
+        let class_sites_ordered = &prepared.class_sites_ordered;
+        let val_cls = &v2_scan.val_cls;
+        let saturated_val_cls = &v2_scan.saturated_val_cls;
+        let may_unknown_cls = &v2_scan.may_unknown_cls;
+        let proto_to_cls = &v2_scan.proto_to_cls;
+        let proto_may_cls = &prepared.proto_may_cls;
+        let sdk_view_protos = &prepared.sdk_view_protos;
         let view_class_sites = &self.view_class_sites;
         let sdk_base_class_sites = &self.sdk_base_class_sites;
         let bridged_prop_set = &self.bridged_prop_set;
@@ -102,26 +97,8 @@ impl LocalViewHierarchy {
         let mut saturated_view_prop_closures: DetHashMap<Sym, Vec<FuncId>> = DetHashMap::default();
         let mut direct_view_member_funcs: HashSet<FuncId> = HashSet::new();
         let mut class_accessor_funcs: HashSet<(InstId, FuncId)> = HashSet::new();
-        let (mut non_view_owned_funcs, mut raw_non_view_funcs) =
-            crate::reactive::compute_non_view_owned_funcs(
-                &crate::reactive::TaintNonViewOwnerInputs {
-                    peeled,
-                    module,
-                    links,
-                    lex_env,
-                    ns_carriers,
-                    class_sites_ordered,
-                    view_class_sites,
-                    escaped_cls: &self.escaped_cls,
-                    proto_to_cls,
-                    proto_may_cls,
-                    val_cls,
-                    saturated_val_cls,
-                    overflow_cls_sites,
-                    v2_scan: inputs.v2_scan,
-                    skip_func: harness_func,
-                },
-            );
+        let mut non_view_owned_funcs = prepared.non_view_owned_funcs.clone();
+        let mut raw_non_view_funcs = prepared.raw_non_view_funcs.clone();
 
         let bind_view_func = |view_map: &mut HashMap<FuncId, Vec<InstId>>,
                               sat_set: &mut HashSet<FuncId>,
@@ -212,17 +189,15 @@ impl LocalViewHierarchy {
                 }
             }
         }
-        let mut v2_def_prop_data_by_inst: DetHashMap<InstId, Vec<(InstId, Sym, bool)>> =
-            DetHashMap::default();
+        let mut v2_def_prop_data_insts: DetHashSet<InstId> = DetHashSet::default();
         for ov in &inputs.v2_scan.define_property_inst_data_props {
             own_inst_overrides.insert((ov.class_site, ov.prop));
-            v2_def_prop_data_by_inst
-                .entry(ov.call_iid)
-                .or_default()
-                .push((ov.class_site, ov.prop, ov.is_definite_data));
+            v2_def_prop_data_insts.insert(ov.call_iid);
         }
 
-        for &(cls_site, _enc_fid, ctor, _heritage) in class_sites_ordered {
+        for site in class_sites_ordered {
+            let cls_site = site.cls_site;
+            let ctor = site.ctor;
             let is_view_cls = view_class_sites.contains(&cls_site);
             let is_sdk_cls = sdk_base_class_sites.contains(&cls_site);
             if is_view_cls {
@@ -526,6 +501,7 @@ impl LocalViewHierarchy {
         }
 
         let mut uninterrupted_same_block_classes: HashSet<InstId> = HashSet::new();
+        let mut locked_non_cfg_props: HashSet<AccessorKey> = HashSet::new();
         for (fi, fd) in module.functions.iter().enumerate() {
             let fid = FuncId::new(fi as u32);
             if Some(fid) == inputs.harness_func || fd.blocks.is_empty() {
@@ -533,30 +509,15 @@ impl LocalViewHierarchy {
             }
             for &b in &fd.blocks {
                 uninterrupted_same_block_classes.clear();
+                locked_non_cfg_props.clear();
                 let Some(bb) = module.block(b) else { continue };
                 for &iid in &bb.insts {
                     let Some(inst) = module.inst(iid) else {
                         continue;
                     };
-                    if matches!(inst.op, Op::DefineClass(_) | Op::DefineSendableClass(_)) {
-                        uninterrupted_same_block_classes.insert(iid);
-                        continue;
-                    }
-                    if !inputs.v2_scan.decorator_bookkeeping_calls.contains(&iid)
-                        && crate::reactive::inst_may_interrupt_class_init_dominance(
-                            module,
-                            peeled,
-                            inst,
-                            inputs.v2_scan.object_builtin_unmutated,
-                            inputs.v2_scan.object_proto_clean,
-                            &inputs.v2_scan.objs_with_own_accessors,
-                        )
-                    {
-                        uninterrupted_same_block_classes.clear();
-                    }
-                    if inputs.v2_scan.decorator_bookkeeping_calls.contains(&iid)
+                    if v2_scan.decorator_bookkeeping_calls.contains(&iid)
                         && let Some(entries) = v2_def_prop_acc_by_inst.get(&iid)
-                        && !v2_def_prop_data_by_inst.contains_key(&iid)
+                        && !v2_def_prop_data_insts.contains(&iid)
                     {
                         for &(cs, prop) in entries {
                             if uninterrupted_same_block_classes.contains(&cs) {
@@ -564,12 +525,27 @@ impl LocalViewHierarchy {
                             }
                         }
                     }
-                    if let Some(entries) = v2_def_prop_data_by_inst.get(&iid) {
-                        for &(cs, prop, is_definite_data) in entries {
-                            if is_definite_data && uninterrupted_same_block_classes.contains(&cs) {
-                                definite_own_inst_overrides.insert((cs, prop));
-                            }
+                    if let Some(&locked_key) = v2_scan.closed_non_configurable_calls.get(&iid)
+                        && uninterrupted_same_block_classes.contains(&locked_key.class_site)
+                    {
+                        locked_non_cfg_props.insert(locked_key);
+                    }
+                    if !v2_scan.decorator_bookkeeping_calls.contains(&iid)
+                        && v2_scan
+                            .closed_init
+                            .inst_interrupts_class_init_dominance(module, inst)
+                    {
+                        uninterrupted_same_block_classes.clear();
+                    }
+                    if let Op::DefineClass(cls) | Op::DefineSendableClass(cls) = &inst.op {
+                        if cls.heritage.is_some_and(|hv| {
+                            !peeled.is_nullish(module, hv)
+                                && !v2_scan.closed_init.is_definite_class_val(hv)
+                        }) {
+                            uninterrupted_same_block_classes.clear();
                         }
+                        uninterrupted_same_block_classes.insert(iid);
+                        continue;
                     }
                     match &inst.op {
                         Op::SetObjectWithProto { obj, .. }
@@ -646,6 +622,9 @@ impl LocalViewHierarchy {
                             let is_sdk_proto =
                                 sdk_view_protos.contains(object) || sdk_view_protos.contains(&pobj);
                             if is_sdk_proto {
+                                if !locked_non_cfg_props.is_empty() {
+                                    uninterrupted_same_block_classes.clear();
+                                }
                                 if !definitely_not_callable(module, peeled.mov(*mval)) {
                                     shadowed_sdk_view_methods.insert(*name);
                                 }
@@ -685,11 +664,20 @@ impl LocalViewHierarchy {
                                     }
                                     continue;
                                 }
+                                let hits_locked = locked_non_cfg_props.contains(&AccessorKey {
+                                    class_site: cls_site,
+                                    placement: Placement::Instance,
+                                    prop: *name,
+                                });
+                                if hits_locked {
+                                    uninterrupted_same_block_classes.clear();
+                                }
                                 let is_own_def = matches!(
                                     inst.op,
                                     Op::DefineMethod { .. } | Op::StoreOwnPropName { .. }
                                 );
-                                let is_dom_own_def = is_own_def
+                                let is_dom_own_def = !hits_locked
+                                    && is_own_def
                                     && uninterrupted_same_block_classes.contains(&cls_site);
                                 if is_dom_own_def {
                                     definite_own_inst_overrides.insert((cls_site, *name));
@@ -738,47 +726,77 @@ impl LocalViewHierarchy {
                                         direct_sdk_member_funcs.insert(mfid);
                                     }
                                 }
-                            } else if !saturated_val_cls.contains(object)
-                                && !saturated_val_cls.contains(&pobj)
-                                && !may_unknown_cls.contains(object)
-                                && !may_unknown_cls.contains(&pobj)
-                                && let Some(cs) = val_cls.get(object).or_else(|| val_cls.get(&pobj))
-                                && let [cls_site] = cs.as_slice()
-                                && let Some(mfid) = peel_closure_func_with_policy(
-                                    module,
-                                    pmval,
-                                    CarrierPolicy::METHOD_OR_CLOSURE,
-                                )
-                            {
-                                if sdk_base_class_sites.contains(cls_site) {
-                                    bind_sdk_func(
-                                        &mut sdk_func_class_site,
-                                        &mut ambiguous_sdk_funcs,
-                                        mfid,
-                                        *cls_site,
-                                    );
-                                    direct_sdk_member_funcs.insert(mfid);
-                                }
-                            } else if !direct_view_member_funcs.is_empty()
-                                && !definitely_not_callable(module, peeled.mov(*mval))
-                                && peel_closure_func_with_policy(
-                                    module,
-                                    pmval,
-                                    CarrierPolicy::METHOD_OR_CLOSURE,
-                                )
-                                .is_none()
-                            {
-                                for mfid in erek_taint::gap::resolve_callback_funcs(
-                                    module,
-                                    inputs.oracle,
-                                    *mval,
-                                    iid,
-                                ) {
-                                    if !matches!(
-                                        module.func(mfid).map(|f| f.kind),
-                                        Some(FunctionKind::Arrow | FunctionKind::AsyncArrow)
-                                    ) {
-                                        raw_non_view_funcs.insert(mfid);
+                            } else {
+                                let exact_static_cls = (!saturated_val_cls.contains(object)
+                                    && !saturated_val_cls.contains(&pobj)
+                                    && !may_unknown_cls.contains(object)
+                                    && !may_unknown_cls.contains(&pobj))
+                                .then(|| val_cls.get(object).or_else(|| val_cls.get(&pobj)))
+                                .flatten()
+                                .and_then(|cs| match cs.as_slice() {
+                                    [cls_site] => Some(*cls_site),
+                                    _ => None,
+                                });
+                                match exact_static_cls {
+                                    Some(cls_site) => {
+                                        let is_own_st = matches!(
+                                            inst.op,
+                                            Op::DefineMethod { .. } | Op::StoreOwnPropName { .. }
+                                        );
+                                        if (is_own_st && prop_s == Some("prototype"))
+                                            || locked_non_cfg_props.contains(&AccessorKey {
+                                                class_site: cls_site,
+                                                placement: Placement::Static,
+                                                prop: *name,
+                                            })
+                                        {
+                                            uninterrupted_same_block_classes.clear();
+                                        }
+                                        if let Some(mfid) = peel_closure_func_with_policy(
+                                            module,
+                                            pmval,
+                                            CarrierPolicy::METHOD_OR_CLOSURE,
+                                        ) && sdk_base_class_sites.contains(&cls_site)
+                                        {
+                                            bind_sdk_func(
+                                                &mut sdk_func_class_site,
+                                                &mut ambiguous_sdk_funcs,
+                                                mfid,
+                                                cls_site,
+                                            );
+                                            direct_sdk_member_funcs.insert(mfid);
+                                        }
+                                    }
+                                    None => {
+                                        if !locked_non_cfg_props.is_empty() {
+                                            uninterrupted_same_block_classes.clear();
+                                        }
+                                        if !direct_view_member_funcs.is_empty()
+                                            && !definitely_not_callable(module, peeled.mov(*mval))
+                                            && peel_closure_func_with_policy(
+                                                module,
+                                                pmval,
+                                                CarrierPolicy::METHOD_OR_CLOSURE,
+                                            )
+                                            .is_none()
+                                        {
+                                            for mfid in erek_taint::gap::resolve_callback_funcs(
+                                                module,
+                                                inputs.oracle,
+                                                *mval,
+                                                iid,
+                                            ) {
+                                                if !matches!(
+                                                    module.func(mfid).map(|f| f.kind),
+                                                    Some(
+                                                        FunctionKind::Arrow
+                                                            | FunctionKind::AsyncArrow
+                                                    )
+                                                ) {
+                                                    raw_non_view_funcs.insert(mfid);
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -940,20 +958,46 @@ impl LocalViewHierarchy {
                                 .or_else(|| proto_to_cls.get(&pobj))
                                 .copied();
                             if sdk_view_protos.contains(obj) || sdk_view_protos.contains(&pobj) {
+                                if !locked_non_cfg_props.is_empty() {
+                                    uninterrupted_same_block_classes.clear();
+                                }
                                 if let Some(ksym) = ksym_opt {
                                     shadowed_sdk_view_methods.insert(ksym);
                                 } else {
                                     all_sdk_view_methods_shadowed = true;
                                 }
                             } else if let Some(cls_site) = exact_cls {
+                                let clean_halves = [getter, setter].into_iter().all(|v| {
+                                    peeled.is_nullish(module, *v)
+                                        || peel_closure_func_with_policy(
+                                            module,
+                                            peeled.get(*v),
+                                            CarrierPolicy::CALLABLE_NO_GENERATORS,
+                                        )
+                                        .is_some()
+                                });
                                 if let Some(ksym) = ksym_opt {
+                                    let hits_locked = locked_non_cfg_props.contains(&AccessorKey {
+                                        class_site: cls_site,
+                                        placement: Placement::Instance,
+                                        prop: ksym,
+                                    });
+                                    if hits_locked {
+                                        uninterrupted_same_block_classes.clear();
+                                    }
                                     if !bridged_prop_set.contains(&(cls_site, ksym)) {
-                                        if uninterrupted_same_block_classes.contains(&cls_site) {
+                                        if !hits_locked
+                                            && clean_halves
+                                            && uninterrupted_same_block_classes.contains(&cls_site)
+                                        {
                                             definite_own_inst_overrides.insert((cls_site, ksym));
                                         }
                                         own_inst_overrides.insert((cls_site, ksym));
                                     }
                                 } else {
+                                    if !locked_non_cfg_props.is_empty() {
+                                        uninterrupted_same_block_classes.clear();
+                                    }
                                     dyn_overridden_classes.insert(cls_site);
                                 }
                                 for &v in [getter, setter] {
@@ -982,78 +1026,109 @@ impl LocalViewHierarchy {
                                         }
                                     }
                                 }
-                            } else if let Some(pf) =
-                                proto_may_cls.get(obj).or_else(|| proto_may_cls.get(&pobj))
-                            {
-                                let pf_has_non_view = pf.may_escaped_or_unknown
-                                    || pf.saturated_classes
-                                    || pf.sites.iter().any(|s| !view_class_sites.contains(s));
-                                for &v in [getter, setter] {
-                                    if let Some(mfid) = peel_closure_func_with_policy(
-                                        module,
-                                        peeled.get(v),
-                                        CarrierPolicy::METHOD_OR_CLOSURE,
-                                    ) {
-                                        if pf_has_non_view
-                                            && !matches!(
-                                                module.func(mfid).map(|f| f.kind),
-                                                Some(
-                                                    FunctionKind::Arrow | FunctionKind::AsyncArrow
-                                                )
-                                            )
+                            } else {
+                                let exact_static_cls = (!saturated_val_cls.contains(obj)
+                                    && !saturated_val_cls.contains(&pobj)
+                                    && !may_unknown_cls.contains(obj)
+                                    && !may_unknown_cls.contains(&pobj))
+                                .then(|| val_cls.get(obj).or_else(|| val_cls.get(&pobj)))
+                                .flatten()
+                                .and_then(|cs| match cs.as_slice() {
+                                    [cls_site] => Some(*cls_site),
+                                    _ => None,
+                                });
+                                match (exact_static_cls, ksym_opt) {
+                                    (Some(cls_site), Some(ksym)) => {
+                                        if module.sym.resolve(ksym) == Some("prototype")
+                                            || locked_non_cfg_props.contains(&AccessorKey {
+                                                class_site: cls_site,
+                                                placement: Placement::Static,
+                                                prop: ksym,
+                                            })
                                         {
-                                            raw_non_view_funcs.insert(mfid);
+                                            uninterrupted_same_block_classes.clear();
                                         }
-                                        for &cls_site in &pf.sites {
-                                            if view_class_sites.contains(&cls_site) {
-                                                bind_view_func(
-                                                    &mut view_func_class_sites,
-                                                    &mut saturated_view_funcs,
-                                                    mfid,
-                                                    cls_site,
-                                                );
+                                    }
+                                    _ if !locked_non_cfg_props.is_empty() => {
+                                        uninterrupted_same_block_classes.clear();
+                                    }
+                                    _ => {}
+                                }
+                                if let Some(pf) =
+                                    proto_may_cls.get(obj).or_else(|| proto_may_cls.get(&pobj))
+                                {
+                                    let pf_has_non_view = pf.may_escaped_or_unknown
+                                        || pf.saturated_classes
+                                        || pf.sites.iter().any(|s| !view_class_sites.contains(s));
+                                    for &v in [getter, setter] {
+                                        if let Some(mfid) = peel_closure_func_with_policy(
+                                            module,
+                                            peeled.get(v),
+                                            CarrierPolicy::METHOD_OR_CLOSURE,
+                                        ) {
+                                            if pf_has_non_view
+                                                && !matches!(
+                                                    module.func(mfid).map(|f| f.kind),
+                                                    Some(
+                                                        FunctionKind::Arrow
+                                                            | FunctionKind::AsyncArrow
+                                                    )
+                                                )
+                                            {
+                                                raw_non_view_funcs.insert(mfid);
+                                            }
+                                            for &cls_site in &pf.sites {
+                                                if view_class_sites.contains(&cls_site) {
+                                                    bind_view_func(
+                                                        &mut view_func_class_sites,
+                                                        &mut saturated_view_funcs,
+                                                        mfid,
+                                                        cls_site,
+                                                    );
+                                                    direct_view_member_funcs.insert(mfid);
+                                                }
+                                            }
+                                            if pf.may_escaped_or_unknown && has_any_escaped_view {
+                                                escaped_proto_bound_funcs.insert(mfid);
+                                                direct_view_member_funcs.insert(mfid);
+                                            }
+                                            if pf.saturated_classes && !view_class_sites.is_empty()
+                                            {
+                                                saturated_view_funcs.insert(mfid);
                                                 direct_view_member_funcs.insert(mfid);
                                             }
                                         }
-                                        if pf.may_escaped_or_unknown && has_any_escaped_view {
-                                            escaped_proto_bound_funcs.insert(mfid);
-                                            direct_view_member_funcs.insert(mfid);
-                                        }
-                                        if pf.saturated_classes && !view_class_sites.is_empty() {
-                                            saturated_view_funcs.insert(mfid);
-                                            direct_view_member_funcs.insert(mfid);
-                                        }
                                     }
-                                }
-                                if let Some(ksym) = ksym_opt {
-                                    for &cls_site in &pf.sites {
-                                        own_inst_overrides.insert((cls_site, ksym));
-                                    }
-                                    if pf.may_escaped_or_unknown {
-                                        escaped_proto_overrides.insert(ksym);
-                                        if !pf.sites.is_empty() {
+                                    if let Some(ksym) = ksym_opt {
+                                        for &cls_site in &pf.sites {
+                                            own_inst_overrides.insert((cls_site, ksym));
+                                        }
+                                        if pf.may_escaped_or_unknown {
+                                            escaped_proto_overrides.insert(ksym);
+                                            if !pf.sites.is_empty() {
+                                                shadowed_sdk_view_methods.insert(ksym);
+                                            }
+                                        }
+                                        if pf.saturated_classes {
                                             shadowed_sdk_view_methods.insert(ksym);
                                         }
-                                    }
-                                    if pf.saturated_classes {
-                                        shadowed_sdk_view_methods.insert(ksym);
-                                    }
-                                } else {
-                                    for &cls_site in &pf.sites {
-                                        dyn_overridden_classes.insert(cls_site);
-                                        proto_mutated_classes.insert(cls_site);
-                                    }
-                                    if pf.may_escaped_or_unknown {
-                                        escaped_dyn_overridden = true;
-                                        escaped_proto_mutated = true;
-                                        if !pf.sites.is_empty() {
+                                    } else {
+                                        for &cls_site in &pf.sites {
+                                            dyn_overridden_classes.insert(cls_site);
+                                            proto_mutated_classes.insert(cls_site);
+                                        }
+                                        if pf.may_escaped_or_unknown {
+                                            escaped_dyn_overridden = true;
+                                            escaped_proto_mutated = true;
+                                            if !pf.sites.is_empty() {
+                                                all_sdk_view_methods_shadowed = true;
+                                                global_proto_mutated = true;
+                                            }
+                                        }
+                                        if pf.saturated_classes {
                                             all_sdk_view_methods_shadowed = true;
                                             global_proto_mutated = true;
                                         }
-                                    }
-                                    if pf.saturated_classes {
-                                        all_sdk_view_methods_shadowed = true;
-                                        global_proto_mutated = true;
                                     }
                                 }
                             }
@@ -1067,6 +1142,55 @@ impl LocalViewHierarchy {
                             let ksym_opt = const_string_sym(module, peeled.mov(*key));
                             let is_sdk_proto =
                                 sdk_view_protos.contains(object) || sdk_view_protos.contains(&pobj);
+                            let exact_inst_cls = (!is_sdk_proto)
+                                .then(|| {
+                                    proto_to_cls
+                                        .get(object)
+                                        .or_else(|| proto_to_cls.get(&pobj))
+                                        .copied()
+                                })
+                                .flatten();
+                            let exact_static_cls = if !is_sdk_proto
+                                && exact_inst_cls.is_none()
+                                && !saturated_val_cls.contains(object)
+                                && !saturated_val_cls.contains(&pobj)
+                                && !may_unknown_cls.contains(object)
+                                && !may_unknown_cls.contains(&pobj)
+                            {
+                                val_cls
+                                    .get(object)
+                                    .or_else(|| val_cls.get(&pobj))
+                                    .and_then(|cs| match cs.as_slice() {
+                                        [cls_site] => Some(*cls_site),
+                                        _ => None,
+                                    })
+                            } else {
+                                None
+                            };
+                            if !locked_non_cfg_props.is_empty() {
+                                let may_hit_locked =
+                                    match (exact_inst_cls, exact_static_cls, ksym_opt) {
+                                        (Some(cs), _, Some(ksym)) => {
+                                            locked_non_cfg_props.contains(&AccessorKey {
+                                                class_site: cs,
+                                                placement: Placement::Instance,
+                                                prop: ksym,
+                                            })
+                                        }
+                                        (None, Some(cs), Some(ksym)) => {
+                                            module.sym.resolve(ksym) == Some("prototype")
+                                                || locked_non_cfg_props.contains(&AccessorKey {
+                                                    class_site: cs,
+                                                    placement: Placement::Static,
+                                                    prop: ksym,
+                                                })
+                                        }
+                                        _ => true,
+                                    };
+                                if may_hit_locked {
+                                    uninterrupted_same_block_classes.clear();
+                                }
+                            }
                             if is_sdk_proto {
                                 if let Some(ksym) = ksym_opt {
                                     if !definitely_not_callable(module, peeled.mov(*value)) {
@@ -1123,7 +1247,7 @@ impl LocalViewHierarchy {
                                         direct_sdk_member_funcs.insert(mfid);
                                     }
                                 }
-                            } else if ksym_opt.is_some()
+                            } else if let Some(ksym) = ksym_opt
                                 && !saturated_val_cls.contains(object)
                                 && !saturated_val_cls.contains(&pobj)
                                 && !may_unknown_cls.contains(object)
@@ -1148,6 +1272,15 @@ impl LocalViewHierarchy {
                                 st_mfids.sort_unstable_by_key(|f| f.raw());
                                 st_mfids.dedup();
                                 for mfid in st_mfids {
+                                    if matches!(inst.op, Op::StoreOwnPropDyn { .. })
+                                        && locked_non_cfg_props.contains(&AccessorKey {
+                                            class_site: *cls_site,
+                                            placement: Placement::Static,
+                                            prop: ksym,
+                                        })
+                                    {
+                                        uninterrupted_same_block_classes.clear();
+                                    }
                                     if sdk_base_class_sites.contains(cls_site) {
                                         bind_sdk_func(
                                             &mut sdk_func_class_site,

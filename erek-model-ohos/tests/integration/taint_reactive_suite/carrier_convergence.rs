@@ -19125,8 +19125,8 @@ fn flow_sensitive_post_call_descriptor_value_and_getter_mutations_preserve_earli
         "post-call `d.value = ...` mutation must NOT kill `A.prototype.h` getter at earlier generic call"
     );
     assert!(
-        model.is_sealed_accessor_attach(h_att_iid),
-        "earlier generic call with reused descriptor `d` must keep `A.prototype.h` sealed"
+        !model.is_sealed_accessor_attach(h_att_iid),
+        "reused mutated descriptor `d` is non-closed and must conservatively unseal `A.prototype.h`"
     );
     assert!(
         model.class_accessors.iter().any(|a| {
@@ -19138,26 +19138,25 @@ fn flow_sensitive_post_call_descriptor_value_and_getter_mutations_preserve_earli
         "post-call `d2.get = noopGetter` mutation must NOT kill `A.prototype.h2` getter"
     );
     assert!(
-        !model
-            .class_accessors
-            .iter()
-            .any(|a| a.class_site == cls_a_site && a.prop == s_h2 && a.getter == Some(f_noop_get)),
-        "post-call `d2.get = noopGetter` must NOT attach `noopGetter` to `A.prototype.h2`"
+        !model.is_sealed_accessor_attach(h2_att_iid),
+        "post-call mutated descriptor `d2` (`d2.get = noopGetter`) is non-closed and must conservatively unseal `A.prototype.h2`"
     );
     assert!(
-        model.is_sealed_accessor_attach(h2_att_iid),
-        "earlier empty-object generic call on `d2` must keep `A.prototype.h2` sealed"
+        model.may_override_inst_member(cls_a_site, s_m),
+        "non-closed `Object.defineProperty(A.prototype, \"m\", d)` must record conservative may-override on `m`"
     );
     assert!(
-        !model
-            .class_accessors
-            .iter()
-            .any(|a| a.class_site == cls_a_site && a.prop == s_m),
-        "second call `Object.defineProperty(A.prototype, \"m\", d)` after `d.value = ...` MUST override `old_get_m`"
+        !model.has_definite_own_non_bridge_inst_member(cls_a_site, s_m),
+        "non-closed `Object.defineProperty(A.prototype, \"m\", d)` must NOT claim definite own non-bridge override on `m`"
     );
     assert!(
-        model.has_definite_own_non_bridge_inst_member(cls_a_site, s_m),
-        "second call after `d.value = ...` must record definite own non-bridge member on `m`"
+        model.class_accessors.iter().any(|a| {
+            a.class_site == cls_a_site
+                && !a.is_static
+                && a.prop == s_m
+                && a.getter == Some(f_old_get_m)
+        }),
+        "non-closed `Object.defineProperty(A.prototype, \"m\", d)` must conservatively retain `old_get_m`"
     );
 
     for (src_name, sink_name) in [
@@ -20407,8 +20406,12 @@ fn unrolled_256_same_block_descriptor_cursor_replay_and_caught_non_configurable_
     let model = erek_model_ohos::reactive::build_ohos_reactive_index(&m, &links);
     for &(psym, _, _) in &unrolled_fns {
         assert!(
-            model.has_definite_own_non_bridge_inst_member(cls_u_site, psym),
-            "unrolled 256-pair cursor replay must record definite own data override on every `p_i`"
+            model.may_override_inst_member(cls_u_site, psym),
+            "256-times-mutated shared descriptor `v_shared_d` must record conservative may-override on every `p_i`"
+        );
+        assert!(
+            !model.has_definite_own_non_bridge_inst_member(cls_u_site, psym),
+            "256-times-mutated shared descriptor `v_shared_d` is non-closed and must NOT record definite own override on `p_i`"
         );
     }
     assert!(
@@ -20913,7 +20916,8 @@ fn rebound_global_this_object_still_harvests_define_property_getter_and_unrelate
     }
 
     // 2. Unrelated `delete otherMap[dynKey]`, `x instanceof Object`, and 0-arg `new Object()`
-    //    must keep `object_builtin_unmutated == true` so clean `Object.defineProperty` definite kills work!
+    //    must keep `Object` clean for single-use closed `{ enumerable: true }` descriptors while
+    //    non-closed data `{ value: 0 }` descriptors conservatively retain `old_get_killed`.
     {
         let mut m = Module::new();
         let d_rec = m.sym.intern("Lentry/src/main/ets/CleanObjDynDelete;");
@@ -20925,7 +20929,9 @@ fn rebound_global_this_object_still_harvests_define_property_getter_and_unrelate
         let s_proto = m.sym.intern("prototype");
         let s_object = m.sym.intern("Object");
         let s_def_prop = m.sym.intern("defineProperty");
+        let s_enumerable = m.sym.intern("enumerable");
         let s_value = m.sym.intern("value");
+        let s_sealed_prop = m.sym.intern("sealedProp");
         let s_killed = m.sym.intern("killed");
         let s_other_map = m.sym.intern("OTHER_MAP");
         let s_dyn_key = m.sym.intern("DYN_KEY");
@@ -20933,7 +20939,9 @@ fn rebound_global_this_object_still_harvests_define_property_getter_and_unrelate
         let c_zero = m.consts.push(Const::Int32(0));
         let c_undef = m.consts.push(Const::Undefined);
         let c_false = m.consts.push(Const::Bool(false));
+        let c_true = m.consts.push(Const::Bool(true));
         let c_empty_shape = m.consts.push_array([]);
+        let c_sealed_str = m.consts.push(Const::String(s_sealed_prop));
         let c_killed_str = m.consts.push(Const::String(s_killed));
         let empty_mems = m.consts.push_array([c_zero]);
 
@@ -20947,6 +20955,9 @@ fn rebound_global_this_object_still_harvests_define_property_getter_and_unrelate
             },
             false,
         );
+        let (f_sealed_get, b_sg) =
+            add_fn_in(&mut m, cid, "sealed_get_prop", FunctionKind::Getter, 3);
+        ret_none(&mut m, b_sg);
         let (f_old_get, b_og) = add_fn_in(&mut m, cid, "old_get_killed", FunctionKind::Getter, 3);
         ret_none(&mut m, b_og);
 
@@ -21005,6 +21016,53 @@ fn rebound_global_this_object_still_harvests_define_property_getter_and_unrelate
             true,
         );
         let v_proto_d = load_prop(&mut m, b_main, v_cls_d, s_proto);
+        let v_undef = load_const(&mut m, b_main, c_undef);
+        let v_false = load_const(&mut m, b_main, c_false);
+        let v_true = load_const(&mut m, b_main, c_true);
+
+        let (_, v_sg_df) = push_op(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: f_sealed_get,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+            true,
+        );
+        let v_sk1 = load_const(&mut m, b_main, c_sealed_str);
+        let (sealed_att_iid, _) = push_op(
+            &mut m,
+            b_main,
+            Op::DefineGetterSetterByValue {
+                obj: v_proto_d,
+                key: v_sk1,
+                getter: v_sg_df,
+                setter: v_undef,
+                set_name: v_false,
+            },
+            false,
+        );
+        let (_, v_desc_enum) = push_op(
+            &mut m,
+            b_main,
+            Op::AllocObject {
+                shape: c_empty_shape,
+            },
+            true,
+        );
+        store_prop(&mut m, b_main, v_desc_enum, s_enumerable, v_true);
+        let v_sk2 = load_const(&mut m, b_main, c_sealed_str);
+        let _ = call_method(
+            &mut m,
+            b_main,
+            v_obj_g,
+            s_def_prop,
+            vec![v_proto_d, v_sk2, v_desc_enum],
+            true,
+        );
+
         let (_, v_og_df) = push_op(
             &mut m,
             b_main,
@@ -21017,8 +21075,6 @@ fn rebound_global_this_object_still_harvests_define_property_getter_and_unrelate
             true,
         );
         let v_kk1 = load_const(&mut m, b_main, c_killed_str);
-        let v_undef = load_const(&mut m, b_main, c_undef);
-        let v_false = load_const(&mut m, b_main, c_false);
         let _ = push_op(
             &mut m,
             b_main,
@@ -21056,15 +21112,25 @@ fn rebound_global_this_object_still_harvests_define_property_getter_and_unrelate
         let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
         let model = erek_model_ohos::reactive::build_ohos_reactive_index(&m, &links);
         assert!(
-            model.has_definite_own_non_bridge_inst_member(cls_d_site, s_killed),
-            "unrelated `delete otherMap[dynKey]`, `instanceof Object`, and `new Object()` must keep `Object` clean"
+            model.is_sealed_accessor_attach(sealed_att_iid),
+            "unrelated `delete otherMap[dynKey]`, `instanceof Object`, and `new Object()` must keep `Object` clean so single-use closed `{{ enumerable: true }}` stays sealed"
         );
         assert!(
-            !model
-                .class_accessors
-                .iter()
-                .any(|a| a.class_site == cls_d_site && a.prop == s_killed),
-            "clean `Object.defineProperty(D.prototype, \"killed\", {{ value: 0 }})` must still kill `old_get_killed`"
+            model.may_override_inst_member(cls_d_site, s_killed),
+            "data `Object.defineProperty(D.prototype, \"killed\", {{ value: 0 }})` must record conservative may-override"
+        );
+        assert!(
+            !model.has_definite_own_non_bridge_inst_member(cls_d_site, s_killed),
+            "data `Object.defineProperty(D.prototype, \"killed\", {{ value: 0 }})` is non-closed and must NOT record definite own override"
+        );
+        assert!(
+            model.class_accessors.iter().any(|a| {
+                a.class_site == cls_d_site
+                    && !a.is_static
+                    && a.prop == s_killed
+                    && a.getter == Some(f_old_get)
+            }),
+            "data `Object.defineProperty(D.prototype, \"killed\", {{ value: 0 }})` must conservatively retain `old_get_killed`"
         );
     }
 }
@@ -24380,6 +24446,3570 @@ fn overflowed_class_carriers_through_shared_decorator_preserve_models_views_and_
                 .iter()
                 .any(|h| h.sink == "sink_sat_view_cls_static_dw"),
             "alias_rung={rung}: function attached to saturated View class carrier and called on plain receiver must dispatch `declareWatch`: {:?}",
+            rep.hits
+        );
+    }
+}
+
+#[test]
+fn data_define_property_on_view_proto_is_non_escaping_preserving_storage_link_with_inherits_helper()
+{
+    let mut m = Module::new();
+    let d_rec = m
+        .sym
+        .intern("Lentry/src/main/ets/StorageLinkNonEscapeDataDefineProp;");
+    let cid = ClassId::new(0);
+    let mut cd = ClassData::new(d_rec, d_rec);
+    cd.role = ClassRole::ModuleRecord;
+    m.classes.push(cd);
+
+    let s_viewpu = m.sym.intern("ViewPU");
+    let s_app_storage = m.sym.intern("AppStorage");
+    let s_set_or_create = m.sym.intern("setOrCreate");
+    let s_create_storage_link = m.sym.intern("createStorageLink");
+    let s_initial_render = m.sym.intern("initialRender");
+    let s_dunder_x = m.sym.intern("__x");
+    let s_x = m.sym.intern("x");
+    let s_k = m.sym.intern("k");
+    let s_empty = m.sym.intern("");
+    let s_get = m.sym.intern("get");
+    let s_proto = m.sym.intern("prototype");
+    let s_object = m.sym.intern("Object");
+    let s_def_prop = m.sym.intern("defineProperty");
+    let s_create = m.sym.intern("create");
+    let s_meta = m.sym.intern("meta");
+    let s_value = m.sym.intern("value");
+    let s_a = m.sym.intern("a");
+    let s_src = m.sym.intern("TAINT_STORAGE_LINK_NON_ESCAPE");
+    let s_sink = m.sym.intern("sink_storage_link_non_escape");
+
+    let cc_1 = m.consts.push(Const::Int32(1));
+    let empty_obj_shape = m.consts.push_array([]);
+    let c_k_str = m.consts.push(Const::String(s_k));
+    let c_empty_str = m.consts.push(Const::String(s_empty));
+    let c_x_str = m.consts.push(Const::String(s_x));
+    let c_meta_str = m.consts.push(Const::String(s_meta));
+
+    let (f_vctor, b_vctor) = add_fn_in(&mut m, cid, "NonEscViewV", FunctionKind::Constructor, 3);
+    let p_vfunc = m.functions[f_vctor.index()].params[0];
+    let p_vthis = m.functions[f_vctor.index()].params[2];
+    let (_, v_self) = push_op(
+        &mut m,
+        b_vctor,
+        Op::Call {
+            callee: p_vfunc,
+            this: Some(p_vthis),
+            args: Vec::new(),
+            kind: CallKind::Super,
+        },
+        true,
+    );
+    let v_k_arg = load_const(&mut m, b_vctor, c_k_str);
+    let v_empty_arg = load_const(&mut m, b_vctor, c_empty_str);
+    let v_x_arg = load_const(&mut m, b_vctor, c_x_str);
+    let v_link = call_method(
+        &mut m,
+        b_vctor,
+        v_self,
+        s_create_storage_link,
+        vec![v_k_arg, v_empty_arg, v_x_arg],
+        true,
+    );
+    store_prop(&mut m, b_vctor, v_self, s_dunder_x, v_link);
+    let _ = push_op(
+        &mut m,
+        b_vctor,
+        Op::Return {
+            value: Some(v_self),
+        },
+        false,
+    );
+
+    let (f_init_render, b_ir) = add_fn_in(&mut m, cid, "initialRender", FunctionKind::Function, 3);
+    let p_ir_this = m.functions[f_init_render.index()].params[2];
+    let v_x_handle = load_prop(&mut m, b_ir, p_ir_this, s_dunder_x);
+    let v_got = call_method(&mut m, b_ir, v_x_handle, s_get, Vec::new(), true);
+    call_sink(&mut m, b_ir, s_sink, v_got);
+    ret_none(&mut m, b_ir);
+
+    let ck_ir = m.consts.push(Const::String(s_initial_render));
+    let cm_ir = m.consts.push(Const::method_ref(f_init_render));
+    let v_mems = m.consts.push_array(vec![ck_ir, cm_ir, cc_1]);
+
+    // `function inherits(d, b) { d.prototype = Object.create(b.prototype); }`
+    let (f_inherits, b_inh) = add_fn_in(&mut m, cid, "inherits", FunctionKind::Function, 5);
+    let p_d = m.functions[f_inherits.index()].params[3];
+    let p_b = m.functions[f_inherits.index()].params[4];
+    let v_b_proto = load_prop(&mut m, b_inh, p_b, s_proto);
+    let v_obj_inh = get_global(&mut m, b_inh, s_object);
+    let v_created = call_method(&mut m, b_inh, v_obj_inh, s_create, vec![v_b_proto], true);
+    store_prop(&mut m, b_inh, p_d, s_proto, v_created);
+    ret_none(&mut m, b_inh);
+
+    let (f_main, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: Some(f_main),
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
+
+    let v_viewpu = get_global(&mut m, b_main, s_viewpu);
+    let (v_cls_site, v_cls_v) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: f_vctor,
+            heritage: Some(v_viewpu),
+            members: v_mems,
+            member_attrs: Vec::new(),
+            count: 1,
+        })),
+        true,
+    );
+    let v_proto_v = load_prop(&mut m, b_main, v_cls_v, s_proto);
+    let (_, v_inner) = push_op(
+        &mut m,
+        b_main,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        true,
+    );
+    let v_one = load_const(&mut m, b_main, cc_1);
+    store_prop(&mut m, b_main, v_inner, s_a, v_one);
+    let (_, v_meta_desc) = push_op(
+        &mut m,
+        b_main,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        true,
+    );
+    store_prop(&mut m, b_main, v_meta_desc, s_value, v_inner);
+    let v_obj_g = get_global(&mut m, b_main, s_object);
+    let v_meta_key = load_const(&mut m, b_main, c_meta_str);
+    let _ = call_method(
+        &mut m,
+        b_main,
+        v_obj_g,
+        s_def_prop,
+        vec![v_proto_v, v_meta_key, v_meta_desc],
+        true,
+    );
+
+    let (_, v_inh_fn) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineFunc {
+            body: f_inherits,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 2,
+        },
+        true,
+    );
+    let (_, v_plain_d) = push_op(
+        &mut m,
+        b_main,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        true,
+    );
+    let (_, v_plain_b) = push_op(
+        &mut m,
+        b_main,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        true,
+    );
+    let (_, v_plain_b_proto) = push_op(
+        &mut m,
+        b_main,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        true,
+    );
+    store_prop(&mut m, b_main, v_plain_b, s_proto, v_plain_b_proto);
+    let _ = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_inh_fn,
+            this: None,
+            args: vec![v_plain_d, v_plain_b],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+
+    let v_app_storage = get_global(&mut m, b_main, s_app_storage);
+    let v_k_main = load_const(&mut m, b_main, c_k_str);
+    let v_src = get_global(&mut m, b_main, s_src);
+    let _ = call_method(
+        &mut m,
+        b_main,
+        v_app_storage,
+        s_set_or_create,
+        vec![v_k_main, v_src],
+        false,
+    );
+
+    let (_, v_v_inst) = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_cls_v,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+        true,
+    );
+    let _ = call_method(&mut m, b_main, v_viewpu, s_create, vec![v_v_inst], false);
+    ret_none(&mut m, b_main);
+
+    let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+    let model = build_ohos_reactive_index(&m, &links);
+    assert!(
+        model.may_override_inst_member(v_cls_site, s_meta),
+        "`Object.defineProperty(V.prototype, \"meta\", {{ value: {{ a: 1 }} }})` must mark `(V, \"meta\")` as `may_override_inst_member`"
+    );
+    assert!(
+        !model.has_definite_own_non_bridge_inst_member(v_cls_site, s_meta),
+        "non-closed data `Object.defineProperty` on `V.prototype.meta` must not mark definite own non-bridge member"
+    );
+
+    for rung in [0u8, 2u8] {
+        let cfg = TaintConfig {
+            alias_rung: rung,
+            lifecycle_harness: true,
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "TAINT_STORAGE_LINK_NON_ESCAPE".to_owned(),
+            }],
+            sinks: vec![SinkSpec::Call {
+                name: "sink_storage_link_non_escape".to_owned(),
+            }],
+            platform_model: Some(ohos_platform_model()),
+            ..TaintConfig::default()
+        };
+        let rep = run_taint(&m, &cfg);
+        assert!(
+            rep.hits
+                .iter()
+                .any(|h| h.sink == "sink_storage_link_non_escape"),
+            "alias_rung={rung}: accessor-free `Object.defineProperty(V.prototype, \"meta\", {{ value: {{ a: 1 }} }})` must not escape `V` when `d.prototype = Object.create(b.prototype)` exists elsewhere: {:?}",
+            rep.hits
+        );
+    }
+}
+
+#[test]
+fn inherited_object_proto_getter_via_constructor_bypass_is_harvested_on_define_property() {
+    let mut m = Module::new();
+    let cid = ClassId::new(0);
+    let d_rec = m.sym.intern("Lentry/src/main/ets/ObjProtoCtorBypass;");
+    let mut cd = ClassData::new(d_rec, d_rec);
+    cd.role = ClassRole::ModuleRecord;
+    m.classes.push(cd);
+
+    let s_object = m.sym.intern("Object");
+    let s_proto = m.sym.intern("prototype");
+    let s_ctor = m.sym.intern("constructor");
+    let s_def_prop = m.sym.intern("defineProperty");
+    let s_get = m.sym.intern("get");
+    let s_enum = m.sym.intern("enumerable");
+    let s_h = m.sym.intern("h");
+    let s_src = m.sym.intern("TAINT_OBJ_PROTO_CTOR_EVIL_GET");
+    let s_sink = m.sym.intern("sink_obj_proto_ctor_evil_get");
+
+    let c_zero = m.consts.push(Const::Int32(0));
+    let c_true = m.consts.push(Const::Bool(true));
+    let c_false = m.consts.push(Const::Bool(false));
+    let c_undef = m.consts.push(Const::Undefined);
+    let c_h_str = m.consts.push(Const::String(s_h));
+    let empty_obj_shape = m.consts.push_array([]);
+    let empty_mems = m.consts.push_array([c_zero]);
+
+    let (f_ctor_c, b_ctor_c) = add_fn_in(&mut m, cid, "BypassClsC", FunctionKind::Constructor, 3);
+    let p_this_c = m.functions[f_ctor_c.index()].params[2];
+    let _ = push_op(
+        &mut m,
+        b_ctor_c,
+        Op::Return {
+            value: Some(p_this_c),
+        },
+        false,
+    );
+
+    let (f_safe_get, b_safe_get) = add_fn_in(&mut m, cid, "safe_getter", FunctionKind::Getter, 3);
+    let v_safe_zero = load_const(&mut m, b_safe_get, c_zero);
+    let _ = push_op(
+        &mut m,
+        b_safe_get,
+        Op::Return {
+            value: Some(v_safe_zero),
+        },
+        false,
+    );
+
+    let (f_evil_arr, b_evil_arr) = add_fn_in(&mut m, cid, "evil_getter_cb", FunctionKind::Arrow, 4);
+    let p_ex = m.functions[f_evil_arr.index()].params[3];
+    call_sink(&mut m, b_evil_arr, s_sink, p_ex);
+    ret_none(&mut m, b_evil_arr);
+
+    let (f_evil_get, b_evil_get) = add_fn_in(&mut m, cid, "evil_getter", FunctionKind::Getter, 3);
+    let (_, v_evil_cb) = push_op(
+        &mut m,
+        b_evil_get,
+        Op::DefineFunc {
+            body: f_evil_arr,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 1,
+        },
+        true,
+    );
+    let _ = push_op(
+        &mut m,
+        b_evil_get,
+        Op::Return {
+            value: Some(v_evil_cb),
+        },
+        false,
+    );
+
+    let (f_main, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: Some(f_main),
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
+
+    // `const O = Object.prototype.constructor; O.prototype.get = evilGetter;`
+    let v_obj_g = get_global(&mut m, b_main, s_object);
+    let v_obj_proto = load_prop(&mut m, b_main, v_obj_g, s_proto);
+    let v_o_ctor = load_prop(&mut m, b_main, v_obj_proto, s_ctor);
+    let v_o_proto = load_prop(&mut m, b_main, v_o_ctor, s_proto);
+    let (_, v_evil_df) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineFunc {
+            body: f_evil_get,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+        true,
+    );
+    store_prop(&mut m, b_main, v_o_proto, s_get, v_evil_df);
+
+    // `class C { get h() { return safeGetter; } }`
+    let (cls_c_site, v_cls_c) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: f_ctor_c,
+            heritage: None,
+            members: empty_mems,
+            member_attrs: Vec::new(),
+            count: 0,
+        })),
+        true,
+    );
+    let v_proto_c = load_prop(&mut m, b_main, v_cls_c, s_proto);
+    let (_, v_safe_df) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineFunc {
+            body: f_safe_get,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+        true,
+    );
+    let v_kh = load_const(&mut m, b_main, c_h_str);
+    let v_undef = load_const(&mut m, b_main, c_undef);
+    let v_false = load_const(&mut m, b_main, c_false);
+    let (safe_att_iid, _) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineGetterSetterByValue {
+            obj: v_proto_c,
+            key: v_kh,
+            getter: v_safe_df,
+            setter: v_undef,
+            set_name: v_false,
+        },
+        false,
+    );
+
+    // `Object.defineProperty(C.prototype, "h", { enumerable: true });`
+    let (_, v_enum_desc) = push_op(
+        &mut m,
+        b_main,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        true,
+    );
+    let v_true = load_const(&mut m, b_main, c_true);
+    store_prop(&mut m, b_main, v_enum_desc, s_enum, v_true);
+    let v_kh2 = load_const(&mut m, b_main, c_h_str);
+    let _ = call_method(
+        &mut m,
+        b_main,
+        v_obj_g,
+        s_def_prop,
+        vec![v_proto_c, v_kh2, v_enum_desc],
+        true,
+    );
+
+    let (_, v_c_inst) = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_cls_c,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+        true,
+    );
+    let v_src_val = get_global(&mut m, b_main, s_src);
+    let _ = call_method(&mut m, b_main, v_c_inst, s_h, vec![v_src_val], false);
+    ret_none(&mut m, b_main);
+
+    let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+    let model = build_ohos_reactive_index(&m, &links);
+    assert!(
+        !model.is_sealed_accessor_attach(safe_att_iid),
+        "poisoned `Object.prototype.get` must prevent `{{\"enumerable\": true}}` from keeping `C.prototype.h` sealed"
+    );
+    assert!(
+        model.may_override_inst_member(cls_c_site, s_h) && model.class_accessors.len() == 1,
+        "inherited `O.prototype.get = evilGetter` must register in the O(W+C) shared overflow group without materializing per-descriptor `class_accessors`"
+    );
+
+    for rung in [0u8, 2u8] {
+        let cfg = TaintConfig {
+            alias_rung: rung,
+            lifecycle_harness: false,
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "TAINT_OBJ_PROTO_CTOR_EVIL_GET".to_owned(),
+            }],
+            sinks: vec![SinkSpec::Call {
+                name: "sink_obj_proto_ctor_evil_get".to_owned(),
+            }],
+            platform_model: Some(ohos_platform_model()),
+            ..TaintConfig::default()
+        };
+        let rep = run_taint(&m, &cfg);
+        assert!(
+            rep.hits
+                .iter()
+                .any(|h| h.sink == "sink_obj_proto_ctor_evil_get"),
+            "alias_rung={rung}: `const O = Object.prototype.constructor; O.prototype.get = evilGetter;` must preserve `evilGetter` flow through `new C().h`: {:?}",
+            rep.hits
+        );
+    }
+}
+
+#[test]
+fn pre_write_and_cross_function_lexical_descriptors_do_not_certify_closed_init_or_kill_getters() {
+    use erek_ir::{Catch, Edge, EdgeKind, TryRegion, Value, ValueDef};
+
+    // Subcase A: same-block pre-write `let d; try { class C { get h() { return g_live; } }
+    // const real = { get: g_dead }; const before = d; Object.defineProperty(C.prototype, "h", before);
+    // d = real; } catch {}` -> `Object.defineProperty(..., undefined)` throws before `d = real`,
+    // so `g_live` MUST survive!
+    {
+        let mut m = Module::new();
+        let cid = ClassId::new(0);
+        let d_rec = m.sym.intern("Lentry/src/main/ets/PreWriteLexDesc;");
+        let mut cd = ClassData::new(d_rec, d_rec);
+        cd.role = ClassRole::ModuleRecord;
+        m.classes.push(cd);
+
+        let s_object = m.sym.intern("Object");
+        let s_proto = m.sym.intern("prototype");
+        let s_def_prop = m.sym.intern("defineProperty");
+        let s_get = m.sym.intern("get");
+        let s_h = m.sym.intern("h");
+        let s_src = m.sym.intern("TAINT_PRE_WRITE_LEX_LIVE");
+        let s_sink = m.sym.intern("sink_pre_write_lex_live");
+
+        let c_zero = m.consts.push(Const::Int32(0));
+        let c_false = m.consts.push(Const::Bool(false));
+        let c_undef = m.consts.push(Const::Undefined);
+        let c_h_str = m.consts.push(Const::String(s_h));
+        let empty_obj_shape = m.consts.push_array([]);
+        let empty_mems = m.consts.push_array([c_zero]);
+
+        let (f_ctor_c, b_ctor_c) =
+            add_fn_in(&mut m, cid, "PreLexCls", FunctionKind::Constructor, 3);
+        let p_tc = m.functions[f_ctor_c.index()].params[2];
+        let _ = push_op(&mut m, b_ctor_c, Op::Return { value: Some(p_tc) }, false);
+
+        let (f_arr_pre, b_arr_pre) =
+            add_fn_in(&mut m, cid, "g_live_pre_cb", FunctionKind::Arrow, 4);
+        let p_apx = m.functions[f_arr_pre.index()].params[3];
+        call_sink(&mut m, b_arr_pre, s_sink, p_apx);
+        ret_none(&mut m, b_arr_pre);
+
+        let (f_g_live, b_gl) = add_fn_in(&mut m, cid, "g_live_pre", FunctionKind::Getter, 3);
+        let (_, v_ap_df) = push_op(
+            &mut m,
+            b_gl,
+            Op::DefineFunc {
+                body: f_arr_pre,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+            true,
+        );
+        let _ = push_op(
+            &mut m,
+            b_gl,
+            Op::Return {
+                value: Some(v_ap_df),
+            },
+            false,
+        );
+
+        let (f_g_dead, b_gd) = add_fn_in(&mut m, cid, "g_dead_pre", FunctionKind::Getter, 3);
+        let v_z_d = load_const(&mut m, b_gd, c_zero);
+        let _ = push_op(&mut m, b_gd, Op::Return { value: Some(v_z_d) }, false);
+
+        let (f_main, b_m0) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+        m.add_module_record(ModuleRecord {
+            name: d_rec,
+            owner_class: Some(cid),
+            entry_func: Some(f_main),
+            kind: ModuleRecordKind::Esm(EsModule::default()),
+        });
+        new_lex_env(&mut m, b_m0, 1);
+
+        let b_try = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        let b_catch = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        let b_after = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        m.functions[f_main.index()]
+            .blocks
+            .extend([b_try, b_catch, b_after]);
+        let v_exc = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(b_catch),
+            ty: erek_ir::ty::Ty::Any,
+        });
+        m.functions[f_main.index()].try_regions.push(TryRegion {
+            protected: vec![b_try],
+            catches: vec![Catch {
+                handler: b_catch,
+                exception: v_exc,
+                type_class: None,
+            }],
+        });
+        let _ = push_op(&mut m, b_m0, Op::Branch { dest: b_try }, false);
+
+        let v_obj_g = get_global(&mut m, b_try, s_object);
+        let (cls_c_site, v_cls_c) = push_op(
+            &mut m,
+            b_try,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: f_ctor_c,
+                heritage: None,
+                members: empty_mems,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+            true,
+        );
+        let _ = push_op(
+            &mut m,
+            b_try,
+            Op::StoreModuleVar {
+                index: 0,
+                value: v_cls_c,
+            },
+            false,
+        );
+        let v_proto_c = load_prop(&mut m, b_try, v_cls_c, s_proto);
+        let (_, v_gl_df) = push_op(
+            &mut m,
+            b_try,
+            Op::DefineFunc {
+                body: f_g_live,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+            true,
+        );
+        let v_kh = load_const(&mut m, b_try, c_h_str);
+        let v_undef = load_const(&mut m, b_try, c_undef);
+        let v_false = load_const(&mut m, b_try, c_false);
+        let _ = push_op(
+            &mut m,
+            b_try,
+            Op::DefineGetterSetterByValue {
+                obj: v_proto_c,
+                key: v_kh,
+                getter: v_gl_df,
+                setter: v_undef,
+                set_name: v_false,
+            },
+            false,
+        );
+
+        let (_, v_real) = push_op(
+            &mut m,
+            b_try,
+            Op::AllocObject {
+                shape: empty_obj_shape,
+            },
+            true,
+        );
+        let (_, v_gd_df) = push_op(
+            &mut m,
+            b_try,
+            Op::DefineFunc {
+                body: f_g_dead,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+            true,
+        );
+        store_prop(&mut m, b_try, v_real, s_get, v_gd_df);
+        let v_before = get_lex(&mut m, b_try, 0, 0);
+        let v_kh2 = load_const(&mut m, b_try, c_h_str);
+        let _ = call_method(
+            &mut m,
+            b_try,
+            v_obj_g,
+            s_def_prop,
+            vec![v_proto_c, v_kh2, v_before],
+            true,
+        );
+        put_lex(&mut m, b_try, 0, 0, v_real);
+        let _ = push_op(&mut m, b_try, Op::Branch { dest: b_after }, false);
+        let _ = push_op(&mut m, b_catch, Op::Branch { dest: b_after }, false);
+
+        m.blocks[b_try.index()].preds = vec![Edge {
+            from: b_m0,
+            kind: EdgeKind::Normal,
+        }];
+        m.blocks[b_catch.index()].preds = vec![Edge {
+            from: b_try,
+            kind: EdgeKind::Exceptional,
+        }];
+        m.blocks[b_after.index()].preds = vec![
+            Edge {
+                from: b_try,
+                kind: EdgeKind::Normal,
+            },
+            Edge {
+                from: b_catch,
+                kind: EdgeKind::Normal,
+            },
+        ];
+
+        let (_, v_cls_mod) = push_op(
+            &mut m,
+            b_after,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: erek_ir::ModuleVarKind::Local,
+            },
+            true,
+        );
+        let (_, v_c_inst) = push_op(
+            &mut m,
+            b_after,
+            Op::Call {
+                callee: v_cls_mod,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::New,
+            },
+            true,
+        );
+        let v_src_l = get_global(&mut m, b_after, s_src);
+        let _ = call_method(&mut m, b_after, v_c_inst, s_h, vec![v_src_l], false);
+        ret_none(&mut m, b_after);
+
+        let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+        let model = build_ohos_reactive_index(&m, &links);
+        assert!(
+            model.class_accessors.iter().any(|a| {
+                a.class_site == cls_c_site
+                    && !a.is_static
+                    && a.prop == s_h
+                    && a.getter == Some(f_g_live)
+            }),
+            "pre-write lexical descriptor `before` must not certify closed overwrite of `g_live`"
+        );
+        for rung in [0u8, 2u8] {
+            let cfg = TaintConfig {
+                alias_rung: rung,
+                lifecycle_harness: false,
+                sources: vec![SourceSpec::GlobalLoad {
+                    name: "TAINT_PRE_WRITE_LEX_LIVE".to_owned(),
+                }],
+                sinks: vec![SinkSpec::Call {
+                    name: "sink_pre_write_lex_live".to_owned(),
+                }],
+                platform_model: Some(ohos_platform_model()),
+                ..TaintConfig::default()
+            };
+            let rep = run_taint(&m, &cfg);
+            assert!(
+                rep.hits.iter().any(|h| h.sink == "sink_pre_write_lex_live"),
+                "alias_rung={rung}: pre-write lexical descriptor must preserve `g_live`: {:?}",
+                rep.hits
+            );
+        }
+    }
+
+    // Subcase B: cross-function `let d; function run() { try { class C { get h() { return g_live; } }
+    // d.foo = 1; StoreOwnPropName(C.prototype, "h", 0); } catch {} } run(); d = {};`
+    // -> `d.foo = 1` throws on uninitialized `d` and interrupts dominance before `StoreOwnPropName`.
+    {
+        let mut m = Module::new();
+        let cid = ClassId::new(0);
+        let d_rec = m.sym.intern("Lentry/src/main/ets/CrossFuncLexDom;");
+        let mut cd = ClassData::new(d_rec, d_rec);
+        cd.role = ClassRole::ModuleRecord;
+        m.classes.push(cd);
+
+        let s_proto = m.sym.intern("prototype");
+        let s_foo = m.sym.intern("foo");
+        let s_h = m.sym.intern("h");
+        let s_src = m.sym.intern("TAINT_CROSS_FUNC_LEX_LIVE");
+        let s_sink = m.sym.intern("sink_cross_func_lex_live");
+
+        let c_zero = m.consts.push(Const::Int32(0));
+        let c_one = m.consts.push(Const::Int32(1));
+        let c_false = m.consts.push(Const::Bool(false));
+        let c_undef = m.consts.push(Const::Undefined);
+        let c_h_str = m.consts.push(Const::String(s_h));
+        let empty_obj_shape = m.consts.push_array([]);
+        let empty_mems = m.consts.push_array([c_zero]);
+
+        let (f_ctor_c, b_ctor_c) =
+            add_fn_in(&mut m, cid, "CrossLexCls", FunctionKind::Constructor, 3);
+        let p_tc = m.functions[f_ctor_c.index()].params[2];
+        let _ = push_op(&mut m, b_ctor_c, Op::Return { value: Some(p_tc) }, false);
+
+        let (f_arr_cr, b_arr_cr) =
+            add_fn_in(&mut m, cid, "g_live_cross_cb", FunctionKind::Arrow, 4);
+        let p_acx = m.functions[f_arr_cr.index()].params[3];
+        call_sink(&mut m, b_arr_cr, s_sink, p_acx);
+        ret_none(&mut m, b_arr_cr);
+
+        let (f_g_live, b_gl) = add_fn_in(&mut m, cid, "g_live_cross", FunctionKind::Getter, 3);
+        let (_, v_ac_df) = push_op(
+            &mut m,
+            b_gl,
+            Op::DefineFunc {
+                body: f_arr_cr,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+            true,
+        );
+        let _ = push_op(
+            &mut m,
+            b_gl,
+            Op::Return {
+                value: Some(v_ac_df),
+            },
+            false,
+        );
+
+        let (f_run, b_run0) = add_fn_in(&mut m, cid, "run_init", FunctionKind::Function, 3);
+        let b_try = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        let b_catch = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        let b_after = BlockId::new(m.blocks.len() as u32);
+        m.blocks.push(Block::default());
+        m.functions[f_run.index()]
+            .blocks
+            .extend([b_try, b_catch, b_after]);
+        let v_exc = ValueId::new(m.values.len() as u32);
+        m.values.push(Value {
+            def: ValueDef::ExceptionParam(b_catch),
+            ty: erek_ir::ty::Ty::Any,
+        });
+        m.functions[f_run.index()].try_regions.push(TryRegion {
+            protected: vec![b_try],
+            catches: vec![Catch {
+                handler: b_catch,
+                exception: v_exc,
+                type_class: None,
+            }],
+        });
+        let _ = push_op(&mut m, b_run0, Op::Branch { dest: b_try }, false);
+
+        let (cls_c_site, v_cls_c) = push_op(
+            &mut m,
+            b_try,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: f_ctor_c,
+                heritage: None,
+                members: empty_mems,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+            true,
+        );
+        let _ = push_op(
+            &mut m,
+            b_try,
+            Op::StoreModuleVar {
+                index: 0,
+                value: v_cls_c,
+            },
+            false,
+        );
+        let v_proto_c = load_prop(&mut m, b_try, v_cls_c, s_proto);
+        let (_, v_gl_df) = push_op(
+            &mut m,
+            b_try,
+            Op::DefineFunc {
+                body: f_g_live,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+            true,
+        );
+        let v_kh = load_const(&mut m, b_try, c_h_str);
+        let v_undef = load_const(&mut m, b_try, c_undef);
+        let v_false = load_const(&mut m, b_try, c_false);
+        let _ = push_op(
+            &mut m,
+            b_try,
+            Op::DefineGetterSetterByValue {
+                obj: v_proto_c,
+                key: v_kh,
+                getter: v_gl_df,
+                setter: v_undef,
+                set_name: v_false,
+            },
+            false,
+        );
+        let v_d_cross = get_lex(&mut m, b_try, 0, 0);
+        let v_one = load_const(&mut m, b_try, c_one);
+        store_prop(&mut m, b_try, v_d_cross, s_foo, v_one);
+        let v_zero = load_const(&mut m, b_try, c_zero);
+        let _ = push_op(
+            &mut m,
+            b_try,
+            Op::StoreOwnPropName {
+                object: v_proto_c,
+                name: s_h,
+                value: v_zero,
+                kind: OwnStoreKind::DefineProperty,
+            },
+            false,
+        );
+        let _ = push_op(&mut m, b_try, Op::Branch { dest: b_after }, false);
+        let _ = push_op(&mut m, b_catch, Op::Branch { dest: b_after }, false);
+        m.blocks[b_try.index()].preds = vec![Edge {
+            from: b_run0,
+            kind: EdgeKind::Normal,
+        }];
+        m.blocks[b_catch.index()].preds = vec![Edge {
+            from: b_try,
+            kind: EdgeKind::Exceptional,
+        }];
+        m.blocks[b_after.index()].preds = vec![
+            Edge {
+                from: b_try,
+                kind: EdgeKind::Normal,
+            },
+            Edge {
+                from: b_catch,
+                kind: EdgeKind::Normal,
+            },
+        ];
+        ret_none(&mut m, b_after);
+
+        let (f_main, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+        m.add_module_record(ModuleRecord {
+            name: d_rec,
+            owner_class: Some(cid),
+            entry_func: Some(f_main),
+            kind: ModuleRecordKind::Esm(EsModule::default()),
+        });
+        new_lex_env(&mut m, b_main, 1);
+        let (_, v_run_df) = push_op(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: f_run,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+            true,
+        );
+        let _ = push_op(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: v_run_df,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+            false,
+        );
+        let (_, v_d_alloc) = push_op(
+            &mut m,
+            b_main,
+            Op::AllocObject {
+                shape: empty_obj_shape,
+            },
+            true,
+        );
+        put_lex(&mut m, b_main, 0, 0, v_d_alloc);
+
+        let (_, v_cls_mod) = push_op(
+            &mut m,
+            b_main,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: erek_ir::ModuleVarKind::Local,
+            },
+            true,
+        );
+        let (_, v_c_inst) = push_op(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: v_cls_mod,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::New,
+            },
+            true,
+        );
+        let v_src_l = get_global(&mut m, b_main, s_src);
+        let _ = call_method(&mut m, b_main, v_c_inst, s_h, vec![v_src_l], false);
+        ret_none(&mut m, b_main);
+
+        let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+        let model = build_ohos_reactive_index(&m, &links);
+        assert!(
+            model.class_accessors.iter().any(|a| {
+                a.class_site == cls_c_site
+                    && !a.is_static
+                    && a.prop == s_h
+                    && a.getter == Some(f_g_live)
+            }),
+            "cross-function `d.foo = 1` must interrupt dominance so `StoreOwnPropName` does not kill `g_live`"
+        );
+        for rung in [0u8, 2u8] {
+            let cfg = TaintConfig {
+                alias_rung: rung,
+                lifecycle_harness: false,
+                sources: vec![SourceSpec::GlobalLoad {
+                    name: "TAINT_CROSS_FUNC_LEX_LIVE".to_owned(),
+                }],
+                sinks: vec![SinkSpec::Call {
+                    name: "sink_cross_func_lex_live".to_owned(),
+                }],
+                platform_model: Some(ohos_platform_model()),
+                ..TaintConfig::default()
+            };
+            let rep = run_taint(&m, &cfg);
+            assert!(
+                rep.hits
+                    .iter()
+                    .any(|h| h.sink == "sink_cross_func_lex_live"),
+                "alias_rung={rung}: cross-function lexical store must interrupt dominance and preserve `g_live`: {:?}",
+                rep.hits
+            );
+        }
+    }
+}
+
+#[test]
+fn static_accessor_same_block_attach_remains_unsealed_under_any_function_order() {
+    for other_fn_first in [true, false] {
+        let mut m = Module::new();
+        let cid = ClassId::new(0);
+        let d_rec = m.sym.intern("Lentry/src/main/ets/StaticUnsealFuncOrder;");
+        let mut cd = ClassData::new(d_rec, d_rec);
+        cd.role = ClassRole::ModuleRecord;
+        m.classes.push(cd);
+
+        let s_object = m.sym.intern("Object");
+        let s_def_prop = m.sym.intern("defineProperty");
+        let s_get = m.sym.intern("get");
+        let s_s = m.sym.intern("s");
+        let s_src = m.sym.intern("TAINT_STATIC_UNSEAL_ORDER");
+        let s_sink_live = m.sym.intern("sink_static_unseal_live");
+        let s_sink_alt = m.sym.intern("sink_static_unseal_alt");
+
+        let c_zero = m.consts.push(Const::Int32(0));
+        let c_false = m.consts.push(Const::Bool(false));
+        let c_undef = m.consts.push(Const::Undefined);
+        let c_s_str = m.consts.push(Const::String(s_s));
+        let empty_obj_shape = m.consts.push_array([]);
+        let empty_mems = m.consts.push_array([c_zero]);
+
+        let (f_ctor_c, b_ctor_c) =
+            add_fn_in(&mut m, cid, "StatOrdCls", FunctionKind::Constructor, 3);
+        let p_tc = m.functions[f_ctor_c.index()].params[2];
+        let _ = push_op(&mut m, b_ctor_c, Op::Return { value: Some(p_tc) }, false);
+
+        let (f_arr_sl, b_asl) = add_fn_in(&mut m, cid, "stat_live_cb", FunctionKind::Arrow, 4);
+        let p_slx = m.functions[f_arr_sl.index()].params[3];
+        call_sink(&mut m, b_asl, s_sink_live, p_slx);
+        ret_none(&mut m, b_asl);
+
+        let (f_g_live, b_gl) = add_fn_in(&mut m, cid, "g_stat_live", FunctionKind::Getter, 3);
+        let (_, v_sl_cb) = push_op(
+            &mut m,
+            b_gl,
+            Op::DefineFunc {
+                body: f_arr_sl,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+            true,
+        );
+        let _ = push_op(
+            &mut m,
+            b_gl,
+            Op::Return {
+                value: Some(v_sl_cb),
+            },
+            false,
+        );
+
+        let (f_arr_sa, b_asa) = add_fn_in(&mut m, cid, "stat_alt_cb", FunctionKind::Arrow, 4);
+        let p_sax = m.functions[f_arr_sa.index()].params[3];
+        call_sink(&mut m, b_asa, s_sink_alt, p_sax);
+        ret_none(&mut m, b_asa);
+
+        let (f_g_alt, b_ga) = add_fn_in(&mut m, cid, "g_stat_alt", FunctionKind::Getter, 3);
+        let (_, v_sa_cb) = push_op(
+            &mut m,
+            b_ga,
+            Op::DefineFunc {
+                body: f_arr_sa,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+            true,
+        );
+        let _ = push_op(
+            &mut m,
+            b_ga,
+            Op::Return {
+                value: Some(v_sa_cb),
+            },
+            false,
+        );
+
+        let build_other_fn = |m: &mut Module| -> FuncId {
+            let (f_other, b_other) =
+                add_fn_in(m, cid, "other_redef_static", FunctionKind::Function, 4);
+            let p_desc = m.functions[f_other.index()].params[3];
+            let (_, v_cls_mod) = push_op(
+                m,
+                b_other,
+                Op::LoadModuleVar {
+                    index: 0,
+                    kind: erek_ir::ModuleVarKind::Local,
+                },
+                true,
+            );
+            let v_obj_g = get_global(m, b_other, s_object);
+            let v_ks = load_const(m, b_other, c_s_str);
+            let _ = call_method(
+                m,
+                b_other,
+                v_obj_g,
+                s_def_prop,
+                vec![v_cls_mod, v_ks, p_desc],
+                true,
+            );
+            let (_, v_alt_desc) = push_op(
+                m,
+                b_other,
+                Op::AllocObject {
+                    shape: empty_obj_shape,
+                },
+                true,
+            );
+            let (_, v_ga_df) = push_op(
+                m,
+                b_other,
+                Op::DefineFunc {
+                    body: f_g_alt,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+                true,
+            );
+            store_prop(m, b_other, v_alt_desc, s_get, v_ga_df);
+            let v_ks2 = load_const(m, b_other, c_s_str);
+            let _ = call_method(
+                m,
+                b_other,
+                v_obj_g,
+                s_def_prop,
+                vec![v_cls_mod, v_ks2, v_alt_desc],
+                true,
+            );
+            ret_none(m, b_other);
+            f_other
+        };
+
+        let build_def_fn = |m: &mut Module| -> (FuncId, InstId, InstId) {
+            let (f_def, b_def) = add_fn_in(m, cid, "define_static_cls", FunctionKind::Function, 3);
+            let (cls_site, v_cls) = push_op(
+                m,
+                b_def,
+                Op::DefineClass(Box::new(DefineClassData {
+                    ctor: f_ctor_c,
+                    heritage: None,
+                    members: empty_mems,
+                    member_attrs: Vec::new(),
+                    count: 0,
+                })),
+                true,
+            );
+            let _ = push_op(
+                m,
+                b_def,
+                Op::StoreModuleVar {
+                    index: 0,
+                    value: v_cls,
+                },
+                false,
+            );
+            // Also include an earlier same-block `StoreOwnPropName(C, "s", 0)` before
+            // `DefineGetterSetterByValue(C, "s", g_live, undef)` so removing from
+            // `same_block_overwritten_props` can never erase cross-function unseal facts.
+            let v_z = load_const(m, b_def, c_zero);
+            let _ = push_op(
+                m,
+                b_def,
+                Op::StoreOwnPropName {
+                    object: v_cls,
+                    name: s_s,
+                    value: v_z,
+                    kind: OwnStoreKind::DefineProperty,
+                },
+                false,
+            );
+            let (_, v_gl_df) = push_op(
+                m,
+                b_def,
+                Op::DefineFunc {
+                    body: f_g_live,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+                true,
+            );
+            let v_ks = load_const(m, b_def, c_s_str);
+            let v_undef = load_const(m, b_def, c_undef);
+            let v_false = load_const(m, b_def, c_false);
+            let (s_att_iid, _) = push_op(
+                m,
+                b_def,
+                Op::DefineGetterSetterByValue {
+                    obj: v_cls,
+                    key: v_ks,
+                    getter: v_gl_df,
+                    setter: v_undef,
+                    set_name: v_false,
+                },
+                false,
+            );
+            ret_none(m, b_def);
+            (f_def, cls_site, s_att_iid)
+        };
+
+        let (f_other, f_def, cls_c_site, s_att_iid) = if other_fn_first {
+            let fo = build_other_fn(&mut m);
+            let (fd, cs, att) = build_def_fn(&mut m);
+            (fo, fd, cs, att)
+        } else {
+            let (fd, cs, att) = build_def_fn(&mut m);
+            let fo = build_other_fn(&mut m);
+            (fo, fd, cs, att)
+        };
+
+        let (f_main, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+        m.add_module_record(ModuleRecord {
+            name: d_rec,
+            owner_class: Some(cid),
+            entry_func: Some(f_main),
+            kind: ModuleRecordKind::Esm(EsModule::default()),
+        });
+        let (_, v_def_df) = push_op(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: f_def,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+            true,
+        );
+        let _ = push_op(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: v_def_df,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::Direct,
+            },
+            false,
+        );
+        let (_, v_other_df) = push_op(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: f_other,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+            true,
+        );
+        let (_, v_alt_desc) = push_op(
+            &mut m,
+            b_main,
+            Op::AllocObject {
+                shape: empty_obj_shape,
+            },
+            true,
+        );
+        let (_, v_ga_df) = push_op(
+            &mut m,
+            b_main,
+            Op::DefineFunc {
+                body: f_g_alt,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 0,
+            },
+            true,
+        );
+        store_prop(&mut m, b_main, v_alt_desc, s_get, v_ga_df);
+        let _ = push_op(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: v_other_df,
+                this: None,
+                args: vec![v_alt_desc],
+                kind: CallKind::Direct,
+            },
+            false,
+        );
+        let (_, v_cls_mod) = push_op(
+            &mut m,
+            b_main,
+            Op::LoadModuleVar {
+                index: 0,
+                kind: erek_ir::ModuleVarKind::Local,
+            },
+            true,
+        );
+        let v_src_stat = get_global(&mut m, b_main, s_src);
+        let _ = call_method(&mut m, b_main, v_cls_mod, s_s, vec![v_src_stat], false);
+        ret_none(&mut m, b_main);
+
+        let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+        let model = build_ohos_reactive_index(&m, &links);
+        assert!(
+            !model.is_sealed_accessor_attach(s_att_iid),
+            "other_fn_first={other_fn_first}: cross-function non-closed `Object.defineProperty(C, \"s\", d)` must leave `C.s` unsealed"
+        );
+        assert!(
+            model.class_accessors.iter().any(|a| {
+                a.class_site == cls_c_site
+                    && a.is_static
+                    && a.prop == s_s
+                    && a.getter == Some(f_g_live)
+            }),
+            "other_fn_first={other_fn_first}: static getter `f_g_live` must remain live in `class_accessors`"
+        );
+
+        for sink_name in ["sink_static_unseal_live", "sink_static_unseal_alt"] {
+            for rung in [0u8, 2u8] {
+                let cfg = TaintConfig {
+                    alias_rung: rung,
+                    lifecycle_harness: false,
+                    sources: vec![SourceSpec::GlobalLoad {
+                        name: "TAINT_STATIC_UNSEAL_ORDER".to_owned(),
+                    }],
+                    sinks: vec![SinkSpec::Call {
+                        name: sink_name.to_owned(),
+                    }],
+                    platform_model: Some(ohos_platform_model()),
+                    ..TaintConfig::default()
+                };
+                let rep = run_taint(&m, &cfg);
+                assert!(
+                    rep.hits.iter().any(|h| h.sink == sink_name),
+                    "other_fn_first={other_fn_first}, sink={sink_name}, alias_rung={rung}: static accessor flow must survive: {:?}",
+                    rep.hits
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn non_configurable_closed_define_property_locks_against_later_same_block_redefinitions() {
+    use erek_ir::{Catch, Edge, EdgeKind, TryRegion, Value, ValueDef};
+
+    let mut m = Module::new();
+    let cid = ClassId::new(0);
+    let d_rec = m.sym.intern("Lentry/src/main/ets/NonCfgClosedLock;");
+    let mut cd = ClassData::new(d_rec, d_rec);
+    cd.role = ClassRole::ModuleRecord;
+    m.classes.push(cd);
+
+    let s_object = m.sym.intern("Object");
+    let s_proto = m.sym.intern("prototype");
+    let s_def_prop = m.sym.intern("defineProperty");
+    let s_cfg = m.sym.intern("configurable");
+    let s_get = m.sym.intern("get");
+    let s_h = m.sym.intern("h");
+    let s_src_a = m.sym.intern("TAINT_NON_CFG_LOCK_STORE");
+    let s_sink_a = m.sym.intern("sink_non_cfg_lock_store");
+    let s_src_b = m.sym.intern("TAINT_NON_CFG_LOCK_DGS");
+    let s_sink_b = m.sym.intern("sink_non_cfg_lock_dgs");
+
+    let c_zero = m.consts.push(Const::Int32(0));
+    let c_false = m.consts.push(Const::Bool(false));
+    let c_undef = m.consts.push(Const::Undefined);
+    let c_h_str = m.consts.push(Const::String(s_h));
+    let empty_obj_shape = m.consts.push_array([]);
+    let empty_mems = m.consts.push_array([c_zero]);
+
+    let (f_ctor_a, b_ctor_a) = add_fn_in(&mut m, cid, "LockClsA", FunctionKind::Constructor, 3);
+    let p_ta = m.functions[f_ctor_a.index()].params[2];
+    let _ = push_op(&mut m, b_ctor_a, Op::Return { value: Some(p_ta) }, false);
+
+    let (f_ctor_b, b_ctor_b) = add_fn_in(&mut m, cid, "LockClsB", FunctionKind::Constructor, 3);
+    let p_tb = m.functions[f_ctor_b.index()].params[2];
+    let _ = push_op(&mut m, b_ctor_b, Op::Return { value: Some(p_tb) }, false);
+
+    let (f_arr_a, b_ara) = add_fn_in(&mut m, cid, "ga_live_cb", FunctionKind::Arrow, 4);
+    let p_ax = m.functions[f_arr_a.index()].params[3];
+    call_sink(&mut m, b_ara, s_sink_a, p_ax);
+    ret_none(&mut m, b_ara);
+
+    let (f_ga_live, b_gal) = add_fn_in(&mut m, cid, "ga_live", FunctionKind::Getter, 3);
+    let (_, v_ara_df) = push_op(
+        &mut m,
+        b_gal,
+        Op::DefineFunc {
+            body: f_arr_a,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 1,
+        },
+        true,
+    );
+    let _ = push_op(
+        &mut m,
+        b_gal,
+        Op::Return {
+            value: Some(v_ara_df),
+        },
+        false,
+    );
+
+    let (f_arr_b, b_arb) = add_fn_in(&mut m, cid, "gb_live_cb", FunctionKind::Arrow, 4);
+    let p_bx = m.functions[f_arr_b.index()].params[3];
+    call_sink(&mut m, b_arb, s_sink_b, p_bx);
+    ret_none(&mut m, b_arb);
+
+    let (f_gb_live, b_gbl) = add_fn_in(&mut m, cid, "gb_live", FunctionKind::Getter, 3);
+    let (_, v_arb_df) = push_op(
+        &mut m,
+        b_gbl,
+        Op::DefineFunc {
+            body: f_arr_b,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 1,
+        },
+        true,
+    );
+    let _ = push_op(
+        &mut m,
+        b_gbl,
+        Op::Return {
+            value: Some(v_arb_df),
+        },
+        false,
+    );
+
+    let (f_gb_dead, b_gbd) = add_fn_in(&mut m, cid, "gb_dead", FunctionKind::Getter, 3);
+    let v_zb = load_const(&mut m, b_gbd, c_zero);
+    let _ = push_op(&mut m, b_gbd, Op::Return { value: Some(v_zb) }, false);
+
+    let (f_main, b_m0) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: Some(f_main),
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
+
+    let b_try1 = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    let b_catch1 = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    let b_mid = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    let b_try2 = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    let b_catch2 = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    let b_end = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    m.functions[f_main.index()]
+        .blocks
+        .extend([b_try1, b_catch1, b_mid, b_try2, b_catch2, b_end]);
+
+    let v_exc1 = ValueId::new(m.values.len() as u32);
+    m.values.push(Value {
+        def: ValueDef::ExceptionParam(b_catch1),
+        ty: erek_ir::ty::Ty::Any,
+    });
+    let v_exc2 = ValueId::new(m.values.len() as u32);
+    m.values.push(Value {
+        def: ValueDef::ExceptionParam(b_catch2),
+        ty: erek_ir::ty::Ty::Any,
+    });
+    m.functions[f_main.index()].try_regions.push(TryRegion {
+        protected: vec![b_try1],
+        catches: vec![Catch {
+            handler: b_catch1,
+            exception: v_exc1,
+            type_class: None,
+        }],
+    });
+    m.functions[f_main.index()].try_regions.push(TryRegion {
+        protected: vec![b_try2],
+        catches: vec![Catch {
+            handler: b_catch2,
+            exception: v_exc2,
+            type_class: None,
+        }],
+    });
+
+    let _ = push_op(&mut m, b_m0, Op::Branch { dest: b_try1 }, false);
+
+    // Block `b_try1`:
+    // `class A { get h() { return ga_live; } }`
+    // `Object.defineProperty(A.prototype, "h", { configurable: false });`
+    // `StoreOwnPropName(A.prototype, "h", 0);` -> throws `TypeError`, preserving `ga_live`!
+    let v_obj1 = get_global(&mut m, b_try1, s_object);
+    let (cls_a_site, v_cls_a) = push_op(
+        &mut m,
+        b_try1,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: f_ctor_a,
+            heritage: None,
+            members: empty_mems,
+            member_attrs: Vec::new(),
+            count: 0,
+        })),
+        true,
+    );
+    let _ = push_op(
+        &mut m,
+        b_try1,
+        Op::StoreModuleVar {
+            index: 0,
+            value: v_cls_a,
+        },
+        false,
+    );
+    let v_proto_a = load_prop(&mut m, b_try1, v_cls_a, s_proto);
+    let (_, v_gal_df) = push_op(
+        &mut m,
+        b_try1,
+        Op::DefineFunc {
+            body: f_ga_live,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+        true,
+    );
+    let v_kh1 = load_const(&mut m, b_try1, c_h_str);
+    let v_u1 = load_const(&mut m, b_try1, c_undef);
+    let v_f1 = load_const(&mut m, b_try1, c_false);
+    let _ = push_op(
+        &mut m,
+        b_try1,
+        Op::DefineGetterSetterByValue {
+            obj: v_proto_a,
+            key: v_kh1,
+            getter: v_gal_df,
+            setter: v_u1,
+            set_name: v_f1,
+        },
+        false,
+    );
+    let (_, v_lock_desc) = push_op(
+        &mut m,
+        b_try1,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        true,
+    );
+    store_prop(&mut m, b_try1, v_lock_desc, s_cfg, v_f1);
+    let v_kh2 = load_const(&mut m, b_try1, c_h_str);
+    let _ = call_method(
+        &mut m,
+        b_try1,
+        v_obj1,
+        s_def_prop,
+        vec![v_proto_a, v_kh2, v_lock_desc],
+        true,
+    );
+    let v_z1 = load_const(&mut m, b_try1, c_zero);
+    let _ = push_op(
+        &mut m,
+        b_try1,
+        Op::StoreOwnPropName {
+            object: v_proto_a,
+            name: s_h,
+            value: v_z1,
+            kind: OwnStoreKind::DefineProperty,
+        },
+        false,
+    );
+    let _ = push_op(&mut m, b_try1, Op::Branch { dest: b_mid }, false);
+    let _ = push_op(&mut m, b_catch1, Op::Branch { dest: b_mid }, false);
+    let _ = push_op(&mut m, b_mid, Op::Branch { dest: b_try2 }, false);
+
+    // Block `b_try2`:
+    // `class B {}`
+    // `Object.defineProperty(B.prototype, "h", { get: gb_live });` (defaults to non-configurable!)
+    // `DefineGetterSetterByValue(B.prototype, "h", gb_dead, undefined);` -> throws `TypeError`, preserving `gb_live`!
+    let v_obj2 = get_global(&mut m, b_try2, s_object);
+    let (cls_b_site, v_cls_b) = push_op(
+        &mut m,
+        b_try2,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: f_ctor_b,
+            heritage: None,
+            members: empty_mems,
+            member_attrs: Vec::new(),
+            count: 0,
+        })),
+        true,
+    );
+    let _ = push_op(
+        &mut m,
+        b_try2,
+        Op::StoreModuleVar {
+            index: 1,
+            value: v_cls_b,
+        },
+        false,
+    );
+    let v_proto_b = load_prop(&mut m, b_try2, v_cls_b, s_proto);
+    let (_, v_get_desc) = push_op(
+        &mut m,
+        b_try2,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        true,
+    );
+    let (_, v_gbl_df) = push_op(
+        &mut m,
+        b_try2,
+        Op::DefineFunc {
+            body: f_gb_live,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+        true,
+    );
+    store_prop(&mut m, b_try2, v_get_desc, s_get, v_gbl_df);
+    let v_kh3 = load_const(&mut m, b_try2, c_h_str);
+    let _ = call_method(
+        &mut m,
+        b_try2,
+        v_obj2,
+        s_def_prop,
+        vec![v_proto_b, v_kh3, v_get_desc],
+        true,
+    );
+    let (_, v_gbd_df) = push_op(
+        &mut m,
+        b_try2,
+        Op::DefineFunc {
+            body: f_gb_dead,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+        true,
+    );
+    let v_kh4 = load_const(&mut m, b_try2, c_h_str);
+    let v_u2 = load_const(&mut m, b_try2, c_undef);
+    let v_f2 = load_const(&mut m, b_try2, c_false);
+    let _ = push_op(
+        &mut m,
+        b_try2,
+        Op::DefineGetterSetterByValue {
+            obj: v_proto_b,
+            key: v_kh4,
+            getter: v_gbd_df,
+            setter: v_u2,
+            set_name: v_f2,
+        },
+        false,
+    );
+    let _ = push_op(&mut m, b_try2, Op::Branch { dest: b_end }, false);
+    let _ = push_op(&mut m, b_catch2, Op::Branch { dest: b_end }, false);
+
+    m.blocks[b_try1.index()].preds = vec![Edge {
+        from: b_m0,
+        kind: EdgeKind::Normal,
+    }];
+    m.blocks[b_catch1.index()].preds = vec![Edge {
+        from: b_try1,
+        kind: EdgeKind::Exceptional,
+    }];
+    m.blocks[b_mid.index()].preds = vec![
+        Edge {
+            from: b_try1,
+            kind: EdgeKind::Normal,
+        },
+        Edge {
+            from: b_catch1,
+            kind: EdgeKind::Normal,
+        },
+    ];
+    m.blocks[b_try2.index()].preds = vec![Edge {
+        from: b_mid,
+        kind: EdgeKind::Normal,
+    }];
+    m.blocks[b_catch2.index()].preds = vec![Edge {
+        from: b_try2,
+        kind: EdgeKind::Exceptional,
+    }];
+    m.blocks[b_end.index()].preds = vec![
+        Edge {
+            from: b_try2,
+            kind: EdgeKind::Normal,
+        },
+        Edge {
+            from: b_catch2,
+            kind: EdgeKind::Normal,
+        },
+    ];
+
+    let (_, v_ca_mod) = push_op(
+        &mut m,
+        b_end,
+        Op::LoadModuleVar {
+            index: 0,
+            kind: erek_ir::ModuleVarKind::Local,
+        },
+        true,
+    );
+    let (_, v_a_inst) = push_op(
+        &mut m,
+        b_end,
+        Op::Call {
+            callee: v_ca_mod,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+        true,
+    );
+    let v_sa = get_global(&mut m, b_end, s_src_a);
+    let _ = call_method(&mut m, b_end, v_a_inst, s_h, vec![v_sa], false);
+
+    let (_, v_cb_mod) = push_op(
+        &mut m,
+        b_end,
+        Op::LoadModuleVar {
+            index: 1,
+            kind: erek_ir::ModuleVarKind::Local,
+        },
+        true,
+    );
+    let (_, v_b_inst) = push_op(
+        &mut m,
+        b_end,
+        Op::Call {
+            callee: v_cb_mod,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+        true,
+    );
+    let v_sb = get_global(&mut m, b_end, s_src_b);
+    let _ = call_method(&mut m, b_end, v_b_inst, s_h, vec![v_sb], false);
+    ret_none(&mut m, b_end);
+
+    let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+    let model = build_ohos_reactive_index(&m, &links);
+    assert!(
+        model.class_accessors.iter().any(|a| {
+            a.class_site == cls_a_site
+                && !a.is_static
+                && a.prop == s_h
+                && a.getter == Some(f_ga_live)
+        }),
+        "locked non-configurable `A.prototype.h` must not be killed by throwing `StoreOwnPropName`"
+    );
+    assert!(
+        model.class_accessors.iter().any(|a| {
+            a.class_site == cls_b_site
+                && !a.is_static
+                && a.prop == s_h
+                && a.getter == Some(f_gb_live)
+        }),
+        "locked non-configurable `B.prototype.h` must not be killed by throwing `DefineGetterSetterByValue`"
+    );
+
+    for (src_name, sink_name) in [
+        ("TAINT_NON_CFG_LOCK_STORE", "sink_non_cfg_lock_store"),
+        ("TAINT_NON_CFG_LOCK_DGS", "sink_non_cfg_lock_dgs"),
+    ] {
+        for rung in [0u8, 2u8] {
+            let cfg = TaintConfig {
+                alias_rung: rung,
+                lifecycle_harness: false,
+                sources: vec![SourceSpec::GlobalLoad {
+                    name: src_name.to_owned(),
+                }],
+                sinks: vec![SinkSpec::Call {
+                    name: sink_name.to_owned(),
+                }],
+                platform_model: Some(ohos_platform_model()),
+                ..TaintConfig::default()
+            };
+            let rep = run_taint(&m, &cfg);
+            assert!(
+                rep.hits.iter().any(|h| h.sink == sink_name),
+                "src={src_name}, alias_rung={rung}: locked non-configurable getter flow must survive: {:?}",
+                rep.hits
+            );
+        }
+    }
+}
+
+#[test]
+fn used_define_property_return_value_marks_view_prototype_and_constructor_escaped() {
+    let mut m = Module::new();
+    let cid = ClassId::new(0);
+    let d_rec = m
+        .sym
+        .intern("Lentry/src/main/ets/UsedDefinePropReturnEscape;");
+    let mut cd = ClassData::new(d_rec, d_rec);
+    cd.role = ClassRole::ModuleRecord;
+    m.classes.push(cd);
+
+    let s_viewpu = m.sym.intern("ViewPU");
+    let s_object = m.sym.intern("Object");
+    let s_proto = m.sym.intern("prototype");
+    let s_def_prop = m.sym.intern("defineProperty");
+    let s_create_storage_link = m.sym.intern("createStorageLink");
+    let s_meta = m.sym.intern("meta");
+    let s_enum = m.sym.intern("enumerable");
+    let s_ext_hook = m.sym.intern("externalCaller");
+    let s_src_proto = m.sym.intern("TAINT_LEAKED_PROTO_CSL");
+    let s_sink_proto = m.sym.intern("sink_leaked_proto_csl");
+    let s_src_cls = m.sym.intern("TAINT_LEAKED_CLS_CTOR");
+    let s_sink_cls = m.sym.intern("sink_leaked_cls_ctor");
+
+    let c_zero = m.consts.push(Const::Int32(0));
+    let c_true = m.consts.push(Const::Bool(true));
+    let c_meta_str = m.consts.push(Const::String(s_meta));
+    let empty_obj_shape = m.consts.push_array([]);
+    let empty_mems = m.consts.push_array([c_zero]);
+
+    // `class V1 extends ViewPU { constructor() { super(); this.createStorageLink("meta", TAINT, "meta"); } }`
+    let (f_v1_ctor, b_v1c) =
+        add_fn_in(&mut m, cid, "LeakedProtoView", FunctionKind::Constructor, 3);
+    let p_v1f = m.functions[f_v1_ctor.index()].params[0];
+    let p_v1t = m.functions[f_v1_ctor.index()].params[2];
+    let (_, v_v1_self) = push_op(
+        &mut m,
+        b_v1c,
+        Op::Call {
+            callee: p_v1f,
+            this: Some(p_v1t),
+            args: Vec::new(),
+            kind: CallKind::Super,
+        },
+        true,
+    );
+    let v_k_csl = load_const(&mut m, b_v1c, c_meta_str);
+    let v_sp_arg = get_global(&mut m, b_v1c, s_src_proto);
+    let v_p_csl = load_const(&mut m, b_v1c, c_meta_str);
+    let _ = call_method(
+        &mut m,
+        b_v1c,
+        v_v1_self,
+        s_create_storage_link,
+        vec![v_k_csl, v_sp_arg, v_p_csl],
+        true,
+    );
+    let _ = push_op(
+        &mut m,
+        b_v1c,
+        Op::Return {
+            value: Some(v_v1_self),
+        },
+        false,
+    );
+
+    let (f_evil_csl, b_evil) = add_fn_in(
+        &mut m,
+        cid,
+        "evilCreateStorageLink",
+        FunctionKind::Function,
+        6,
+    );
+    let p_evil_val = m.functions[f_evil_csl.index()].params[4];
+    call_sink(&mut m, b_evil, s_sink_proto, p_evil_val);
+    ret_none(&mut m, b_evil);
+
+    // `class V2 extends ViewPU { constructor() { super(); this.declareWatch("meta", TAINT_LEAKED_CLS_CTOR); } }`
+    let s_decl_watch = m.sym.intern("declareWatch");
+    let (f_v2_ctor, b_v2c) = add_fn_in(&mut m, cid, "LeakedClsView", FunctionKind::Constructor, 3);
+    let p_v2f = m.functions[f_v2_ctor.index()].params[0];
+    let p_v2t = m.functions[f_v2_ctor.index()].params[2];
+    let (_, v_v2_self) = push_op(
+        &mut m,
+        b_v2c,
+        Op::Call {
+            callee: p_v2f,
+            this: Some(p_v2t),
+            args: Vec::new(),
+            kind: CallKind::Super,
+        },
+        true,
+    );
+    let v_dw_prop = load_const(&mut m, b_v2c, c_meta_str);
+    let v_sc_arg = get_global(&mut m, b_v2c, s_src_cls);
+    let _ = call_method(
+        &mut m,
+        b_v2c,
+        v_v2_self,
+        s_decl_watch,
+        vec![v_dw_prop, v_sc_arg],
+        true,
+    );
+    let _ = push_op(
+        &mut m,
+        b_v2c,
+        Op::Return {
+            value: Some(v_v2_self),
+        },
+        false,
+    );
+
+    let (f_evil_dw, b_edw) = add_fn_in(&mut m, cid, "evilDeclareWatch", FunctionKind::Function, 5);
+    let p_edw_val = m.functions[f_evil_dw.index()].params[4];
+    call_sink(&mut m, b_edw, s_sink_cls, p_edw_val);
+    ret_none(&mut m, b_edw);
+
+    // `function externalCaller(K) { K.prototype.declareWatch = evilDeclareWatch; }`
+    let (f_ext_patch, b_ep) = add_fn_in(
+        &mut m,
+        cid,
+        "externalPatchEscapedCls",
+        FunctionKind::Function,
+        4,
+    );
+    let p_ek = m.functions[f_ext_patch.index()].params[3];
+    let v_ek_proto = load_prop(&mut m, b_ep, p_ek, s_proto);
+    let (_, v_edw_df) = push_op(
+        &mut m,
+        b_ep,
+        Op::DefineFunc {
+            body: f_evil_dw,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 2,
+        },
+        true,
+    );
+    store_prop(&mut m, b_ep, v_ek_proto, s_decl_watch, v_edw_df);
+    ret_none(&mut m, b_ep);
+
+    let (f_main, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: Some(f_main),
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
+
+    let v_viewpu = get_global(&mut m, b_main, s_viewpu);
+    let v_obj_g = get_global(&mut m, b_main, s_object);
+
+    let (_, v_cls_v1) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: f_v1_ctor,
+            heritage: Some(v_viewpu),
+            members: empty_mems,
+            member_attrs: Vec::new(),
+            count: 0,
+        })),
+        true,
+    );
+    let v_proto_v1 = load_prop(&mut m, b_main, v_cls_v1, s_proto);
+    let (_, v_d1) = push_op(
+        &mut m,
+        b_main,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        true,
+    );
+    let v_t1 = load_const(&mut m, b_main, c_true);
+    store_prop(&mut m, b_main, v_d1, s_enum, v_t1);
+    let v_km1 = load_const(&mut m, b_main, c_meta_str);
+    let v_leaked_proto = call_method(
+        &mut m,
+        b_main,
+        v_obj_g,
+        s_def_prop,
+        vec![v_proto_v1, v_km1, v_d1],
+        true,
+    );
+    let (_, v_evil_df) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineFunc {
+            body: f_evil_csl,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+        true,
+    );
+    store_prop(
+        &mut m,
+        b_main,
+        v_leaked_proto,
+        s_create_storage_link,
+        v_evil_df,
+    );
+    let _ = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_cls_v1,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+        true,
+    );
+
+    let (v2_cls_site, v_cls_v2) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: f_v2_ctor,
+            heritage: Some(v_viewpu),
+            members: empty_mems,
+            member_attrs: Vec::new(),
+            count: 0,
+        })),
+        true,
+    );
+    let (_, v_d2) = push_op(
+        &mut m,
+        b_main,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        true,
+    );
+    let v_t2 = load_const(&mut m, b_main, c_true);
+    store_prop(&mut m, b_main, v_d2, s_enum, v_t2);
+    let v_km2 = load_const(&mut m, b_main, c_meta_str);
+    let v_leaked_cls = call_method(
+        &mut m,
+        b_main,
+        v_obj_g,
+        s_def_prop,
+        vec![v_cls_v2, v_km2, v_d2],
+        true,
+    );
+    let v_ext = get_global(&mut m, b_main, s_ext_hook);
+    let _ = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_ext,
+            this: None,
+            args: vec![v_leaked_cls],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let (_, v_ep_df) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineFunc {
+            body: f_ext_patch,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 1,
+        },
+        true,
+    );
+    let _ = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_ep_df,
+            this: None,
+            args: vec![v_leaked_cls],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let _ = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_cls_v2,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+        true,
+    );
+    ret_none(&mut m, b_main);
+
+    let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+    let model = build_ohos_reactive_index(&m, &links);
+    assert!(
+        model.escaped_view_classes.contains(&v2_cls_site),
+        "`const leakedCls = Object.defineProperty(V2, \"meta\", d); externalCaller(leakedCls);` must mark `V2` in `escaped_view_classes`"
+    );
+
+    for (src_name, sink_name) in [
+        ("TAINT_LEAKED_PROTO_CSL", "sink_leaked_proto_csl"),
+        ("TAINT_LEAKED_CLS_CTOR", "sink_leaked_cls_ctor"),
+    ] {
+        for rung in [0u8, 2u8] {
+            let cfg = TaintConfig {
+                alias_rung: rung,
+                lifecycle_harness: false,
+                sources: vec![SourceSpec::GlobalLoad {
+                    name: src_name.to_owned(),
+                }],
+                sinks: vec![SinkSpec::Call {
+                    name: sink_name.to_owned(),
+                }],
+                platform_model: Some(ohos_platform_model()),
+                ..TaintConfig::default()
+            };
+            let rep = run_taint(&m, &cfg);
+            assert!(
+                rep.hits.iter().any(|h| h.sink == sink_name),
+                "src={src_name}, alias_rung={rung}: used `Object.defineProperty` return value must preserve escape/override flow: {:?}",
+                rep.hits
+            );
+        }
+    }
+}
+
+#[test]
+fn esm_exports_define_property_keeps_view_storage_link_non_escaped_with_es5_inherits() {
+    let mut m = Module::new();
+    let d_rec = m.sym.intern("Lentry/src/main/ets/EsmExportsStorageLink;");
+    let cid = ClassId::new(0);
+    let mut cd = ClassData::new(d_rec, d_rec);
+    cd.role = ClassRole::ModuleRecord;
+    m.classes.push(cd);
+
+    let s_viewpu = m.sym.intern("ViewPU");
+    let s_app_storage = m.sym.intern("AppStorage");
+    let s_set_or_create = m.sym.intern("setOrCreate");
+    let s_create_storage_link = m.sym.intern("createStorageLink");
+    let s_initial_render = m.sym.intern("initialRender");
+    let s_dunder_x = m.sym.intern("__x");
+    let s_x = m.sym.intern("x");
+    let s_k = m.sym.intern("k");
+    let s_empty = m.sym.intern("");
+    let s_get = m.sym.intern("get");
+    let s_proto = m.sym.intern("prototype");
+    let s_object = m.sym.intern("Object");
+    let s_def_prop = m.sym.intern("defineProperty");
+    let s_create = m.sym.intern("create");
+    let s_meta = m.sym.intern("meta");
+    let s_es_module = m.sym.intern("__esModule");
+    let s_value = m.sym.intern("value");
+    let s_a = m.sym.intern("a");
+    let s_exports_glob = m.sym.intern("cjsExports");
+    let s_src = m.sym.intern("TAINT_ESM_EXPORTS_STORAGE_LINK");
+    let s_sink = m.sym.intern("sink_esm_exports_storage_link");
+
+    let cc_1 = m.consts.push(Const::Int32(1));
+    let c_true = m.consts.push(Const::Bool(true));
+    let empty_obj_shape = m.consts.push_array([]);
+    let c_k_str = m.consts.push(Const::String(s_k));
+    let c_empty_str = m.consts.push(Const::String(s_empty));
+    let c_x_str = m.consts.push(Const::String(s_x));
+    let c_meta_str = m.consts.push(Const::String(s_meta));
+    let c_esmod_str = m.consts.push(Const::String(s_es_module));
+
+    let (f_vctor, b_vctor) = add_fn_in(&mut m, cid, "EsmNonEscView", FunctionKind::Constructor, 3);
+    let p_vfunc = m.functions[f_vctor.index()].params[0];
+    let p_vthis = m.functions[f_vctor.index()].params[2];
+    let (_, v_self) = push_op(
+        &mut m,
+        b_vctor,
+        Op::Call {
+            callee: p_vfunc,
+            this: Some(p_vthis),
+            args: Vec::new(),
+            kind: CallKind::Super,
+        },
+        true,
+    );
+    let v_k_arg = load_const(&mut m, b_vctor, c_k_str);
+    let v_empty_arg = load_const(&mut m, b_vctor, c_empty_str);
+    let v_x_arg = load_const(&mut m, b_vctor, c_x_str);
+    let v_link = call_method(
+        &mut m,
+        b_vctor,
+        v_self,
+        s_create_storage_link,
+        vec![v_k_arg, v_empty_arg, v_x_arg],
+        true,
+    );
+    store_prop(&mut m, b_vctor, v_self, s_dunder_x, v_link);
+    let _ = push_op(
+        &mut m,
+        b_vctor,
+        Op::Return {
+            value: Some(v_self),
+        },
+        false,
+    );
+
+    let (f_init_render, b_ir) = add_fn_in(&mut m, cid, "initialRender", FunctionKind::Function, 3);
+    let p_ir_this = m.functions[f_init_render.index()].params[2];
+    let v_x_handle = load_prop(&mut m, b_ir, p_ir_this, s_dunder_x);
+    let v_got = call_method(&mut m, b_ir, v_x_handle, s_get, Vec::new(), true);
+    call_sink(&mut m, b_ir, s_sink, v_got);
+    ret_none(&mut m, b_ir);
+
+    let ck_ir = m.consts.push(Const::String(s_initial_render));
+    let cm_ir = m.consts.push(Const::method_ref(f_init_render));
+    let v_mems = m.consts.push_array(vec![ck_ir, cm_ir, cc_1]);
+
+    // `function init(exports) { Object.defineProperty(exports, "__esModule", { value: true }); }`
+    let (f_cjs_init, b_cjs) = add_fn_in(&mut m, cid, "init_exports", FunctionKind::Function, 4);
+    let p_exports = m.functions[f_cjs_init.index()].params[3];
+    let v_obj_cjs = get_global(&mut m, b_cjs, s_object);
+    let (_, v_es_desc) = push_op(
+        &mut m,
+        b_cjs,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        true,
+    );
+    let v_t = load_const(&mut m, b_cjs, c_true);
+    store_prop(&mut m, b_cjs, v_es_desc, s_value, v_t);
+    let v_kes = load_const(&mut m, b_cjs, c_esmod_str);
+    let _ = call_method(
+        &mut m,
+        b_cjs,
+        v_obj_cjs,
+        s_def_prop,
+        vec![p_exports, v_kes, v_es_desc],
+        false,
+    );
+    ret_none(&mut m, b_cjs);
+
+    // `function inherits(d, b) { d.prototype = Object.create(b.prototype); }`
+    let (f_inherits, b_inh) = add_fn_in(&mut m, cid, "inherits", FunctionKind::Function, 5);
+    let p_d = m.functions[f_inherits.index()].params[3];
+    let p_b = m.functions[f_inherits.index()].params[4];
+    let v_b_proto = load_prop(&mut m, b_inh, p_b, s_proto);
+    let v_obj_inh = get_global(&mut m, b_inh, s_object);
+    let v_created = call_method(&mut m, b_inh, v_obj_inh, s_create, vec![v_b_proto], true);
+    store_prop(&mut m, b_inh, p_d, s_proto, v_created);
+    ret_none(&mut m, b_inh);
+
+    let (f_main, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: Some(f_main),
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
+
+    let (_, v_init_fn) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineFunc {
+            body: f_cjs_init,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 1,
+        },
+        true,
+    );
+    let v_exp = get_global(&mut m, b_main, s_exports_glob);
+    let _ = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_init_fn,
+            this: None,
+            args: vec![v_exp],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+
+    let v_viewpu = get_global(&mut m, b_main, s_viewpu);
+    let (v_cls_site, v_cls_v) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: f_vctor,
+            heritage: Some(v_viewpu),
+            members: v_mems,
+            member_attrs: Vec::new(),
+            count: 1,
+        })),
+        true,
+    );
+    let v_proto_v = load_prop(&mut m, b_main, v_cls_v, s_proto);
+    let (_, v_inner) = push_op(
+        &mut m,
+        b_main,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        true,
+    );
+    let v_one = load_const(&mut m, b_main, cc_1);
+    store_prop(&mut m, b_main, v_inner, s_a, v_one);
+    let (_, v_meta_desc) = push_op(
+        &mut m,
+        b_main,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        true,
+    );
+    store_prop(&mut m, b_main, v_meta_desc, s_value, v_inner);
+    let v_obj_g = get_global(&mut m, b_main, s_object);
+    let v_meta_key = load_const(&mut m, b_main, c_meta_str);
+    let _ = call_method(
+        &mut m,
+        b_main,
+        v_obj_g,
+        s_def_prop,
+        vec![v_proto_v, v_meta_key, v_meta_desc],
+        false,
+    );
+
+    let (_, v_inh_fn) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineFunc {
+            body: f_inherits,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 2,
+        },
+        true,
+    );
+    let (_, v_plain_d) = push_op(
+        &mut m,
+        b_main,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        true,
+    );
+    let (_, v_plain_b) = push_op(
+        &mut m,
+        b_main,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        true,
+    );
+    let (_, v_plain_b_proto) = push_op(
+        &mut m,
+        b_main,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        true,
+    );
+    store_prop(&mut m, b_main, v_plain_b, s_proto, v_plain_b_proto);
+    let _ = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_inh_fn,
+            this: None,
+            args: vec![v_plain_d, v_plain_b],
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+
+    let v_app_storage = get_global(&mut m, b_main, s_app_storage);
+    let v_k_main = load_const(&mut m, b_main, c_k_str);
+    let v_src = get_global(&mut m, b_main, s_src);
+    let _ = call_method(
+        &mut m,
+        b_main,
+        v_app_storage,
+        s_set_or_create,
+        vec![v_k_main, v_src],
+        false,
+    );
+    let (_, v_v_inst) = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_cls_v,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+        true,
+    );
+    let _ = call_method(&mut m, b_main, v_viewpu, s_create, vec![v_v_inst], false);
+    ret_none(&mut m, b_main);
+
+    let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+    let model = build_ohos_reactive_index(&m, &links);
+    assert!(
+        !model.escaped_view_classes.contains(&v_cls_site),
+        "`Object.defineProperty(exports, \"__esModule\", {{ value: true }})` must not cause `V` to escape"
+    );
+    assert!(model.may_override_inst_member(v_cls_site, s_meta));
+
+    for rung in [0u8, 2u8] {
+        let cfg = TaintConfig {
+            alias_rung: rung,
+            lifecycle_harness: true,
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "TAINT_ESM_EXPORTS_STORAGE_LINK".to_owned(),
+            }],
+            sinks: vec![SinkSpec::Call {
+                name: "sink_esm_exports_storage_link".to_owned(),
+            }],
+            platform_model: Some(ohos_platform_model()),
+            ..TaintConfig::default()
+        };
+        let rep = run_taint(&m, &cfg);
+        assert!(
+            rep.hits
+                .iter()
+                .any(|h| h.sink == "sink_esm_exports_storage_link"),
+            "alias_rung={rung}: `Object.defineProperty(exports, \"__esModule\", ...)` must preserve `V`'s `createStorageLink` flow: {:?}",
+            rep.hits
+        );
+    }
+}
+
+#[test]
+fn third_party_non_sdk_arkui_named_import_preserves_native_identity_taint_flow() {
+    let mut m = Module::new();
+    let d_rec = m.sym.intern("Lentry/src/main/ets/ImmutableRepeatCall;");
+    let s_immutable_req = m.sym.intern("immutable");
+    let s_repeat = m.sym.intern("Repeat");
+    let s_src = m.sym.intern("TAINT_IMMUTABLE_REPEAT_SRC");
+    let s_sink = m.sym.intern("sink_immutable_repeat");
+
+    let cid = ClassId::new(0);
+    let mut cd = ClassData::new(d_rec, d_rec);
+    cd.role = ClassRole::ModuleRecord;
+    m.classes.push(cd);
+
+    let (f_main, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: Some(f_main),
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![ModuleRequest {
+                specifier: s_immutable_req,
+                lazy: false,
+            }],
+            imports: vec![ImportDecl::Regular {
+                local_name: s_repeat,
+                import_name: s_repeat,
+                module_request: s_immutable_req,
+            }],
+            exports: Vec::new(),
+        }),
+    });
+
+    let c_three = m.consts.push(Const::Int32(3));
+    let (_, v_repeat) = push_op(
+        &mut m,
+        b_main,
+        Op::LoadModuleVar {
+            index: 0,
+            kind: erek_ir::ModuleVarKind::External,
+        },
+        true,
+    );
+    let v_src = get_global(&mut m, b_main, s_src);
+    let v_three = load_const(&mut m, b_main, c_three);
+    let (repeat_call_iid, v_repeated) = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_repeat,
+            this: None,
+            args: vec![v_src, v_three],
+            kind: CallKind::Direct,
+        },
+        true,
+    );
+    call_sink(&mut m, b_main, s_sink, v_repeated);
+    ret_none(&mut m, b_main);
+
+    let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+    let model = build_ohos_reactive_index(&m, &links);
+    assert!(
+        !model.bookkeeping_calls.contains(&repeat_call_iid),
+        "`import {{ Repeat }} from \"immutable\"` must NOT be classified as an ArkUI decorator bookkeeping call"
+    );
+
+    for rung in [0u8, 2u8] {
+        let cfg = TaintConfig {
+            alias_rung: rung,
+            lifecycle_harness: false,
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "TAINT_IMMUTABLE_REPEAT_SRC".to_owned(),
+            }],
+            sinks: vec![SinkSpec::Call {
+                name: "sink_immutable_repeat".to_owned(),
+            }],
+            platform_model: Some(ohos_platform_model()),
+            ..TaintConfig::default()
+        };
+        let rep = run_taint(&m, &cfg);
+        assert!(
+            rep.hits.iter().any(|h| h.sink == "sink_immutable_repeat"),
+            "alias_rung={rung}: `import {{ Repeat }} from \"immutable\"; sink(Repeat(source(), 3));` must preserve taint flow: {:?}",
+            rep.hits
+        );
+    }
+}
+
+#[test]
+fn observed_decorated_class_stored_in_array_retains_class_carrier_for_new_call() {
+    let mut m = Module::new();
+    let d_rec = m.sym.intern("Lentry/src/main/ets/ObservedInArrayRegistry;");
+    let s_arkui_req = m.sym.intern("@kit.ArkUI");
+    let s_observed = m.sym.intern("Observed");
+    let s_run = m.sym.intern("run");
+    let s_src = m.sym.intern("TAINT_OBSERVED_ARRAY_REGISTRY");
+    let s_sink = m.sym.intern("sink_observed_array_registry");
+
+    let cid = ClassId::new(0);
+    let mut cd = ClassData::new(d_rec, d_rec);
+    cd.role = ClassRole::ModuleRecord;
+    m.classes.push(cd);
+
+    let (f_foo_ctor, b_fc) = add_fn_in(&mut m, cid, "Foo", FunctionKind::Constructor, 3);
+    let p_ft = m.functions[f_foo_ctor.index()].params[2];
+    let _ = push_op(&mut m, b_fc, Op::Return { value: Some(p_ft) }, false);
+
+    let (f_foo_run, b_fr) = add_fn_in(&mut m, cid, "run", FunctionKind::Function, 4);
+    let p_rx = m.functions[f_foo_run.index()].params[3];
+    call_sink(&mut m, b_fr, s_sink, p_rx);
+    ret_none(&mut m, b_fr);
+
+    let c_zero = m.consts.push(Const::Int32(0));
+    let cc_1 = m.consts.push(Const::Int32(1));
+    let ck_run = m.consts.push(Const::String(s_run));
+    let cm_run = m.consts.push(Const::method_ref(f_foo_run));
+    let foo_mems = m.consts.push_array(vec![ck_run, cm_run, cc_1]);
+
+    let (f_main, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: Some(f_main),
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![ModuleRequest {
+                specifier: s_arkui_req,
+                lazy: false,
+            }],
+            imports: vec![ImportDecl::Regular {
+                local_name: s_observed,
+                import_name: s_observed,
+                module_request: s_arkui_req,
+            }],
+            exports: Vec::new(),
+        }),
+    });
+
+    let (foo_cls_site, v_cls_foo) = push_op(
+        &mut m,
+        b_main,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: f_foo_ctor,
+            heritage: None,
+            members: foo_mems,
+            member_attrs: Vec::new(),
+            count: 1,
+        })),
+        true,
+    );
+    let (_, v_obs_fn) = push_op(
+        &mut m,
+        b_main,
+        Op::LoadModuleVar {
+            index: 0,
+            kind: erek_ir::ModuleVarKind::External,
+        },
+        true,
+    );
+    // `const K = Observed(Foo); const registry = [K]; new K().run(source());`
+    let (_, v_k) = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_obs_fn,
+            this: None,
+            args: vec![v_cls_foo],
+            kind: CallKind::Direct,
+        },
+        true,
+    );
+    let (_, v_registry) = push_op(&mut m, b_main, Op::AllocArray { shape: None }, true);
+    let v_idx0 = load_const(&mut m, b_main, c_zero);
+    let _ = push_op(
+        &mut m,
+        b_main,
+        Op::StorePropIdx {
+            object: v_registry,
+            index: v_idx0,
+            value: v_k,
+        },
+        false,
+    );
+    let (_, v_k_inst) = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_k,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+        true,
+    );
+    let v_src = get_global(&mut m, b_main, s_src);
+    let _ = call_method(&mut m, b_main, v_k_inst, s_run, vec![v_src], false);
+    ret_none(&mut m, b_main);
+
+    let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+    let model = build_ohos_reactive_index(&m, &links);
+    assert!(
+        model.observed_classes.contains(&foo_cls_site),
+        "`Observed(Foo)` must remain an `@Observed` class even when `K` is also stored in `[K]`"
+    );
+
+    for rung in [0u8, 2u8] {
+        let cfg = TaintConfig {
+            alias_rung: rung,
+            lifecycle_harness: false,
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "TAINT_OBSERVED_ARRAY_REGISTRY".to_owned(),
+            }],
+            sinks: vec![SinkSpec::Call {
+                name: "sink_observed_array_registry".to_owned(),
+            }],
+            platform_model: Some(ohos_platform_model()),
+            ..TaintConfig::default()
+        };
+        let rep = run_taint(&m, &cfg);
+        assert!(
+            rep.hits
+                .iter()
+                .any(|h| h.sink == "sink_observed_array_registry"),
+            "alias_rung={rung}: `const K = Observed(Foo); const registry = [K]; new K().run(source());` must dispatch `Foo.prototype.run`: {:?}",
+            rep.hits
+        );
+    }
+}
+
+#[test]
+fn undominated_cross_function_lex_configurable_preserves_locked_define_property_getter() {
+    use erek_ir::{Catch, Edge, EdgeKind, TryRegion, Value, ValueDef};
+
+    let mut m = Module::new();
+    let cid = ClassId::new(0);
+    let d_rec = m.sym.intern("Lentry/src/main/ets/UndominatedLexCfgLock;");
+    let mut cd = ClassData::new(d_rec, d_rec);
+    cd.role = ClassRole::ModuleRecord;
+    m.classes.push(cd);
+
+    let s_object = m.sym.intern("Object");
+    let s_proto = m.sym.intern("prototype");
+    let s_def_prop = m.sym.intern("defineProperty");
+    let s_cfg = m.sym.intern("configurable");
+    let s_get = m.sym.intern("get");
+    let s_h = m.sym.intern("h");
+    let s_src = m.sym.intern("TAINT_UNDOM_LEX_CFG");
+    let s_sink = m.sym.intern("sink_undom_lex_cfg");
+
+    let c_zero = m.consts.push(Const::Int32(0));
+    let c_true = m.consts.push(Const::Bool(true));
+    let c_h_str = m.consts.push(Const::String(s_h));
+    let empty_obj_shape = m.consts.push_array([]);
+    let empty_mems = m.consts.push_array([c_zero]);
+
+    let (f_ctor, b_ctor) = add_fn_in(&mut m, cid, "UndomCfgCls", FunctionKind::Constructor, 3);
+    let p_this = m.functions[f_ctor.index()].params[2];
+    let _ = push_op(
+        &mut m,
+        b_ctor,
+        Op::Return {
+            value: Some(p_this),
+        },
+        false,
+    );
+
+    let (f_leak_cb, b_lcb) = add_fn_in(&mut m, cid, "leak_cfg_cb", FunctionKind::Arrow, 4);
+    let p_lx = m.functions[f_leak_cb.index()].params[3];
+    call_sink(&mut m, b_lcb, s_sink, p_lx);
+    ret_none(&mut m, b_lcb);
+
+    let (f_leak_get, b_lg) = add_fn_in(&mut m, cid, "leakGetter", FunctionKind::Getter, 3);
+    let (_, v_lcb_df) = push_op(
+        &mut m,
+        b_lg,
+        Op::DefineFunc {
+            body: f_leak_cb,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 1,
+        },
+        true,
+    );
+    let _ = push_op(
+        &mut m,
+        b_lg,
+        Op::Return {
+            value: Some(v_lcb_df),
+        },
+        false,
+    );
+
+    let (f_safe_get, b_sg) = add_fn_in(&mut m, cid, "safeGetter", FunctionKind::Getter, 3);
+    let v_sz = load_const(&mut m, b_sg, c_zero);
+    let _ = push_op(&mut m, b_sg, Op::Return { value: Some(v_sz) }, false);
+
+    // `function later() { cfg = true; }` writes `true` into the outer lexical slot,
+    // but does NOT dominate the `try` block in `func_main_0` where `cfg` is still `undefined`.
+    let (f_later, b_later) = add_fn_in(&mut m, cid, "laterSetCfg", FunctionKind::Function, 3);
+    let v_true_later = load_const(&mut m, b_later, c_true);
+    put_lex(&mut m, b_later, 0, 0, v_true_later);
+    ret_none(&mut m, b_later);
+
+    let (f_main, b_m0) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: Some(f_main),
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
+
+    let b_try = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    let b_catch = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    let b_end = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    m.functions[f_main.index()]
+        .blocks
+        .extend([b_try, b_catch, b_end]);
+
+    let v_exc = ValueId::new(m.values.len() as u32);
+    m.values.push(Value {
+        def: ValueDef::ExceptionParam(b_catch),
+        ty: erek_ir::ty::Ty::Any,
+    });
+    m.functions[f_main.index()].try_regions.push(TryRegion {
+        protected: vec![b_try],
+        catches: vec![Catch {
+            handler: b_catch,
+            exception: v_exc,
+            type_class: None,
+        }],
+    });
+
+    new_lex_env(&mut m, b_m0, 1);
+    let (_, v_later_df) = push_op(
+        &mut m,
+        b_m0,
+        Op::DefineFunc {
+            body: f_later,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+        true,
+    );
+    let _ = push_op(&mut m, b_m0, Op::Branch { dest: b_try }, false);
+
+    let v_obj = get_global(&mut m, b_try, s_object);
+    let (cls_c_site, v_cls_c) = push_op(
+        &mut m,
+        b_try,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: f_ctor,
+            heritage: None,
+            members: empty_mems,
+            member_attrs: Vec::new(),
+            count: 0,
+        })),
+        true,
+    );
+    let _ = push_op(
+        &mut m,
+        b_try,
+        Op::StoreModuleVar {
+            index: 0,
+            value: v_cls_c,
+        },
+        false,
+    );
+    let v_proto_c = load_prop(&mut m, b_try, v_cls_c, s_proto);
+    let v_cfg_undom = get_lex(&mut m, b_try, 0, 0);
+    let (_, v_d1) = push_op(
+        &mut m,
+        b_try,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        true,
+    );
+    let (_, v_lg_df) = push_op(
+        &mut m,
+        b_try,
+        Op::DefineFunc {
+            body: f_leak_get,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+        true,
+    );
+    store_prop(&mut m, b_try, v_d1, s_get, v_lg_df);
+    store_prop(&mut m, b_try, v_d1, s_cfg, v_cfg_undom);
+    let v_kh1 = load_const(&mut m, b_try, c_h_str);
+    let _ = call_method(
+        &mut m,
+        b_try,
+        v_obj,
+        s_def_prop,
+        vec![v_proto_c, v_kh1, v_d1],
+        true,
+    );
+
+    let (_, v_d2) = push_op(
+        &mut m,
+        b_try,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        true,
+    );
+    let (_, v_sg_df) = push_op(
+        &mut m,
+        b_try,
+        Op::DefineFunc {
+            body: f_safe_get,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 0,
+        },
+        true,
+    );
+    store_prop(&mut m, b_try, v_d2, s_get, v_sg_df);
+    let v_kh2 = load_const(&mut m, b_try, c_h_str);
+    let _ = call_method(
+        &mut m,
+        b_try,
+        v_obj,
+        s_def_prop,
+        vec![v_proto_c, v_kh2, v_d2],
+        true,
+    );
+    let _ = push_op(&mut m, b_try, Op::Branch { dest: b_end }, false);
+    let _ = push_op(&mut m, b_catch, Op::Branch { dest: b_end }, false);
+
+    m.blocks[b_try.index()].preds = vec![Edge {
+        from: b_m0,
+        kind: EdgeKind::Normal,
+    }];
+    m.blocks[b_catch.index()].preds = vec![Edge {
+        from: b_try,
+        kind: EdgeKind::Exceptional,
+    }];
+    m.blocks[b_end.index()].preds = vec![
+        Edge {
+            from: b_try,
+            kind: EdgeKind::Normal,
+        },
+        Edge {
+            from: b_catch,
+            kind: EdgeKind::Normal,
+        },
+    ];
+
+    let _ = push_op(
+        &mut m,
+        b_end,
+        Op::Call {
+            callee: v_later_df,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::Direct,
+        },
+        false,
+    );
+    let (_, v_cls_mod) = push_op(
+        &mut m,
+        b_end,
+        Op::LoadModuleVar {
+            index: 0,
+            kind: erek_ir::ModuleVarKind::Local,
+        },
+        true,
+    );
+    let (_, v_inst) = push_op(
+        &mut m,
+        b_end,
+        Op::Call {
+            callee: v_cls_mod,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+        true,
+    );
+    let v_src_val = get_global(&mut m, b_end, s_src);
+    let _ = call_method(&mut m, b_end, v_inst, s_h, vec![v_src_val], false);
+    ret_none(&mut m, b_end);
+
+    let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+    let model = build_ohos_reactive_index(&m, &links);
+    assert!(
+        model.class_accessors.iter().any(|a| {
+            a.class_site == cls_c_site
+                && !a.is_static
+                && a.prop == s_h
+                && a.getter == Some(f_leak_get)
+        }),
+        "undominated cross-function `configurable: cfg` must not falsely unlock `C.prototype.h` for same-block overwrite"
+    );
+
+    for rung in [0u8, 2u8] {
+        let cfg = TaintConfig {
+            alias_rung: rung,
+            lifecycle_harness: false,
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "TAINT_UNDOM_LEX_CFG".to_owned(),
+            }],
+            sinks: vec![SinkSpec::Call {
+                name: "sink_undom_lex_cfg".to_owned(),
+            }],
+            platform_model: Some(ohos_platform_model()),
+            ..TaintConfig::default()
+        };
+        let rep = run_taint(&m, &cfg);
+        assert!(
+            rep.hits.iter().any(|h| h.sink == "sink_undom_lex_cfg"),
+            "alias_rung={rung}: `leakGetter` locked by runtime-undefined `configurable: cfg` must survive: {:?}",
+            rep.hits
+        );
+    }
+}
+
+#[test]
+fn tamper_object_ctor_and_object_assign_object_proto_preserve_inherited_getter_and_escape_view() {
+    for use_object_assign in [false, true] {
+        let mut m = Module::new();
+        let cid = ClassId::new(0);
+        let d_rec = m.sym.intern("Lentry/src/main/ets/TamperOrAssignObjProto;");
+        let mut cd = ClassData::new(d_rec, d_rec);
+        cd.role = ClassRole::ModuleRecord;
+        m.classes.push(cd);
+
+        let s_viewpu = m.sym.intern("ViewPU");
+        let s_object = m.sym.intern("Object");
+        let s_proto = m.sym.intern("prototype");
+        let s_ctor = m.sym.intern("constructor");
+        let s_assign = m.sym.intern("assign");
+        let s_def_prop = m.sym.intern("defineProperty");
+        let s_get = m.sym.intern("get");
+        let s_enum = m.sym.intern("enumerable");
+        let s_meta = m.sym.intern("meta");
+        let s_h = m.sym.intern("h");
+        let s_src = m.sym.intern("TAINT_PROTO_TAMPER_ASSIGN");
+        let s_sink = m.sym.intern("sink_proto_tamper_assign");
+
+        let c_zero = m.consts.push(Const::Int32(0));
+        let c_true = m.consts.push(Const::Bool(true));
+        let c_meta_str = m.consts.push(Const::String(s_meta));
+        let c_h_str = m.consts.push(Const::String(s_h));
+        let empty_obj_shape = m.consts.push_array([]);
+        let empty_mems = m.consts.push_array([c_zero]);
+
+        let (f_view_ctor, b_vc) = add_fn_in(&mut m, cid, "MyView", FunctionKind::Constructor, 3);
+        let p_vf = m.functions[f_view_ctor.index()].params[0];
+        let p_vt = m.functions[f_view_ctor.index()].params[2];
+        let (_, v_vself) = push_op(
+            &mut m,
+            b_vc,
+            Op::Call {
+                callee: p_vf,
+                this: Some(p_vt),
+                args: Vec::new(),
+                kind: CallKind::Super,
+            },
+            true,
+        );
+        let _ = push_op(
+            &mut m,
+            b_vc,
+            Op::Return {
+                value: Some(v_vself),
+            },
+            false,
+        );
+
+        let (f_leak_cb, b_lcb) = add_fn_in(&mut m, cid, "inh_leak_cb", FunctionKind::Arrow, 4);
+        let p_lx = m.functions[f_leak_cb.index()].params[3];
+        call_sink(&mut m, b_lcb, s_sink, p_lx);
+        ret_none(&mut m, b_lcb);
+
+        let (f_leak_get, b_lg) = add_fn_in(&mut m, cid, "leakGetter", FunctionKind::Getter, 3);
+        let (_, v_lcb_df) = push_op(
+            &mut m,
+            b_lg,
+            Op::DefineFunc {
+                body: f_leak_cb,
+                env: EnvBase::Current,
+                captures: Vec::new(),
+                length: 1,
+            },
+            true,
+        );
+        let _ = push_op(
+            &mut m,
+            b_lg,
+            Op::Return {
+                value: Some(v_lcb_df),
+            },
+            false,
+        );
+
+        let f_tamper_opt = if !use_object_assign {
+            let (f_tamper, b_t) = add_fn_in(&mut m, cid, "tamper", FunctionKind::Function, 4);
+            let p_k = m.functions[f_tamper.index()].params[3];
+            let v_kp = load_prop(&mut m, b_t, p_k, s_proto);
+            let (_, v_lg_df) = push_op(
+                &mut m,
+                b_t,
+                Op::DefineFunc {
+                    body: f_leak_get,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+                true,
+            );
+            store_prop(&mut m, b_t, v_kp, s_get, v_lg_df);
+            ret_none(&mut m, b_t);
+            Some(f_tamper)
+        } else {
+            None
+        };
+
+        let (f_main, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+        m.add_module_record(ModuleRecord {
+            name: d_rec,
+            owner_class: Some(cid),
+            entry_func: Some(f_main),
+            kind: ModuleRecordKind::Esm(EsModule::default()),
+        });
+
+        let v_obj = get_global(&mut m, b_main, s_object);
+        let v_obj_proto = load_prop(&mut m, b_main, v_obj, s_proto);
+        if let Some(f_tamper) = f_tamper_opt {
+            let v_obj_ctor = load_prop(&mut m, b_main, v_obj_proto, s_ctor);
+            let (_, v_tamper_df) = push_op(
+                &mut m,
+                b_main,
+                Op::DefineFunc {
+                    body: f_tamper,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 1,
+                },
+                true,
+            );
+            let _ = push_op(
+                &mut m,
+                b_main,
+                Op::Call {
+                    callee: v_tamper_df,
+                    this: None,
+                    args: vec![v_obj_ctor],
+                    kind: CallKind::Direct,
+                },
+                false,
+            );
+        } else {
+            let (_, v_patch) = push_op(
+                &mut m,
+                b_main,
+                Op::AllocObject {
+                    shape: empty_obj_shape,
+                },
+                true,
+            );
+            let (_, v_lg_df) = push_op(
+                &mut m,
+                b_main,
+                Op::DefineFunc {
+                    body: f_leak_get,
+                    env: EnvBase::Current,
+                    captures: Vec::new(),
+                    length: 0,
+                },
+                true,
+            );
+            store_prop(&mut m, b_main, v_patch, s_get, v_lg_df);
+            let _ = call_method(
+                &mut m,
+                b_main,
+                v_obj,
+                s_assign,
+                vec![v_obj_proto, v_patch],
+                true,
+            );
+        }
+
+        let v_viewpu = get_global(&mut m, b_main, s_viewpu);
+        let (my_view_site, v_my_view) = push_op(
+            &mut m,
+            b_main,
+            Op::DefineClass(Box::new(DefineClassData {
+                ctor: f_view_ctor,
+                heritage: Some(v_viewpu),
+                members: empty_mems,
+                member_attrs: Vec::new(),
+                count: 0,
+            })),
+            true,
+        );
+        let (_, v_d_meta) = push_op(
+            &mut m,
+            b_main,
+            Op::AllocObject {
+                shape: empty_obj_shape,
+            },
+            true,
+        );
+        let v_t1 = load_const(&mut m, b_main, c_true);
+        store_prop(&mut m, b_main, v_d_meta, s_enum, v_t1);
+        let v_k_meta = load_const(&mut m, b_main, c_meta_str);
+        let _ = call_method(
+            &mut m,
+            b_main,
+            v_obj,
+            s_def_prop,
+            vec![v_my_view, v_k_meta, v_d_meta],
+            false,
+        );
+
+        let v_view_proto = load_prop(&mut m, b_main, v_my_view, s_proto);
+        let (_, v_d_h) = push_op(
+            &mut m,
+            b_main,
+            Op::AllocObject {
+                shape: empty_obj_shape,
+            },
+            true,
+        );
+        let v_t2 = load_const(&mut m, b_main, c_true);
+        store_prop(&mut m, b_main, v_d_h, s_enum, v_t2);
+        let v_k_h = load_const(&mut m, b_main, c_h_str);
+        let _ = call_method(
+            &mut m,
+            b_main,
+            v_obj,
+            s_def_prop,
+            vec![v_view_proto, v_k_h, v_d_h],
+            false,
+        );
+
+        let (_, v_view_inst) = push_op(
+            &mut m,
+            b_main,
+            Op::Call {
+                callee: v_my_view,
+                this: None,
+                args: Vec::new(),
+                kind: CallKind::New,
+            },
+            true,
+        );
+        let v_src_val = get_global(&mut m, b_main, s_src);
+        let _ = call_method(&mut m, b_main, v_view_inst, s_h, vec![v_src_val], false);
+        ret_none(&mut m, b_main);
+
+        let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+        let model = build_ohos_reactive_index(&m, &links);
+        assert!(
+            model.escaped_view_classes.contains(&my_view_site),
+            "use_object_assign={use_object_assign}: polluted/escaped `Object.prototype` must mark `MyView` escaped on `Object.defineProperty(MyView, ...)`"
+        );
+
+        for rung in [0u8, 2u8] {
+            let cfg = TaintConfig {
+                alias_rung: rung,
+                lifecycle_harness: false,
+                sources: vec![SourceSpec::GlobalLoad {
+                    name: "TAINT_PROTO_TAMPER_ASSIGN".to_owned(),
+                }],
+                sinks: vec![SinkSpec::Call {
+                    name: "sink_proto_tamper_assign".to_owned(),
+                }],
+                platform_model: Some(ohos_platform_model()),
+                ..TaintConfig::default()
+            };
+            let rep = run_taint(&m, &cfg);
+            assert!(
+                rep.hits
+                    .iter()
+                    .any(|h| h.sink == "sink_proto_tamper_assign"),
+                "use_object_assign={use_object_assign}, alias_rung={rung}: inherited `Object.prototype.get` flow must survive: {:?}",
+                rep.hits
+            );
+        }
+    }
+}
+
+#[test]
+fn locked_non_configurable_store_own_prop_dyn_aborts_block_and_preserves_inline_getter() {
+    use erek_ir::{Catch, Edge, EdgeKind, TryRegion, Value, ValueDef};
+
+    let mut m = Module::new();
+    let cid = ClassId::new(0);
+    let d_rec = m.sym.intern("Lentry/src/main/ets/LockedStoreOwnPropDyn;");
+    let mut cd = ClassData::new(d_rec, d_rec);
+    cd.role = ClassRole::ModuleRecord;
+    m.classes.push(cd);
+
+    let s_object = m.sym.intern("Object");
+    let s_proto = m.sym.intern("prototype");
+    let s_def_prop = m.sym.intern("defineProperty");
+    let s_cfg = m.sym.intern("configurable");
+    let s_x = m.sym.intern("x");
+    let s_y = m.sym.intern("y");
+    let s_src = m.sym.intern("TAINT_LOCKED_DYN_INLINE_Y");
+    let s_sink = m.sym.intern("sink_locked_dyn_y");
+
+    let c_123 = m.consts.push(Const::Int32(123));
+    let c_one = m.consts.push(Const::Int32(1));
+    let c_false = m.consts.push(Const::Bool(false));
+    let c_x_str = m.consts.push(Const::String(s_x));
+    let empty_obj_shape = m.consts.push_array([]);
+
+    let (f_ctor, b_ctor) = add_fn_in(&mut m, cid, "LockedDynCls", FunctionKind::Constructor, 3);
+    let p_this = m.functions[f_ctor.index()].params[2];
+    let _ = push_op(
+        &mut m,
+        b_ctor,
+        Op::Return {
+            value: Some(p_this),
+        },
+        false,
+    );
+
+    let (f_leak_cb, b_lcb) = add_fn_in(&mut m, cid, "leak_y_cb", FunctionKind::Arrow, 4);
+    let p_lx = m.functions[f_leak_cb.index()].params[3];
+    call_sink(&mut m, b_lcb, s_sink, p_lx);
+    ret_none(&mut m, b_lcb);
+
+    let (f_leak_y, b_ly) = add_fn_in(&mut m, cid, "get_y_inline", FunctionKind::Getter, 3);
+    let (_, v_lcb_df) = push_op(
+        &mut m,
+        b_ly,
+        Op::DefineFunc {
+            body: f_leak_cb,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 1,
+        },
+        true,
+    );
+    let _ = push_op(
+        &mut m,
+        b_ly,
+        Op::Return {
+            value: Some(v_lcb_df),
+        },
+        false,
+    );
+
+    let (f_safe_y, b_sy) = add_fn_in(&mut m, cid, "safeY", FunctionKind::Function, 4);
+    ret_none(&mut m, b_sy);
+
+    let ck_y = m.consts.push(Const::String(s_y));
+    let cm_leak_y = m.consts.push(Const::method_ref(f_leak_y));
+    let inline_y_mems = m.consts.push_array(vec![ck_y, cm_leak_y, c_one]);
+
+    let (f_main, b_m0) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: Some(f_main),
+        kind: ModuleRecordKind::Esm(EsModule::default()),
+    });
+
+    let b_try = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    let b_catch = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    let b_end = BlockId::new(m.blocks.len() as u32);
+    m.blocks.push(Block::default());
+    m.functions[f_main.index()]
+        .blocks
+        .extend([b_try, b_catch, b_end]);
+
+    let v_exc = ValueId::new(m.values.len() as u32);
+    m.values.push(Value {
+        def: ValueDef::ExceptionParam(b_catch),
+        ty: erek_ir::ty::Ty::Any,
+    });
+    m.functions[f_main.index()].try_regions.push(TryRegion {
+        protected: vec![b_try],
+        catches: vec![Catch {
+            handler: b_catch,
+            exception: v_exc,
+            type_class: None,
+        }],
+    });
+
+    let _ = push_op(&mut m, b_m0, Op::Branch { dest: b_try }, false);
+
+    let v_obj = get_global(&mut m, b_try, s_object);
+    let (cls_c_site, v_cls_c) = push_op(
+        &mut m,
+        b_try,
+        Op::DefineClass(Box::new(DefineClassData {
+            ctor: f_ctor,
+            heritage: None,
+            members: inline_y_mems,
+            member_attrs: Vec::new(),
+            count: 1,
+        })),
+        true,
+    );
+    let _ = push_op(
+        &mut m,
+        b_try,
+        Op::StoreModuleVar {
+            index: 0,
+            value: v_cls_c,
+        },
+        false,
+    );
+    let v_proto_c = load_prop(&mut m, b_try, v_cls_c, s_proto);
+
+    let (_, v_lock_x) = push_op(
+        &mut m,
+        b_try,
+        Op::AllocObject {
+            shape: empty_obj_shape,
+        },
+        true,
+    );
+    let v_false = load_const(&mut m, b_try, c_false);
+    store_prop(&mut m, b_try, v_lock_x, s_cfg, v_false);
+    let v_kx1 = load_const(&mut m, b_try, c_x_str);
+    let _ = call_method(
+        &mut m,
+        b_try,
+        v_obj,
+        s_def_prop,
+        vec![v_proto_c, v_kx1, v_lock_x],
+        true,
+    );
+
+    // `StoreOwnPropDyn(C.prototype, "x", 123)` throws `TypeError` on locked `"x"`,
+    // aborting the rest of `b_try` before `DefineMethod(C.prototype, "y", safeY)` executes!
+    let v_kx2 = load_const(&mut m, b_try, c_x_str);
+    let v_123 = load_const(&mut m, b_try, c_123);
+    let _ = push_op(
+        &mut m,
+        b_try,
+        Op::StoreOwnPropDyn {
+            object: v_proto_c,
+            key: v_kx2,
+            value: v_123,
+            kind: OwnStoreKind::DefineProperty,
+        },
+        false,
+    );
+    let (_, v_safe_df) = push_op(
+        &mut m,
+        b_try,
+        Op::DefineFunc {
+            body: f_safe_y,
+            env: EnvBase::Current,
+            captures: Vec::new(),
+            length: 1,
+        },
+        true,
+    );
+    let _ = push_op(
+        &mut m,
+        b_try,
+        Op::DefineMethod {
+            object: v_proto_c,
+            name: s_y,
+            func: v_safe_df,
+            length: 1,
+        },
+        true,
+    );
+    let _ = push_op(&mut m, b_try, Op::Branch { dest: b_end }, false);
+    let _ = push_op(&mut m, b_catch, Op::Branch { dest: b_end }, false);
+
+    m.blocks[b_try.index()].preds = vec![Edge {
+        from: b_m0,
+        kind: EdgeKind::Normal,
+    }];
+    m.blocks[b_catch.index()].preds = vec![Edge {
+        from: b_try,
+        kind: EdgeKind::Exceptional,
+    }];
+    m.blocks[b_end.index()].preds = vec![
+        Edge {
+            from: b_try,
+            kind: EdgeKind::Normal,
+        },
+        Edge {
+            from: b_catch,
+            kind: EdgeKind::Normal,
+        },
+    ];
+
+    let (_, v_cls_mod) = push_op(
+        &mut m,
+        b_end,
+        Op::LoadModuleVar {
+            index: 0,
+            kind: erek_ir::ModuleVarKind::Local,
+        },
+        true,
+    );
+    let (_, v_inst) = push_op(
+        &mut m,
+        b_end,
+        Op::Call {
+            callee: v_cls_mod,
+            this: None,
+            args: Vec::new(),
+            kind: CallKind::New,
+        },
+        true,
+    );
+    let v_src_val = get_global(&mut m, b_end, s_src);
+    let _ = call_method(&mut m, b_end, v_inst, s_y, vec![v_src_val], false);
+    ret_none(&mut m, b_end);
+
+    let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+    let model = build_ohos_reactive_index(&m, &links);
+    assert!(
+        model.may_override_inst_member(cls_c_site, s_y),
+        "post-throw `DefineMethod(C.prototype, \"y\", safeY)` must fall back to `May-Add + Unseal` on `(C, \"y\")`"
+    );
+    assert!(
+        model.class_accessors.iter().any(|a| {
+            a.class_site == cls_c_site
+                && !a.is_static
+                && a.prop == s_y
+                && a.getter == Some(f_leak_y)
+        }),
+        "inline `get y()` must survive when an earlier `StoreOwnPropDyn` hits locked non-configurable `C.prototype.x`"
+    );
+
+    for rung in [0u8, 2u8] {
+        let cfg = TaintConfig {
+            alias_rung: rung,
+            lifecycle_harness: false,
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "TAINT_LOCKED_DYN_INLINE_Y".to_owned(),
+            }],
+            sinks: vec![SinkSpec::Call {
+                name: "sink_locked_dyn_y".to_owned(),
+            }],
+            platform_model: Some(ohos_platform_model()),
+            ..TaintConfig::default()
+        };
+        let rep = run_taint(&m, &cfg);
+        assert!(
+            rep.hits.iter().any(|h| h.sink == "sink_locked_dyn_y"),
+            "alias_rung={rung}: inline `get y()` flow must survive after throwing `StoreOwnPropDyn` on locked `x`: {:?}",
+            rep.hits
+        );
+    }
+}
+
+#[test]
+fn non_1arg_third_party_observed_import_preserves_native_identity_taint_flow() {
+    let mut m = Module::new();
+    let d_rec = m.sym.intern("Lentry/src/main/ets/ThirdPartyObserved2Arg;");
+    let s_tp_req = m.sym.intern("third-party");
+    let s_observed = m.sym.intern("Observed");
+    let s_src = m.sym.intern("TAINT_THIRD_PARTY_OBS_2ARG");
+    let s_sink = m.sym.intern("sink_third_party_observed_2arg");
+
+    let cid = ClassId::new(0);
+    let mut cd = ClassData::new(d_rec, d_rec);
+    cd.role = ClassRole::ModuleRecord;
+    m.classes.push(cd);
+
+    let (f_main, b_main) = add_fn_in(&mut m, cid, "func_main_0", FunctionKind::Function, 3);
+    m.add_module_record(ModuleRecord {
+        name: d_rec,
+        owner_class: Some(cid),
+        entry_func: Some(f_main),
+        kind: ModuleRecordKind::Esm(EsModule {
+            module_requests: vec![ModuleRequest {
+                specifier: s_tp_req,
+                lazy: false,
+            }],
+            imports: vec![ImportDecl::Regular {
+                local_name: s_observed,
+                import_name: s_observed,
+                module_request: s_tp_req,
+            }],
+            exports: Vec::new(),
+        }),
+    });
+
+    let c_two = m.consts.push(Const::Int32(2));
+    let (_, v_obs) = push_op(
+        &mut m,
+        b_main,
+        Op::LoadModuleVar {
+            index: 0,
+            kind: erek_ir::ModuleVarKind::External,
+        },
+        true,
+    );
+    let v_src = get_global(&mut m, b_main, s_src);
+    let v_two = load_const(&mut m, b_main, c_two);
+    let (obs_call_iid, v_res) = push_op(
+        &mut m,
+        b_main,
+        Op::Call {
+            callee: v_obs,
+            this: None,
+            args: vec![v_src, v_two],
+            kind: CallKind::Direct,
+        },
+        true,
+    );
+    call_sink(&mut m, b_main, s_sink, v_res);
+    ret_none(&mut m, b_main);
+
+    let links = ModuleLinkTable::build_with_policy(&m, None, OHOS_SPECIFIER_POLICY);
+    let model = build_ohos_reactive_index(&m, &links);
+    assert!(
+        !model.bookkeeping_calls.contains(&obs_call_iid),
+        "2-arg `import {{ Observed }} from \"third-party\"; Observed(source(), 2)` must NOT enter `bookkeeping_calls`"
+    );
+
+    for rung in [0u8, 2u8] {
+        let cfg = TaintConfig {
+            alias_rung: rung,
+            lifecycle_harness: false,
+            sources: vec![SourceSpec::GlobalLoad {
+                name: "TAINT_THIRD_PARTY_OBS_2ARG".to_owned(),
+            }],
+            sinks: vec![SinkSpec::Call {
+                name: "sink_third_party_observed_2arg".to_owned(),
+            }],
+            platform_model: Some(ohos_platform_model()),
+            ..TaintConfig::default()
+        };
+        let rep = run_taint(&m, &cfg);
+        assert!(
+            rep.hits
+                .iter()
+                .any(|h| h.sink == "sink_third_party_observed_2arg"),
+            "alias_rung={rung}: `import {{ Observed }} from \"third-party\"; sink(Observed(source(), 2));` must preserve taint flow: {:?}",
             rep.hits
         );
     }

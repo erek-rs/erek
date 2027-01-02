@@ -16,8 +16,8 @@ use erek_ir::{
 
 use super::sdk::{SdkStorageCtx, SdkSuperResult};
 use super::view_methods::{
-    ViewFamilyMemberIndex, ViewThisCarriers, build_class_sub_sites, compute_view_this_vals,
-    compute_view_this_vals_with_may, resolve_clean_sdk_ident_peeled,
+    ViewThisCarriers, compute_view_this_vals, compute_view_this_vals_with_may,
+    resolve_clean_sdk_ident_peeled,
 };
 
 pub(super) struct PropagatedStorageHandles {
@@ -25,7 +25,6 @@ pub(super) struct PropagatedStorageHandles {
     pub(super) local_storage_shadowed: bool,
     pub(super) confirmed_ls_vals: HashSet<ValueId>,
     pub(super) view_this_vals: HashMap<ValueId, Vec<InstId>>,
-    pub(super) family_idx: ViewFamilyMemberIndex,
 }
 
 pub(super) fn resolve_storage_global_with_carriers(
@@ -38,11 +37,12 @@ pub(super) fn resolve_storage_global_with_carriers(
     let peeled = ctx.peeled;
     let module = ctx.module;
     let links = ctx.links;
+    let hier = &ctx.v2_scan.view_hierarchy;
     let pv = peeled.get(v);
-    if let Some(s) = ctx
+    if let Some(s) = hier
         .sdk_ident_carriers
         .get(&v)
-        .or_else(|| ctx.sdk_ident_carriers.get(&pv))
+        .or_else(|| hier.sdk_ident_carriers.get(&pv))
     {
         return match s.as_str() {
             "AppStorage" if !app_storage_explicitly_shadowed => Some("AppStorage"),
@@ -54,8 +54,8 @@ pub(super) fn resolve_storage_global_with_carriers(
         peeled,
         module,
         links,
-        ctx.explicit_global_written_syms,
-        ctx.explicit_global_written_syms,
+        &hier.explicit_global_written_syms,
+        &hier.explicit_global_written_syms,
         in_func,
         v,
     )
@@ -78,22 +78,19 @@ pub(super) fn propagate_storage_handles(
     let open_proto_classes = &sup.open_proto_classes;
     let sdk_inst_func_owners = &sup.sdk_inst_func_owners;
     let non_sdk_func_owners = &sup.non_sdk_func_owners;
-    let accessor_lookup = ctx.accessor_lookup;
     let module = ctx.module;
     let links = ctx.links;
     let lex_env = ctx.lex_env;
-    let view_class_sites = ctx.view_class_sites;
+    let hier = &ctx.v2_scan.view_hierarchy;
+    let view_class_sites = &hier.view_class_sites;
     let view_related_funcs = ctx.view_related_funcs;
     let view_inst_func_owners = ctx.view_inst_func_owners;
     let saturated_view_inst_funcs = ctx.saturated_view_inst_funcs;
-    let class_super_site = ctx.class_super_site;
-    let val_cls = ctx.val_cls;
-    let saturated_val_cls = ctx.saturated_val_cls;
-    let may_unknown_cls = ctx.may_unknown_cls;
-    let own_non_bridge_inst_members = ctx.own_non_bridge_inst_members;
-    let opaque_inst_member_classes = ctx.opaque_inst_member_classes;
-    let bridges_by_class_prop = ctx.bridges_by_class_prop;
-    let carrier_insts = ctx.carrier_insts;
+    let class_super_site = &hier.class_super_site;
+    let val_cls = &ctx.v2_scan.val_cls;
+    let saturated_val_cls = &ctx.v2_scan.saturated_val_cls;
+    let may_unknown_cls = &ctx.v2_scan.may_unknown_cls;
+    let family_idx = ctx.member_idx;
     let resolve_storage_global = |in_func: FuncId, v: ValueId| -> Option<&'static str> {
         resolve_storage_global_with_carriers(
             ctx,
@@ -190,7 +187,6 @@ pub(super) fn propagate_storage_handles(
     // 4. Track `this` carriers across both `ViewPU` (`view_class_sites`) and OHOS
     //    lifecycle SDK classes (`sdk_lifecycle_class_sites`: `UIAbility`, `*ExtensionAbility`, …)
     //    so `this.storage = undefined` + `this.storage = new LocalStorage()` is cleanly recognized.
-    let class_sub_sites = build_class_sub_sites(class_super_site);
     let view_this_vals = if !view_class_sites.is_empty() && !view_related_funcs.is_empty() {
         compute_view_this_vals(
             peeled,
@@ -200,8 +196,8 @@ pub(super) fn propagate_storage_handles(
             view_related_funcs,
             view_inst_func_owners,
             saturated_view_inst_funcs,
-            ctx.non_view_owned_funcs,
-            ctx.non_self_return_class_sites,
+            &hier.non_view_owned_funcs,
+            &hier.non_self_return_class_sites,
         )
     } else {
         HashMap::new()
@@ -253,7 +249,7 @@ pub(super) fn propagate_storage_handles(
             &clean_sdk_inst_owners,
             &empty_sat_sdk_funcs,
             &empty_non_sdk_funcs,
-            ctx.non_self_return_class_sites,
+            &hier.non_self_return_class_sites,
         )
     } else {
         HashMap::new()
@@ -306,7 +302,7 @@ pub(super) fn propagate_storage_handles(
             &sup.may_sdk_inst_func_owners,
             &sup.saturated_sdk_inst_funcs,
             non_sdk_func_owners,
-            ctx.non_self_return_class_sites,
+            &hier.non_self_return_class_sites,
         )
     } else {
         ViewThisCarriers::default()
@@ -484,10 +480,10 @@ pub(super) fn propagate_storage_handles(
     }
 
     // Share View / SDK class families once via iterative path-halving Union-Find (`O(N + K)`).
-    let mut all_cls_sites: Vec<InstId> = ctx
+    let mut all_cls_sites: Vec<InstId> = hier
         .class_sites_ordered
         .iter()
-        .map(|&(cs, ..)| cs)
+        .map(|s| s.cls_site)
         .chain(class_super_site.keys().copied())
         .chain(class_super_site.values().copied())
         .chain(view_class_sites.iter().copied())
@@ -664,19 +660,6 @@ pub(super) fn propagate_storage_handles(
     let mut ls_base_seeds: HashSet<ValueId> = HashSet::new();
     let mut cand_sdk_prop_loads: Vec<(InstId, ValueId, Sym, Vec<InstId>)> = Vec::new();
     let mut sdk_prop_stores: Vec<(Vec<InstId>, Sym, ValueId, bool)> = Vec::new();
-    let family_idx = ViewFamilyMemberIndex::build(
-        class_super_site,
-        &class_sub_sites,
-        ctx.escaped_cls,
-        ctx.escaped_proto,
-        own_non_bridge_inst_members,
-        ctx.may_own_non_bridge_inst_members,
-        ctx.global_own_non_bridge_inst_member_syms,
-        opaque_inst_member_classes,
-        ctx.global_opaque_inst_members,
-        bridges_by_class_prop,
-        accessor_lookup,
-    );
 
     for (fi, fd) in module.functions.iter().enumerate() {
         if fd.blocks.is_empty() {
@@ -834,63 +817,79 @@ pub(super) fn propagate_storage_handles(
         }
 
         let multi_esm = links.has_multi_record_esm();
-        for &(class_id, iid) in carrier_insts {
-            let Some(inst) = module.inst(iid) else {
+        for (fi, fd) in module.functions.iter().enumerate() {
+            if fd.blocks.is_empty() {
                 continue;
-            };
-            match &inst.op {
-                Op::Mov { src }
-                | Op::ThrowUndefinedIfHole { value: src, .. }
-                | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
-                    if let Some(r) = inst.result {
-                        builder.add_copy(*src, r);
-                    }
-                }
-                Op::Phi { entries } => {
-                    if let Some(r) = inst.result {
-                        builder.add_phi(entries, r);
-                    }
-                }
-                Op::PutLexVar {
-                    slot, value, kind, ..
-                } if *kind != LexEnvKind::Patch => {
-                    builder.add_lex_put_eids(
-                        module,
-                        roots,
-                        class_id,
-                        *kind,
-                        *slot,
-                        *value,
-                        lex_env.env_ids_at(iid),
-                    );
-                }
-                Op::GetLexVar {
-                    env, slot, kind, ..
-                } if *kind != LexEnvKind::Patch => {
-                    if let Some(r) = inst.result {
-                        let eids = lex_env.env_ids_at(iid);
-                        builder.add_lex_get_eids(
-                            class_id,
-                            *kind,
-                            *slot,
-                            matches!(env, EnvBase::Value(_)),
-                            r,
-                            eids,
-                        );
-                        if eids.is_empty() && !ls_base_seeds.contains(&r) {
-                            builder.seed(SlotKey::Value(r), May::open(OpenFlags::ESCAPED));
+            }
+            let fid = FuncId::new(fi as u32);
+            let class_id = links.func_class(fid).unwrap_or(fd.class_id);
+            for &b in &fd.blocks {
+                let Some(bb) = module.block(b) else { continue };
+                for &iid in &bb.insts {
+                    let Some(inst) = module.inst(iid) else {
+                        continue;
+                    };
+                    match &inst.op {
+                        Op::Mov { src }
+                        | Op::ThrowUndefinedIfHole { value: src, .. }
+                        | Op::ThrowUndefinedIfHoleWithName { value: src, .. } => {
+                            if let Some(r) = inst.result {
+                                builder.add_copy(*src, r);
+                            }
                         }
+                        Op::Phi { entries } => {
+                            if let Some(r) = inst.result {
+                                builder.add_phi(entries, r);
+                            }
+                        }
+                        Op::PutLexVar {
+                            slot, value, kind, ..
+                        } if *kind != LexEnvKind::Patch => {
+                            builder.add_lex_put_eids(
+                                module,
+                                roots,
+                                class_id,
+                                *kind,
+                                *slot,
+                                *value,
+                                lex_env.env_ids_at(iid),
+                            );
+                        }
+                        Op::GetLexVar {
+                            env, slot, kind, ..
+                        } if *kind != LexEnvKind::Patch => {
+                            if let Some(r) = inst.result {
+                                let eids = lex_env.env_ids_at(iid);
+                                builder.add_lex_get_eids(
+                                    class_id,
+                                    *kind,
+                                    *slot,
+                                    matches!(env, EnvBase::Value(_)),
+                                    r,
+                                    eids,
+                                );
+                                if eids.is_empty() && !ls_base_seeds.contains(&r) {
+                                    builder.seed(SlotKey::Value(r), May::open(OpenFlags::ESCAPED));
+                                }
+                            }
+                        }
+                        Op::StoreModuleVar { index, value } if multi_esm => {
+                            builder.add_module_store(module, roots, class_id, *index, *value);
+                        }
+                        Op::LoadModuleVar { index, kind } if multi_esm => {
+                            if let Some(r) = inst.result {
+                                builder.add_module_load(
+                                    links,
+                                    class_id,
+                                    *index,
+                                    kind.is_local(),
+                                    r,
+                                );
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                Op::StoreModuleVar { index, value } if multi_esm => {
-                    builder.add_module_store(module, roots, class_id, *index, *value);
-                }
-                Op::LoadModuleVar { index, kind } if multi_esm => {
-                    if let Some(r) = inst.result {
-                        builder.add_module_load(links, class_id, *index, kind.is_local(), r);
-                    }
-                }
-                _ => {}
             }
         }
 
@@ -986,6 +985,5 @@ pub(super) fn propagate_storage_handles(
         local_storage_shadowed,
         confirmed_ls_vals,
         view_this_vals,
-        family_idx,
     }
 }

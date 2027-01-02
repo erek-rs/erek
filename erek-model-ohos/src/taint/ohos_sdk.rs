@@ -5,39 +5,8 @@
 use std::collections::HashMap;
 
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::module::ImportDecl;
 use erek_ir::query::peel_movs_and_hole_checks;
 use erek_ir::{CallKind, ClassId, Module, Op, Sym, ValueDef, ValueId};
-
-use super::names::normalize_sdk_specifier;
-use crate::ohmurl::OhmUrl;
-
-/// Classification of an unshadowed external SDK base class (`ViewPU` vs OHOS lifecycle).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum SdkBaseKind {
-    /// Declarative ArkUI component base (`ViewPU`, `View`, `ViewV2`, `BaseCustomDialog`).
-    ArkUiView,
-    /// OpenHarmony Stage/FA Ability, `*ExtensionAbility`, or `AbilityStage`.
-    OhosLifecycle,
-}
-
-#[inline]
-pub(super) fn is_arkui_view_sdk_base_name(name: &str) -> bool {
-    crate::generated::arkui_tables::classify_arkui_view_base(name).is_some()
-}
-
-#[inline]
-pub(super) fn is_ohos_lifecycle_sdk_base_name(name: &str) -> bool {
-    matches!(
-        name,
-        "UIAbility"
-            | "Ability"
-            | "AbilityStage"
-            | "ExtensionAbility"
-            | "DataShareExtAbility"
-            | "MediaControlExtensionAbility"
-    ) || (name.len() > "ExtensionAbility".len() && name.ends_with("ExtensionAbility"))
-}
 
 /// Known OpenHarmony SDK base lifecycle hook names on `UIAbility`, `Ability`,
 /// `AbilityStage`, and `*ExtensionAbility` prototypes (`super.<hook>(...)`).
@@ -168,187 +137,6 @@ pub(super) fn is_v2_storage_api_prop_name(name: &str) -> bool {
     )
 }
 
-#[inline]
-fn match_sdk_base_name(name: &str) -> Option<SdkBaseKind> {
-    if is_arkui_view_sdk_base_name(name) {
-        Some(SdkBaseKind::ArkUiView)
-    } else if is_ohos_lifecycle_sdk_base_name(name) {
-        Some(SdkBaseKind::OhosLifecycle)
-    } else {
-        None
-    }
-}
-
-#[inline]
-fn is_external_sdk_specifier(raw_spec: &str) -> bool {
-    if OhmUrl::is_sdk_specifier(raw_spec) || raw_spec.starts_with("@arkoala/") {
-        return true;
-    }
-    let norm = normalize_sdk_specifier(raw_spec);
-    norm.starts_with("@ohos.")
-        || norm.starts_with("@kit.")
-        || norm.starts_with("@system.")
-        || norm.starts_with("@arkts.")
-        || norm.starts_with("@hms.")
-}
-
-fn import_decl_at(module: &Module, f_cid: ClassId, index: u32) -> Option<&ImportDecl> {
-    let idx = index as usize;
-    if let Some(esm) = module.class_es_module(f_cid) {
-        esm.imports.get(idx)
-    } else if module.classes.get(f_cid.index()).is_none_or(|cls| {
-        cls.role.is_global() || module.sym.resolve(cls.descriptor) == Some("L_GLOBAL;")
-    }) {
-        module.imports.get(idx)
-    } else {
-        None
-    }
-}
-
-/// Resolve `val` in record `f_cid` to an unshadowed external/global SDK base class
-/// (`ArkUiView` or `OhosLifecycle`).
-pub(super) fn resolve_sdk_base_kind(
-    module: &Module,
-    links: &ModuleLinkTable,
-    global_stores: &HashMap<Sym, Vec<ValueId>>,
-    f_cid: ClassId,
-    val: ValueId,
-) -> Option<SdkBaseKind> {
-    let pv = peel_movs_and_hole_checks(module, val);
-    let ValueDef::Inst(iid) = module.value(pv)?.def else {
-        return None;
-    };
-    match &module.inst(iid)?.op {
-        Op::TryGetGlobal { name: gname, .. } => {
-            if global_stores.contains_key(gname) {
-                return None;
-            }
-            module.sym.resolve(*gname).and_then(match_sdk_base_name)
-        }
-        Op::LoadProp { object, name } => {
-            let leaf = module.sym.resolve(*name)?;
-            let kind = match_sdk_base_name(leaf)?;
-            let po = peel_movs_and_hole_checks(module, *object);
-            let ValueDef::Inst(oiid) = module.value(po)?.def else {
-                return None;
-            };
-            match &module.inst(oiid)?.op {
-                Op::LoadGlobalObject => {
-                    if global_stores.contains_key(name) {
-                        return None;
-                    }
-                    Some(kind)
-                }
-                Op::GetModuleNamespace { index } => {
-                    if links.namespace_target(f_cid, *index).is_some() {
-                        return None;
-                    }
-                    if kind == SdkBaseKind::OhosLifecycle {
-                        let spec_sym = links.namespace_external(f_cid, *index)?;
-                        let raw_spec = module.sym.resolve(spec_sym)?;
-                        if !is_external_sdk_specifier(raw_spec) {
-                            return None;
-                        }
-                    }
-                    Some(kind)
-                }
-                Op::LoadModuleVar { index, kind: mkind } if !mkind.is_local() => {
-                    let ext = links.external_load(f_cid, *index)?;
-                    if !ext.slots.is_empty() || !ext.namespace_classes.is_empty() {
-                        return None;
-                    }
-                    if kind == SdkBaseKind::OhosLifecycle {
-                        if ext.external_imports.is_empty() {
-                            return None;
-                        }
-                        for &(spec_sym, _) in &ext.external_imports {
-                            let raw_spec = module.sym.resolve(spec_sym)?;
-                            if !is_external_sdk_specifier(raw_spec) {
-                                return None;
-                            }
-                        }
-                    }
-                    Some(kind)
-                }
-                _ => None,
-            }
-        }
-        Op::LoadModuleVar { index, kind } if !kind.is_local() => {
-            let ext = links.external_load(f_cid, *index)?;
-            if !ext.slots.is_empty() || !ext.namespace_classes.is_empty() {
-                return None;
-            }
-            if !ext.external_imports.is_empty() {
-                let mut agreed: Option<SdkBaseKind> = None;
-                for &(spec_sym, imp_sym) in &ext.external_imports {
-                    let raw_spec = module.sym.resolve(spec_sym).unwrap_or("");
-                    let imp_str = module.sym.resolve(imp_sym).unwrap_or("");
-                    let norm_spec = normalize_sdk_specifier(raw_spec);
-                    let cand_kind = if imp_str != "default" && imp_str != "*" {
-                        match_sdk_base_name(imp_str)
-                    } else {
-                        norm_spec
-                            .rsplit('.')
-                            .next()
-                            .and_then(match_sdk_base_name)
-                            .or_else(|| {
-                                let imp = import_decl_at(module, f_cid, *index)?;
-                                match imp {
-                                    ImportDecl::Regular { local_name, .. } => module
-                                        .sym
-                                        .resolve(*local_name)
-                                        .and_then(match_sdk_base_name),
-                                    ImportDecl::Namespace { .. } => None,
-                                }
-                            })
-                    }?;
-                    if cand_kind == SdkBaseKind::OhosLifecycle
-                        && !is_external_sdk_specifier(raw_spec)
-                    {
-                        return None;
-                    }
-                    if let Some(prev) = agreed {
-                        if prev != cand_kind {
-                            return None;
-                        }
-                    } else {
-                        agreed = Some(cand_kind);
-                    }
-                }
-                return agreed;
-            }
-            let imp = import_decl_at(module, f_cid, *index)?;
-            let (sym, req_sym) = match imp {
-                ImportDecl::Regular {
-                    import_name,
-                    local_name,
-                    module_request,
-                } => {
-                    let s = if module.sym.resolve(*import_name) == Some("default") {
-                        *local_name
-                    } else {
-                        *import_name
-                    };
-                    (s, *module_request)
-                }
-                ImportDecl::Namespace {
-                    local_name,
-                    module_request,
-                } => (*local_name, *module_request),
-            };
-            let cand_kind = module.sym.resolve(sym).and_then(match_sdk_base_name)?;
-            if cand_kind == SdkBaseKind::OhosLifecycle {
-                let raw_spec = module.sym.resolve(req_sym)?;
-                if !is_external_sdk_specifier(raw_spec) {
-                    return None;
-                }
-            }
-            Some(cand_kind)
-        }
-        _ => None,
-    }
-}
-
 pub(super) fn member_call_recv_and_name(
     module: &Module,
     callee: ValueId,
@@ -398,6 +186,7 @@ pub(super) fn is_plausible_view_this_recv(module: &Module, recv: ValueId) -> boo
 /// Core ArkUI engine globals are shadowed only when `global_stores` records a
 /// direct write to that symbol (`globalThis.LocalStorage = ...` / `TryStoreGlobal`),
 /// not by unrelated dynamic property stores on `globalThis` (`#98`).
+#[inline]
 pub(super) fn is_sdk_storage_ident<'m>(
     module: &'m Module,
     links: &ModuleLinkTable,
@@ -405,113 +194,13 @@ pub(super) fn is_sdk_storage_ident<'m>(
     f_cid: ClassId,
     val: ValueId,
 ) -> Option<&'m str> {
-    let pv = peel_movs_and_hole_checks(module, val);
-    let ValueDef::Inst(iid) = module.value(pv)?.def else {
-        return None;
-    };
-    let match_arkui_global = |sym: Sym| -> Option<&'m str> {
-        let s = module.sym.resolve(sym)?;
-        if is_arkui_view_sdk_base_name(s)
-            || crate::generated::arkui_tables::is_arkui_state_mgmt_v2_global(s)
-            || crate::generated::arkui_tables::classify_arkui_decorator_ident(s).is_some()
-            || matches!(
-                s,
-                "AppStorage"
-                    | "LocalStorage"
-                    | "LazyForEach"
-                    | "Context"
-                    | "SubscriberManager"
-                    | "ObservedObject"
-            )
-        {
-            Some(s)
-        } else {
-            None
-        }
-    };
-    match &module.inst(iid)?.op {
-        Op::TryGetGlobal { name: gname, .. } => {
-            if global_stores.contains_key(gname) {
-                return None;
-            }
-            match_arkui_global(*gname)
-        }
-        Op::LoadProp { object, name } => {
-            let po = peel_movs_and_hole_checks(module, *object);
-            let ValueDef::Inst(oiid) = module.value(po)?.def else {
-                return None;
-            };
-            match &module.inst(oiid)?.op {
-                Op::LoadGlobalObject => {
-                    if global_stores.contains_key(name) {
-                        return None;
-                    }
-                    match_arkui_global(*name)
-                }
-                Op::GetModuleNamespace { index } => {
-                    if links.namespace_target(f_cid, *index).is_some() {
-                        return None;
-                    }
-                    match_arkui_global(*name)
-                }
-                Op::LoadModuleVar { index, kind: mkind } if !mkind.is_local() => {
-                    let ext = links.external_load(f_cid, *index)?;
-                    if !ext.slots.is_empty() || !ext.namespace_classes.is_empty() {
-                        return None;
-                    }
-                    match_arkui_global(*name)
-                }
-                _ => None,
-            }
-        }
-        Op::LoadModuleVar { index, kind } if !kind.is_local() => {
-            let ext = links.external_load(f_cid, *index)?;
-            if !ext.slots.is_empty() || !ext.namespace_classes.is_empty() {
-                return None;
-            }
-            if !ext.external_imports.is_empty() {
-                let mut agreed: Option<&'m str> = None;
-                for &(_, imp_sym) in &ext.external_imports {
-                    let cand = if module.sym.resolve(imp_sym) == Some("default") {
-                        let imp = import_decl_at(module, f_cid, *index)?;
-                        match imp {
-                            ImportDecl::Regular { local_name, .. }
-                            | ImportDecl::Namespace { local_name, .. } => {
-                                match_arkui_global(*local_name)
-                            }
-                        }
-                    } else {
-                        match_arkui_global(imp_sym)
-                    }?;
-                    if let Some(prev) = agreed {
-                        if prev != cand {
-                            return None;
-                        }
-                    } else {
-                        agreed = Some(cand);
-                    }
-                }
-                return agreed;
-            }
-            let imp = import_decl_at(module, f_cid, *index)?;
-            let sym = match imp {
-                ImportDecl::Regular {
-                    import_name,
-                    local_name,
-                    ..
-                } => {
-                    if module.sym.resolve(*import_name) == Some("default") {
-                        *local_name
-                    } else {
-                        *import_name
-                    }
-                }
-                ImportDecl::Namespace { local_name, .. } => *local_name,
-            };
-            match_arkui_global(sym)
-        }
-        _ => None,
-    }
+    crate::reactive::hierarchy::resolve_arkui_core_sdk_ident_with(
+        module,
+        links,
+        f_cid,
+        val,
+        |sym| global_stores.contains_key(&sym),
+    )
 }
 
 pub(super) fn is_observed_get_raw_object(

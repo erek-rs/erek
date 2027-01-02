@@ -11,10 +11,11 @@ use erek_analysis::callgraph::reactive::{
 use erek_analysis::dataflow::StaticLexEnvIndex;
 use erek_analysis::dataflow::const_strings::{AccessorKey, AccessorPair, Placement};
 use erek_analysis::module_link::{ModuleLinkTable, ModuleSlotRef};
-use erek_ir::{CallKind, ClassId, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef, ValueId};
+use erek_ir::{CallKind, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef, ValueId};
 
 use super::OhosChannelDomains;
-use super::accessors::{CollectedAccessors, EscapedClasses, NamespaceCarrierIndex, PeeledVals};
+use super::accessors::{CollectedAccessors, PeeledVals};
+use super::hierarchy::OhosMemberHierarchyIndex;
 use super::sdk::{IndexedSdkAndStorage, SdkStorageCtx};
 use super::storage::index_sdk_super_and_storage;
 use super::view_methods::{IndexedViewSdkCalls, index_view_sdk_member_calls};
@@ -39,25 +40,19 @@ pub(super) fn finalize_bridges_and_escaped_views(
     module: &Module,
     links: &ModuleLinkTable,
     lex_env: &StaticLexEnvIndex,
-    ns_carriers: &NamespaceCarrierIndex,
-    explicit_global_written_syms: &HashSet<Sym>,
-    sdk_ident_carriers: &HashMap<ValueId, String>,
-    escaped_cls: &EscapedClasses,
-    class_sites_ordered: &[(InstId, FuncId, FuncId, Option<ValueId>)],
-    view_class_sites: &HashSet<InstId>,
-    sdk_lifecycle_class_sites: HashSet<InstId>,
-    class_super_site: &HashMap<InstId, InstId>,
-    val_cls: &HashMap<ValueId, Vec<InstId>>,
-    saturated_val_cls: &HashSet<ValueId>,
-    may_unknown_cls: &HashSet<ValueId>,
-    observed_decorator_calls: &HashSet<InstId>,
+    v2_scan: &super::arkui_v2::ArkUiV2Scan,
     v2_safe_class_calls: &HashSet<InstId>,
-    overflow_define_property_groups: &[super::arkui_v2::OverflowDefinePropertyGroup],
-    carrier_insts: &[(ClassId, InstId)],
     channels: OhosChannelDomains,
     acc_state: &mut CollectedAccessors,
     wrap_state: &mut ScannedWrappersAndUi,
 ) -> FinalizedBridgesAndViews {
+    let hier = &v2_scan.view_hierarchy;
+    let view_class_sites = &hier.view_class_sites;
+    let val_cls = &v2_scan.val_cls;
+    let saturated_val_cls = &v2_scan.saturated_val_cls;
+    let observed_decorator_calls = &hier.observed_decorator_calls;
+    let overflow_define_property_groups = &v2_scan.overflow_define_property_groups;
+
     let class_accessors = &acc_state.class_accessors;
     let sealed_accessor_attach_insts = &acc_state.sealed_accessor_attach_insts;
     let definite_accessor_attach_insts = &acc_state.definite_accessor_attach_insts;
@@ -70,10 +65,6 @@ pub(super) fn finalize_bridges_and_escaped_views(
     let view_related_funcs = &acc_state.view_related_funcs;
     let view_inst_func_owners = &acc_state.view_inst_func_owners;
     let saturated_view_inst_funcs = &acc_state.saturated_view_inst_funcs;
-    let non_view_owned_funcs = &acc_state.non_view_owned_funcs;
-    let non_self_return_class_sites = &acc_state.non_self_return_class_sites;
-    let proto_to_cls = &acc_state.proto_to_cls;
-    let proto_may_cls = &acc_state.proto_may_cls;
 
     let wrapper_calls = &mut wrap_state.wrapper_calls;
     let provide_calls_by_inst = &mut wrap_state.provide_calls_by_inst;
@@ -150,16 +141,19 @@ pub(super) fn finalize_bridges_and_escaped_views(
         let is_definite_acc = acc
             .attach_inst
             .is_none_or(|att| definite_accessor_attach_insts.contains(&att));
+        let is_sealed_acc = acc
+            .attach_inst
+            .is_none_or(|att| sealed_accessor_attach_insts.contains(&att));
         if !acc.is_static
             && let Some(b) = bridges_by_class_prop.get(&(acc.class_site, acc.prop))
         {
             let alt_g = acc.getter.filter(|&g| g != b.getter);
             let alt_s = acc.setter.filter(|&s| b.setter != Some(s));
-            if !is_definite_acc {
+            if alt_g.is_some() || alt_s.is_some() || !is_definite_acc {
                 may_own_non_bridge_inst_members.insert((acc.class_site, acc.prop));
             }
             if alt_g.is_some() || alt_s.is_some() {
-                if is_definite_acc {
+                if is_sealed_acc {
                     own_non_bridge_inst_members.insert((acc.class_site, acc.prop));
                 }
                 let entry = accessor_lookup
@@ -179,7 +173,7 @@ pub(super) fn finalize_bridges_and_escaped_views(
             continue;
         }
         if !acc.is_static {
-            if is_definite_acc {
+            if is_sealed_acc {
                 own_non_bridge_inst_members.insert((acc.class_site, acc.prop));
             } else {
                 may_own_non_bridge_inst_members.insert((acc.class_site, acc.prop));
@@ -240,22 +234,8 @@ pub(super) fn finalize_bridges_and_escaped_views(
         .map(|(k, v)| (k, v.into_boxed_slice()))
         .collect();
 
-    let view_sdk = index_view_sdk_member_calls(
-        peeled,
-        module,
-        links,
-        lex_env,
-        view_class_sites,
-        view_related_funcs,
-        view_inst_func_owners,
-        saturated_view_inst_funcs,
-        non_view_owned_funcs,
-        non_self_return_class_sites,
-        val_cls,
-        saturated_val_cls,
-        may_unknown_cls,
-        class_super_site,
-        escaped_cls,
+    let shared_member_idx = OhosMemberHierarchyIndex::build_for_reactive(
+        hier,
         escaped_proto,
         own_non_bridge_inst_members,
         may_own_non_bridge_inst_members,
@@ -266,6 +246,18 @@ pub(super) fn finalize_bridges_and_escaped_views(
         &accessor_lookup,
     );
 
+    let view_sdk = index_view_sdk_member_calls(
+        peeled,
+        module,
+        links,
+        lex_env,
+        v2_scan,
+        view_related_funcs,
+        view_inst_func_owners,
+        saturated_view_inst_funcs,
+        &shared_member_idx,
+    );
+
     let sdk_and_storage = index_sdk_super_and_storage(
         SdkStorageCtx {
             peeled,
@@ -273,34 +265,16 @@ pub(super) fn finalize_bridges_and_escaped_views(
             links,
             lex_env,
             channels,
-            explicit_global_written_syms,
-            sdk_ident_carriers,
-            escaped_cls,
+            v2_scan,
+            member_idx: &shared_member_idx,
             escaped_proto,
-            class_sites_ordered,
-            view_class_sites,
+            opaque_inst_member_classes,
+            global_opaque_inst_members,
             view_related_funcs,
             view_inst_func_owners,
             saturated_view_inst_funcs,
-            non_view_owned_funcs,
-            non_self_return_class_sites,
-            class_super_site,
-            proto_to_cls,
-            proto_may_cls,
-            val_cls,
-            saturated_val_cls,
-            may_unknown_cls,
-            own_non_bridge_inst_members,
-            may_own_non_bridge_inst_members,
-            global_own_non_bridge_inst_member_syms,
-            opaque_inst_member_classes,
-            global_opaque_inst_members,
-            bridges_by_class_prop: &bridges_by_class_prop,
             accessor_lookup: &accessor_lookup,
-            observed_decorator_calls,
-            carrier_insts,
         },
-        sdk_lifecycle_class_sites,
         wrapper_calls,
         wrapper_method_calls,
     );
@@ -419,7 +393,7 @@ pub(super) fn finalize_bridges_and_escaped_views(
                             };
                             links.has_multi_record_esm()
                                 && !links.is_module_slot_dynamically_imported(sr)
-                                && !ns_carriers.is_open_exported_slot(sr)
+                                && !hier.is_open_exported_slot(sr)
                         }
                         Op::LoadProp { object, name } if *object == ov => {
                             module.sym.resolve(*name) != Some("__proto__")
@@ -482,6 +456,17 @@ pub(super) fn finalize_bridges_and_escaped_views(
                             || v2_safe_class_calls.contains(&iid) =>
                         {
                             *callee != ov && *this != Some(ov)
+                        }
+                        Op::Call {
+                            callee,
+                            this,
+                            args,
+                            kind: CallKind::Direct | CallKind::Dynamic,
+                        } if v2_scan.non_escaping_define_property_calls.contains(&iid) => {
+                            *callee != ov
+                                && *this != Some(ov)
+                                && args.first() == Some(&ov)
+                                && args[1..].iter().all(|&a| a != ov)
                         }
                         Op::Call {
                             callee,
