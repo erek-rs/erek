@@ -13,12 +13,12 @@ use erek_ir::{CallKind, FuncId, InstId, Modifiers, Module, Op, Sym, ValueDef, Va
 
 use crate::ohmurl::OhmUrl;
 
+use super::hierarchy::OhosMemberHierarchyIndex;
 use super::sdk::{
     IndexedSdkAndStorage, SdkStorageCtx, init_and_index_sdk_super, is_local_storage_method_name,
     record_writer,
 };
 use super::storage_handles::{propagate_storage_handles, resolve_storage_global_with_carriers};
-use super::view_methods::ViewFamilyMemberIndex;
 
 fn is_arkui_storage_sdk_origin(stripped: &str) -> bool {
     stripped.starts_with("arkui/")
@@ -86,11 +86,10 @@ pub(crate) fn classify_static_app_storage_call<'m, 'a>(
 
 pub(super) fn index_sdk_super_and_storage(
     ctx: SdkStorageCtx<'_>,
-    sdk_lifecycle_class_sites: HashSet<InstId>,
     wrapper_calls: &mut BTreeMap<InstId, WrapperCallSite>,
     wrapper_method_calls: &mut BTreeMap<InstId, WrapperMethodSite>,
 ) -> IndexedSdkAndStorage {
-    let mut sup = init_and_index_sdk_super(&ctx, sdk_lifecycle_class_sites);
+    let mut sup = init_and_index_sdk_super(&ctx);
     let handles = propagate_storage_handles(&ctx, &mut sup);
     classify_storage_calls(
         &ctx,
@@ -101,7 +100,7 @@ pub(super) fn index_sdk_super_and_storage(
         handles.local_storage_shadowed,
         &handles.confirmed_ls_vals,
         &handles.view_this_vals,
-        &handles.family_idx,
+        ctx.member_idx,
         wrapper_calls,
         wrapper_method_calls,
     );
@@ -121,7 +120,7 @@ fn classify_storage_calls(
     local_storage_shadowed: bool,
     confirmed_ls_vals: &HashSet<ValueId>,
     view_this_vals: &HashMap<ValueId, Vec<InstId>>,
-    family_idx: &ViewFamilyMemberIndex,
+    family_idx: &OhosMemberHierarchyIndex,
     wrapper_calls: &mut BTreeMap<InstId, WrapperCallSite>,
     wrapper_method_calls: &mut BTreeMap<InstId, WrapperMethodSite>,
 ) {
@@ -129,9 +128,10 @@ fn classify_storage_calls(
     let module = ctx.module;
     let links = ctx.links;
     let lex_env = ctx.lex_env;
-    let class_super_site = ctx.class_super_site;
+    let hier = &ctx.v2_scan.view_hierarchy;
+    let class_super_site = &hier.class_super_site;
     let accessor_lookup = ctx.accessor_lookup;
-    let observed_decorator_calls = ctx.observed_decorator_calls;
+    let observed_decorator_calls = &hier.observed_decorator_calls;
     let resolve_storage_global = |in_func: FuncId, v: ValueId| -> Option<&'static str> {
         resolve_storage_global_with_carriers(
             ctx,

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use erek_analysis::callgraph::reactive::{
     AttachedClassAccessor, ViewLifecycleEntry, peel_callable_func,
 };
+use erek_analysis::dataflow::const_strings::{AccessorKey, Placement};
 use erek_analysis::dataflow::{
     FieldKey, May, MayDomain, OpenFlags, SlotFlow, SlotFlowBuilder, SlotKey, StaticLexEnvIndex,
     classify_dyn_prop_key, const_string_sym,
@@ -50,38 +51,6 @@ pub(crate) struct ProtoMayFact {
     /// `true` when this prototype value may originate from an untracked/unknown constructor
     /// (which can alias any `DefineClass` in `escaped_cls_sites`, never non-escaping classes).
     pub(crate) may_escaped_or_unknown: bool,
-}
-
-impl ProtoMayFact {
-    pub(crate) fn merge_from(
-        &mut self,
-        src_sites: &[InstId],
-        src_sat: bool,
-        src_may_unk: bool,
-    ) -> bool {
-        let mut changed = false;
-        if src_sat && !self.saturated_classes {
-            self.saturated_classes = true;
-            changed = true;
-        }
-        if src_may_unk && !self.may_escaped_or_unknown {
-            self.may_escaped_or_unknown = true;
-            changed = true;
-        }
-        for &s in src_sites {
-            if self.sites.contains(&s) {
-                continue;
-            }
-            if self.sites.len() < MAX_PROTO_MAY_SITES {
-                self.sites.push(s);
-                changed = true;
-            } else if !self.saturated_classes {
-                self.saturated_classes = true;
-                changed = true;
-            }
-        }
-        changed
-    }
 }
 
 pub(crate) struct ProtoMaps {
@@ -144,7 +113,7 @@ impl PeeledVals {
 }
 
 /// Factored escaped internal `DefineClass` / `DefineSendableClass` set (`N20`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EscapedClasses {
     pub(crate) sites: DetHashSet<InstId>,
     pub(crate) all_escaped: bool,
@@ -169,27 +138,6 @@ impl EscapedClasses {
 pub(crate) struct EscapedProtoMutations {
     pub(crate) syms: DetHashSet<Sym>,
     pub(crate) opaque: bool,
-}
-
-/// Sort and coalesce half-open `[lo, hi)` (`lo < hi`) Euler intervals into disjoint ranges.
-#[must_use]
-pub(crate) fn coalesce_intervals(mut raw: Vec<(u32, u32)>) -> Box<[(u32, u32)]> {
-    raw.retain(|&(lo, hi)| lo < hi);
-    if raw.is_empty() {
-        return Box::new([]);
-    }
-    raw.sort_unstable();
-    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(raw.len());
-    for (lo, hi) in raw {
-        if let Some(last) = merged.last_mut()
-            && lo <= last.1
-        {
-            last.1 = last.1.max(hi);
-        } else {
-            merged.push((lo, hi));
-        }
-    }
-    merged.into_boxed_slice()
 }
 
 #[must_use]
@@ -225,6 +173,52 @@ pub(crate) fn is_confirmed_non_class_ctor(
 struct ProtoSeed {
     val: ValueId,
     fact: May<InstId>,
+}
+
+#[must_use]
+pub(crate) fn is_identity_returning_object_call(
+    peeled: &PeeledVals,
+    module: &Module,
+    callee: ValueId,
+) -> bool {
+    let pcal = peeled.get(callee);
+    let Some(ValueDef::Inst(ci)) = module.value(pcal).map(|vd| vd.def) else {
+        return false;
+    };
+    let (recv, msym) = match module.inst(ci).map(|i| &i.op) {
+        Some(Op::LoadProp { object, name }) => (*object, *name),
+        Some(Op::LoadPropDyn { object, key }) => {
+            let Some(ksym) = const_string_sym(module, peeled.mov(*key)) else {
+                return false;
+            };
+            (*object, ksym)
+        }
+        _ => return false,
+    };
+    if !matches!(
+        module.sym.resolve(msym),
+        Some(
+            "defineProperty"
+                | "defineProperties"
+                | "setPrototypeOf"
+                | "assign"
+                | "freeze"
+                | "seal"
+                | "preventExtensions"
+        )
+    ) {
+        return false;
+    }
+    let precv = peeled.get(recv);
+    let is_reflect_recv = match module.value(precv).map(|vd| vd.def) {
+        Some(ValueDef::Inst(ri)) => match module.inst(ri).map(|i| &i.op) {
+            Some(Op::TryGetGlobal { name, .. }) => module.sym.resolve(*name) == Some("Reflect"),
+            Some(Op::LoadProp { name, .. }) => module.sym.resolve(*name) == Some("Reflect"),
+            _ => false,
+        },
+        _ => false,
+    };
+    !is_reflect_recv
 }
 
 #[must_use]
@@ -360,6 +354,17 @@ pub(crate) fn build_proto_maps(
                     Op::StoreModuleVar { .. } => {
                         proto_carriers.push((f_cid, iid));
                     }
+                    Op::Call {
+                        callee,
+                        args,
+                        kind: CallKind::Direct | CallKind::Dynamic,
+                        ..
+                    } if inst.result.is_some()
+                        && !args.is_empty()
+                        && is_identity_returning_object_call(peeled, module, *callee) =>
+                    {
+                        proto_carriers.push((f_cid, iid));
+                    }
                     _ => {}
                 }
             }
@@ -422,6 +427,14 @@ pub(crate) fn build_proto_maps(
                         builder.add_export_slots_load(lu.slots.as_slice(), lu.ext_unresolved, r);
                     } else if !proto_seed_set.contains(&r) {
                         builder.mark_derived_value(r);
+                        builder.seed(SlotKey::Value(r), May::open(OpenFlags::ESCAPED));
+                    }
+                }
+            }
+            Op::Call { args, .. } => {
+                if let (Some(r), Some(&target)) = (inst.result, args.first()) {
+                    builder.add_copy(target, r);
+                    if !proto_seed_set.contains(&r) {
                         builder.seed(SlotKey::Value(r), May::open(OpenFlags::ESCAPED));
                     }
                 }
@@ -1491,6 +1504,11 @@ impl NamespaceCarrierIndex {
     }
 
     #[must_use]
+    pub(crate) fn clone_open_namespace_slots(&self) -> HashSet<ModuleSlotRef> {
+        self.open_namespace_slots.clone()
+    }
+
+    #[must_use]
     #[inline]
     pub(crate) fn is_external_ns_object(&self, peeled: &PeeledVals, object: ValueId) -> bool {
         if self.val_ns.is_empty() {
@@ -1693,23 +1711,23 @@ fn ctor_may_return_non_self(peeled: &PeeledVals, module: &Module, ctor_fid: Func
 pub(crate) fn compute_non_self_return_class_sites(
     peeled: &PeeledVals,
     module: &Module,
-    class_sites_ordered: &[(InstId, FuncId, FuncId, Option<ValueId>)],
+    class_sites_ordered: &[super::hierarchy::OrderedClassSite],
     class_super_site: &HashMap<InstId, InstId>,
     precomputed: Option<&BitSet>,
 ) -> HashSet<InstId> {
     let num_funcs = module.functions.len();
     let mut out = HashSet::new();
-    for &(cls_site, _, ctor, _) in class_sites_ordered {
+    for site in class_sites_ordered {
         let is_non_self = match precomputed {
-            Some(bits) => ctor.index() < num_funcs && bits.contains(ctor.index()),
-            None => ctor_may_return_non_self(peeled, module, ctor),
+            Some(bits) => site.ctor.index() < num_funcs && bits.contains(site.ctor.index()),
+            None => ctor_may_return_non_self(peeled, module, site.ctor),
         };
         if is_non_self {
-            out.insert(cls_site);
+            out.insert(site.cls_site);
         }
     }
     if !out.is_empty() && !class_super_site.is_empty() {
-        let sub_sites = super::view_methods::build_class_sub_sites(class_super_site);
+        let sub_sites = super::hierarchy::build_class_sub_sites(class_super_site);
         let mut stack: Vec<InstId> = out.iter().copied().collect();
         stack.sort_unstable_by_key(|id| id.raw());
         while let Some(cur) = stack.pop() {
@@ -1723,170 +1741,6 @@ pub(crate) fn compute_non_self_return_class_sites(
         }
     }
     out
-}
-
-#[must_use]
-#[inline]
-pub(crate) fn op_may_interrupt_class_init_dominance(op: &Op) -> bool {
-    op.is_terminator()
-        || matches!(
-            op,
-            Op::Call { .. }
-                | Op::CallStatic { .. }
-                | Op::CallVirt { .. }
-                | Op::EtsCallByName { .. }
-                | Op::NewObject { .. }
-                | Op::DynamicImport { .. }
-                | Op::RequireModule { .. }
-                | Op::Await { .. }
-                | Op::AwaitUncaught { .. }
-                | Op::SuspendGenerator { .. }
-                | Op::Throw { .. }
-                | Op::ThrowIfSuperNotCalled { .. }
-                | Op::ThrowNotExists
-                | Op::ThrowPatternNonCoercible
-                | Op::ThrowDeleteSuperProperty
-                | Op::ThrowConstAssignment { .. }
-                | Op::ThrowIfNotObject { .. }
-        )
-        || matches!(op, Op::LoadModuleVar { kind, .. } if kind.is_lazy())
-}
-
-#[inline]
-fn is_const_primitive_val(module: &Module, peeled: &PeeledVals, v: ValueId) -> bool {
-    let pm = peeled.mov(v);
-    let cid_opt = match module.value(pm).map(|val| val.def) {
-        Some(ValueDef::Const(cid)) => Some(cid),
-        Some(ValueDef::Inst(di)) => match module.inst(di).map(|i| &i.op) {
-            Some(Op::LoadConst(cid)) => Some(*cid),
-            _ => None,
-        },
-        _ => None,
-    };
-    cid_opt.is_some_and(|cid| {
-        matches!(
-            module.consts.get(cid),
-            Some(
-                ConstView::Undefined
-                    | ConstView::Null
-                    | ConstView::Bool(_)
-                    | ConstView::Int32(_)
-                    | ConstView::Float32(_)
-                    | ConstView::Number(_)
-                    | ConstView::Int64(_)
-                    | ConstView::UInt64(_)
-                    | ConstView::String(_)
-                    | ConstView::BigInt(_)
-            )
-        )
-    })
-}
-
-#[must_use]
-pub(crate) fn inst_may_interrupt_class_init_dominance(
-    module: &Module,
-    peeled: &PeeledVals,
-    inst: &erek_ir::Inst,
-    object_builtin_unmutated: bool,
-    object_proto_clean: bool,
-    objs_with_own_accessors: &DetHashSet<ValueId>,
-) -> bool {
-    if op_may_interrupt_class_init_dominance(&inst.op) {
-        return true;
-    }
-    match &inst.op {
-        Op::LoadProp { object, name } => {
-            let pm = peeled.mov(*object);
-            let is_cls_proto = module.sym.resolve(*name) == Some("prototype")
-                && matches!(
-                    module.value(pm).and_then(|val| match val.def {
-                        ValueDef::Inst(di) => module.inst(di).map(|i| &i.op),
-                        _ => None,
-                    }),
-                    Some(Op::DefineClass(_) | Op::DefineSendableClass(_))
-                );
-            if is_cls_proto {
-                return false;
-            }
-            let is_clean_obj_builtin_method = object_builtin_unmutated
-                && matches!(
-                    module.sym.resolve(*name),
-                    Some("defineProperty" | "getOwnPropertyDescriptor")
-                )
-                && matches!(
-                    module.value(pm).and_then(|val| match val.def {
-                        ValueDef::Inst(di) => module.inst(di).map(|i| &i.op),
-                        _ => None,
-                    }),
-                    Some(Op::TryGetGlobal { name: g, .. })
-                        if module.sym.resolve(*g) == Some("Object")
-                )
-                || (object_builtin_unmutated
-                    && matches!(
-                        module.sym.resolve(*name),
-                        Some("defineProperty" | "getOwnPropertyDescriptor")
-                    )
-                    && matches!(
-                        module.value(pm).and_then(|val| match val.def {
-                            ValueDef::Inst(di) => module.inst(di).map(|i| &i.op),
-                            _ => None,
-                        }),
-                        Some(Op::LoadProp {
-                            object: go,
-                            name: g,
-                        }) if super::is_global_obj_val(module, peeled.mov(*go))
-                            && module.sym.resolve(*g) == Some("Object")
-                    ));
-            !is_clean_obj_builtin_method
-        }
-        Op::SetObjectWithProto { .. }
-        | Op::LoadPropIdx { .. }
-        | Op::LoadPropDyn { .. }
-        | Op::LoadSuper { .. }
-        | Op::TestProp { .. }
-        | Op::DeleteProp { .. }
-        | Op::GetPropIterator { .. }
-        | Op::NextPropName { .. }
-        | Op::GetIterator { .. }
-        | Op::GetAsyncIterator { .. }
-        | Op::IteratorNext { .. }
-        | Op::IteratorReturn { .. }
-        | Op::IteratorThrow { .. }
-        | Op::CopyDataProps { .. }
-        | Op::CreateObjectWithExcludedKeys { .. }
-        | Op::ArraySpread { .. }
-        | Op::StorePropIdx { .. }
-        | Op::StorePropDyn { .. }
-        | Op::StoreSuper { .. } => true,
-        Op::UnaryOp { operand, .. } => !is_const_primitive_val(module, peeled, *operand),
-        Op::BinaryOp { lhs, rhs, .. } => {
-            !is_const_primitive_val(module, peeled, *lhs)
-                || !is_const_primitive_val(module, peeled, *rhs)
-        }
-        Op::Compare { op, lhs, rhs }
-            if !matches!(op, erek_ir::CmpOp::StrictEq | erek_ir::CmpOp::StrictNotEq) =>
-        {
-            !is_const_primitive_val(module, peeled, *lhs)
-                || !is_const_primitive_val(module, peeled, *rhs)
-        }
-        Op::StoreProp { object, .. } => {
-            if !object_proto_clean {
-                return true;
-            }
-            let pm = peeled.mov(*object);
-            if objs_with_own_accessors.contains(object) || objs_with_own_accessors.contains(&pm) {
-                return true;
-            }
-            !matches!(
-                module.value(pm).and_then(|val| match val.def {
-                    ValueDef::Inst(di) => module.inst(di).map(|i| &i.op),
-                    _ => None,
-                }),
-                Some(Op::AllocObject { .. })
-            )
-        }
-        _ => false,
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -2438,51 +2292,6 @@ impl SolvedClassCarriers {
             overflow_cls_sites,
         }
     }
-
-    pub(crate) fn merge_overflow_sites(&mut self, extra: &[InstId]) {
-        if extra.is_empty() || self.saturated_val_cls.is_empty() {
-            return;
-        }
-        self.overflow_cls_sites.extend_from_slice(extra);
-        self.overflow_cls_sites.sort_unstable_by_key(|s| s.raw());
-        self.overflow_cls_sites.dedup();
-    }
-}
-
-/// Seed pre-solved [`super::arkui_v2::ArkUiV2Scan`] class carriers into `builder` in deterministic
-/// `ValueId` order (`N20`), without marking them as protected base values so downstream carrier
-/// edges still merge monotonically.
-pub(crate) fn seed_v2_scan_class_carriers(
-    builder: &mut SlotFlowBuilder<May<InstId>>,
-    v2_scan: &super::arkui_v2::ArkUiV2Scan,
-) {
-    let mut all_v2_vals: Vec<ValueId> = Vec::with_capacity(
-        v2_scan.val_cls.len() + v2_scan.saturated_val_cls.len() + v2_scan.may_unknown_cls.len(),
-    );
-    all_v2_vals.extend(v2_scan.val_cls.keys().copied());
-    all_v2_vals.extend(v2_scan.saturated_val_cls.iter().copied());
-    all_v2_vals.extend(v2_scan.may_unknown_cls.iter().copied());
-    all_v2_vals.sort_unstable_by_key(|v| v.raw());
-    all_v2_vals.dedup();
-    for v in all_v2_vals {
-        let mut fact = match v2_scan.val_cls.get(&v) {
-            Some(sites) => May::from_items_capped(
-                sites.iter().copied(),
-                MAX_RETURN_CLS_SITES,
-                OpenFlags::OVERFLOW,
-            ),
-            None => May::empty(),
-        };
-        if v2_scan.saturated_val_cls.contains(&v) {
-            let _ = fact.widen_open(OpenFlags::OVERFLOW);
-        }
-        if v2_scan.may_unknown_cls.contains(&v) {
-            let _ = fact.widen_open(OpenFlags::ESCAPED);
-        }
-        if !fact.is_bottom() {
-            builder.seed(SlotKey::Value(v), fact);
-        }
-    }
 }
 
 struct CallReturnNode {
@@ -2855,6 +2664,7 @@ pub(crate) struct EscapedClsInputs<'a> {
     pub(crate) safe_1arg_class_calls: &'a HashSet<InstId>,
     pub(crate) clean_tslib_2arg_calls: &'a BTreeMap<InstId, ValueId>,
     pub(crate) v2_bookkeeping_calls: &'a HashSet<InstId>,
+    pub(crate) non_escaping_proto_calls: &'a HashSet<InstId>,
     pub(crate) v2_store_connects: &'a BTreeMap<InstId, super::arkui_v2::V2StoreConnectSpec>,
     pub(crate) skip_func: Option<FuncId>,
     pub(crate) skip_harness: bool,
@@ -3099,6 +2909,9 @@ fn is_safe_cls_operand_use(
             if inp.v2_bookkeeping_calls.contains(&iid) {
                 return true;
             }
+            if inp.non_escaping_proto_calls.contains(&iid) {
+                return args.first() == Some(&ov) && args[1..].iter().all(|&a| a != ov);
+            }
             if inp.v2_store_connects.contains_key(&iid) {
                 return args.first() == Some(&ov) && args[1..].iter().all(|&a| a != ov);
             }
@@ -3201,6 +3014,17 @@ fn is_safe_proto_operand_use(
         Op::Call { callee, this, .. } if inp.v2_bookkeeping_calls.contains(&iid) => {
             *callee != ov && *this != Some(ov)
         }
+        Op::Call {
+            callee,
+            this,
+            args,
+            kind: CallKind::Direct | CallKind::Dynamic,
+        } if inp.non_escaping_proto_calls.contains(&iid) => {
+            *callee != ov
+                && *this != Some(ov)
+                && args.first() == Some(&ov)
+                && args[1..].iter().all(|&a| a != ov)
+        }
         _ => false,
     }
 }
@@ -3225,54 +3049,8 @@ pub(super) fn record_view_inst_owner(
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct AccessorHalfSeq {
-    pub(super) getter: u32,
-    pub(super) setter: u32,
-}
-
-#[inline]
-pub(super) fn record_data_invalidation_seq(
-    half_map: &mut DetHashMap<(InstId, Sym), AccessorHalfSeq>,
-    data_map: &mut DetHashMap<(InstId, Sym), u32>,
-    key: (InstId, Sym),
-    seq: u32,
-) {
-    let half = half_map.entry(key).or_default();
-    half.getter = half.getter.max(seq);
-    half.setter = half.setter.max(seq);
-    data_map
-        .entry(key)
-        .and_modify(|cur| *cur = (*cur).max(seq))
-        .or_insert(seq);
-}
-
-#[inline]
-pub(super) fn record_accessor_half_invalidation_seq(
-    half_map: &mut DetHashMap<(InstId, Sym), AccessorHalfSeq>,
-    key: (InstId, Sym),
-    seq: u32,
-    inv_getter: bool,
-    inv_setter: bool,
-) {
-    if !inv_getter && !inv_setter {
-        return;
-    }
-    let half = half_map.entry(key).or_default();
-    if inv_getter {
-        half.getter = half.getter.max(seq);
-    }
-    if inv_setter {
-        half.setter = half.setter.max(seq);
-    }
-}
-
 pub(super) struct CollectedAccessors {
-    pub(super) proto_to_cls: HashMap<ValueId, InstId>,
-    pub(super) proto_may_cls: DetHashMap<ValueId, ProtoMayFact>,
     pub(super) class_accessors: Vec<AttachedClassAccessor>,
-    pub(super) class_accessor_funcs: HashSet<(InstId, FuncId)>,
-    pub(super) attach_birth_seq: DetHashMap<InstId, u32>,
     pub(super) sealed_accessor_attach_insts: HashSet<InstId>,
     pub(super) definite_accessor_attach_insts: HashSet<InstId>,
     pub(super) own_non_bridge_inst_members: HashSet<(InstId, Sym)>,
@@ -3281,162 +3059,49 @@ pub(super) struct CollectedAccessors {
     pub(super) opaque_inst_member_classes: HashSet<InstId>,
     pub(super) global_opaque_inst_members: bool,
     pub(super) escaped_proto: EscapedProtoMutations,
-    pub(super) named_invalidated_seq_by_cls: DetHashMap<(InstId, Sym), AccessorHalfSeq>,
-    pub(super) data_invalidated_seq_by_cls: DetHashMap<(InstId, Sym), u32>,
-    pub(super) unsealed_named_by_cls: HashSet<(InstId, bool, Sym)>,
-    pub(super) unsealed_all_named: [HashSet<Sym>; 2],
-    pub(super) unsealed_dyn_by_cls: HashSet<(InstId, bool)>,
-    pub(super) unsealed_all_dyn: [bool; 2],
-    pub(super) unseal_attach_classes: HashSet<InstId>,
-    pub(super) unseal_escaped_attach: bool,
     pub(super) view_related_funcs: HashSet<FuncId>,
     pub(super) view_inst_func_owners: HashMap<FuncId, Vec<InstId>>,
     pub(super) saturated_view_inst_funcs: HashSet<FuncId>,
-    pub(super) non_view_owned_funcs: HashSet<FuncId>,
-    pub(super) non_self_return_class_sites: HashSet<InstId>,
     pub(super) view_lifecycle_methods: HashMap<InstId, Vec<ViewLifecycleEntry>>,
 }
 
-impl CollectedAccessors {
-    pub(super) fn apply_accessor_invalidations(&mut self, escaped_cls: &EscapedClasses) {
-        if self.named_invalidated_seq_by_cls.is_empty()
-            && self.data_invalidated_seq_by_cls.is_empty()
-            && self.unsealed_named_by_cls.is_empty()
-            && self.unsealed_all_named[0].is_empty()
-            && self.unsealed_all_named[1].is_empty()
-            && self.unsealed_dyn_by_cls.is_empty()
-            && self.unsealed_all_dyn == [false, false]
-            && self.unseal_attach_classes.is_empty()
-            && !self.unseal_escaped_attach
-        {
-            return;
-        }
-        let inv_cls_named = &self.named_invalidated_seq_by_cls;
-        let data_inv_cls_named = &self.data_invalidated_seq_by_cls;
-        let birth_seqs = &self.attach_birth_seq;
-        let definite_attaches = &self.definite_accessor_attach_insts;
-        let unsealed_named = &self.unsealed_named_by_cls;
-        let unsealed_all_named = &self.unsealed_all_named;
-        let unsealed_dyn = &self.unsealed_dyn_by_cls;
-        let unsealed_all_dyn = self.unsealed_all_dyn;
-        let unseal_cls = &self.unseal_attach_classes;
-        let unseal_esc = self.unseal_escaped_attach;
-        let sealed = &mut self.sealed_accessor_attach_insts;
-        self.class_accessors.retain_mut(|a| {
-            let is_definite_entry = a.is_static
-                || a.attach_inst
-                    .is_none_or(|att| definite_attaches.contains(&att));
-            let birth_seq = match a.attach_inst {
-                None => 0,
-                Some(att) => birth_seqs.get(&att).copied().unwrap_or(u32::MAX - 1),
-            };
-            let had_any_half = a.getter.is_some() || a.setter.is_some();
-            let data_inv_seq = if !a.is_static && is_definite_entry {
-                let half = inv_cls_named
-                    .get(&(a.class_site, a.prop))
-                    .copied()
-                    .unwrap_or_default();
-                if birth_seq < half.getter {
-                    a.getter = None;
-                }
-                if birth_seq < half.setter {
-                    a.setter = None;
-                }
-                data_inv_cls_named
-                    .get(&(a.class_site, a.prop))
-                    .copied()
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            let remove = if !is_definite_entry {
-                false
-            } else if had_any_half {
-                (a.getter.is_none() && a.setter.is_none()) || birth_seq < data_inv_seq
-            } else {
-                let max_inv = if !a.is_static {
-                    let half = inv_cls_named
-                        .get(&(a.class_site, a.prop))
-                        .copied()
-                        .unwrap_or_default();
-                    data_inv_seq.max(half.getter).max(half.setter)
-                } else {
-                    0
-                };
-                birth_seq < max_inv
-            };
-            if let Some(att_iid) = a.attach_inst {
-                let st_idx = usize::from(a.is_static);
-                if !is_definite_entry
-                    || remove
-                    || birth_seq < data_inv_seq
-                    || unsealed_all_dyn[st_idx]
-                    || unsealed_dyn.contains(&(a.class_site, a.is_static))
-                    || unsealed_all_named[st_idx].contains(&a.prop)
-                    || unsealed_named.contains(&(a.class_site, a.is_static, a.prop))
-                    || unseal_cls.contains(&a.class_site)
-                    || (unseal_esc && escaped_cls.contains(a.class_site))
-                {
-                    sealed.remove(&att_iid);
-                }
-            }
-            !remove
-        });
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "collects inline/prototype accessors and member overrides from pre-indexed prototype and escape sets"
-)]
 pub(super) fn collect_prototypes_and_accessors(
     peeled: &PeeledVals,
     module: &Module,
-    proto_maps: ProtoMaps,
-    escaped_cls: &EscapedClasses,
-    class_sites_ordered: &[(InstId, FuncId, FuncId, Option<ValueId>)],
-    view_class_sites: &HashSet<InstId>,
-    _class_super_site: &HashMap<InstId, InstId>,
-    val_cls: &HashMap<ValueId, Vec<InstId>>,
-    saturated_val_cls: &HashSet<ValueId>,
-    may_unknown_cls: &HashSet<ValueId>,
-    v2_decorator_bookkeeping_calls: &HashSet<InstId>,
-    v2_define_property_accessors: &[AttachedClassAccessor],
-    v2_define_property_inst_data_props: &[super::arkui_v2::DefinePropInstOverride],
-    v2_define_property_static_overrides: &[(InstId, Sym)],
-    v2_object_builtin_unmutated: bool,
-    v2_object_proto_clean: bool,
-    v2_objs_with_own_accessors: &DetHashSet<ValueId>,
+    v2_scan: &super::arkui_v2::ArkUiV2Scan,
 ) -> CollectedAccessors {
+    let hier = &v2_scan.view_hierarchy;
+    let proto_to_cls = &v2_scan.proto_to_cls;
+    let proto_may_cls = &hier.proto_may_cls;
+    let escaped_cls = &hier.escaped_cls;
+    let view_class_sites = &hier.view_class_sites;
+    let val_cls = &v2_scan.val_cls;
+    let saturated_val_cls = &v2_scan.saturated_val_cls;
+    let may_unknown_cls = &v2_scan.may_unknown_cls;
+
     let is_cls_uncertain = |v: ValueId, pv: ValueId| -> bool {
         saturated_val_cls.contains(&v)
             || saturated_val_cls.contains(&pv)
             || may_unknown_cls.contains(&v)
             || may_unknown_cls.contains(&pv)
     };
-    let ProtoMaps {
-        exact: proto_to_cls,
-        may: proto_may_cls,
-    } = proto_maps;
 
     let mut class_accessors: Vec<AttachedClassAccessor> = Vec::new();
+    let mut inline_acc_ranges: DetHashMap<InstId, std::ops::Range<usize>> = DetHashMap::default();
     let mut class_accessor_funcs: HashSet<(InstId, FuncId)> = HashSet::new();
-    let sealed_accessor_attach_insts: HashSet<InstId> = HashSet::new();
+    let mut accessor_closure_define_methods: DetHashSet<InstId> = DetHashSet::default();
+    let mut sealed_accessor_attach_insts: HashSet<InstId> = HashSet::new();
     let mut definite_accessor_attach_insts: HashSet<InstId> = HashSet::new();
     let mut own_non_bridge_inst_members: HashSet<(InstId, Sym)> = HashSet::new();
     let mut may_own_non_bridge_inst_members: HashSet<(InstId, Sym)> = HashSet::new();
     let mut global_own_non_bridge_inst_member_syms: HashSet<Sym> = HashSet::new();
-    let mut opaque_inst_member_classes: HashSet<InstId> = HashSet::new();
+    let mut opaque_inst_member_classes: HashSet<InstId> = hier.ambiguous_super_classes.clone();
     let mut global_opaque_inst_members = false;
     let mut escaped_proto = EscapedProtoMutations::default();
-    let mut named_invalidated_seq_by_cls: DetHashMap<(InstId, Sym), AccessorHalfSeq> =
-        DetHashMap::default();
-    let mut data_invalidated_seq_by_cls: DetHashMap<(InstId, Sym), u32> = DetHashMap::default();
-    let mut unsealed_named_by_cls: HashSet<(InstId, bool, Sym)> = HashSet::new();
+    let mut unsealed_named_by_cls: DetHashSet<AccessorKey> = DetHashSet::default();
     let mut unsealed_all_named: [HashSet<Sym>; 2] = [HashSet::new(), HashSet::new()];
     let mut unsealed_dyn_by_cls: HashSet<(InstId, bool)> = HashSet::new();
     let mut unsealed_all_dyn = [false; 2];
-    let unseal_attach_classes: HashSet<InstId> = HashSet::new();
     let mut unseal_escaped_attach = false;
     let mut view_related_funcs: HashSet<FuncId> = HashSet::new();
     let mut view_inst_func_owners: HashMap<FuncId, Vec<InstId>> = HashMap::new();
@@ -3462,8 +3127,10 @@ pub(super) fn collect_prototypes_and_accessors(
         }
     };
 
-    // Accessors and own methods declared inside `DefineClass` / `DefineSendableClass` member arrays.
-    for &(cls_site, _enc_fid, ctor, _heritage) in class_sites_ordered {
+    // 1. Accessors and own methods declared inside `DefineClass` / `DefineSendableClass` member arrays.
+    for site in &hier.class_sites_ordered {
+        let cls_site = site.cls_site;
+        let ctor = site.ctor;
         let is_view_cls = view_class_sites.contains(&cls_site);
         if is_view_cls {
             view_related_funcs.insert(ctor);
@@ -3570,6 +3237,7 @@ pub(super) fn collect_prototypes_and_accessors(
         let mut all_keys: BTreeSet<(bool, Sym)> = BTreeSet::new();
         all_keys.extend(inline_getters.keys().copied());
         all_keys.extend(inline_setters.keys().copied());
+        let start_idx = class_accessors.len();
         for (is_static, prop) in all_keys {
             let gf = inline_getters.get(&(is_static, prop)).copied();
             let sf = inline_setters.get(&(is_static, prop)).copied();
@@ -3585,31 +3253,136 @@ pub(super) fn collect_prototypes_and_accessors(
                 setter: sf,
             });
         }
+        if class_accessors.len() > start_idx {
+            inline_acc_ranges.insert(cls_site, start_idx..class_accessors.len());
+        }
     }
 
-    for &(cs, prop) in v2_define_property_static_overrides {
-        unsealed_named_by_cls.insert((cs, true, prop));
+    // 2. Index `Object.defineProperty` accessors/overrides and pre-scan `DefineGetterSetterByValue` closures.
+    for &(cs, prop) in &v2_scan.define_property_static_overrides {
+        unsealed_named_by_cls.insert(AccessorKey {
+            class_site: cs,
+            placement: Placement::Static,
+            prop,
+        });
     }
-    let mut v2_def_prop_by_inst: DetHashMap<InstId, Vec<InstId>> = DetHashMap::default();
-    for acc in v2_define_property_accessors {
+    let mut v2_def_prop_by_inst: DetHashMap<InstId, Vec<AttachedClassAccessor>> =
+        DetHashMap::default();
+    for acc in &v2_scan.define_property_accessors {
         for fn_id in [acc.getter, acc.setter].into_iter().flatten() {
             class_accessor_funcs.insert((acc.class_site, fn_id));
+            if view_class_sites.contains(&acc.class_site) {
+                view_related_funcs.insert(fn_id);
+                if !acc.is_static {
+                    record_view_inst_owner(
+                        &mut view_inst_func_owners,
+                        &mut saturated_view_inst_funcs,
+                        fn_id,
+                        acc.class_site,
+                    );
+                }
+            }
         }
         if let Some(att_iid) = acc.attach_inst {
-            v2_def_prop_by_inst
-                .entry(att_iid)
-                .or_default()
-                .push(acc.class_site);
+            v2_def_prop_by_inst.entry(att_iid).or_default().push(*acc);
+        } else {
+            class_accessors.push(*acc);
         }
     }
-    let mut v2_def_prop_data_by_inst: DetHashMap<InstId, Vec<(InstId, Sym, bool)>> =
-        DetHashMap::default();
-    for ov in v2_define_property_inst_data_props {
+    for (&(cls_site, _), fids) in &v2_scan.define_property_methods {
+        if view_class_sites.contains(&cls_site) {
+            for &fn_id in fids {
+                view_related_funcs.insert(fn_id);
+                record_view_inst_owner(
+                    &mut view_inst_func_owners,
+                    &mut saturated_view_inst_funcs,
+                    fn_id,
+                    cls_site,
+                );
+            }
+        }
+    }
+    for grp in &v2_scan.overflow_define_property_groups {
+        for &ak in &grp.accessor_keys {
+            unsealed_named_by_cls.insert(ak);
+            if !ak.placement.is_static() {
+                may_own_non_bridge_inst_members.insert((ak.class_site, ak.prop));
+            }
+        }
+        let mut unique_inst_view_sites: Vec<InstId> = Vec::new();
+        let mut has_inst_view_target = false;
+        let mut inst_view_saturated = false;
+        for t in &grp.inst_targets {
+            if view_class_sites.contains(&t.class_site) {
+                has_inst_view_target = true;
+                if grp.is_saturated_carrier_group {
+                    inst_view_saturated = true;
+                    break;
+                }
+                if !inst_view_saturated
+                    && unique_inst_view_sites.last() != Some(&t.class_site)
+                    && !unique_inst_view_sites.contains(&t.class_site)
+                {
+                    if unique_inst_view_sites.len() < MAX_VIEW_FUNC_OWNERS {
+                        unique_inst_view_sites.push(t.class_site);
+                    } else {
+                        inst_view_saturated = true;
+                    }
+                }
+            }
+        }
+        let has_static_view_target = !has_inst_view_target
+            && grp
+                .static_targets
+                .iter()
+                .any(|t| view_class_sites.contains(&t.class_site));
+        if has_inst_view_target || has_static_view_target {
+            for &fn_id in grp.getters.iter().chain(grp.setters.iter()) {
+                view_related_funcs.insert(fn_id);
+                if inst_view_saturated {
+                    saturated_view_inst_funcs.insert(fn_id);
+                } else {
+                    for &vcs in &unique_inst_view_sites {
+                        record_view_inst_owner(
+                            &mut view_inst_func_owners,
+                            &mut saturated_view_inst_funcs,
+                            fn_id,
+                            vcs,
+                        );
+                    }
+                }
+            }
+        }
+        if has_inst_view_target {
+            for &fn_id in grp.methods.iter() {
+                view_related_funcs.insert(fn_id);
+                if inst_view_saturated {
+                    saturated_view_inst_funcs.insert(fn_id);
+                } else {
+                    for &vcs in &unique_inst_view_sites {
+                        record_view_inst_owner(
+                            &mut view_inst_func_owners,
+                            &mut saturated_view_inst_funcs,
+                            fn_id,
+                            vcs,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let mut v2_def_prop_data_by_inst: DetHashMap<
+        InstId,
+        Vec<super::arkui_v2::DefinePropInstOverride>,
+    > = DetHashMap::default();
+    for &ov in &v2_scan.define_property_inst_data_props {
         v2_def_prop_data_by_inst
             .entry(ov.call_iid)
             .or_default()
-            .push((ov.class_site, ov.prop, ov.is_definite_data));
+            .push(ov);
     }
+
     for fd in &module.functions {
         for &b in &fd.blocks {
             let Some(bb) = module.block(b) else { continue };
@@ -3622,6 +3395,17 @@ pub(super) fn collect_prototypes_and_accessors(
                     ..
                 }) = module.inst(iid).map(|i| &i.op)
                 {
+                    for v in [*getter, *setter] {
+                        let pv = peeled.get(v);
+                        if let Some(ValueDef::Inst(dm_iid)) = module.value(pv).map(|vd| vd.def)
+                            && matches!(
+                                module.inst(dm_iid).map(|i| &i.op),
+                                Some(Op::DefineMethod { .. })
+                            )
+                        {
+                            accessor_closure_define_methods.insert(dm_iid);
+                        }
+                    }
                     let pobj = peeled.get(*obj);
                     let cls_opt = proto_to_cls
                         .get(obj)
@@ -3656,71 +3440,166 @@ pub(super) fn collect_prototypes_and_accessors(
         }
     }
 
-    // Pre-scan prototype method/accessor attachments onto `view_class_sites` (and
-    // non-bridge prototype member overrides across all classes), then close
-    // `view_related_funcs` over lexically nested closures (`DefineFunc` / `AllocClosure`).
+    // 3. Single linear basic-block walk using `v2_scan.closed_init.inst_interrupts_class_init_dominance`.
     let mut uninterrupted_same_block_classes: HashSet<InstId> = HashSet::new();
+    let mut same_block_acc_slots: DetHashMap<AccessorKey, Vec<usize>> = DetHashMap::default();
+    let mut same_block_overwritten_props: DetHashSet<AccessorKey> = DetHashSet::default();
+    let mut locked_non_cfg_props: DetHashSet<AccessorKey> = DetHashSet::default();
+    let mut overwritten_closed_acc_indices: DetHashSet<usize> = DetHashSet::default();
+
     for fd in &module.functions {
         if fd.blocks.is_empty() {
             continue;
         }
         for &b in &fd.blocks {
             uninterrupted_same_block_classes.clear();
+            same_block_acc_slots.clear();
+            same_block_overwritten_props.clear();
+            locked_non_cfg_props.clear();
             let Some(bb) = module.block(b) else { continue };
             for &iid in &bb.insts {
                 let Some(inst) = module.inst(iid) else {
                     continue;
                 };
+
+                // Closed / non-closed `Object.defineProperty` calls pre-classified in `v2_scan`.
+                if v2_def_prop_by_inst.contains_key(&iid)
+                    || v2_def_prop_data_by_inst.contains_key(&iid)
+                {
+                    let is_closed_acc_call = v2_scan.decorator_bookkeeping_calls.contains(&iid)
+                        && !v2_def_prop_data_by_inst.contains_key(&iid)
+                        && v2_def_prop_by_inst.get(&iid).is_some_and(|accs| {
+                            !accs.is_empty()
+                                && accs.iter().all(|a| {
+                                    uninterrupted_same_block_classes.contains(&a.class_site)
+                                })
+                        });
+                    if is_closed_acc_call {
+                        let mask = v2_scan
+                            .closed_define_property_masks
+                            .get(&iid)
+                            .copied()
+                            .unwrap_or(super::arkui_v2::ClosedDefinePropMask {
+                                has_get: true,
+                                has_set: true,
+                            });
+                        if let Some(accs) = v2_def_prop_by_inst.get(&iid) {
+                            for &acc in accs {
+                                let acc_key = AccessorKey {
+                                    class_site: acc.class_site,
+                                    placement: Placement::from_is_static(acc.is_static),
+                                    prop: acc.prop,
+                                };
+                                if acc.is_static {
+                                    same_block_overwritten_props.remove(&acc_key);
+                                } else if let Some(indices) = same_block_acc_slots.get_mut(&acc_key)
+                                {
+                                    indices.retain(|&idx| {
+                                        let prev = &mut class_accessors[idx];
+                                        if mask.has_get {
+                                            prev.getter = None;
+                                        }
+                                        if mask.has_set {
+                                            prev.setter = None;
+                                        }
+                                        let alive = prev.getter.is_some() || prev.setter.is_some();
+                                        if !alive {
+                                            overwritten_closed_acc_indices.insert(idx);
+                                            if let Some(prev_iid) = prev.attach_inst {
+                                                sealed_accessor_attach_insts.remove(&prev_iid);
+                                                definite_accessor_attach_insts.remove(&prev_iid);
+                                            }
+                                        }
+                                        alive
+                                    });
+                                }
+                                let new_idx = class_accessors.len();
+                                class_accessors.push(acc);
+                                sealed_accessor_attach_insts.insert(iid);
+                                if !acc.is_static {
+                                    same_block_acc_slots
+                                        .entry(acc_key)
+                                        .or_default()
+                                        .push(new_idx);
+                                    definite_accessor_attach_insts.insert(iid);
+                                }
+                            }
+                        }
+                        if let Some(&locked_key) = v2_scan.closed_non_configurable_calls.get(&iid) {
+                            locked_non_cfg_props.insert(locked_key);
+                        }
+                        continue;
+                    }
+
+                    // Non-closed `Object.defineProperty` (`May-Add + Unseal`).
+                    if !same_block_overwritten_props.is_empty() {
+                        unsealed_named_by_cls.extend(same_block_overwritten_props.drain());
+                    }
+                    uninterrupted_same_block_classes.clear();
+                    same_block_acc_slots.clear();
+                    if let Some(accs) = v2_def_prop_by_inst.get(&iid) {
+                        for &acc in accs {
+                            class_accessors.push(acc);
+                            unsealed_named_by_cls.insert(AccessorKey {
+                                class_site: acc.class_site,
+                                placement: Placement::from_is_static(acc.is_static),
+                                prop: acc.prop,
+                            });
+                            if !acc.is_static {
+                                may_own_non_bridge_inst_members.insert((acc.class_site, acc.prop));
+                            }
+                        }
+                    }
+                    if let Some(ovs) = v2_def_prop_data_by_inst.get(&iid) {
+                        for &ov in ovs {
+                            may_own_non_bridge_inst_members.insert((ov.class_site, ov.prop));
+                            unsealed_named_by_cls.insert(AccessorKey {
+                                class_site: ov.class_site,
+                                placement: Placement::Instance,
+                                prop: ov.prop,
+                            });
+                        }
+                    }
+                    continue;
+                }
+
+                if let Some(&locked_key) = v2_scan.closed_non_configurable_calls.get(&iid)
+                    && uninterrupted_same_block_classes.contains(&locked_key.class_site)
+                {
+                    locked_non_cfg_props.insert(locked_key);
+                }
+
+                if !v2_scan.decorator_bookkeeping_calls.contains(&iid)
+                    && v2_scan
+                        .closed_init
+                        .inst_interrupts_class_init_dominance(module, inst)
+                {
+                    if !same_block_overwritten_props.is_empty() {
+                        unsealed_named_by_cls.extend(same_block_overwritten_props.drain());
+                    }
+                    uninterrupted_same_block_classes.clear();
+                    same_block_acc_slots.clear();
+                }
                 if matches!(inst.op, Op::DefineClass(_) | Op::DefineSendableClass(_)) {
                     uninterrupted_same_block_classes.insert(iid);
-                    continue;
-                }
-                if !v2_decorator_bookkeeping_calls.contains(&iid)
-                    && inst_may_interrupt_class_init_dominance(
-                        module,
-                        peeled,
-                        inst,
-                        v2_object_builtin_unmutated,
-                        v2_object_proto_clean,
-                        v2_objs_with_own_accessors,
-                    )
-                {
-                    uninterrupted_same_block_classes.clear();
-                }
-                if let Some(cls_sites) = v2_def_prop_by_inst.get(&iid) {
-                    if v2_decorator_bookkeeping_calls.contains(&iid)
-                        && !v2_def_prop_data_by_inst.contains_key(&iid)
-                        && cls_sites
-                            .iter()
-                            .all(|cs| uninterrupted_same_block_classes.contains(cs))
-                    {
-                        definite_accessor_attach_insts.insert(iid);
-                    }
-                    if let Some(entries) = v2_def_prop_data_by_inst.get(&iid) {
-                        for &(cs, prop, _) in entries {
-                            may_own_non_bridge_inst_members.insert((cs, prop));
-                            unsealed_named_by_cls.insert((cs, false, prop));
+                    if let Some(range) = inline_acc_ranges.get(&iid) {
+                        for idx in range.clone() {
+                            let acc = &class_accessors[idx];
+                            if !acc.is_static {
+                                same_block_acc_slots
+                                    .entry(AccessorKey {
+                                        class_site: iid,
+                                        placement: Placement::Instance,
+                                        prop: acc.prop,
+                                    })
+                                    .or_default()
+                                    .push(idx);
+                            }
                         }
                     }
                     continue;
                 }
-                if let Some(entries) = v2_def_prop_data_by_inst.get(&iid) {
-                    for &(cs, prop, is_definite_data) in entries {
-                        if is_definite_data && uninterrupted_same_block_classes.contains(&cs) {
-                            own_non_bridge_inst_members.insert((cs, prop));
-                            record_data_invalidation_seq(
-                                &mut named_invalidated_seq_by_cls,
-                                &mut data_invalidated_seq_by_cls,
-                                (cs, prop),
-                                1,
-                            );
-                        } else {
-                            may_own_non_bridge_inst_members.insert((cs, prop));
-                        }
-                        unsealed_named_by_cls.insert((cs, false, prop));
-                    }
-                    continue;
-                }
+
                 match &inst.op {
                     Op::DefineMethod {
                         object,
@@ -3754,11 +3633,12 @@ pub(super) fn collect_prototypes_and_accessors(
                             CarrierPolicy::CALLABLE_NO_GENERATORS,
                         );
                         let is_accessor_closure_def = matches!(inst.op, Op::DefineMethod { .. })
-                            && exact_cls.is_some_and(|cls_site| {
-                                peeled_mfid.is_some_and(|mfid| {
-                                    class_accessor_funcs.contains(&(cls_site, mfid))
-                                })
-                            });
+                            && (accessor_closure_define_methods.contains(&iid)
+                                || exact_cls.is_some_and(|cls_site| {
+                                    peeled_mfid.is_some_and(|mfid| {
+                                        class_accessor_funcs.contains(&(cls_site, mfid))
+                                    })
+                                }));
                         if let Some(cls_site) = exact_cls {
                             if is_accessor_closure_def {
                                 if view_class_sites.contains(&cls_site)
@@ -3774,20 +3654,40 @@ pub(super) fn collect_prototypes_and_accessors(
                                 }
                                 continue;
                             }
-                            let is_dominating_own_def =
-                                is_own_def && uninterrupted_same_block_classes.contains(&cls_site);
+                            let acc_key = AccessorKey {
+                                class_site: cls_site,
+                                placement: Placement::Instance,
+                                prop: *name,
+                            };
+                            let hits_locked = locked_non_cfg_props.contains(&acc_key);
+                            if hits_locked {
+                                if !same_block_overwritten_props.is_empty() {
+                                    unsealed_named_by_cls
+                                        .extend(same_block_overwritten_props.drain());
+                                }
+                                uninterrupted_same_block_classes.clear();
+                                same_block_acc_slots.clear();
+                            }
+                            let is_dominating_own_def = !hits_locked
+                                && is_own_def
+                                && uninterrupted_same_block_classes.contains(&cls_site);
                             if is_dominating_own_def {
+                                if let Some(indices) = same_block_acc_slots.remove(&acc_key) {
+                                    for idx in indices {
+                                        overwritten_closed_acc_indices.insert(idx);
+                                        if let Some(prev_iid) = class_accessors[idx].attach_inst {
+                                            sealed_accessor_attach_insts.remove(&prev_iid);
+                                            definite_accessor_attach_insts.remove(&prev_iid);
+                                        }
+                                        class_accessors[idx].getter = None;
+                                        class_accessors[idx].setter = None;
+                                    }
+                                }
                                 own_non_bridge_inst_members.insert((cls_site, *name));
-                                record_data_invalidation_seq(
-                                    &mut named_invalidated_seq_by_cls,
-                                    &mut data_invalidated_seq_by_cls,
-                                    (cls_site, *name),
-                                    1,
-                                );
                             } else {
                                 may_own_non_bridge_inst_members.insert((cls_site, *name));
+                                unsealed_named_by_cls.insert(acc_key);
                             }
-                            unsealed_named_by_cls.insert((cls_site, false, *name));
                             if view_class_sites.contains(&cls_site)
                                 && let Some(mfid) = peeled_mfid
                             {
@@ -3811,15 +3711,75 @@ pub(super) fn collect_prototypes_and_accessors(
                                 }
                             }
                         } else {
+                            let exact_single_static_cls = (!is_cls_uncertain(*object, pobj))
+                                .then(|| val_cls.get(object).or_else(|| val_cls.get(&pobj)))
+                                .flatten()
+                                .and_then(|cs| match cs.as_slice() {
+                                    [cls_site] => Some(*cls_site),
+                                    _ => None,
+                                });
+                            if exact_single_static_cls.is_none() && !locked_non_cfg_props.is_empty()
+                            {
+                                if !same_block_overwritten_props.is_empty() {
+                                    unsealed_named_by_cls
+                                        .extend(same_block_overwritten_props.drain());
+                                }
+                                uninterrupted_same_block_classes.clear();
+                                same_block_acc_slots.clear();
+                            }
                             if let Some(cs_list) =
                                 val_cls.get(object).or_else(|| val_cls.get(&pobj))
                             {
-                                for &cs in cs_list {
-                                    unsealed_named_by_cls.insert((cs, true, *name));
+                                if is_accessor_closure_def {
+                                    if let Some(cls_site) = exact_single_static_cls
+                                        && view_class_sites.contains(&cls_site)
+                                        && let Some(mfid) = peeled_mfid
+                                    {
+                                        view_related_funcs.insert(mfid);
+                                    }
+                                    continue;
                                 }
-                                if !is_cls_uncertain(*object, pobj)
-                                    && let [cls_site] = cs_list.as_slice()
-                                    && view_class_sites.contains(cls_site)
+                                let single_static_key = exact_single_static_cls
+                                    .filter(|_| module.sym.resolve(*name) != Some("prototype"))
+                                    .map(|cls_site| AccessorKey {
+                                        class_site: cls_site,
+                                        placement: Placement::Static,
+                                        prop: *name,
+                                    });
+                                let hits_locked_static = match single_static_key {
+                                    Some(ak) => locked_non_cfg_props.contains(&ak),
+                                    None => {
+                                        exact_single_static_cls.is_some()
+                                            && is_own_def
+                                            && module.sym.resolve(*name) == Some("prototype")
+                                    }
+                                };
+                                if hits_locked_static {
+                                    if !same_block_overwritten_props.is_empty() {
+                                        unsealed_named_by_cls
+                                            .extend(same_block_overwritten_props.drain());
+                                    }
+                                    uninterrupted_same_block_classes.clear();
+                                    same_block_acc_slots.clear();
+                                }
+                                if let Some(acc_key) = single_static_key
+                                    && !hits_locked_static
+                                    && is_own_def
+                                    && uninterrupted_same_block_classes
+                                        .contains(&acc_key.class_site)
+                                {
+                                    same_block_overwritten_props.insert(acc_key);
+                                } else {
+                                    for &cs in cs_list {
+                                        unsealed_named_by_cls.insert(AccessorKey {
+                                            class_site: cs,
+                                            placement: Placement::Static,
+                                            prop: *name,
+                                        });
+                                    }
+                                }
+                                if let Some(cls_site) = exact_single_static_cls
+                                    && view_class_sites.contains(&cls_site)
                                     && let Some(mfid) = peeled_mfid
                                 {
                                     view_related_funcs.insert(mfid);
@@ -3847,8 +3807,12 @@ pub(super) fn collect_prototypes_and_accessors(
                                     && uninterrupted_same_block_classes.contains(&cs);
                                 if !is_dom_exact {
                                     may_own_non_bridge_inst_members.insert((cs, *name));
+                                    unsealed_named_by_cls.insert(AccessorKey {
+                                        class_site: cs,
+                                        placement: Placement::Instance,
+                                        prop: *name,
+                                    });
                                 }
-                                unsealed_named_by_cls.insert((cs, false, *name));
                                 if is_dunder_proto {
                                     opaque_inst_member_classes.insert(cs);
                                     unsealed_dyn_by_cls.insert((cs, false));
@@ -3932,6 +3896,49 @@ pub(super) fn collect_prototypes_and_accessors(
                             FieldKey::Named(ksym) => Some(ksym),
                             _ => None,
                         };
+                        if !locked_non_cfg_props.is_empty() {
+                            let exact_inst = proto_to_cls
+                                .get(object)
+                                .or_else(|| proto_to_cls.get(&pobj))
+                                .copied();
+                            let exact_stat =
+                                if exact_inst.is_none() && !is_cls_uncertain(*object, pobj) {
+                                    val_cls.get(object).or_else(|| val_cls.get(&pobj)).and_then(
+                                        |cs| match cs.as_slice() {
+                                            [c] => Some(*c),
+                                            _ => None,
+                                        },
+                                    )
+                                } else {
+                                    None
+                                };
+                            let may_hit_locked = match (exact_inst, exact_stat, named_key_opt) {
+                                (Some(cs), _, Some(ksym)) => {
+                                    locked_non_cfg_props.contains(&AccessorKey {
+                                        class_site: cs,
+                                        placement: Placement::Instance,
+                                        prop: ksym,
+                                    })
+                                }
+                                (None, Some(cs), Some(ksym)) => {
+                                    module.sym.resolve(ksym) == Some("prototype")
+                                        || locked_non_cfg_props.contains(&AccessorKey {
+                                            class_site: cs,
+                                            placement: Placement::Static,
+                                            prop: ksym,
+                                        })
+                                }
+                                _ => true,
+                            };
+                            if may_hit_locked {
+                                if !same_block_overwritten_props.is_empty() {
+                                    unsealed_named_by_cls
+                                        .extend(same_block_overwritten_props.drain());
+                                }
+                                uninterrupted_same_block_classes.clear();
+                                same_block_acc_slots.clear();
+                            }
+                        }
                         if let Some(pf) = proto_may_cls
                             .get(object)
                             .or_else(|| proto_may_cls.get(&pobj))
@@ -3940,7 +3947,11 @@ pub(super) fn collect_prototypes_and_accessors(
                                 let is_dunder_proto = module.sym.resolve(ksym) == Some("__proto__");
                                 for &cs in &pf.sites {
                                     may_own_non_bridge_inst_members.insert((cs, ksym));
-                                    unsealed_named_by_cls.insert((cs, false, ksym));
+                                    unsealed_named_by_cls.insert(AccessorKey {
+                                        class_site: cs,
+                                        placement: Placement::Instance,
+                                        prop: ksym,
+                                    });
                                     if is_dunder_proto {
                                         opaque_inst_member_classes.insert(cs);
                                         unsealed_dyn_by_cls.insert((cs, false));
@@ -4000,7 +4011,11 @@ pub(super) fn collect_prototypes_and_accessors(
                             for &cls_site in cs {
                                 match named_key_opt {
                                     Some(ksym) => {
-                                        unsealed_named_by_cls.insert((cls_site, true, ksym));
+                                        unsealed_named_by_cls.insert(AccessorKey {
+                                            class_site: cls_site,
+                                            placement: Placement::Static,
+                                            prop: ksym,
+                                        });
                                     }
                                     None => {
                                         unsealed_dyn_by_cls.insert((cls_site, true));
@@ -4078,63 +4093,206 @@ pub(super) fn collect_prototypes_and_accessors(
                             .get(obj)
                             .copied()
                             .or_else(|| proto_to_cls.get(&pobj).copied());
-                        let cls_opt = proto_cls_opt.or_else(|| {
-                            (!is_cls_uncertain(*obj, pobj))
-                                .then(|| val_cls.get(obj).or_else(|| val_cls.get(&pobj)))
-                                .flatten()
-                                .and_then(|cs| match cs.as_slice() {
-                                    [c] => Some(*c),
-                                    _ => None,
-                                })
-                        });
+                        let static_cls_opt =
+                            if proto_cls_opt.is_none() && !is_cls_uncertain(*obj, pobj) {
+                                val_cls
+                                    .get(obj)
+                                    .or_else(|| val_cls.get(&pobj))
+                                    .and_then(|cs| match cs.as_slice() {
+                                        [c] => Some(*c),
+                                        _ => None,
+                                    })
+                            } else {
+                                None
+                            };
+                        let exact_target = proto_cls_opt
+                            .map(|cs| (cs, false))
+                            .or_else(|| static_cls_opt.map(|cs| (cs, true)));
+
+                        if let Some((cls_site, is_static)) = exact_target
+                            && view_class_sites.contains(&cls_site)
+                        {
+                            for &v in [getter, setter] {
+                                if let Some(mfid) = peel_closure_func_with_policy(
+                                    module,
+                                    peeled.mov(v),
+                                    CarrierPolicy::METHOD_OR_CLOSURE,
+                                ) {
+                                    view_related_funcs.insert(mfid);
+                                    if !is_static {
+                                        record_view_inst_owner(
+                                            &mut view_inst_func_owners,
+                                            &mut saturated_view_inst_funcs,
+                                            mfid,
+                                            cls_site,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
                         if let FieldKey::Named(ksym) =
                             classify_dyn_prop_key(module, peeled.mov(*key))
                         {
-                            let g_clean = peeled.is_nullish(module, *getter)
-                                || peel_closure_func_with_policy(
+                            let g_opt = if peeled.is_nullish(module, *getter) {
+                                Some(None)
+                            } else {
+                                peel_closure_func_with_policy(
                                     module,
                                     peeled.get(*getter),
                                     CarrierPolicy::CALLABLE_NO_GENERATORS,
                                 )
-                                .is_some();
-                            let s_clean = peeled.is_nullish(module, *setter)
-                                || peel_closure_func_with_policy(
+                                .map(Some)
+                            };
+                            let s_opt = if peeled.is_nullish(module, *setter) {
+                                Some(None)
+                            } else {
+                                peel_closure_func_with_policy(
                                     module,
                                     peeled.get(*setter),
                                     CarrierPolicy::CALLABLE_NO_GENERATORS,
                                 )
-                                .is_some();
-                            if let Some(cls_site) = proto_cls_opt {
+                                .map(Some)
+                            };
+                            if let Some((cls_site, is_static)) = exact_target {
                                 let ks_str = module.sym.resolve(ksym);
-                                if ks_str == Some("__proto__") {
+                                if !is_static && ks_str == Some("__proto__") {
                                     opaque_inst_member_classes.insert(cls_site);
                                     unsealed_dyn_by_cls.insert((cls_site, false));
-                                } else if ks_str != Some("constructor") {
-                                    if uninterrupted_same_block_classes.contains(&cls_site) {
-                                        definite_accessor_attach_insts.insert(iid);
-                                        own_non_bridge_inst_members.insert((cls_site, ksym));
-                                        record_accessor_half_invalidation_seq(
-                                            &mut named_invalidated_seq_by_cls,
-                                            (cls_site, ksym),
-                                            1,
-                                            !peeled.is_nullish(module, *getter),
-                                            !peeled.is_nullish(module, *setter),
-                                        );
-                                        if !g_clean || !s_clean {
-                                            unsealed_named_by_cls.insert((cls_site, false, ksym));
+                                } else if !matches!(ks_str, Some("__proto__" | "constructor"))
+                                    && !(is_static && ks_str == Some("prototype"))
+                                {
+                                    let acc_key = AccessorKey {
+                                        class_site: cls_site,
+                                        placement: Placement::from_is_static(is_static),
+                                        prop: ksym,
+                                    };
+                                    let hits_locked = locked_non_cfg_props.contains(&acc_key);
+                                    if hits_locked {
+                                        if !same_block_overwritten_props.is_empty() {
+                                            unsealed_named_by_cls
+                                                .extend(same_block_overwritten_props.drain());
+                                        }
+                                        uninterrupted_same_block_classes.clear();
+                                        same_block_acc_slots.clear();
+                                    }
+                                    let is_dom_same_block = !hits_locked
+                                        && uninterrupted_same_block_classes.contains(&cls_site);
+                                    if let (Some(gf), Some(sf)) = (g_opt, s_opt) {
+                                        if is_dom_same_block {
+                                            if is_static {
+                                                same_block_overwritten_props.remove(&acc_key);
+                                            }
+                                            if gf.is_some() || sf.is_some() {
+                                                if !is_static
+                                                    && let Some(indices) =
+                                                        same_block_acc_slots.get_mut(&acc_key)
+                                                {
+                                                    indices.retain(|&idx| {
+                                                        let prev = &mut class_accessors[idx];
+                                                        if gf.is_some() {
+                                                            prev.getter = None;
+                                                        }
+                                                        if sf.is_some() {
+                                                            prev.setter = None;
+                                                        }
+                                                        let alive = prev.getter.is_some()
+                                                            || prev.setter.is_some();
+                                                        if !alive {
+                                                            overwritten_closed_acc_indices
+                                                                .insert(idx);
+                                                            if let Some(prev_iid) = prev.attach_inst
+                                                            {
+                                                                sealed_accessor_attach_insts
+                                                                    .remove(&prev_iid);
+                                                                definite_accessor_attach_insts
+                                                                    .remove(&prev_iid);
+                                                            }
+                                                        }
+                                                        alive
+                                                    });
+                                                }
+                                                let new_idx = class_accessors.len();
+                                                class_accessors.push(AttachedClassAccessor {
+                                                    attach_inst: Some(iid),
+                                                    class_site: cls_site,
+                                                    is_static,
+                                                    prop: ksym,
+                                                    getter: gf,
+                                                    setter: sf,
+                                                });
+                                                sealed_accessor_attach_insts.insert(iid);
+                                                if !is_static {
+                                                    same_block_acc_slots
+                                                        .entry(acc_key)
+                                                        .or_default()
+                                                        .push(new_idx);
+                                                    definite_accessor_attach_insts.insert(iid);
+                                                }
+                                            }
+                                        } else {
+                                            if gf.is_some() || sf.is_some() {
+                                                class_accessors.push(AttachedClassAccessor {
+                                                    attach_inst: Some(iid),
+                                                    class_site: cls_site,
+                                                    is_static,
+                                                    prop: ksym,
+                                                    getter: gf,
+                                                    setter: sf,
+                                                });
+                                            }
+                                            unsealed_named_by_cls.insert(acc_key);
+                                            if !is_static {
+                                                may_own_non_bridge_inst_members
+                                                    .insert((cls_site, ksym));
+                                            }
                                         }
                                     } else {
-                                        may_own_non_bridge_inst_members.insert((cls_site, ksym));
-                                        unsealed_named_by_cls.insert((cls_site, false, ksym));
+                                        let partial_g = g_opt.flatten();
+                                        let partial_s = s_opt.flatten();
+                                        if partial_g.is_some() || partial_s.is_some() {
+                                            class_accessors.push(AttachedClassAccessor {
+                                                attach_inst: Some(iid),
+                                                class_site: cls_site,
+                                                is_static,
+                                                prop: ksym,
+                                                getter: partial_g,
+                                                setter: partial_s,
+                                            });
+                                        }
+                                        unsealed_named_by_cls.insert(acc_key);
+                                        if !is_static {
+                                            may_own_non_bridge_inst_members
+                                                .insert((cls_site, ksym));
+                                        }
                                     }
+                                } else if is_static && ks_str == Some("prototype") {
+                                    if !same_block_overwritten_props.is_empty() {
+                                        unsealed_named_by_cls
+                                            .extend(same_block_overwritten_props.drain());
+                                    }
+                                    uninterrupted_same_block_classes.clear();
+                                    same_block_acc_slots.clear();
                                 }
                             } else {
+                                if !locked_non_cfg_props.is_empty() {
+                                    if !same_block_overwritten_props.is_empty() {
+                                        unsealed_named_by_cls
+                                            .extend(same_block_overwritten_props.drain());
+                                    }
+                                    uninterrupted_same_block_classes.clear();
+                                    same_block_acc_slots.clear();
+                                }
                                 if let Some(pf) =
                                     proto_may_cls.get(obj).or_else(|| proto_may_cls.get(&pobj))
                                 {
                                     for &cs in &pf.sites {
                                         may_own_non_bridge_inst_members.insert((cs, ksym));
-                                        unsealed_named_by_cls.insert((cs, false, ksym));
+                                        unsealed_named_by_cls.insert(AccessorKey {
+                                            class_site: cs,
+                                            placement: Placement::Instance,
+                                            prop: ksym,
+                                        });
                                     }
                                     if pf.may_escaped_or_unknown {
                                         if escaped_cls.all_escaped {
@@ -4152,32 +4310,42 @@ pub(super) fn collect_prototypes_and_accessors(
                                         unsealed_all_named[0].insert(ksym);
                                     }
                                 }
-                                if let Some(cls_site) = cls_opt {
-                                    if !g_clean || !s_clean {
-                                        unsealed_named_by_cls.insert((cls_site, true, ksym));
+                                if let Some(cs) = val_cls.get(obj).or_else(|| val_cls.get(&pobj)) {
+                                    for &cls_site in cs {
+                                        unsealed_named_by_cls.insert(AccessorKey {
+                                            class_site: cls_site,
+                                            placement: Placement::Static,
+                                            prop: ksym,
+                                        });
                                     }
-                                } else {
-                                    if let Some(cs) =
-                                        val_cls.get(obj).or_else(|| val_cls.get(&pobj))
-                                    {
-                                        for &cls_site in cs {
-                                            unsealed_named_by_cls.insert((cls_site, true, ksym));
-                                        }
-                                    }
-                                    if saturated_val_cls.contains(obj)
-                                        || saturated_val_cls.contains(&pobj)
-                                    {
-                                        unsealed_all_named[1].insert(ksym);
-                                    }
-                                    if (may_unknown_cls.contains(obj)
-                                        || may_unknown_cls.contains(&pobj))
-                                        && !is_confirmed_non_class_ctor(peeled, module, *obj)
-                                    {
-                                        unseal_escaped_attach = true;
-                                    }
+                                }
+                                if saturated_val_cls.contains(obj)
+                                    || saturated_val_cls.contains(&pobj)
+                                {
+                                    unsealed_all_named[1].insert(ksym);
+                                }
+                                if (may_unknown_cls.contains(obj)
+                                    || may_unknown_cls.contains(&pobj))
+                                    && !is_confirmed_non_class_ctor(peeled, module, *obj)
+                                {
+                                    unseal_escaped_attach = true;
                                 }
                             }
                         } else {
+                            if !locked_non_cfg_props.is_empty() {
+                                if !same_block_overwritten_props.is_empty() {
+                                    unsealed_named_by_cls
+                                        .extend(same_block_overwritten_props.drain());
+                                }
+                                uninterrupted_same_block_classes.clear();
+                                same_block_acc_slots.clear();
+                            }
+                            if let Some((cls_site, is_static)) = exact_target {
+                                unsealed_dyn_by_cls.insert((cls_site, is_static));
+                                if !is_static {
+                                    opaque_inst_member_classes.insert(cls_site);
+                                }
+                            }
                             if let Some(pf) =
                                 proto_may_cls.get(obj).or_else(|| proto_may_cls.get(&pobj))
                             {
@@ -4214,44 +4382,78 @@ pub(super) fn collect_prototypes_and_accessors(
                                 unseal_escaped_attach = true;
                             }
                         }
-                        if let Some(cls_site) = cls_opt
-                            && view_class_sites.contains(&cls_site)
-                        {
-                            let is_static = proto_cls_opt.is_none();
-                            for &v in [getter, setter] {
-                                if let Some(mfid) = peel_closure_func_with_policy(
-                                    module,
-                                    peeled.mov(v),
-                                    CarrierPolicy::METHOD_OR_CLOSURE,
-                                ) {
-                                    view_related_funcs.insert(mfid);
-                                    if !is_static {
-                                        record_view_inst_owner(
-                                            &mut view_inst_func_owners,
-                                            &mut saturated_view_inst_funcs,
-                                            mfid,
-                                            cls_site,
-                                        );
-                                    }
-                                }
-                            }
-                        }
                     }
                     _ => {}
                 }
             }
+            if !same_block_overwritten_props.is_empty() {
+                unsealed_named_by_cls.extend(same_block_overwritten_props.drain());
+            }
         }
     }
+
+    {
+        let mut cur_idx = 0usize;
+        class_accessors.retain(|a| {
+            let keep = !overwritten_closed_acc_indices.contains(&cur_idx)
+                && (a.getter.is_some() || a.setter.is_some());
+            cur_idx += 1;
+            keep
+        });
+    }
+
+    let mut live_attach_insts: DetHashSet<InstId> = DetHashSet::default();
+    for a in &class_accessors {
+        let Some(att_iid) = a.attach_inst else {
+            continue;
+        };
+        live_attach_insts.insert(att_iid);
+        let st_idx = usize::from(a.is_static);
+        let ak = AccessorKey {
+            class_site: a.class_site,
+            placement: Placement::from_is_static(a.is_static),
+            prop: a.prop,
+        };
+        let is_def = a.is_static || definite_accessor_attach_insts.contains(&att_iid);
+        if !is_def
+            || unsealed_all_dyn[st_idx]
+            || unsealed_dyn_by_cls.contains(&(a.class_site, a.is_static))
+            || unsealed_all_named[st_idx].contains(&a.prop)
+            || unsealed_named_by_cls.contains(&ak)
+            || (unseal_escaped_attach && escaped_cls.contains(a.class_site))
+        {
+            sealed_accessor_attach_insts.remove(&att_iid);
+        }
+    }
+    sealed_accessor_attach_insts.retain(|iid| live_attach_insts.contains(iid));
+
     let mut view_fn_work: Vec<FuncId> = view_related_funcs.iter().copied().collect();
     view_fn_work.sort_unstable_by_key(|f| f.raw());
     close_view_related_funcs(peeled, module, &mut view_related_funcs, view_fn_work);
 
+    let mut sorted_view_class_sites: Vec<InstId> = view_class_sites.iter().copied().collect();
+    sorted_view_class_sites.sort_unstable_by_key(|id| id.raw());
+    for view_cs in sorted_view_class_sites {
+        let resolved = v2_scan.resolved_monitor_funcs(module, view_cs);
+        if resolved.is_empty() {
+            continue;
+        }
+        let list = view_lifecycle_methods.entry(view_cs).or_default();
+        let mut seen_entries: DetHashSet<(Sym, FuncId)> =
+            list.iter().map(|e| (e.prop, e.func)).collect();
+        for (msym, mfid) in resolved {
+            if seen_entries.insert((msym, mfid)) {
+                list.push(ViewLifecycleEntry {
+                    prop: msym,
+                    func: mfid,
+                    takes_params_obj: false,
+                });
+            }
+        }
+    }
+
     CollectedAccessors {
-        proto_to_cls,
-        proto_may_cls,
         class_accessors,
-        class_accessor_funcs,
-        attach_birth_seq: DetHashMap::default(),
         sealed_accessor_attach_insts,
         definite_accessor_attach_insts,
         own_non_bridge_inst_members,
@@ -4260,19 +4462,9 @@ pub(super) fn collect_prototypes_and_accessors(
         opaque_inst_member_classes,
         global_opaque_inst_members,
         escaped_proto,
-        named_invalidated_seq_by_cls,
-        data_invalidated_seq_by_cls,
-        unsealed_named_by_cls,
-        unsealed_all_named,
-        unsealed_dyn_by_cls,
-        unsealed_all_dyn,
-        unseal_attach_classes,
-        unseal_escaped_attach,
         view_related_funcs,
         view_inst_func_owners,
         saturated_view_inst_funcs,
-        non_view_owned_funcs: HashSet::new(),
-        non_self_return_class_sites: HashSet::new(),
         view_lifecycle_methods,
     }
 }
@@ -4283,7 +4475,7 @@ pub(crate) struct NonViewOwnerInputs<'a> {
     pub(crate) links: &'a ModuleLinkTable,
     pub(crate) lex_env: &'a StaticLexEnvIndex,
     pub(crate) ns_carriers: &'a NamespaceCarrierIndex,
-    pub(crate) class_sites_ordered: &'a [(InstId, FuncId, FuncId, Option<ValueId>)],
+    pub(crate) class_sites_ordered: &'a [super::hierarchy::OrderedClassSite],
     pub(crate) view_class_sites: &'a HashSet<InstId>,
     pub(crate) escaped_cls: &'a EscapedClasses,
     pub(crate) proto_to_cls: &'a HashMap<ValueId, InstId>,
@@ -4291,7 +4483,12 @@ pub(crate) struct NonViewOwnerInputs<'a> {
     pub(crate) val_cls: &'a HashMap<ValueId, Vec<InstId>>,
     pub(crate) saturated_val_cls: &'a HashSet<ValueId>,
     pub(crate) overflow_cls_sites: &'a [InstId],
-    pub(crate) v2_scan: &'a super::arkui_v2::ArkUiV2Scan,
+    pub(crate) decorator_bookkeeping_calls: &'a HashSet<InstId>,
+    pub(crate) non_escaping_define_property_calls: &'a HashSet<InstId>,
+    pub(crate) define_property_accessors: &'a [AttachedClassAccessor],
+    pub(crate) define_property_methods: &'a BTreeMap<(InstId, Sym), Vec<FuncId>>,
+    pub(crate) overflow_define_property_groups:
+        &'a [super::arkui_v2::OverflowDefinePropertyGroup],
     pub(crate) skip_func: Option<FuncId>,
 }
 
@@ -4378,7 +4575,9 @@ pub(crate) fn compute_non_view_owned_funcs(
     let mut raw_non_view_funcs: HashSet<FuncId> = HashSet::new();
     let mut view_proto_methods: DetHashMap<(InstId, Sym), Vec<FuncId>> = DetHashMap::default();
 
-    for &(cls_site, _enc_fid, ctor, _heritage) in inp.class_sites_ordered {
+    for site in inp.class_sites_ordered {
+        let cls_site = site.cls_site;
+        let ctor = site.ctor;
         let is_view_cls = view_class_sites.contains(&cls_site);
         if is_view_cls {
             direct_or_proto_view_funcs.insert(ctor);
@@ -4417,7 +4616,7 @@ pub(crate) fn compute_non_view_owned_funcs(
         });
     }
 
-    for acc in &inp.v2_scan.define_property_accessors {
+    for acc in inp.define_property_accessors {
         let is_view_inst = view_class_sites.contains(&acc.class_site) && !acc.is_static;
         for fn_id in [acc.getter, acc.setter].into_iter().flatten() {
             if is_view_inst {
@@ -4430,7 +4629,7 @@ pub(crate) fn compute_non_view_owned_funcs(
             }
         }
     }
-    for (&(cls_site, msym), fids) in &inp.v2_scan.define_property_methods {
+    for (&(cls_site, msym), fids) in inp.define_property_methods {
         let is_view_cls = view_class_sites.contains(&cls_site);
         for &fn_id in fids {
             if is_view_cls {
@@ -4445,14 +4644,9 @@ pub(crate) fn compute_non_view_owned_funcs(
         }
     }
     let mut ov_dyn_methods: Vec<Box<[FuncId]>> =
-        Vec::with_capacity(inp.v2_scan.overflow_define_property_groups.len());
+        Vec::with_capacity(inp.overflow_define_property_groups.len());
     let mut ov_view_groups_by_sym: DetHashMap<Sym, Vec<usize>> = DetHashMap::default();
-    for (gi, grp) in inp
-        .v2_scan
-        .overflow_define_property_groups
-        .iter()
-        .enumerate()
-    {
+    for (gi, grp) in inp.overflow_define_property_groups.iter().enumerate() {
         let mut has_view_inst = false;
         let mut has_non_view_inst = false;
         for t in &grp.inst_targets {
@@ -4514,7 +4708,11 @@ pub(crate) fn compute_non_view_owned_funcs(
     // Identify clean `Object.defineProperty(StrictView.prototype, "prop", desc)` descriptor objects.
     let mut clean_view_desc_objs: HashSet<ValueId> = HashSet::new();
     let mut clean_def_prop_calls: HashSet<InstId> = HashSet::new();
-    for &iid in &inp.v2_scan.decorator_bookkeeping_calls {
+    for &iid in inp
+        .decorator_bookkeeping_calls
+        .iter()
+        .chain(inp.non_escaping_define_property_calls.iter())
+    {
         if let Some(Op::Call { args, .. }) = module.inst(iid).map(|i| &i.op)
             && args.len() >= 3
             && is_strict_view_proto(args[0])
@@ -4836,7 +5034,7 @@ pub(crate) fn compute_non_view_owned_funcs(
                                             prop: *name,
                                         };
                                         for &gi in ov_gis {
-                                            if inp.v2_scan.overflow_define_property_groups[gi]
+                                            if inp.overflow_define_property_groups[gi]
                                                 .inst_targets
                                                 .binary_search(&target)
                                                 .is_ok()
@@ -4935,7 +5133,7 @@ pub(crate) fn compute_non_view_owned_funcs(
                                             prop: ksym,
                                         };
                                         for &gi in ov_gis {
-                                            if inp.v2_scan.overflow_define_property_groups[gi]
+                                            if inp.overflow_define_property_groups[gi]
                                                 .inst_targets
                                                 .binary_search(&target)
                                                 .is_ok()

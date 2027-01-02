@@ -1,19 +1,20 @@
 //! `super` constructor/method, receiver `this`, and method-override queries on [`LocalViewHierarchy`].
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 use erek_analysis::dataflow::ifds::CallGraphOracle;
 use erek_ir::collections::DetHashMap;
 use erek_ir::{CallKind, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef, ValueId};
 use erek_taint::platform::ReactiveTaintViewCtx;
 
-use crate::reactive::{PeeledVals, coalesce_intervals};
+use crate::reactive::PeeledVals;
+use crate::reactive::hierarchy::{
+    EulerSpan, OhosMethodIntervals, OhosOverrideIntervals, OhosViewForest, OrderedClassSite,
+    coalesce_intervals, intervals_overlap,
+};
 use crate::taint::ohos_sdk::is_plausible_view_this_recv;
 
-use super::{
-    HierarchyEulerIndex, LocalViewHierarchy, MAX_CARRIER_CLASS_SITES, MethodDefinerNode,
-    NearestMethodInterval, OverflowMethodTin,
-};
+use super::{HierarchyEulerIndex, LocalViewHierarchy, MAX_CARRIER_CLASS_SITES};
 
 /// Receiver classification result for a View SDK method call (`this.<m>(...)` or `r.<m>(...)`).
 pub(in crate::taint) struct MayViewThisInfo {
@@ -25,15 +26,6 @@ pub(in crate::taint) struct MayViewThisInfo {
     pub(in crate::taint) candidate_view_sites: Vec<InstId>,
     /// `true` iff `recv_obj` may refer to `> MAX_CARRIER_CLASS_SITES` (or all escaped) View classes.
     pub(in crate::taint) is_saturated: bool,
-}
-
-#[inline]
-fn intervals_overlap(intervals: &[(u32, u32)], lo: u32, hi: u32) -> bool {
-    if lo >= hi {
-        return false;
-    }
-    let idx = intervals.partition_point(|&(_, b)| b <= lo);
-    intervals.get(idx).is_some_and(|&(a, _)| a < hi)
 }
 
 impl LocalViewHierarchy {
@@ -55,21 +47,12 @@ impl LocalViewHierarchy {
             || (self.escaped_dyn_overridden && self.is_escaped_cls(cls_site))
     }
 
-    pub(super) fn rebuild_euler_index(
-        &mut self,
-        class_sites_ordered: &[(InstId, FuncId, FuncId, Option<ValueId>)],
-    ) {
-        let mut all_sites: Vec<InstId> = class_sites_ordered
+    pub(super) fn rebuild_euler_index(&mut self, class_sites_ordered: &[OrderedClassSite]) {
+        let all_sites: Vec<InstId> = class_sites_ordered
             .iter()
-            .map(|&(cs, ..)| cs)
+            .map(|s| s.cls_site)
             .chain(self.class_super_site.keys().copied())
             .chain(self.class_super_site.values().copied())
-            .chain(self.class_sub_sites.keys().copied())
-            .chain(
-                self.class_sub_sites
-                    .values()
-                    .flat_map(|v| v.iter().copied()),
-            )
             .chain(self.sdk_base_class_sites.iter().copied())
             .chain(self.direct_sdk_base_classes.iter().copied())
             .chain(self.escaped_cls.sites.iter().copied())
@@ -81,380 +64,85 @@ impl LocalViewHierarchy {
             .chain(self.inst_methods_by_class.keys().map(|&(cs, _)| cs))
             .chain(self.overflow_direct_groups.keys().map(|t| t.class_site))
             .collect();
-        all_sites.sort_unstable_by_key(|id| id.raw());
-        all_sites.dedup();
 
-        let n = all_sites.len();
-        let mut cls_to_idx: DetHashMap<InstId, u32> = DetHashMap::default();
-        for (i, &cs) in all_sites.iter().enumerate() {
-            if let Ok(u) = u32::try_from(i) {
-                cls_to_idx.insert(cs, u);
-            }
-        }
+        let forest = OhosViewForest::build(
+            all_sites,
+            &self.class_super_site,
+            &self.view_class_sites,
+            Some(&self.direct_sdk_base_classes),
+            |cs| self.is_escaped_cls(cs),
+            |cs| self.is_proto_mutated(cs),
+            |cs| self.is_dyn_overridden(cs),
+        );
 
-        let mut forest_parent: Vec<Option<u32>> = vec![None; n];
-        let mut is_cycle_node: Vec<bool> = vec![false; n];
-        let mut visit_state: Vec<u8> = vec![0; n];
-        let mut path: Vec<u32> = Vec::new();
-        for start in 0..n {
-            if visit_state[start] != 0 {
-                continue;
-            }
-            path.clear();
-            let mut cur = start;
-            loop {
-                visit_state[cur] = 1;
-                path.push(cur as u32);
-                let Some(sup_u) = self
-                    .class_super_site
-                    .get(&all_sites[cur])
-                    .and_then(|s| cls_to_idx.get(s).copied())
-                else {
-                    break;
-                };
-                let sup_i = sup_u as usize;
-                match visit_state[sup_i] {
-                    0 => {
-                        forest_parent[cur] = Some(sup_u);
-                        cur = sup_i;
-                    }
-                    1 => {
-                        if let Some(cyc_pos) = path.iter().position(|&p| p == sup_u) {
-                            for &cyc_u in &path[cyc_pos..] {
-                                is_cycle_node[cyc_u as usize] = true;
-                            }
-                        }
-                        break;
-                    }
-                    _ => {
-                        forest_parent[cur] = Some(sup_u);
-                        break;
-                    }
-                }
-            }
-            for &u in &path {
-                visit_state[u as usize] = 2;
-            }
-        }
-
-        let is_escaped_node: Vec<bool> =
-            (0..n).map(|i| self.is_escaped_cls(all_sites[i])).collect();
-        let is_dirty_node: Vec<bool> = (0..n)
-            .map(|i| {
-                let cs = all_sites[i];
-                is_cycle_node[i] || self.is_proto_mutated(cs) || self.is_dyn_overridden(cs)
-            })
-            .collect();
-
-        let mut children: Vec<Vec<u32>> = vec![Vec::new(); n];
-        for (u, &p_opt) in forest_parent.iter().enumerate() {
-            if let Some(p) = p_opt
-                && let Ok(uu) = u32::try_from(u)
-            {
-                children[p as usize].push(uu);
-            }
-        }
-
-        let mut tin: Vec<u32> = vec![0; n];
-        let mut tout: Vec<u32> = vec![0; n];
-        let mut anc_dirty: Vec<bool> = vec![false; n];
-        let mut sub_dirty: Vec<bool> = is_dirty_node.clone();
-        let mut anc_escaped: Vec<bool> = vec![false; n];
-        let mut sub_escaped: Vec<bool> = is_escaped_node.clone();
-        let mut sub_has_view: Vec<bool> = (0..n)
-            .map(|i| self.view_class_sites.contains(&all_sites[i]))
-            .collect();
-        let mut strict_super_chain_clean: Vec<bool> = vec![false; n];
-        let mut strict_anc_escaped: Vec<bool> = vec![false; n];
-        let mut timer = 0u32;
-        let mut dfs: Vec<(u32, u32)> = Vec::new();
-        for (root, &p_opt) in forest_parent.iter().enumerate() {
-            if p_opt.is_some() {
-                continue;
-            }
-            let Ok(root_u) = u32::try_from(root) else {
-                continue;
-            };
-            dfs.push((root_u, 0));
-            while let Some(&mut (u, ref mut ci)) = dfs.last_mut() {
-                let ui = u as usize;
-                if *ci == 0 {
-                    tin[ui] = timer;
-                    timer += 1;
-                    let cur_cs = all_sites[ui];
-                    anc_dirty[ui] = is_dirty_node[ui]
-                        || forest_parent[ui].is_some_and(|p| anc_dirty[p as usize]);
-                    anc_escaped[ui] = is_escaped_node[ui]
-                        || forest_parent[ui].is_some_and(|p| anc_escaped[p as usize]);
-                    strict_super_chain_clean[ui] =
-                        if is_cycle_node[ui] || self.is_proto_mutated(cur_cs) {
-                            false
-                        } else if let Some(p) = forest_parent[ui] {
-                            let pi = p as usize;
-                            strict_super_chain_clean[pi] && !self.is_dyn_overridden(all_sites[pi])
-                        } else {
-                            self.direct_sdk_base_classes.contains(&cur_cs)
-                        };
-                    strict_anc_escaped[ui] = forest_parent[ui].is_some_and(|p| {
-                        let pi = p as usize;
-                        strict_anc_escaped[pi] || is_escaped_node[pi]
-                    });
-                }
-                if (*ci as usize) < children[ui].len() {
-                    let child = children[ui][*ci as usize];
-                    *ci += 1;
-                    dfs.push((child, 0));
-                } else {
-                    tout[ui] = timer;
-                    if let Some(p) = forest_parent[ui] {
-                        let pi = p as usize;
-                        sub_dirty[pi] |= sub_dirty[ui];
-                        sub_escaped[pi] |= sub_escaped[ui];
-                        sub_has_view[pi] |= sub_has_view[ui];
-                    }
-                    dfs.pop();
-                }
-            }
-        }
-
-        let family_dirty: Vec<bool> = (0..n).map(|i| anc_dirty[i] || sub_dirty[i]).collect();
-        let family_escaped: Vec<bool> = (0..n).map(|i| anc_escaped[i] || sub_escaped[i]).collect();
-
-        let mut raw_definite_overrides: DetHashMap<Sym, Vec<(u32, u32)>> = DetHashMap::default();
-        let mut raw_inclusive_overrides: DetHashMap<Sym, Vec<(u32, u32)>> = DetHashMap::default();
-        let mut raw_strict_desc_overrides: DetHashMap<Sym, Vec<(u32, u32)>> = DetHashMap::default();
+        let mut raw_definite_overrides: DetHashMap<Sym, Vec<EulerSpan>> = DetHashMap::default();
+        let mut raw_inclusive_overrides: DetHashMap<Sym, Vec<EulerSpan>> = DetHashMap::default();
+        let mut raw_strict_desc_overrides: DetHashMap<Sym, Vec<EulerSpan>> = DetHashMap::default();
         for &(cs, prop) in &self.definite_own_inst_overrides {
-            if let Some(&u) = cls_to_idx.get(&cs) {
-                let ui = u as usize;
-                raw_definite_overrides
-                    .entry(prop)
-                    .or_default()
-                    .push((tin[ui], tout[ui]));
+            if let Some(span) = forest.span_of(cs) {
+                raw_definite_overrides.entry(prop).or_default().push(span);
             }
         }
         for &(cs, prop) in &self.own_inst_overrides {
-            if let Some(&u) = cls_to_idx.get(&cs) {
-                let ui = u as usize;
-                raw_inclusive_overrides
-                    .entry(prop)
-                    .or_default()
-                    .push((tin[ui], tout[ui]));
-                let lo = tin[ui].saturating_add(1);
-                if lo < tout[ui] {
+            if let Some(span) = forest.span_of(cs) {
+                raw_inclusive_overrides.entry(prop).or_default().push(span);
+                let lo = span.lo.saturating_add(1);
+                if lo < span.hi {
                     raw_strict_desc_overrides
                         .entry(prop)
                         .or_default()
-                        .push((lo, tout[ui]));
+                        .push(EulerSpan { lo, hi: span.hi });
                 }
             }
         }
         for &(cs, prop) in &self.bridged_prop_set {
-            if let Some(&u) = cls_to_idx.get(&cs) {
-                let ui = u as usize;
-                let lo = tin[ui].saturating_add(1);
-                if lo < tout[ui] {
+            if let Some(span) = forest.span_of(cs) {
+                let lo = span.lo.saturating_add(1);
+                if lo < span.hi {
                     raw_strict_desc_overrides
                         .entry(prop)
                         .or_default()
-                        .push((lo, tout[ui]));
+                        .push(EulerSpan { lo, hi: span.hi });
                 }
             }
         }
-        let definite_override_intervals: DetHashMap<Sym, Box<[(u32, u32)]>> =
-            raw_definite_overrides
+        let overrides = OhosOverrideIntervals {
+            definite_override_intervals: raw_definite_overrides
                 .into_iter()
                 .map(|(p, raw)| (p, coalesce_intervals(raw)))
-                .collect();
-        let inclusive_override_intervals: DetHashMap<Sym, Box<[(u32, u32)]>> =
-            raw_inclusive_overrides
+                .collect(),
+            inclusive_override_intervals: raw_inclusive_overrides
                 .into_iter()
                 .map(|(p, raw)| (p, coalesce_intervals(raw)))
-                .collect();
-        let strict_desc_override_intervals: DetHashMap<Sym, Box<[(u32, u32)]>> =
-            raw_strict_desc_overrides
+                .collect(),
+            strict_desc_override_intervals: raw_strict_desc_overrides
                 .into_iter()
                 .map(|(p, raw)| (p, coalesce_intervals(raw)))
-                .collect();
+                .collect(),
+            escaped_proto_syms: self.escaped_proto_overrides.clone(),
+            escaped_proto_dirty: self.escaped_proto_mutated || self.escaped_dyn_overridden,
+            all_classes_escaped: self.escaped_cls.all_escaped,
+            global_overridden_syms: self.shadowed_sdk_view_methods.clone(),
+            global_dirty: self.all_sdk_view_methods_shadowed || self.global_proto_mutated,
+        };
 
-        let mut method_tins: DetHashMap<Sym, Vec<(u32, InstId)>> = DetHashMap::default();
-        let mut raw_method_definers: DetHashMap<Sym, Vec<(u32, u32, InstId)>> =
-            DetHashMap::default();
-        let mut raw_method_intervals: DetHashMap<Sym, Vec<(u32, u32)>> = DetHashMap::default();
-        for &(cs, prop) in self.inst_methods_by_class.keys() {
-            if let Some(&u) = cls_to_idx.get(&cs) {
-                let ui = u as usize;
-                let lo = tin[ui];
-                let hi = tout[ui];
-                method_tins.entry(prop).or_default().push((lo, cs));
-                raw_method_definers
-                    .entry(prop)
-                    .or_default()
-                    .push((lo, hi, cs));
-                raw_method_intervals.entry(prop).or_default().push((lo, hi));
-            }
-        }
-        for list in method_tins.values_mut() {
-            list.sort_unstable_by_key(|&(t, _)| t);
-            list.dedup_by_key(|&mut (t, _)| t);
-        }
-        let mut nearest_method_intervals: DetHashMap<Sym, Box<[NearestMethodInterval]>> =
-            DetHashMap::default();
-        let mut method_definer_chains: DetHashMap<Sym, Box<[MethodDefinerNode]>> =
-            DetHashMap::default();
-        let mut active_stack: Vec<NearestMethodInterval> = Vec::new();
-        for (prop, mut definers) in raw_method_definers {
-            definers.sort_unstable_by_key(|&(lo, hi, _)| (lo, std::cmp::Reverse(hi)));
-            definers.dedup_by_key(|&mut (lo, _, _)| lo);
-            active_stack.clear();
-            let mut chain_nodes: Vec<MethodDefinerNode> = Vec::with_capacity(definers.len());
-            let mut segments: Vec<NearestMethodInterval> = Vec::with_capacity(definers.len() * 2);
-            for (def_lo, def_hi, def_cs) in definers {
-                if def_lo >= def_hi {
-                    continue;
-                }
-                while let Some(&top) = active_stack.last() {
-                    if top.hi <= def_lo {
-                        if top.lo < top.hi {
-                            segments.push(top);
-                        }
-                        active_stack.pop();
-                    } else {
-                        break;
-                    }
-                }
-                let parent_chain_idx = if self.definite_method_sites.contains(&(def_cs, prop)) {
-                    None
-                } else {
-                    active_stack.last().map(|top| top.chain_idx)
-                };
-                let Ok(cur_chain_idx) = u32::try_from(chain_nodes.len()) else {
-                    continue;
-                };
-                chain_nodes.push(MethodDefinerNode {
-                    cls_site: def_cs,
-                    prev_idx: parent_chain_idx,
-                });
-                if let Some(top) = active_stack.last_mut() {
-                    if top.lo < def_lo {
-                        segments.push(NearestMethodInterval {
-                            lo: top.lo,
-                            hi: def_lo,
-                            chain_idx: top.chain_idx,
-                        });
-                    }
-                    top.lo = def_hi;
-                }
-                active_stack.push(NearestMethodInterval {
-                    lo: def_lo,
-                    hi: def_hi,
-                    chain_idx: cur_chain_idx,
-                });
-            }
-            while let Some(top) = active_stack.pop() {
-                if top.lo < top.hi {
-                    segments.push(top);
-                }
-            }
-            nearest_method_intervals.insert(prop, segments.into_boxed_slice());
-            method_definer_chains.insert(prop, chain_nodes.into_boxed_slice());
-        }
-        let inclusive_method_intervals: DetHashMap<Sym, Box<[(u32, u32)]>> = raw_method_intervals
-            .into_iter()
-            .map(|(p, raw)| (p, coalesce_intervals(raw)))
-            .collect();
-
-        let mut raw_overflow_sub_tins: std::collections::BTreeMap<Sym, Vec<OverflowMethodTin>> =
-            std::collections::BTreeMap::new();
-        for (target, gids) in &self.overflow_direct_groups {
-            if let Some(&u) = cls_to_idx.get(&target.class_site) {
-                let t_in = tin[u as usize];
-                let list = raw_overflow_sub_tins.entry(target.prop).or_default();
-                for &gid in gids {
-                    list.push(OverflowMethodTin {
-                        tin: t_in,
-                        group_id: gid,
-                    });
-                }
-            }
-        }
-        let mut overflow_sub_tins: DetHashMap<Sym, Box<[OverflowMethodTin]>> =
-            DetHashMap::default();
-        for (prop, mut list) in raw_overflow_sub_tins {
-            list.sort_unstable();
-            list.dedup();
-            overflow_sub_tins.insert(prop, list.into_boxed_slice());
-        }
-
-        let mut saturated_all_view_methods: DetHashMap<Sym, Box<[FuncId]>> = DetHashMap::default();
-        let mut saturated_all_view_overflow_groups: DetHashMap<Sym, Box<[u32]>> =
-            DetHashMap::default();
-        if !self.saturated_view_funcs.is_empty() {
-            let mut acc: DetHashMap<Sym, Vec<FuncId>> = DetHashMap::default();
-            for (&(cs, prop), fids) in &self.inst_methods_by_class {
-                let in_view_family = self.view_class_sites.contains(&cs)
-                    || cls_to_idx
-                        .get(&cs)
-                        .is_some_and(|&u| sub_has_view[u as usize]);
-                if in_view_family {
-                    acc.entry(prop).or_default().extend(fids.iter().copied());
-                }
-            }
-            if !self.overflow_direct_groups.is_empty() {
-                let mut ov_gids_by_prop: std::collections::BTreeMap<Sym, Vec<u32>> =
-                    std::collections::BTreeMap::new();
-                for (target, gids) in &self.overflow_direct_groups {
-                    let in_view_family = self.view_class_sites.contains(&target.class_site)
-                        || cls_to_idx
-                            .get(&target.class_site)
-                            .is_some_and(|&u| sub_has_view[u as usize]);
-                    if in_view_family {
-                        ov_gids_by_prop
-                            .entry(target.prop)
-                            .or_default()
-                            .extend(gids.iter().copied());
-                    }
-                }
-                for (prop, mut gids) in ov_gids_by_prop {
-                    gids.sort_unstable();
-                    gids.dedup();
-                    saturated_all_view_overflow_groups.insert(prop, gids.into_boxed_slice());
-                }
-            }
-            for map in [
-                &self.saturated_proto_methods_by_sym,
-                &self.saturated_view_prop_closures,
-                &self.escaped_proto_methods_by_sym,
-                &self.escaped_view_prop_closures,
-            ] {
-                for (&prop, fids) in map {
-                    acc.entry(prop).or_default().extend(fids.iter().copied());
-                }
-            }
-            for (prop, mut fids) in acc {
-                fids.sort_unstable_by_key(|f| f.raw());
-                fids.dedup();
-                saturated_all_view_methods.insert(prop, fids.into_boxed_slice());
-            }
-        }
+        let methods = OhosMethodIntervals::build(
+            &forest,
+            &self.view_class_sites,
+            !self.saturated_view_funcs.is_empty(),
+            &self.definite_method_sites,
+            &self.inst_methods_by_class,
+            &self.overflow_direct_groups,
+            &self.saturated_proto_methods_by_sym,
+            &self.saturated_view_prop_closures,
+            &self.escaped_proto_methods_by_sym,
+            &self.escaped_view_prop_closures,
+        );
 
         self.euler = HierarchyEulerIndex {
-            cls_to_idx,
-            tin,
-            tout,
-            family_dirty,
-            family_escaped,
-            strict_super_chain_clean,
-            strict_anc_escaped,
-            definite_override_intervals,
-            inclusive_override_intervals,
-            strict_desc_override_intervals,
-            inclusive_method_intervals,
-            nearest_method_intervals,
-            method_definer_chains,
-            method_tins,
-            overflow_sub_tins,
-            saturated_all_view_methods,
-            saturated_all_view_overflow_groups,
+            forest,
+            overrides,
+            methods,
         };
     }
 
@@ -509,25 +197,33 @@ impl LocalViewHierarchy {
         method_sym: Sym,
     ) -> bool {
         if !self.sdk_base_class_sites.contains(&cls_site)
-            || self.all_sdk_view_methods_shadowed
-            || self.global_proto_mutated
-            || self.shadowed_sdk_view_methods.contains(&method_sym)
+            || self.euler.overrides.global_dirty
+            || self
+                .euler
+                .overrides
+                .global_overridden_syms
+                .contains(&method_sym)
             || self.is_proto_mutated(cls_site)
         {
             return true;
         }
-        let Some(&u) = self.euler.cls_to_idx.get(&cls_site) else {
+        let Some(&u) = self.euler.forest.cls_to_idx.get(&cls_site) else {
             return true;
         };
         let ui = u as usize;
-        if !self.euler.strict_super_chain_clean[ui]
-            || (self.euler.strict_anc_escaped[ui]
-                && self.escaped_proto_overrides.contains(&method_sym))
+        if !self.euler.forest.strict_super_chain_clean[ui]
+            || (self.euler.forest.strict_anc_escaped[ui]
+                && self
+                    .euler
+                    .overrides
+                    .escaped_proto_syms
+                    .contains(&method_sym))
         {
             return true;
         }
-        let tin_u = self.euler.tin[ui];
+        let tin_u = self.euler.forest.tin[ui];
         self.euler
+            .overrides
             .strict_desc_override_intervals
             .get(&method_sym)
             .is_some_and(|iv| intervals_overlap(iv, tin_u, tin_u.saturating_add(1)))
@@ -540,13 +236,14 @@ impl LocalViewHierarchy {
         cls_site: InstId,
         method_sym: Sym,
     ) -> bool {
-        let Some(&u) = self.euler.cls_to_idx.get(&cls_site) else {
+        let Some(&u) = self.euler.forest.cls_to_idx.get(&cls_site) else {
             return self
                 .definite_own_inst_overrides
                 .contains(&(cls_site, method_sym));
         };
-        let tin_u = self.euler.tin[u as usize];
+        let tin_u = self.euler.forest.tin[u as usize];
         self.euler
+            .overrides
             .definite_override_intervals
             .get(&method_sym)
             .is_some_and(|iv| intervals_overlap(iv, tin_u, tin_u.saturating_add(1)))
@@ -557,33 +254,51 @@ impl LocalViewHierarchy {
         cls_site: InstId,
         method_sym: Sym,
     ) -> bool {
-        if self.all_sdk_view_methods_shadowed
-            || self.global_proto_mutated
-            || self.shadowed_sdk_view_methods.contains(&method_sym)
+        if self.euler.overrides.global_dirty
+            || self
+                .euler
+                .overrides
+                .global_overridden_syms
+                .contains(&method_sym)
             || self.is_proto_mutated(cls_site)
             || (self.escaped_cls.all_escaped
-                && (self.escaped_proto_mutated
-                    || self.escaped_dyn_overridden
-                    || self.escaped_proto_overrides.contains(&method_sym)))
+                && (self.euler.overrides.escaped_proto_dirty
+                    || self
+                        .euler
+                        .overrides
+                        .escaped_proto_syms
+                        .contains(&method_sym)))
         {
             return true;
         }
-        let Some(&u) = self.euler.cls_to_idx.get(&cls_site) else {
+        let Some(&u) = self.euler.forest.cls_to_idx.get(&cls_site) else {
             return self.is_dyn_overridden(cls_site)
                 || self.own_inst_overrides.contains(&(cls_site, method_sym))
                 || (self.is_escaped_cls(cls_site)
-                    && self.escaped_proto_overrides.contains(&method_sym));
+                    && self
+                        .euler
+                        .overrides
+                        .escaped_proto_syms
+                        .contains(&method_sym));
         };
         let ui = u as usize;
-        if self.euler.family_dirty[ui]
-            || (self.euler.family_escaped[ui] && self.escaped_proto_overrides.contains(&method_sym))
+        if self.euler.forest.family_dirty[ui]
+            || (self.euler.forest.family_escaped[ui]
+                && self
+                    .euler
+                    .overrides
+                    .escaped_proto_syms
+                    .contains(&method_sym))
         {
             return true;
         }
         self.euler
+            .overrides
             .inclusive_override_intervals
             .get(&method_sym)
-            .is_some_and(|iv| intervals_overlap(iv, self.euler.tin[ui], self.euler.tout[ui]))
+            .is_some_and(|iv| {
+                intervals_overlap(iv, self.euler.forest.tin[ui], self.euler.forest.tout[ui])
+            })
     }
 
     fn is_hierarchy_this_at(
@@ -917,26 +632,13 @@ impl LocalViewHierarchy {
     pub(in crate::taint) fn extend_saturated_view_method_targets(
         &self,
         method_sym: Sym,
-        mut on_func: impl FnMut(FuncId),
+        on_func: impl FnMut(FuncId),
     ) {
-        if let Some(fids) = self.euler.saturated_all_view_methods.get(&method_sym) {
-            for &fid in fids.iter() {
-                on_func(fid);
-            }
-        }
-        if let Some(gids) = self
-            .euler
-            .saturated_all_view_overflow_groups
-            .get(&method_sym)
-        {
-            for &gid in gids.iter() {
-                if let Some(grp_fids) = self.overflow_method_groups.get(gid as usize) {
-                    for &fid in grp_fids.iter() {
-                        on_func(fid);
-                    }
-                }
-            }
-        }
+        self.euler.methods.extend_saturated_view_targets(
+            &self.overflow_method_groups,
+            method_sym,
+            on_func,
+        );
     }
 
     pub(in crate::taint) fn resolve_view_method_targets(
@@ -944,110 +646,20 @@ impl LocalViewHierarchy {
         cls_site: InstId,
         method_sym: Sym,
     ) -> Vec<FuncId> {
-        let mut out: BTreeSet<FuncId> = BTreeSet::new();
-        let u_opt = self.euler.cls_to_idx.get(&cls_site).copied();
-        if let Some(u) = u_opt {
-            let lo = self.euler.tin[u as usize];
-            let hi = self.euler.tout[u as usize];
-            if self
-                .euler
-                .inclusive_method_intervals
-                .get(&method_sym)
-                .is_some_and(|iv| intervals_overlap(iv, lo, hi))
-            {
-                if let Some(segments) = self.euler.nearest_method_intervals.get(&method_sym)
-                    && let Some(chain) = self.euler.method_definer_chains.get(&method_sym)
-                {
-                    let idx = segments.partition_point(|seg| seg.hi <= lo);
-                    if let Some(seg) = segments.get(idx)
-                        && seg.lo <= lo
-                        && lo < seg.hi
-                    {
-                        let mut cur_chain = Some(seg.chain_idx);
-                        while let Some(cidx) = cur_chain {
-                            let Some(&node) = chain.get(cidx as usize) else {
-                                break;
-                            };
-                            if let Some(ms) =
-                                self.inst_methods_by_class.get(&(node.cls_site, method_sym))
-                            {
-                                out.extend(ms.iter().copied());
-                            }
-                            cur_chain = node.prev_idx;
-                        }
-                    }
-                }
-                if let Some(list) = self.euler.method_tins.get(&method_sym) {
-                    let start = list.partition_point(|&(t, _)| t <= lo);
-                    for &(sub_tin, sub_cs) in &list[start..] {
-                        if sub_tin >= hi {
-                            break;
-                        }
-                        if let Some(ms) = self.inst_methods_by_class.get(&(sub_cs, method_sym)) {
-                            out.extend(ms.iter().copied());
-                        }
-                    }
-                }
-            }
-        }
-        if !self.overflow_method_groups.is_empty() {
-            let mut matched_gids: Vec<u32> = Vec::new();
-            let mut visited_anc: BTreeSet<InstId> = BTreeSet::new();
-            let mut cur_anc = Some(cls_site);
-            while let Some(anc_cs) = cur_anc {
-                if !visited_anc.insert(anc_cs) {
-                    break;
-                }
-                let key = crate::reactive::arkui_v2::ClassPropTarget {
-                    class_site: anc_cs,
-                    prop: method_sym,
-                };
-                if let Some(gids) = self.overflow_direct_groups.get(&key) {
-                    matched_gids.extend(gids.iter().copied());
-                }
-                cur_anc = self.class_super_site.get(&anc_cs).copied();
-            }
-            if let Some(u) = u_opt
-                && let Some(sub_list) = self.euler.overflow_sub_tins.get(&method_sym)
-            {
-                let lo = self.euler.tin[u as usize];
-                let hi = self.euler.tout[u as usize];
-                let start = sub_list.partition_point(|e| e.tin <= lo);
-                for entry in &sub_list[start..] {
-                    if entry.tin >= hi {
-                        break;
-                    }
-                    matched_gids.push(entry.group_id);
-                }
-            }
-            if !matched_gids.is_empty() {
-                matched_gids.sort_unstable();
-                matched_gids.dedup();
-                for gid in matched_gids {
-                    if let Some(grp_methods) = self.overflow_method_groups.get(gid as usize) {
-                        out.extend(grp_methods.iter().copied());
-                    }
-                }
-            }
-        }
-        if let Some(ms) = self.saturated_proto_methods_by_sym.get(&method_sym) {
-            out.extend(ms.iter().copied());
-        }
-        if self.view_class_sites.contains(&cls_site)
-            && let Some(ms) = self.saturated_view_prop_closures.get(&method_sym)
-        {
-            out.extend(ms.iter().copied());
-        }
-        let fam_escaped = self.is_escaped_cls(cls_site)
-            || u_opt.is_some_and(|u| self.euler.family_escaped[u as usize]);
-        if fam_escaped {
-            if let Some(ms) = self.escaped_proto_methods_by_sym.get(&method_sym) {
-                out.extend(ms.iter().copied());
-            }
-            if let Some(ms) = self.escaped_view_prop_closures.get(&method_sym) {
-                out.extend(ms.iter().copied());
-            }
-        }
-        out.into_iter().collect()
+        self.euler.methods.resolve_targets(
+            &self.euler.forest,
+            &self.class_super_site,
+            &self.view_class_sites,
+            self.is_escaped_cls(cls_site),
+            &self.inst_methods_by_class,
+            &self.overflow_method_groups,
+            &self.overflow_direct_groups,
+            &self.saturated_proto_methods_by_sym,
+            &self.saturated_view_prop_closures,
+            &self.escaped_proto_methods_by_sym,
+            &self.escaped_view_prop_closures,
+            cls_site,
+            method_sym,
+        )
     }
 }

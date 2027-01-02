@@ -3,25 +3,25 @@
 //! render-closure calls, `@Param` sync (`initParam` / `updateParam`), and SDK bookkeeping
 //! method indexing.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use erek_analysis::callgraph::reactive::{
-    ChannelDomain, DeclareWatchCall, ReactiveAccessorBridge, ReactiveWrapperKind,
-    ViewParamSyncCall, ViewRenderCall, peel_callable_func,
+    ChannelDomain, DeclareWatchCall, ReactiveWrapperKind, ViewParamSyncCall, ViewRenderCall,
+    peel_callable_func,
 };
-use erek_analysis::dataflow::const_strings::{
-    AccessorKey, AccessorPair, Placement, peel_movs_and_hole_checks,
-};
+use erek_analysis::dataflow::const_strings::peel_movs_and_hole_checks;
 use erek_analysis::dataflow::{
     ParamBinding, StaticLexEnvIndex, const_string_sym, definitely_not_callable, param_binding,
 };
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::collections::{DetHashMap, DetHashSet, Worklist};
+use erek_ir::collections::{DetHashMap, Worklist};
 use erek_ir::{CallKind, ClassId, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef, ValueId};
 
-use super::accessors::{EscapedClasses, EscapedProtoMutations, PeeledVals, coalesce_intervals};
-
-type AccessorLookup = HashMap<AccessorKey, AccessorPair>;
+use super::accessors::PeeledVals;
+use super::arkui_v2::ArkUiV2Scan;
+use super::hierarchy::{
+    EulerSpan, OhosMemberHierarchyIndex, coalesce_intervals, is_arkui_core_global_ident,
+};
 
 /// Output of indexing `ViewPU` / `ViewV2` `this.<mname>(...)` SDK methods.
 #[derive(Default)]
@@ -81,354 +81,7 @@ pub(super) fn is_arkui_view_setter_free_backing_name(s: &str) -> bool {
         && classify_view_lifecycle_method_name(s).is_none()
 }
 
-/// Whether `name` is one of the 21 OpenHarmony Stage/FA SDK lifecycle base
-/// classes (`UIAbility`, `Ability`, `*ExtensionAbility`, `AbilityStage`).
-pub(super) fn is_ohos_lifecycle_sdk_base_name(name: &str) -> bool {
-    matches!(
-        name,
-        "UIAbility"
-            | "Ability"
-            | "UIExtensionAbility"
-            | "FormExtensionAbility"
-            | "BackupExtensionAbility"
-            | "WorkSchedulerExtensionAbility"
-            | "ServiceExtensionAbility"
-            | "DataShareExtensionAbility"
-            | "AccessibilityExtensionAbility"
-            | "EnterpriseAdminExtensionAbility"
-            | "InputMethodExtensionAbility"
-            | "WallpaperExtensionAbility"
-            | "DriverExtensionAbility"
-            | "ShareExtensionAbility"
-            | "ActionExtensionAbility"
-            | "PhotoEditorExtensionAbility"
-            | "AutoFillExtensionAbility"
-            | "EmbeddedUIExtensionAbility"
-            | "VpnExtensionAbility"
-            | "ExtensionAbility"
-            | "AbilityStage"
-    )
-}
-
-/// Whether `name` is a native ArkUI or OHOS lifecycle class/wrapper/decorator/singleton
-/// symbol injected by ACE Engine / ArkRuntime (shadowed only by explicit global writes to `name`).
-pub(super) fn is_arkui_core_global_ident(name: &str) -> bool {
-    crate::generated::arkui_tables::classify_arkui_view_base(name).is_some()
-        || crate::generated::arkui_tables::is_arkui_state_mgmt_v2_global(name)
-        || crate::generated::arkui_tables::classify_arkui_decorator_ident(name).is_some()
-        || classify_wrapper_ctor_name(name).is_some()
-        || is_ohos_lifecycle_sdk_base_name(name)
-        || matches!(
-            name,
-            "ObservedObject"
-                | "SubscriberManager"
-                | "AppStorage"
-                | "LocalStorage"
-                | "loadDocument"
-                | "registerNamedRoute"
-        )
-}
-
 const MAX_VIEW_OWNER_SITES: usize = 32;
-
-/// Build deterministic (`N20`) `parent_class_site -> sorted child_class_sites` map.
-#[must_use]
-pub(super) fn build_class_sub_sites(
-    class_super_site: &HashMap<InstId, InstId>,
-) -> BTreeMap<InstId, Vec<InstId>> {
-    let mut class_sub_sites: BTreeMap<InstId, Vec<InstId>> = BTreeMap::new();
-    for (&sub, &sup) in class_super_site {
-        class_sub_sites.entry(sup).or_default().push(sub);
-    }
-    for subs in class_sub_sites.values_mut() {
-        subs.sort_unstable_by_key(|id| id.raw());
-        subs.dedup();
-    }
-    class_sub_sites
-}
-
-#[inline]
-pub(crate) fn intervals_overlap(intervals: &[(u32, u32)], lo: u32, hi: u32) -> bool {
-    if lo >= hi {
-        return false;
-    }
-    let idx = intervals.partition_point(|&(_, b)| b <= lo);
-    intervals.get(idx).is_some_and(|&(a, _)| a < hi)
-}
-
-/// Pre-indexed Euler-tour interval `[tin, tout)` (`O(1)` undeclared-property check,
-/// `O(log K)` coalesced-interval ancestor/descendant lookup, `0` recursion).
-pub(super) struct ViewFamilyMemberIndex {
-    cls_to_idx: DetHashMap<InstId, u32>,
-    tin: Vec<u32>,
-    tout: Vec<u32>,
-    family_opaque: Vec<bool>,
-    family_escaped: Vec<bool>,
-    definite_intervals_by_prop: DetHashMap<Sym, Box<[(u32, u32)]>>,
-    inclusive_intervals_by_prop: DetHashMap<Sym, Box<[(u32, u32)]>>,
-    escaped_proto_syms: DetHashSet<Sym>,
-    escaped_proto_opaque: bool,
-    all_classes_escaped: bool,
-    global_props: HashSet<Sym>,
-    global_opaque: bool,
-}
-
-impl ViewFamilyMemberIndex {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "builds Euler-tour + coalesced interval index over finalized class/bridge/accessor tables"
-    )]
-    #[must_use]
-    pub(super) fn build(
-        class_super_site: &HashMap<InstId, InstId>,
-        class_sub_sites: &BTreeMap<InstId, Vec<InstId>>,
-        escaped_cls: &EscapedClasses,
-        escaped_proto: &EscapedProtoMutations,
-        own_non_bridge_inst_members: &HashSet<(InstId, Sym)>,
-        may_own_non_bridge_inst_members: &HashSet<(InstId, Sym)>,
-        global_own_non_bridge_inst_member_syms: &HashSet<Sym>,
-        opaque_inst_member_classes: &HashSet<InstId>,
-        global_opaque_inst_members: bool,
-        bridges_by_class_prop: &HashMap<(InstId, Sym), ReactiveAccessorBridge>,
-        accessor_lookup: &AccessorLookup,
-    ) -> Self {
-        let mut all_sites: Vec<InstId> = class_super_site
-            .keys()
-            .copied()
-            .chain(class_super_site.values().copied())
-            .chain(class_sub_sites.keys().copied())
-            .chain(class_sub_sites.values().flat_map(|v| v.iter().copied()))
-            .chain(escaped_cls.sites.iter().copied())
-            .chain(own_non_bridge_inst_members.iter().map(|&(cs, _)| cs))
-            .chain(may_own_non_bridge_inst_members.iter().map(|&(cs, _)| cs))
-            .chain(opaque_inst_member_classes.iter().copied())
-            .chain(bridges_by_class_prop.keys().map(|&(cs, _)| cs))
-            .chain(
-                accessor_lookup
-                    .keys()
-                    .filter(|k| k.placement == Placement::Instance)
-                    .map(|k| k.class_site),
-            )
-            .collect();
-        all_sites.sort_unstable_by_key(|id| id.raw());
-        all_sites.dedup();
-
-        let n = all_sites.len();
-        let mut cls_to_idx: DetHashMap<InstId, u32> = DetHashMap::default();
-        for (i, &cs) in all_sites.iter().enumerate() {
-            if let Ok(u) = u32::try_from(i) {
-                cls_to_idx.insert(cs, u);
-            }
-        }
-
-        let mut forest_parent: Vec<Option<u32>> = vec![None; n];
-        let is_escaped_node: Vec<bool> = all_sites
-            .iter()
-            .map(|cs| escaped_cls.all_escaped || escaped_cls.sites.contains(cs))
-            .collect();
-        let mut is_opaque_node: Vec<bool> = all_sites
-            .iter()
-            .enumerate()
-            .map(|(i, cs)| {
-                opaque_inst_member_classes.contains(cs)
-                    || (is_escaped_node[i] && escaped_proto.opaque)
-            })
-            .collect();
-        let mut visit_state: Vec<u8> = vec![0; n];
-        let mut path: Vec<u32> = Vec::new();
-
-        for start in 0..n {
-            if visit_state[start] != 0 {
-                continue;
-            }
-            path.clear();
-            let mut cur = start;
-            loop {
-                visit_state[cur] = 1;
-                path.push(cur as u32);
-                let Some(sup_u) = class_super_site
-                    .get(&all_sites[cur])
-                    .and_then(|s| cls_to_idx.get(s).copied())
-                else {
-                    break;
-                };
-                let sup_i = sup_u as usize;
-                match visit_state[sup_i] {
-                    0 => {
-                        forest_parent[cur] = Some(sup_u);
-                        cur = sup_i;
-                    }
-                    1 => {
-                        if let Some(cyc_pos) = path.iter().position(|&p| p == sup_u) {
-                            for &cyc_u in &path[cyc_pos..] {
-                                is_opaque_node[cyc_u as usize] = true;
-                            }
-                        }
-                        break;
-                    }
-                    _ => {
-                        forest_parent[cur] = Some(sup_u);
-                        break;
-                    }
-                }
-            }
-            for &u in &path {
-                visit_state[u as usize] = 2;
-            }
-        }
-
-        let mut children: Vec<Vec<u32>> = vec![Vec::new(); n];
-        for (u, &p_opt) in forest_parent.iter().enumerate() {
-            if let Some(p) = p_opt
-                && let Ok(uu) = u32::try_from(u)
-            {
-                children[p as usize].push(uu);
-            }
-        }
-
-        let mut tin: Vec<u32> = vec![0; n];
-        let mut tout: Vec<u32> = vec![0; n];
-        let mut anc_opaque: Vec<bool> = vec![false; n];
-        let mut sub_opaque: Vec<bool> = is_opaque_node.clone();
-        let mut anc_escaped: Vec<bool> = vec![false; n];
-        let mut sub_escaped: Vec<bool> = is_escaped_node.clone();
-        let mut timer = 0u32;
-        let mut dfs: Vec<(u32, u32)> = Vec::new();
-        for (root, &p_opt) in forest_parent.iter().enumerate() {
-            if p_opt.is_some() {
-                continue;
-            }
-            let Ok(root_u) = u32::try_from(root) else {
-                continue;
-            };
-            dfs.push((root_u, 0));
-            while let Some(&mut (u, ref mut ci)) = dfs.last_mut() {
-                let ui = u as usize;
-                if *ci == 0 {
-                    tin[ui] = timer;
-                    timer += 1;
-                    let p_op = forest_parent[ui].is_some_and(|p| anc_opaque[p as usize]);
-                    anc_opaque[ui] = p_op || is_opaque_node[ui];
-                    let p_esc = forest_parent[ui].is_some_and(|p| anc_escaped[p as usize]);
-                    anc_escaped[ui] = p_esc || is_escaped_node[ui];
-                }
-                if (*ci as usize) < children[ui].len() {
-                    let child = children[ui][*ci as usize];
-                    *ci += 1;
-                    dfs.push((child, 0));
-                } else {
-                    tout[ui] = timer;
-                    if let Some(p) = forest_parent[ui] {
-                        let pi = p as usize;
-                        sub_opaque[pi] |= sub_opaque[ui];
-                        sub_escaped[pi] |= sub_escaped[ui];
-                    }
-                    dfs.pop();
-                }
-            }
-        }
-
-        let family_opaque: Vec<bool> = (0..n).map(|i| anc_opaque[i] || sub_opaque[i]).collect();
-        let family_escaped: Vec<bool> = (0..n).map(|i| anc_escaped[i] || sub_escaped[i]).collect();
-
-        let mut raw_definite: DetHashMap<Sym, Vec<(u32, u32)>> = DetHashMap::default();
-        let mut raw_intervals: DetHashMap<Sym, Vec<(u32, u32)>> = DetHashMap::default();
-        let mut record_member = |cs: InstId, prop: Sym, is_definite: bool| {
-            if let Some(&u) = cls_to_idx.get(&cs) {
-                let ui = u as usize;
-                let span = (tin[ui], tout[ui]);
-                if is_definite {
-                    raw_definite.entry(prop).or_default().push(span);
-                }
-                raw_intervals.entry(prop).or_default().push(span);
-            }
-        };
-        for &(cs, prop) in own_non_bridge_inst_members {
-            record_member(cs, prop, true);
-        }
-        for &(cs, prop) in bridges_by_class_prop.keys() {
-            record_member(cs, prop, true);
-        }
-        for k in accessor_lookup.keys() {
-            if k.placement == Placement::Instance {
-                record_member(
-                    k.class_site,
-                    k.prop,
-                    own_non_bridge_inst_members.contains(&(k.class_site, k.prop)),
-                );
-            }
-        }
-        for &(cs, prop) in may_own_non_bridge_inst_members {
-            record_member(cs, prop, false);
-        }
-        let definite_intervals_by_prop: DetHashMap<Sym, Box<[(u32, u32)]>> = raw_definite
-            .into_iter()
-            .map(|(prop, raw)| (prop, coalesce_intervals(raw)))
-            .collect();
-        let inclusive_intervals_by_prop: DetHashMap<Sym, Box<[(u32, u32)]>> = raw_intervals
-            .into_iter()
-            .map(|(prop, raw)| (prop, coalesce_intervals(raw)))
-            .collect();
-
-        Self {
-            cls_to_idx,
-            tin,
-            tout,
-            family_opaque,
-            family_escaped,
-            definite_intervals_by_prop,
-            inclusive_intervals_by_prop,
-            escaped_proto_syms: escaped_proto.syms.clone(),
-            escaped_proto_opaque: escaped_proto.opaque,
-            all_classes_escaped: escaped_cls.all_escaped,
-            global_props: global_own_non_bridge_inst_member_syms.clone(),
-            global_opaque: global_opaque_inst_members,
-        }
-    }
-
-    /// Whether `start_site` or any ancestor (`Ancestors ∪ {self}`) definitely defines `prop`.
-    #[must_use]
-    pub(super) fn is_method_overridden_on_or_above(&self, start_site: InstId, prop: Sym) -> bool {
-        let Some(&u) = self.cls_to_idx.get(&start_site) else {
-            return false;
-        };
-        let tin_u = self.tin[u as usize];
-        self.definite_intervals_by_prop
-            .get(&prop)
-            .is_some_and(|iv| intervals_overlap(iv, tin_u, tin_u.saturating_add(1)))
-    }
-
-    /// Whether `start_site`, any ancestor, or any descendant (`Ancestors ∪ Descendants`,
-    /// including may-overrides and escaped/opaque mutations) may define `prop`.
-    #[must_use]
-    pub(super) fn is_method_overridden_in_hierarchy(&self, start_site: InstId, prop: Sym) -> bool {
-        if self.global_opaque
-            || self.global_props.contains(&prop)
-            || (self.all_classes_escaped
-                && (self.escaped_proto_opaque || self.escaped_proto_syms.contains(&prop)))
-        {
-            return true;
-        }
-        let Some(&u) = self.cls_to_idx.get(&start_site) else {
-            return false;
-        };
-        let ui = u as usize;
-        if self.family_opaque[ui]
-            || (self.family_escaped[ui] && self.escaped_proto_syms.contains(&prop))
-        {
-            return true;
-        }
-        self.inclusive_intervals_by_prop
-            .get(&prop)
-            .is_some_and(|iv| intervals_overlap(iv, self.tin[ui], self.tout[ui]))
-    }
-
-    #[must_use]
-    #[inline]
-    pub(super) fn family_defines_member(&self, start_site: InstId, prop: Sym) -> bool {
-        self.is_method_overridden_in_hierarchy(start_site, prop)
-    }
-}
 
 fn merge_owner_sites<K: Copy + Eq + std::hash::Hash>(
     map: &mut HashMap<K, Vec<InstId>>,
@@ -465,39 +118,30 @@ fn merge_owner_sites<K: Copy + Eq + std::hash::Hash>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "indexes ViewPU/ViewV2 `this.<mname>` SDK calls against finalized class member/bridge tables"
+    reason = "indexes ViewPU/ViewV2 `this.<mname>` SDK calls against shared Euler hierarchy index"
 )]
 pub(super) fn index_view_sdk_member_calls(
     peeled: &PeeledVals,
     module: &Module,
     links: &ModuleLinkTable,
     lex_env: &StaticLexEnvIndex,
-    view_class_sites: &HashSet<InstId>,
+    v2_scan: &ArkUiV2Scan,
     view_related_funcs: &HashSet<FuncId>,
     view_inst_func_owners: &HashMap<FuncId, Vec<InstId>>,
     saturated_view_inst_funcs: &HashSet<FuncId>,
-    non_view_owned_funcs: &HashSet<FuncId>,
-    non_self_return_class_sites: &HashSet<InstId>,
-    val_cls: &HashMap<ValueId, Vec<InstId>>,
-    saturated_val_cls: &HashSet<ValueId>,
-    may_unknown_cls: &HashSet<ValueId>,
-    class_super_site: &HashMap<InstId, InstId>,
-    escaped_cls: &EscapedClasses,
-    escaped_proto: &EscapedProtoMutations,
-    own_non_bridge_inst_members: &HashSet<(InstId, Sym)>,
-    may_own_non_bridge_inst_members: &HashSet<(InstId, Sym)>,
-    global_own_non_bridge_inst_member_syms: &HashSet<Sym>,
-    opaque_inst_member_classes: &HashSet<InstId>,
-    global_opaque_inst_members: bool,
-    bridges_by_class_prop: &HashMap<(InstId, Sym), ReactiveAccessorBridge>,
-    accessor_lookup: &AccessorLookup,
+    shared_member_idx: &OhosMemberHierarchyIndex,
 ) -> IndexedViewSdkCalls {
     let mut out = IndexedViewSdkCalls::default();
+    let hier = &v2_scan.view_hierarchy;
+    let view_class_sites = &hier.view_class_sites;
     if view_class_sites.is_empty() {
         return out;
     }
-
-    let class_sub_sites = build_class_sub_sites(class_super_site);
+    let non_view_owned_funcs = &hier.non_view_owned_funcs;
+    let non_self_return_class_sites = &hier.non_self_return_class_sites;
+    let val_cls = &v2_scan.val_cls;
+    let saturated_val_cls = &v2_scan.saturated_val_cls;
+    let may_unknown_cls = &v2_scan.may_unknown_cls;
 
     let ViewThisCarriers {
         definite: mut view_this_vals,
@@ -785,12 +429,10 @@ pub(super) fn index_view_sdk_member_calls(
         }
     }
 
-    let mut eff_may_own_inst_members: HashSet<(InstId, Sym)> =
-        may_own_non_bridge_inst_members.clone();
-    let mut eff_global_overridden_props: HashSet<Sym> =
-        global_own_non_bridge_inst_member_syms.clone();
-    let mut eff_opaque_inst_classes: HashSet<InstId> = opaque_inst_member_classes.clone();
-    let mut eff_global_opaque = global_opaque_inst_members;
+    let mut raw_extra_intervals: DetHashMap<Sym, Vec<EulerSpan>> = DetHashMap::default();
+    let mut raw_extra_opaque: Vec<EulerSpan> = Vec::new();
+    let mut extra_global_props: HashSet<Sym> = HashSet::new();
+    let mut extra_global_opaque = false;
     let is_modeled_view_sdk_name = |mname: &str| -> bool {
         matches!(
             mname,
@@ -850,13 +492,15 @@ pub(super) fn index_view_sdk_member_calls(
                                 .or_else(|| view_this_vals.get(&po))
                             {
                                 for &cs in owners {
-                                    eff_may_own_inst_members.insert((cs, *name));
+                                    if let Some(span) = shared_member_idx.forest.span_of(cs) {
+                                        raw_extra_intervals.entry(*name).or_default().push(span);
+                                    }
                                 }
                             }
                             if sat_view_this_vals.contains(object)
                                 || sat_view_this_vals.contains(&po)
                             {
-                                eff_global_overridden_props.insert(*name);
+                                extra_global_props.insert(*name);
                             }
                         }
                     }
@@ -881,18 +525,22 @@ pub(super) fn index_view_sdk_member_calls(
                                     .is_some_and(is_modeled_view_sdk_name)
                                 {
                                     for &cs in owners {
-                                        eff_may_own_inst_members.insert((cs, ksym));
+                                        if let Some(span) = shared_member_idx.forest.span_of(cs) {
+                                            raw_extra_intervals.entry(ksym).or_default().push(span);
+                                        }
                                     }
                                     if is_sat_recv {
-                                        eff_global_overridden_props.insert(ksym);
+                                        extra_global_props.insert(ksym);
                                     }
                                 }
                             } else {
                                 for &cs in owners {
-                                    eff_opaque_inst_classes.insert(cs);
+                                    if let Some(span) = shared_member_idx.forest.span_of(cs) {
+                                        raw_extra_opaque.push(span);
+                                    }
                                 }
                                 if is_sat_recv {
-                                    eff_global_opaque = true;
+                                    extra_global_opaque = true;
                                 }
                             }
                         } else if is_sat_recv {
@@ -902,10 +550,10 @@ pub(super) fn index_view_sdk_member_calls(
                                     .resolve(ksym)
                                     .is_some_and(is_modeled_view_sdk_name)
                                 {
-                                    eff_global_overridden_props.insert(ksym);
+                                    extra_global_props.insert(ksym);
                                 }
                             } else {
-                                eff_global_opaque = true;
+                                extra_global_opaque = true;
                             }
                         }
                     }
@@ -915,19 +563,21 @@ pub(super) fn index_view_sdk_member_calls(
         }
     }
 
-    let family_idx = ViewFamilyMemberIndex::build(
-        class_super_site,
-        &class_sub_sites,
-        escaped_cls,
-        escaped_proto,
-        own_non_bridge_inst_members,
-        &eff_may_own_inst_members,
-        &eff_global_overridden_props,
-        &eff_opaque_inst_classes,
-        eff_global_opaque,
-        bridges_by_class_prop,
-        accessor_lookup,
-    );
+    let extra_intervals: DetHashMap<Sym, Box<[EulerSpan]>> = raw_extra_intervals
+        .into_iter()
+        .map(|(p, raw)| (p, coalesce_intervals(raw)))
+        .collect();
+    let extra_opaque_spans: Box<[EulerSpan]> = coalesce_intervals(raw_extra_opaque);
+    let is_overridden_in_family = |cs: InstId, prop: Sym| -> bool {
+        shared_member_idx.is_method_overridden_with_extra(
+            cs,
+            prop,
+            &extra_intervals,
+            &extra_opaque_spans,
+            &extra_global_props,
+            extra_global_opaque,
+        )
+    };
     for (fi, fd) in module.functions.iter().enumerate() {
         if fd.blocks.is_empty() {
             continue;
@@ -976,7 +626,7 @@ pub(super) fn index_view_sdk_member_calls(
                         && !owner_sites.is_empty()
                         && owner_sites
                             .iter()
-                            .all(|&cs| !family_idx.is_method_overridden_in_hierarchy(cs, *name))
+                            .all(|&cs| !is_overridden_in_family(cs, *name))
                     {
                         out.view_this_bookkeeping_calls.insert(iid);
                         out.view_method_loads.insert(load_iid, recv);
@@ -1007,13 +657,13 @@ pub(super) fn index_view_sdk_member_calls(
                 let (any_unoverridden, seal_load) = match exact_owner_sites {
                     Some(owner_sites) if !owner_sites.is_empty() => {
                         let all_clean = !has_non_view_owner
-                            && owner_sites.iter().all(|&cs| {
-                                !family_idx.is_method_overridden_in_hierarchy(cs, *name)
-                            });
-                        let any_clean = all_clean
-                            || owner_sites
+                            && owner_sites
                                 .iter()
-                                .any(|&cs| !family_idx.is_method_overridden_on_or_above(cs, *name));
+                                .all(|&cs| !is_overridden_in_family(cs, *name));
+                        let any_clean = all_clean
+                            || owner_sites.iter().any(|&cs| {
+                                !shared_member_idx.is_method_overridden_on_or_above(cs, *name)
+                            });
                         (any_clean, all_clean)
                     }
                     _ if is_sat_definite_this => (true, false),
@@ -1026,7 +676,7 @@ pub(super) fn index_view_sdk_member_calls(
                         let any_may_clean = is_sat_may_this
                             || may_owner_sites.is_some_and(|sites| {
                                 sites.iter().any(|&cs| {
-                                    !family_idx.is_method_overridden_on_or_above(cs, *name)
+                                    !shared_member_idx.is_method_overridden_on_or_above(cs, *name)
                                 })
                             });
                         (any_may_clean, false)
@@ -2055,6 +1705,8 @@ pub(super) fn is_global_obj_val(module: &Module, v: ValueId) -> bool {
     }
 }
 
+/// Resolve an unshadowed global or external SDK module import leaf identifier
+/// (e.g. `"ViewPU"`, `"ObservedPropertyObjectPU"`, `"ObservedObject"`, `"Observed"`).
 pub(super) fn resolve_clean_sdk_ident_peeled(
     peeled: &PeeledVals,
     module: &Module,
@@ -2064,48 +1716,7 @@ pub(super) fn resolve_clean_sdk_ident_peeled(
     in_func: FuncId,
     val: ValueId,
 ) -> Option<String> {
-    resolve_clean_sdk_ident_core(
-        Some(peeled),
-        module,
-        links,
-        global_written_syms,
-        explicit_global_written_syms,
-        in_func,
-        val,
-    )
-}
-
-/// Resolve an unshadowed global or external SDK module import leaf identifier
-/// (e.g. `"ViewPU"`, `"ObservedPropertyObjectPU"`, `"ObservedObject"`, `"Observed"`).
-pub(super) fn resolve_clean_sdk_ident(
-    module: &Module,
-    links: &ModuleLinkTable,
-    global_written_syms: &HashSet<Sym>,
-    explicit_global_written_syms: &HashSet<Sym>,
-    in_func: FuncId,
-    val: ValueId,
-) -> Option<String> {
-    resolve_clean_sdk_ident_core(
-        None,
-        module,
-        links,
-        global_written_syms,
-        explicit_global_written_syms,
-        in_func,
-        val,
-    )
-}
-
-fn resolve_clean_sdk_ident_core(
-    peeled: Option<&PeeledVals>,
-    module: &Module,
-    links: &ModuleLinkTable,
-    global_written_syms: &HashSet<Sym>,
-    explicit_global_written_syms: &HashSet<Sym>,
-    in_func: FuncId,
-    val: ValueId,
-) -> Option<String> {
-    let pv = peeled.map_or_else(|| peel_movs_and_hole_checks(module, val), |p| p.get(val));
+    let pv = peeled.get(val);
     let ValueDef::Inst(iid) = module.value(pv)?.def else {
         return None;
     };
@@ -2126,14 +1737,11 @@ fn resolve_clean_sdk_ident_core(
     match &module.inst(iid)?.op {
         Op::TryGetGlobal { name, .. } => check_global(*name),
         Op::LoadProp { object, name } => {
-            let po_mov = peeled.map_or(*object, |p| p.mov(*object));
+            let po_mov = peeled.mov(*object);
             if is_global_obj_val(module, po_mov) {
                 return check_global(*name);
             }
-            let po = peeled.map_or_else(
-                || peel_movs_and_hole_checks(module, *object),
-                |p| p.get(*object),
-            );
+            let po = peeled.get(*object);
             let ValueDef::Inst(oiid) = module.value(po)?.def else {
                 return None;
             };

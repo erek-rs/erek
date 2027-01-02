@@ -39,6 +39,7 @@ use crate::module_link::{ModuleLinkTable, ModuleSlotRef};
 
 mod class_hierarchy;
 pub mod closed_dispatch;
+mod closed_init;
 pub mod reactive;
 
 pub(crate) use class_hierarchy::{
@@ -61,6 +62,10 @@ pub use closed_dispatch::{
     ClosedDispatchBudget, ClosedDispatchIndex, ClosedDispatchOracle, ClosedDispatchStatus,
     DEFAULT_CLOSED_DISPATCH_STEP_BUDGET, NoAliasOracle, func_or_lit_defines_prop,
     is_closed_local_cb_arg,
+};
+pub use closed_init::{
+    ClosedClassInitFacts, ClosedDefinePropertyDescs, ClosedDescRawVal, ClosedSingleUseDesc,
+    DefinePropertyCallSite, DescCandidateWrite,
 };
 pub use reactive::{
     AttachedClassAccessor, CandChannelHandleCall, CandChannelOp, ChannelApiCall,

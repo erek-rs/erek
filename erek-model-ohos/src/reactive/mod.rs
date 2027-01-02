@@ -5,6 +5,7 @@
 
 mod accessors;
 pub(crate) mod arkui_v2;
+pub(crate) mod hierarchy;
 mod observed;
 mod sdk;
 pub(crate) mod storage;
@@ -16,42 +17,20 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use erek_analysis::callgraph::reactive::{
     ChannelCanaryPolicy, ChannelDomain, ChannelRegistry, DataSourceMethodKind, ReactiveMemberIndex,
-    ReactiveModelIndex, ViewLifecycleEntry,
+    ReactiveModelIndex,
 };
-use erek_analysis::dataflow::{
-    May, OpenFlags, SlotFlowBuilder, SlotKey, StaticLexEnvIndex, const_string_sym,
-};
+use erek_analysis::dataflow::StaticLexEnvIndex;
 use erek_analysis::module_link::ModuleLinkTable;
-use erek_ir::collections::DetHashSet;
-use erek_ir::{CallKind, ClassId, FuncId, InstId, LexEnvKind, Module, Op, Sym, ValueDef, ValueId};
+use erek_ir::{FuncId, InstId, Module, Op, Sym, ValueDef};
 
-use self::accessors::{
-    CallReturnClassHub, CallableCarrierIndex, CollectedAccessors, EscapedClsInputs,
-    NamespaceCarrierIndex, NonViewOwnerInputs, SolvedClassCarriers,
-    build_proto_maps as build_reactive_proto_maps, collect_prototypes_and_accessors,
-    compute_escaped_cls_sites as compute_reactive_escaped_cls_sites,
-    compute_non_self_return_class_sites as compute_reactive_non_self_return_class_sites,
-    compute_non_view_owned_funcs as compute_reactive_non_view_owned_funcs,
-    seed_v2_scan_class_carriers,
-};
+pub(crate) use self::accessors::PeeledVals;
+use self::accessors::{CollectedAccessors, collect_prototypes_and_accessors};
 #[cfg(feature = "taint")]
 pub(crate) use self::accessors::{
-    CallReturnClassHub as TaintCallReturnClassHub,
-    CallableCarrierIndex as TaintCallableCarrierIndex, EscapedClsInputs as TaintEscapedClsInputs,
-    NamespaceCarrierIndex as TaintNamespaceCarrierIndex,
-    NonViewOwnerInputs as TaintNonViewOwnerInputs, ProtoMaps, ProtoMayFact,
-    SolvedClassCarriers as TaintSolvedClassCarriers, build_proto_maps, coalesce_intervals,
-    compute_escaped_cls_sites, compute_non_self_return_class_sites, compute_non_view_owned_funcs,
-    inst_may_interrupt_class_init_dominance, is_confirmed_non_class_ctor, resolve_class_member_key,
-    seed_v2_scan_class_carriers as seed_taint_v2_scan_class_carriers,
+    EscapedClasses, is_confirmed_non_class_ctor, resolve_class_member_key,
 };
-pub(crate) use self::accessors::{EscapedClasses, PeeledVals};
 use self::observed::{FinalizedBridgesAndViews, finalize_bridges_and_escaped_views};
-use self::sdk::{build_sdk_ident_carriers, resolve_ohos_lifecycle_base_with_carriers};
-use self::view_methods::{
-    build_class_sub_sites, is_arkui_view_setter_free_backing_name, is_global_obj_val,
-    is_view_bookkeeping_method_name, resolve_clean_sdk_ident,
-};
+use self::view_methods::{is_arkui_view_setter_free_backing_name, is_view_bookkeeping_method_name};
 use self::wrappers::{ScannedWrappersAndUi, scan_wrappers_and_ui_calls};
 
 /// OpenHarmony storage channel names and Rung-2 PTA canary thresholds (`#148`).
@@ -321,57 +300,14 @@ fn build_ohos_reactive_index_inner(
     bridge_host: bool,
 ) -> ReactiveModelIndex {
     let peeled = PeeledVals::build(module);
-    let mut global_written_syms: HashSet<Sym> = HashSet::new();
-    let mut has_dyn_global_store = false;
-    for fd in &module.functions {
-        for &b in &fd.blocks {
-            let Some(bb) = module.block(b) else { continue };
-            for &iid in &bb.insts {
-                let Some(inst) = module.inst(iid) else {
-                    continue;
-                };
-                match &inst.op {
-                    Op::StoreGlobal { name, .. }
-                    | Op::StoreGlobalRecord { name, .. }
-                    | Op::TryStoreGlobal { name, .. } => {
-                        global_written_syms.insert(*name);
-                    }
-                    Op::StoreProp { object, name, .. }
-                    | Op::StoreOwnPropName { object, name, .. }
-                    | Op::DefineMethod { object, name, .. } => {
-                        if is_global_obj_val(module, peeled.mov(*object)) {
-                            global_written_syms.insert(*name);
-                        }
-                    }
-                    Op::StorePropDyn { object, key, .. }
-                    | Op::StoreOwnPropDyn { object, key, .. }
-                    | Op::DefineGetterSetterByValue {
-                        obj: object, key, ..
-                    }
-                    | Op::DeleteProp { object, key } => {
-                        if is_global_obj_val(module, peeled.mov(*object)) {
-                            if let Some(ksym) = const_string_sym(module, peeled.mov(*key)) {
-                                global_written_syms.insert(ksym);
-                            } else {
-                                has_dyn_global_store = true;
-                            }
-                        }
-                    }
-                    Op::CopyDataProps { dst: object, .. }
-                    | Op::SetObjectWithProto { obj: object, .. }
-                        if is_global_obj_val(module, peeled.mov(*object)) =>
-                    {
-                        has_dyn_global_store = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    let explicit_global_written_syms = global_written_syms.clone();
-    if has_dyn_global_store {
-        for si in 0..module.sym.len() {
+    let hier = &v2_scan.view_hierarchy;
+    let explicit_global_written_syms = &hier.explicit_global_written_syms;
+    let mut global_written_syms: HashSet<Sym> = explicit_global_written_syms.clone();
+    if hier.has_dyn_global_store {
+        let mut si = 0usize;
+        while si < module.sym.len() {
             global_written_syms.insert(Sym::new(si as u32));
+            si += 1;
         }
     }
 
@@ -413,561 +349,17 @@ fn build_ohos_reactive_index_inner(
         }
     }
 
-    // 1. Collect all `DefineClass` / `DefineSendableClass` sites and track
-    //    `Cls` values across `Mov` / `Phi` / `PutLexVar` / `StoreModuleVar` / `Observed(Cls)`.
-    let mut class_sites_ordered: Vec<(InstId, FuncId, FuncId, Option<ValueId>)> = Vec::new();
-    let mut ctor_to_class_site: HashMap<FuncId, InstId> = HashMap::new();
-    let mut cls_seeds: Vec<(ValueId, InstId)> = Vec::new();
-    let ns_carriers = NamespaceCarrierIndex::build(&peeled, module, links, lex_env, None, false);
-
-    let mut observed_decorator_calls: HashSet<InstId> = v2_scan.class_decorator_1arg_calls.clone();
-    let mut carrier_insts: Vec<(ClassId, InstId)> = Vec::new();
-
-    for (fi, fd) in module.functions.iter().enumerate() {
-        if fd.blocks.is_empty() {
-            continue;
-        }
-        let fid = FuncId::new(fi as u32);
-        let f_cid = links.func_class(fid).unwrap_or(fd.class_id);
-        for &b in &fd.blocks {
-            let Some(bb) = module.block(b) else { continue };
-            for &iid in &bb.insts {
-                let Some(inst) = module.inst(iid) else {
-                    continue;
-                };
-                match &inst.op {
-                    Op::DefineClass(cls) | Op::DefineSendableClass(cls) => {
-                        class_sites_ordered.push((iid, fid, cls.ctor, cls.heritage));
-                        ctor_to_class_site.insert(cls.ctor, iid);
-                        if let Some(r) = inst.result {
-                            cls_seeds.push((r, iid));
-                        }
-                    }
-                    Op::Mov { .. }
-                    | Op::ThrowUndefinedIfHole { .. }
-                    | Op::ThrowUndefinedIfHoleWithName { .. }
-                    | Op::Phi { .. }
-                    | Op::LoadModuleVar { .. } => {
-                        if inst.result.is_some() {
-                            carrier_insts.push((f_cid, iid));
-                        }
-                    }
-                    Op::LoadProp { .. } | Op::LoadPropDyn { .. } => {
-                        if inst.result.is_some()
-                            && ns_carriers
-                                .resolve_export_lookup(&peeled, module, links, &inst.op)
-                                .is_some()
-                        {
-                            carrier_insts.push((f_cid, iid));
-                        }
-                    }
-                    Op::PutLexVar { kind, .. } if *kind != LexEnvKind::Patch => {
-                        carrier_insts.push((f_cid, iid));
-                    }
-                    Op::GetLexVar { kind, .. } if *kind != LexEnvKind::Patch => {
-                        if inst.result.is_some() {
-                            carrier_insts.push((f_cid, iid));
-                        }
-                    }
-                    Op::StoreModuleVar { .. } => {
-                        carrier_insts.push((f_cid, iid));
-                    }
-                    Op::Call {
-                        callee,
-                        this,
-                        args,
-                        kind: CallKind::Direct | CallKind::Dynamic,
-                    } => {
-                        let is_obs_1arg = observed_decorator_calls.contains(&iid)
-                            || (args.len() == 1
-                                && this.is_none_or(|t| peeled.is_nullish(module, t))
-                                && resolve_clean_sdk_ident(
-                                    module,
-                                    links,
-                                    &global_written_syms,
-                                    &explicit_global_written_syms,
-                                    fid,
-                                    peeled.get(*callee),
-                                )
-                                .is_some_and(|s| matches!(s.as_str(), "Observed" | "ObservedV2")));
-                        if is_obs_1arg {
-                            observed_decorator_calls.insert(iid);
-                            if inst.result.is_some() {
-                                carrier_insts.push((f_cid, iid));
-                            }
-                        } else if v2_scan.tslib_class_decorate_2arg_calls.contains_key(&iid)
-                            && inst.result.is_some()
-                        {
-                            carrier_insts.push((f_cid, iid));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    let callable_carriers_opt = (!cls_seeds.is_empty()
-        || !v2_scan.val_cls.is_empty()
-        || !v2_scan.saturated_val_cls.is_empty())
-    .then(|| {
-        CallableCarrierIndex::build(&peeled, module, links, lex_env, &ns_carriers, None, false)
-    });
-
-    let SolvedClassCarriers {
-        val_cls,
-        saturated_val_cls,
-        may_unknown_cls,
-        overflow_cls_sites,
-    } = if let Some(ref callable_carriers) = callable_carriers_opt {
-        let roots = peeled.guard_roots();
-        let mut cls_builder: SlotFlowBuilder<May<InstId>> = SlotFlowBuilder::new();
-        for &(r, cls_site) in &cls_seeds {
-            cls_builder.seed_base_value(r, May::singleton(cls_site));
-        }
-        seed_v2_scan_class_carriers(&mut cls_builder, v2_scan);
-        for &(class_id, iid) in &carrier_insts {
-            let Some(inst) = module.inst(iid) else {
-                continue;
-            };
-            if matches!(inst.op, Op::CheckCast { .. } | Op::EtsNullCheck { .. }) {
-                continue;
-            }
-            if cls_builder
-                .add_standard_inst(module, links, lex_env, roots, class_id, iid, inst, false)
-            {
-                continue;
-            }
-            match &inst.op {
-                Op::LoadProp { .. } | Op::LoadPropDyn { .. } => {
-                    if let Some(r) = inst.result {
-                        if let Some(lu) =
-                            ns_carriers.resolve_export_lookup(&peeled, module, links, &inst.op)
-                        {
-                            cls_builder.add_export_slots_load(
-                                lu.slots.as_slice(),
-                                lu.ext_unresolved,
-                                r,
-                            );
-                        } else {
-                            cls_builder.mark_derived_value(r);
-                            cls_builder.seed(SlotKey::Value(r), May::open(OpenFlags::ESCAPED));
-                        }
-                    }
-                }
-                Op::Call { args, .. } if observed_decorator_calls.contains(&iid) => {
-                    if let Some(r) = inst.result {
-                        if let [arg0] = args.as_slice() {
-                            cls_builder.add_copy(*arg0, r);
-                        } else {
-                            cls_builder.mark_derived_value(r);
-                        }
-                    }
-                }
-                Op::Call { .. } => {
-                    if let Some(&cls_arg) = v2_scan.tslib_class_decorate_2arg_calls.get(&iid)
-                        && let Some(r) = inst.result
-                    {
-                        cls_builder.add_copy(cls_arg, r);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let ret_hub = CallReturnClassHub::build(
-            &peeled,
-            module,
-            callable_carriers,
-            &|iid| {
-                observed_decorator_calls.contains(&iid)
-                    || v2_scan.tslib_class_decorate_2arg_calls.contains_key(&iid)
-            },
-            None,
-            false,
-        );
-        let cls_flow = ret_hub.solve_slot_flow(&peeled, module, cls_builder);
-        let mut carriers = SolvedClassCarriers::from_flow(&cls_flow);
-        carriers.merge_overflow_sites(&v2_scan.overflow_cls_sites);
-        carriers
-    } else {
-        SolvedClassCarriers::default()
-    };
-
-    let is_reactive_cls_saturated = |v: ValueId, pv: ValueId| -> bool {
-        saturated_val_cls.contains(&v) || saturated_val_cls.contains(&pv)
-    };
-    let is_reactive_cls_uncertain = |v: ValueId, pv: ValueId| -> bool {
-        is_reactive_cls_saturated(v, pv)
-            || may_unknown_cls.contains(&v)
-            || may_unknown_cls.contains(&pv)
-    };
-
-    let sdk_ident_carriers = build_sdk_ident_carriers(
-        &peeled,
-        module,
-        links,
-        lex_env,
-        &global_written_syms,
-        &explicit_global_written_syms,
-        &carrier_insts,
-    );
-
-    // 2. Identify `ViewPU` / `View` / `ViewV2` / `BaseCustomDialog` and OHOS
-    //    lifecycle SDK (`UIAbility` / `*ExtensionAbility` / `AbilityStage`) classes.
-    let mut view_class_sites: HashSet<InstId> =
-        v2_scan.view_decorated_classes.iter().copied().collect();
-    let mut sdk_lifecycle_class_sites: HashSet<InstId> = HashSet::new();
-    let mut ambiguous_super_classes: HashSet<InstId> = HashSet::new();
-    let mut class_super_site: HashMap<InstId, InstId> = HashMap::new();
-    for &(cls_site, enc_fid, _ctor, heritage) in &class_sites_ordered {
-        let Some(hv) = heritage else { continue };
-        let phv = peeled.get(hv);
-        let hv_sat = is_reactive_cls_saturated(hv, phv);
-        let hv_uncertain = is_reactive_cls_uncertain(hv, phv);
-        let cls_cands = val_cls.get(&hv).or_else(|| val_cls.get(&phv));
-        if cls_cands.is_some_and(|cs| !cs.is_empty()) || hv_sat {
-            if !hv_uncertain
-                && let Some(cs) = cls_cands
-                && let [sup_site] = cs.as_slice()
-                && *sup_site != cls_site
-            {
-                class_super_site.insert(cls_site, *sup_site);
-            } else {
-                ambiguous_super_classes.insert(cls_site);
-            }
-        } else if sdk_ident_carriers
-            .get(&hv)
-            .or_else(|| sdk_ident_carriers.get(&phv))
-            .cloned()
-            .or_else(|| {
-                resolve_clean_sdk_ident(
-                    module,
-                    links,
-                    &global_written_syms,
-                    &explicit_global_written_syms,
-                    enc_fid,
-                    phv,
-                )
-            })
-            .is_some_and(|s| crate::generated::arkui_tables::classify_arkui_view_base(&s).is_some())
-        {
-            view_class_sites.insert(cls_site);
-        } else if resolve_ohos_lifecycle_base_with_carriers(
-            &peeled,
-            module,
-            links,
-            &explicit_global_written_syms,
-            &sdk_ident_carriers,
-            enc_fid,
-            hv,
-        ) {
-            sdk_lifecycle_class_sites.insert(cls_site);
-        }
-    }
-    if !class_super_site.is_empty() {
-        let sub_map = build_class_sub_sites(&class_super_site);
-        let mut view_stack: Vec<InstId> = view_class_sites.iter().copied().collect();
-        view_stack.sort_unstable_by_key(|id| id.raw());
-        while let Some(cur) = view_stack.pop() {
-            if let Some(subs) = sub_map.get(&cur) {
-                for &sub in subs {
-                    if view_class_sites.insert(sub) {
-                        view_stack.push(sub);
-                    }
-                }
-            }
-        }
-        let mut sdk_stack: Vec<InstId> = sdk_lifecycle_class_sites.iter().copied().collect();
-        sdk_stack.sort_unstable_by_key(|id| id.raw());
-        while let Some(cur) = sdk_stack.pop() {
-            if let Some(subs) = sub_map.get(&cur) {
-                for &sub in subs {
-                    if sdk_lifecycle_class_sites.insert(sub) {
-                        sdk_stack.push(sub);
-                    }
-                }
-            }
-        }
-    }
-
-    let mut proto_maps = build_reactive_proto_maps(
-        &peeled,
-        module,
-        links,
-        lex_env,
-        &ns_carriers,
-        &val_cls,
-        &saturated_val_cls,
-        &may_unknown_cls,
-        None,
-        false,
-    );
-    for (&pv, &cs) in &v2_scan.proto_to_cls {
-        proto_maps.exact.entry(pv).or_insert(cs);
-        let _ = proto_maps
-            .may
-            .entry(pv)
-            .or_default()
-            .merge_from(&[cs], false, false);
-    }
-    let escaped_cls: EscapedClasses = match callable_carriers_opt {
-        Some(ref callable_carriers) => {
-            let mut safe_1arg = observed_decorator_calls.clone();
-            safe_1arg.extend(v2_scan.ui_utils_identity_calls.keys().copied());
-            compute_reactive_escaped_cls_sites(&EscapedClsInputs {
-                peeled: &peeled,
-                module,
-                links,
-                lex_env,
-                ns_carriers: &ns_carriers,
-                callable_carriers,
-                val_cls: &val_cls,
-                saturated_val_cls: &saturated_val_cls,
-                proto_may_cls: &proto_maps.may,
-                safe_1arg_class_calls: &safe_1arg,
-                clean_tslib_2arg_calls: &v2_scan.clean_tslib_class_decorate_calls,
-                v2_bookkeeping_calls: &v2_scan.decorator_bookkeeping_calls,
-                v2_store_connects: &v2_scan.v2_store_connects,
-                skip_func: None,
-                skip_harness: false,
-            })
-        }
-        None => EscapedClasses::default(),
-    };
-
-    let mut acc_state = collect_prototypes_and_accessors(
-        &peeled,
-        module,
-        proto_maps,
-        &escaped_cls,
-        &class_sites_ordered,
-        &view_class_sites,
-        &class_super_site,
-        &val_cls,
-        &saturated_val_cls,
-        &may_unknown_cls,
-        &v2_scan.decorator_bookkeeping_calls,
-        &v2_scan.define_property_accessors,
-        &v2_scan.define_property_inst_data_props,
-        &v2_scan.define_property_static_overrides,
-        v2_scan.object_builtin_unmutated,
-        v2_scan.object_proto_clean,
-        &v2_scan.objs_with_own_accessors,
-    );
-    acc_state.non_view_owned_funcs = compute_reactive_non_view_owned_funcs(&NonViewOwnerInputs {
-        peeled: &peeled,
-        module,
-        links,
-        lex_env,
-        ns_carriers: &ns_carriers,
-        class_sites_ordered: &class_sites_ordered,
-        view_class_sites: &view_class_sites,
-        escaped_cls: &escaped_cls,
-        proto_to_cls: &acc_state.proto_to_cls,
-        proto_may_cls: &acc_state.proto_may_cls,
-        val_cls: &val_cls,
-        saturated_val_cls: &saturated_val_cls,
-        overflow_cls_sites: &overflow_cls_sites,
-        v2_scan,
-        skip_func: None,
-    })
-    .0;
-    acc_state.non_self_return_class_sites = compute_reactive_non_self_return_class_sites(
-        &peeled,
-        module,
-        &class_sites_ordered,
-        &class_super_site,
-        callable_carriers_opt
-            .as_ref()
-            .map(|cc| &cc.ctor_may_ret_non_self),
-    );
-    acc_state
-        .opaque_inst_member_classes
-        .extend(ambiguous_super_classes);
-    let mut v2_added_view_funcs: Vec<FuncId> = Vec::new();
-    for acc in &v2_scan.define_property_accessors {
-        if let Some(att_iid) = acc.attach_inst {
-            if acc_state.definite_accessor_attach_insts.contains(&att_iid) {
-                acc_state.sealed_accessor_attach_insts.insert(att_iid);
-            } else {
-                acc_state
-                    .unsealed_named_by_cls
-                    .insert((acc.class_site, acc.is_static, acc.prop));
-                if !acc.is_static {
-                    acc_state
-                        .may_own_non_bridge_inst_members
-                        .insert((acc.class_site, acc.prop));
-                }
-            }
-        }
-        acc_state.class_accessors.push(*acc);
-        if view_class_sites.contains(&acc.class_site) {
-            for fn_id in [acc.getter, acc.setter].into_iter().flatten() {
-                if acc_state.view_related_funcs.insert(fn_id) {
-                    v2_added_view_funcs.push(fn_id);
-                }
-                if !acc.is_static {
-                    accessors::record_view_inst_owner(
-                        &mut acc_state.view_inst_func_owners,
-                        &mut acc_state.saturated_view_inst_funcs,
-                        fn_id,
-                        acc.class_site,
-                    );
-                }
-            }
-        }
-    }
-    for (&(cls_site, _), fids) in &v2_scan.define_property_methods {
-        if view_class_sites.contains(&cls_site) {
-            for &fn_id in fids {
-                if acc_state.view_related_funcs.insert(fn_id) {
-                    v2_added_view_funcs.push(fn_id);
-                }
-                accessors::record_view_inst_owner(
-                    &mut acc_state.view_inst_func_owners,
-                    &mut acc_state.saturated_view_inst_funcs,
-                    fn_id,
-                    cls_site,
-                );
-            }
-        }
-    }
-    for grp in &v2_scan.overflow_define_property_groups {
-        for ak in &grp.accessor_keys {
-            let is_st = ak.placement.is_static();
-            acc_state
-                .unsealed_named_by_cls
-                .insert((ak.class_site, is_st, ak.prop));
-            if !is_st {
-                acc_state
-                    .may_own_non_bridge_inst_members
-                    .insert((ak.class_site, ak.prop));
-            }
-        }
-        let mut unique_inst_view_sites: Vec<InstId> = Vec::new();
-        let mut has_inst_view_target = false;
-        let mut inst_view_saturated = false;
-        for t in &grp.inst_targets {
-            if view_class_sites.contains(&t.class_site) {
-                has_inst_view_target = true;
-                if grp.is_saturated_carrier_group {
-                    inst_view_saturated = true;
-                    break;
-                }
-                if !inst_view_saturated
-                    && unique_inst_view_sites.last() != Some(&t.class_site)
-                    && !unique_inst_view_sites.contains(&t.class_site)
-                {
-                    if unique_inst_view_sites.len() < accessors::MAX_VIEW_FUNC_OWNERS {
-                        unique_inst_view_sites.push(t.class_site);
-                    } else {
-                        inst_view_saturated = true;
-                    }
-                }
-            }
-        }
-        let has_static_view_target = !has_inst_view_target
-            && grp
-                .static_targets
-                .iter()
-                .any(|t| view_class_sites.contains(&t.class_site));
-        if has_inst_view_target || has_static_view_target {
-            for &fn_id in grp.getters.iter().chain(grp.setters.iter()) {
-                if acc_state.view_related_funcs.insert(fn_id) {
-                    v2_added_view_funcs.push(fn_id);
-                }
-                if inst_view_saturated {
-                    acc_state.saturated_view_inst_funcs.insert(fn_id);
-                } else {
-                    for &vcs in &unique_inst_view_sites {
-                        accessors::record_view_inst_owner(
-                            &mut acc_state.view_inst_func_owners,
-                            &mut acc_state.saturated_view_inst_funcs,
-                            fn_id,
-                            vcs,
-                        );
-                    }
-                }
-            }
-        }
-        if has_inst_view_target {
-            for &fn_id in grp.methods.iter() {
-                if acc_state.view_related_funcs.insert(fn_id) {
-                    v2_added_view_funcs.push(fn_id);
-                }
-                if inst_view_saturated {
-                    acc_state.saturated_view_inst_funcs.insert(fn_id);
-                } else {
-                    for &vcs in &unique_inst_view_sites {
-                        accessors::record_view_inst_owner(
-                            &mut acc_state.view_inst_func_owners,
-                            &mut acc_state.saturated_view_inst_funcs,
-                            fn_id,
-                            vcs,
-                        );
-                    }
-                }
-            }
-        }
-    }
-    if !v2_added_view_funcs.is_empty() {
-        accessors::close_view_related_funcs(
-            &peeled,
-            module,
-            &mut acc_state.view_related_funcs,
-            v2_added_view_funcs,
-        );
-    }
-    let mut sorted_view_class_sites: Vec<InstId> = view_class_sites.iter().copied().collect();
-    sorted_view_class_sites.sort_unstable_by_key(|id| id.raw());
-    for view_cs in sorted_view_class_sites {
-        let resolved = v2_scan.resolved_monitor_funcs(module, view_cs);
-        if resolved.is_empty() {
-            continue;
-        }
-        let list = acc_state.view_lifecycle_methods.entry(view_cs).or_default();
-        let mut seen_entries: DetHashSet<(Sym, FuncId)> =
-            list.iter().map(|e| (e.prop, e.func)).collect();
-        for (msym, mfid) in resolved {
-            if seen_entries.insert((msym, mfid)) {
-                list.push(ViewLifecycleEntry {
-                    prop: msym,
-                    func: mfid,
-                    takes_params_obj: false,
-                });
-            }
-        }
-    }
+    let mut acc_state = collect_prototypes_and_accessors(&peeled, module, v2_scan);
     let mut wrap_state = scan_wrappers_and_ui_calls(
         &peeled,
         module,
         links,
         &global_written_syms,
-        &explicit_global_written_syms,
-        &val_cls,
-        &saturated_val_cls,
-        &may_unknown_cls,
-        &view_class_sites,
+        explicit_global_written_syms,
+        v2_scan,
+        &acc_state.view_related_funcs,
         channels,
-        &v2_scan.decorator_bookkeeping_calls,
-        &v2_scan.define_property_inst_data_props,
-        &v2_scan.define_property_static_overrides,
-        v2_scan.object_builtin_unmutated,
-        v2_scan.object_proto_clean,
-        &v2_scan.objs_with_own_accessors,
-        &mut acc_state,
     );
-    acc_state.apply_accessor_invalidations(&escaped_cls);
-    {
-        let live_attach_insts: HashSet<InstId> = acc_state
-            .class_accessors
-            .iter()
-            .filter_map(|acc| acc.attach_inst)
-            .collect();
-        acc_state
-            .sealed_accessor_attach_insts
-            .retain(|iid| live_attach_insts.contains(iid));
-    }
     for (&iid, &arg_v) in &v2_scan.ui_utils_identity_calls {
         wrap_state.get_raw_object_calls.insert(iid, arg_v);
     }
@@ -981,21 +373,8 @@ fn build_ohos_reactive_index_inner(
         module,
         links,
         lex_env,
-        &ns_carriers,
-        &explicit_global_written_syms,
-        &sdk_ident_carriers,
-        &escaped_cls,
-        &class_sites_ordered,
-        &view_class_sites,
-        sdk_lifecycle_class_sites,
-        &class_super_site,
-        &val_cls,
-        &saturated_val_cls,
-        &may_unknown_cls,
-        &observed_decorator_calls,
+        v2_scan,
         &v2_safe_class_calls,
-        &v2_scan.overflow_define_property_groups,
-        &carrier_insts,
         channels,
         &mut acc_state,
         &mut wrap_state,
@@ -1252,13 +631,13 @@ fn build_ohos_reactive_index_inner(
     let dyn_channel_write_site_count = sdk_and_storage.dyn_storage_write_site_count;
 
     let mut model = ReactiveModelIndex {
-        reactive_view_classes: view_class_sites,
+        reactive_view_classes: hier.view_class_sites.clone(),
         sdk_lifecycle_classes: sdk_and_storage.sdk_lifecycle_class_sites,
         observed_classes,
         view_related_funcs,
         escaped_view_classes,
-        ctor_to_class_site,
-        class_super_site,
+        ctor_to_class_site: hier.ctor_to_class_site.clone(),
+        class_super_site: hier.class_super_site.clone(),
         bridges_by_class_prop,
         bridges_by_class,
         own_non_bridge_inst_members,
@@ -1297,7 +676,7 @@ fn build_ohos_reactive_index_inner(
         wrapper_method_calls,
         wrapper_method_loads,
         get_raw_object_calls,
-        observed_decorator_calls,
+        observed_decorator_calls: hier.observed_decorator_calls.clone(),
         root_registration_calls,
         route_factory_funcs,
         polyfill_reflect_set_calls,
@@ -1337,12 +716,12 @@ fn build_ohos_reactive_index_inner(
     for iid in view_sdk.uncertain_view_sdk_calls {
         model.mark_uncertain_view_sdk_call(iid);
     }
-    if !escaped_cls.all_escaped
-        && !escaped_cls.sites.is_empty()
+    if !hier.escaped_cls.all_escaped
+        && !hier.escaped_cls.sites.is_empty()
         && (!escaped_proto.syms.is_empty() || escaped_proto.opaque)
     {
         model.set_escaped_unknown_proto_overrides(
-            escaped_cls.sites.into_iter().collect(),
+            hier.escaped_cls.sites.iter().copied().collect(),
             escaped_proto.syms.into_iter().collect(),
             escaped_proto.opaque,
         );
